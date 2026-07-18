@@ -20,5 +20,6 @@
 
 - [0001 · 采用 GitFlow 变体(而非 trunk-based)](./0001-gitflow-variant.md) — 5 人团队选定分支策略,以四目标权衡否决 trunk-based。
 - [0002 · lens-core 是后端核心,前端另立](./0002-backend-core-split.md) — 后端 / 前端拆分;后端 headless 引擎,前端多形态消费透明信息。
+- [0004 · Phase 0 采用 HTTP + SSE 作为 C-S transport](./0004-phase0-http-sse-transport.md) — Phase 0 用 HTTP 承载命令/查询,SSE 承载 server-to-client 事件流,不引入 WebSocket 双工复杂度。
 
-候选(待写):运行时选型 Node vs Bun、模型接入层架构、工程产物(ADR / DoD / 追溯链)在数据模型里的一等地位等。
+候选(待写):产品级运行时选型、模型接入层架构、工程产物(ADR / DoD / 追溯链)在数据模型里的一等地位等。
