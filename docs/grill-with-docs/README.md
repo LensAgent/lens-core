@@ -48,7 +48,7 @@ Codex 进入仓库时**自动加载根目录 `AGENTS.md`**,里面已指向本方
 ## 分发给不克隆仓库的人
 
 ```bash
-bash scripts/pack-grill-with-docs.sh    # 生成 dist/grill-with-docs.tar.gz
+bash scripts/pack-grill-with-docs.sh    # 生成 dist/grill-with-docs.zip
 ```
 
-把 tarball 发给成员,解压后按里面 README 用(Claude 用户装 skill,其他读 method-docs)。
+把 zip 发给成员,解压后按里面 README 用(Claude 用户装 skill,Codex 用 AGENTS.md,其他读 method-docs)。
