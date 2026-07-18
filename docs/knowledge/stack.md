@@ -20,9 +20,11 @@
 | 测试 | Vitest |
 | 工具参数校验 | Ajv + JSON Schema Draft-07 |
 | Run ID | `uuid` 生成 UUIDv7 |
-| HTTP | Node 原生 `http` |
+| HTTP | Express 5 + 原生 response 写入 SSE |
 
 Phase 0 的产品级运行时、持久化和部署工具链仍未最终固化，见 [OPEN-DECISIONS](../OPEN-DECISIONS.md)。
+
+Express 仅属于 HTTP/SSE transport adapter；Harness 核心不依赖 Express。Phase 0 使用 `express.json({ limit: "64kb" })`，SSE 不引入额外 middleware。
 
 ```bash
 pnpm install

@@ -1,0 +1,3 @@
+# 废弃文件记录
+
+- `phase-0-harness_v1.md`：2026-07-19，Phase 0 HTTP 适配层从 Node 原生 `http` 修订为 Express 5，内容保留供历史追溯；现行计划为 `phase-0-harness_v2.md`。
