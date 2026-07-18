@@ -18,7 +18,7 @@
 | 查术语什么意思 | [CONTEXT.md](../../CONTEXT.md) |
 | 查"为什么这么决策" | [adr/](../adr/) + [OPEN-DECISIONS.md](../OPEN-DECISIONS.md) |
 | 卡住了 | [engineering-with-ai.md](./engineering-with-ai.md)「卡住时」+ 找 buddy |
-| 想理解方法论全貌 | [参考文档](../../以信息为核心的Claude%20code%20AI%20native开发经验_v1.md) |
+| 想理解方法论全貌 | [参考文档](../reference/以信息为核心的Claude%20code%20AI%20native开发经验_v1.md) |
 
 ## 二、内部文档清单(全量)
 
@@ -35,6 +35,7 @@
 | `docs/knowledge/onboarding.md` | 新人引导路径 | 新人 Day 1 |
 | `docs/knowledge/engineering-with-ai.md` | 带着判断用 AI(四铁律) | 零基础 / 每次 AI 写代码前 |
 | `docs/knowledge/stack.md` | TS / Git 速成 | 补语法 / 工具 |
+| `docs/grill-with-docs/` | 结构化追问方法论(工具无关;Claude 已内置) | 要把计划 / 决策烤透时 |
 | `docs/retro/` `docs/gotchas/` `docs/patterns/` | 复盘 / 踩坑 / 模式 | **懒创建**,有内容才出现 |
 
 ## 三、外部学习资源(零基础友好)
@@ -51,7 +52,7 @@
 - [Learn Git Branching](https://learngitbranching.js.org/?locale=zh_CN) —— 可视化交互练习,强推
 
 **软件工程 / 方法论**
-- [以信息为核心的 Claude Code AI Native 开发经验](../../以信息为核心的Claude%20code%20AI%20native开发经验_v1.md) —— **我们的方法论母本**
+- [以信息为核心的 Claude Code AI Native 开发经验](../reference/以信息为核心的Claude%20code%20AI%20native开发经验_v1.md) —— **我们的方法论母本**
 - [Conventional Commits(中文)](https://www.conventionalcommits.org/zh-hans/) —— 提交信息规范
 
 **AI 辅助开发**
