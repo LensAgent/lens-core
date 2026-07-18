@@ -2,7 +2,7 @@
 
 > **AI + 软件系统工程** —— 把工程纪律写进软件层,人驾驭、AI 执行,全程透明。
 
-Lens 是一个跨平台的编程 Agent(对标 Claude Code / opencode)。它不只生成代码,而是把**软件系统工程的纪律**(构想 / 设计 / 决策 / 验证 / 追溯 / 复盘)作为软件的一等能力内建,让工程过程**可执行、可验证、可追溯**——由人保留驾驭与决策权,AI 负责执行,全程对用户透明。
+**lens-core** 是 Lens 产品的**后端核心**(对标 Claude Code / opencode 的内核)——跨平台的编程 Agent 引擎。它不只生成代码,而是把**软件系统工程的纪律**(构想 / 设计 / 决策 / 验证 / 追溯 / 复盘)作为软件的一等能力内建,让工程过程**可执行、可验证、可追溯**——由人保留驾驭与决策权,AI 负责执行,全程对用户透明。
 
 > ⚠️ **Pre-alpha · 设计期。** 仓库刚启动,已有完整文档与流程规范,尚无可运行代码。
 
@@ -32,12 +32,12 @@ AI 协作的瓶颈不是写代码,而是**有效上下文的质与量**与**信�
 
 ## 技术栈
 
-| 项 | 选择 |
-|---|---|
-| 语言 | TypeScript |
-| 平台 | 跨平台(Windows / macOS / Linux) |
-| 形态 | CLI / TUI(规划中) |
-| 运行时 / 打包 / 测试 | 待全局设计阶段,见 [Open Decisions](./docs/OPEN-DECISIONS.md) |
+| | 后端核心 = 本仓库 | 前端(另立) |
+|---|---|---|
+| 语言 | TypeScript | 待定 |
+| 平台 | Windows / Linux / macOS | Windows / Linux / macOS / Android / iOS |
+| 形态 | headless Agent 引擎 | webui / tui / gui |
+| 运行时 / 打包 / 测试 | 待全局设计,见 [Open Decisions](./docs/OPEN-DECISIONS.md) | — |
 
 ## 项目文档
 

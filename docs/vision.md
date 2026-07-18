@@ -24,14 +24,26 @@
 ## 3. 范围
 
 **做**:
-- 一个跨平台的编程 Agent(CLI / TUI 形态)
+- 后端核心(lens-core,本仓库):跨平台(Windows / Linux / macOS)的 Agent 引擎,headless
 - 内建软件工程纪律为产品能力(构想 / ADR / DoD / 追溯 / 复盘可被 Agent 产出与维护)
 - 以「信息流可见」为领先差异化假设(⏳ 待验证)
 
 **明确不做(启动阶段)**:
-- 不做 IDE 插件(形态聚焦 CLI / TUI)
+- 不做 IDE 插件;本仓库不含前端(前端另立)
 - 不做云端托管 / SaaS(姿态待定)
 - 不做模型训练(Lens 消费模型,不自训)
+
+**架构分层**:
+
+```
+Lens(产品)
+├── 后端核心 = lens-core(本仓库)· TS · Win/Linux/macOS · headless
+│     Agent 循环 / 上下文管理 / 透明信息产出 / 工程纪律
+└── 前端(另立)· Win/Linux/macOS/Android/iOS · webui/tui/gui
+      消费后端产出的透明信息并渲染
+```
+
+> 透明 = 后端产出信息 + 前端渲染,解耦干净:任意前端(web/tui/gui/移动)复用同一份透明信息源。
 
 ## 4. 核心场景
 
@@ -50,7 +62,7 @@
 - [ ] 每个代码改动可追溯到对应的决策 / 需求(追溯链)
 - [ ] 关键工程产物(ADR / DoD)可被 Lens 产出与维护
 - [ ] 决策日志可回放,任一步骤可回滚
-- [ ] 跨平台:Windows / macOS / Linux 均可安装运行
+- [ ] 后端核心跨平台:Windows / Linux / macOS 均可构建运行
 
 ## 6. 风险与约束
 
