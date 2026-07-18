@@ -35,6 +35,7 @@
 | `docs/knowledge/onboarding.md` | 新人引导路径 | 新人 Day 1 |
 | `docs/knowledge/engineering-with-ai.md` | 带着判断用 AI(四铁律) | 零基础 / 每次 AI 写代码前 |
 | `docs/knowledge/stack.md` | TS / Git 速成 | 补语法 / 工具 |
+| `docs/grill-with-docs/` | 结构化追问方法论(工具无关;Claude 已内置) | 要把计划 / 决策烤透时 |
 | `docs/retro/` `docs/gotchas/` `docs/patterns/` | 复盘 / 踩坑 / 模式 | **懒创建**,有内容才出现 |
 
 ## 三、外部学习资源(零基础友好)
