@@ -16,12 +16,12 @@ Grilling 期间因为暂时无法自信地敲定而**推迟或临时决定**的�
 
 ---
 
-## 项目姿态与 LICENSE — 开源 / open core / 私有内部?
+## 项目姿态 — Lens 是全量开源、open core 还是私有内部?
 
 **Status:** deferred
-**Why deferred:** 无法预判 + 经验缺口。是否商业化、是否接受外部贡献,当前没有足够信息判断;三种姿态(全量开源 / open core / 私有内部)对 LICENSE、README 口吻、PR 文化的影响是结构性的,但**在零代码、零外部用户的启动阶段,这是纯粹的双向门**——改主意成本几乎为零。
-**Current placeholder:** 暂不落地 LICENSE 文件(默认 all-rights-reserved,对内部安全;一旦决定开源再加 Apache-2.0 即可)。README 写成**中性口吻**(既适用内部说明、也适用未来社区),不预设"招募贡献者"段落。分支策略选**对开源和内部都成立**的 trunk-based + 短命 feature 分支 + 约定式提交。CONTRIBUTING / issue 模板**暂缓**,等姿态确定再加。
-**Reversibility:** 分钟级到小时级(加/删一个 LICENSE 文件、改 README 口吻、补 CONTRIBUTING)。
-**Trigger — revisit when:** 出现金牌信号之一 ——(1)是否商业化的意图明确;(2)准备首次对外公开(发 GitHub、写落地页、邀外部试用);(3)第一个外部贡献者出现前必须定 LICENSE。
+**Why deferred:** 无法预判 + 经验缺口。是否商业化、是否接受外部贡献,当前没有足够信息判断;三种姿态(全量开源 / open core / 私有内部)对 README 口吻、PR 文化和仓库公开策略的影响是结构性的,但**在零代码、零外部用户的启动阶段,这是纯粹的双向门**——改主意成本几乎为零。
+**Current placeholder:** 整个 Lens 产品采用 MIT 开源协议,但这不等同于已经决定公开方式、外部贡献政策或商业模式;README / PR 文化 / CONTRIBUTING / issue 模板继续保持中性,待项目姿态明确后再定。
+**Reversibility:** 小时级到一个迭代(改 README 口吻、补 CONTRIBUTING / issue 模板、调整仓库公开策略)。
+**Trigger — revisit when:** 出现金牌信号之一 ——(1)是否商业化的意图明确;(2)准备首次对外公开(发 GitHub、写落地页、邀外部试用);(3)接受第一个外部贡献者前必须定项目姿态和贡献政策。
 
 ---
