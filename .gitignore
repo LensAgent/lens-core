@@ -29,4 +29,7 @@ Thumbs.db
 # Test coverage
 coverage/
 
+# Packaging artifacts(grill-with-docs 分发包,脚本生成)
+dist/
+
 # Note: waste/ 不在此忽略 —— 废弃文件需入库归档并记 waste.log,绝不直接删除
