@@ -5,8 +5,12 @@
 ## Language
 
 **Lens**:
-本项目产品名(暂定)。一个跨平台编程 Agent,两大支柱:驾驭工程 + 透明。
+产品名。一个以信息为核心的透明编程 Agent,= **后端核心 + 多形态前端**。两大支柱:驾驭工程 + 透明。
 _Avoid_: the agent / the tool(指代产品时统一用 Lens)
+
+**lens-core**:
+Lens 的**后端核心**(本仓库)。TS,跨平台 Windows / Linux / macOS,headless Agent 引擎——产出透明信息(上下文流、决策、追溯),供前端消费。
+_Avoid_: backend、服务端(指代本仓库 / 后端核心时用 lens-core)
 
 **Context(上下文)**:
 喂给模型的全部信息——文件、检索结果、对话历史、系统提示等。AI 协作的瓶颈(有效上下文的质与量)。
