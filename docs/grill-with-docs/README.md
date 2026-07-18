@@ -3,7 +3,19 @@
 > 结构化追问方法论:把计划 / 设计 / 决策烤透——逐支走设计树,锐化术语,即时沉淀文档。卡住时把决策变安全,不逼你决定。
 > **无论你用哪个 AI 工具都能用。**
 
+## 各工具怎么自动获得这套方法论(克隆仓库即生效)
+
+| 工具 | 自动加载的文件 | 本仓库 |
+|------|--------------|--------|
+| **Codex(OpenAI)** | 仓库根 `AGENTS.md` | ✅ 已含 grill 指针 |
+| **Claude Code** | `.claude/skills/grill-with-docs/` | ✅ 已含 skill |
+| 其他 AI(Cursor / Copilot / 网页 AI) | 无统一自动机制 | 手动贴 METHOD.md |
+
 ## 你用哪个工具?
+
+### Codex(OpenAI)用户
+Codex 进入仓库时**自动加载根目录 `AGENTS.md`**,里面已指向本方法论。直接对 Codex 说:**"用 grill 方法论审我的 X 计划"**——它会读 [METHOD.md](./METHOD.md) 并按它执行。**零安装**。
+> 想跨项目用,把 `AGENTS.md` 里的 Grill 段落并入你的 `~/.codex/AGENTS.md`。
 
 ### Claude Code 用户
 本仓库已把 grill-with-docs 内置为**项目 skill**(`.claude/skills/grill-with-docs/`)。克隆仓库后 Claude Code 自动加载,直接:

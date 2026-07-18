@@ -18,6 +18,7 @@ rm -rf dist
 mkdir -p "$DIST"
 
 cp -r "$SRC_SKILL" "$DIST/claude-skill"   # Claude 用户:复制到 ~/.claude/skills/grill-with-docs/
+cp AGENTS.md "$DIST/AGENTS.md"            # Codex 用户:并入 ~/.codex/AGENTS.md 或项目根
 cp -r "$SRC_DOCS"  "$DIST/method-docs"    # 任何 AI / 人:读或贴进上下文
 cp "$SRC_DOCS/README.md" "$DIST/README.md"  # 顶层入口(按工具路由)
 
@@ -25,5 +26,6 @@ tar -czf dist/grill-with-docs.tar.gz -C dist grill-with-docs
 
 echo "✓ 已生成: dist/grill-with-docs.tar.gz"
 ls -lh dist/grill-with-docs.tar.gz
-echo "  Claude 用户:解压后把 claude-skill/ 复制到 ~/.claude/skills/grill-with-docs/"
+echo "  Claude 用户:claude-skill/ → ~/.claude/skills/grill-with-docs/"
+echo "  Codex 用户:把 AGENTS.md 内容并入 ~/.codex/AGENTS.md(或项目根 AGENTS.md)"
 echo "  其他 AI / 人:读 method-docs/README.md 与 METHOD.md"
