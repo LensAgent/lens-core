@@ -25,3 +25,81 @@ Grilling 期间因为暂时无法自信地敲定而**推迟或临时决定**的�
 **Trigger — revisit when:** 出现金牌信号之一 ——(1)是否商业化的意图明确;(2)准备首次对外公开(发 GitHub、写落地页、邀外部试用);(3)接受第一个外部贡献者前必须定项目姿态和贡献政策。
 
 ---
+
+## Phase 0 Harness — 无限循环保护是否进入产品行为？
+
+**Status:** deferred
+**Why deferred:** 当前阶段目标是验证错误恢复代码质量,尚无真实模型和运行任务数据判断最大轮次、重复错误熔断或资源上限；强行选择会把实验性策略固化进核心行为。
+**Current placeholder:** 不设置最大轮次或默认 timeout；保留协作式 cancel 和 `AbortSignal`，客户端可主动结束 Run。
+**Reversibility:** 小时级；增加计数器和策略配置不要求改变 Phase 0 事件基本形状。
+**Trigger — revisit when:** 接入第一个真实模型、出现持续工具调用导致实际资源风险、或准备把 Harness 用于长时间真实编程任务时。
+
+---
+
+## Phase 0 Harness — 多工具调用采用顺序还是并行？
+
+**Status:** deferred
+**Why deferred:** Phase 0 仅需验证单工具调用闭环，当前无法预判 provider 是否返回多个调用，以及工具是否存在副作用和依赖关系。
+**Current placeholder:** 每个模型响应最多一个工具调用；多个调用作为 `MODEL_RESPONSE_INVALID` 反馈模型，不执行任何调用。
+**Reversibility:** 一个迭代级；内部 `ModelResult` 和事件 envelope 已为后续扩展保留位置。
+**Trigger — revisit when:** 接入真实 provider 返回多个工具调用，或真实任务明确需要顺序/并行工具编排时。
+
+---
+
+## Phase 0 Harness — 真实模型与 provider adapter 选什么？
+
+**Status:** deferred
+**Why deferred:** 当前没有 provider、凭据和真实任务数据，无法判断 adapter SDK、原始响应解析和模型协议兼容性的长期取舍。
+**Current placeholder:** Harness 只依赖 typed `ModelPort`；Phase 0 使用 fake model/adapter 覆盖 `turn`、`invalid` 和 `unavailable`。
+**Reversibility:** 一个迭代级；provider 实现位于 ModelPort 边界之后，不改变 Harness 状态机。
+**Trigger — revisit when:** 选择第一个真实模型 provider，或开始使用真实编程任务验证 Harness 时。
+
+---
+
+## Phase 0 Harness — 工具 timeout 与强制终止策略是什么？
+
+**Status:** deferred
+**Why deferred:** 当前只有 deterministic tool 和 fake tool，无法预判文件、进程、网络工具的执行时间、可取消性和跨平台终止行为。
+**Current placeholder:** 工具执行支持 `AbortSignal`，不设置默认 timeout，不强杀不响应取消的任务。
+**Reversibility:** 一个迭代级至季度级，取决于首个有副作用工具的执行模型。
+**Trigger — revisit when:** 接入第一个可能阻塞的真实工具，或协作式 cancel 无法满足资源回收要求时。
+
+---
+
+## Phase 0 Harness — Run 历史是否需要持久化？
+
+**Status:** deferred
+**Why deferred:** Phase 0 只验证事件产生、回放和 HTTP history，尚无重启恢复、多实例部署或历史保留周期的实际需求。
+**Current placeholder:** 使用进程内 EventStore；支持运行期间 history/SSE replay，server 重启后历史丢失。
+**Reversibility:** 一个迭代级至季度级；EventStore 已作为边界抽象，后续可替换文件或数据库实现。
+**Trigger — revisit when:** 需要跨 server 重启读取历史、运行多实例、或外部用户要求长期审计记录时。
+
+---
+
+## Phase 0 Harness — 是否需要双向 transport？
+
+**Status:** provisional
+**Why deferred:** Phase 0 客户端只发送 HTTP 命令/查询，事件由 server 单向流出；尚无执行中审批、Context 修改或暂停/恢复的真实交互需求。
+**Current placeholder:** 使用 HTTP + SSE；HTTP 负责 create/status/history/cancel，SSE 负责事件回放和直播。
+**Reversibility:** 一个迭代级至季度级；transport ADR 已记录当前取舍和边界。
+**Trigger — revisit when:** 客户端需要在同一 Run 内高频发送交互控制，或 HTTP 命令 + SSE 无法满足状态同步与延迟要求时。
+
+---
+
+## Phase 0 Harness — Server 是否允许远程访问？
+
+**Status:** deferred
+**Why deferred:** Server 持有模型和工具执行权，当前没有认证、授权和远程部署方案；开放 host 会扩大执行面。
+**Current placeholder:** 默认只绑定 loopback，不做认证；Phase 0 不提供 CORS 或远程访问承诺。
+**Reversibility:** 小时级至一个迭代；增加认证前必须重新审查工具权限和部署边界。
+**Trigger — revisit when:** 前端需要跨设备连接、server 需要非 loopback 绑定、或首次设计远程部署时。
+
+---
+
+## 产品级 TypeScript 工具链 — Node/Bun 与发布基线最终如何固化？
+
+**Status:** provisional
+**Why deferred:** Phase 0 只需要一个稳定、可替换的开发基线，当前没有足够实现和跨平台 CI 经验判断产品级 runtime、打包和测试方案。
+**Current placeholder:** Phase 0 使用 Node.js LTS、pnpm、ESM、tsc/tsx、Vitest、Ajv Draft-07 和 UUIDv7；核心保持 runtime-independent。
+**Reversibility:** 一个迭代级至季度级；Phase 0 server adapter 与核心接口分离。
+**Trigger — revisit when:** 需要正式发布、完成 Windows/Linux/macOS CI、加入 Bun adapter，或工具链成为多个前端/服务的共享约束时。

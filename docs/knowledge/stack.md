@@ -6,7 +6,30 @@
 
 - JavaScript 的超集,加了**静态类型**。类型帮你(和 AI)在运行前发现错误。
 - 起步只需懂:`类型标注`、`interface` / `type`、`泛型<T>`基础。其余边写边让 AI 教。
-- **我们的用法**:运行时(Node / Bun)、打包、测试框架待全局设计阶段定(见 [OPEN-DECISIONS](../OPEN-DECISIONS.md))。定下来后这里补具体命令。
+- **Phase 0 用法**:Node.js LTS + ESM;使用 `tsc` 编译、`tsx` 运行开发/测试代码。
+
+## Phase 0 工具链基线
+
+| 类别 | 选择 |
+|------|------|
+| 运行时 | Node.js LTS |
+| 包管理器 | pnpm |
+| 模块格式 | ESM only |
+| 编译 | TypeScript `tsc` |
+| 开发/测试运行 | `tsx` |
+| 测试 | Vitest |
+| 工具参数校验 | Ajv + JSON Schema Draft-07 |
+| Run ID | `uuid` 生成 UUIDv7 |
+| HTTP | Node 原生 `http` |
+
+Phase 0 的产品级运行时、持久化和部署工具链仍未最终固化，见 [OPEN-DECISIONS](../OPEN-DECISIONS.md)。
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm build
+pnpm test
+```
 
 ## Git(版本控制)
 
@@ -27,6 +50,7 @@ git rebase -i origin/dev                       # squash 本次任务的 commit
 - 你有 Claude Code / Cursor 之类的助手——**用足它,但用对方式**(见 [engineering-with-ai](./engineering-with-ai.md))。
 - 让它读这个仓库的文档后再回答你的问题,准确度高得多。
 
-## 环境(待补)
+## 环境
 
-- Node / Bun 版本、包管理器、IDE 推荐——等全局设计阶段定了工具链,补到这儿。
+- 当前阶段只要求在开发机完成完整测试；代码按 Node 跨平台约束实现。
+- Windows / macOS CI 和正式发布环境在 Phase 0 之后补齐。
