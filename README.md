@@ -62,4 +62,4 @@ AI 协作的瓶颈不是写代码,而是**有效上下文的质与量**与**信�
 
 ## 许可证
 
-待定(见 [Open Decisions](./docs/OPEN-DECISIONS.md)),当前默认 all-rights-reserved。
+以**MIT**许可证开源。
