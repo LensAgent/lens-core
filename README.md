@@ -4,7 +4,7 @@
 
 **lens-core** 是 Lens 产品的**后端核心**（对标 Claude Code / OpenCode 的内核）——跨平台的编程 Agent 引擎。它不只生成代码，而是把**软件系统工程的纪律**（构想 / 设计 / 决策 / 验证 / 追溯 / 复盘）作为软件的一等能力内建，让工程过程**可执行、可验证、可追溯**；人保留驾驭与决策权，AI 负责执行，信息全程透明。
 
-> ⚠️ **Pre-alpha · 全局设计期。** Phase 0 的 Harness、HTTP/SSE adapter 和 Demo CLI 已在个人分支实现并完成自动化验证；全局产品模型、完整事件 envelope、权限和持久化仍在设计与集成中。
+> ⚠️ **Pre-alpha · 全局设计期。** Phase 0 的 Harness、HTTP/SSE adapter 和 Demo CLI 已合入 `dev` 并完成自动化功能验证；发布闭环仍等待输入校验与工具 dispatch 的双人专项 review。全局产品模型、完整事件 envelope、权限和持久化仍在设计中。
 
 ## 我是……（快速入口）
 
@@ -74,7 +74,7 @@ Phase 0 使用精简的 `protocolVersion: "0.1"` 事件 envelope；它与全局�
 项目启动 ✅ → 构想打磨 ✅ → 全局设计 ⏳ → Phase 0 纵切 ✅ → 完整 Agent 能力 ⬜
 ```
 
-Phase 0 代码进入 `dev` 前仍需完成本次分支整合、文档一致性检查和 review；全局事件模型、权限管线、持久化和多 Agent 能力继续按全局设计推进。
+Phase 0 已完成代码整合和功能验证；在双人专项 review 完成前保持 provisional。全局事件模型、权限管线、持久化和多 Agent 能力继续按全局设计推进。
 
 ## 许可证
 
