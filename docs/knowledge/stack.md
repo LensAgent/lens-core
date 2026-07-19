@@ -33,6 +33,7 @@ pnpm typecheck
 pnpm build
 pnpm test
 pnpm demo -- "demo task"
+pnpm --silent demo -- --json "demo task"
 ```
 
 ## Git(版本控制)
