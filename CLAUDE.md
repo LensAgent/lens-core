@@ -20,6 +20,12 @@ Pre-alpha,**设计期**。仓库现有完整文档与流程规范,尚无可运�
 
 5 人,经验参差(含零基础 vibe coder,都有 AI 助手)。分支模型:GitFlow 变体(`main` ← `dev` ← `u/<name>`),见 [branching](./docs/branching.md)。
 
+## Grill 方法论(设计 / 决策审查时启用)
+
+当用户要求"grill / 审查 / 压测"一个计划、设计或决策时:**先读 [docs/grill-with-docs/METHOD.md](./docs/grill-with-docs/METHOD.md) 并严格按它执行**——逐支追问、每问给选项 + 推荐、**永远提供"我定不了"逃生舱**、卡住时走降风险协议(不逼用户决定)、即时沉淀 CONTEXT / ADR / OPEN-DECISIONS。
+
+> Claude Code 版 skill 位于 `.claude/skills/grill-with-docs/`;Codex 版 skill 位于 `.agents/skills/grill-with-docs/`。两者均使用各自工具的项目级 Skill 自动发现机制;通用方法论见本段与 `METHOD.md`。
+
 ## AI 工作时的 grounding 顺序
 
 1. 术语 → [CONTEXT.md](./CONTEXT.md)
