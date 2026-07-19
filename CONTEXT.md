@@ -20,6 +20,10 @@ _Avoid_: server、Agent server(服务边界不等同于循环核心)
 一次从任务输入开始，到终止状态结束的 Lens 执行尝试。
 _Avoid_: request、session(它们可能只描述通信或模型上下文)
 
+**Conversation（对话）**:
+未来面向用户的连续交互容器,可包含多个 Run,但不等同于一次执行。
+_Avoid_: 会话、Session(可能指模型上下文或通信状态)
+
 **Canonical Event**:
 描述 Run 生命周期或中间结果、可以按顺序回放的统一事件记录。
 _Avoid_: log(普通日志不一定属于 Run 的可回放事实)
@@ -46,9 +50,12 @@ _Avoid_: wiki、知识站(强调它是仓库内、版本化的文档库,不是�
 - **透明** 与 **驾驭工程** 一体两面:透明 = 看得见,驾驭 = 管得住。
 - 一次任务中,**Context** 的质量决定 AI 输出质量;**软件层工程** 决定输出是否扎实、可追溯。
 - **Harness** 驱动一个 **Run**;一个 Run 产出有序的 **Canonical Events**;客户端消费这些事件。
+- 一个 **Conversation** 可包含多个 **Run**;一个 **Run** 最多属于一个 Conversation。
+- 不同 Run 默认不共享 **Context**;未来若需要连续上下文,应通过显式 Context 选择定义。
 
 ## Flagged ambiguities
 
 - **「透明 / Transparency」** 有三种候选头条含义(信息流可见 / 执行前请示 / 决策可审计可回滚),另有「驾驭工程」作为上位框架候选,头条未定。详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。
 - **「驾驭工程 / 软件层软件工程」** 当前为方向性定义,精确定义随全局设计细化。
 - **「Harness」与「server」** 曾被混用;本阶段约定 Harness 指模型–工具循环核心,server 指承载它并对外通信的进程边界。
+- **「Conversation」的公开 API 与跨 Run Context 选择方式** 尚未确定;当前只固定其与 Run 的领域关系,详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。

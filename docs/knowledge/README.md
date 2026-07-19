@@ -17,7 +17,7 @@
 | 要 review 别人代码 | [code-review.md](../code-review.md) |
 | 查术语什么意思 | [CONTEXT.md](../../CONTEXT.md) |
 | 查"为什么这么决策" | [adr/](../adr/) + [OPEN-DECISIONS.md](../OPEN-DECISIONS.md) |
-| 想知道 Phase 0 具体要做什么 | [Phase 0 Harness 设计计划](../design/phase-0-harness_v2.md) |
+| 想知道 Phase 0 具体要做什么 | [Phase 0 Harness 设计计划](../design/phase-0-harness_v3.md) |
 | 卡住了 | [engineering-with-ai.md](./engineering-with-ai.md)「卡住时」+ 找 buddy |
 | 想理解方法论全貌 | [参考文档](../reference/以信息为核心的Claude%20code%20AI%20native开发经验_v1.md) |
 
@@ -28,7 +28,7 @@
 | `README.md` | 项目门面:是什么 / 为什么 / 技术栈 | 入项目第一眼 |
 | `CONTEXT.md` | 术语表(领域语言精确定义) | 遇到不认识的词 |
 | `docs/vision.md` | 构想:目标 / 范围 / 场景 / 验收 / 风险 | 想懂产品要做什么 |
-| `docs/design/phase-0-harness_v2.md` | Phase 0 Harness 的完整设计、协议、DoD 和实施拆分 | 开始 Phase 0 前 |
+| `docs/design/phase-0-harness_v3.md` | Phase 0 Harness 的完整设计、协议、DoD 和实施拆分 | 开始 Phase 0 前 |
 | `docs/workflow.md` | 六阶段流程 + 人机分工 + 团队运行规范 | 动手前、不确定流程时 |
 | `docs/branching.md` | GitFlow 变体 + 验证门 + hotfix | 切分支 / 提交时 |
 | `docs/code-review.md` | 两级 review + AI 预审 + 人签字 | review 时 |
