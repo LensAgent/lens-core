@@ -4,9 +4,9 @@
 
 ## 项目身份
 
-`lens-core` 是 Lens 的 TypeScript headless 后端核心，支持 Windows / Linux / macOS。Lens 是独立 Agent harness，不是 Codex、Claude Code 或 OpenCode 的宿主。
+`lens-core` 是 Lens 的 TypeScript headless 后端核心，支持 Windows / Linux / macOS。
 
-Lens 以信息透明为入口、以用户可操作性为主旨；AI 负责执行，人全面掌控。两大支柱是 Transparency 与 Engineering Mastery。前端另立，首版通过本机 HTTP control API 使用核心。
+Lens 是独立 Agent harness，以信息透明为入口、以用户可操作性为主旨；AI 负责执行，人全面掌控。两大支柱是 Transparency 与 Engineering Mastery。前端另立，首版通过本机 HTTP control API 使用核心。
 
 ## 当前状态
 
