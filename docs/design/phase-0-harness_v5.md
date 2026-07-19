@@ -1,8 +1,8 @@
 # Phase 0 · Harness 基础闭环
 
-> 状态：Phase 0 实现已完成，正在与 dev 全局文档整合；仅适用于本阶段
+> 状态：Phase 0 功能已完成并合入 dev；发布闭环待双人专项 review；仅适用于本阶段
 >
-> 本文是 Phase 0 当前的唯一计划与验收源。实现和审阅应以本文的目标、边界、接口、协议、测试和未决事项为准。
+> 本文是 Phase 0 当前的唯一计划与验收源。实现、审阅和收尾应以本文的目标、边界、接口、协议、测试和未决事项为准。
 
 ## 1. 目标
 
@@ -292,6 +292,8 @@ pnpm --silent demo -- --json "task"
 6. **验证与 review**：Harness/HTTP 测试、CLI 进程级集成测试、DoD 对照、AI 预审和真人 review。
 
 ## 10. 验收清单
+
+功能 DoD 已通过自动化验证；最后一项安全关键路径 review 是发布闭环的阻塞门。收尾证据见 [Phase 0 retro](../retro/phase-0-harness_v1.md)。
 
 - [x] fake model 无工具调用可完成 Run；
 - [x] echo 工具成功闭环通过；
