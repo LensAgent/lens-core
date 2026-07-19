@@ -44,7 +44,7 @@ AI 协作的瓶颈不是写代码,而是**有效上下文的质与量**与**信�
 | 类别 | 文档 | 内容 |
 |------|------|------|
 | 产品 | [构想文档](./docs/vision.md) | 目标 / 范围 / 场景 / 验收 / 风险 |
-| 设计 | [Phase 0 Harness 计划](./docs/design/phase-0-harness_v2.md) | Harness 循环、HTTP/SSE 协议、错误恢复、测试 DoD |
+| 设计 | [Phase 0 Harness 计划](./docs/design/phase-0-harness_v3.md) | Harness 循环、HTTP/SSE 协议、错误恢复、测试 DoD |
 | 规范 | [开发工作流](./docs/workflow.md) | 六阶段、人机分工、团队运行 |
 | 规范 | [分支管理](./docs/branching.md) | GitFlow 变体、验证门、hotfix |
 | 规范 | [代码审查](./docs/code-review.md) | 两级 review、AI 预审 + 人签字 |
@@ -59,7 +59,7 @@ AI 协作的瓶颈不是写代码,而是**有效上下文的质与量**与**信�
 项目启动 ✅ → 构想打磨 ⏳ → 全局设计 ⬜ → 分阶段设计 ⬜ → 实现 ⬜
 ```
 
-下一步:先按 [Phase 0 Harness 计划](./docs/design/phase-0-harness_v2.md) 完成设计审阅,再进入工具链与实现任务。
+下一步:先按 [Phase 0 Harness 计划](./docs/design/phase-0-harness_v3.md) 完成设计审阅,再进入工具链与实现任务。
 
 ## 许可证
 

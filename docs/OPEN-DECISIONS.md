@@ -103,3 +103,23 @@ Grilling 期间因为暂时无法自信地敲定而**推迟或临时决定**的�
 **Current placeholder:** Phase 0 使用 Node.js LTS、pnpm、ESM、tsc/tsx、Vitest、Ajv Draft-07 和 UUIDv7；核心保持 runtime-independent。
 **Reversibility:** 一个迭代级至季度级；Phase 0 server adapter 与核心接口分离。
 **Trigger — revisit when:** 需要正式发布、完成 Windows/Linux/macOS CI、加入 Bun adapter，或工具链成为多个前端/服务的共享约束时。
+
+---
+
+## Phase 0 Conversation — Conversation API 的公开形状是什么？
+
+**Status:** deferred
+**Why deferred:** 无法预判 + 经验缺口。当前没有前端连续对话、Conversation 列表或跨 Run 操作的真实需求，提前设计资源、权限和历史接口会把未来产品模型固化得过早。
+**Current placeholder:** Conversation（对话）作为未来用户级容器，可包含多个 Run；一个 Run 最多属于一个 Conversation。Phase 0 完全不暴露 `conversationId`、Conversation endpoint 或 Conversation history，所有 API 保持 run-scoped。
+**Reversibility:** 一个迭代级；新增资源和 endpoint 不要求改变既有 Run API。
+**Trigger — revisit when:** webui、tui 或其他客户端需要“继续某段对话”、展示 Conversation 历史，或需要对多个 Run 做统一操作时。
+
+---
+
+## Phase 0 Conversation — 跨 Run Context 如何显式选择？
+
+**Status:** deferred
+**Why deferred:** 无法预判。尚无真实任务数据说明用户需要自动继承哪些历史、如何截断 Context，或是否需要用户编辑和确认继承范围。
+**Current placeholder:** 不同 Run 默认不共享 transcript 或 Context；未来若需要连续上下文，采用显式 Context 选择或 snapshot，不默认自动继承前序 Run。
+**Reversibility:** 一个迭代级至季度级；Context 选择可以作为 Conversation API 的增量能力加入。
+**Trigger — revisit when:** 真实客户端出现跨 Run 继续工作流的需求，或连续任务测试表明 Run 隔离导致明显重复输入和上下文丢失时。
