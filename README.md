@@ -2,7 +2,7 @@
 
 Lens 是一个以信息透明为入口、以用户可操作性为主旨的独立 Agent harness：AI 负责执行，人全面掌控。
 
-`lens-core` 是 Lens 的 headless 后端核心。它实现 Agent loop、Context、计划、权限、MCP/tool/skill、subagent、压缩、事件和历史；provider 只提供 LLM 调用。前端（webui / tui / gui，含移动端）另立，通过 control API 使用核心能力。
+`lens-core` 是 Lens 的 headless 后端核心。它实现 Agent loop、History/Window/Effective Context、Plan、权限、MCP/tool/function、Skill、subagent、Compression、事件和历史；provider 只提供 LLM 调用。前端（webui / tui / gui，含移动端）另立，通过 control API 使用核心能力。
 
 > **Pre-alpha · 设计期。** 当前仓库以产品、架构和工程规范为主，尚无可运行代码。
 
@@ -14,7 +14,7 @@ Lens 是一个以信息透明为入口、以用户可操作性为主旨的独立
 | 查术语和当前模型 | [CONTEXT.md](./CONTEXT.md) |
 | 查架构 | [架构总览](./docs/architecture.md) · [领域模型](./docs/domain-model.md) |
 | 查控制能力 | [Control API](./docs/control-api.md) · [事件模型](./docs/event-model.md) |
-| 查 Context / 压缩 | [Context 控制](./docs/context-control.md) |
+| 查信息视图 / 压缩 | [History、Window、Effective Context 与 Compression](./docs/context-control.md) |
 | 查权限 / 风险 | [权限模型](./docs/permissions.md) |
 | 查 Plan / subagent | [Plan](./docs/plan.md) · [Subagent](./docs/subagents.md) |
 | 参与开发 | [工作流](./docs/workflow.md) · [分支](./docs/branching.md) · [代码审查](./docs/code-review.md) |
@@ -25,7 +25,7 @@ Lens 是一个以信息透明为入口、以用户可操作性为主旨的独立
 
 ### 透明（Transparency）
 
-Lens 让用户看到有效 Context、压缩、LLM 流、工具调用与返回、权限判断、Plan、subagent、事件和最终影响。原始事实保留，用户修订产生新版本，不覆盖历史。
+Lens 让用户看到 History、Window、每次 LLM 实际收到的 Effective Context、Compression、LLM 流、Call/Result、权限判断、Plan、subagent、事件和最终影响。原始事实保留，Owner revision 产生新版本，不覆盖历史。
 
 ### 驾驭工程（Engineering Mastery）
 
@@ -37,7 +37,7 @@ Lens 把需求、设计、决策、验证、追溯和复盘写进软件层。人
 
 - 首版是通用 Agent 核心，优先验证 Coding 任务。
 - 本地优先、全量开源，许可证为 MIT。
-- 面向个人与 1–5 人、经验混合的小团队。
+- 面向个人与 1–5 人、经验混合的小团队；首版每个运行实例由单一 Owner 控制，多用户共享实例不在首版范围。
 - 后端使用 TypeScript，支持 Windows / Linux / macOS。
 - Node 与 Bun 为首等 runtime；默认包管理器为 pnpm，构建方向为 tsup。
 - 首版通过本机 HTTP control API 交付，不在本仓库内置 UI。
@@ -51,4 +51,4 @@ Lens 把需求、设计、决策、验证、追溯和复盘写进软件层。人
 
 ## 许可证
 
-MIT。详见 [ADR 索引](./docs/adr/README.md)。
+MIT。完整条款见 [LICENSE](./LICENSE)。

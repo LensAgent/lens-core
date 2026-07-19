@@ -25,7 +25,7 @@ Lens 团队保留六阶段，但按任务类型裁剪：
 
 ## 3. Plan 与直接执行
 
-Plan 是可选工作流。有 Plan 时，未批准前不得执行；没有 Plan 时可以按权限策略执行，但必须留下最小追溯。用户修改 Plan、Context、压缩或调用不会自动触发执行。
+Plan 是可选工作流。active Plan 强制绑定 approved revision；没有 active Plan 时可以按权限策略执行，但必须留下最小追溯。Owner 修改 Plan、Window、Compression 或历史 Call/Result 不会自动重放；修改当前 pending Call 则按 owner-direct 规则继续首次执行。
 
 ## 4. 文档落盘
 
@@ -35,9 +35,9 @@ Plan 是可选工作流。有 Plan 时，未批准前不得执行；没有 Plan 
 - 架构和接口 → `docs/architecture.md`、`docs/control-api.md` 等设计文档；
 - 踩坑、模式、复盘 → `docs/knowledge/` 下对应目录。
 
-## 5. Context 管理
+## 5. 信息视图管理
 
-AI 工作前读取有效 Context；修改 Context 时只编辑投影并产生 revision。压缩、调用返回和用户确认必须保留原始事件。不得把临时聊天决定当作已落盘决策。
+AI 工作前使用精确 Effective Context；Owner 只编辑 Window 或上游来源并产生 revision。Compression、Call/Result 和确认必须保留原始事件。不得把临时聊天决定当作已落盘决策。
 
 ## 6. 任务 Definition of Done
 

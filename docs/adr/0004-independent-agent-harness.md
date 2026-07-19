@@ -4,11 +4,11 @@
 
 ## Context
 
-Lens 需要对标 Codex、Claude Code 和 OpenCode，但核心目标不是成为它们的宿主或插件。若将 Agent loop、Context、权限和历史交给外部工具，用户无法获得统一、可修改、可追溯的控制面。
+Lens 需要对标 Codex、Claude Code 和 OpenCode，但核心目标不是成为它们的宿主或插件。若将 Agent loop、信息视图、权限和历史交给外部工具，Owner 无法获得统一、可修改、可追溯的控制面。
 
 ## Decision
 
-`lens-core` 自己实现 Agent loop、Context、Plan、权限、MCP/tool/skill、subagent、压缩、事件和历史。Provider 只负责 LLM 调用、流式输出、能力声明和错误归一化。
+`lens-core` 自己实现 Agent loop、History/Window/Effective Context、Plan、权限、Capability、Skill、subagent、Compression、事件和历史。Provider 只负责 LLM 调用、流式输出、能力声明和错误归一化。
 
 ## Consequences
 

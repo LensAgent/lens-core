@@ -12,10 +12,12 @@ Control API
     ▼
 Lens Runtime
     ├─ Agent loop / Run state machine
-    ├─ Context / compression / revision
+    ├─ History / Window / Effective Context / Compression / revision
     ├─ Plan / approval / retry
     ├─ Permission / risk / review
-    ├─ MCP / tool / skill pending pipeline
+    ├─ MCP / tool / function pending pipeline
+    ├─ Owner-direct execution segments
+    ├─ skill activation / context sources
     ├─ subagent orchestration
     ├─ Provider adapter
     └─ Event store / projections
@@ -28,17 +30,19 @@ Lens Runtime
 | 层 | 职责 | 不负责 |
 |---|---|---|
 | Provider adapter | LLM 请求、流式响应、能力声明、错误归一化 | Agent loop、工具执行、权限、历史 |
-| Agent runtime | Run、Context、Plan、状态迁移、LLM 循环 | UI 渲染、基础模型实现 |
+| Agent runtime | Run、信息视图、Compression、Plan、状态迁移、LLM 循环 | UI 渲染、基础模型实现 |
 | Control plane | Command、Query、事件订阅、认证和错误 | 自行改变领域事实 |
-| Capability pipeline | MCP/tool/skill 调用 pending、风险、审批、执行、返回 | 绕过用户规则 |
+| Capability pipeline | Agent MCP/tool/function Call pending、风险、审批、执行、Result | Owner-direct segment 的执行授权 |
 | Event store | 追加不可变事件、版本、cursor、投影重建 | 覆盖原始事件 |
 | Projection | 面向 API 的当前视图、Thread/Agent 查询 | 作为唯一事实来源 |
 
 ## 3. 事实与投影
 
-每个领域变化先产生 typed event，再由投影更新查询视图。用户修改、重试、审批和删除都通过新事件表达。投影损坏时可以从 SQLite 事件库重建。
+每个领域变化产生 typed event，并在同一 SQLite 事务中更新 aggregate version、command outcome 和核心查询 projection；任一部分失败则整笔回滚。用户修改、重试、审批、Archive 和 Hide 都通过新事件表达。Delete 是显式确认的物理清除流程，不能被描述成普通追加事件。投影损坏时可以从剩余有效事件和删除审计信息重建。
 
-本地存储默认 SQLite 明文，用户可配置系统密钥支持的加密；原始事件默认永久保留。
+本地存储当前只实现 SQLite 明文。架构预留 `StorageEncryptionProvider` capability boundary，但不提供可用加密实现；请求启用加密必须明确返回 `not_implemented`，不得用字段混淆、弱加密或未审查方案冒充整库加密。用户自持密钥、口令/key-file 输入、进程启动解锁、整库覆盖和运行时内存保护是 provisional 目标约束，具体设计见 [OPEN-DECISIONS](./OPEN-DECISIONS.md)。原始事件默认永久保留，除非 Owner 明确确认 Delete。
+
+同一 SQLite 实例只允许一个 lens-core writer backend。进程启动时取得跨平台实例锁并记录 instanceId；第二进程只能发现并连接现有 control API，或明确失败，不得并发写库。stale lock 只有在验证原进程不存在后才能恢复。
 
 ## 4. 运行时边界
 
@@ -49,6 +53,8 @@ Lens Runtime
 
 ## 5. 控制边界
 
-所有外部控制都必须经过领域命令和权限检查。LLM 本身不需要用户审批；LLM 产生的 MCP/tool/function/skill 调用必须经过 pending、风险和审批管线。
+所有外部控制都必须经过领域 command schema、状态、版本与幂等校验。Agent/LLM 产生的 MCP/tool/function Call 必须经过 pending、Access、Risk、Policy 和 approval 管线；Owner 直接发起的 Capability command 进入 post-terminal execution segment、完全绕过 Agent 安全管线，但仍遵守 Delete、replay 等 command 自身的显式确认契约。
 
-control API 默认只监听 loopback。外部绑定必须显式开启，并使用预定义 token 或 RSA 签名认证；明文 HTTP 可以配置，但 UI 与 backend logs 必须输出 warning。Nginx 等反向代理场景支持 Proxy Protocol。
+control API 默认只监听明确的 loopback 地址并免认证，但必须校验 Host、Origin、CORS 和 command Content-Type，拒绝浏览器 simple request 与未允许来源；所有能访问端口的本地进程都被视为完整 Owner，因此该模式不能防御恶意本地进程。外部绑定必须显式开启并认证；TLS 是推荐部署，但用户可以显式启用带持续高风险警告的明文 HTTP。外部认证与传输规则由 Control API 规范约束。
+
+RSA Client 使用 RFC 9421 逐请求 HTTP Message Signature 与 created/expires/nonce 防重放；bearer token 不具备请求级防重放。明文传输不会因请求签名获得响应机密性或完整性。

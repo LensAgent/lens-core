@@ -9,7 +9,7 @@
 | 了解 Lens | [README](../../README.md) · [Vision](../vision.md) |
 | 查术语和关系 | [CONTEXT](../../CONTEXT.md) |
 | 查架构和对象 | [架构总览](../architecture.md) · [领域模型](../domain-model.md) |
-| 查 Agent 控制 | [Agent loop](../agent-loop.md) · [Context](../context-control.md) |
+| 查 Agent 控制 | [Agent loop](../agent-loop.md) · [信息视图与 Compression](../context-control.md) |
 | 查权限 | [权限模型](../permissions.md) |
 | 查 Plan / subagent | [Plan](../plan.md) · [Subagent](../subagents.md) |
 | 查 API 和事件 | [Control API](../control-api.md) · [事件模型](../event-model.md) |
@@ -23,7 +23,7 @@
 ### 产品与领域
 
 - `README.md`：项目入口；
-- `CONTEXT.md`：术语、对象关系和有效规则；
+- `CONTEXT.md`：纯术语与稳定领域关系，不存实现规则或未决事项；
 - `docs/vision.md`：目标、范围、场景和验收。
 
 ### 架构与控制
@@ -31,7 +31,7 @@
 - `docs/architecture.md`：分层边界；
 - `docs/domain-model.md`：Project、Task、Thread、Agent、Run 等对象；
 - `docs/agent-loop.md`：状态机和执行循环；
-- `docs/context-control.md`：Context、revision、压缩和调用修改；
+- `docs/context-control.md`：History、Window、Effective Context、Compression 和 Call/Result revision；
 - `docs/permissions.md`：Access、Risk、approval 和 review；
 - `docs/plan.md`、`docs/subagents.md`：工作流与多 Agent；
 - `docs/control-api.md`、`docs/event-model.md`：headless 接口和历史事实。
@@ -54,7 +54,7 @@ AI 在本仓库工作时按以下顺序查阅：
 4. ADR 与 OPEN-DECISIONS；
 5. 本索引和参考资料。
 
-遇到矛盾，以更近的、更新的 canonical 文档为准，并把矛盾记录到 OPEN-DECISIONS；不得静默覆盖历史事实。
+文档按职责解释：`CONTEXT.md` 决定术语含义，产品/架构/控制文档决定当前行为，accepted ADR 解释仍有效的难逆转选择，OPEN-DECISIONS 只记录未定事项而不提供规则。出现跨职责矛盾时不得按文件距离或 mtime 猜测；停止固化冲突，报告并通过 Grill/决策流程修订 canonical 文档。
 
 ## 知识沉淀
 
