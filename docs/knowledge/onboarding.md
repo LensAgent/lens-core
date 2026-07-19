@@ -5,7 +5,7 @@
 ## Day 1：建立心智模型
 
 1. 读 [README](../../README.md) 和 [Vision](../vision.md)。
-2. 读 [CONTEXT](../../CONTEXT.md)，掌握 Lens、Agent、Thread、Run、Context、revision、Plan 和权限术语。
+2. 读 [CONTEXT](../../CONTEXT.md)，掌握 Lens、Agent、Thread、Run、History、Window、Effective Context、Plan 和权限术语。
 3. 读 [带着判断用 AI](./engineering-with-ai.md)。
 4. 了解 [藏经阁总索引](./README.md) 和 grounding 顺序。
 
@@ -17,7 +17,7 @@
 
 ## 第一个任务
 
-1. 从最新基线创建 `u/<name>` 分支；
+1. 从最新 `origin/dev` 创建 `u/<name>/<task>` 短命任务分支；个人 `u/<name>` 沙盒不直接发 PR；
 2. 选择文档、测试或小修复任务；
 3. 让 AI 先解释现状，再提出修改；
 4. 自己检查 diff、测试和文档链接；

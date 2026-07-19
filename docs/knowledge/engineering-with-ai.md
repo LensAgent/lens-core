@@ -27,7 +27,7 @@
 
 ## 与 Lens 的关系
 
-Lens 的 Context、权限和事件能力让 AI 的执行更透明，但“看见”不等于“理解”。人仍需查看有效 Context、审批原因、payload 和最终影响。
+Lens 的信息视图、权限和事件能力让 AI 的执行更透明，但“看见”不等于“理解”。人仍需查看 Effective Context、审批原因、payload 和最终影响。
 
 ## 卡住时
 

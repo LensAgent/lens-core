@@ -1,40 +1,44 @@
 # CLAUDE.md（Lens 项目）
 
-> 给 Claude Code 等 AI 助手的项目级上下文。内容与 [AGENTS.md](./AGENTS.md) 对齐，修改一处必须同步另一处。
+> 给 Claude Code 等 AI 助手的项目级上下文。完整知识地图见 [藏经阁总索引](./docs/knowledge/README.md)。本文件与 [AGENTS.md](./AGENTS.md) 的项目内容必须同步。
 
 ## 项目身份
 
 `lens-core` 是 Lens 的 TypeScript headless 后端核心，支持 Windows / Linux / macOS。
 
-Lens 是独立 Agent harness，以信息透明为入口、以用户可操作性为主旨；AI 负责执行，人全面掌控。两大支柱是 Transparency 与 Engineering Mastery。前端另立，首版通过本机 HTTP control API 使用核心。
+Lens 的定位是：独立 Agent harness，以信息透明为入口、以用户可操作性为主旨；AI 负责执行，人全面掌控。两大支柱是 Transparency 与 Engineering Mastery。
+
+前端另立。首版通过本机 HTTP control API 提供能力，不在本仓库内置 UI。
 
 ## 当前状态
 
-Pre-alpha、设计期，暂无可运行代码。核心模型、事件、control API、权限和 Agent loop 正在设计。Node / Bun 为首等 runtime，pnpm 为默认包管理器，tsup 为构建方向，测试框架尚未确定。
+Pre-alpha、设计期，仓库暂无可运行代码。核心模型、事件、control API、权限和 Agent loop 正在设计；Node / Bun 为首等 runtime，pnpm 为默认包管理器，tsup 为构建方向，测试框架尚未确定。
 
 ## Grounding 顺序
 
-1. [CONTEXT.md](./CONTEXT.md)
-2. [vision](./docs/vision.md)
-3. [architecture](./docs/architecture.md)、[domain-model](./docs/domain-model.md)、[event-model](./docs/event-model.md)
-4. [context-control](./docs/context-control.md)、[permissions](./docs/permissions.md)、[plan](./docs/plan.md)、[subagents](./docs/subagents.md)
-5. [workflow](./docs/workflow.md)、[branching](./docs/branching.md)、[code-review](./docs/code-review.md)
-6. [adr](./docs/adr/)、[OPEN-DECISIONS](./docs/OPEN-DECISIONS.md)
-7. [藏经阁](./docs/knowledge/README.md)
+1. 术语与领域关系 → [CONTEXT.md](./CONTEXT.md)
+2. 产品目标与边界 → [vision](./docs/vision.md)
+3. 架构与数据模型 → [architecture](./docs/architecture.md)、[domain-model](./docs/domain-model.md)、[event-model](./docs/event-model.md)
+4. 控制语义 → [context-control](./docs/context-control.md)、[permissions](./docs/permissions.md)、[plan](./docs/plan.md)、[subagents](./docs/subagents.md)
+5. 流程规则 → [workflow](./docs/workflow.md)、[branching](./docs/branching.md)、[code-review](./docs/code-review.md)
+6. 决策与未决项 → [adr](./docs/adr/)、[OPEN-DECISIONS](./docs/OPEN-DECISIONS.md)
+7. 学习资料 → [藏经阁](./docs/knowledge/README.md)
 
-## 必须遵守
+## AI 铁律
 
 - AI 执行，人决策；不替人做产品、架构、安全或合并决定。
-- 先读项目文档再行动；不确定时查文件，不凭空回答。
-- 不替成员提交自己无法解释的代码。
+- 先读项目文档再行动；事实不确定时查文件，不凭空补全。
+- 不替零基础成员盲写不可理解的代码，优先解释、示范和验证。
 - 认证、授权、加密、输入校验和密钥处理必须由人逐行审查。
-- 信息不丢失：原始事件不覆盖，修改产生 revision，决策落 ADR，推迟事项落 OPEN-DECISIONS，术语落 CONTEXT。
-- 使用小粒度 Conventional Commit。
+- 原始信息不丢失；修改产生 revision/event，推迟事项进入 OPEN-DECISIONS，决策进入 ADR，术语进入 CONTEXT。
+- 小粒度 Conventional Commit；一个逻辑变更一个 commit。
 
-用户要求 grill、审查或压测计划/设计/决策时，先读 [Grill 方法](./docs/grill-with-docs/METHOD.md)，按方法逐支追问，并提供“我定不了”逃生舱。卡住时走降风险协议。
+## Grill 方法
+
+用户定义的 Skill/MCP 永远优先于项目级来源。用户要求审查、压测或 grill 计划/设计/决策时：如果环境中已有用户级 `grill-with-docs`，只加载用户级版本，不加载项目 `.claude/skills/grill-with-docs/`，但提示用户仓库内存在项目 fallback；只有用户级版本不存在时，才使用项目 Skill 与 [Grill 方法](./docs/grill-with-docs/METHOD.md)。按所加载版本逐支追问；用户无法决定时走降风险协议，并即时沉淀 CONTEXT、ADR 或 OPEN-DECISIONS。
 
 ## 文件规则
 
 - 稳定入口保留原名；并存版本使用 `_v1`、`_v2` 递增，禁用 `final`、`new`、`copy`。
-- 废弃内容进入 `waste/`，并记录迁移原因。
+- 废弃内容迁入 `waste/`，并在 [manifest](./waste/manifest.md) 记录原因，不直接删除。
 - Markdown 数值范围使用 en-dash（`–`），不用半角 `~`。
