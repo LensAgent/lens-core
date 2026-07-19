@@ -12,7 +12,7 @@ Lens 的定位是：独立 Agent harness，以信息透明为入口、以用户�
 
 ## 当前状态
 
-Pre-alpha、设计期，仓库暂无可运行代码。核心模型、事件、control API、权限和 Agent loop 正在设计；Node / Bun 为首等 runtime，pnpm 为默认包管理器，tsup 为构建方向，测试框架尚未确定。
+Pre-alpha、全局设计期。Phase 0 Harness、HTTP/SSE adapter 和 Demo CLI 已在个人分支实现并验证；完整事件模型、权限、持久化和多 Agent 能力仍在设计。Node / Bun 为产品方向上的首等 runtime，pnpm 为默认包管理器，产品级构建和测试基线仍待确定。
 
 ## Grounding 顺序
 

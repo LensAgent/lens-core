@@ -1,30 +1,56 @@
-# 技术栈速成
+# 我们的技术栈速成
 
-这是一张起步地图，不替代官方文档。具体实现命令必须以仓库最终配置为准。
+> 给“会编程但不熟 TS/Git”或“零基础”的成员。不是完整教程，是起步地图 + 我们的用法。
 
-## TypeScript
+## TypeScript（我们的主语言）
 
-重点先掌握：`type`、`interface`、函数类型、泛型、模块、异步和错误处理。Lens 的领域对象和 control API contract 需要稳定类型与运行时校验共同约束。
+JavaScript 的超集，加了静态类型。起步只需懂：类型标注、`interface` / `type`、泛型基础、模块、异步和错误处理；其余边写边让 AI 教。
+
+## Phase 0 工具链基线
+
+| 类别 | 选择 |
+|------|------|
+| 运行时 | Node.js LTS |
+| 包管理器 | pnpm |
+| 模块格式 | ESM only |
+| 编译 | TypeScript `tsc` |
+| 开发/测试运行 | `tsx` |
+| 测试 | Vitest |
+| Phase 0 演示 | `pnpm demo` + Node 内置 CLI API |
+| 工具参数校验 | Ajv + JSON Schema Draft-07 |
+| Run ID | `uuid` 生成 UUIDv7 |
+| HTTP | Express 5 + 原生 response 写入 SSE |
+
+Phase 0 的产品级 runtime、持久化和部署工具链仍未最终固化，见 [OPEN-DECISIONS](../OPEN-DECISIONS.md)。Express 仅属于 HTTP/SSE transport adapter；Harness 核心不依赖 Express。
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm build
+pnpm test
+pnpm demo -- "demo task"
+pnpm --silent demo -- --json "demo task"
+```
 
 ## Node 与 Bun
 
-Node、Bun 是首等 runtime。核心代码应优先使用标准 JavaScript / TypeScript API，并在两个 runtime 上验证文件、进程、网络、SQLite 和取消行为。
+Node、Bun 是产品方向上的首等 runtime。核心代码应优先使用标准 JavaScript / TypeScript API，并在未来验证文件、进程、网络、SQLite 和取消行为的跨 runtime 兼容性。
 
 ## pnpm 与 tsup
 
 - 默认包管理器：pnpm；
-- 构建方向：tsup；
-- 目标产物：ESM、CJS 和 `.d.ts`；
-- 测试框架尚未确定，见 [OPEN-DECISIONS](../OPEN-DECISIONS.md)。
+- Phase 0 使用 `tsc` / `tsx`；
+- 产品级构建方向为 tsup，目标产物为 ESM、CJS 和 `.d.ts`；
+- 产品级测试框架和发布基线仍见 [OPEN-DECISIONS](../OPEN-DECISIONS.md)。
 
-## Git
+## Git（版本控制）
 
-常用流程：
+核心概念：仓库 / 提交（commit）/ 分支（branch）/ 合并（merge）。
 
 ```bash
 git fetch origin
 git switch --create u/<your-name> --track origin/dev
-# 小粒度修改、自测、提交
+# 小粒度修改、自测、AI 预审、真人 review
 git push --set-upstream origin u/<your-name>
 ```
 
@@ -32,4 +58,11 @@ git push --set-upstream origin u/<your-name>
 
 ## AI 助手
 
-AI 是执行器和老师，不是决策者。先加载项目文档，再让它工作；需要改 Context、Plan 或工具记录时，理解 revision 与事件语义。
+- 你有 Claude Code / Cursor 之类的助手，用足它但用对方式，见 [engineering-with-ai](./engineering-with-ai.md)；
+- 让助手先读这个仓库的文档后再回答问题；
+- AI 是执行器和老师，不是决策者。
+
+## 环境
+
+- 当前阶段只要求在开发机完成完整测试，代码按 Node 跨平台约束实现；
+- Windows / macOS CI、Bun 验证和正式发布环境在全局工具链确定后补齐。

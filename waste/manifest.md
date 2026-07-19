@@ -22,6 +22,8 @@
 | `docs/code-review.md` | `waste/docs/code-review.md` | `docs/code-review.md` | 同步 AI 执行、人最终决策原则 |
 | `docs/adr/` | `waste/docs/adr/` | `docs/adr/` | 旧 ADR 归档，新决策重新编号记录 |
 | `docs/knowledge/` | `waste/docs/knowledge/` | `docs/knowledge/` | 知识地图与入门内容按新模型重写 |
+| `docs/adr/0004-phase0-http-sse-transport.md` | `waste/docs/adr/0004-phase0-http-sse-transport.md` | `docs/adr/0007-local-http-control-api.md` | Phase 0 阶段性 HTTP/SSE 决策并入全局 ADR 0007，避免重复决策 |
+| `docs/design/phase-0-harness_v1–v4.md` | `waste/docs/design/phase-0-harness_v1–v4.md` | `docs/design/phase-0-harness_v5.md` | Phase 0 设计历史版本按根 `waste/` 规则归档 |
 
 ## 保留依赖
 
