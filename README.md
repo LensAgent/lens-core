@@ -1,54 +1,81 @@
 # Lens
 
-Lens 是一个以信息透明为入口、以用户可操作性为主旨的独立 Agent harness：AI 负责执行，人全面掌控。
+> **AI + 软件系统工程** —— 把工程纪律写进软件层，人驾驭、AI 执行，全程透明。
 
-`lens-core` 是 Lens 的 headless 后端核心。它实现 Agent loop、Context、计划、权限、MCP/tool/skill、subagent、压缩、事件和历史；provider 只提供 LLM 调用。前端（webui / tui / gui，含移动端）另立，通过 control API 使用核心能力。
+**lens-core** 是 Lens 产品的**后端核心**（对标 Claude Code / OpenCode 的内核）——跨平台的编程 Agent 引擎。它不只生成代码，而是把**软件系统工程的纪律**（构想 / 设计 / 决策 / 验证 / 追溯 / 复盘）作为软件的一等能力内建，让工程过程**可执行、可验证、可追溯**；人保留驾驭与决策权，AI 负责执行，信息全程透明。
 
-> **Pre-alpha · 设计期。** 当前仓库以产品、架构和工程规范为主，尚无可运行代码。
+> ⚠️ **Pre-alpha · 全局设计期。** Phase 0 的 Harness、HTTP/SSE adapter 和 Demo CLI 已在个人分支实现并完成自动化验证；全局产品模型、完整事件 envelope、权限和持久化仍在设计与集成中。
 
-## 快速入口
+## 我是……（快速入口）
 
-| 目的 | 从这里开始 |
-|---|---|
-| 了解产品 | [构想文档](./docs/vision.md) |
-| 查术语和当前模型 | [CONTEXT.md](./CONTEXT.md) |
-| 查架构 | [架构总览](./docs/architecture.md) · [领域模型](./docs/domain-model.md) |
-| 查控制能力 | [Control API](./docs/control-api.md) · [事件模型](./docs/event-model.md) |
-| 查 Context / 压缩 | [Context 控制](./docs/context-control.md) |
-| 查权限 / 风险 | [权限模型](./docs/permissions.md) |
-| 查 Plan / subagent | [Plan](./docs/plan.md) · [Subagent](./docs/subagents.md) |
-| 参与开发 | [工作流](./docs/workflow.md) · [分支](./docs/branching.md) · [代码审查](./docs/code-review.md) |
-| 查学习资料 | [藏经阁总索引](./docs/knowledge/README.md) |
-| 查未决项 | [OPEN-DECISIONS](./docs/OPEN-DECISIONS.md) |
+| 你是 | 从这里开始 |
+|------|----------|
+| 👀 想了解产品是什么 | [构想文档](./docs/vision.md) |
+| 🚀 新人 / 第一次来 | [藏经阁 · onboarding](./docs/knowledge/onboarding.md) |
+| 🤝 想贡献代码 | [开发工作流](./docs/workflow.md) · [代码审查](./docs/code-review.md) · [分支管理](./docs/branching.md) |
+| 🤖 AI 助手 | [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) |
+| 🔍 找资料 / 学习资源 | [藏经阁总索引](./docs/knowledge/README.md) |
 
 ## 两大支柱
 
-### 透明（Transparency）
+**1. 驾驭工程（Engineering Mastery）** —— 人作为工程师驾驭整个软件工程过程；AI 是执行器，在工程纪律之内运作。纪律不靠人脑或外部流程维持，而是**写进软件层**：Agent 产出并维护构想、ADR、DoD、决策日志和追溯链。
 
-Lens 让用户看到有效 Context、压缩、LLM 流、工具调用与返回、权限判断、Plan、subagent、事件和最终影响。原始事实保留，用户修订产生新版本，不覆盖历史。
+**2. 透明（Transparency）** —— 信息生命周期对用户全程可见：AI 用了什么上下文、做了什么决策、为什么。头条维度原型验证后确定，见 [Open Decisions](./docs/OPEN-DECISIONS.md)。
 
-### 驾驭工程（Engineering Mastery）
+> 透明是**看得见**，驾驭工程是**管得住**——两者一体两面，共同对抗 AI 黑盒与失控。
 
-Lens 把需求、设计、决策、验证、追溯和复盘写进软件层。人决定是否执行、如何授权和何时重试；AI 在有效规则内执行。
+## 为什么做 Lens
 
-透明解决“看得见”，驾驭工程解决“管得住”。
+AI 协作的瓶颈不是写代码，而是**有效上下文的质与量**与**信息断层导致的返工**。Claude Code / OpenCode 已暴露工具调用与扩展思考，但既不暴露“喂给模型的上下文”本身，也不把软件工程纪律内建为能力。**Lens 补这两层。**
 
-## 产品边界
+**给谁用**：1–5 人小团队与个人开发者——想用 AI 大幅降本、但不让它接管判断权的人。
 
-- 首版是通用 Agent 核心，优先验证 Coding 任务。
-- 本地优先、全量开源，许可证为 MIT。
-- 面向个人与 1–5 人、经验混合的小团队。
-- 后端使用 TypeScript，支持 Windows / Linux / macOS。
-- Node 与 Bun 为首等 runtime；默认包管理器为 pnpm，构建方向为 tsup。
-- 首版通过本机 HTTP control API 交付，不在本仓库内置 UI。
-- 不训练模型；多 provider 只负责 LLM 调用，执行控制权属于 Lens。
+## 技术栈
 
-## 当前路线
+| | 后端核心 = 本仓库 | 前端（另立） |
+|---|---|---|
+| 语言 | TypeScript | 待定 |
+| 平台 | Windows / Linux / macOS | Windows / Linux / macOS / Android / iOS |
+| 形态 | headless Agent 引擎 | webui / tui / gui |
+| 运行时 / 打包 / 测试 | 产品级方案待全局设计；Phase 0 使用 Node.js LTS、pnpm、ESM、tsc、tsx、Vitest | — |
 
-1. 完成领域模型、事件模型、Control API 和权限边界。
-2. 用一条“多文件 bugfix＋测试＋subagent review”Coding 纵切验证完整控制闭环。
-3. 以专项场景补齐中断、修订、重放、压缩、权限和跨平台边界。
+## 项目文档
+
+| 类别 | 文档 | 内容 |
+|------|------|------|
+| 产品 | [构想文档](./docs/vision.md) | 目标 / 范围 / 场景 / 验收 / 风险 |
+| 设计 | [Phase 0 Harness 计划](./docs/design/phase-0-harness_v5.md) | Harness 循环、HTTP/SSE 协议、错误恢复、Demo CLI 和测试 DoD |
+| 架构 | [架构总览](./docs/architecture.md) · [领域模型](./docs/domain-model.md) | 全局边界与对象关系 |
+| 控制 | [Control API](./docs/control-api.md) · [事件模型](./docs/event-model.md) | 长期 headless 控制与事件方向 |
+| 规范 | [开发工作流](./docs/workflow.md) | 六阶段、人机分工、团队运行 |
+| 规范 | [分支管理](./docs/branching.md) | GitFlow 变体、验证门、hotfix |
+| 规范 | [代码审查](./docs/code-review.md) | 两级 review、AI 预审 + 人签字 |
+| 知识 | [藏经阁](./docs/knowledge/README.md) | 团队知识库总索引 |
+| 知识 | [术语表](./CONTEXT.md) | 领域语言精确定义 |
+| 决策 | [架构决策](./docs/adr/) | ADR 索引 |
+| 决策 | [待决事项](./docs/OPEN-DECISIONS.md) | 推迟的决策 + 重访触发 |
+
+## Phase 0
+
+Phase 0 是一个可运行的最小纵切，用于验证模型–工具循环、错误恢复以及 HTTP 命令/查询 + SSE 事件闭环。它只实现 Run-scoped API，不包含 Conversation、Project、Task、Thread、Agent、审批、SQLite 持久化或远程访问。
+
+运行 Demo：
+
+```bash
+pnpm demo -- "hello lens"
+pnpm --silent demo -- --json "hello lens"
+```
+
+Phase 0 使用精简的 `protocolVersion: "0.1"` 事件 envelope；它与全局事件模型的衔接方式属于后续版本化设计，不在本阶段伪造缺失的领域身份字段。
+
+## 当前阶段
+
+```text
+项目启动 ✅ → 构想打磨 ✅ → 全局设计 ⏳ → Phase 0 纵切 ✅ → 完整 Agent 能力 ⬜
+```
+
+Phase 0 代码进入 `dev` 前仍需完成本次分支整合、文档一致性检查和 review；全局事件模型、权限管线、持久化和多 Agent 能力继续按全局设计推进。
 
 ## 许可证
 
-MIT。详见 [ADR 索引](./docs/adr/README.md)。
+以 **MIT** 许可证开源。
