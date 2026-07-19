@@ -1,8 +1,8 @@
 # Phase 0 · Harness 基础闭环
 
-> 状态：Phase 0 设计已定，仅适用于本阶段
+> 状态：Phase 0 实现已完成，正在与 dev 全局文档整合；仅适用于本阶段
 >
-> 本文是 Phase 0 的唯一计划源。实现前，其他成员应仅凭本文理解目标、边界、接口、协议、测试和未决事项。
+> 本文是 Phase 0 当前的唯一计划与验收源。实现和审阅应以本文的目标、边界、接口、协议、测试和未决事项为准。
 
 ## 1. 目标
 
@@ -64,7 +64,7 @@ Phase 0 验证“循环编排 + 错误恢复 + C-S 事件闭环”，不是完�
 - Demo CLI 一次只创建一个 Run，terminal 后退出，不提供 REPL 或多 Run 导航；
 - `session`、`会话` 不是 Lens 的规范领域词；它们可能指模型上下文或通信状态，不能替代 Conversation。
 
-Phase 0 采用 **HTTP 命令/查询 + SSE server-to-client 事件流**，不采用 WebSocket。客户端不在事件流内发送双向消息；取消通过独立 HTTP 命令完成。transport 决策见 [ADR 0004](../adr/0004-phase0-http-sse-transport.md)。
+Phase 0 采用 **HTTP 命令/查询 + SSE server-to-client 事件流**，不采用 WebSocket。客户端不在事件流内发送双向消息；取消通过独立 HTTP 命令完成。transport 决策见 [ADR 0007](../adr/0007-local-http-control-api.md)。
 
 ```text
 Client
@@ -195,7 +195,7 @@ interface EventStore {
 
 ## 6. HTTP/SSE 协议
 
-所有事件使用统一 JSON envelope：
+所有事件使用 Phase 0 的精简 JSON envelope。它不是全局 Event model 的最终 envelope；全局 `eventId`、`occurredAt`、actor 以及 Project/Task/Thread/Agent 关联字段在后续纵切中补齐，不在本阶段伪造默认值。
 
 ```ts
 interface EventEnvelope {
@@ -214,6 +214,10 @@ interface EventEnvelope {
   payload: unknown;
 }
 ```
+
+## 6.1 Phase 0 与全局 Event model
+
+Phase 0 的 envelope 只保证本阶段 Run-scoped 客户端和 EventStore 的稳定回放。未来接入 Project、Task、Thread、Agent 和 SQLite event log 时，通过版本化迁移或 adapter 映射到全局 envelope；不得把 Phase 0 的缺失字段解释为全局对象已经存在。
 
 SSE 使用标准 `id`、`event`、`data` 字段：
 
@@ -289,25 +293,25 @@ pnpm --silent demo -- --json "task"
 
 ## 10. 验收清单
 
-- [ ] fake model 无工具调用可完成 Run；
-- [ ] echo 工具成功闭环通过；
-- [ ] 未知工具、参数错误和模型 invalid 能反馈并继续；
-- [ ] 工具异常/不可序列化结果形成失败 tool result 并继续；
-- [ ] model unavailable 和内部故障形成唯一 failed terminal；
-- [ ] cancel 形成唯一 cancelled terminal；
-- [ ] Express HTTP endpoint 返回稳定状态和错误 JSON；
-- [ ] 非法 JSON、空 task、64 KiB 超限均有测试；
-- [ ] SSE 能回放、续订、按 seq 排序并在 terminal 后关闭；
-- [ ] history 与 SSE 使用同一 canonical events；
-- [ ] 文档明确 Conversation 是未来概念，Phase 0 API 完全 run-scoped；
-- [ ] SSE 断开不会取消 Run；
-- [ ] `pnpm demo -- "task"` 能展示完整 echo happy path 并以 `0` 退出；
-- [ ] 无 task 时 stdin fallback 只读取一行；
-- [ ] `--json` 输出可逐行解析的 NDJSON，`--verbose` 不污染 stdout；
-- [ ] Ctrl-C 能调用 HTTP cancel，并以 `130` 结束；
-- [ ] CLI 进程级测试覆盖 stdout、stderr、退出码和 Server 生命周期；
-- [ ] `pnpm typecheck`、`pnpm build`、`pnpm test` 全绿；
-- [ ] 当前平台测试通过，未引入平台特定 API；
+- [x] fake model 无工具调用可完成 Run；
+- [x] echo 工具成功闭环通过；
+- [x] 未知工具、参数错误和模型 invalid 能反馈并继续；
+- [x] 工具异常/不可序列化结果形成失败 tool result 并继续；
+- [x] model unavailable 和内部故障形成唯一 failed terminal；
+- [x] cancel 形成唯一 cancelled terminal；
+- [x] Express HTTP endpoint 返回稳定状态和错误 JSON；
+- [x] 非法 JSON、空 task、64 KiB 超限均有测试；
+- [x] SSE 能回放、续订、按 seq 排序并在 terminal 后关闭；
+- [x] history 与 SSE 使用同一 canonical events；
+- [x] 文档明确 Conversation 是未来概念，Phase 0 API 完全 run-scoped；
+- [x] SSE 断开不会取消 Run；
+- [x] `pnpm demo -- "task"` 能展示完整 echo happy path 并以 `0` 退出；
+- [x] 无 task 时 stdin fallback 只读取一行；
+- [x] `--json` 输出可逐行解析的 NDJSON，`--verbose` 不污染 stdout；
+- [x] Ctrl-C 能调用 HTTP cancel，并以 `130` 结束；
+- [x] CLI 进程级测试覆盖 stdout、stderr、退出码和 Server 生命周期；
+- [x] `pnpm typecheck`、`pnpm build`、`pnpm test` 全绿；
+- [x] 当前平台测试通过，未引入平台特定 API；
 - [ ] 输入校验和工具 dispatch 经 AI 预审与两位真人 review。
 
 ## 11. Phase 0 未决事项

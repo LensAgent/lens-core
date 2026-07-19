@@ -5,8 +5,9 @@
 
 ## 怎么用(按你的工具)
 
-- **Claude Code**:本仓库已内置为 skill(`.claude/skills/grill-with-docs/`),直接 `/grill-with-docs`。
-- **其他 AI**:把本文件 + 三个 `-FORMAT.md`(`.claude/skills/grill-with-docs/` 下)贴进 AI 的"自定义指令 / 上下文",然后说:"用这套方法论 grill 我关于 X 的计划"。
+- **Claude Code**:本仓库的 Claude 版 skill 位于 `.claude/skills/grill-with-docs/`,进入仓库后由 Claude Code 自动发现。
+- **Codex**:默认按根 `AGENTS.md` + 本方法论执行；Codex 版 skill 位于 `.agents/skills/grill-with-docs/`,由 Codex 自动发现并按需加载。
+- **其他 AI**:把本文件 + 三个 `-FORMAT.md`(`.agents/skills/grill-with-docs/` 下)贴进 AI 的"自定义指令 / 上下文",然后说:"用这套方法论 grill 我关于 X 的计划"。
 - **无 AI / 和人配合**:把本文件当检查清单,你或队友扮演"烤官",逐条问。
 
 ## 核心行为
@@ -53,4 +54,4 @@
 
 **OPEN-DECISIONS 必填字段**:推迟原因(知识缺口 / 经验缺口 / 无法预判)+ 当前可逆占位方案 + 可逆性(分钟 / 小时 / 迭代 / 季度)+ **重访触发条件**(具体信号,不是"以后")。没触发条件的推迟 = 伪装成决策的遗忘。
 
-> 完整格式规范见 `.claude/skills/grill-with-docs/` 下的 `ADR-FORMAT.md` / `CONTEXT-FORMAT.md` / `OPEN-DECISIONS-FORMAT.md`(纯 Markdown,非 Claude 用户也能读——忽略路径里的 "claude")。
+> 完整格式规范见 `.agents/skills/grill-with-docs/` 下的 `ADR-FORMAT.md` / `CONTEXT-FORMAT.md` / `OPEN-DECISIONS-FORMAT.md`(纯 Markdown,非 Codex 用户也能读)。

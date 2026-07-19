@@ -30,6 +30,7 @@ Phase 0 验证“循环编排 + 错误恢复 + C-S 事件闭环”，不是完�
 - 协作式取消；
 - Express 5 HTTP/SSE adapter；
 - HTTP history、SSE replay/live 和 `Last-Event-ID`；
+- 仅用于人工观察的 Phase 0 Demo CLI；
 - Node.js LTS、pnpm、ESM、TypeScript、Vitest；
 - loopback HTTP server 和真实 ephemeral TCP 集成测试。
 
@@ -43,7 +44,7 @@ Phase 0 验证“循环编排 + 错误恢复 + C-S 事件闭环”，不是完�
 - 最大轮次、重复错误熔断、工具 timeout 或强制终止；
 - EventStore 持久化、重启恢复、retention/eviction；
 - 多 Run 并发和队列；
-- CLI、远程 host、认证、CORS 和正式部署。
+- 远程 host、认证、CORS 和正式部署。
 
 ## 3. 术语与边界
 
@@ -53,7 +54,17 @@ Phase 0 验证“循环编排 + 错误恢复 + C-S 事件闭环”，不是完�
 - **Server**：承载 Harness、ModelPort、ToolRegistry 和 EventStore，并提供 HTTP/SSE 的进程边界；
 - **Client**：通过 HTTP 提交非流式命令/查询，通过 SSE 消费 Server 事件的外部调用方。
 
-Phase 0 采用 **HTTP 命令/查询 + SSE server-to-client 事件流**，不采用 WebSocket。客户端不在事件流内发送双向消息；取消通过独立 HTTP 命令完成。transport 决策见 [ADR 0004](../adr/0004-phase0-http-sse-transport.md)。
+### Phase 0 会话边界
+
+- **Conversation（对话）**是未来用户级的连续交互容器，可包含多个 Run；一个 Run 最多属于一个 Conversation；
+- Phase 0 不实现 Conversation，不暴露 `conversationId`，也不提供 Conversation endpoint；
+- 每次 `POST /runs` 创建一个独立 Run；不同 Run 不共享 transcript 或 Context；
+- Conversation 未来若需要连续 Context，必须通过显式 Context 选择/快照实现，不默认自动继承前序 Run；
+- `GET /runs/{id}/history` 永远只返回一个 Run 的 Canonical Events；未来 Conversation history 使用独立资源和 endpoint；
+- Demo CLI 一次只创建一个 Run，terminal 后退出，不提供 REPL 或多 Run 导航；
+- `session`、`会话` 不是 Lens 的规范领域词；它们可能指模型上下文或通信状态，不能替代 Conversation。
+
+Phase 0 采用 **HTTP 命令/查询 + SSE server-to-client 事件流**，不采用 WebSocket。客户端不在事件流内发送双向消息；取消通过独立 HTTP 命令完成。transport 决策见 [ADR 0007](../../../docs/adr/0007-local-http-control-api.md)。
 
 ```text
 Client
@@ -72,6 +83,8 @@ Harness
   ├── ModelPort
   └── ToolRegistry ─── deterministic tool / fake tools
 ```
+
+Phase 0 Demo CLI 是 Client 的薄封装：它在同一进程启动 loopback Server，再通过真实 HTTP + SSE 访问 Server；CLI 不直接调用 Harness。
 
 边界规则：
 
@@ -223,6 +236,8 @@ Endpoint：
 
 `POST /runs` 只接受非空 `task: string`，请求体 JSON 上限为 `64 KiB`；客户端不能提交 `runId`、工具实现、模型 session 或 provider message array。
 
+`history` 是 Run-scoped 查询：它只读取指定 `runId` 的事件，不聚合其他 Run，也不代表 Conversation history。
+
 所有非成功 HTTP 响应使用：
 
 ```json
@@ -242,15 +257,34 @@ Endpoint：
 - 不加入 CORS、认证、远程 host 或正式部署中间件；
 - 测试通过 `app.listen(0, "127.0.0.1")` 建立真实 TCP 连接，并在测试结束关闭 server。
 
-## 8. 实施拆分
+## 8. Demo CLI
 
-1. **文档与工具链**：本计划 v2、索引、stack、package metadata；文档先独立提交 review。
+Demo CLI 的命令形状：
+
+```bash
+pnpm demo -- [--json] [--verbose] [--help] [task]
+```
+
+- 有 positional task 时直接使用；没有时从 stdin 读取一行 task；只读取一次，不进入 REPL；
+- `--help` 只显示帮助，不启动 Server；未知参数、多余 task 或空 task 写入 stderr 并以 `1` 退出；
+- CLI 启动 `createPhase0Server()`，监听 `127.0.0.1:0`，再通过 HTTP 创建 Run 和通过 SSE 消费事件；
+- 默认输出纯文本时间线，每行包含 `seq`、事件类型和有界核心 payload；`--json` 输出每个 Canonical Event 一行的 NDJSON；
+- `--verbose` 只向 stderr 输出 Server 地址、连接和关闭信息；stdout 保持可重定向/可解析；
+- Demo fake model 固定执行 `echo` happy path：工具参数使用用户 task，工具结果返回后正常完成；
+- 第一次 Ctrl-C 通过 HTTP cancel，继续消费到 `run.cancelled` 后以 `130` 退出；第二次 Ctrl-C 才强制退出；
+- 正常完成退出码为 `0`，Run failed 或 CLI/HTTP 错误退出码为 `1`；
+- 不引入 commander、yargs、SSE client 等额外依赖，使用 Node 内置参数、stdin 和 signal API。
+
+## 9. 实施拆分
+
+1. **文档与工具链**：本计划 v4、索引、stack、package metadata 和 `pnpm demo` script；文档先独立提交 review。
 2. **Contracts 与 fake components**：类型契约、错误码、transcript、fake model、`echo` tool、Ajv 校验。
 3. **Harness 与 EventStore**：Run 状态机、错误反馈、单 active Run、内存历史、协作式 cancel。
 4. **Express adapter**：五个 endpoint、JSON 错误 middleware、SSE replay/live、`Last-Event-ID`。
-5. **验证与 review**：单元测试、真实 TCP HTTP/SSE 集成测试、DoD 对照、AI 预审和真人 review。
+5. **Demo CLI**：CLI 参数、HTTP/SSE client、事件 renderer、signal/cancel、退出码和 demo model。
+6. **验证与 review**：Harness/HTTP 测试、CLI 进程级集成测试、DoD 对照、AI 预审和真人 review。
 
-## 9. 验收清单
+## 10. 验收清单
 
 - [ ] fake model 无工具调用可完成 Run；
 - [ ] echo 工具成功闭环通过；
@@ -262,12 +296,18 @@ Endpoint：
 - [ ] 非法 JSON、空 task、64 KiB 超限均有测试；
 - [ ] SSE 能回放、续订、按 seq 排序并在 terminal 后关闭；
 - [ ] history 与 SSE 使用同一 canonical events；
+- [ ] 文档明确 Conversation 是未来概念，Phase 0 API 完全 run-scoped；
 - [ ] SSE 断开不会取消 Run；
+- [ ] `pnpm demo -- "task"` 能展示完整 echo happy path 并以 `0` 退出；
+- [ ] 无 task 时 stdin fallback 只读取一行；
+- [ ] `--json` 输出可逐行解析的 NDJSON，`--verbose` 不污染 stdout；
+- [ ] Ctrl-C 能调用 HTTP cancel，并以 `130` 结束；
+- [ ] CLI 进程级测试覆盖 stdout、stderr、退出码和 Server 生命周期；
 - [ ] `pnpm typecheck`、`pnpm build`、`pnpm test` 全绿；
 - [ ] 当前平台测试通过，未引入平台特定 API；
 - [ ] 输入校验和工具 dispatch 经 AI 预审与两位真人 review。
 
-## 10. Phase 0 未决事项
+## 11. Phase 0 未决事项
 
 详细记录见 [OPEN-DECISIONS](../OPEN-DECISIONS.md)：
 
@@ -279,5 +319,6 @@ Endpoint：
 - 远程暴露、认证和 CORS；
 - 是否需要双向 transport；
 - 产品级运行时和工具链的最终固化。
+- Conversation API 与跨 Run 的显式 Context 选择/快照机制。
 
 Phase 0 的决定只约束本阶段；触发条件出现后必须重新评估，不得把当前占位方案默认为最终产品架构。
