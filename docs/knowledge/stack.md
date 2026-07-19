@@ -18,6 +18,7 @@
 | 编译 | TypeScript `tsc` |
 | 开发/测试运行 | `tsx` |
 | 测试 | Vitest |
+| Phase 0 演示 | `pnpm demo` + Node 内置 CLI API |
 | 工具参数校验 | Ajv + JSON Schema Draft-07 |
 | Run ID | `uuid` 生成 UUIDv7 |
 | HTTP | Express 5 + 原生 response 写入 SSE |
@@ -31,6 +32,7 @@ pnpm install
 pnpm typecheck
 pnpm build
 pnpm test
+pnpm demo -- "demo task"
 ```
 
 ## Git(版本控制)
