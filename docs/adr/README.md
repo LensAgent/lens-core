@@ -24,4 +24,6 @@ ADR 记录难逆转、存在真实权衡且未来需要解释“为什么”的�
 | [0015](./0015-owner-post-terminal-execution.md) | Owner-direct 执行追加 terminal Run 的 post-terminal segment |
 | [0016](./0016-orthogonal-task-state-axes.md) | Task 的 archiveState 与 completionState 正交 |
 
-旧的 GitFlow、后端前端拆分和 MIT ADR 已迁入 waste，只作为历史理由，不属于 active ADR。当前 canonical 结果分别由 [branching](../branching.md)、[architecture](../architecture.md) / 根 [README](../../README.md) 和根 [LICENSE](../../LICENSE) 直接规定；不会为它们恢复或新建重申 ADR。
+旧的 GitFlow、后端前端拆分和 MIT ADR 已迁入 [waste/docs/adr](../../waste/docs/adr/)，只作为历史理由，不属于 active ADR。当前 canonical 结果分别由 [branching](../branching.md)、[architecture](../architecture.md) / 根 [README](../../README.md) 和根 [LICENSE](../../LICENSE) 直接规定；不会为它们恢复或新建重申 ADR。
+
+Phase 0 的 HTTP/SSE 细节见 [Phase 0 Harness 设计](../design/phase-0-harness_v5.md)，不另建重复 ADR。
