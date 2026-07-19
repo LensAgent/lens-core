@@ -7,19 +7,19 @@
 
 | 工具 | 默认入口 / 存放位置 | 本仓库 |
 |------|--------------|--------|
-| **Codex(OpenAI)** | 根 `AGENTS.md` + `.agents/skills/grill-with-docs/` | ✅ 项目级 Skill 自动发现 |
-| **Claude Code** | `.claude/skills/grill-with-docs/` | ✅ 项目级 Skill 自动发现 |
+| **Codex(OpenAI)** | 用户级 Skill 优先；项目 fallback 为根 `AGENTS.md` + `.agents/skills/grill-with-docs/` | ✅ 条件加载 |
+| **Claude Code** | 用户级 Skill 优先；项目 fallback 为 `.claude/skills/grill-with-docs/` | ✅ 条件加载 |
 | 其他 AI(Cursor / Copilot / 网页 AI) | 无统一自动机制 | 手动贴 METHOD.md |
 
 ## 你用哪个工具?
 
 ### Codex(OpenAI)用户
-Codex 进入仓库时**自动加载根目录 `AGENTS.md`**,并扫描 `.agents/skills/` 下的项目级 Skill。直接对 Codex 说:**"用 grill 方法论审我的 X 计划"**——它会按任务匹配并加载 Codex 版 Skill,同时读取 [METHOD.md](./METHOD.md)。**零安装**。
+Codex 进入仓库时加载根目录 `AGENTS.md`。若环境已有用户级 `grill-with-docs`，只使用用户级版本，并提示项目 fallback 存在；没有用户级版本时，才加载 `.agents/skills/` 下的项目 Skill 与 [METHOD.md](./METHOD.md)。
 > 想跨项目用,把 `AGENTS.md` 里的 Grill 段落并入你的 `~/.codex/AGENTS.md`。
-> 当前 Codex 版 skill 位于 `.agents/skills/grill-with-docs/`,由 Codex 自动发现并按需加载。
+> 当前 Codex 项目 fallback 位于 `.agents/skills/grill-with-docs/`；仅在没有用户级同名 Skill 时按需加载。
 
 ### Claude Code 用户
-本仓库把 Claude 版 grill-with-docs 放在 `.claude/skills/grill-with-docs/`,属于 Claude Code 默认的项目级 Skill 自动发现路径。克隆后即可按需加载;显式调用方式为:
+本仓库把 Claude 版 grill-with-docs 放在 `.claude/skills/grill-with-docs/` 作为 fallback。若环境已有用户级同名 Skill，只使用用户级版本并提示项目 fallback；否则按需加载项目版本。显式调用方式为:
 
 ```
 /grill-with-docs  你的计划或问题

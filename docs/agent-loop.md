@@ -1,6 +1,6 @@
 # Agent Loop 与状态机
 
-## 1. 一次 Run
+## 1. Agent activity 与一次 Run
 
 ```text
 idle
@@ -13,29 +13,73 @@ idle
   → completed / failed
 ```
 
-有 Plan 时，Run 必须从已批准的 Plan 开始；没有 Plan 时，权限策略可以直接允许执行，但仍自动生成最小追溯。
+Agent 有未完成 active Plan iteration 时，Run 必须绑定其当前 approved revision；revision 尚未批准时拒绝启动。Plan 不存在、已完成或显式暂停时，权限策略可以直接允许无 Plan Run，但仍自动生成最小追溯。
+
+Plan 在当前 Run 已绑定后被 pause，不改变该 Run 的 binding 或推进资格；pause 只影响后续新 Run，不隐式 interrupt、suspend 或 unbind 当前尝试。
+
+Agent lifecycle、Agent activity 与 Run lifecycle 分开投影。所有 Agent 的 lifecycle 为 `open | closed`；Agent 的 `idle` 不表示上一个 Run 成功，Run 自己记录 `created`、`running`、`suspended`、`completed`、`failed` 或 `cancelled`。
+
+每个 Agent 同时最多一个非终态 Run，或一个 active post-terminal Owner execution segment，两者互斥。已有 `created`、`running`、`suspended` Run 或 active segment 时拒绝普通新 Run；并发工作通过独立 subagent 完成。
+
+Post-terminal segment 使用独立 `created/running/completed/failed/cancelled` lifecycle，不改变所属 Run 终态。Segment 执行时 Agent activity=running，并阻止 Task completion、Archive 与 Delete；取消沿用 cooperative、grace、受控进程 force 和 external unknown-outcome 规则。
 
 ## 2. 合法迁移
 
-- `idle → running`：用户启动新 Run，或批准后开始执行。
-- `running → waiting_approval`：调用需要用户确认或 review 结果为 `ask`。
-- `running → waiting_input`：需要用户输入、选择或确认下一步。
-- `running → interrupting`：用户发起中断或取消。
-- `running → completed`：Run 正常完成。
-- `running → failed`：不可恢复错误、provider 失败或执行失败。
-- `waiting_approval / waiting_input → running`：用户解决等待原因。
-- `waiting_approval / waiting_input → interrupting`：用户要求中断或取消。
-- `interrupting → idle`：暂停或中断完成，Thread 可继续创建新 Run。
-- `interrupting → cancelled`：取消完成，当前 Run 不再继续。
-- `completed / failed / cancelled → idle`：Thread 接受下一轮用户请求。
+### Agent activity
 
-非法迁移必须拒绝并产生事件。
+- `idle → running`：启动新 Run 或 resume suspended Run；
+- `running → waiting_approval`：创建 `call-approval` 或 `plan-approval` Wait；
+- `running → waiting_input`：创建 `user-input` 或 `compression-recovery` Wait；
+- `running → waiting_subagent`：执行 `subagent-run(mode=wait)`，或在完成边界发现 open 子 Agent 后，等待子级终结通知；
+- `waiting_approval / waiting_input → running`：`waiting-resolve` 解决 active Wait；
+- `waiting_subagent → running`：子级通过 `subagent-answer` 或 `subagent-attempt-status` 通知；
+- `running / waiting_* → interrupting`：Owner 发起 interrupt/cancel，并记录意图与子级传播选择；
+- `interrupting → idle`：活动收束，Run 进入 suspended 或 cancelled；
+- `running → idle`：Run 进入 completed 或 failed。
+
+### Agent lifecycle
+
+- Main Agent 只随 `task-complete` 从 open 关闭，随 `task-reopen` 重新打开；
+- 子 Agent 的 Run/answer 成功完成时从 open 自动关闭；
+- 子 Run failed/cancelled 时只通知父级，Agent 保持 open，等待 retry 或人工 `agent-close`；
+- 对 closed 子 Agent 执行 `run-retry` 时，reopen 与新 Run 创建原子提交。
+
+### Run lifecycle
+
+- `created → running`：Run 开始；
+- `running → suspended`：interrupt 安全收束；
+- `suspended → running`：resume 同一 Run；
+- `running → completed / failed / cancelled`：正常完成、失败或 cancel 收束；
+- `suspended → cancelled`：显式 cancel，或 retry 时以 `superseded_by_retry` 原子取消；
+- terminal Run 不再迁移；Retry 创建具有 causation ref 的新 Run。
+
+非法迁移必须拒绝，并保留受限操作审计记录；不得追加状态迁移领域事件或递增目标 aggregate version。
 
 ## 3. 中断与重试
 
-中断先展示当前 LLM/tool/command，确认后等待活动归零。取消不能绕过正在执行的外部进程收束。
+中断先展示当前 LLM/tool/command，确认后等待活动收束。Interrupt 在安全边界把同一 Run 置为 `suspended`；Resume 从已记录检查点继续，但不会恢复半截调用或自动重放外部副作用。Cancel 先 cooperative cancel；超过可配置 grace period 后强制终止 Lens 控制的子进程树。无法撤回或确认停止的外部服务请求标记 `outcome=unknown`，Run 仍进入 `cancelled`，但不得声称副作用已停止或回滚。
 
-Retry 永远派生新 Run，保留原始 Run、payload、副作用和失败原因。用户必须选择要重试的步骤，查看 payload 与预期副作用，并再次确认；不得自动重放外部副作用。
+父 Run cancel 选择“仅父级”时，事务必须把仍 open 的直属子 Agent 自动 detach，清空其 `currentCustodianRunId`，再提交父 Run cancelled；子 Agent 继续运行并可由后续父 Run adopt。Interrupt 只产生可恢复的 suspended Run，不自动 detach。
+
+Retry 永远派生新 Run，保留原始 Run、payload、副作用和失败原因。若原 Run 为 `suspended`，`run-retry` 在一个事务中先将其置为 `cancelled`（reason=`superseded_by_retry`），再创建新 Run，以维持每个 Agent 最多一个非终态 Run。用户必须选择要重试的步骤，查看 payload 与预期副作用，并再次确认；不得自动重放外部副作用。
+
+Provider 自动重试或 fallback 只允许发生在当前 request attempt 尚未持久化任何输出片段时。首个片段出现后的失败不自动重发；部分响应以 `incomplete` 标记进入 Window，失败边界进入事件流，Run 随后进入 `failed`。未闭合或未通过 schema 校验的 tool-call 片段不可执行。
+
+自动 Compression 只能作为下一次 LLM request 前的安全边界步骤执行；活动 LLM/Call 期间不启动。手动 Compression 是 Agent 静态操作，并以 inputWindowVersion 防止并发边界漂移。
+
+Compression fallback 全部失败且 Effective Context 超限时，Agent 进入 waiting_input 并创建 `compression-recovery` Wait；Owner 解决前不发送 provider request，也不静默丢弃 Window 内容。
+
+预算耗尽时，Agent 在安全边界停止创建新工作，当前 Run 进入 `suspended`（reason=`budget_exhausted`），不创建 Wait，也不在同一 Run 内扩展预算。Owner 修改预算后必须显式 `run-retry` 派生新 Run；不修改则显式 `run-cancel`，不能把预算耗尽静默记为 completed。
+
+Run 尝试进入 `completed` 前必须检查直属子 Agent 与 execution segment：存在 open 子 Agent 或 active segment 时，父 Run 只能等待、取消/关闭子级或显式 detach。Detach 后子级继续运行，并可由同一父 Agent 的后续 Run adopt。
+
+父 Run 在完成边界发现直属子 Agent 仍 open 时，runtime 自动把 Agent activity 转为 `waiting_subagent` 并记录 `reason=child_open`，不自动发送 `subagent-tell`；子级通过 `subagent-answer` 或 `subagent-attempt-status` 通知后父级恢复。这样 parallel 子级可以被纯等待，不必被要求提前收束。
+
+LLM 的 `task-complete` tool 创建 completion intent，不立即改变 Task。Run 成功收束、Task 下全部子 Agent closed、没有其他非终态 Run 且没有 active segment 时，Run completed 与 Main Agent close、task.completed 按同一收束流程提交；Run failed/cancelled 时 intent 失效。
+
+`auto-review` 的 review provider 列表全部失败时，Agent 转入 waiting_approval 并创建 call-approval Wait；review 基础设施故障本身不自动放行或终结 Run。
+
+Task completed 后 Agent 不接受新 Run；必须先通过 typed `task-reopen` 追加生命周期事件，再继续 Thread。
 
 ## 4. 事件优先
 

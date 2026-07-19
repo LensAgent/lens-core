@@ -23,13 +23,13 @@ Node、Bun 是首等 runtime。核心代码应优先使用标准 JavaScript / Ty
 
 ```bash
 git fetch origin
-git switch --create u/<your-name> --track origin/dev
+git switch --create u/<your-name>/<task> --track origin/dev
 # 小粒度修改、自测、提交
-git push --set-upstream origin u/<your-name>
+git push --set-upstream origin u/<your-name>/<task>
 ```
 
 不要把未理解的冲突解决方案直接交给 AI；先让它解释双方意图，再由人选择。
 
 ## AI 助手
 
-AI 是执行器和老师，不是决策者。先加载项目文档，再让它工作；需要改 Context、Plan 或工具记录时，理解 revision 与事件语义。
+AI 是执行器和老师，不是决策者。先加载项目文档，再让它工作；需要改 Window、Plan 或 Call/Result 时，理解 revision 与事件语义。

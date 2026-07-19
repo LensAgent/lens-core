@@ -35,7 +35,7 @@ Pre-alpha、设计期，仓库暂无可运行代码。核心模型、事件、co
 
 ## Grill 方法
 
-用户要求审查、压测或 grill 计划/设计/决策时，先读 [Grill 方法](./docs/grill-with-docs/METHOD.md)，逐支追问；每问提供选项、推荐和“我定不了”逃生舱。用户无法决定时走降风险协议，并即时沉淀 CONTEXT、ADR 或 OPEN-DECISIONS。
+用户定义的 Skill/MCP 永远优先于项目级来源。用户要求审查、压测或 grill 计划/设计/决策时：如果环境中已有用户级 `grill-with-docs`，只加载用户级版本，不加载项目 `.agents/skills/grill-with-docs/`，但提示用户仓库内存在项目 fallback；只有用户级版本不存在时，才使用项目 Skill 与 [Grill 方法](./docs/grill-with-docs/METHOD.md)。按所加载版本逐支追问；用户无法决定时走降风险协议，并即时沉淀 CONTEXT、ADR 或 OPEN-DECISIONS。
 
 ## 文件规则
 
