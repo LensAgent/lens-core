@@ -3,3 +3,4 @@
 - `phase-0-harness_v1.md`：2026-07-19，Phase 0 HTTP 适配层从 Node 原生 `http` 修订为 Express 5，内容保留供历史追溯；现行计划为 `phase-0-harness_v2.md`。
 - `phase-0-harness_v2.md`：2026-07-19，补充 Conversation（对话）与 Run 的领域边界、Run-scoped history 和 Phase 0 的无会话 API 约束；现行计划为 `phase-0-harness_v3.md`。
 - `phase-0-harness_v3.md`：2026-07-19，加入仅用于观察 Phase 0 闭环的 Demo CLI 计划；现行计划为 `phase-0-harness_v4.md`。
+- `phase-0-harness_v4.md`：2026-07-19，补充 pnpm demo 的可复制命令和 NDJSON 管道调用方式；现行计划为 `phase-0-harness_v5.md`。
