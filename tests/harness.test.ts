@@ -186,7 +186,50 @@ describe("Harness", () => {
     expect(events.history("run-invalid")).toContainEqual(
       expect.objectContaining({
         type: "harness.error",
-        payload: expect.objectContaining({ code: "MODEL_RESPONSE_INVALID", recoverable: true }),
+        payload: expect.objectContaining({
+          code: "MODEL_RESPONSE_INVALID",
+          recoverable: true,
+          details: expect.objectContaining({
+            excerpt: JSON.stringify({ kind: "unexpected", data: "bad" }),
+          }),
+        }),
+      }),
+    );
+  });
+
+  it("bounds an invalid model excerpt before feeding it back", async () => {
+    const excerpt = "x".repeat(300);
+    const model = new ScriptedFakeModel([
+      {
+        kind: "invalid",
+        code: "MODEL_RESPONSE_INVALID",
+        reason: "provider returned an invalid response",
+        excerpt,
+      },
+      (transcript) => {
+        expect(lastEntry(transcript)?.role).toBe("harness_feedback");
+        return { kind: "turn", content: "recovered" };
+      },
+    ]);
+    const { harness, events } = createHarness(model);
+
+    const outcome = await execute(
+      harness,
+      events,
+      "run-invalid-excerpt",
+      "recover",
+      new AbortController().signal,
+    );
+
+    expect(outcome).toEqual({ status: "completed" });
+    expect(events.history("run-invalid-excerpt")).toContainEqual(
+      expect.objectContaining({
+        type: "harness.error",
+        payload: expect.objectContaining({
+          details: expect.objectContaining({
+            excerpt: `${"x".repeat(255)}…`,
+          }),
+        }),
       }),
     );
   });
