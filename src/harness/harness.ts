@@ -345,7 +345,7 @@ function normalizeModelResult(value: unknown): ModelResult {
       reason: value.reason,
     };
     if (typeof value.excerpt === "string") {
-      result.excerpt = value.excerpt;
+      result.excerpt = limitText(value.excerpt, 256);
     }
     return result;
   }
