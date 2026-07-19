@@ -90,20 +90,9 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 - 一个 Conversation 可包含多个 Run；一个 Run 最多属于一个 Conversation。
 - 不同 Run 默认不共享 Context；未来若需要连续上下文，应通过显式 Context 选择或 snapshot 定义。
 
-## Current effective rules
-
-1. Context 层级默认从低到高为：`Lens runtime defaults → project rules → Agent config → skill → task context → user explicit revision`。
-2. 只有静态 Agent 才能编辑 Context、压缩、Plan 或调用记录；`waiting_approval` 与 `waiting_input` 也属于静态态。
-3. LLM 调用本身无需审批；长期架构中，LLM 产生的 MCP/tool/function/skill 调用必须进入风险和权限管线。
-4. 修改与重放分离；重放必须展示 payload、副作用并再次确认。
-5. 原始事件默认永久保留；删除必须由用户明确操作。
-6. Phase 0 是不包含 Project/Task/Thread/Agent 的最小纵切，使用 `protocolVersion: "0.1"` 的精简 Run-scoped event envelope；它不伪造全局事件模型尚未具备的身份字段。
-7. Phase 0 不实现 Conversation；每个 Run 独立创建，不自动继承前序 Run 的 transcript 或 Context。
-
 ## Flagged ambiguities
 
 - **“透明 / Transparency”** 有信息流可见、执行前请示、决策可审计可回滚三种头条含义，另有“驾驭工程”作为上位框架候选，详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。
 - **“驾驭工程 / 软件层实现软件工程”** 当前为方向性定义，精确定义随全局设计细化。
 - **“Harness”与“server”** 曾被混用；约定 Harness 指模型–工具循环核心，server 指承载它并对外通信的进程边界。
-- **全局 Event envelope 与 Phase 0 精简 envelope 的迁移方式** 尚未在全局设计阶段固化；Phase 0 当前只保证自身的 `protocolVersion/runId/seq/type/payload` 合约。
 - **Conversation 的公开 API 与跨 Run Context 选择方式** 尚未确定；当前只固定其与 Run 的领域关系，详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。

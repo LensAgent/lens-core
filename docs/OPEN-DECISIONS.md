@@ -2,6 +2,8 @@
 
 Grilling 期间因为暂时无法自信地敲定而**推迟或临时决定**的事项——用户存在知识缺口、经验缺口，或当下无法预判，于是通过降风险而不是强行拍板。这些事项必须保留当前 placeholder、风险、可逆性和重访触发条件。
 
+Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/phase-0-harness_v1.md)；本次收尾不关闭下列架构未决项。
+
 ---
 
 ## 测试框架与跨 runtime 基线
