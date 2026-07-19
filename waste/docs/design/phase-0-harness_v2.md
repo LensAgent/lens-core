@@ -53,16 +53,7 @@ Phase 0 验证“循环编排 + 错误恢复 + C-S 事件闭环”，不是完�
 - **Server**：承载 Harness、ModelPort、ToolRegistry 和 EventStore，并提供 HTTP/SSE 的进程边界；
 - **Client**：通过 HTTP 提交非流式命令/查询，通过 SSE 消费 Server 事件的外部调用方。
 
-### Phase 0 会话边界
-
-- **Conversation（对话）**是未来用户级的连续交互容器，可包含多个 Run；一个 Run 最多属于一个 Conversation；
-- Phase 0 不实现 Conversation，不暴露 `conversationId`，也不提供 Conversation endpoint；
-- 每次 `POST /runs` 创建一个独立 Run；不同 Run 不共享 transcript 或 Context；
-- Conversation 未来若需要连续 Context，必须通过显式 Context 选择/快照实现，不默认自动继承前序 Run；
-- `GET /runs/{id}/history` 永远只返回一个 Run 的 Canonical Events；未来 Conversation history 使用独立资源和 endpoint；
-- `session`、`会话` 不是 Lens 的规范领域词；它们可能指模型上下文或通信状态，不能替代 Conversation。
-
-Phase 0 采用 **HTTP 命令/查询 + SSE server-to-client 事件流**，不采用 WebSocket。客户端不在事件流内发送双向消息；取消通过独立 HTTP 命令完成。transport 决策见 [ADR 0004](../adr/0004-phase0-http-sse-transport.md)。
+Phase 0 采用 **HTTP 命令/查询 + SSE server-to-client 事件流**，不采用 WebSocket。客户端不在事件流内发送双向消息；取消通过独立 HTTP 命令完成。transport 决策见 [ADR 0007](../../../docs/adr/0007-local-http-control-api.md)。
 
 ```text
 Client
@@ -232,8 +223,6 @@ Endpoint：
 
 `POST /runs` 只接受非空 `task: string`，请求体 JSON 上限为 `64 KiB`；客户端不能提交 `runId`、工具实现、模型 session 或 provider message array。
 
-`history` 是 Run-scoped 查询：它只读取指定 `runId` 的事件，不聚合其他 Run，也不代表 Conversation history。
-
 所有非成功 HTTP 响应使用：
 
 ```json
@@ -273,7 +262,6 @@ Endpoint：
 - [ ] 非法 JSON、空 task、64 KiB 超限均有测试；
 - [ ] SSE 能回放、续订、按 seq 排序并在 terminal 后关闭；
 - [ ] history 与 SSE 使用同一 canonical events；
-- [ ] 文档明确 Conversation 是未来概念，Phase 0 API 完全 run-scoped；
 - [ ] SSE 断开不会取消 Run；
 - [ ] `pnpm typecheck`、`pnpm build`、`pnpm test` 全绿；
 - [ ] 当前平台测试通过，未引入平台特定 API；
@@ -291,6 +279,5 @@ Endpoint：
 - 远程暴露、认证和 CORS；
 - 是否需要双向 transport；
 - 产品级运行时和工具链的最终固化。
-- Conversation API 与跨 Run 的显式 Context 选择/快照机制。
 
 Phase 0 的决定只约束本阶段；触发条件出现后必须重新评估，不得把当前占位方案默认为最终产品架构。

@@ -1,40 +1,40 @@
-# CLAUDE.md(Lens 项目)
+# CLAUDE.md（Lens 项目）
 
-> 给 AI 助手的项目级上下文。进入本仓库的会话自动加载。
-> **完整知识地图见 [藏经阁总索引](./docs/knowledge/README.md)**——找任何资料都从那里开始。
-> Codex 用户看 [AGENTS.md](./AGENTS.md)(内容与本文件对齐,改一处同步另一处)。
+> 给 Claude Code 等 AI 助手的项目级上下文。内容与 [AGENTS.md](./AGENTS.md) 对齐，修改一处必须同步另一处。
 
-## 这是什么项目
+## 项目身份
 
-**lens-core**:Lens 产品的**后端核心**(TS,跨平台 Windows / Linux / macOS,headless Agent 引擎)。前端(webui / tui / gui,含移动端)另立。两大支柱:
-- **驾驭工程** —— 把软件系统工程纪律(需求 / 设计 / 决策 / 验证 / 追溯 / 复盘)写进软件层。
-- **透明** —— 信息流对用户全程可见。
+`lens-core` 是 Lens 的 TypeScript headless 后端核心，支持 Windows / Linux / macOS。
 
-本质是 **AI + 软件系统工程**,人驾驭,AI 执行。
+Lens 是独立 Agent harness，以信息透明为入口、以用户可操作性为主旨；AI 负责执行，人全面掌控。两大支柱是 Transparency 与 Engineering Mastery。前端另立，首版通过本机 HTTP control API 使用核心。
 
 ## 当前状态
 
-Pre-alpha,**设计期**。仓库现有完整文档与流程规范,尚无可运行代码。**后端**技术栈已定 TS + 跨平台(Win/Linux/macOS);**前端另立**。后端运行时(Node / Bun)、打包、测试框架待全局设计阶段。
+Pre-alpha、全局设计期。Phase 0 Harness、HTTP/SSE adapter 和 Demo CLI 已在个人分支实现并验证；完整事件模型、权限、持久化和多 Agent 能力仍在设计。Node / Bun 为产品方向上的首等 runtime，pnpm 为默认包管理器，产品级构建和测试基线仍待确定。
 
-## 团队
+## Grounding 顺序
 
-5 人,经验参差(含零基础 vibe coder,都有 AI 助手)。分支模型:GitFlow 变体(`main` ← `dev` ← `u/<name>`),见 [branching](./docs/branching.md)。
+1. [CONTEXT.md](./CONTEXT.md)
+2. [vision](./docs/vision.md)
+3. [architecture](./docs/architecture.md)、[domain-model](./docs/domain-model.md)、[event-model](./docs/event-model.md)
+4. [context-control](./docs/context-control.md)、[permissions](./docs/permissions.md)、[plan](./docs/plan.md)、[subagents](./docs/subagents.md)
+5. [workflow](./docs/workflow.md)、[branching](./docs/branching.md)、[code-review](./docs/code-review.md)
+6. [adr](./docs/adr/)、[OPEN-DECISIONS](./docs/OPEN-DECISIONS.md)
+7. [藏经阁](./docs/knowledge/README.md)
 
-## AI 工作时的 grounding 顺序
+## 必须遵守
 
-1. 术语 → [CONTEXT.md](./CONTEXT.md)
-2. 流程规则 → [workflow](./docs/workflow.md) / [branching](./docs/branching.md) / [code-review](./docs/code-review.md)
-3. 决策 → [adr/](./docs/adr/) ;未决项 → [OPEN-DECISIONS](./docs/OPEN-DECISIONS.md)
-4. 找资料 / 学习资源 → [藏经阁总索引](./docs/knowledge/README.md)
+- AI 执行，人决策；不替人做产品、架构、安全或合并决定。
+- 先读项目文档再行动；不确定时查文件，不凭空回答。
+- 不替成员提交自己无法解释的代码。
+- 认证、授权、加密、输入校验和密钥处理必须由人逐行审查。
+- 信息不丢失：原始事件不覆盖，修改产生 revision，决策落 ADR，推迟事项落 OPEN-DECISIONS，术语落 CONTEXT。
+- 使用小粒度 Conventional Commit。
 
-## 铁律(AI 必须遵守)
+用户要求 grill、审查或压测计划/设计/决策时，先读 [Grill 方法](./docs/grill-with-docs/METHOD.md)，按方法逐支追问，并提供“我定不了”逃生舱。卡住时走降风险协议。
 
-- **AI 执行,人决策** —— 不替人做决定,只提供选项与分析。
-- **不替零基础成员盲写代码** —— 优先教,见 [engineering-with-ai](./docs/knowledge/engineering-with-ai.md)。
-- **安全代码不盲信 AI** —— 认证 / 加密 / 校验类须人逐行审。
-- **小粒度提交** —— 约定式提交(Conventional Commits);一个逻辑变更一个 commit。
-- **信息不丢失** —— 决策落 ADR,推迟落 OPEN-DECISIONS,术语落 CONTEXT。
+## 文件规则
 
-## 沿用全局规则
-
-文件版本命名(`_v1`,禁 `final` / `new` / `copy`)、废弃目录(`waste/`)、Markdown 排版(数值范围用 en-dash,禁半角 `~`)等,见用户全局 `~/.claude/CLAUDE.md`,此处不重复。
+- 稳定入口保留原名；并存版本使用 `_v1`、`_v2` 递增，禁用 `final`、`new`、`copy`。
+- 废弃内容进入 `waste/`，并记录迁移原因。
+- Markdown 数值范围使用 en-dash（`–`），不用半角 `~`。
