@@ -1,25 +1,29 @@
 # Architecture Decision Records
 
-记录 Lens 的架构决策。一份 ADR 回答"**为什么**这么做",而非"系统长什么样"(后者在设计文档里)。
+记录 Lens 的架构决策。一份 ADR 回答“为什么这么做”，而不是“系统长什么样”（后者在设计文档里）。
 
 ## 何时写 ADR
 
-**同时满足三条件**才写,缺一不写:
+同时满足三条件才写，缺一不写：
 
-1. **难逆转** —— 改主意的成本有实际意义。
-2. **缺上下文会让人困惑** —— 未来读者会想"为什么这么做?"
-3. **真实权衡** —— 确实有其他选项,且为了具体理由选了当前这个。
-
-> 多数决定不值得 ADR(变量命名、文件组织、默认值都是双向门,直接做)。
+1. **难逆转** —— 改主意的成本有实际意义；
+2. **缺上下文会让人困惑** —— 未来读者会想“为什么这么做？”；
+3. **真实权衡** —— 确实有其他选项，且为了具体理由选了当前这个。
 
 ## 格式
 
-`NNNN-kebab-slug.md`,NNNN 从 0001 递增。正文可短到一段:背景 + 决策 + 为什么。可选加 Status / Considered Options / Consequences。
+`NNNN-kebab-slug.md`，NNNN 从 0001 递增。正文至少包含 Status、Context、Decision、Consequences 和 Revisit triggers。
 
-## 索引
+## 当前索引
 
-- [0001 · 采用 GitFlow 变体(而非 trunk-based)](./0001-gitflow-variant.md) — 5 人团队选定分支策略,以四目标权衡否决 trunk-based。
-- [0002 · lens-core 是后端核心,前端另立](./0002-backend-core-split.md) — 后端 / 前端拆分;后端 headless 引擎,前端多形态消费透明信息。
-- [0004 · Phase 0 采用 HTTP + SSE 作为 C-S transport](./0004-phase0-http-sse-transport.md) — Phase 0 用 HTTP 承载命令/查询,SSE 承载 server-to-client 事件流,不引入 WebSocket 双工复杂度。
+| ADR | 决定 |
+|---|---|
+| [0004](./0004-independent-agent-harness.md) | Lens 自己实现 Agent harness，provider 只负责 LLM |
+| [0005](./0005-event-log-and-projections.md) | 追加事件＋SQLite 投影作为长期历史底座 |
+| [0006](./0006-user-control-model.md) | 以用户可操作性为控制模型，revision 不覆盖原始事实 |
+| [0007](./0007-local-http-control-api.md) | 首版采用本机 HTTP＋SSE control API；Phase 0 以其最小 Run-scoped 子集验证闭环 |
+| [0008](./0008-independent-subagents.md) | subagent 是独立 Agent 实例 |
 
-候选(待写):产品级运行时选型、模型接入层架构、工程产物(ADR / DoD / 追溯链)在数据模型里的一等地位等。
+旧的 GitFlow、后端前端拆分和 MIT 决策已经迁入 [waste/docs/adr](../../waste/docs/adr/)，本轮 canonical 文档继续沿用其有效结果。
+
+Phase 0 的 HTTP/SSE 细节见 [Phase 0 Harness 设计](../design/phase-0-harness_v5.md)，不另建重复 ADR。

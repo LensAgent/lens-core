@@ -5,30 +5,30 @@
 
 ## 各工具怎么自动获得这套方法论(克隆仓库即生效)
 
-| 工具 | 自动加载的文件 | 本仓库 |
+| 工具 | 默认入口 / 存放位置 | 本仓库 |
 |------|--------------|--------|
-| **Codex(OpenAI)** | 仓库根 `AGENTS.md` | ✅ 已含 grill 指针 |
-| **Claude Code** | `.claude/skills/grill-with-docs/` | ✅ 已含 skill |
+| **Codex(OpenAI)** | 根 `AGENTS.md` + `.agents/skills/grill-with-docs/` | ✅ 项目级 Skill 自动发现 |
+| **Claude Code** | `.claude/skills/grill-with-docs/` | ✅ 项目级 Skill 自动发现 |
 | 其他 AI(Cursor / Copilot / 网页 AI) | 无统一自动机制 | 手动贴 METHOD.md |
 
 ## 你用哪个工具?
 
 ### Codex(OpenAI)用户
-Codex 进入仓库时**自动加载根目录 `AGENTS.md`**,里面已指向本方法论。直接对 Codex 说:**"用 grill 方法论审我的 X 计划"**——它会读 [METHOD.md](./METHOD.md) 并按它执行。**零安装**。
+Codex 进入仓库时**自动加载根目录 `AGENTS.md`**,并扫描 `.agents/skills/` 下的项目级 Skill。直接对 Codex 说:**"用 grill 方法论审我的 X 计划"**——它会按任务匹配并加载 Codex 版 Skill,同时读取 [METHOD.md](./METHOD.md)。**零安装**。
 > 想跨项目用,把 `AGENTS.md` 里的 Grill 段落并入你的 `~/.codex/AGENTS.md`。
+> 当前 Codex 版 skill 位于 `.agents/skills/grill-with-docs/`,由 Codex 自动发现并按需加载。
 
 ### Claude Code 用户
-本仓库已把 grill-with-docs 内置为**项目 skill**(`.claude/skills/grill-with-docs/`)。克隆仓库后 Claude Code 自动加载,直接:
+本仓库把 Claude 版 grill-with-docs 放在 `.claude/skills/grill-with-docs/`,属于 Claude Code 默认的项目级 Skill 自动发现路径。克隆后即可按需加载;显式调用方式为:
 
 ```
 /grill-with-docs  你的计划或问题
 ```
 
-想跨项目用,把 `.claude/skills/grill-with-docs/` 复制到你的 `~/.claude/skills/`。
-> 若你个人已装过同名 skill,项目内这份会在本仓库内生效(可共存)。
+想跨项目用,把 `.claude/skills/grill-with-docs/` 复制到你的 `~/.claude/skills/grill-with-docs/`。
 
 ### 其他 AI(Cursor / Copilot / 网页 ChatGPT 等)
-读 [METHOD.md](./METHOD.md),把它(连同 `.claude/skills/grill-with-docs/` 下的三个 `-FORMAT.md`)贴进你 AI 的"自定义指令 / 上下文",然后说:**"用这套方法论 grill 我关于 X 的计划"**。
+读 [METHOD.md](./METHOD.md),把它(连同 `.agents/skills/grill-with-docs/` 下的三个 `-FORMAT.md`)贴进你 AI 的"自定义指令 / 上下文",然后说:**"用这套方法论 grill 我关于 X 的计划"**。
 
 ### 无 AI / 和人配合
 把 [METHOD.md](./METHOD.md) 当检查清单,你或一位队友扮演"烤官",逐条问下去。
@@ -51,4 +51,4 @@ Codex 进入仓库时**自动加载根目录 `AGENTS.md`**,里面已指向本方
 bash scripts/pack-grill-with-docs.sh    # 生成 dist/grill-with-docs.zip
 ```
 
-把 zip 发给成员,解压后按里面 README 用(Claude 用户装 skill,Codex 用 AGENTS.md,其他读 method-docs)。
+把 zip 发给成员,解压后按里面 README 用(Claude 用户装 Claude 版 skill,Codex 用户按需使用 Codex 版 skill 与 AGENTS.md,其他读 method-docs)。
