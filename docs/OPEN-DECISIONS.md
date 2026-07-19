@@ -1,27 +1,43 @@
 # Open Decisions
 
-Grilling 期间因为暂时无法自信地敲定而**推迟或临时决定**的事项——用户存在知识缺口、经验缺口,或当下无法预判,于是**降风险**而非强行拍板。这些都是 *open* 的:总有一天需要真答案。
+这里记录尚未足够确定、但已经通过降风险协议安全推迟的事项。每项都必须有当前 placeholder、风险、可逆性和重访触发条件。
 
-这份文件是让"推迟"变安全的闹钟。没有它,"以后再说"会悄悄变成"从没决定,而现在已固化进设计"。
+## 测试框架
 
----
+**Status:** open
 
-## 透明性的「头条含义」 — 我们的「向用户透明」到底要让用户多看到什么？
+**Current placeholder:** 核心测试通过 adapter 隔离具体 runner；Node 与 Bun 都必须可验证。工具链文档暂不承诺 Vitest、Node test runner 或 Bun test。
 
-**Status:** provisional
-**Why deferred:** 经验缺口 + 无法预判。Claude Code / opencode 已暴露工具调用与扩展思考,三种候选角度(信息流可见 / 执行前请示 / 决策可审计可回滚)的相对价值,需要原型后用真实编程任务验证才能判断哪个对用户"最痛"。现在选等于盲猜。
-**Current placeholder:** 把「透明」作为**多层原则**写入 README 与架构,不锁定单一头条特性。领先假设 = **信息流可见**(最贴合参考文档「以信息为核心」的中心论点,且竞品覆盖最弱、最可防御)。架构上预留三条透明维度的接入点(input 可见 / pre-action 请示 / post-action 审计),启动阶段不做任何一条的深度实现。
-**Reversibility:** 一个迭代级。README 文字、架构接入点都廉价可改;只要还没在某个头条特性上投入大量实现成本,切换领先假设的成本极低。
-**Trigger — revisit when:** 出现金牌信号之一 ——(1)完成 walking skeleton 后,用 ≥3 个真实编程任务跑一遍,观察哪种透明维度引发用户最强的"啊原来 AI 是这么想的"反应;(2)收到第一个外部试用者反馈;(3)需要写对外宣传文案 / 落地页时,必须钉死一个头条卖点。**注**:「驾驭工程 / 软件层软件工程」作为**上位框架候选**,与三个透明维度并列评估(见 [CONTEXT.md](../CONTEXT.md))——它可能是比单一透明维度更锐利的头条。
+**Why deferred:** 当前没有运行时代码，测试组织方式会受模块边界和存储实现影响。
 
----
+**Revisit when:** 第一个 vertical slice 建立测试目录和 CI 时，比较 Vitest、Node 内置 test runner 与 Bun test 的跨 runtime 行为。
 
-## 项目姿态 — Lens 是全量开源、open core 还是私有内部?
+## HTTP route 形态
+
+**Status:** open
+
+**Current placeholder:** service 层固定 typed Command/Query/event contract，HTTP adapter 保持可替换；首版使用 HTTP＋SSE，不在领域模型中绑定 REST 资源路由或单一 `/commands` 路径。
+
+**Why deferred:** 两种路由形态都能承载控制能力，过早锁定会把前端接入偏好写进核心。
+
+**Revisit when:** OpenAPI 3.1 初稿和第一个前端 consumer 出现后，用实际查询、修订和事件订阅复杂度评估。
+
+## RSA 外部认证的防重放机制
+
+**Status:** open
+
+**Current placeholder:** 外部绑定必须认证，不允许匿名；认证可以使用预定义 token 或 RSA。默认 loopback，外部绑定显式开启。明文 HTTP 若配置必须在 UI 与 backend logs 警告。
+
+**Why deferred:** 逐请求签名（timestamp/nonce）与 SSH 式短期会话各有复杂度；需要结合代理部署、客户端数量和密钥管理验证。
+
+**Risk:** 不能允许可重放的控制请求，尤其是中断、修改配置和 call replay。
+
+**Revisit when:** 外部绑定进入实现前完成安全 spike；在选定机制前不得开放匿名或无重放防护的外部控制。
+
+## WebSocket adapter
 
 **Status:** deferred
-**Why deferred:** 无法预判 + 经验缺口。是否商业化、是否接受外部贡献,当前没有足够信息判断;三种姿态(全量开源 / open core / 私有内部)对 README 口吻、PR 文化和仓库公开策略的影响是结构性的,但**在零代码、零外部用户的启动阶段,这是纯粹的双向门**——改主意成本几乎为零。
-**Current placeholder:** 整个 Lens 产品采用 MIT 开源协议,但这不等同于已经决定公开方式、外部贡献政策或商业模式;README / PR 文化 / CONTRIBUTING / issue 模板继续保持中性,待项目姿态明确后再定。
-**Reversibility:** 小时级到一个迭代(改 README 口吻、补 CONTRIBUTING / issue 模板、调整仓库公开策略)。
-**Trigger — revisit when:** 出现金牌信号之一 ——(1)是否商业化的意图明确;(2)准备首次对外公开(发 GitHub、写落地页、邀外部试用);(3)接受第一个外部贡献者前必须定项目姿态和贡献政策。
 
----
+**Current placeholder:** 首版使用 HTTP Command/Query＋SSE；未来 WebSocket 复用相同 event、cursor 和 command contract。
+
+**Revisit when:** 首个前端需要双向长连接，或 SSE 无法满足交互和连接成本要求。
