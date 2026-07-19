@@ -1,36 +1,33 @@
-# 新人引导 · 从 Day 1 到第一个合入的 PR
+# 新人引导 · 从 Day 1 到第一个合入
 
-> 针对"零基础但会 vibe coding"的成员设计。
-> 目标:不追求你立刻懂所有底层,但追求**你能独立提交一个被 review 通过的小改动,并且看得懂自己提交的每一行**。
+目标不是马上掌握所有底层，而是能独立完成一个小任务，并理解自己提交的每一处变更。
 
-## Day 1:环境 + 心态
+## Day 1：建立心智模型
 
-1. 读 [带着判断用 AI 写代码](./engineering-with-ai.md)——先建立"AI 写、我判断"的心智,别急着写代码。
-2. 装好 AI 助手(Claude Code / Cursor 等)。
-3. 克隆仓库,装依赖(见 [stack](./stack.md))。
-4. 读 [README](../../README.md)(项目是什么)+ [CONTEXT](../../CONTEXT.md)(术语)。
+1. 读 [README](../../README.md) 和 [Vision](../vision.md)。
+2. 读 [CONTEXT](../../CONTEXT.md)，掌握 Lens、Agent、Thread、Run、Context、revision、Plan 和权限术语。
+3. 读 [带着判断用 AI](./engineering-with-ai.md)。
+4. 了解 [藏经阁总索引](./README.md) 和 grounding 顺序。
 
-## Day 2–3:读懂流程
+## Day 2–3：读流程
 
-5. 读 [workflow](../workflow.md)(六阶段 + 人机分工)、[分支管理](../branching.md)(你的 `u/<name>` 分支)、[代码审查](../code-review.md)。
-6. 让 AI 助手解释任何看不懂的地方——**让它教你,别只让它替你写**。
+1. 读 [工作流](../workflow.md)、[分支](../branching.md) 和 [代码审查](../code-review.md)。
+2. 了解 [架构总览](../architecture.md) 和 [Control API](../control-api.md)。
+3. 找一位 buddy，先用自己的话解释一次 Agent loop 和权限管线。
 
-## Day 4+:第一个小任务
+## 第一个任务
 
-7. 找一位 buddy(经验丰富的成员)配对。
-8. 从 `good-first-issue` 或一个文档 / 小修复任务起步。
-9. 在你的 `u/<name>` 分支上做:
-   - 先让 AI 解释这段代码现在在干什么(读懂,别盲改)
-   - 改完自己用大白话复述一遍"我改了什么、为什么"
-   - 自测
-   - 提 PR → AI 预审 → 1 人签字
-10. 合入后,在 `docs/gotchas/` 写一条:这次学到了什么。
+1. 从最新基线创建 `u/<name>` 分支；
+2. 选择文档、测试或小修复任务；
+3. 让 AI 先解释现状，再提出修改；
+4. 自己检查 diff、测试和文档链接；
+5. 提交 AI 预审和真人 review；
+6. 合入后记录一条可复用经验或踩坑。
 
-## 底线(不该做的事)
+## 底线
 
-- ❌ 提交自己看不懂的代码(哪怕 AI 写的、哪怕能跑)
-- ❌ 把 AI 的输出直接 paste 进 PR 不读
-- ❌ 跳过 review 自合
-- ❌ 安全相关代码不经第二人审查
-
-> 卡住不丢人,闷头瞎搞才丢人。**不懂就问 buddy 或 AI 助手。**
+- 不提交看不懂的内容；
+- 不把 AI 输出直接贴进 PR；
+- 不跳过 review 或自己批准；
+- 安全内容必须双人审查；
+- 不用未记录的临时决定替代 ADR 或 OPEN-DECISIONS。

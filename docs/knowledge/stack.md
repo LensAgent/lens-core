@@ -1,32 +1,35 @@
-# 我们的技术栈速成
+# 技术栈速成
 
-> 给"会编程但不熟 TS/Git"或"零基础"的成员。不是完整教程,是**起步地图 + 我们的用法**。深入内容让 AI 助手按场景教你。
+这是一张起步地图，不替代官方文档。具体实现命令必须以仓库最终配置为准。
 
-## TypeScript(我们的主语言)
+## TypeScript
 
-- JavaScript 的超集,加了**静态类型**。类型帮你(和 AI)在运行前发现错误。
-- 起步只需懂:`类型标注`、`interface` / `type`、`泛型<T>`基础。其余边写边让 AI 教。
-- **我们的用法**:运行时(Node / Bun)、打包、测试框架待全局设计阶段定(见 [OPEN-DECISIONS](../OPEN-DECISIONS.md))。定下来后这里补具体命令。
+重点先掌握：`type`、`interface`、函数类型、泛型、模块、异步和错误处理。Lens 的领域对象和 control API contract 需要稳定类型与运行时校验共同约束。
 
-## Git(版本控制)
+## Node 与 Bun
 
-核心概念:**仓库 / 提交(commit)/ 分支(branch)/ 合并(merge)**。其余(暂存区、rebase、解冲突)让 AI 按场景教你。
+Node、Bun 是首等 runtime。核心代码应优先使用标准 JavaScript / TypeScript API，并在两个 runtime 上验证文件、进程、网络、SQLite 和取消行为。
 
-**我们的分支用法**(详见 [branching](../branching.md)):
+## pnpm 与 tsup
+
+- 默认包管理器：pnpm；
+- 构建方向：tsup；
+- 目标产物：ESM、CJS 和 `.d.ts`；
+- 测试框架尚未确定，见 [OPEN-DECISIONS](../OPEN-DECISIONS.md)。
+
+## Git
+
+常用流程：
 
 ```bash
-git checkout u/<your-name>                  # 你的个人工作台
-git fetch origin && git rebase origin/dev     # 开工前拉最新 dev
-# ... 做小任务、自测 ...
-git rebase -i origin/dev                       # squash 本次任务的 commit
-# 提 PR: u/<your-name> → dev
+git fetch origin
+git switch --create u/<your-name> --track origin/dev
+# 小粒度修改、自测、提交
+git push --set-upstream origin u/<your-name>
 ```
+
+不要把未理解的冲突解决方案直接交给 AI；先让它解释双方意图，再由人选择。
 
 ## AI 助手
 
-- 你有 Claude Code / Cursor 之类的助手——**用足它,但用对方式**(见 [engineering-with-ai](./engineering-with-ai.md))。
-- 让它读这个仓库的文档后再回答你的问题,准确度高得多。
-
-## 环境(待补)
-
-- Node / Bun 版本、包管理器、IDE 推荐——等全局设计阶段定了工具链,补到这儿。
+AI 是执行器和老师，不是决策者。先加载项目文档，再让它工作；需要改 Context、Plan 或工具记录时，理解 revision 与事件语义。
