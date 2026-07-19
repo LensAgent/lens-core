@@ -15,6 +15,7 @@
 | 查术语什么意思 | [CONTEXT.md](../../CONTEXT.md) |
 | 查“为什么这么决策” | [adr/](../adr/) + [OPEN-DECISIONS.md](../OPEN-DECISIONS.md) |
 | 想知道 Phase 0 具体要做什么 | [Phase 0 Harness 设计计划](../design/phase-0-harness_v5.md) |
+| 想查看 Phase 0 收尾证据 | [Phase 0 retro](../retro/phase-0-harness_v1.md) |
 | 想理解全局架构 | [architecture](../architecture.md) · [domain-model](../domain-model.md) |
 | 想理解控制和事件 | [control-api](../control-api.md) · [event-model](../event-model.md) |
 | 卡住了 | [engineering-with-ai.md](./engineering-with-ai.md)“卡住时”+ 找 buddy |
@@ -26,7 +27,8 @@
 | `README.md` | 项目门面：是什么 / 为什么 / 技术栈 | 入项目第一眼 |
 | `CONTEXT.md` | 术语表（领域语言精确定义） | 遇到不认识的词 |
 | `docs/vision.md` | 构想：目标 / 范围 / 场景 / 验收 / 风险 | 想懂产品要做什么 |
-| `docs/design/phase-0-harness_v5.md` | Phase 0 Harness、HTTP/SSE、Demo CLI 的完整设计、协议、DoD 和实施拆分 | 开始 Phase 0 前 |
+| `docs/design/phase-0-harness_v5.md` | Phase 0 Harness、HTTP/SSE、Demo CLI 的完整设计、协议、DoD 和实施拆分 | 实现、收尾和 review 时 |
+| `docs/retro/phase-0-harness_v1.md` | Phase 0 验证证据、边界和发布 review gate | 合入 dev 后收尾时 |
 | `docs/architecture.md` | 分层边界、事实与投影、运行时和控制边界 | 设计全局模块时 |
 | `docs/domain-model.md` | Project、Task、Thread、Agent、Run 等对象 | 讨论领域对象时 |
 | `docs/agent-loop.md` | Agent loop 状态机、中断和重试 | 讨论运行行为时 |
