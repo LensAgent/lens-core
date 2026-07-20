@@ -32,17 +32,17 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
-## RSA 外部认证的防重放机制
+## Bearer token 防重放与外部认证策略
 
 **Status:** open
 
-**Current placeholder:** 外部绑定必须认证，不允许匿名；认证可以使用预定义 token 或 RSA。默认 loopback，外部绑定显式开启。明文 HTTP 若配置必须在 UI 与 backend logs 警告。
+**Current placeholder:** 外部绑定必须认证，不允许匿名。RSA Client 认证已由 [ADR-0010](./adr/0010-rsa-request-signing.md) 决定（RFC 9421 + `rsa-pss-sha512` + per-request nonce + 重启隔离），本条只覆盖剩余的 bearer token（预定义 token）路径与外部绑定的整体认证策略选择（何时用 bearer、何时用 RSA、二者能否共存）。默认 loopback，外部绑定显式开启；明文 HTTP 若配置必须在 UI 与 backend logs 警告。
 
-**Why deferred:** 逐请求签名（timestamp/nonce）与 SSH 式短期会话各有复杂度，需要结合代理部署、客户端数量和密钥管理验证。
+**Why deferred:** bearer token 的防重放（绑定 clientId、TTL、旋转、重放窗口）与 SSH 式短期会话各有复杂度，需结合代理部署、客户端数量和密钥管理验证；RSA 与 bearer 是否共存、何时切换也待外部绑定形态明确。
 
 **Risk:** 不能允许可重放的控制请求，尤其是中断、修改配置和 call replay。
 
-**Revisit when:** 外部绑定进入实现前完成安全 spike；在选定机制前不得开放匿名或无重放防护的外部控制。
+**Revisit when:** 外部绑定进入实现前完成安全 spike；在选定 bearer 机制前不得开放匿名或无重放防护的外部控制。RSA 路径实现时按 ADR-0010 + [permissions](./permissions.md) + [control-api §5](./control-api.md) 强制双人逐行审。
 
 ---
 
@@ -206,7 +206,7 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 **Why deferred:** 全局事件模型要求 `eventId`、`occurredAt`、actor、Project/Task/Thread/Agent 关联和 schema version；Phase 0 尚未实现这些领域对象，补默认值会制造虚假身份。
 
-**Current placeholder:** Phase 0 保持 `protocolVersion: "0.1"`、`runId`、`seq`、`type`、`payload` 的精简 Run-scoped envelope；不伪造全局身份字段。未来通过版本化迁移接入全局事件模型。
+**Current placeholder:** Phase 0 保持 `protocolVersion: "0.1"`、`runId`、`seq`、`type`、`payload` 的精简 Run-scoped envelope；不伪造全局身份字段。Run 的 status snapshot（RunSnapshot）在 Phase 0 是 side-channel 投影（由 RunManager 在 promise resolve/reject 时赋值），不从事件流派生、不可从事件库重建；event-model §3 的「投影可重建」是全局 SQLite 事件模型目标，Phase 0 暂不满足。未来通过版本化迁移接入全局事件模型。
 
 **Reversibility:** 一个迭代级至季度级；Phase 0 事件 store 与 transport 已隔离。
 
@@ -281,3 +281,17 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 **Reversibility:** 一个迭代级至季度级；Context 选择可以作为 Conversation API 的增量能力加入。
 
 **Trigger — revisit when:** 真实客户端出现跨 Run 继续工作流的需求，或连续任务测试表明 Run 隔离导致明显重复输入和上下文丢失时。
+
+---
+
+## tool.call 失败的协议形态 — harness.error 还是 tool.result？
+
+**Status:** deferred
+
+**Why deferred:** Phase 0 为简化事件形状，对 `TOOL_NOT_FOUND` / `TOOL_ARGUMENTS_INVALID` 用 `harness.error(recoverable)` 替代配对 `tool.result`；是否在未来 phase 统一为 `tool.result(ok:false)` 取决于多消费者（UI、跨进程订阅、外部审计）重建 tool 生命周期的真实需求，当前只有 CLI/SSE 单消费者，无法预判。
+
+**Current placeholder:** `TOOL_NOT_FOUND` / `INVALID` 只发 `harness.error(recoverable=true)`，不发 `tool.result`；消费者识别为 tool.call 失败终止符。[event-model §4](./event-model.md) 已声明。
+
+**Reversibility:** 一个迭代级；事件 envelope 与消费者契约位于 adapter 边界。
+
+**Trigger — revisit when:** 首个非 CLI/SSE 消费者（UI、外部审计、跨进程订阅）出现，或 tool 生命周期重建因缺配对 `tool.result` 出现歧义时，决定是否统一为 `tool.result`。

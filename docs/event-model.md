@@ -99,6 +99,8 @@ Result revision 不触发已终结 Run 的状态重算。Run terminal event 保�
 
 删除流程中的进度事件只能保存非敏感计数、摘要和错误，不得重新复制待删 payload。deletion job 完成后，其过程事件也按最小 tombstone 保留策略裁剪。
 
+Phase 0 子集中，`TOOL_NOT_FOUND` 与 `TOOL_ARGUMENTS_INVALID` 不产生配对 `tool.result`，而是以 `harness.error(recoverable=true)` 表达；消费者重建 tool 生命周期时需把这两类 `harness.error` 识别为 tool.call 的失败终止符。未来 phase 是否统一为 `tool.result(ok:false)` 见 [OPEN-DECISIONS](./OPEN-DECISIONS.md)。
+
 ## 5. 数据保护
 
 当前唯一存储实现是 SQLite 明文。事件 schema 预留 storage-encryption capability/version metadata，但在加密设计解决前不得写入虚假的 `encrypted` 状态；启用请求必须失败为 `not_implemented`。UI 和 backend logs 不默认输出完整敏感 payload；敏感内容默认脱敏。Owner 可开启 reveal session 连续查看单对象至单 Task scope 的原文，不允许跨 Task；TTL 由 Owner 配置且可显式无限。打开、每次读取、关闭和过期都产生审计事件，事件只保存 grant digest，不保存 bearer grant。
