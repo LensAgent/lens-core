@@ -16,7 +16,7 @@ _Avoid_: backend、服务端（指代本仓库 / 后端核心时用 lens-core）
 驱动一次模型–工具协作循环的 lens-core 核心概念。
 _Avoid_: server、Agent server（服务边界不等同于循环核心）。
 
-**Owner / Client**：Owner 是单个 Lens 实例唯一的人类控制主体；Client 是代表该 Owner 访问 control API 的前端或脚本，认证连接具有可信 clientId，免认证 loopback 连接统一视为拥有完整 Owner 权限的 `local-anonymous`。
+**Owner / Client**：Owner 是单个 Lens 实例唯一的人类控制主体；Client 是代表该 Owner 访问 control API 的前端或脚本，认证连接具有可信 clientId，免认证 loopback 连接统一视为拥有完整 Owner 权限的 `owner/local-anonymous`。
 
 **Unverified device hint**：Client 自报的 MAC 地址或设备标签，只用于 UI 辨认，不参与认证、授权或可信审计。
 
@@ -98,7 +98,7 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Event**：不可变的事实记录。用户修改、重放、审批和投影变化都产生新事件，不覆盖原始事件。
 
-**Actor**：触发事件的 Owner、Client、Agent 或系统主体；认证命令记录可信 clientId，免认证 loopback 命令只能记录 `local-anonymous`。
+**Actor**：触发事件的 Owner、Client、Agent 或系统主体；认证命令记录可信 clientId，免认证 loopback 命令只能记录 `owner/local-anonymous`。
 
 **Archive / Hide / Delete**：Archive 级联停用目标闭包但可局部 Restore，Hide 只改变默认投影，Delete 经确认后从当前实例活动存储物理清除目标，不包含备份或外部副本。
 
@@ -115,7 +115,7 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 ## Relationships
 
 - Lens 是产品；`lens-core` 是后端核心；前端消费 control API 和事件流。
-- 首版每个 Lens 实例只有一个 Owner，可由多个 Client 操作；认证连接有可信 clientId，免认证 loopback 统一归因 `local-anonymous`。
+- 首版每个 Lens 实例只有一个 Owner，可由多个 Client 操作；认证连接有可信 clientId，免认证 loopback 统一归因 `owner/local-anonymous`。
 - Provider 只负责 LLM；Lens 负责 loop、History/Window/Effective Context、Plan、权限、Capability、Skill、subagent、Compression 和历史。
 - 透明与驾驭工程一体两面：透明是看得见，驾驭是管得住；User operability 提供可操作性。
 - Event 是事实来源；projection 是查询视图；用户 revision 是对事实的追加表达，不是事实覆盖。
