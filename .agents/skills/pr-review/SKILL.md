@@ -40,7 +40,7 @@ description: 三场景 PR 审查（自查 / 审他人 PR / catch-up 远程差异
 
 ## 第二步：审查内核（subagent 多维 fan-out）
 
-拿到 diff 后，spawn 5 个 subagent 并行，每个负责 docs/code-review.md §3 的一个维度。每个 agent 输入同一份 diff + 该维度聚焦 prompt，返回结构化发现。
+拿到 diff 后，spawn 5 个 subagent（**一次最多并发 3 个**，按下方分批），每个负责 docs/code-review.md §3 的一个维度。每个 agent 输入同一份 diff + 该维度聚焦 prompt，返回结构化发现。
 
 | agent | 维度（code-review.md §3） | 聚焦 |
 |---|---|---|
@@ -49,6 +49,17 @@ description: 三场景 PR 审查（自查 / 审他人 PR / catch-up 远程差异
 | `security` | 安全模式：密钥、SQL、输入校验、路径和命令注入 | **命中关键代码触发升级链（见第三步）** |
 | `invariant` | 事件不可变性、revision 链和权限绕过 | 原始事实是否被覆盖、revision 是否产生新版本、权限边界 |
 | `docs` | 文档与 CONTEXT、ADR、OPEN-DECISIONS 的矛盾 | 改动是否与术语 / 决策 / 未决项冲突 |
+
+### 并发限制：一次最多 3 个 subagent
+
+subagent 并发上限为 **3**。5 个维度按风险优先级分两批：
+
+| 批次 | 维度 | 理由 |
+|---|---|---|
+| 第一批（3） | `security` · `bug` · `invariant` | 代码逻辑层、风险最高（安全关键 + 缺陷 + 事件契约），必须早发现 |
+| 第二批（2） | `test` · `docs` | 偏元层面（覆盖缺口 + 文档矛盾 / 仓库卫生），可后跑 |
+
+第一批 3 个全部返回后再启动第二批。某维度 agent 失败时，重试或主 agent 补审仍占用该批次名额，不溢出并发。
 
 每个 agent 的 prompt 必须要求：**基于事实验证**（用 `git log` / `ls` / `diff` 核对引用是否真实），不基于文档自述推断——即使是附注也要事实验证，不许「读了文档就下结论」。
 
