@@ -1,5 +1,13 @@
 # Control API
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §5.4、§6.2–§6.5、§8。
+- Covers: `V-CTRL-001`–`V-CTRL-007`、`V-DOM-008`、`V-EVENT-002`、`V-EVENT-004`、`V-SEC-001`–`V-SEC-006`、`V-TRANS-007`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-CTRL-007`、`V-OPEN-003`、`V-OPEN-004` 保留 HTTP route、外部认证和未来双向 transport 的可逆边界。
+- Deviations: 无已知产品语义偏离；首版 HTTP/SSE 与当前单 Owner contract 是 Phase 0/当前实现边界。
+- Validation: 每个 command/query 必须核对 schema、actor、状态、expectedVersion、幂等、审计、错误路径和事件结果；API 变更必须回链 VISION ID。
+
 ## 1. 目标
 
 Control API 是前端、脚本和用户控制动作进入 Lens 的唯一 headless 入口。它提供 Command、Query 和事件订阅；不把领域事实隐藏在 UI 状态里。

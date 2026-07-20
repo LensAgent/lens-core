@@ -1,5 +1,13 @@
 # Agent Loop 与状态机
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §5.3–§5.4、§6.3、§8.3–§8.5。
+- Covers: `V-DOM-005`–`V-DOM-008`、`V-CTRL-001`–`V-CTRL-003`、`V-EVENT-001`、`V-EVENT-002`、`V-ACC-002`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-OPEN-004`、`V-OPEN-005`、`V-OPEN-007` 保留 transport、Context 继承和 runtime/toolchain 的实现选择。
+- Deviations: 无已知产品语义偏离；当前状态机细节仍需与事件模型和领域 command contract 一起演进。
+- Validation: 必须覆盖正常、失败、取消、中断、恢复、retry、Wait、approval、subagent、post-terminal segment 和 Archive/Delete 拒绝路径。
+
 ## 1. Agent activity 与一次 Run
 
 ```text

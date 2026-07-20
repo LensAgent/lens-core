@@ -1,6 +1,6 @@
 # 构想文档内容审计 · 收尾复盘
 
-> 状态：T1-T7 已逐项决策并处置（4 commit）；T4-T8 ~45 条候选已登记为 OPEN-DECISIONS meta 推迟项，本 retro 附录持久化清单。
+> 状态：T1–T7 已逐项决策并处置（4 commit）；T4–T8 约 45 条候选已登记为 OPEN-DECISIONS meta 推迟项，本 retro 附录持久化清单。
 > 基线：`u/miao@521798a`（PR #7 docs 修复 commit 后）。
 
 ## 1. 目标与范围
@@ -23,29 +23,29 @@
 
 ## 3. 发现总览
 
-~94 条候选，按主题聚类：
+约 94 条候选，按主题聚类：
 
 | 主题 | 数 | 性质 | 处置 |
 |---|---|---|---|
-| T1 CONTEXT 术语补全 | ~18 | 术语表该有却没有 | ✅ 已修 |
+| T1 CONTEXT 术语补全 | 约 18 | 术语表该有却没有 | ✅ 已修 |
 | T2 actor 名全统一 | D2 延伸 | ADR-0006/0009 裸 local-anonymous | ✅ 已修 |
 | T3 phase-0 ↔ 代码对齐 | 5 | 文档契约与代码脱节 | ✅ 已修 |
 | T7 Phase 0 推迟项补 OPEN-DECISIONS | 3 + meta | 避免文档被误读为矛盾 | ✅ 已修 |
-| T4 跨文档矛盾统一 | ~6 | 命名/术语/事件链不一致 | 📋 登记待办 |
+| T4 跨文档矛盾统一 | 约 6 | 命名/术语/事件链不一致 | 📋 登记待办 |
 | T5 控制/权限/事件概念缺口 | 9 | rule target / budget scope / list query 等 | 📋 登记待办 |
-| T6 边界场景缺口 | ~13 | 竞态 / suspended 通知 / retry 语义等 | 📋 登记待办 |
-| T8 表述/结构改进 | ~17 | 图例 / 措辞 / 过载词 | 📋 登记待办 |
+| T6 边界场景缺口 | 约 13 | 竞态 / suspended 通知 / retry 语义等 | 📋 登记待办 |
+| T8 表述/结构改进 | 约 17 | 图例 / 措辞 / 过载词 | 📋 登记待办 |
 
 ## 4. 决策记录
 
 | 决策点 | 选择 | 理由 |
 |---|---|---|
-| 处理策略 | 高优先 T1+T2+T3+T7，T4-T8 进 meta 推迟 | 94 条不可能逐个 grill；高优先是"该有却没有/文档错"，明确该修 |
+| 处理策略 | 高优先 T1+T2+T3+T7，T4–T8 进 meta 推迟 | 94 条不可能逐个 grill；高优先是"该有却没有/文档错"，明确该修 |
 | C-12 Canonical Event vs Event | escape hatch → 推迟 | two-way door，加进 Flagged ambiguities，待全局事件模型落地定 |
 | C-13 Context revision vs Window revision | escape hatch → 推迟 | 同上 |
 | C-14 Approval 过载 | 加注 Approval mode 条目 | 不改名（避免多文档影响），加注区分三者 |
 
-## 5. 已改动文件（T1-T7，4 commit）
+## 5. 已改动文件（T1–T7，4 commit）
 
 ```
 3bace2e docs(context): expand glossary with missing terms and relations
@@ -61,16 +61,16 @@ a345305 docs(phase-0): align harness design with code reality
         #     错误码 7 个枚举、fake model 两层、tool.call shortcut 交叉引用
 03bf985 docs(open-decisions): record Phase 0 deferred items and audit meta
         # T7：commandId/expectedVersion、loopback Host/Origin/CSRF、event type
-        #     命名映射 3 条 + meta（T4-T8 分批）
+        #     命名映射 3 条 + meta（T4–T8 分批）
 ```
 
 另：`chore(gitignore)` 单独 commit（忽略 `.claude/settings.local.json` + `.claude/kimi/`，非本次审计改动但一并入库）。
 
-## 6. 待办清单（T4-T8，登记至 OPEN-DECISIONS meta 条）
+## 6. 待办清单（T4–T8，登记至 OPEN-DECISIONS meta 条）
 
-以下候选已识别但本次未处理，登记备查。触发条件见 OPEN-DECISIONS「构想文档审计 — T4-T8 候选分批处理」条。
+以下候选已识别但本次未处理，登记备查。触发条件见 OPEN-DECISIONS「构想文档审计 — T4–T8 候选分批处理」条。
 
-### T4 · 跨文档矛盾统一（~6）
+### T4 · 跨文档矛盾统一（约 6）
 - **B2** `permissions.md` §1「Agent 规则」指结构化 Policy，CONTEXT「Agent rules」指 Markdown 合成链 → 区分命名（如「Agent 作用域 Policy」vs「AGENTS.md ruleset」）
 - **B4** `event-model.md` §2 用无前缀 `revision-created`，§4 全 `<prefix>.*` 风格 → 统一前缀（`window.revision-created` 等）
 - **B5** Policy revision 后 `auto-approve` 立即执行是否产生独立 `call-approved` 事件 → `event-model.md` §4 `policy.*` 补事件链
@@ -89,7 +89,7 @@ a345305 docs(phase-0): align harness design with code reality
 - **A8** Skill `visibility` / `activation` / auto-load 三者关系未澄清
 - **A9** Reveal session「single object」scope 粒度未定义（单 Event/Result/Window entry？）
 
-### T6 · 边界场景缺口（~13）
+### T6 · 边界场景缺口（约 13）
 - **D1** Policy revision 与并发 `waiting-resolve` 竞态（谁先提交、Wait 是否需 expectedVersion）
 - **D2** commandId outcome store 无查询接口（`command-get`），前端无法验证幂等返回来源
 - **D3** SSE cursor 指向已 Delete 事件时的行为（tombstone 是否按原 cursor 位置返回）
@@ -104,7 +104,7 @@ a345305 docs(phase-0): align harness design with code reality
 - **#11** retry「步骤」颗粒度未定义（Call/segment/Run？）
 - **#12** `interrupting→idle` 且 Run=completed 的 race 是否允许
 
-### T8 · 表述/结构改进（~17）
+### T8 · 表述/结构改进（约 17）
 - **E1** `review LLM` vs `review provider/model` 术语统一（CONTEXT 加词条）
 - **E2** `subagent-message` 缺独立段落说明（与 `subagent-tell` 差异）
 - **E3** eventId 随机段碰撞预算缺具体数值（如「至少 47 bit 熵」）
@@ -121,28 +121,28 @@ a345305 docs(phase-0): align harness design with code reality
 - **A-3/A-4** `architecture.md` §3/§5 未区分目标 vs Phase 0 现状（投影重建/control API 行为）
 - **V-1** `VISION.md` §4 单 Owner 与 1–5 人团队的协作形态未说明
 - **V-2** `VISION.md` §3 透明多维性质未体现（信息流/请示/审计三维度）
-- **D-1~D-11** `domain-model.md`：Skill 领域位置、Policy aggregate 身份+Wait 重算、depth 2/并发 5 默认值、subagent-run 是 typed command、Plan completed 是 iteration 级终态、post-terminal segment 无 suspend 原因、Call 涵盖 Owner-direct、Hide 的 actor/范围、Approval 行与 mode 关系、Run/post-terminal 互斥入表、Thread-Task 状态组合矩阵
+- **D-1–D-11** `domain-model.md`：Skill 领域位置、Policy aggregate 身份+Wait 重算、depth 2/并发 5 默认值、subagent-run 是 typed command、Plan completed 是 iteration 级终态、post-terminal segment 无 suspend 原因、Call 涵盖 Owner-direct、Hide 的 actor/范围、Approval 行与 mode 关系、Run/post-terminal 互斥入表、Thread-Task 状态组合矩阵
 - **#6/#7** `subagents.md`：depth 定义（root=0 还是 1）、并发 5 作用域（树维度）
 - **#13** `provider-runtime.md` §1 fallback「5 次」的配置通道未指明
 
 ## 7. 保留的未决项
 
 - **C-12 / C-13**：已进 CONTEXT `Flagged ambiguities`，待全局事件模型 / 领域模型落地时定（非阻塞）。
-- **T4-T8**：登记至 OPEN-DECISIONS meta 条 + 本 retro 附录。触发：实现首个 Policy aggregate / Budget / list query 等相关纵切时按 T5 决策；或下次文档治理 sprint 集中处理 T4/T6/T8。
+- **T4–T8**：登记至 OPEN-DECISIONS meta 条 + 本 retro 附录。触发：实现首个 Policy aggregate / Budget / list query 等相关纵切时按 T5 决策；或下次文档治理 sprint 集中处理 T4/T6/T8。
 - **`.gitignore` 的 `.claude` 忽略**：非本次审计改动，单独 chore commit 入库。
 
 ## 8. 后续建议（非本次范围）
 
-- **T4-T8 处理节奏**：建议按纵切驱动（实现相关功能时顺带处理对应候选），而非集中文档 sprint —— 避免脱离实现空谈契约。
+- **T4–T8 处理节奏**：建议按纵切驱动（实现相关功能时顺带处理对应候选），而非集中文档 sprint —— 避免脱离实现空谈契约。
 - **审计可重复**：本次 3 subagent 分层扫描方法可固化为文档审计模板（类似 pr-review skill），下次内容审计复用。
-- **CLAUDE.md ↔ AGENTS.md**：本次未改 CLAUDE.md/AGENTS.md（只改 CONTEXT/docs），无同步负担。若后续 T4-T8 涉及 CLAUDE.md grounding 或铁律，需同步 AGENTS.md。
+- **CLAUDE.md ↔ AGENTS.md**：本次未改 CLAUDE.md/AGENTS.md（只改 CONTEXT/docs），无同步负担。若后续 T4–T8 涉及 CLAUDE.md grounding 或铁律，需同步 AGENTS.md。
 
 ## 9. 收尾条件
 
 - [x] 全部构想文档内容审计完成（3 subagent 分层扫描）；
-- [x] ~94 条候选已聚类为 T1-T8；
-- [x] T1-T7 逐项 grill 决策并落盘（4 commit）；
-- [x] T4-T8 登记至 OPEN-DECISIONS meta 条 + 本 retro 附录持久化；
+- [x] 约 94 条候选已聚类为 T1–T8；
+- [x] T1–T7 逐项 grill 决策并落盘（4 commit）；
+- [x] T4–T8 登记至 OPEN-DECISIONS meta 条 + 本 retro 附录持久化；
 - [x] `.gitignore` 单独 chore commit；
-- [ ] T4-T8 按触发条件分批处理（由人驱动）；
+- [ ] T4–T8 按触发条件分批处理（由人驱动）；
 - [ ] 改动经人 review 后按流程合 dev（同 doc-index-audit 待办）。

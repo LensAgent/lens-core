@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-20）
 
+**VISION landing:** [VISION](../VISION.md) · `V-DOM-007`、`V-CTRL-002`
+
 ## Context
 
 Owner 可以直接修改 pending Call、replay 历史 Call 或应用 patch，并明确绕过 Agent Access/Risk/Policy。领域模型又要求每个 Call/Result 属于 Run，而 terminal Run 不能被重开或改写；为两边同时成立，需要表达“同一尝试之后的人类直接动作”。

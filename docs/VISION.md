@@ -182,6 +182,7 @@ Project → Task → Thread → Agent → Run
 | V-DOM-005 | stable | 必须 | Agent lifecycle、Agent activity 和 Run lifecycle 必须分别表达，不能从其中一个状态轴静默推导另外两个。 |
 | V-DOM-006 | stable | 必须 | Retry 必须派生新 Run；原 Run 的事实、状态和失败尝试不得被覆盖。 |
 | V-DOM-007 | stable | 必须 | Owner-direct execution 不得通过重开 terminal Run 或让 Capability Call 脱离 Run 来表达。 |
+| V-DOM-008 | stable | 必须 | Project、Task、Thread 的 `archiveState` 与 Task 的 `completionState` 必须保持正交；Archive/Restore 不得隐式 complete/reopen，complete/reopen 也不得隐式 Archive/Restore；active child under archived ancestor 是合法状态。 |
 
 ### 5.4 Plan、Capability、Wait 与 Result
 
@@ -368,38 +369,38 @@ Client 断开事件流后能以 cursor 补发遗漏事件；revision、重试、
 | [ADR-0013](./adr/0013-shared-agent-lifecycle.md) | accepted | §5.3、V-DOM-005 至 V-DOM-007 |
 | [ADR-0014](./adr/0014-task-persistent-reveal.md) | accepted | §5.2、§6.5、V-TRANS-007、V-SEC-006 |
 | [ADR-0015](./adr/0015-owner-post-terminal-execution.md) | accepted | §5.3、§5.4、V-DOM-007、V-CTRL-002 |
-| [ADR-0016](./adr/0016-orthogonal-task-state-axes.md) | accepted | §5.1、§5.3；具体 Task state matrix 仍由 domain-model 维护 |
+| [ADR-0016](./adr/0016-orthogonal-task-state-axes.md) | accepted | §5.1、§5.3；V-DOM-008；具体 Task state matrix 仍由 domain-model 维护 |
 
 ### 11.2 Open Decisions
 
 | Open Decision | Status | 是否进入正文 | VISION 落点或处理方式 |
 |---|---|---|---|
-| [测试框架与跨 runtime 基线](./OPEN-DECISIONS.md) | provisional | 仅映射 | 产品级工具链仍未固化；不提前规定测试 runner。 |
-| [HTTP route 形态](./OPEN-DECISIONS.md) | open | 仅映射 | V-CTRL-005、V-CTRL-007 只规定 control contract 和安全边界，不固化 route。 |
-| [Bearer token 防重放与外部认证策略](./OPEN-DECISIONS.md) | open | 是 | V-OPEN-003；外部绑定必须认证，具体 bearer 策略需安全 spike。 |
-| [WebSocket 与双向 transport](./OPEN-DECISIONS.md) | provisional | 是 | V-OPEN-004；未来 adapter 复用现有 command、event 和 cursor contract。 |
-| [透明性的“头条含义”](./OPEN-DECISIONS.md) | provisional | 是 | V-OPEN-001；保留信息流、请示、审计三个维度。 |
-| [项目姿态](./OPEN-DECISIONS.md) | deferred | 是 | V-SCOPE-006；当前 MIT 与本地优先方向不等同于已决定商业或贡献政策。 |
-| [无限循环保护是否进入产品行为](./OPEN-DECISIONS.md) | deferred | 仅映射 | 真实模型和长任务数据出现前，不固化最大轮次或默认 timeout。 |
-| [多工具调用采用顺序还是并行](./OPEN-DECISIONS.md) | deferred | 仅映射 | 保留内部扩展边界，不提前选择副作用工具的编排方式。 |
-| [Wait cardinality](./OPEN-DECISIONS.md) | deferred | 仅映射 | 目标模型保留 Wait 集合语义，首版运行时限制不升级为产品承诺。 |
-| [真实模型与 provider adapter](./OPEN-DECISIONS.md) | deferred | 仅映射 | V-PROD-003 与 ModelPort 先固定 provider 边界，不固化具体 Provider。 |
-| [工具 timeout 与强制终止](./OPEN-DECISIONS.md) | deferred | 仅映射 | V-CTRL-001 保留取消和安全边界，不提前承诺跨平台强杀语义。 |
-| [Run 历史是否需要持久化](./OPEN-DECISIONS.md) | deferred | 仅映射 | 目标 V-EVENT-001 至 V-EVENT-003 需要可追溯历史；Phase 0 的进程内限制不改变目标。 |
-| [Server 是否允许远程访问](./OPEN-DECISIONS.md) | deferred | 是 | V-CTRL-006、V-OPEN-003；外部绑定不得匿名，必须重新完成安全设计。 |
-| [SQLite encryption](./OPEN-DECISIONS.md) | deferred | 是 | V-SEC-005、V-OPEN-006；在安全设计和审查前只保留 boundary。 |
-| [Phase 0 与全局 Event envelope](./OPEN-DECISIONS.md) | provisional | 仅映射 | Phase 0 精简 envelope 不伪造全局身份；未来按版本化迁移衔接。 |
-| [Event schema evolution](./OPEN-DECISIONS.md) | deferred | 仅映射 | V-EVENT-002 预留 schemaVersion 和 compatibility boundary，不提前选择 upcaster 策略。 |
-| [产品级 TypeScript 工具链](./OPEN-DECISIONS.md) | provisional | 是 | V-OPEN-007；Node/Bun 与跨平台方向保留，产品级基线待验证。 |
-| [Local process threat model](./OPEN-DECISIONS.md) | deferred | 是 | V-SEC-004、V-OPEN-002；`trusted-local` 不得被描述为恶意本地进程防护。 |
-| [Conversation API](./OPEN-DECISIONS.md) | deferred | 是 | V-DOM-004、V-OPEN-005；当前不公开 Conversation endpoint。 |
-| [跨 Run Context](./OPEN-DECISIONS.md) | deferred | 是 | V-DOM-003、V-DOM-004、V-OPEN-005；不自动继承，未来显式选择或 snapshot。 |
-| [tool.call 失败协议形态](./OPEN-DECISIONS.md) | deferred | 仅映射 | Phase 0 的 `harness.error` 与全局 `call.*` 映射待多消费者出现后确定。 |
-| [commandId 去重与 expectedVersion](./OPEN-DECISIONS.md) | provisional | 仅映射 | V-CTRL-005 是全局目标；Phase 0 尚未实现，不得误读为已满足。 |
-| [loopback Host/Origin/CSRF 校验](./OPEN-DECISIONS.md) | provisional | 仅映射 | V-CTRL-006 的安全实现缺口；listener 纵切前完成威胁建模。 |
-| [Phase 0 event type 命名映射](./OPEN-DECISIONS.md) | provisional | 仅映射 | Phase 0 `model.turn` 等短事件名与全局前缀的迁移边界。 |
-| [构想文档审计 T4–T8](./OPEN-DECISIONS.md) | deferred | 仅映射 | 产品/设计影响已归并到本 VISION；技术、Phase 0 和治理候选继续按触发条件处理。 |
-| [branching.md 任务分支命名](./OPEN-DECISIONS.md) | deferred | 仅映射 | 文档治理事项，不改变 Lens 产品或设计意图。 |
+| [测试框架与跨 runtime 基线](./OPEN-DECISIONS.md#od-test-runtime) | provisional | 仅映射 | 产品级工具链仍未固化；不提前规定测试 runner。 |
+| [HTTP route 形态](./OPEN-DECISIONS.md#od-http-route) | open | 仅映射 | V-CTRL-005、V-CTRL-007 只规定 control contract 和安全边界，不固化 route。 |
+| [Bearer token 防重放与外部认证策略](./OPEN-DECISIONS.md#od-external-auth) | open | 是 | V-OPEN-003；外部绑定必须认证，具体 bearer 策略需安全 spike。 |
+| [WebSocket 与双向 transport](./OPEN-DECISIONS.md#od-websocket) | provisional | 是 | V-OPEN-004；未来 adapter 复用现有 command、event 和 cursor contract。 |
+| [透明性的“头条含义”](./OPEN-DECISIONS.md#od-transparency) | provisional | 是 | V-OPEN-001；保留信息流、请示、审计三个维度。 |
+| [项目姿态](./OPEN-DECISIONS.md#od-project-posture) | deferred | 是 | V-SCOPE-006；当前 MIT 与本地优先方向不等同于已决定商业或贡献政策。 |
+| [无限循环保护是否进入产品行为](./OPEN-DECISIONS.md#od-loop-protection) | deferred | 仅映射 | 真实模型和长任务数据出现前，不固化最大轮次或默认 timeout。 |
+| [多工具调用采用顺序还是并行](./OPEN-DECISIONS.md#od-multi-tool) | deferred | 仅映射 | 保留内部扩展边界，不提前选择副作用工具的编排方式。 |
+| [Wait cardinality](./OPEN-DECISIONS.md#od-wait-cardinality) | deferred | 仅映射 | 目标模型保留 Wait 集合语义，首版运行时限制不升级为产品承诺。 |
+| [真实模型与 provider adapter](./OPEN-DECISIONS.md#od-provider) | deferred | 仅映射 | V-PROD-003 与 ModelPort 先固定 provider 边界，不固化具体 Provider。 |
+| [工具 timeout 与强制终止](./OPEN-DECISIONS.md#od-tool-timeout) | deferred | 仅映射 | V-CTRL-001 保留取消和安全边界，不提前承诺跨平台强杀语义。 |
+| [Run 历史是否需要持久化](./OPEN-DECISIONS.md#od-run-history) | deferred | 仅映射 | 目标 V-EVENT-001 至 V-EVENT-003 需要可追溯历史；Phase 0 的进程内限制不改变目标。 |
+| [Server 是否允许远程访问](./OPEN-DECISIONS.md#od-remote-server) | deferred | 是 | V-CTRL-006、V-OPEN-003；外部绑定不得匿名，必须重新完成安全设计。 |
+| [SQLite encryption](./OPEN-DECISIONS.md#od-sqlite-encryption) | deferred | 是 | V-SEC-005、V-OPEN-006；在安全设计和审查前只保留 boundary。 |
+| [Phase 0 与全局 Event envelope](./OPEN-DECISIONS.md#od-event-envelope) | provisional | 仅映射 | Phase 0 精简 envelope 不伪造全局身份；未来按版本化迁移衔接。 |
+| [Event schema evolution](./OPEN-DECISIONS.md#od-event-evolution) | deferred | 仅映射 | V-EVENT-002 预留 schemaVersion 和 compatibility boundary，不提前选择 upcaster 策略。 |
+| [产品级 TypeScript 工具链](./OPEN-DECISIONS.md#od-toolchain) | provisional | 是 | V-OPEN-007；Node/Bun 与跨平台方向保留，产品级基线待验证。 |
+| [Local process threat model](./OPEN-DECISIONS.md#od-local-threat) | deferred | 是 | V-SEC-004、V-OPEN-002；`trusted-local` 不得被描述为恶意本地进程防护。 |
+| [Conversation API](./OPEN-DECISIONS.md#od-conversation-api) | deferred | 是 | V-DOM-004、V-OPEN-005；当前不公开 Conversation endpoint。 |
+| [跨 Run Context](./OPEN-DECISIONS.md#od-cross-run-context) | deferred | 是 | V-DOM-003、V-DOM-004、V-OPEN-005；不自动继承，未来显式选择或 snapshot。 |
+| [tool.call 失败协议形态](./OPEN-DECISIONS.md#od-tool-failure) | deferred | 仅映射 | Phase 0 的 `harness.error` 与全局 `call.*` 映射待多消费者出现后确定。 |
+| [commandId 去重与 expectedVersion](./OPEN-DECISIONS.md#od-command-id) | provisional | 仅映射 | V-CTRL-005 是全局目标；Phase 0 尚未实现，不得误读为已满足。 |
+| [loopback Host/Origin/CSRF 校验](./OPEN-DECISIONS.md#od-loopback-csrf) | provisional | 仅映射 | V-CTRL-006 的安全实现缺口；listener 纵切前完成威胁建模。 |
+| [Phase 0 event type 命名映射](./OPEN-DECISIONS.md#od-event-naming) | provisional | 仅映射 | Phase 0 `model.turn` 等短事件名与全局前缀的迁移边界。 |
+| [构想文档审计 T4–T8](./OPEN-DECISIONS.md#od-doc-audit) | deferred | 仅映射 | 产品/设计影响已归并到本 VISION；技术、Phase 0 和治理候选继续按触发条件处理。 |
+| [branching.md 任务分支命名](./OPEN-DECISIONS.md#od-branching) | deferred | 仅映射 | 文档治理事项，不改变 Lens 产品或设计意图。 |
 
 ## 12. 维护与修订
 

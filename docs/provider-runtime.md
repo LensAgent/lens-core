@@ -1,5 +1,13 @@
 # Provider 与 Runtime
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §2、§5.2–§5.4、§6.1、§8.5。
+- Covers: `V-PROD-001`–`V-PROD-003`、`V-TRANS-001`、`V-TRANS-002`、`V-DOM-003`、`V-DOM-006`、`V-EVENT-001`、`V-EVENT-002`、`V-OPEN-007`、`V-ACC-002`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: provider 选择、fallback、跨 runtime 和测试基线受 `V-OPEN-007` 及对应 OD 约束；不得把当前默认 provider 行为升级为产品承诺。
+- Deviations: 无已知产品语义偏离；具体 provider SDK、fallback 次数和 runtime compatibility 仍属于实现验证范围。
+- Validation: request snapshot、partial stream、schema failure、fallback、compression recovery、Node/Bun 和三平台 writer 行为必须分别验证。
+
 ## 1. Provider 边界
 
 Provider 只实现：

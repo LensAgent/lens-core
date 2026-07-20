@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-20）
 
+**VISION landing:** [VISION](../VISION.md) · `V-DOM-008`
+
 ## Context
 
 Archive 表示对象暂不在默认活动层级，Task completion 表示用户目标已经结案；两者既可能独立发生，也需要支持 target-only Restore 后在 archived ancestor 下继续运行。合并成单一 lifecycle 会丢失 WIP 归档、完成后归档或 archived Task reopen 的事实。

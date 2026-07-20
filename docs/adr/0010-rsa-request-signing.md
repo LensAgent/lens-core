@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-OPEN-003`、`V-SEC-003`
+
 ## Context
 
 外部 Client 需要避免已签名控制请求被直接重放。逐请求签名可以无会话地把身份、目标和 payload 绑定到一次请求；私有 canonicalization 容易在 Client、server 和 proxy 之间产生不一致，因此应采用标准 HTTP Message Signatures。短期会话减少签名次数，但增加会话创建、刷新、撤销和恢复状态，且明文传输下会话 token 仍可被窃取。

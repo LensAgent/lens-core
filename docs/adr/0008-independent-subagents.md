@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-DOM-001`–`V-DOM-003`、`V-DOM-005`–`V-DOM-007`
+
 ## Context
 
 subagent 需要独立执行、单独中断和独立审计。若共享主 Agent 的 Window、权限或 Compression，Owner 无法判断其实际输入，也无法只停止一个子任务。
