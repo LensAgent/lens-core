@@ -18,7 +18,7 @@ Pre-alpha、全局设计期。Phase 0 Harness、HTTP/SSE adapter 和 Demo CLI �
 
 1. 术语与领域关系 → [CONTEXT.md](./CONTEXT.md)
 2. 产品目标与边界 → [vision](./docs/vision.md)
-3. 架构与数据模型 → [architecture](./docs/architecture.md)、[domain-model](./docs/domain-model.md)、[event-model](./docs/event-model.md)
+3. 架构与数据模型 → [architecture](./docs/architecture.md)、[domain-model](./docs/domain-model.md)、[event-model](./docs/event-model.md)、[provider-runtime](./docs/provider-runtime.md)
 4. 控制语义 → [context-control](./docs/context-control.md)、[permissions](./docs/permissions.md)、[plan](./docs/plan.md)、[subagents](./docs/subagents.md)
 5. 流程规则 → [workflow](./docs/workflow.md)、[branching](./docs/branching.md)、[code-review](./docs/code-review.md)
 6. 决策与未决项 → [adr](./docs/adr/)、[OPEN-DECISIONS](./docs/OPEN-DECISIONS.md)
