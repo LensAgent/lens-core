@@ -15,7 +15,7 @@
 |---|---|---|
 | 全仓库相对链接断链 | 52 个 `.md`、158 个链接 | **0 真断链**（6 个"断链"是 grill skill 模板里的 ordering/billing/fulfillment 示例，非真实引用） |
 | ADR 索引连续性 | `docs/adr/` 0004–0016 + `waste/docs/adr/` 0001–0004 | 一致 |
-| `CLAUDE.md` ↔ `AGENTS.md` 同步 | 正文 diff | 仅 2 处预期差异（Claude→`.claude/skills/`、Codex→`.agents/skills/` 工具路径） |
+| `CLAUDE.md` ↔ `AGENTS.md` 同步 | 正文 diff | 3 处预期差异（标题、副标题含工具名与互引、skill 路径，均为工具身份相关） |
 | 根 README 技术栈 vs `package.json` | 声明 vs 实现 | 一致（`tsup` 是产品方向声明，Phase 0 用 `tsc`） |
 | 孤儿文档检测 | `docs/` 下未被任何索引引用的 `.md` | 1 个真孤儿（`provider-runtime.md`） |
 
