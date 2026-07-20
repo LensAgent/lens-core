@@ -1,24 +1,29 @@
 # Architecture Decision Records
 
-记录 Lens 的架构决策。一份 ADR 回答"**为什么**这么做",而非"系统长什么样"(后者在设计文档里)。
-
-## 何时写 ADR
-
-**同时满足三条件**才写,缺一不写:
-
-1. **难逆转** —— 改主意的成本有实际意义。
-2. **缺上下文会让人困惑** —— 未来读者会想"为什么这么做?"
-3. **真实权衡** —— 确实有其他选项,且为了具体理由选了当前这个。
-
-> 多数决定不值得 ADR(变量命名、文件组织、默认值都是双向门,直接做)。
+ADR 记录难逆转、存在真实权衡且未来需要解释“为什么”的决定。变量命名、普通默认值和实现细节不单独写 ADR。
 
 ## 格式
 
-`NNNN-kebab-slug.md`,NNNN 从 0001 递增。正文可短到一段:背景 + 决策 + 为什么。可选加 Status / Considered Options / Consequences。
+文件名为 `NNNN-kebab-slug.md`，编号递增。正文至少包含 Status、Context、Decision、Consequences 和 Revisit triggers。新 ADR 不覆盖旧 ADR；已归档的旧版本见 [waste/docs/adr](../../waste/docs/adr/)。
 
-## 索引
+## 当前索引
 
-- [0001 · 采用 GitFlow 变体(而非 trunk-based)](./0001-gitflow-variant.md) — 5 人团队选定分支策略,以四目标权衡否决 trunk-based。
-- [0002 · lens-core 是后端核心,前端另立](./0002-backend-core-split.md) — 后端 / 前端拆分;后端 headless 引擎,前端多形态消费透明信息。
+| ADR | 决定 |
+|---|---|
+| [0004](./0004-independent-agent-harness.md) | Lens 自己实现 Agent harness，provider 只负责 LLM |
+| [0005](./0005-event-log-and-projections.md) | 追加事件＋SQLite 投影作为历史底座 |
+| [0006](./0006-user-control-model.md) | 以用户可操作性为控制模型，revision 不覆盖原始事实 |
+| [0007](./0007-local-http-control-api.md) | 首版使用本机 HTTP＋SSE control API |
+| [0008](./0008-independent-subagents.md) | subagent 是独立 Agent 实例 |
+| [0009](./0009-single-owner-control-plane.md) | 首版 control plane 采用单 Owner、多 Client |
+| [0010](./0010-rsa-request-signing.md) | RSA Client 使用逐请求签名与 nonce 防重放 |
+| [0011](./0011-user-held-sqlite-encryption.md) | Provisional：为可迁移整库加密预留边界，具体安全设计推迟 |
+| [0012](./0012-persistent-reveal-profiles.md) | 已由 ADR-0014 取代：旧 Persistent Reveal Profile 方案 |
+| [0013](./0013-shared-agent-lifecycle.md) | 主 Agent 与 subagent 共用独立于 Run/activity 的 Agent lifecycle |
+| [0014](./0014-task-persistent-reveal.md) | Persistent Reveal 简化为每 Task 一个 enabled/disabled 开关 |
+| [0015](./0015-owner-post-terminal-execution.md) | Owner-direct 执行追加 terminal Run 的 post-terminal segment |
+| [0016](./0016-orthogonal-task-state-axes.md) | Task 的 archiveState 与 completionState 正交 |
 
-候选(待写):运行时选型 Node vs Bun、模型接入层架构、工程产物(ADR / DoD / 追溯链)在数据模型里的一等地位等。
+旧的 GitFlow、后端前端拆分和 MIT ADR 已迁入 [waste/docs/adr](../../waste/docs/adr/)，只作为历史理由，不属于 active ADR。当前 canonical 结果分别由 [branching](../branching.md)、[architecture](../architecture.md) / 根 [README](../../README.md) 和根 [LICENSE](../../LICENSE) 直接规定；不会为它们恢复或新建重申 ADR。
+
+Phase 0 的 HTTP/SSE 细节见 [Phase 0 Harness 设计](../design/phase-0-harness_v5.md)，不另建重复 ADR。
