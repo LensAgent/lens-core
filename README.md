@@ -10,7 +10,7 @@
 
 | 目的 | 从这里开始 |
 |---|---|
-| 了解产品 | [构想文档](./docs/vision.md) |
+| 了解产品 | [VISION](./docs/VISION.md) |
 | 新人 / 第一次来 | [藏经阁 · onboarding](./docs/knowledge/onboarding.md) |
 | 查术语和当前模型 | [CONTEXT.md](./CONTEXT.md) |
 | 查架构和对象 | [架构总览](./docs/architecture.md) · [领域模型](./docs/domain-model.md) |
@@ -60,7 +60,7 @@ AI 协作的瓶颈不是写代码，而是**有效上下文的质与量**与**�
 
 | 类别 | 文档 | 内容 |
 |------|------|------|
-| 产品 | [构想文档](./docs/vision.md) | 目标 / 范围 / 场景 / 验收 / 风险 |
+| 产品 | [VISION](./docs/VISION.md) | 产品与设计意图、领域骨架、范围、场景、验收和决策映射 |
 | 设计 | [Phase 0 Harness 计划](./docs/design/phase-0-harness_v5.md) | Harness 循环、HTTP/SSE 协议、错误恢复、Demo CLI 和测试 DoD |
 | 架构 | [架构总览](./docs/architecture.md) · [领域模型](./docs/domain-model.md) | 全局边界与对象关系 |
 | 控制 | [Control API](./docs/control-api.md) · [事件模型](./docs/event-model.md) · [Provider/Runtime](./docs/provider-runtime.md) | 长期 headless 控制与事件方向 |
