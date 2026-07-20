@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-PROD-001`–`V-PROD-003`
+
 ## Context
 
 Lens 需要对标 Codex、Claude Code 和 OpenCode，但核心目标不是成为它们的宿主或插件。若将 Agent loop、信息视图、权限和历史交给外部工具，Owner 无法获得统一、可修改、可追溯的控制面。

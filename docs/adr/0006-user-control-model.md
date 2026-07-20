@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-PRIN-001`–`V-PRIN-003`、`V-TRANS-001`–`V-TRANS-006`、`V-CTRL-001`–`V-CTRL-003`
+
 ## Context
 
 “透明”只有在用户能够理解并操作信息来源时才足够。用户需要查看 History、Window、每次请求实际发送的只读 Effective Context，并能修改 Window、最后一次压缩、Plan、MCP/tool/function Call 与 Result、Skill activation，以及中断、重试和控制 subagent。
