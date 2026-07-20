@@ -8,7 +8,7 @@ Lens 面向个人与小团队，但首版首先验证本地透明控制闭环。
 
 ## Decision
 
-首版每个 Lens 实例只有一个人类 Owner，可由多个代表该 Owner 的 Client 操作。认证连接的事件记录 Owner 与可信 clientId；免认证 loopback 连接记录 `local-anonymous`，并拥有完整 Owner 权限。Client 不能自行声明可信 actor。首版不提供多用户 membership、role 或按用户授权。
+首版每个 Lens 实例只有一个人类 Owner，可由多个代表该 Owner 的 Client 操作。认证连接的事件记录 Owner 与可信 clientId；免认证 loopback 连接记录 `owner/local-anonymous`，并拥有完整 Owner 权限。Client 不能自行声明可信 actor。首版不提供多用户 membership、role 或按用户授权。
 
 ## Consequences
 
