@@ -115,13 +115,15 @@ start
 
 可恢复错误：
 
-| 场景 | 事件 | Model transcript | 后续行为 |
-|------|------|------------------|----------|
-| 未知工具 | `harness.error(TOOL_NOT_FOUND)` | `harness_feedback` | 下一轮模型 |
-| 参数不符合 schema | `harness.error(TOOL_ARGUMENTS_INVALID)` | `harness_feedback` | 下一轮模型 |
-| 模型结果无法标准化 | `harness.error(MODEL_RESPONSE_INVALID)` | `harness_feedback` | 下一轮模型 |
-| 工具抛异常 | `tool.result(ok:false)` | 失败的 tool result | 下一轮模型 |
-| 工具结果不可序列化 | `tool.result(ok:false)` | 失败的 tool result | 下一轮模型 |
+| 场景 | 事件 | code | Model transcript | 后续行为 |
+|------|------|------|------------------|----------|
+| 未知工具 | `harness.error` | `TOOL_NOT_FOUND` | `harness_feedback` | 下一轮模型 |
+| 参数不符合 schema | `harness.error` | `TOOL_ARGUMENTS_INVALID` | `harness_feedback` | 下一轮模型 |
+| 模型结果无法标准化 | `harness.error` | `MODEL_RESPONSE_INVALID` | `harness_feedback` | 下一轮模型 |
+| 工具抛异常 | `tool.result(ok:false)` | `TOOL_EXECUTION_FAILED` | 失败的 tool result | 下一轮模型 |
+| 工具结果不可序列化 | `tool.result(ok:false)` | `TOOL_RESULT_NOT_SERIALIZABLE` | 失败的 tool result | 下一轮模型 |
+
+`HarnessErrorCode` 完整枚举（含致命）：`TOOL_NOT_FOUND` | `TOOL_ARGUMENTS_INVALID` | `MODEL_RESPONSE_INVALID` | `MODEL_UNAVAILABLE` | `TOOL_EXECUTION_FAILED` | `TOOL_RESULT_NOT_SERIALIZABLE` | `INTERNAL_ERROR`。
 
 模型解析错误反馈包含错误码、可读原因、期望结构和有界/净化后的摘要；不把完整无界原始响应重新放回 transcript。
 
@@ -174,11 +176,15 @@ interface ToolDefinition {
 
 interface RunController {
   readonly runId: string;
+  readonly task: string;
+  readonly status: RunStatus;
   readonly events: AsyncIterable<CanonicalEvent>;
   cancel(): void;
 }
 
 interface EventStore {
+  createRun(runId: string): void;
+  hasRun(runId: string): boolean;
   append(runId: string, event: UnsequencedEvent): CanonicalEvent;
   history(runId: string): readonly CanonicalEvent[];
   subscribe(runId: string, afterSeq?: number): AsyncIterable<CanonicalEvent>;
@@ -214,6 +220,8 @@ interface EventEnvelope {
   payload: unknown;
 }
 ```
+
+`harness.error` with `recoverable=true` 且 `code ∈ {TOOL_NOT_FOUND, TOOL_ARGUMENTS_INVALID}` 是 `tool.call` 的失败终止符（不产生配对 `tool.result`）；详见 [event-model §4](../event-model.md)。
 
 ## 6.1 Phase 0 与全局 Event model
 
@@ -277,7 +285,7 @@ pnpm --silent demo -- --json "task"
 - CLI 启动 `createPhase0Server()`，监听 `127.0.0.1:0`，再通过 HTTP 创建 Run 和通过 SSE 消费事件；
 - 默认输出纯文本时间线，每行包含 `seq`、事件类型和有界核心 payload；`--json` 输出每个 Canonical Event 一行的 NDJSON；
 - `--verbose` 只向 stderr 输出 Server 地址、连接和关闭信息；stdout 保持可重定向/可解析；
-- Demo fake model 固定执行 `echo` happy path：工具参数使用用户 task，工具结果返回后正常完成；
+- 测试用 `ScriptedFakeModel`（通用脚本化，可注入 turn/invalid/unavailable 序列）；Demo CLI 用 `createDemoModel()`（基于 `ScriptedFakeModel` 的固定 2-step `echo` 脚本：工具参数取自用户 task，工具结果返回后正常完成）；
 - 第一次 Ctrl-C 通过 HTTP cancel，继续消费到 `run.cancelled` 后以 `130` 退出；第二次 Ctrl-C 才强制退出；
 - 正常完成退出码为 `0`，Run failed 或 CLI/HTTP 错误退出码为 `1`；
 - 不引入 commander、yargs、SSE client 等额外依赖，使用 Node 内置参数、stdin 和 signal API。

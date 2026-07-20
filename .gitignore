@@ -34,3 +34,7 @@ dist/*
 !dist/grill-with-docs.zip
 
 # Note: waste/ 不在此忽略 —— 废弃文件需入库归档并记 waste.log,绝不直接删除
+
+#claude配置
+.claude/settings.local.json
+.claude/kimi/
