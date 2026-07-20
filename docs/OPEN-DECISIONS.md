@@ -295,3 +295,59 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 **Reversibility:** 一个迭代级；事件 envelope 与消费者契约位于 adapter 边界。
 
 **Trigger — revisit when:** 首个非 CLI/SSE 消费者（UI、外部审计、跨进程订阅）出现，或 tool 生命周期重建因缺配对 `tool.result` 出现歧义时，决定是否统一为 `tool.result`。
+
+---
+
+## Phase 0 control API — commandId 去重与 expectedVersion 未实现
+
+**Status:** provisional
+
+**Why deferred:** control-api.md §2 描述的 commandId 永久去重、canonical request hash、expectedVersion conflict error 是全局 control plane 能力；Phase 0 HTTP adapter 只实现 `/runs` POST/GET/history/cancel/events，无 commandId 处理、无 expectedVersion、无 conflict error code。文档声称与代码现状存在被误读为矛盾的风险。
+
+**Current placeholder:** Phase 0 HTTP adapter 无幂等去重与乐观并发控制；重复 `POST /runs` 会创建多个 Run。
+
+**Reversibility:** 一个迭代级；位于 adapter 边界。
+
+**Trigger — revisit when:** 实现首个非 Phase 0 control API 纵切（带 expectedVersion 的 Policy/Plan revision、command 幂等）前。
+
+---
+
+## Phase 0 loopback Host/Origin/CSRF 校验未实现
+
+**Status:** provisional
+
+**Why deferred:** control-api.md §5 要求 loopback 校验 Host allowlist、Origin allowlist、拒绝跨域、拒绝 simple Content-Type；Phase 0 Express app 无任何 Host/Origin/CORS 中间件。ADR-0007 已声明 Phase 0 不提供远程访问，但本地 CSRF 防护同样未实现。
+
+**Current placeholder:** Phase 0 仅适用于隔离开发环境；任意本地网页可对 loopback 端口发跨站请求（`POST /runs` 用 `application/json` 触发预检提供部分缓解）。
+
+**Reversibility:** 小时级至一个迭代；中间件位于 adapter 边界。
+
+**Trigger — revisit when:** 实现首个 loopback control listener、GUI launcher 或开放非 loopback 绑定前，完成桌面威胁建模（与 LocalSecurityMode 条目联动）。
+
+---
+
+## Phase 0 event type 命名映射
+
+**Status:** provisional
+
+**Why deferred:** Phase 0 实现用 `model.turn` / `tool.call` / `tool.result` / `harness.error`；全局 event-model 用 `llm.*` / `call.*` 前缀，且 §4 顶层分类未列 `harness.*` 类。命名分歧此前未在 OPEN-DECISIONS 显式标注，存在被误读为文档矛盾的风险。
+
+**Current placeholder:** Phase 0 用 Run-scoped 简短事件名；全局事件模型落地时按映射表迁移（`model.turn→llm.*`、`tool.call/result→call.*`、`harness.error` 归入对应 prefix 或保留），EventUpcaster 兼容。
+
+**Reversibility:** 一个迭代级；位于 envelope 边界。
+
+**Trigger — revisit when:** 首个全局 Project/Task/Thread/Agent 运行纵切开始实现，或 Phase 0 事件进入长期 SQLite 事件库时，按映射表迁移并测试 EventUpcaster。
+
+---
+
+## 构想文档审计 — T4-T8 候选分批处理
+
+**Status:** deferred
+
+**Why deferred:** 2026-07-20 构想文档审计发现 ~94 条候选，已处理高优先 T1（CONTEXT 术语补全）/T2（actor 全统一）/T3（phase-0 代码对齐）/T7（本批 3 条推迟项）；剩余 T4（跨文档矛盾统一 ~6）/T5（控制权限事件概念缺口 9）/T6（边界场景缺口 ~13）/T8（表述结构改进 ~17）共 ~45 条，需结合真实实现与领域细化分批处理，当前无法一次性拍板。
+
+**Current placeholder:** T4-T8 候选清单在 2026-07-20 审计对话记录（3 个 subagent 报告）中；本次不持久化到文件，留待下次文档治理 sprint 或相关纵切实现时按主题推进。
+
+**Reversibility:** 一个迭代级；均为文档层改动。
+
+**Trigger — revisit when:** 实现首个 Policy aggregate / Budget / list query 等相关控制纵切时按 T5 对应条目决策；或下次文档治理 sprint 集中处理 T4/T6/T8。
