@@ -8,7 +8,7 @@
 
 ## Decision
 
-所有修改发生在静态 Agent 上，并生成 revision/event；原始事实保留。修改既有对象的 command 必须携带 `expectedVersion`，版本冲突拒绝写入并要求用户显式刷新、合并或重试，不采用静默 last-write-wins。Agent/LLM Call 使用分离的 Risk、Access、Policy 和 approval 管线；Owner 直接 Capability command 完全绕过该管线，只受 command 自身的 schema、状态、版本、幂等和显式确认契约约束。修改当前 pending Call 的提交表达 Owner 直接执行意图，但修改历史 Call 不执行；replay 仍必须展示 payload 并二次确认。免认证 loopback `local-anonymous` 具有完整 Owner 权限。
+所有修改发生在静态 Agent 上，并生成 revision/event；原始事实保留。修改既有对象的 command 必须携带 `expectedVersion`，版本冲突拒绝写入并要求用户显式刷新、合并或重试，不采用静默 last-write-wins。Agent/LLM Call 使用分离的 Risk、Access、Policy 和 approval 管线；Owner 直接 Capability command 完全绕过该管线，只受 command 自身的 schema、状态、版本、幂等和显式确认契约约束。修改当前 pending Call 的提交表达 Owner 直接执行意图，但修改历史 Call 不执行；replay 仍必须展示 payload 并二次确认。免认证 loopback `owner/local-anonymous` 具有完整 Owner 权限。
 
 Owner 的 Result revision 可以成为新的有效影响事实，但原始 Capability Result 永不覆盖；projection 和 UI 必须明确区分 `capability-reported` 与 `owner-asserted`。
 

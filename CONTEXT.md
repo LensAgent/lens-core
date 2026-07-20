@@ -16,19 +16,21 @@ _Avoid_: backend、服务端（指代本仓库 / 后端核心时用 lens-core）
 驱动一次模型–工具协作循环的 lens-core 核心概念。
 _Avoid_: server、Agent server（服务边界不等同于循环核心）。
 
-**Owner / Client**：Owner 是单个 Lens 实例唯一的人类控制主体；Client 是代表该 Owner 访问 control API 的前端或脚本，认证连接具有可信 clientId，免认证 loopback 连接统一视为拥有完整 Owner 权限的 `local-anonymous`。
+**Owner / Client**：Owner 是单个 Lens 实例唯一的人类控制主体；Client 是代表该 Owner 访问 control API 的前端或脚本，认证连接具有可信 clientId，免认证 loopback 连接统一视为拥有完整 Owner 权限的 `owner/local-anonymous`。
 
 **Unverified device hint**：Client 自报的 MAC 地址或设备标签，只用于 UI 辨认，不参与认证、授权或可信审计。
 
 **Agent**：绑定且仅绑定一个 Thread，并拥有独立 History、Window、Effective Context、Compression、Plan、权限、模型、Capability、Skill、事件视图和 Run 的执行主体。
 
-**主 Agent / subagent**：二者是同一种完整 Agent；subagent 只是绑定独立子 Thread、具有父级来源与当前托管关系的 Agent，不另设对象类型或专属生命周期。`subagent-run` 可选择 wait 阻塞父级或 parallel 并行。子 Agent 成功完成 Run/answer 时自动关闭；failed/cancelled 后保持 open，等待 retry 或人工关闭。终态通知不自动注入答案正文，结果仍由父 LLM 显式 `subagent-answer-get`。
+**主 Agent / subagent**：二者是同一种完整 Agent；subagent 只是绑定独立子 Thread、具有父级来源与当前托管关系的 Agent，不另设对象类型或专属生命周期。typed `subagent-run` command（`mode=wait` 阻塞父级或 `parallel` 并行）发起子 Run。子 Agent 成功完成 Run/answer 时自动关闭；failed/cancelled 后保持 open，等待 retry 或人工关闭。终态通知不自动注入答案正文，结果仍由父 LLM 显式 `subagent-answer-get`。
+
+**Detach / Adopt**：Detach 解除父 Run 完成对子 Agent 的阻塞、不清空 Task 责任；Adopt 转移子 Agent 的当前托管关系（`currentCustodianRunId`）。origin parent refs 永不改写，projection 不得用当前托管者覆盖创建因果。
 
 **Project → Task → Thread → Agent**：持久化与执行层级；每个 Task 恰好一个 root Thread/Main Agent，其他 Thread 都是带父引用的 subagent 子节点，每个 Thread 绑定一个 Agent。
 
 **Task completion**：Owner 或 Agent/LLM 都可通过同一 typed `task-complete` 路径请求 Task completed；事件以 actor 区分完成者。
 
-**Task state axes**：Task 的 `archiveState=active | archived` 与 `completionState=open | completed` 相互独立；Hide 只影响查询投影，Delete 则移除当前实例中的对象。
+**Task state axes**：Project / Task / Thread 都有 `archiveState=active | archived`；Task 另有 `completionState=open | completed`；两轴相互独立。Hide 只影响查询投影，Delete 则移除当前实例中的对象。
 
 **Run**：Agent 在所属 Thread 中的一次具体执行；每个 Agent 同时最多一个非终态 Run，`suspended` 可恢复，`completed`、`failed`、`cancelled` 是终态；terminal Run 可承载 Owner-only post-terminal execution segment，但自身状态不重开。Run 也是一次从任务输入开始、到终止状态结束的 Lens 执行尝试。
 
@@ -42,13 +44,19 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Context revision**：用户对可见 Context 投影的版本化修改。原始事件不变，revision 只影响后续 LLM 调用，默认先作为 runtime overlay。
 
-**Execution segment**：Run 内有边界的执行阶段；primary segment 对应原 Run 尝试，Owner-direct 可在 terminal Run 下追加 post-terminal segment，使用独立 lifecycle。
+**Execution segment**：Run 内有边界的执行阶段；primary segment 对应原 Run 尝试，Owner-direct 可在 terminal Run 下追加 post-terminal execution segment，使用独立 lifecycle（`created/running/completed/failed/cancelled`，不支持 suspend）。
+
+**Owner-direct execution**：Owner 在 terminal Run 下经 post-terminal segment 直接发起 Capability command（patch apply、Call replay 等），绕过 Agent/LLM；受 command schema、状态、版本、幂等与显式确认约束。
+
+**Owner-bootstrap Run**：`origin=owner-bootstrap` 的 Run，无 Agent 执行（`outcome=no_agent_execution`）。
 
 **Agent activity**：Agent 当前是否 idle、running、waiting_approval、waiting_input、waiting_subagent 或 interrupting 的瞬时状态；它不表示 Run 的最终结果，active post-terminal segment 也会使 activity=running。
 
+**Safety boundary**：等价于 Agent activity ∈ {idle, waiting_approval, waiting_input, waiting_subagent}（无活动 LLM/Call）；Plan revision 跃迁、Interrupt 收束、Compression 触发、budget 进入 suspended 等状态变更的共同前置条件。非规范别名「静态」。
+
 **Agent lifecycle**：所有主 Agent 与 subagent 共用的 `open | closed` 持久状态轴，独立于 Agent activity 和 Run lifecycle；`closed` 记录 outcome/reason 并拒绝新 Run，只有显式领域动作才能重新打开。
 
-**Wait**：Run 暂停推进时产生的待解决对象，以 `kind` 区分调用审批、Plan 审批或用户输入，并由 `waiting-resolve` 提交对应类型的结果。
+**Wait**：Run 暂停推进时产生的待解决对象，以 `kind` 区分 call-approval、plan-approval、user-input 或 compression-recovery，并由 `waiting-resolve` 提交对应类型的结果。
 
 **Interrupt / Cancel / Retry**：Interrupt 暂停同一 Run，Cancel 终结 Run；Retry 派生新 Run，若原 Run suspended 则先以 `superseded_by_retry` 原子取消。
 
@@ -64,7 +72,13 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Plan**：Agent 最多一个的六态工作流 aggregate（draft、pending_approval、approved、active、paused、completed）；active iteration 强制约束新 Run，运行中获批 revision 通过追加绑定事件在安全边界生效，不改写 Run 的初始绑定，proposal 可保留为 approved/rejected/abandoned。
 
+**Budget**：token/time/provider 资源预算；耗尽不创建 Wait，直接把 Run 置 `suspended`；Owner 修改预算后须显式 `run-retry` 才能恢复。
+
 **Provider**：只提供 LLM 请求、流式响应和能力声明。Provider 不拥有 Agent loop、权限、工具执行或历史。
+
+**ModelPort**：Harness/Agent runtime 与 Provider 实现之间的 typed 解耦端口；Harness 只依赖 ModelPort，不绑具体 provider SDK 或协议，provider 实现位于此端口之后。
+
+**Capability**：Lens 管理的统一可执行抽象，涵盖 LLM 产生的 Call（MCP/tool/function）与 Owner-direct Capability command；所有 Call 先进入 pending 管线经风险与权限处理，Owner-direct command 绕过该管线。
 
 **MCP / tool / function**：由 Lens 管理的可执行 Capability；所有由 LLM 产生的 Call 先进入 pending 管线，经过风险和权限处理。
 
@@ -82,7 +96,7 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Reveal session**：Owner 开启的敏感原文查看会话；scope 最大为单 Task，TTL 由 Owner 配置且可无限，但 backend 重启后失效，所有读取均审计。
 
-**Task Persistent Reveal**：每个 Task 自带的版本化 `enabled | disabled` 原文配置；启用后整个 Task Thread 树的匹配查询跨重启直接返回原文，不使用 bearer，且每次读取仍审计。
+**Task Persistent Reveal**：每个 Task 自带的版本化 `persistentReveal=enabled | disabled` 原文配置；启用后整个 Task Thread 树的匹配查询跨重启直接返回原文，不使用 bearer，且每次读取仍审计。
 
 **User operability**：用户可在静态状态查看、修改、禁用、重排和恢复 Lens 管理的信息，并能中断、重试和单独控制 subagent。
 
@@ -92,13 +106,19 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Access**：约束 Agent/LLM 自动执行的 `Read < Workspace < External < Full` 递增基线；Owner 直接 Capability command 不受 Access/Policy 限制。`External` 包含项目外文件、网络、外部服务和外部进程。
 
-**Risk level**：`L0` 无副作用、`L1` 轻副作用、`L2` 高副作用、`L3` 重副作用。
+**LocalSecurityMode**（provisional）：loopback 安全模式 boundary；当前唯一模式 `trusted-local`，把所有能连本机端口的进程视为完整 Owner，不防恶意本地进程。
 
-**Approval mode**：`auto-approve`、`auto-review`、`ask`、`deny`。权限决定“能否”，审批决定“如何放行”；Owner 直接 Capability command 不进入该管线。
+**StorageEncryptionProvider**（provisional）：整库加密 capability boundary；当前唯一实现 `unencrypted`，启用请求稳定返回 `not_implemented`。
 
-**Event**：不可变的事实记录。用户修改、重放、审批和投影变化都产生新事件，不覆盖原始事件。
+**Risk level**：`L0` 无副作用、`L1` 轻副作用、`L2` 高副作用、`L3` 重副作用；默认映射 L0→auto-approve / L1→auto-review / L2→ask / L3→deny，未知风险 ask，用户可配置。
 
-**Actor**：触发事件的 Owner、Client、Agent 或系统主体；认证命令记录可信 clientId，免认证 loopback 命令只能记录 `local-anonymous`。
+**Approval mode**：`auto-approve`、`auto-review`、`ask`、`deny`。权限决定“能否”，审批决定“如何放行”；Owner 直接 Capability command 不进入该管线。注意区分三个相关概念：Approval（call-approval Wait 的解决结果）、Approval mode（本条，决策模式）、approved（Plan revision 状态）。
+
+**Event**：不可变的事实记录，携带 `schemaVersion`；预留 `EventUpcaster` boundary，当前每种 eventType 仅支持现行版本。用户修改、重放、审批和投影变化都产生新事件，不覆盖原始事件。
+
+**Causation ref / Correlation ref**：`causationId` 标记事件的直接因果来源；`correlationId` 连接一次用户意图或调用链。
+
+**Actor**：触发事件的 Owner、Client、Agent 或系统主体；认证命令记录可信 clientId，免认证 loopback 命令只能记录 `owner/local-anonymous`。
 
 **Archive / Hide / Delete**：Archive 级联停用目标闭包但可局部 Restore，Hide 只改变默认投影，Delete 经确认后从当前实例活动存储物理清除目标，不包含备份或外部副本。
 
@@ -115,7 +135,7 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 ## Relationships
 
 - Lens 是产品；`lens-core` 是后端核心；前端消费 control API 和事件流。
-- 首版每个 Lens 实例只有一个 Owner，可由多个 Client 操作；认证连接有可信 clientId，免认证 loopback 统一归因 `local-anonymous`。
+- 首版每个 Lens 实例只有一个 Owner，可由多个 Client 操作；认证连接有可信 clientId，免认证 loopback 统一归因 `owner/local-anonymous`。
 - Provider 只负责 LLM；Lens 负责 loop、History/Window/Effective Context、Plan、权限、Capability、Skill、subagent、Compression 和历史。
 - 透明与驾驭工程一体两面：透明是看得见，驾驭是管得住；User operability 提供可操作性。
 - Event 是事实来源；projection 是查询视图；用户 revision 是对事实的追加表达，不是事实覆盖。
@@ -135,4 +155,8 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 - **“透明 / Transparency”** 有信息流可见、执行前请示、决策可审计可回滚三种头条含义，另有“驾驭工程”作为上位框架候选，详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。
 - **“驾驭工程 / 软件层实现软件工程”** 当前为方向性定义，精确定义随全局设计细化。
 - **“Harness”与“server”** 曾被混用；约定 Harness 指模型–工具循环核心，server 指承载它并对外通信的进程边界。
+- **“Agent loop” / “Agent runtime” / “Harness”** 三者层次关系待澄清（产品概念 / 控制概念 / 分层名），详见 architecture.md。
+- **“Canonical Event”与“Event”** 关系待定：Phase 0 用 Canonical Event（Run-scoped），全局事件模型目标统一为 Event，待全局事件模型落地时定，详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。
+- **“Context revision”与“Window revision”** 关系待定：前者是对 Context 投影修改的上位候选，后者是具体子类候选，待领域模型细化时定。
+- **“Owner-direct execution”与“post-terminal execution segment”** 是同一概念的行为描述（Owner-direct）与技术对象名（post-terminal segment）两个侧面。
 - **Conversation 的公开 API 与跨 Run Context 选择方式** 尚未确定；当前只固定其与 Run 的领域关系，详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。
