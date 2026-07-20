@@ -351,3 +351,17 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 **Reversibility:** 一个迭代级；均为文档层改动。
 
 **Trigger — revisit when:** 实现首个 Policy aggregate / Budget / list query 等相关控制纵切时按 T5 对应条目决策；或下次文档治理 sprint 集中处理 T4/T6/T8。
+
+---
+
+## branching.md 任务分支命名与 git ref 冲突
+
+**Status:** deferred
+
+**Why deferred:** `branching.md §1` 写任务分支为 `u/<name>/<task>`（斜杠嵌套），但 git ref 规则不允许 `u/<name>`（文件）与 `u/<name>/<task>`（目录）共存 —— 实测创建 `u/miao/docs-governance` 时报 `cannot lock ref`。项目实际惯例用 `u/<name>-<task>`（连字符，如 `u/tuna-phase0-closeout`、`u/miao-docs-governance`）。文档与实际不一致，需修正 `branching.md`，但属文档治理，不阻塞当前 PR。
+
+**Current placeholder:** 任务分支实际用 `u/<name>-<task>`（连字符）；`branching.md` 文档仍写 `u/<name>/<task>`（待修正）。
+
+**Reversibility:** 小时级；纯文档改动。
+
+**Trigger — revisit when:** 下次文档治理 sprint，或有人按 `branching.md` 字面创建嵌套分支踩坑时，修正 §1/§2/§3 为 `u/<name>-<task>`。
