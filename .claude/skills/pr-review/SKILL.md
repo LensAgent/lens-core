@@ -98,7 +98,7 @@ AI 只标记，不决定是否合并。
 ## 第四步：输出（场景驱动）
 
 - **场景 1 / 3** → 对话报告：分维度列发现 + 顶部安全标记（若有）+ 收尾建议（提交 / 补测试 / rebase / 申请双人审）。
-- **场景 2** → `gh pr review <N> --body "<报告>"`，**不加 `--approve`**。
+- **场景 2** → `gh pr review <N> --comment --body-file <报告文件>`：`--comment` = 中性评论（符合「永不 approve」），`--body-file` 避免 shell 引号坑；**不加 `--approve` / `--request-changes`**。注意：不加 `--approve` 时 gh 强制要求 `--comment`（否则报错退出）。
 
 ## 三条铁律
 
