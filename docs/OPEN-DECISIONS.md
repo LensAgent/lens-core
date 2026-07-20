@@ -344,13 +344,13 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 **Status:** deferred
 
-**Why deferred:** 2026-07-20 构想文档审计发现 ~94 条候选，已处理高优先 T1（CONTEXT 术语补全）/T2（actor 全统一）/T3（phase-0 代码对齐）/T7（本批 3 条推迟项）；剩余 T4（跨文档矛盾统一 ~6）/T5（控制权限事件概念缺口 9）/T6（边界场景缺口 ~13）/T8（表述结构改进 ~17）共 ~45 条，需结合真实实现与领域细化分批处理，当前无法一次性拍板。
+**Why deferred:** 2026-07-20 构想文档审计发现约 94 条候选。产品与设计方向相关的结论已经通过 VISION 重构完成第一轮归并；剩余跨文档矛盾、控制权限事件缺口、边界场景和表述改进仍需要结合真实实现与领域细化分批处理，不能一次性拍板。
 
-**Current placeholder:** T4-T8 候选清单在 2026-07-20 审计对话记录（3 个 subagent 报告）中；本次不持久化到文件，留待下次文档治理 sprint 或相关纵切实现时按主题推进。
+**Current placeholder:** [VISION](./VISION.md) 现在是产品与设计意图的 canonical source，已将稳定约束、产品影响明显的暂定方向、设计派生规则和 ADR/OD 来源映射落盘。T4–T8 中纯技术、Phase 0 和文档治理事项继续留在本文件及 [docs-content-audit retro](./retro/docs-content-audit_v1.md)，不得被 VISION 正文提前固化。
 
 **Reversibility:** 一个迭代级；均为文档层改动。
 
-**Trigger — revisit when:** 实现首个 Policy aggregate / Budget / list query 等相关控制纵切时按 T5 对应条目决策；或下次文档治理 sprint 集中处理 T4/T6/T8。
+**Trigger — revisit when:** 实现首个 Policy aggregate / Budget / list query 等相关控制纵切时按 T5 对应条目决策；或下次文档治理 sprint 集中处理 T4/T6/T8，并同步更新 VISION 的受影响 ID 和来源映射。
 
 ---
 

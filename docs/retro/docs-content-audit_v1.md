@@ -5,7 +5,7 @@
 
 ## 1. 目标与范围
 
-审计 lens-core 全部**构想文档**（vision / architecture / domain-model / event-model / permissions / context-control / control-api / plan / subagents / provider-runtime / agent-loop / phase-0-harness_v5 / CONTEXT.md）的内容完整性，找出「可补充或调整」的点。区别于 doc-index-audit（索引/链接审计），本次是**内容/语义审计**。
+审计 lens-core 全部**构想文档**（VISION / architecture / domain-model / event-model / permissions / context-control / control-api / plan / subagents / provider-runtime / agent-loop / phase-0-harness_v5 / CONTEXT.md）的内容完整性，找出「可补充或调整」的点。区别于 doc-index-audit（索引/链接审计），本次是**内容/语义审计**。
 
 触发：PR #7 审查在 docs/invariant 维度发现文档契约问题后，进一步全面审计构想文档是否有其他缺口、矛盾或与代码脱节。
 
@@ -15,7 +15,7 @@
 
 | 层 | 覆盖文档 | 聚焦 |
 |---|---|---|
-| 产品/架构/领域 | vision / architecture / domain-model / CONTEXT | 概念缺口、文档间矛盾、与代码/ADR/OPEN-DECISIONS 脱节 |
+| 产品/架构/领域 | VISION / architecture / domain-model / CONTEXT | 概念缺口、文档间矛盾、与代码/ADR/OPEN-DECISIONS 脱节 |
 | 控制/权限/事件 | event-model / permissions / context-control / control-api | 权限/事件/控制流缺口、边界场景 |
 | 执行/runtime | phase-0-harness_v5 / plan / subagents / provider-runtime / agent-loop | 文档契约 vs src/ 代码、执行模型边界 |
 
@@ -119,8 +119,8 @@ a345305 docs(phase-0): align harness design with code reality
 - **#25** `provider-runtime.md` §4 SQLite 锁测试与 Phase 0 现状脱节未标注
 - **A-2** `architecture.md` §1 图与 §2 表的层名映射不清
 - **A-3/A-4** `architecture.md` §3/§5 未区分目标 vs Phase 0 现状（投影重建/control API 行为）
-- **V-1** `vision.md` §4 单 Owner 与 1-5 人团队的协作形态未说明
-- **V-2** `vision.md` §3 透明多维性质未体现（信息流/请示/审计三维度）
+- **V-1** `VISION.md` §4 单 Owner 与 1–5 人团队的协作形态未说明
+- **V-2** `VISION.md` §3 透明多维性质未体现（信息流/请示/审计三维度）
 - **D-1~D-11** `domain-model.md`：Skill 领域位置、Policy aggregate 身份+Wait 重算、depth 2/并发 5 默认值、subagent-run 是 typed command、Plan completed 是 iteration 级终态、post-terminal segment 无 suspend 原因、Call 涵盖 Owner-direct、Hide 的 actor/范围、Approval 行与 mode 关系、Run/post-terminal 互斥入表、Thread-Task 状态组合矩阵
 - **#6/#7** `subagents.md`：depth 定义（root=0 还是 1）、并发 5 作用域（树维度）
 - **#13** `provider-runtime.md` §1 fallback「5 次」的配置通道未指明
