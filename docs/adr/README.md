@@ -26,4 +26,4 @@ ADR 记录难逆转、存在真实权衡且未来需要解释“为什么”的�
 
 旧的 GitFlow、后端前端拆分和 MIT ADR 已迁入 [waste/docs/adr](../../waste/docs/adr/)，只作为历史理由，不属于 active ADR。当前 canonical 结果分别由 [branching](../branching.md)、[architecture](../architecture.md) / 根 [README](../../README.md) 和根 [LICENSE](../../LICENSE) 直接规定；不会为它们恢复或新建重申 ADR。
 
-Phase 0 的 HTTP/SSE 细节见 [Phase 0 Harness 设计](../design/phase-0-harness_v5.md)，不另建重复 ADR。
+Phase 0 的 HTTP/SSE 细节见 [Phase 0 Harness 设计](../design/phase-0-harness_v5.md)；早期的阶段性 HTTP/SSE 决策 `0004-phase0-http-sse-transport` 已并入 [0007](./0007-local-http-control-api.md)，历史副本在 [waste/docs/adr](../../waste/docs/adr/)，不另建重复 ADR。

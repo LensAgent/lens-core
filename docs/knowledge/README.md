@@ -11,7 +11,7 @@
 | 零基础 / 会 vibe coding，先建心智 | [AI 协作](./engineering-with-ai.md) |
 | 查术语和关系 | [CONTEXT](../../CONTEXT.md) |
 | 查架构和对象 | [架构总览](../architecture.md) · [领域模型](../domain-model.md) |
-| 查 Agent 控制 | [Agent loop](../agent-loop.md) · [信息视图与 Compression](../context-control.md) |
+| 查 Agent 控制 | [Agent loop](../agent-loop.md) · [Provider/Runtime](../provider-runtime.md) · [信息视图与 Compression](../context-control.md) |
 | 查权限 | [权限模型](../permissions.md) |
 | 查 Plan / subagent | [Plan](../plan.md) · [Subagent](../subagents.md) |
 | 查 API 和事件 | [Control API](../control-api.md) · [事件模型](../event-model.md) |
@@ -34,6 +34,7 @@
 | `docs/architecture.md` | 分层边界、事实与投影、运行时和控制边界 | 设计全局模块时 |
 | `docs/domain-model.md` | Project、Task、Thread、Agent、Run 等对象 | 讨论领域对象时 |
 | `docs/agent-loop.md` | Agent loop 状态机、中断和重试 | 讨论运行行为时 |
+| `docs/provider-runtime.md` | Provider 边界、多 provider fallback、流可见性 | 讨论 provider/runtime 时 |
 | `docs/context-control.md` | Context、revision、压缩和调用修改 | 讨论上下文时 |
 | `docs/permissions.md` | Access、Risk、approval 和 review | 讨论权限时 |
 | `docs/plan.md`、`docs/subagents.md` | Plan 工作流与多 Agent | 讨论工作流时 |
