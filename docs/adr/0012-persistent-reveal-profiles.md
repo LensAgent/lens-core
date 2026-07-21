@@ -2,6 +2,8 @@
 
 **Status:** superseded by ADR-0014（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · superseded history; current product direction is `V-TRANS-007` and `V-SEC-006` via ADR-0014。
+
 ## Context
 
 临时 Reveal session 依赖 bearer grant，并在 backend 重启后失效。Owner 还需要为特定 scope 持久开启原文；若直接持久化 bearer，会增加秘密保管、轮换和跨 Client 分发问题，而该需求本质上是长期关闭一部分脱敏策略。

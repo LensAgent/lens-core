@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-CTRL-004`–`V-CTRL-007`、`V-OPEN-003`–`V-OPEN-004`
+
 ## Context
 
 前端另立，核心必须提供跨语言、可观测、可恢复的 headless 控制接口。未来可能需要 WebSocket，但首版应先验证 Command、Query 和事件语义。

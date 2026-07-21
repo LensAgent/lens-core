@@ -1,5 +1,13 @@
 # Phase 0 · Harness 基础闭环
 
+## VISION coverage
+
+- Source: [VISION](../VISION.md) §2、§6.1–§6.2、§7.3、§8.5。
+- Covers: `V-PROD-001`–`V-PROD-003`、`V-CTRL-005`–`V-CTRL-007`、`V-EVENT-001`、`V-EVENT-002`、`V-ACC-001`、`V-ACC-002`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-OPEN-004`、`V-OPEN-007` 及 Phase 0 相关 OD 允许本阶段使用 HTTP/SSE、内存 EventStore、fake model 和单 Run；这些不构成最终产品承诺。
+- Deviations: 本文件明确是 Phase 0 子集，尚未实现完整 Project/Task/Thread、权限、审批、持久化和多 Agent；这些缺口不得反向修改 VISION 的目标模型。
+- Validation: 本文测试与验收必须覆盖模型成功、非法调用、工具失败、模型错误、取消、SSE replay/live、断线恢复和稳定错误反馈，并标记未覆盖的全局能力。
+
 > 状态：Phase 0 功能已完成并合入 dev；发布闭环待双人专项 review；仅适用于本阶段
 >
 > 本文是 Phase 0 当前的唯一计划与验收源。实现、审阅和收尾应以本文的目标、边界、接口、协议、测试和未决事项为准。

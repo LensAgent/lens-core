@@ -17,7 +17,7 @@ Pre-alpha、全局设计期。Phase 0 Harness、HTTP/SSE adapter 和 Demo CLI �
 ## Grounding 顺序
 
 1. 术语与领域关系 → [CONTEXT.md](./CONTEXT.md)
-2. 产品目标与边界 → [vision](./docs/vision.md)
+2. 产品与设计意图 → [VISION](./docs/VISION.md)
 3. 架构与数据模型 → [architecture](./docs/architecture.md)、[domain-model](./docs/domain-model.md)、[event-model](./docs/event-model.md)、[provider-runtime](./docs/provider-runtime.md)
 4. 控制语义 → [context-control](./docs/context-control.md)、[permissions](./docs/permissions.md)、[plan](./docs/plan.md)、[subagents](./docs/subagents.md)
 5. 流程规则 → [workflow](./docs/workflow.md)、[branching](./docs/branching.md)、[code-review](./docs/code-review.md)
@@ -30,7 +30,8 @@ Pre-alpha、全局设计期。Phase 0 Harness、HTTP/SSE adapter 和 Demo CLI �
 - 先读项目文档再行动；事实不确定时查文件，不凭空补全。
 - 不替零基础成员盲写不可理解的代码，优先解释、示范和验证。
 - 认证、授权、加密、输入校验和密钥处理必须由人逐行审查。
-- 原始信息不丢失；修改产生 revision/event，推迟事项进入 OPEN-DECISIONS，决策进入 ADR，术语进入 CONTEXT。
+- 原始信息不丢失；修改产生 revision/event，产品与设计意图进入 VISION，推迟事项进入 OPEN-DECISIONS，决策理由进入 ADR，术语进入 CONTEXT。
+- VISION 是产品与设计意图的 canonical source；设计文档必须声明覆盖的 VISION ID，偏离必须通过 VISION revision、ADR 或 OPEN-DECISIONS 记录。
 - 小粒度 Conventional Commit；一个逻辑变更一个 commit。
 
 ## Grill 方法

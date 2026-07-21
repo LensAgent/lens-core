@@ -6,7 +6,7 @@
 
 | 需要 | 文档 |
 |---|---|
-| 了解 Lens | [README](../../README.md) · [Vision](../vision.md) |
+| 了解 Lens | [README](../../README.md) · [VISION](../VISION.md) |
 | 新人第一天，不知道从哪开始 | [新人引导](./onboarding.md) |
 | 零基础 / 会 vibe coding，先建心智 | [AI 协作](./engineering-with-ai.md) |
 | 查术语和关系 | [CONTEXT](../../CONTEXT.md) |
@@ -28,7 +28,7 @@
 |------|--------|--------|
 | `README.md` | 项目门面：是什么 / 为什么 / 技术栈 | 入项目第一眼 |
 | `CONTEXT.md` | 术语表（领域语言精确定义） | 遇到不认识的词 |
-| `docs/vision.md` | 构想：目标 / 范围 / 场景 / 验收 / 风险 | 想懂产品要做什么 |
+| `docs/VISION.md` | 产品与设计意图：领域骨架 / 约束 / 范围 / 场景 / 验收 / ADR-OD 映射 | 生成或理解全局设计 |
 | `docs/design/phase-0-harness_v5.md` | Phase 0 Harness、HTTP/SSE、Demo CLI 的完整设计、协议、DoD 和实施拆分 | 实现、收尾和 review 时 |
 | `docs/retro/phase-0-harness_v1.md` | Phase 0 验证证据、边界和发布 review gate | 合入 dev 后收尾时 |
 | `docs/architecture.md` | 分层边界、事实与投影、运行时和控制边界 | 设计全局模块时 |
@@ -72,12 +72,12 @@
 当 AI 助手在本仓库工作时：
 
 1. 先读项目根 `AGENTS.md` 或 `CLAUDE.md`，再读本索引；
-2. 项目相关问题按 **CONTEXT（术语）→ architecture / workflow / branching / code-review（模型与规则）→ ADR（决策）→ OPEN-DECISIONS（未决）** grounding；
+2. 项目相关问题按 **CONTEXT（术语）→ VISION（产品与设计意图）→ architecture / workflow / branching / code-review（模型与规则）→ ADR（决策理由）→ OPEN-DECISIONS（未决）** grounding；
 3. 不确定就读对应文档，不凭空补全；
 4. 零基础成员问问题时，优先教而不是替写；
 5. 遇到 Phase 0 与全局设计差异，先按 Phase 0 设计的明确边界工作，不把精简协议误认为最终产品模型。
 
-文档按职责解释：`CONTEXT.md` 决定术语含义，产品/架构/控制文档决定当前行为，accepted ADR 解释仍有效的难逆转选择，OPEN-DECISIONS 只记录未定事项而不提供规则。出现跨职责矛盾时不得按文件距离或 mtime 猜测；停止固化冲突，报告并通过 Grill/决策流程修订 canonical 文档。
+文档按职责解释：`CONTEXT.md` 决定术语含义，`VISION.md` 决定产品与设计意图，架构/领域/控制文档展开当前行为，accepted ADR 解释仍有效的难逆转选择，OPEN-DECISIONS 只记录未定事项而不提供最终规则。出现跨职责矛盾时不得按文件距离或 mtime 猜测；停止固化冲突，报告并通过 Grill/决策流程修订 canonical 文档。
 
 ## 五、怎么贡献（沉淀纪律）
 

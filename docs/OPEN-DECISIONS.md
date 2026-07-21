@@ -6,9 +6,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-test-runtime"></a>
 ## 测试框架与跨 runtime 基线
 
 **Status:** provisional
+**VISION landing:** [VISION](./VISION.md) · `V-OPEN-007`
 
 **Current placeholder:** Phase 0 使用 Node.js LTS、pnpm、ESM、tsc/tsx、Vitest；核心接口不依赖具体测试 runner。产品级方案仍需在 Node 与 Bun 上验证。
 
@@ -20,9 +22,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-http-route"></a>
 ## HTTP route 形态
 
 **Status:** open
+**VISION landing:** [VISION](./VISION.md) · `V-CTRL-005`、`V-CTRL-007`
 
 **Current placeholder:** service 层固定 typed Command/Query/event contract，HTTP adapter 保持可替换。Phase 0 使用资源型 `/runs` 路由验证闭环，但不把这组路由视为最终产品 API。
 
@@ -32,9 +36,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-external-auth"></a>
 ## Bearer token 防重放与外部认证策略
 
 **Status:** open
+**VISION landing:** [VISION](./VISION.md) · `V-OPEN-003`
 
 **Current placeholder:** 外部绑定必须认证，不允许匿名。RSA Client 认证已由 [ADR-0010](./adr/0010-rsa-request-signing.md) 决定（RFC 9421 + `rsa-pss-sha512` + per-request nonce + 重启隔离），本条只覆盖剩余的 bearer token（预定义 token）路径与外部绑定的整体认证策略选择（何时用 bearer、何时用 RSA、二者能否共存）。默认 loopback，外部绑定显式开启；明文 HTTP 若配置必须在 UI 与 backend logs 警告。
 
@@ -46,9 +52,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-websocket"></a>
 ## WebSocket 与双向 transport
 
 **Status:** provisional
+**VISION landing:** [VISION](./VISION.md) · `V-OPEN-004`
 
 **Current placeholder:** Phase 0 使用 HTTP Command/Query + SSE；HTTP 负责 create/status/history/cancel，SSE 负责事件回放和直播。未来 WebSocket 复用相同 event、cursor 和 command contract，不另造领域模型。
 
@@ -60,9 +68,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-transparency"></a>
 ## 透明性的“头条含义”
 
 **Status:** provisional
+**VISION landing:** [VISION](./VISION.md) · `V-OPEN-001`
 
 **Why deferred:** 经验缺口 + 无法预判。信息流可见、执行前请示、决策可审计可回滚三种透明维度的相对价值，需要原型和真实编程任务验证。
 
@@ -74,9 +84,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-project-posture"></a>
 ## 项目姿态
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · `V-SCOPE-006`
 
 **Why deferred:** 是否商业化、是否接受外部贡献当前没有足够信息判断；全量开源、open core 和私有内部对 README、PR 文化和仓库公开策略的影响是结构性的。
 
@@ -88,9 +100,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-loop-protection"></a>
 ## Phase 0 Harness — 无限循环保护是否进入产品行为？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** 当前目标是验证错误恢复代码质量，尚无真实模型和运行任务数据判断最大轮次、重复错误熔断或资源上限。
 
@@ -102,9 +116,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-multi-tool"></a>
 ## Phase 0 Harness — 多工具调用采用顺序还是并行？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** Phase 0 仅需验证单工具调用闭环，当前无法预判 provider 是否返回多个调用，以及工具是否存在副作用和依赖关系。
 
@@ -116,9 +132,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-wait-cardinality"></a>
 ## Wait cardinality — 同一个 Run 是否允许多个 active Wait？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** 需要先研究 OpenCode 与 Codex 对并行 tool call、审批队列、部分批准和拒绝传播的实际实现，当前没有足够依据决定首版是否值得承担多 Wait 状态复杂度。
 
@@ -130,9 +148,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-provider"></a>
 ## Phase 0 Harness — 真实模型与 provider adapter 选什么？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** 当前没有 provider、凭据和真实任务数据，无法判断 adapter SDK、原始响应解析和模型协议兼容性的长期取舍。
 
@@ -144,9 +164,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-tool-timeout"></a>
 ## Phase 0 Harness — 工具 timeout 与强制终止策略是什么？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** 当前只有 deterministic tool 和 fake tool，无法预判文件、进程、网络工具的执行时间、可取消性和跨平台终止行为。
 
@@ -158,9 +180,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-run-history"></a>
 ## Phase 0 Harness — Run 历史是否需要持久化？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** Phase 0 只验证事件产生、回放和 HTTP history，尚无重启恢复、多实例部署或历史保留周期的实际需求。
 
@@ -172,9 +196,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-remote-server"></a>
 ## Phase 0 Harness — Server 是否允许远程访问？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · `V-CTRL-006`、`V-OPEN-003`
 
 **Why deferred:** Server 持有模型和工具执行权，当前没有认证、授权和远程部署方案；开放 host 会扩大执行面。
 
@@ -186,9 +212,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-sqlite-encryption"></a>
 ## SQLite encryption — 如何实现可迁移整库加密与运行时密钥保护？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · `V-SEC-005`、`V-OPEN-006`
 
 **Why deferred:** 整库加密库、Node/Bun/三平台兼容、KDF、GUI 解锁通道、key-file 处理、运行时安全内存、轮换和备份共同构成安全边界，当前没有足够实现与审计依据。纯软件也不能承诺抵抗管理员、内核或完整进程内存读取。
 
@@ -200,9 +228,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-event-envelope"></a>
 ## Phase 0 与全局 Event envelope 的关系
 
 **Status:** provisional
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** 全局事件模型要求 `eventId`、`occurredAt`、actor、Project/Task/Thread/Agent 关联和 schema version；Phase 0 尚未实现这些领域对象，补默认值会制造虚假身份。
 
@@ -214,9 +244,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-event-evolution"></a>
 ## Event schema evolution — 第二版事件如何兼容既有历史？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** 项目尚无运行代码或持久历史，也没有任何 eventType 的第二版 schema，当前无法用真实变化评估 upcaster、迁移或多版本读取成本。
 
@@ -228,9 +260,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-toolchain"></a>
 ## 产品级 TypeScript 工具链 — Node/Bun 与发布基线最终如何固化？
 
 **Status:** provisional
+**VISION landing:** [VISION](./VISION.md) · `V-OPEN-007`
 
 **Why deferred:** Phase 0 只需要一个稳定、可替换的开发基线，当前没有足够跨平台 CI 和正式发布经验判断产品级 runtime、打包和测试方案。
 
@@ -242,9 +276,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-local-threat"></a>
 ## Local process threat model — Lens 应防哪些本地进程？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · `V-SEC-004`、`V-OPEN-002`
 
 **Why deferred:** 尚未确定首版只防恶意网页、还要隔离其他 OS 用户，还是需要防同一用户下的不可信进程。不同边界分别需要 Host/Origin、Client credential/ACL IPC、独立服务账户或外部信任根，复杂度差异很大。
 
@@ -256,9 +292,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-conversation-api"></a>
 ## Phase 0 Conversation — Conversation API 的公开形状是什么？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · `V-DOM-004`、`V-OPEN-005`
 
 **Why deferred:** 当前没有前端连续对话、Conversation 列表或跨 Run 操作的真实需求，提前设计资源、权限和历史接口会把未来产品模型固化得过早。
 
@@ -270,9 +308,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-cross-run-context"></a>
 ## Phase 0 Conversation — 跨 Run Context 如何显式选择？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · `V-DOM-003`、`V-DOM-004`、`V-OPEN-005`
 
 **Why deferred:** 尚无真实任务数据说明用户需要自动继承哪些历史、如何截断 Context，或是否需要用户编辑和确认继承范围。
 
@@ -284,9 +324,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-tool-failure"></a>
 ## tool.call 失败的协议形态 — harness.error 还是 tool.result？
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** Phase 0 为简化事件形状，对 `TOOL_NOT_FOUND` / `TOOL_ARGUMENTS_INVALID` 用 `harness.error(recoverable)` 替代配对 `tool.result`；是否在未来 phase 统一为 `tool.result(ok:false)` 取决于多消费者（UI、跨进程订阅、外部审计）重建 tool 生命周期的真实需求，当前只有 CLI/SSE 单消费者，无法预判。
 
@@ -298,9 +340,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-command-id"></a>
 ## Phase 0 control API — commandId 去重与 expectedVersion 未实现
 
 **Status:** provisional
+**VISION landing:** [VISION](./VISION.md) · `V-CTRL-005`（当前仅为全局目标映射）
 
 **Why deferred:** control-api.md §2 描述的 commandId 永久去重、canonical request hash、expectedVersion conflict error 是全局 control plane 能力；Phase 0 HTTP adapter 只实现 `/runs` POST/GET/history/cancel/events，无 commandId 处理、无 expectedVersion、无 conflict error code。文档声称与代码现状存在被误读为矛盾的风险。
 
@@ -312,9 +356,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-loopback-csrf"></a>
 ## Phase 0 loopback Host/Origin/CSRF 校验未实现
 
 **Status:** provisional
+**VISION landing:** [VISION](./VISION.md) · `V-CTRL-006`（当前仅为安全缺口映射）
 
 **Why deferred:** control-api.md §5 要求 loopback 校验 Host allowlist、Origin allowlist、拒绝跨域、拒绝 simple Content-Type；Phase 0 Express app 无任何 Host/Origin/CORS 中间件。ADR-0007 已声明 Phase 0 不提供远程访问，但本地 CSRF 防护同样未实现。
 
@@ -326,9 +372,11 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
+<a id="od-event-naming"></a>
 ## Phase 0 event type 命名映射
 
 **Status:** provisional
+**VISION landing:** [VISION](./VISION.md) · 来源映射（暂不进入规范正文）
 
 **Why deferred:** Phase 0 实现用 `model.turn` / `tool.call` / `tool.result` / `harness.error`；全局 event-model 用 `llm.*` / `call.*` 前缀，且 §4 顶层分类未列 `harness.*` 类。命名分歧此前未在 OPEN-DECISIONS 显式标注，存在被误读为文档矛盾的风险。
 
@@ -340,14 +388,32 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 ---
 
-## 构想文档审计 — T4-T8 候选分批处理
+<a id="od-doc-audit"></a>
+## 构想文档审计 — T4–T8 候选分批处理
 
 **Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（治理事项，不进入产品规范正文）
 
-**Why deferred:** 2026-07-20 构想文档审计发现 ~94 条候选，已处理高优先 T1（CONTEXT 术语补全）/T2（actor 全统一）/T3（phase-0 代码对齐）/T7（本批 3 条推迟项）；剩余 T4（跨文档矛盾统一 ~6）/T5（控制权限事件概念缺口 9）/T6（边界场景缺口 ~13）/T8（表述结构改进 ~17）共 ~45 条，需结合真实实现与领域细化分批处理，当前无法一次性拍板。
+**Why deferred:** 2026-07-20 构想文档审计发现约 94 条候选。产品与设计方向相关的结论已经通过 VISION 重构完成第一轮归并；剩余跨文档矛盾、控制权限事件缺口、边界场景和表述改进仍需要结合真实实现与领域细化分批处理，不能一次性拍板。
 
-**Current placeholder:** T4-T8 候选清单在 2026-07-20 审计对话记录（3 个 subagent 报告）中；本次不持久化到文件，留待下次文档治理 sprint 或相关纵切实现时按主题推进。
+**Current placeholder:** [VISION](./VISION.md) 现在是产品与设计意图的 canonical source，已将稳定约束、产品影响明显的暂定方向、设计派生规则和 ADR/OD 来源映射落盘。T4–T8 中纯技术、Phase 0 和文档治理事项继续留在本文件及 [docs-content-audit retro](./retro/docs-content-audit_v1.md)，不得被 VISION 正文提前固化。
 
 **Reversibility:** 一个迭代级；均为文档层改动。
 
-**Trigger — revisit when:** 实现首个 Policy aggregate / Budget / list query 等相关控制纵切时按 T5 对应条目决策；或下次文档治理 sprint 集中处理 T4/T6/T8。
+**Trigger — revisit when:** 实现首个 Policy aggregate / Budget / list query 等相关控制纵切时按 T5 对应条目决策；或下次文档治理 sprint 集中处理 T4/T6/T8，并同步更新 VISION 的受影响 ID 和来源映射。
+
+---
+
+<a id="od-branching"></a>
+## branching.md 任务分支命名与 git ref 冲突
+
+**Status:** deferred
+**VISION landing:** [VISION](./VISION.md) · 来源映射（治理事项，不进入产品规范正文）
+
+**Why deferred:** `branching.md §1` 写任务分支为 `u/<name>/<task>`（斜杠嵌套），但 git ref 规则不允许 `u/<name>`（文件）与 `u/<name>/<task>`（目录）共存 —— 实测创建 `u/miao/docs-governance` 时报 `cannot lock ref`。项目实际惯例用 `u/<name>-<task>`（连字符，如 `u/tuna-phase0-closeout`、`u/miao-docs-governance`）。文档与实际不一致，需修正 `branching.md`，但属文档治理，不阻塞当前 PR。
+
+**Current placeholder:** 任务分支实际用 `u/<name>-<task>`（连字符）；`branching.md` 文档仍写 `u/<name>/<task>`（待修正）。
+
+**Reversibility:** 小时级；纯文档改动。
+
+**Trigger — revisit when:** 下次文档治理 sprint，或有人按 `branching.md` 字面创建嵌套分支踩坑时，修正 §1/§2/§3 为 `u/<name>-<task>`。

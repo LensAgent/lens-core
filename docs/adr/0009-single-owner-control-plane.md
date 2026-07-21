@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-SCOPE-001`、`V-CTRL-004`
+
 ## Context
 
 Lens 面向个人与小团队，但首版首先验证本地透明控制闭环。若直接支持多人共享实例，需要同时引入用户、membership、role、撤权、并发审计和更复杂的密钥生命周期，显著扩大安全边界。
