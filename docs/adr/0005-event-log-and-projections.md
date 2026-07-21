@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-EVENT-001`–`V-EVENT-004`
+
 ## Context
 
 Lens 必须保留原始 History/Window/Effective Context snapshot、Call、Result、审批、revision、重试和副作用，同时支持按 Thread、Agent 和 Run 快速查询。单一可变状态会削弱透明性和恢复能力。

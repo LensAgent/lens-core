@@ -1,5 +1,13 @@
 # 架构总览
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §2、§4、§5、§6。
+- Covers: `V-PROD-001`–`V-PROD-003`、`V-TRANS-001`–`V-TRANS-003`、`V-CTRL-001`–`V-CTRL-005`、`V-EVENT-001`–`V-EVENT-004`、`V-SEC-005`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-OPEN-003`、`V-OPEN-006`、`V-OPEN-007` 仍由安全设计、存储设计和工具链验证决定；HTTP route 继续受 `V-CTRL-007` 约束。
+- Deviations: 无已知产品语义偏离；SQLite 明文、单 writer 和 runtime/toolchain 状态是当前实现边界，不是产品能力承诺。
+- Validation: 与 [domain-model](./domain-model.md)、[event-model](./event-model.md)、[permissions](./permissions.md) 和 [control-api](./control-api.md) 的职责、事务和事件契约交叉核对；设计变更必须回链稳定 VISION ID。
+
 ## 1. 边界
 
 `lens-core` 是独立的 headless Agent harness。provider 只提供 LLM 能力；Lens 自己实现所有控制、执行和追溯。前端另立，通过 control API 和事件流消费核心状态。

@@ -1,5 +1,13 @@
 # 事件模型
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §5.3、§6.4、§8.5。
+- Covers: `V-EVENT-001`–`V-EVENT-004`、`V-DOM-005`–`V-DOM-008`、`V-TRANS-002`–`V-TRANS-003`、`V-CTRL-003`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-OPEN-004`、`V-OPEN-006` 影响 transport、事件版本迁移和存储实现；具体 EventUpcaster 策略仍未决。
+- Deviations: 无已知产品语义偏离；当前仅实现现行 schemaVersion 和单 writer 是实现阶段边界。
+- Validation: 事件 envelope、不可变性、revision、projection 重建、cursor 补发和 Delete 审计必须通过 schema、事务和恢复测试验证。
+
 ## 1. Event envelope
 
 所有事件使用版本化 typed envelope：

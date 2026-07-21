@@ -1,5 +1,13 @@
 # History、Window、Effective Context 与压缩
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §4.1、§5.2、§6.5、§8.1。
+- Covers: `V-TRANS-001`、`V-TRANS-002`、`V-TRANS-005`–`V-TRANS-007`、`V-DOM-003`、`V-DOM-004`、`V-SEC-006`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-OPEN-002`、`V-OPEN-005` 保留敏感原文、Persistent Reveal 和跨 Run Context 的安全及产品选择。
+- Deviations: 无已知产品语义偏离；运行时 overlay 与 Phase 0 缺失能力不得被当作已持久化产品能力。
+- Validation: Context source、Window revision、Effective Context snapshot、Reveal scope 和后续请求边界必须分别验证，禁止覆盖已发送事实。
+
 ## 1. 三段信息模型
 
 每个 Agent 独立维护三种视图：

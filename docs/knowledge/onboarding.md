@@ -4,7 +4,7 @@
 
 ## Day 1：建立心智模型
 
-1. 读 [README](../../README.md) 和 [Vision](../vision.md)。
+1. 读 [README](../../README.md) 和 [VISION](../VISION.md)。
 2. 读 [CONTEXT](../../CONTEXT.md)，掌握 Lens、Agent、Thread、Run、History、Window、Effective Context、Plan 和权限术语。
 3. 读 [带着判断用 AI](./engineering-with-ai.md)。
 4. 了解 [藏经阁总索引](./README.md) 和 grounding 顺序。

@@ -1,5 +1,13 @@
 # Plan 工作流
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §5.4、§7.1、§8.3。
+- Covers: `V-CTRL-003`、`V-DOM-006`、`V-DOM-007`、`V-TRANS-001`–`V-TRANS-003`、`V-ACC-001`、`V-ACC-002`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-SCOPE-004` 保持 Plan 非强制入口；新的 approval、budget 和 iteration 细节必须保留可逆 revision 边界。
+- Deviations: 无已知产品语义偏离；本文件只定义 Plan aggregate，不把所有执行强行改造成 Plan 执行。
+- Validation: revision、approval、binding、pause、patch、失败和恢复路径必须检查原始事实保留及后续 Run 的 binding timeline。
+
 ## 1. 定位
 
 Plan 是可选工作流，不是所有执行的必经门。没有 Plan 时，Agent 可以按权限策略执行，但 Lens 必须记录用户请求、Effective Context snapshot、审批结果、调用链、文件/外部影响和最终结果。

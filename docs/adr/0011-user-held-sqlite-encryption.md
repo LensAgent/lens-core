@@ -2,6 +2,8 @@
 
 **Status:** provisional（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-SEC-005`、`V-OPEN-006`
+
 ## Context
 
 Lens 的事件库会保存 Effective Context、Call、Result 和其他敏感历史。系统密钥存储能简化本机解锁，却会把数据库绑定到操作系统账户，削弱跨机器迁移；只加密部分字段又容易遗漏索引、WAL 或临时数据。

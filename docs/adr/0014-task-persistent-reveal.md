@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-TRANS-007`、`V-SEC-006`
+
 ## Context
 
 ADR-0012 把长期 Reveal 设计成可带 profileId、scope 和 filters 的独立 Profile aggregate。实际需求是让某个 Task 始终开启原文；独立 Profile、双布尔状态和细粒度 filters 增加了不需要的对象与组合语义。

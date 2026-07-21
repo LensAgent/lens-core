@@ -2,6 +2,8 @@
 
 **Status:** accepted（2026-07-19）
 
+**VISION landing:** [VISION](../VISION.md) · `V-DOM-005`–`V-DOM-007`
+
 ## Context
 
 Task completion、父 Run 收束、Archive 和 Delete 都需要判断子级责任是否已经终结。若把 subagent 建成独立对象或直接从最后一个 Run 推导终态，会分别造成重复的 Agent 模型，或无法稳定表达 retry、detach/adopt 与迟到结果。

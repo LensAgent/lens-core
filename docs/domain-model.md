@@ -1,5 +1,13 @@
 # 领域模型
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §5、§8。
+- Covers: `V-DOM-001`–`V-DOM-008`、`V-TRANS-005`–`V-TRANS-007`、`V-CTRL-003`、`V-EVENT-001`–`V-EVENT-003`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-DOM-004`、`V-OPEN-005` 保留 Conversation API 与跨 Run Context 的显式选择边界；具体状态矩阵在本文件维护。
+- Deviations: 无已知产品语义偏离；Phase 0 未实现的 Project/Task/Thread 全局持久化不改变本领域目标。
+- Validation: 状态轴、父子关系、Archive/Restore、completionState 与 Run/Agent lifecycle 的约束在后续章节逐项核对；实现必须覆盖正常、拒绝和恢复路径。
+
 ## 1. 层级关系
 
 ```text

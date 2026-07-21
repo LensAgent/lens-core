@@ -1,5 +1,13 @@
 # 权限、风险与审批
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §4.2、§6.2–§6.5、§8.2。
+- Covers: `V-CTRL-001`、`V-CTRL-002`、`V-CTRL-004`、`V-CTRL-005`、`V-SEC-001`–`V-SEC-006`、`V-TRANS-007`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-OPEN-002`、`V-OPEN-003`、`V-OPEN-006` 保留本地威胁模型、外部认证和整库加密的安全边界。
+- Deviations: 无已知产品语义偏离；`trusted-local` 和 SQLite 明文只表示当前安全边界，不能升级为安全保证。
+- Validation: 每条 Capability Call 必须核对 Access、Risk、Policy、approval、actor、版本和审计路径；安全关键实现需人工逐行审查。
+
 ## 1. 两个维度
 
 **Access** 表示 Agent/LLM 自动执行的默认递增能力范围：

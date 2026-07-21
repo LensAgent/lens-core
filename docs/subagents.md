@@ -1,5 +1,13 @@
 # Subagent
 
+## VISION coverage
+
+- Source: [VISION](./VISION.md) §5.1、§5.3、§8.4。
+- Covers: `V-DOM-001`–`V-DOM-003`、`V-DOM-005`–`V-DOM-007`、`V-TRANS-001`、`V-TRANS-002`、`V-CTRL-003`、`V-ACC-001`、`V-ACC-002`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Assumptions/open: `V-DOM-004`、`V-OPEN-005` 保留跨 Run Context 的显式 snapshot/选择；资源限制和 parallel 语义仍需真实任务验证。
+- Deviations: 无已知产品语义偏离；默认深度、并发和 budget 是当前 provisional 运行约束，不是永久产品上限。
+- Validation: 必须验证独立 Thread/Agent/Context、继承事件、wait/parallel、detach/adopt、失败/取消/恢复和父级完成阻塞路径。
+
 ## 1. 独立 Agent
 
 subagent 是绑定新子 Thread、带父级关系的完整 Agent，不是另一种对象类型或专属生命周期。它拥有自己的 History、Window、Effective Context、Compression、Plan、权限、provider/model、Capability、Skill、事件视图和 Run。每个 Thread 只绑定一个 Agent；subagent 默认使用全新 Window，只有显式传入的 information snapshot refs 才共享。
