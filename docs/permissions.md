@@ -3,7 +3,7 @@
 ## VISION coverage
 
 - Source: [VISION](./VISION.md) §4.2、§6.2–§6.5、§8.2。
-- Covers: `V-CTRL-001`、`V-CTRL-002`、`V-CTRL-004`、`V-CTRL-005`、`V-CTRL-009`、`V-SEC-001`–`V-SEC-006`、`V-TRANS-007`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Covers: `V-CTRL-001`、`V-CTRL-002`、`V-CTRL-004`、`V-CTRL-005`、`V-CTRL-009`、`V-SEC-001`–`V-SEC-008`、`V-TRANS-007`、`V-DERIVE-001`–`V-DERIVE-005`。
 - Assumptions/open: `V-OPEN-002`、`V-OPEN-003`、`V-OPEN-006` 保留本地威胁模型、外部认证和整库加密的安全边界。
 - Deviations: 无已知产品语义偏离；`trusted-local` 和 SQLite 明文只表示当前安全边界，不能升级为安全保证。
 - Validation: 每条 Capability Call 必须核对 Access、Risk、Policy、approval、actor、版本和审计路径；安全关键实现需人工逐行审查。
@@ -21,7 +21,7 @@
 
 四级 Access 是 Agent/LLM 的默认基线，不取代操作级控制。Owner command 可以按 tool、path、command、network/service target 等对象配置 Agent 规则，既可收紧也可放宽基线；免认证 loopback 的 `owner/local-anonymous` 具有同等配置权。Agent/LLM 只能提议或收紧，不能自行放宽。最终 Agent Call 判定必须同时展示基线等级和命中的操作级规则。
 
-Owner 直接发起 patch apply、Call replay 或其他 Capability command 时，完全绕过 Access、Risk、Policy 和 approval 计算，只执行 command schema、状态、expectedVersion、幂等和目标存在性校验。Delete、replay 等两阶段确认仍由各自 command contract 强制，但不属于 Agent Policy。
+Owner 直接发起 patch apply、Call replay 或其他 Capability command 时，可以绕过 Agent 的 Access、Risk、Policy 和 approval 计算，但仍执行 command schema、状态、expectedVersion、幂等、目标存在性和系统安全不变量校验。Delete、replay 等两阶段确认仍由各自 command contract 强制；Owner-direct 不等于可以伪造安全事实或跳过必要确认。
 
 Reveal session 与 Task Persistent Reveal 都是 Owner-only 控制能力。Task Persistent Reveal 不能由 Agent、Skill、项目 AGENTS.md 或项目配置启用；在 `trusted-local` 模式下，`owner/local-anonymous` 仍具有完整开关控制权。
 
@@ -55,13 +55,13 @@ Lens 提供基础分类；用户可按 tool、path、command 和 target 自定�
 global → project → Agent → task → single-call
 ```
 
-后层可以覆盖前层，但只有 Owner command 可以放宽上层基线；这包括免认证 loopback 的 `owner/local-anonymous`。Agent/LLM 产生的规则只能收紧。API 必须展示最终规则、覆盖来源、actor 和原因。所有安全策略最终由 Owner 配置；系统不设置不可绕过的产品硬门。
+后层可以覆盖前层，但只有 Owner command 可以放宽上层基线；这包括免认证 loopback 的 `owner/local-anonymous`。Agent/LLM 产生的规则只能收紧。API 必须展示最终规则、覆盖来源、actor 和原因。安全策略由 Owner 配置，但不得覆盖 VISION 定义的安全不变量：未知或无法可靠分类的风险必须进入 `ask`，不能被规则静默放行。除这些不变量外，具体策略不预设不可调整的产品阈值。
 
 五级规则使用统一 Policy aggregate 与 `policy-get/list/create/revise/delete` contract。每项携带 scopeType/scopeId、rule target、aggregate version 和 actor；修改使用 expectedVersion。不同 scope 不使用彼此分叉的 command schema。
 
-`rule target` 是带 discriminator 的结构化 selector，不是任意字符串。长期模型区分 `operationId`、Capability/tool、路径、命令和 network/service target；首条纵切只实现前三类：`operationId`、Capability/tool、规范化 workspace-relative path，并以精确匹配为主。`command` 与 `network/service` 等待真实 Shell、进程和网络 adapter 出现后再实现。自然语言、任意正则、Shell 文本相似度和未定义字段不能参与授权；schema 不支持或校验失败时必须显式拒绝或进入保守的 `ask`，不得静默忽略。规范化 target、命中字段、Policy scope/version 和原因必须出现在 decision projection 与事件中。详细 selector 字段、有限 matcher 和同层冲突优先级见 [OPEN-DECISIONS](./OPEN-DECISIONS.md#od-policy-target-match)。
+`rule target` 是带 discriminator 的结构化 selector，不是任意字符串。长期模型区分 `operationId`、Capability/tool、路径、命令和 network/service target；首条纵切只实现前三类：`operationId`、Capability/tool、规范化 workspace-relative path，并以精确匹配为主。路径规范化必须拒绝 NUL、绝对路径、Windows drive/UNC 路径和归一化后越出 workspace 的 `..`；符号链接解析、目标身份绑定和 TOCTOU 防护必须由实际 adapter 提供，否则只能进入保守的 `ask` 或拒绝。`command` 与 `network/service` 等待真实 Shell、进程和网络 adapter 出现后再实现。自然语言、任意正则、Shell 文本相似度和未定义字段不能参与授权；schema 不支持或校验失败时必须显式拒绝或进入保守的 `ask`，不得静默忽略。规范化 target、命中字段、Policy scope/version 和原因必须出现在 decision projection 与事件中。详细 selector 字段、有限 matcher 和同层冲突优先级见 [OPEN-DECISIONS](./OPEN-DECISIONS.md#od-policy-target-match)。
 
-Policy 修改提交后，所有受该 Policy 影响的 active `call-approval` Wait 必须在同一变更流程中按新版本重新计算；Plan approval、user input、compression recovery、budget 等非 Call Wait 不参与。旧 policyVersion、旧判定和重算因果关系保留在事件中。重算结果完全生效：`deny` 立即拒绝，`ask` 保持等待，`auto-review` 重新 review，`auto-approve` 立即执行对应 Call。之后新建的 Call Wait 直接使用新 Policy。
+Policy 修改提交后，所有受该 Policy 影响的 active `call-approval` Wait 必须在同一变更流程中按新版本重新计算，并原子递增 Wait/decision version、使旧 resolution 失效；旧 resolution 到达时必须返回 conflict，不得继续执行旧判定。Plan approval、user input、compression recovery、budget 等非 Call Wait 不参与。旧 policyVersion、旧判定和重算因果关系保留在事件中。重算结果完全生效：`deny` 立即拒绝，`ask` 保持等待，`auto-review` 重新 review，`auto-approve` 立即执行对应 Call。之后新建的 Call Wait 直接使用新 Policy。
 
 因此 Policy 修改本身可能触发外部副作用。提交前必须展示受影响 Wait、Call payload、旧新判定和预期动作，并要求用户确认这组影响；单个 Call 的执行失败不得回滚已经提交的 Policy revision，失败结果分别进入事件流。
 

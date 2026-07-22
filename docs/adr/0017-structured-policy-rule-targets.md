@@ -10,7 +10,7 @@ Policy 必须能够限制 operation、Capability、路径、命令和网络/服�
 
 ## Decision
 
-Policy 的 `rule target` 使用带 discriminator 的结构化 selector，由 schema 明确允许的字段表达 `operationId`、Capability/tool、路径、命令或 network/service target。首条纵切只实现三类可验证的精确 typed value：`operationId`、Capability/tool 和规范化 workspace-relative path；`command` 与 `network/service` 保留在长期 selector 模型中，但延期到真实 Shell、进程和网络 adapter 出现后再实现。不支持的 selector、未定义字段、任意自然语言、正则和 Shell 文本相似度不得参与授权，schema 校验失败必须显式拒绝或进入保守的 `ask`，不得静默忽略。Selector 的详细字段、有限匹配器和同层冲突优先级通过后续版本化 schema 继续细化。
+Policy 的 `rule target` 使用带 discriminator 的结构化 selector，由 schema 明确允许的字段表达 `operationId`、Capability/tool、路径、命令或 network/service target。首条纵切只实现三类可验证的精确 typed value：`operationId`、Capability/tool 和规范化 workspace-relative path；路径必须拒绝 NUL、绝对路径、Windows drive/UNC 路径以及归一化后越出 workspace 的 `..`。符号链接解析、目标身份绑定和 TOCTOU 防护属于实际 adapter 的执行责任；adapter 无法提供时只能进入保守的 `ask` 或拒绝。`command` 与 `network/service` 保留在长期 selector 模型中，但延期到真实 Shell、进程和网络 adapter 出现后再实现。不支持的 selector、未定义字段、任意自然语言、正则和 Shell 文本相似度不得参与授权，schema 校验失败必须显式拒绝或进入保守的 `ask`，不得静默忽略。Selector 的详细字段、有限匹配器和同层冲突优先级通过后续版本化 schema 继续细化。
 
 ## Consequences
 

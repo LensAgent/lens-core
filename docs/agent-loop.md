@@ -29,7 +29,7 @@ Agent lifecycle、Agent activity 与 Run lifecycle 分开投影。所有 Agent �
 
 每个 Agent 同时最多一个非终态 Run，或一个 active post-terminal Owner execution segment，两者互斥。已有 `created`、`running`、`suspended` Run 或 active segment 时拒绝普通新 Run；并发工作通过独立 subagent 完成。
 
-Post-terminal segment 使用独立 `created/running/completed/failed/cancelled` lifecycle，不改变所属 Run 终态。Segment 执行时 Agent activity=running，并阻止 Task completion、Archive 与 Delete；取消沿用 cooperative、grace、受控进程 force 和 external unknown-outcome 规则。
+Post-terminal segment 使用独立 `created/running/completed/failed/cancelled` lifecycle，不改变所属 Run 终态。Segment 执行时 Agent activity=running，并阻止 Task completion、Archive 与 Delete；取消沿用 cooperative、grace、受控 adapter escalation 和 external unknown-outcome 规则。跨平台 force-kill 不属于当前持久化纵切的承诺。
 
 ## 2. 合法迁移
 
@@ -73,7 +73,7 @@ Follow-up 不等于 interrupt。Owner 必须通过独立 `run-interrupt` 或 `ru
 
 ### 中断与重试
 
-中断先展示当前 LLM/tool/command，确认后等待活动收束。Interrupt 在安全边界把同一 Run 置为 `suspended`；Resume 从已记录检查点继续，但不会恢复半截调用或自动重放外部副作用。Cancel 先 cooperative cancel；超过可配置 grace period 后强制终止 Lens 控制的子进程树。无法撤回或确认停止的外部服务请求标记 `outcome=unknown`，Run 仍进入 `cancelled`，但不得声称副作用已停止或回滚。
+中断先展示当前 LLM/tool/command，确认后等待活动收束。Interrupt 在安全边界把同一 Run 置为 `suspended`；Resume 从已记录检查点继续，但不会恢复半截调用或自动重放外部副作用。Cancel 先 cooperative cancel；当前纵切只承诺受控 adapter 的 grace deadline、取消升级尝试和 `unknown outcome`，不承诺跨平台 force-kill。无法撤回或确认停止的外部服务请求标记 `outcome=unknown`，Run 仍进入 `cancelled`，但不得声称副作用已停止或回滚。
 
 父 Run cancel 选择“仅父级”时，事务必须把仍 open 的直属子 Agent 自动 detach，清空其 `currentCustodianRunId`，再提交父 Run cancelled；子 Agent 继续运行并可由后续父 Run adopt。Interrupt 只产生可恢复的 suspended Run，不自动 detach。
 
@@ -87,7 +87,7 @@ Compression fallback 全部失败且 Effective Context 超限时，Agent 进入 
 
 预算守卫在创建 provider attempt 或 Capability 前后检查可观测的 token/time/provider 资源、attempt 次数、Capability 调用次数和总运行时长；达到配置上限时，Agent 在安全边界停止创建新工作，当前 Run 进入 `suspended`（reason=`budget_exhausted`），不创建 Wait，也不在同一 Run 内扩展预算。首条验收纵切不固化默认数值。Owner 修改预算后必须显式 `run-retry` 派生新 Run；不修改则显式 `run-cancel`，不能把预算耗尽静默记为 completed。
 
-Lens 同时对规范化的 LLM stream 做增量 LLM output loop detection。检测到重复或无进展输出时，立即沿 `AbortSignal`/provider cancellation boundary 中断当前输出，保留已收到的 partial output、检测依据和 `llm.loop-detected` 事实；不得静默丢弃、把中断标为正常完成，或自动重发相同 request snapshot。检测触发后 Run 进入 `suspended`（reason=`llm_output_loop`），不自动 resume/retry；Owner 查看事实后，必须显式选择修改 Window 后恢复，或派生新 Run 重试。该状态表示可恢复的安全中断，不能假定外部副作用已经回滚。
+Lens 同时对规范化的 LLM stream 做增量 LLM output loop detection。每个 request attempt 都有不可逆的 termination fence；检测到重复或无进展输出时，立即沿 `AbortSignal`/provider cancellation boundary 中断当前输出，先记录 fence，再保留已收到的 partial output、检测依据和 `llm.loop-detected` 事实。fence 之后迟到的 stream、tool-call intent 或 Result 只能作为迟到事实记录，不得创建或执行新的 Call，不得推进已中断的 Run。provider 不响应取消时，经过当前 adapter 的 grace deadline 后保留 `incomplete` 或 `unknown outcome`，不得声称已停止。不得静默丢弃、把中断标为正常完成，或自动重发相同 request snapshot。检测触发后 Run 进入 `suspended`（reason=`llm_output_loop`），不自动 resume/retry；Owner 查看事实后，必须显式选择修改 Window 后恢复，或派生新 Run 重试。该状态表示可恢复的安全中断，不能假定外部副作用已经回滚。
 
 Lens 另行统计 Capability selection loop：同一 operation ID 的特化冲突、通用工具拒绝或不可用失败在连续无进展时累积独立计数和证据。达到可配置上限时，沿同一取消边界中断当前 provider request，保留原始 Call/Result 和 `capability-selection-loop-detected` 事实，Run 进入 `suspended`（reason=`capability_selection_loop`），不自动选择通用替代、不自动 resume/retry。Owner 可以修改 Window/Policy 后恢复，或通过 Owner-direct `capability-override` 明确执行。
 

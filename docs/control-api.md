@@ -3,7 +3,7 @@
 ## VISION coverage
 
 - Source: [VISION](./VISION.md) §5.4、§6.2–§6.5、§8。
-- Covers: `V-CTRL-001`–`V-CTRL-009`、`V-DOM-008`、`V-EVENT-002`、`V-EVENT-004`、`V-SEC-001`–`V-SEC-006`、`V-TRANS-007`、`V-PROD-005`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Covers: `V-CTRL-001`–`V-CTRL-009`、`V-DOM-008`–`V-DOM-009`、`V-EVENT-002`、`V-EVENT-004`、`V-SEC-001`–`V-SEC-008`、`V-TRANS-007`、`V-PROD-005`、`V-DERIVE-001`–`V-DERIVE-005`。
 - Assumptions/open: `V-CTRL-007`、`V-OPEN-003`、`V-OPEN-004` 保留 HTTP route、外部认证和未来双向 transport 的可逆边界。
 - Deviations: 无已知产品语义偏离；首版 HTTP/SSE 与当前单 Owner contract 是 Phase 0/当前实现边界。
 - Validation: 每个 command/query 必须核对 schema、actor、状态、expectedVersion、幂等、审计、错误路径和事件结果；API 变更必须回链 VISION ID。
@@ -23,11 +23,11 @@ Control API 是前端、脚本和用户控制动作进入 Lens 的唯一 headles
 - 修改既有对象的 command 必须携带目标 aggregate 的 `expectedVersion`；创建命令在改变父级成员关系时携带父 aggregate 的 `expectedVersion`；
 - 每个 query 只读 projection，不直接修改事件库。核心 projection 与 command event 同事务提交，因此成功响应后的 query 必须立即读到对应 aggregateVersion；不暴露正常写路径的 projector lag。
 
-首版实例只有一个 Owner，但可以有多个 Client。经过认证时，凭据绑定可信 clientId，服务端从认证上下文构造 actor；免认证 loopback 请求统一归因到 `owner/local-anonymous`，并拥有完整 Owner 权限，包括 Policy 放宽、Delete、replay 和外部绑定配置。客户端声明的 clientId 仅可作为不可信诊断字段。多用户 membership、role 和按用户授权不属于首版 contract。
+首版实例只有一个 Owner，但可以有多个 Client。经过认证时，凭据绑定可信 clientId，服务端从认证上下文构造 actor；免认证 loopback 请求统一归因到 `owner/local-anonymous`，并拥有完整 Owner 权限，包括安全不变量以内的 Policy 放宽、Delete、replay 和外部绑定配置。客户端声明的 clientId 仅可作为不可信诊断字段。多用户 membership、role 和按用户授权不属于首版 contract。
 
 版本不匹配时，command 不追加领域变化事件，返回稳定 conflict error code、请求版本、当前版本和刷新目标。客户端必须重新读取后显式合并或重试，不允许静默 last-write-wins。commandId 只负责识别重复提交，不能替代版本检查。
 
-commandId 永久去重。首次处理保存 canonical request hash（含 actor、target、expectedVersion 和 payload）、处理状态、outcome 及相关 refs；再次收到相同 commandId 和相同 hash 时，如果首次处理仍未终结，立即返回 `in_progress` 及当前 refs，不阻塞连接、不重新验证为新意图、不追加领域事件、不重复副作用；处理已终结时返回原 outcome。若 backend 重启后发现某 command 仍为 `in_progress` 且没有存活的处理 owner，必须追加 `command.recovery-required` 事实并转为 `recovery_required`，不得自动重跑；Owner 处理该状态必须用新的、领域特定的 commandId 重新提交意图，并以 causationId 关联原 command，重新执行对应 schema、expectedVersion、权限、确认和副作用校验。不得提供可直接重放旧 payload 的通用 recovery command，原 command 不可变。相同 commandId 但 hash 不同则返回稳定 `command_id_reused` 错误。
+commandId 永久去重。首次处理保存 canonical request hash（含 actor、target、expectedVersion 和 payload）、处理状态、outcome 及相关 refs；处理 owner 必须持有可续租的 lease（owner、heartbeat/deadline）。再次收到相同 commandId 和相同 hash 时，只有在 lease 未过期时才立即返回 `in_progress` 及当前 refs，不阻塞连接、不重新验证为新意图、不追加领域事件、不重复副作用；lease 过期必须原子追加 `command.recovery-required` 事实并转为 `recovery_required`，不得因进程内 worker 挂死而永久返回 `in_progress`。处理已终结时返回原 outcome。不得自动重跑；Owner 处理 `recovery_required` 必须用新的、领域特定的 commandId 重新提交意图，并以 causationId 关联原 command，重新执行对应 schema、expectedVersion、权限、确认和副作用校验。不得提供可直接重放旧 payload 的通用 recovery command，原 command 不可变。相同 commandId 但 hash 不同则返回稳定 `command_id_reused` 错误。
 
 首条持久化纵切必须提供 `command-get` query。它按 commandId 返回 canonical request hash、actor、处理状态、outcome、相关 event/correlation refs 和时间边界，使客户端能区分“首次成功”“幂等复用”“版本冲突”“等待”“失败”“`recovery_required`”和“已删除 tombstone”；对于 recovery/retry，query 还必须显示新旧 command 的 causation 关系。返回内容遵守默认脱敏和 Reveal 规则，不因为查询幂等结果而恢复已删除的秘密 payload。
 
@@ -45,29 +45,32 @@ commandId 永久去重。首次处理保存 canonical request hash（含 actor�
 | Skill | `skill-catalog-get`、`skill-visibility-set`、`skill-activate`、`skill-disable` |
 | MCP | `mcp-catalog-get`、`mcp-enable-preview`、`mcp-enable-confirm`、`mcp-disable` |
 | Capability mapping | `capability-mapping-get/list/create/revise/retire` |
-| Model Preset / Profile | `model-preset-get/list/create/revise/delete`、`model-profile-get/list/create/revise/delete`、`agent-model-profile-set` |
+| Credential Registry | `credential-get/list/create/revise/revoke`（Owner-only；写入 secret 后只返回 ref/status/digest） |
+| Model Preset / Profile | `model-preset-get/list/create/revise/retire/disable/delete`、`model-profile-get/list/create/revise/delete`、`agent-model-profile-set` |
 | Call / Result | `call-get`、`call-revise`、`call-replay`、`capability-override`、`result-get`、`result-revise` |
 | Reveal | `reveal-session-open/list/close`、`task-persistent-reveal-get/set` |
 | Plan | `plan-create`、`plan-get`、`plan-revise`、`plan-pause`、`plan-resume`、`plan-complete`、`plan-patch-apply` |
 | Waiting | `waiting-list`、`waiting-resolve` |
 | Budget | `budget-get`、`budget-set` |
-| Run | `run-start`、`run-interrupt`、`run-resume`、`run-cancel`、`run-retry` |
 | Owner execution | `owner-execution-get`、`owner-execution-cancel` |
-| Agent | `agent-get/list`、`agent-model-set`、`agent-close`、`agent-reopen` |
-| Run | `run-start`、`run-get`、`run-list`、`run-interrupt`、`run-resume`、`run-cancel`、`run-retry` |
+| Agent | `agent-get/list`、`agent-model-profile-set`、`agent-model-set`（Phase 0 兼容）、`agent-close`、`agent-reopen` |
+| Progress | `progress-get/list`、`progress-create/revise`、`progress-step-set` |
+| Run | `run-start/get/list/interrupt/resume/cancel/retry` |
 | Command | `command-get` |
 | Policy | `policy-get/list/create/revise/delete` |
 | Subagent | `subagent-run`、`subagent-tell`、`subagent-answer`、`subagent-answer-get`、`subagent-message`、`subagent-interrupt`、`subagent-detach`、`subagent-adopt` |
 
-Agent 管理的 Window、Compression、Plan、Call/Result 和配置修改遵守目标 Agent 静态规则。执行中的修改必须先中断；replay 必须单独确认。Project/Task/Thread 生命周期命令遵守各自闭包前置条件。
+Agent 管理的 Window、Compression、Plan、Progress、Call/Result 和配置修改遵守目标 Agent 静态规则。执行中的修改必须先中断；replay 必须单独确认。Project/Task/Thread 生命周期命令遵守各自闭包前置条件。
 
 列表 query 读取当前 projection，不产生领域事件。首条纵切保证每次 list query 在一个一致的 projection 读取边界内完成，并保证成功 command 返回后单对象与列表 query 写后可读；`project-list`、`task-list`、`agent-list` 和 `run-list` 至少返回对象版本、必要的父级 refs 和脱敏后的当前摘要。首条纵切不承诺跨分页稳定快照：后续页面可以反映查询期间已提交的新状态；所属 scope、生命周期/运行状态过滤、分页和排序可先采用最小可用实现，不因此固化最终产品 schema。列表结果不是事实来源，断线恢复和审计仍以 event cursor、单对象 query 与 `command-get` 为准。具体 HTTP route 继续由 `V-OPEN-004` 约束，不把 query 名称强行映射为固定 URL。
 
 Capability mapping command 只能由 Owner 创建、修订、禁用或替换 Project mapping revision；项目文件、Skill、MCP manifest、Provider 和模型只能作为候选来源。全局 baseline 与 Project mapping 的实际生效关系、scope、digest 和 revision 必须进入后续 request snapshot。
 
-`agent-model-set` 更新版本化 Agent config，从下一次 LLM request 生效；当前 Run 可以跨 model boundary。`agent-model-profile-set` 绑定一个 Profile revision，从对应 Agent 的下一次 LLM request 生效，并保存解析出的 role→preset revisions、provider/model 与 fallback snapshot。未设置 `compression` role 时，服务端才按显式规则回退到 execution preset；review role 不跟随 execution 自动切换。响应返回旧新配置版本，已发送 request 不受影响；Profile/Preset 绑定不改变 Access、Risk、Policy 或 Capability。
+`agent-model-profile-set` 是目标持久化 contract：绑定一个 Profile revision，从对应 Agent 的下一次 LLM request 生效，并保存解析出的 role→preset revisions、provider/model 与 fallback snapshot。旧 `agent-model-set` 只作为 Phase 0 兼容入口；进入持久化纵切时必须要求其解析为显式 Preset/Profile，或返回稳定的 deprecated/unsupported 错误，不得绕过 credentialRef、能力校验和 request snapshot。未设置 `compression` role 时，服务端才按显式规则回退到 execution preset；review role 不跟随 execution 自动切换。响应返回旧新配置版本，已发送 request 不受影响；Profile/Preset 绑定不改变 Access、Risk、Policy 或 Capability。
 
-被 Profile、Agent 或历史 request 引用的 Model Preset revision 不能通过 `model-preset-delete` 物理删除；服务端必须返回受影响引用并要求改为退役/停用。停用只阻止新 request，历史 snapshot 仍可查询和回放；迁移必须通过新的 Preset/Profile revision 完成。
+被 Profile、Agent 或历史 request 引用的 Model Preset revision 不能通过 `model-preset-delete` 物理删除；服务端必须返回受影响引用并要求改为 `model-preset-retire/disable`。停用只阻止新 request，历史 snapshot 仍可查询和回放；迁移必须通过新的 Preset/Profile revision 完成。未被任何历史 snapshot 或活动引用的 revision 才能按删除 contract 清除。
+
+`progress-*` 是 Run 内 checklist 的 typed projection command/query。写入必须携带 target Run、actor、commandId 和 `expectedVersion`；同一 step 的状态变更追加 `progress.*` 事实，不覆盖原事件。Owner 可以干预，Agent 可以维护，Plan approval 和 Run lifecycle 不因 Progress 变更而改变。
 
 `compression-trigger` 必须携带 inputWindowVersion，只能在没有活动 LLM/Call 的安全边界接受；版本变化时返回 conflict，不在后台把旧 snapshot 的结果静默应用到新 Window。
 
@@ -83,7 +86,7 @@ Plan command 遵守六态 lifecycle，并把 revision approval 单独投影。ac
 
 `run-retry` 目标为 suspended Run 时，必须原子执行 `suspended → cancelled(reason=superseded_by_retry)` 与新 Run 创建；任一步失败则均不提交。目标已为 terminal Run 时直接派生新 Run；若所属子 Agent closed，则同一事务先执行 `agent-reopen`。新 Run 保存 originalRunId/causationId。
 
-`run-cancel` 响应与进度事件展示 cooperative、grace-period、force-kill 和 unknown-outcome 阶段。受控进程可强杀；无法确认终止的外部请求不阻止最终 cancelled，但必须返回可能持续的副作用 refs。
+`run-cancel` 响应与进度事件展示 cooperative、grace-period、受控 adapter escalation 和 unknown-outcome 阶段。完整跨平台 force-kill 不属于当前持久化纵切承诺；无法确认终止的外部请求不阻止最终 cancelled，但必须返回可能持续的副作用 refs。
 
 父 Run cancel 选择仅父级时，必须在同一事务自动 detach 仍 open 的直属子 Agent并清空其 currentCustodianRunId，然后提交父 Run cancelled；子 Agent 继续并可被后续父 Run adopt。父 Run interrupt 进入 suspended，仍可恢复，因此仅父级 interrupt 不自动 detach。
 
@@ -125,7 +128,7 @@ Delete 会把 scope 内相关 command outcome 裁剪为去重 tombstone：仅保
 
 Owner 直接发起的 patch apply、Call replay 或其他 Capability command 不进入 Agent pending/Access/Risk/Policy/approval 管线，只执行 schema、状态、expectedVersion、幂等和目标校验；`capability-override` 是例外，它必须额外计算并展示 Risk/Policy，但 Owner 确认仍是最终授权，不等待 Agent approval。API 必须明确标记 `executionAuthority=owner-direct`，不得伪造 Agent policy decision。修改 pending Call 时继续原 Run；静态或历史 Owner 执行复用目标 Agent 最近 terminal Run，并追加独立 `postTerminal=true` execution segment，原 Run terminal status 不重开。Task completed 时必须先 task-reopen，不能借复用 Run 绕过完成边界。
 
-Post-terminal segment 使用 `created/running/completed/failed/cancelled` lifecycle。每个 Agent 同时最多一个 active segment，且不能与非终态 Run 并存；执行期间 Agent activity=running，并阻止 task-complete、Archive 与 Delete。`owner-execution-cancel` 沿用 cooperative、grace、受控进程 force-kill 和 external unknown-outcome 规则。
+Post-terminal segment 使用 `created/running/completed/failed/cancelled` lifecycle。每个 Agent 同时最多一个 active segment，且不能与非终态 Run 并存；执行期间 Agent activity=running，并阻止 task-complete、Archive 与 Delete。`owner-execution-cancel` 沿用 cooperative、grace、受控 adapter escalation 和 external unknown-outcome 规则；跨平台 force-kill 不属于当前持久化纵切承诺。
 
 除修改当前 pending Call 外，Owner-direct execution 只允许目标 Agent open、没有非终态 Run且没有 active segment。closed Agent 必须先显式 `agent-reopen`；suspended Run 必须先 resume、cancel 或 retry。Owner command 不自动改变这些状态。
 
@@ -133,7 +136,7 @@ Post-terminal segment 使用 `created/running/completed/failed/cancelled` lifecy
 
 Result revision 可以改变当前有效影响 projection，但不得改变已终结 Run 的 terminal status。Run query 同时返回原 execution-time status、post-terminal Owner execution segments 与适用时的 owner-corrected impact refs；Owner replay 复用最近 Run 并追加新 Call/Result，Agent retry 才派生新 Run。
 
-Policy 修改会触发所有受影响的 active `call-approval` Wait 按新版本重算；其他 kind 的 Wait 不参与。`deny` 立即拒绝、`ask` 继续等待、`auto-review` 重新 review、`auto-approve` 立即执行。Policy command 提交前必须预览并确认受影响 Wait、Call payload、旧新 policyVersion、判定和预期动作。Policy revision 一旦提交不因后续单个 Call 执行失败而回滚；每个执行结果独立记录。
+Policy 修改会触发所有受影响的 active `call-approval` Wait 按新版本重算；重算与 Wait/decision version 递增、旧 resolution 失效必须原子提交，迟到的旧 `waiting-resolve` 返回 conflict，不得执行旧判定。其他 kind 的 Wait 不参与。`deny` 立即拒绝、`ask` 继续等待、`auto-review` 重新 review、`auto-approve` 立即执行。Policy command 提交前必须预览并确认受影响 Wait、Call payload、旧新 policyVersion、判定和预期动作。Policy revision 一旦提交不因后续单个 Call 执行失败而回滚；每个执行结果独立记录。
 
 Policy 是统一 aggregate。`policy-get/list/create/revise/delete` 使用同一 schema，携带 `scopeType=global|project|agent|task|single-call`、相应 scopeId、结构化 rule target 和 expectedVersion；Owner 可收紧或放宽，Agent/LLM 只能提议或收紧。查询按固定覆盖顺序返回每层版本、actor、规范化 target、命中与最终原因。长期 Policy schema 可表达 operationId、Capability/tool、路径、command 和 network/service target；首条纵切只实现 operationId、Capability/tool 和规范化 workspace-relative path 的精确 typed value，command 与 network/service 延期到对应真实 adapter 出现。Policy schema 不接受任意自然语言、正则或 Shell 相似度作为授权 matcher；不支持的 target 必须显式失败或进入保守的 `ask`，不能静默降级。
 
@@ -157,7 +160,7 @@ Skill/MCP catalog resolution 固定为 user scope 高于 project scope。同名/
 
 ## 4. 事件订阅
 
-SSE 以严格有序的 event ID 作为不透明 cursor。客户端断线后携带最后 cursor，服务端从其严格后继位置补发遗漏事件，并以无间隙方式切换到实时流。客户端不得解析或自行构造 cursor。查询接口可按 Project、Task、Thread、Agent、Run、event type 和时间范围过滤。
+SSE 以严格有序的 event ID 作为不透明 cursor。客户端断线后携带仍有效的最后 cursor，服务端从其严格后继位置补发遗漏事件，并以无间隙方式切换到实时流。Delete/tombstone 清理导致 cursor 落入已删除范围时，服务端返回稳定 `cursor_invalidated`/resync-required 结果或 tombstone 边界，客户端必须重新建立同步边界，不得伪造连续历史。客户端不得解析或自行构造 cursor。查询接口可按 Project、Task、Thread、Agent、Run、event type 和时间范围过滤。
 
 未来 WebSocket 复用相同 cursor、事件和 command 语义，不另造一套领域模型。
 

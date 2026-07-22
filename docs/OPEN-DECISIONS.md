@@ -460,6 +460,8 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 **Resolved in current grill:** 不提供可直接重放旧 payload 的通用 recovery command；Owner 必须重新提交领域特定 command，并重新执行 schema、版本、权限、确认和副作用校验。
 
+**Resolved in current grill:** `in_progress` 只在处理 lease 未过期时作为非阻塞结果返回；lease 必须有 owner、heartbeat/deadline 和可审计的过期边界。lease 过期时原子转为 `recovery_required`，避免进程内 worker 挂死后永久卡住。lease 时长、续租实现和 worker 监管方式仍属于实现验证，不固化默认数值。
+
 ---
 
 <a id="od-policy-target-match"></a>
