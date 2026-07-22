@@ -3,7 +3,7 @@
 ## VISION coverage
 
 - Source: [VISION](./VISION.md) §5、§8。
-- Covers: `V-DOM-001`–`V-DOM-008`、`V-TRANS-005`–`V-TRANS-007`、`V-CTRL-003`、`V-EVENT-001`–`V-EVENT-003`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Covers: `V-DOM-001`–`V-DOM-009`、`V-TRANS-005`–`V-TRANS-007`、`V-CTRL-003`、`V-CTRL-009`、`V-EVENT-001`–`V-EVENT-003`、`V-DERIVE-001`–`V-DERIVE-005`。
 - Assumptions/open: `V-DOM-004`、`V-OPEN-005` 保留 Conversation API 与跨 Run Context 的显式选择边界；具体状态矩阵在本文件维护。
 - Deviations: 无已知产品语义偏离；Phase 0 未实现的 Project/Task/Thread 全局持久化不改变本领域目标。
 - Validation: 状态轴、父子关系、Archive/Restore、completionState 与 Run/Agent lifecycle 的约束在后续章节逐项核对；实现必须覆盖正常、拒绝和恢复路径。
@@ -19,6 +19,7 @@ Project
          │  ├─ Call
          │  │  └─ Result
          │  ├─ Wait
+         │  ├─ Progress
          │  ├─ Owner execution segment
          │  │  └─ Call → Result
          │  └─ subagent-run
@@ -37,7 +38,11 @@ Project
 | Task | 用户目标及其最小追溯范围 | 恰好一个 root Thread；Owner 与 Agent/LLM 都可走同一 typed command 请求完成 |
 | Thread | 连续对话和 Agent 的持久化边界 | 绑定且仅绑定一个 Agent；除唯一 root 外必须有 parentThreadId |
 | Agent | Thread 内的执行主体 | 属于且仅属于一个 Thread；拥有独立信息视图、权限、模型、事件视图和 `open | closed` lifecycle |
+| Model Preset | Owner 定义的命名 Provider/Model 配置 | 绑定用途、primary provider/model、可选 fallback 和版本；选择影响后续 request snapshot，不改变权限或 Context 边界 |
+| Model Profile | Owner 定义的版本化 Model Preset 组合 | 按 request role 引用 Preset；不嵌套 Profile，不携带 Prompt、Skill、工具集或 Policy；选择后解析 snapshot |
+| Capability registry / mapping | Lens-owned operation contract 与 Owner 确认的特化/优先级映射 | contract 可全局复用；Owner mapping 默认按 Project 隔离，项目来源只能提供候选；request 固定实际 scope/revision，历史 Call 不重绑 |
 | Run | Agent 在所属 Thread 中的一次执行尝试 | 每个 Agent 同时最多一个非终态 Run；可暂停恢复；Retry 派生新 Run；terminal 后可追加 Owner-only post-terminal execution segment而不重开状态 |
+| Progress | Run 内 Agent 维护的实时 checklist projection | step 只能是 `pending`、`in_progress` 或 `completed`；与 Plan 正交；变更追加 `progress.*` 事实并可由事件重建 |
 | Execution segment | Run 内一次有边界的执行阶段 | primary segment 对应原 Run 尝试；terminal Run 可追加 Owner-only post-terminal segment，使用独立 lifecycle |
 | History | 最后一次 Compression 之前的信息段 | 不可修改；没有 Compression 时为空 |
 | Window | 最后一次 Compression 及之后的当前信息段 | 用户可创建 revision，原始事件不覆盖 |

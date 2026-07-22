@@ -49,9 +49,9 @@ Node、Bun 是产品方向上的首等 runtime。核心代码应优先使用标�
 
 ```bash
 git fetch origin
-git switch --create u/<your-name>/<task> --track origin/dev
+git switch --create u/<your-name>-<task> --track origin/dev
 # 小粒度修改、自测、AI 预审、真人 review、提交
-git push --set-upstream origin u/<your-name>/<task>
+git push --set-upstream origin u/<your-name>-<task>
 ```
 
 不要把未理解的冲突解决方案直接交给 AI；先让它解释双方意图，再由人选择。

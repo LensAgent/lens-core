@@ -3,7 +3,7 @@
 ## VISION coverage
 
 - Source: [VISION](./VISION.md) §5.3–§5.4、§6.3、§8.3–§8.5。
-- Covers: `V-DOM-005`–`V-DOM-008`、`V-CTRL-001`–`V-CTRL-003`、`V-EVENT-001`、`V-EVENT-002`、`V-ACC-002`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Covers: `V-DOM-005`–`V-DOM-008`、`V-CTRL-001`–`V-CTRL-003`、`V-EVENT-001`、`V-EVENT-002`、`V-ACC-001`–`V-ACC-002`、`V-DERIVE-001`–`V-DERIVE-005`。
 - Assumptions/open: `V-OPEN-004`、`V-OPEN-005`、`V-OPEN-007` 保留 transport、Context 继承和 runtime/toolchain 的实现选择。
 - Deviations: 无已知产品语义偏离；当前状态机细节仍需与事件模型和领域 command contract 一起演进。
 - Validation: 必须覆盖正常、失败、取消、中断、恢复、retry、Wait、approval、subagent、post-terminal segment 和 Archive/Delete 拒绝路径。
@@ -29,7 +29,7 @@ Agent lifecycle、Agent activity 与 Run lifecycle 分开投影。所有 Agent �
 
 每个 Agent 同时最多一个非终态 Run，或一个 active post-terminal Owner execution segment，两者互斥。已有 `created`、`running`、`suspended` Run 或 active segment 时拒绝普通新 Run；并发工作通过独立 subagent 完成。
 
-Post-terminal segment 使用独立 `created/running/completed/failed/cancelled` lifecycle，不改变所属 Run 终态。Segment 执行时 Agent activity=running，并阻止 Task completion、Archive 与 Delete；取消沿用 cooperative、grace、受控进程 force 和 external unknown-outcome 规则。
+Post-terminal segment 使用独立 `created/running/completed/failed/cancelled` lifecycle，不改变所属 Run 终态。Segment 执行时 Agent activity=running，并阻止 Task completion、Archive 与 Delete；取消沿用 cooperative、grace、受控 adapter escalation 和 external unknown-outcome 规则。跨平台 force-kill 不属于当前持久化纵切的承诺。
 
 ## 2. 合法迁移
 
@@ -63,9 +63,17 @@ Post-terminal segment 使用独立 `created/running/completed/failed/cancelled` 
 
 非法迁移必须拒绝，并保留受限操作审计记录；不得追加状态迁移领域事件或递增目标 aggregate version。
 
-## 3. 中断与重试
+## 3. 用户输入与中断
 
-中断先展示当前 LLM/tool/command，确认后等待活动收束。Interrupt 在安全边界把同一 Run 置为 `suspended`；Resume 从已记录检查点继续，但不会恢复半截调用或自动重放外部副作用。Cancel 先 cooperative cancel；超过可配置 grace period 后强制终止 Lens 控制的子进程树。无法撤回或确认停止的外部服务请求标记 `outcome=unknown`，Run 仍进入 `cancelled`，但不得声称副作用已停止或回滚。
+### 用户输入队列
+
+LLM 或 Capability 正在执行时，Owner 新提交的消息进入当前 Agent 的 follow-up queue，并记录 message id、actor、队列顺序、目标 Agent 和 causation/correlation；它不修改正在执行的 request snapshot，也不插入当前 provider request。当前活动在安全边界收束后，runtime 按队列顺序把消息追加到下一次 Window，并由后续 LLM request 显式消费。
+
+Follow-up 不等于 interrupt。Owner 必须通过独立 `run-interrupt` 或 `run-cancel` command 控制当前执行；新消息不能隐式中断、重开或改变当前 Run。Agent 明确创建 `user-input` Wait 时，Owner 使用 `waiting-resolve` 提交对应输入，输入作为该 Wait 的 resolution 进入后续 Window；首条纵切不支持把消息实时 steering 注入当前 LLM turn。
+
+### 中断与重试
+
+中断先展示当前 LLM/tool/command，确认后等待活动收束。Interrupt 在安全边界把同一 Run 置为 `suspended`；Resume 从已记录检查点继续，但不会恢复半截调用或自动重放外部副作用。Cancel 先 cooperative cancel；当前纵切只承诺受控 adapter 的 grace deadline、取消升级尝试和 `unknown outcome`，不承诺跨平台 force-kill。无法撤回或确认停止的外部服务请求标记 `outcome=unknown`，Run 仍进入 `cancelled`，但不得声称副作用已停止或回滚。
 
 父 Run cancel 选择“仅父级”时，事务必须把仍 open 的直属子 Agent 自动 detach，清空其 `currentCustodianRunId`，再提交父 Run cancelled；子 Agent 继续运行并可由后续父 Run adopt。Interrupt 只产生可恢复的 suspended Run，不自动 detach。
 
@@ -77,7 +85,11 @@ Provider 自动重试或 fallback 只允许发生在当前 request attempt 尚�
 
 Compression fallback 全部失败且 Effective Context 超限时，Agent 进入 waiting_input 并创建 `compression-recovery` Wait；Owner 解决前不发送 provider request，也不静默丢弃 Window 内容。
 
-预算耗尽时，Agent 在安全边界停止创建新工作，当前 Run 进入 `suspended`（reason=`budget_exhausted`），不创建 Wait，也不在同一 Run 内扩展预算。Owner 修改预算后必须显式 `run-retry` 派生新 Run；不修改则显式 `run-cancel`，不能把预算耗尽静默记为 completed。
+预算守卫在创建 provider attempt 或 Capability 前后检查可观测的 token/time/provider 资源、attempt 次数、Capability 调用次数和总运行时长；达到配置上限时，Agent 在安全边界停止创建新工作，当前 Run 进入 `suspended`（reason=`budget_exhausted`），不创建 Wait，也不在同一 Run 内扩展预算。首条验收纵切不固化默认数值。Owner 修改预算后必须显式 `run-retry` 派生新 Run；不修改则显式 `run-cancel`，不能把预算耗尽静默记为 completed。
+
+Lens 同时对规范化的 LLM stream 做增量 LLM output loop detection。每个 request attempt 都有不可逆的 termination fence；检测到重复或无进展输出时，立即沿 `AbortSignal`/provider cancellation boundary 中断当前输出，先记录 fence，再保留已收到的 partial output、检测依据和 `llm.loop-detected` 事实。fence 之后迟到的 stream、tool-call intent 或 Result 只能作为迟到事实记录，不得创建或执行新的 Call，不得推进已中断的 Run。provider 不响应取消时，经过当前 adapter 的 grace deadline 后保留 `incomplete` 或 `unknown outcome`，不得声称已停止。不得静默丢弃、把中断标为正常完成，或自动重发相同 request snapshot。检测触发后 Run 进入 `suspended`（reason=`llm_output_loop`），不自动 resume/retry；Owner 查看事实后，必须显式选择修改 Window 后恢复，或派生新 Run 重试。该状态表示可恢复的安全中断，不能假定外部副作用已经回滚。
+
+Lens 另行统计 Capability selection loop：同一 operation ID 的特化冲突、通用工具拒绝或不可用失败在连续无进展时累积独立计数和证据。达到可配置上限时，沿同一取消边界中断当前 provider request，保留原始 Call/Result 和 `capability-selection-loop-detected` 事实，Run 进入 `suspended`（reason=`capability_selection_loop`），不自动选择通用替代、不自动 resume/retry。Owner 可以修改 Window/Policy 后恢复，或通过 Owner-direct `capability-override` 明确执行。
 
 Run 尝试进入 `completed` 前必须检查直属子 Agent 与 execution segment：存在 open 子 Agent 或 active segment 时，父 Run 只能等待、取消/关闭子级或显式 detach。Detach 后子级继续运行，并可由同一父 Agent 的后续 Run adopt。
 
