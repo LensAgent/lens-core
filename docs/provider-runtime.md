@@ -24,6 +24,8 @@ Provider 或模型自报的 tool schema、capability declaration 和上下文能
 
 `Model Preset` 是 Owner 定义的命名模型配置，不是新的 Provider 或 Agent 类型。一个 preset 的最小表达包括：用途/场景描述、primary provider/model、可选的有序 fallback、版本、能力需求（例如视觉输入、tool calling、structured output、最小上下文容量）、`credentialRef`、Lens 可移植核心模型字段和经 Provider adapter schema 校验的 `adapterConfig`。用户可以为视觉、前端、文本、代码等任务维护不同 preset；这些标签是路由与展示信息，不自动改变 Context、Policy、权限或 Capability。Preset 不保存 API key、token 或私钥原文，也不捆绑隐式 system prompt、Skill、工具集或权限策略；`adapterConfig` 不得包含秘密、Prompt 或未定义字段；场景指令、可用工具和授权分别由 Context/Skill、Capability registry 和 Policy 管理。
 
+`credentialRef` 必须是 Owner 管理的 Credential Registry 中已存在的 opaque ID。只有 Owner command 可以创建凭据记录或把 Preset/Profile 绑定到该 ID；Project/Skill/LLM/MCP/Provider metadata 只能引用已配置的 ID，不能创建、覆盖或改写它。Ref 不得编码文件路径、URL、环境变量名或凭据原文；resolver 必须校验 Owner scope、Provider 兼容性和配置状态，并在错误、事件、日志、Context 和 request snapshot 中只保留 ref/digest，不回显秘密。
+
 选择 preset 后，Lens 必须保存 request role、presetId、presetRevision、解析出的 provider/model、credentialRef/config digest、经 adapter schema 校验的 `adapterConfig` digest、实际生效的 fallback/config snapshot 和 request/attempt 关联，但不得保存凭据原文。首条纵切只接受显式 preset 选择；preset revision 只影响后续 request，已发送的 request snapshot 不改写。被 Profile、Agent 或历史 request 引用的 preset revision 不能物理删除，只能退役/停用；停用后新 request 必须返回稳定配置不可用错误，历史 snapshot 仍可查询和回放。Provider adapter 必须在创建/修订 preset 和发送 request 前验证 primary/fallback 是否满足 preset 的能力需求并拒绝非法 `adapterConfig`。只有满足需求且能解析合法 credentialRef 的已配置 fallback 才能被尝试；若没有合适 fallback，返回稳定的 `model_capability_mismatch` 或 credential/config 错误，不得静默丢弃视觉输入、工具调用或 structured output，也不得降级到 preset 之外的模型。自动按场景选择、preset 作用域和其他不可用策略仍见 [OPEN-DECISIONS](./OPEN-DECISIONS.md#od-model-presets)。
 
 ### 1.2 Model Profile

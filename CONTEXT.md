@@ -88,6 +88,8 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Model Preset**：Owner 定义的命名模型配置，绑定一个 primary provider/model、可选的有序 fallback、场景/用途描述、能力需求、`credentialRef`、Lens 可移植核心字段和经 Provider adapter schema 校验的 `adapterConfig`；按请求角色分别绑定 `executionPreset`、`compressionPreset` 或 `reviewPreset`，首条纵切只允许显式选择 preset，不根据自然语言隐式切换。Preset 不保存凭据原文，不携带隐式 system prompt、Skill、工具集或权限策略；`adapterConfig` 不包含秘密、Prompt 或未定义字段。被 Profile、Agent 或历史 request 引用的 revision 不能物理删除，只能退役/停用；停用只阻止新 request，历史 snapshot 仍可回放，迁移必须创建新的 Preset/Profile revision。选择后以角色、preset revision、解析出的 provider/model 和实际请求配置写入 request snapshot，也不改变 Context source priority、Access、Risk、Policy 或 Capability 授权。
 
+**credentialRef**：指向 Owner 管理的 Credential Registry 的非秘密 opaque 引用标识，不是凭据原文、文件路径、URL、环境变量名或 Provider/LLM/MCP 可自行提供的值。引用只表达“使用哪个已配置凭据”，不把秘密带入 Context、事件、日志或错误。
+
 **Model Profile**：Owner 定义的版本化模型组合，只允许一层引用多个 `Model Preset`，不允许 Profile 嵌套 Profile，并按 request role 绑定 `executionPreset`、`compressionPreset`、`reviewPreset` 等角色。Profile 只绑定不可变 Preset revisions，不做 provider/model、fallback、参数或能力要求的字段级 override；需要不同配置时创建新的 Preset revision。Profile 不携带 Prompt、Skill、工具集或 Policy；Owner 显式选择 Profile 后，Lens 必须保存 Profile revision、解析出的 Preset revisions 和各 request 的实际 provider/model snapshot。
 
 **ModelPort**：Harness/Agent runtime 与 Provider 实现之间的 typed 解耦端口；Harness 只依赖 ModelPort，不绑具体 provider SDK 或协议，provider 实现位于此端口之后。

@@ -15,7 +15,7 @@
 |---|---|---|---|
 | `README.md` | `waste/README.md` | `README.md` | 产品定位与文档地图整体重写 |
 | `CONTEXT.md` | `waste/CONTEXT.md` | `CONTEXT.md` | 术语与关系模型重新确认 |
-| `docs/vision.md` | `waste/docs/vision.md` | `docs/vision.md` | 产品边界、场景和验收标准重写 |
+| `docs/vision.md` | `waste/docs/vision.md` | `docs/VISION.md` | 产品边界、场景和验收标准重写；canonical 文件名统一为大写 |
 | `docs/OPEN-DECISIONS.md` | `waste/docs/OPEN-DECISIONS.md` | `docs/OPEN-DECISIONS.md` | 未决事项按本轮 grill 结果重建 |
 | `docs/workflow.md` | `waste/docs/workflow.md` | `docs/workflow.md` | 流程按任务类型裁剪并补充控制闭环 |
 | `docs/branching.md` | `waste/docs/branching.md` | `docs/branching.md` | 保留 GitFlow 变体并同步新任务规范 |
@@ -34,7 +34,7 @@
 - `phase-0-harness_v3.md`：2026-07-19，加入仅用于观察 Phase 0 闭环的 Demo CLI 计划；现行计划为 `_v4`。
 - `phase-0-harness_v4.md`：2026-07-19，补充 pnpm demo 的可复制命令和 NDJSON 管道调用方式；现行计划为 `_v5`。
 
-（以上内容原存于 `docs/design/waste/waste.log`，2026-07-20 文档审计后并入本清单，原文件已删除。）
+（以上内容原存于 `docs/design/waste/waste.log`，2026-07-20 文档审计后并入本清单；原始日志已迁入 `waste/docs/design/waste/waste.log` 保留。）
 
 ## 保留依赖
 

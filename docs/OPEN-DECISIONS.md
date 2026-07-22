@@ -208,6 +208,8 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 **Resolved refinement:** Preset 的核心字段使用 Lens 可移植 schema；Provider 专有参数使用经 adapter schema 校验的 `adapterConfig`，不得包含秘密、Prompt 或未定义字段。Profile 不覆盖这些字段；不兼容配置变化通过新的 Preset revision 表达。
 
+**Resolved refinement:** `credentialRef` 只允许引用 Owner 管理的 Credential Registry opaque ID；Project、Skill、LLM、MCP 和 Provider metadata 不能创建、覆盖或提供凭据值。resolver 校验 scope、Provider 兼容性和配置状态，所有 snapshot、事件、日志和错误只保留 ref/digest，不回显秘密。
+
 **Reversibility:** 一个 sprint；Preset 位于 Agent config 与 Provider adapter 之间，保留 revision 和解析快照后，可以增加自动 routing 或扩大作用域而不改写已发送请求。
 
 **Trigger — revisit when:** 首条持久化纵切使用至少两家真实 Provider、三类以上场景任务并获得成本/延迟/质量/限流数据后，决定是否开放自动 routing、Project/Task scope、能力匹配和跨 provider fallback；在此之前不得把场景标签当作隐式控制命令。
@@ -492,12 +494,6 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 **Trigger — revisit when:** 首条纵切出现真实的大规模 Task/Run 列表、分页期间频繁发生创建/归档/删除，或客户端需要跨页生成严格一致的导出/审计视图时。
 
-**Reversibility:** 一个迭代级；均为文档层改动。
-
-**Trigger — revisit when:** 实现首个 Policy aggregate / Budget / list query 等相关控制纵切时按 T5 对应条目决策；或下次文档治理 sprint 集中处理 T4/T6/T8，并同步更新 VISION 的受影响 ID 和来源映射。
-
----
-
 ---
 
 <a id="od-stream-capture"></a>
@@ -537,7 +533,7 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 
 **Status:** provisional
 
-**VISION landing:** [VISION](./VISION.md) · `V-OPEN-001`、`V-ACC-001`、`V-ACC-003`、`V-PROD-001`、`V-PROD-005`、`V-DOM-*`、`V-SEC-*`、`V-CTRL-001`、`V-TRANS-*`；术语澄清见 [CONTEXT](../CONTEXT.md) · Traceability vs Memory
+**VISION landing:** [VISION](./VISION.md) · `V-OPEN-001`、`V-ACC-001`、`V-ACC-003`、`V-ACC-005`、`V-ACC-006`、`V-PROD-001`、`V-PROD-005`、`V-PROD-006`、`V-PROD-007`、`V-DOM-009`、`V-DOM-010`、`V-SEC-007`、`V-SEC-008`、`V-CTRL-001`、`V-CTRL-008`、`V-CTRL-009`、`V-TRANS-008`；术语澄清见 [CONTEXT](../CONTEXT.md) · Traceability vs Memory
 
 **Why deferred:** 2026-07-21 grill 审阅构想（对照 Claude Code / Codex / OpenCode / pi）时确认了一组产品方向决策。这些决策方向清晰，但均未经真实任务验证；按 VISION §1.2「未验证方向不得固化为 stable 契约」，先以 provisional 记录，待首条纵切跑真实 Coding 任务后，按各条 revisit trigger 升级为 VISION revision 或回退。VISION stable 正文与 §11 来源映射表暂不动；升级 stable 时同步映射。
 
@@ -569,11 +565,13 @@ Phase 0 的功能验证证据和发布 review gate 见 [Phase 0 retro](./retro/p
 - **Reversibility:** 一个迭代级；工具实现位于 ModelPort / Capability 边界之后。
 - **Revisit when:** 真实 Coding 任务验证工具集是否够用；是否需要补 LSP、undo / 文件回滚、grep 高级模式等。
 
-### M5. Sandbox = 单平台先做硬隔离，其他软限制
+### M5. 受控 adapter 先行，完整 OS sandbox 后置
 
-- **Current placeholder:** 首条纵切在一个平台（Linux bubblewrap 或 macOS sandbox-exec）做 workspace-write + 网络白名单硬隔离，验证 sandbox 与取消（cooperative → grace → force）/ unknown-outcome / 受控 adapter 协议如何配合；其他平台先用 cwd / 输出 / 超时 / 进程数软限制。这修订 permissions §5「首条纵切不提供 OS sandbox」与 od-tool-timeout / od-local-threat 的推迟表述。
+- **Current placeholder:** 首条纵切只要求副作用 Capability 经过受控 adapter，明确 cwd、环境变量、输入/输出限制、timeout、AbortSignal、子进程归属、取消升级和 `unknown outcome`；不要求单平台或跨平台完整 OS sandbox、网络级隔离或 force-kill。来自 Agent/LLM 的宿主 Shell 不因通过 approval 就获得隐含信任，必须继续经过显式 Policy 与受控 adapter。
 - **Reversibility:** 一个迭代级至季度级；位于 Capability execution adapter 边界。
-- **Revisit when:** 单平台跑通后扩到全平台；Windows sandbox 原语（AppContainer 等）评估；桌面威胁模型（od-local-threat）完成。
+- **Revisit when:** 真实 Shell/外部进程任务完成 Windows/Linux/macOS 的进程树、网络和取消测试，或桌面威胁模型要求 OS sandbox/强制终止时，再选择平台原语与 fail-closed 策略。
+
+- **Resolved in current grill:** 完整 OS sandbox 不属于当前持久化纵切 DoD；在安全设计完成前，权限文档、纵切文档和实现都不得声称已提供该能力。
 
 ### M6. 新增 Progress domain，与 Plan 正交
 

@@ -48,7 +48,7 @@
 ## 6. 后续建议（非本次范围）
 
 - **skill 长期验证**：「事实验证 prompt」与「subagent 失败兜底」目前是文档约定，需更多 dogfood 覆盖。
-- **场景 1 / 3 仍待 dogfood**：本次只验证了场景 2（审他人 PR）。
+- **场景 1 已在 2026-07-22 完成一次自查 dogfood**：对 `codex/vision-canonical-source → dev` 执行五维 fan-out，实际触发安全升级链并发现 skill Shell 示例、sandbox 文档冲突和多个索引/检查器缺口；场景 3 仍待 dogfood。
 - **retro 时机**：pr-review skill 每次大改或下次 dogfood 后，增量更新或开 `_v2`。
 
 ## 7. 收尾条件

@@ -109,4 +109,4 @@ Permission decision 与实际执行隔离是两个边界：Policy 决定“能�
 
 首条验收纵切的 adapter contract 至少记录并约束 cwd、环境变量、输入/输出大小、超时、AbortSignal 取消、子进程归属和外部目标；取消无法确认停止时，Call 必须保留 `outcome=unknown`，不得伪造已回滚。adapter 的启动、执行、返回、取消、超时和 unknown outcome 都进入事件流。
 
-首条纵切不宣称提供完整 OS sandbox、跨平台强制隔离或网络级防护。OS sandbox、系统调用限制和更强的进程隔离保留在独立安全设计边界中；在该设计完成前，`trusted-local` 仍不能防御恶意本地进程。
+首条纵切不宣称提供完整 OS sandbox、跨平台强制隔离或网络级防护。OS sandbox、系统调用限制和更强的进程隔离保留在独立安全设计边界中；在该设计完成前，来自 Agent/LLM 的 `bash` 不获得隐含信任，必须经过显式 Policy、approval 和受控 adapter；`trusted-local` 仍不能防御恶意本地进程。

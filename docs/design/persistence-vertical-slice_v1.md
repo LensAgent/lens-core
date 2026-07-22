@@ -26,7 +26,7 @@
 
 - Phase 0 的兼容事件 envelope、内存 EventStore 和 Run-scoped API 不反向约束本纵切；
 - 真实跨平台 `DeleteFileTool`、回收站/恢复和永久删除语义，另立 Capability slice；
-- 数据库加密、完整全局领域模型、远程访问和跨平台完整 OS sandbox；
+- 数据库加密、完整全局领域模型、远程访问和完整 OS sandbox；本纵切只验证受控 adapter 的执行边界。
 - 并行副作用 Capability 编排、稳定跨分页快照和 Turn/RequestAttempt 公开 aggregate。
 
 ## 4. 验收原则
