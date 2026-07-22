@@ -14,9 +14,12 @@ function fail(message) {
 
 const vision = read("docs/VISION.md");
 const openDecisions = read("docs/OPEN-DECISIONS.md");
-const definitions = new Set(
-  [...vision.matchAll(/^\| (V-[A-Z0-9-]+) \|/gm)].map((match) => match[1]),
-);
+const definitions = new Set();
+for (const match of vision.matchAll(/^\| (V-[A-Z0-9-]+) \|/gm)) {
+  const id = match[1];
+  if (definitions.has(id)) fail(`VISION: duplicate ID ${id}`);
+  definitions.add(id);
+}
 
 const coverageDocs = [
   "docs/architecture.md",
@@ -83,8 +86,13 @@ walk("docs");
 const referencedIds = new Set();
 for (const relativePath of markdownFiles) {
   const contents = read(relativePath);
-  for (const match of contents.matchAll(/`(V-[A-Z0-9-]+)`/g)) {
-    referencedIds.add(match[1]);
+  for (const match of contents.matchAll(/`(V-[^`]+)`/g)) {
+    const id = match[1];
+    if (!/^V-[A-Z0-9-]+$/.test(id)) {
+      fail(`${relativePath}: invalid VISION ID reference \`${id}\``);
+      continue;
+    }
+    referencedIds.add(id);
   }
 }
 for (const id of referencedIds) {

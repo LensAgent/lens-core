@@ -3,7 +3,7 @@
 ## VISION coverage
 
 - Source: [VISION](./VISION.md) §2、§4、§5、§6。
-- Covers: `V-PROD-001`–`V-PROD-003`、`V-TRANS-001`–`V-TRANS-003`、`V-CTRL-001`–`V-CTRL-005`、`V-CTRL-008`–`V-CTRL-009`、`V-EVENT-001`–`V-EVENT-004`、`V-SEC-005`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Covers: `V-PROD-001`–`V-PROD-003`、`V-TRANS-001`–`V-TRANS-003`、`V-DOM-009`、`V-CTRL-001`–`V-CTRL-005`、`V-CTRL-008`–`V-CTRL-009`、`V-EVENT-001`–`V-EVENT-004`、`V-SEC-005`、`V-DERIVE-001`–`V-DERIVE-005`。
 - Assumptions/open: `V-OPEN-003`、`V-OPEN-006`、`V-OPEN-007` 仍由安全设计、存储设计和工具链验证决定；HTTP route 继续受 `V-CTRL-007` 约束。
 - Deviations: 无已知产品语义偏离；SQLite 明文、单 writer 和 runtime/toolchain 状态是当前实现边界，不是产品能力承诺。
 - Validation: 与 [domain-model](./domain-model.md)、[event-model](./event-model.md)、[permissions](./permissions.md) 和 [control-api](./control-api.md) 的职责、事务和事件契约交叉核对；设计变更必须回链稳定 VISION ID。

@@ -32,6 +32,7 @@
 | `docs/VISION.md` | 产品与设计意图：领域骨架 / 约束 / 范围 / 场景 / 验收 / ADR-OD 映射 | 生成或理解全局设计 |
 | `docs/README.md` | 文档职责、阅读顺序、修改落点和 Phase 0 边界 | 进入 `docs/` 或判断文档应放哪里 |
 | `docs/design/phase-0-harness_v5.md` | Phase 0 Harness、HTTP/SSE、Demo CLI 的完整设计、协议、DoD 和实施拆分 | 实现、收尾和 review 时 |
+| `docs/design/persistence-vertical-slice_v1.md` | 持久化验收纵切的范围、DoD 和明确非目标；不反向约束 VISION | 规划首条持久化纵切时 |
 | `docs/retro/phase-0-harness_v1.md` | Phase 0 验证证据、边界和发布 review gate | 合入 dev 后收尾时 |
 | `docs/architecture.md` | 分层边界、事实与投影、运行时和控制边界 | 设计全局模块时 |
 | `docs/domain-model.md` | Project、Task、Thread、Agent、Run 等对象 | 讨论领域对象时 |

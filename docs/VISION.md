@@ -37,7 +37,7 @@
 
 规范条目的 ID 永不复用。语义不变的澄清保留原 ID；语义变化时旧条目标记为 `superseded` 并分配新 ID；不再适用时标记为 `retired`。
 
-ID 使用 `V-主题-三位编号`，不绑定章节编号：
+ID 使用 V-主题-三位编号（此处为格式示意，不是可引用的 ID），不绑定章节编号：
 
 ```text
 V-PROD-001   产品目标
@@ -420,7 +420,7 @@ Client 断开事件流后能以 cursor 补发遗漏事件；revision、重试、
 | [loopback Host/Origin/CSRF 校验](./OPEN-DECISIONS.md#od-loopback-csrf) | provisional | 仅映射 | V-CTRL-006 的安全实现缺口；实现 listener 前完成威胁建模。 |
 | [构想文档审计 T4–T8](./OPEN-DECISIONS.md#od-doc-audit) | deferred | 仅映射 | 产品与设计方向进入本 VISION；技术和文档治理事项继续留在专题文档与 retro。 |
 | [Policy rule target 详细 schema 与匹配器](./OPEN-DECISIONS.md#od-policy-target-match) | provisional | 仅映射 | 结构化 selector 已由 ADR-0017 确定；详细字段、有限 matcher 和同层冲突优先级仍待首个 Policy aggregate 验证。 |
-| [工程纪律产品化细节](./OPEN-DECISIONS.md#od-eng-mastery-mvp) | provisional | 是 | `V-PRIN-006`、`V-OPEN-010` 和 `V-ACC-005/006` 固化产品方向；自动化程度、证据粒度和验证方式仍由下游设计与真实任务验证收敛。 |
+| [工程纪律产品化细节](./OPEN-DECISIONS.md#od-eng-mastery-mvp) | provisional | 是 | `V-PRIN-006`、`V-OPEN-010`、`V-ACC-005` 和 `V-ACC-006` 固化产品方向；自动化程度、证据粒度和验证方式仍由下游设计与真实任务验证收敛。 |
 
 ## 12. 维护与修订
 

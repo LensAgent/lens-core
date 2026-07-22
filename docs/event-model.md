@@ -3,7 +3,7 @@
 ## VISION coverage
 
 - Source: [VISION](./VISION.md) §5.3、§6.4、§8.5。
-- Covers: `V-EVENT-001`–`V-EVENT-004`、`V-DOM-005`–`V-DOM-008`、`V-TRANS-002`–`V-TRANS-003`、`V-CTRL-003`、`V-CTRL-008`–`V-CTRL-009`、`V-DERIVE-001`–`V-DERIVE-005`。
+- Covers: `V-EVENT-001`–`V-EVENT-004`、`V-DOM-005`–`V-DOM-009`、`V-TRANS-002`–`V-TRANS-003`、`V-CTRL-003`、`V-CTRL-008`–`V-CTRL-009`、`V-DERIVE-001`–`V-DERIVE-005`。
 - Assumptions/open: `V-OPEN-004`、`V-OPEN-006` 影响 transport、事件版本迁移和存储实现；具体 EventUpcaster 策略仍未决。
 - Deviations: 无已知产品语义偏离；当前仅实现现行 schemaVersion 和单 writer 是实现阶段边界。
 - Validation: 事件 envelope、不可变性、revision、projection 重建、cursor 补发和 Delete 审计必须通过 schema、事务和恢复测试验证。
@@ -82,6 +82,7 @@ command outcome store 永久保留 commandId、canonical request hash、actor、
 - `wait.*`：Wait 创建、解决、失效和取消。
 - `budget.*`：预算配置 snapshot、使用量、耗尽、suspended reason、retry 因果和调用树传播；预算耗尽不产生 budget-extension Wait。
 - `plan.*`：创建、六态 lifecycle、独立 revision approval（approved/rejected/abandoned）、iteration、Run revision binding timeline 和 patch 应用。
+- `progress.*`：Run 内 checklist 的创建、revision、step 状态变化和 Owner/Agent actor；每个事件必须带 runId、aggregate version、causation/correlation，原始 step 事实不可覆盖，projection 必须可从事件重建。Progress 不改变 Plan approval 或 Run lifecycle。
 - `subagent.*`：启动 mode、父级 wait/parallel、完成边界自动 waiting、配置、消息、tell、结果通知、attempt-status、answer-get、模型边界、中断、detach 和 adopt 关系；answer handoff 保存原始子 Thread/event refs 和父级读取的 snapshot refs，但不携带权限或 Capability 授权。
 - `policy.*`：结构化规则创建或 revision、规范化 target、规则命中、覆盖原因、受影响 active call-approval Wait 重算和 review 结果；未定义 target 或 matcher 不得静默转为 allow/deny。
 - `reveal.*`：临时 session 打开/读取/关闭/过期/重启失效，以及 Task Persistent Reveal 开关 revision 和读取审计；事件不复制原文或 bearer grant。
