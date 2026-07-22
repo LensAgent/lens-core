@@ -11,7 +11,7 @@ npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
-# Env / secrets —— 绝不提交真实密钥(安全底线)
+# Env / secrets
 .env
 .env.*
 !.env.example
