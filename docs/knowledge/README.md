@@ -23,7 +23,7 @@
 | 想查看 Phase 0 收尾证据 | [Phase 0 retro](../retro/phase-0-harness_v1.md) |
 | 卡住了 | [AI 协作](./engineering-with-ai.md)“卡住时”+ 找 buddy |
 
-## 二、内部文档清单（全量）
+## 二、核心内部文档清单
 
 | 路径 | 是什么 | 何时读 |
 |------|--------|--------|
@@ -34,6 +34,7 @@
 | `docs/design/phase-0-harness_v5.md` | Phase 0 Harness、HTTP/SSE、Demo CLI 的完整设计、协议、DoD 和实施拆分 | 实现、收尾和 review 时 |
 | `docs/design/persistence-vertical-slice_v1.md` | 持久化验收纵切的范围、DoD 和明确非目标；不反向约束 VISION | 规划首条持久化纵切时 |
 | `docs/retro/phase-0-harness_v1.md` | Phase 0 验证证据、边界和发布 review gate | 合入 dev 后收尾时 |
+| `docs/retro/` | 文档审计、内容审计和 PR review dogfood 记录 | 追溯治理审计或 review 方法时 |
 | `docs/architecture.md` | 分层边界、事实与投影、运行时和控制边界 | 设计全局模块时 |
 | `docs/domain-model.md` | Project、Task、Thread、Agent、Run 等对象 | 讨论领域对象时 |
 | `docs/agent-loop.md` | Agent loop 状态机、中断和重试 | 讨论运行行为时 |
@@ -42,6 +43,7 @@
 | `docs/permissions.md` | Access、Risk、approval 和 review | 讨论权限时 |
 | `docs/plan.md`、`docs/subagents.md` | Plan 工作流与多 Agent | 讨论工作流时 |
 | `docs/control-api.md`、`docs/event-model.md` | headless 控制接口和长期事件事实 | 讨论全局 API 时 |
+| `docs/reference/README.md` | 外部架构与学习资料索引 | 查阅参考资料时 |
 | `docs/workflow.md` | 六阶段流程 + 人机分工 + 团队运行 | 动手前、不确定流程时 |
 | `docs/branching.md` | GitFlow 变体 + 验证门 + hotfix | 切分支 / 提交时 |
 | `docs/code-review.md` | 两级 review + AI 预审 + 真人签字 | review 时 |

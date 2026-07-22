@@ -14,7 +14,7 @@ description: 三场景 PR 审查（自查 / 审他人 PR / catch-up 远程差异
 `gh` 已装且已 auth（`brew install gh && gh auth login`）。若未装：
 
 - 场景 1（自查）和场景 3（catch-up）不受影响，照常跑。
-- 场景 2（审他人 PR）降级：用 `git fetch origin pull/<N>/head:pr-<N> && git diff` 看 diff，评论需手动贴到 GitHub。提醒用户装 `gh` 以恢复完整体验。
+- 场景 2（审他人 PR）降级：先将 `<N>` 校验为纯数字，再以参数数组构造 refspec 并分别执行 fetch 与 diff；不得把用户或 LLM 输入拼接进 shell 字符串。评论需手动贴到 GitHub。提醒用户装 `gh` 以恢复完整体验。
 
 ## 第一步：识别场景并取 diff
 

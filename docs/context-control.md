@@ -80,7 +80,7 @@ provider 返回原始 reasoning 时尽可能展示；provider 未提供的隐藏
 - Effective Context 接近 provider context limit 时自动触发，也支持用户手动触发。
 - Compression 只在没有活动 LLM/Call 的安全边界执行，不与 Window 新事件并发；自动触发发生在下一次 LLM request 前，手动触发只允许 Agent activity 为 idle、waiting_approval、waiting_input 或 waiting_subagent；Run suspended 时 Agent activity 为 idle。
 - 每次触发固定记录 inputWindowVersion；开始前版本不匹配则拒绝或重新取 snapshot，不允许把完成结果应用到不同 Window version。
-- 使用 Owner 可配置的有序 compression provider/model fallback 列表；未配置时以当前 Agent provider/model 作为唯一候选。
+- 使用 `compressionPreset` 的有序 provider/model fallback 列表；未配置该 role 时才显式回退到当前 Agent 的 `executionPreset`，再由该 Preset 决定候选链。不得直接读取任意当前 provider/model，也不得静默切换到 preset 之外的模型。
 - 结果采用结构化字段，至少保留目标、决策、约束、待办、调用/副作用和未决风险。
 - 每个 Agent 的全部历史 Compression、原始结果、revision 和替代关系都可查看、比较和审计；只有当前有效的最后一次 Compression 可创建新 revision。
 - 未修改时后续 LLM 使用原始压缩；修改后只使用修订版，不额外添加实现层标记。
