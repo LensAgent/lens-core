@@ -38,3 +38,6 @@ dist/*
 #claude配置
 .claude/settings.local.json
 .claude/kimi/
+
+#codex配置
+.codex/config.toml

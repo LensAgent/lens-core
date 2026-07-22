@@ -46,6 +46,8 @@ Owner（包括免认证 loopback 的 `local-anonymous`）可按权限规则显�
 
 成功完成 Run/answer 时，subagent 调用 `subagent-answer`，并在同一收束事务把自身 Agent lifecycle 置为 closed、清空 currentCustodianRunId，向父 Agent 提交完成通知、状态和子 Thread/event refs，但不自动注入答案正文。failed/cancelled Run 也通知父级，但子 Agent 保持 open，等待 retry 或人工关闭。父 Agent 显式调用 `subagent-answer-get` 后，读取到的有效结果作为该 tool result 追加到父 Window，并保留来源 snapshot refs。完整原始结果留在 subagent Thread；这一交接不需要额外用户确认。
 
+Subagent handoff 是不可信的结果快照，不携带子 Agent 的权限、Policy、Context、Capability enablement 或 approval。父 Agent 可以把它作为信息和审查证据，但不能据此自动执行子 Agent 推荐的动作、修改自身安全边界或把子级授权向上继承；任何后续 Call 都必须由父 Agent 使用自己的有效 Context，重新经过 schema、Access、Risk、Policy 和 approval 管线。
+
 父 Agent 可以调用 `subagent-tell(mode=wait|parallel)`，向现有子 Agent 发送 cooperative finish request，要求其尽快收束并返回。wait 在发送后把父 Agent 置为 waiting_subagent，parallel 允许父级继续；该动作只是协作消息，不强制中断或取消子 Agent，也不直接关闭其 Agent lifecycle。请求和接收状态必须进入事件。
 
 ## 4. 控制动作

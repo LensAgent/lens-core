@@ -2,7 +2,7 @@
 
 ## VISION coverage
 
-- Source: [VISION](../VISION.md) §2、§6.1–§6.2、§7.3、§8.5。
+- Source: [VISION](../VISION.md) §2、§6.1–§6.2、§8.5；Phase 0 兼容边界见 [文档地图](../README.md#phase-0-边界)。
 - Covers: `V-PROD-001`–`V-PROD-003`、`V-CTRL-005`–`V-CTRL-007`、`V-EVENT-001`、`V-EVENT-002`、`V-ACC-001`、`V-ACC-002`、`V-DERIVE-001`–`V-DERIVE-005`。
 - Assumptions/open: `V-OPEN-004`、`V-OPEN-007` 及 Phase 0 相关 OD 允许本阶段使用 HTTP/SSE、内存 EventStore、fake model 和单 Run；这些不构成最终产品承诺。
 - Deviations: 本文件明确是 Phase 0 子集，尚未实现完整 Project/Task/Thread、权限、审批、持久化和多 Agent；这些缺口不得反向修改 VISION 的目标模型。

@@ -79,11 +79,11 @@ a345305 docs(phase-0): align harness design with code reality
 - **#18** `agent-loop.md` 与 `provider-runtime.md` partial response 后 Run 终态互补但分散 → 互相引用
 
 ### T5 · 控制/权限/事件概念缺口（9）
-- **A1** Policy `rule target` 结构未定义（glob/正则/schema/MCP server ID？匹配优先级？）
+- **A1** ✅ 方向与首条纵切范围已解决：Policy `rule target` 使用结构化 selector；首条纵切实现 `operationId`、Capability/tool、规范化 workspace-relative path，暂缓 command 与 network/service；不使用自然语言、任意正则或 Shell 相似度；详细字段、有限 matcher 和同层优先级仍见 `od-policy-target-match`
 - **A2** 规则引擎组件身份未定义（是否独立组件、与 Policy aggregate 关系、输出形态）
 - **A3** Agent/LLM「提议或收紧」Policy 的命令路径未定义（复用 `policy-create`？tighten-only 谁校验）
 - **A4** Budget scope 与传播模型未定义（Project/Task/Agent/Run 哪级、子 Agent 继承、并行分摊）
-- **A5** 列表型 query 完全缺失（`project-list`/`task-list`/`agent-list`/`run-list`），前端导航无法实现
+- **A5** ✅ 已解决：列表型 query（`project-list`/`task-list`/`agent-list`/`run-list`）已纳入首条持久化纵切 DoD，并写入 `V-ACC-001` 与 `control-api.md`；HTTP route 和完整分页 schema 仍后置
 - **A6** Result revision 事件归属未明确（`call.*` 还是独立 `result.*`；capability-reported/owner-asserted 是事件字段还是 projection 字段）
 - **A7** review LLM 接收原文的审计事件类别未指定（`policy.*`？`reveal.*`？记什么 digest）
 - **A8** Skill `visibility` / `activation` / auto-load 三者关系未澄清
@@ -91,7 +91,7 @@ a345305 docs(phase-0): align harness design with code reality
 
 ### T6 · 边界场景缺口（约 13）
 - **D1** Policy revision 与并发 `waiting-resolve` 竞态（谁先提交、Wait 是否需 expectedVersion）
-- **D2** commandId outcome store 无查询接口（`command-get`），前端无法验证幂等返回来源
+- **D2** ✅ 已解决：`command-get` 已纳入首条持久化纵切 DoD，返回幂等 outcome、actor、hash 和 event refs；秘密 payload 仍遵守脱敏/Reveal 规则
 - **D3** SSE cursor 指向已 Delete 事件时的行为（tombstone 是否按原 cursor 位置返回）
 - **D4** 禁用 loopback 的选项未提供（只用外部 RSA Client 时如何关 loopback 入口）
 - **D5**「静态编辑」对 `interrupting` 状态要求「先中断」是递归描述

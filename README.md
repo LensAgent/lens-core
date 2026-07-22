@@ -11,6 +11,7 @@
 | 目的 | 从这里开始 |
 |---|---|
 | 了解产品 | [VISION](./docs/VISION.md) |
+| 找文档位置 | [文档地图](./docs/README.md) |
 | 新人 / 第一次来 | [藏经阁 · onboarding](./docs/knowledge/onboarding.md) |
 | 查术语和当前模型 | [CONTEXT.md](./CONTEXT.md) |
 | 查架构和对象 | [架构总览](./docs/architecture.md) · [领域模型](./docs/domain-model.md) |
@@ -63,6 +64,7 @@ AI 协作的瓶颈不是写代码，而是**有效上下文的质与量**与**�
 | 产品 | [VISION](./docs/VISION.md) | 产品与设计意图、领域骨架、范围、场景、验收和决策映射 |
 | 设计 | [Phase 0 Harness 计划](./docs/design/phase-0-harness_v5.md) | Harness 循环、HTTP/SSE 协议、错误恢复、Demo CLI 和测试 DoD |
 | 架构 | [架构总览](./docs/architecture.md) · [领域模型](./docs/domain-model.md) | 全局边界与对象关系 |
+| 文档 | [文档地图](./docs/README.md) | canonical、专题、决策、参考和历史文档的职责边界 |
 | 控制 | [Control API](./docs/control-api.md) · [事件模型](./docs/event-model.md) · [Provider/Runtime](./docs/provider-runtime.md) | 长期 headless 控制与事件方向 |
 | 规范 | [开发工作流](./docs/workflow.md) | 六阶段、人机分工、团队运行 |
 | 规范 | [分支管理](./docs/branching.md) | GitFlow 变体、验证门、hotfix |
@@ -83,13 +85,14 @@ pnpm demo -- "hello lens"
 pnpm --silent demo -- --json "hello lens"
 ```
 
-Phase 0 使用精简的 `protocolVersion: "0.1"` 事件 envelope；它与全局事件模型的衔接方式属于后续版本化设计，不在本阶段伪造缺失的领域身份字段。
+Phase 0 使用精简的 `protocolVersion: "0.1"` 事件 envelope；它是探索性兼容产物，并非严格按当前 Lens 方法论完成的首条产品纵切。Phase 0 的缺失能力和简化边界不应干扰全局设计，也不应被误读为首条验收纵切的产品约束。
 
 ## 当前路线
 
 1. 完成领域模型、事件模型、Control API 和权限边界。
-2. 用一条“多文件 bugfix＋测试＋subagent review”Coding 纵切验证完整控制闭环。
-3. 以专项场景补齐中断、修订、重放、压缩、权限和跨平台边界。
+2. 先用一条“单 Agent、多文件 bugfix＋测试＋权限 Wait＋SQLite 持久事件回放”Coding 纵切验证核心控制闭环。
+3. 在单 Agent 纵切稳定后，加入 subagent review 和父子结果交接，验证多 Agent 控制闭环。
+4. 以专项场景补齐中断、修订、重放、压缩、权限和跨平台边界。
 
 ## 当前阶段
 

@@ -6,7 +6,7 @@
 
 ## Context
 
-Lens 需要对标 Codex、Claude Code 和 OpenCode，但核心目标不是成为它们的宿主或插件。若将 Agent loop、信息视图、权限和历史交给外部工具，Owner 无法获得统一、可修改、可追溯的控制面。
+Lens 需要对标 Codex、Claude Code、OpenCode 和 pi，但核心目标不是成为它们的宿主或插件。若将 Agent loop、信息视图、权限和历史交给外部工具，Owner 无法获得统一、可修改、可追溯的控制面。
 
 ## Decision
 
@@ -14,7 +14,7 @@ Lens 需要对标 Codex、Claude Code 和 OpenCode，但核心目标不是成为
 
 ## Consequences
 
-Lens 可以统一提供用户控制和事件模型，但需要自行承担跨 provider、runtime、平台和工具执行的复杂度。外部 Agent harness 只能作为参考，不是运行时依赖。
+Lens 可以统一提供用户控制和事件模型，但需要自行承担跨 provider、runtime、平台和工具执行的复杂度。pi 等外部 Agent harness 只能作为架构参考；Lens 可以借鉴其消息分层、流式事件和 Context transform seam，但不将其 Agent loop 或 session state 作为运行时依赖或事实来源。
 
 ## Revisit triggers
 

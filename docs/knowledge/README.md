@@ -7,6 +7,7 @@
 | 需要 | 文档 |
 |---|---|
 | 了解 Lens | [README](../../README.md) · [VISION](../VISION.md) |
+| 不知道文档该放哪 | [文档地图](../README.md) |
 | 新人第一天，不知道从哪开始 | [新人引导](./onboarding.md) |
 | 零基础 / 会 vibe coding，先建心智 | [AI 协作](./engineering-with-ai.md) |
 | 查术语和关系 | [CONTEXT](../../CONTEXT.md) |
@@ -22,15 +23,18 @@
 | 想查看 Phase 0 收尾证据 | [Phase 0 retro](../retro/phase-0-harness_v1.md) |
 | 卡住了 | [AI 协作](./engineering-with-ai.md)“卡住时”+ 找 buddy |
 
-## 二、内部文档清单（全量）
+## 二、核心内部文档清单
 
 | 路径 | 是什么 | 何时读 |
 |------|--------|--------|
 | `README.md` | 项目门面：是什么 / 为什么 / 技术栈 | 入项目第一眼 |
 | `CONTEXT.md` | 术语表（领域语言精确定义） | 遇到不认识的词 |
 | `docs/VISION.md` | 产品与设计意图：领域骨架 / 约束 / 范围 / 场景 / 验收 / ADR-OD 映射 | 生成或理解全局设计 |
+| `docs/README.md` | 文档职责、阅读顺序、修改落点和 Phase 0 边界 | 进入 `docs/` 或判断文档应放哪里 |
 | `docs/design/phase-0-harness_v5.md` | Phase 0 Harness、HTTP/SSE、Demo CLI 的完整设计、协议、DoD 和实施拆分 | 实现、收尾和 review 时 |
+| `docs/design/persistence-vertical-slice_v1.md` | 持久化验收纵切的范围、DoD 和明确非目标；不反向约束 VISION | 规划首条持久化纵切时 |
 | `docs/retro/phase-0-harness_v1.md` | Phase 0 验证证据、边界和发布 review gate | 合入 dev 后收尾时 |
+| `docs/retro/` | 文档审计、内容审计和 PR review dogfood 记录 | 追溯治理审计或 review 方法时 |
 | `docs/architecture.md` | 分层边界、事实与投影、运行时和控制边界 | 设计全局模块时 |
 | `docs/domain-model.md` | Project、Task、Thread、Agent、Run 等对象 | 讨论领域对象时 |
 | `docs/agent-loop.md` | Agent loop 状态机、中断和重试 | 讨论运行行为时 |
@@ -39,6 +43,7 @@
 | `docs/permissions.md` | Access、Risk、approval 和 review | 讨论权限时 |
 | `docs/plan.md`、`docs/subagents.md` | Plan 工作流与多 Agent | 讨论工作流时 |
 | `docs/control-api.md`、`docs/event-model.md` | headless 控制接口和长期事件事实 | 讨论全局 API 时 |
+| `docs/reference/README.md` | 外部架构与学习资料索引 | 查阅参考资料时 |
 | `docs/workflow.md` | 六阶段流程 + 人机分工 + 团队运行 | 动手前、不确定流程时 |
 | `docs/branching.md` | GitFlow 变体 + 验证门 + hotfix | 切分支 / 提交时 |
 | `docs/code-review.md` | 两级 review + AI 预审 + 真人签字 | review 时 |
@@ -46,6 +51,7 @@
 | `docs/OPEN-DECISIONS.md` | 推迟的决策 + 重访触发 | 想知道“还没定什么” |
 | `docs/knowledge/` | onboarding、AI 协作和技术栈速成 | 学习和贡献时 |
 | `docs/grill-with-docs/` | 结构化追问方法论 | 要把计划 / 决策烤透时 |
+| `docs/reference/agent-architecture-comparison.md` | pi 与 Claude Code 的公开架构参考及 Lens 的取舍 | 讨论 Agent loop、Hook、权限、扩展和 subagent 时 |
 
 ## 三、外部学习资源（零基础友好）
 

@@ -23,6 +23,7 @@ ADR 记录难逆转、存在真实权衡且未来需要解释“为什么”的�
 | [0014](./0014-task-persistent-reveal.md) | Accepted | Persistent Reveal 简化为每 Task 一个 enabled/disabled 开关 |
 | [0015](./0015-owner-post-terminal-execution.md) | Accepted | Owner-direct 执行追加 terminal Run 的 post-terminal segment |
 | [0016](./0016-orthogonal-task-state-axes.md) | Accepted | Task 的 archiveState 与 completionState 正交 |
+| [0017](./0017-structured-policy-rule-targets.md) | Accepted | Policy rule target 使用结构化 selector，不用任意自然语言、正则或 Shell 相似度 |
 
 旧的 GitFlow、后端前端拆分和 MIT ADR 已迁入 [waste/docs/adr](../../waste/docs/adr/)，只作为历史理由，不属于 active ADR。当前 canonical 结果分别由 [branching](../branching.md)、[architecture](../architecture.md) / 根 [README](../../README.md) 和根 [LICENSE](../../LICENSE) 直接规定；不会为它们恢复或新建重申 ADR。
 

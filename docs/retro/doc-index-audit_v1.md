@@ -26,7 +26,7 @@
 | 级别 | 问题 | 决策 | 处置 |
 |---|---|---|---|
 | 🔴 P1 | `docs/provider-runtime.md` 是孤儿领域文档（Provider/Runtime 边界、fallback、流可见性），无任何索引入口 | 三处全加 | knowledge README 快速入口+全量清单、根 README 快速入口+项目文档表、`CLAUDE.md`/`AGENTS.md` grounding 第 3 步均已加入 |
-| 🟡 P2 | `docs/design/waste/waste.log` 是重构遗留，记录的 v1–v4 已迁至根 `waste/`，本身违反"waste 统一在根"规则；含 manifest 未记录的逐版本演进细节 | 并入 manifest 后删 | 逐版本演进已并入 `waste/manifest.md` 新增"phase-0-harness 设计版本演进"子节，原 `docs/design/waste/` 目录已删除 |
+| 🟡 P2 | `docs/design/waste/waste.log` 是重构遗留，记录的 v1–v4 应迁至根 `waste/`，本身违反"waste 统一在根"规则；含 manifest 未记录的逐版本演进细节 | 并入 manifest 并保留根目录历史副本 | 逐版本演进已并入 `waste/manifest.md` 新增"phase-0-harness 设计版本演进"子节，原日志已迁至 `waste/docs/design/waste/waste.log`，`docs/design/waste/` 目录删除 |
 | 🟢 P3 | `docs/adr/README.md` 只说 0001–0003 迁入 waste，未提 `waste/docs/adr/0004-phase0-http-sse-transport`（已并入 0007） | 补一句说明 | ADR README 末句已扩展，点明 waste/0004 的去向、历史副本位置和并入对象 |
 | 🟢 P4 | `knowledge/README.md` 第三节只引 `_v1`，未提 reference 无后缀版念头草稿 | 接受现状 | 不动文件；`reference/README.md` 第 9 行已自解释，总索引引权威版 `_v1` 是对的 |
 
@@ -39,7 +39,8 @@ M  AGENTS.md                       # grounding 第 3 步加 provider-runtime（�
 M  docs/knowledge/README.md        # 第一节快速入口 + 第二节全量清单加 provider-runtime
 M  docs/adr/README.md              # 末句补 waste/0004-phase0-http-sse-transport 去向
 M  waste/manifest.md               # 并入 phase-0-harness v1–v4 逐版本演进子节
-D  docs/design/waste/waste.log     # 内容已并入 manifest，残留目录清除
+A  waste/docs/design/waste/waste.log # 保留迁移后的原始历史日志
+D  docs/design/waste/waste.log     # 迁入根 waste，清除原路径残留
 ```
 
 `CLAUDE.md` 与 `AGENTS.md` 的 grounding 改动严格同步，两者仅保留预期工具路径差异。
@@ -53,7 +54,7 @@ D  docs/design/waste/waste.log     # 内容已并入 manifest，残留目录清�
 ## 6. 后续建议（非本次范围）
 
 - **提交粒度**：本次改动建议拆为 2 个 Conventional Commit——`docs(index): wire provider-runtime into navigational indexes`（P1 + P3 的索引类改动）与`chore(waste): merge design waste.log into manifest and remove stray dir`（P2 的清理），符合项目"一个逻辑变更一个 commit"铁律。是否提交、如何拆分，由人决定。
-- **回滚**：P2 删除的 `docs/design/waste/waste.log` 可经 `git checkout a1db4c6 -- docs/design/waste/waste.log` 恢复，信息无损失。
+- **回滚**：P2 迁移的历史日志保留在 `waste/docs/design/waste/waste.log`；若需恢复旧路径，应先由人确认是否违反根 `waste/` 统一规则。
 
 ## 7. 收尾条件
 

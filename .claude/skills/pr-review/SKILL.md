@@ -14,7 +14,7 @@ description: 三场景 PR 审查（自查 / 审他人 PR / catch-up 远程差异
 `gh` 已装且已 auth（`brew install gh && gh auth login`）。若未装：
 
 - 场景 1（自查）和场景 3（catch-up）不受影响，照常跑。
-- 场景 2（审他人 PR）降级：用 `git fetch origin pull/<N>/head:pr-<N> && git diff` 看 diff，评论需手动贴到 GitHub。提醒用户装 `gh` 以恢复完整体验。
+- 场景 2（审他人 PR）降级：先将 `<N>` 校验为纯数字，再以参数数组构造 refspec 并分别执行 fetch 与 diff；不得把用户或 LLM 输入拼接进 shell 字符串。评论需手动贴到 GitHub。提醒用户装 `gh` 以恢复完整体验。
 
 ## 第一步：识别场景并取 diff
 
@@ -29,8 +29,10 @@ description: 三场景 PR 审查（自查 / 审他人 PR / catch-up 远程差异
 ### 场景 2 · 审他人 PR
 
 - **触发**：「审一下 PR #N」「review 别人的 PR」。
-- **取 diff**：`gh pr diff <N>`（只看）；需要本地跑或测试用 `gh pr checkout <N>`。
-- **输出**：`gh pr review <N> --body "<报告>"`（**不加 `--approve`**）。
+- **取 diff**：先将 `<N>` 校验为纯数字，再通过参数数组传给 `gh pr diff`；需要本地跑或测试时才 checkout。默认只审 diff，不执行不可信 PR 代码。
+- **输出**：只使用 `gh pr review <N> --comment --body-file <报告文件>`（**不加 `--approve`**）；禁止把用户或 LLM 生成的报告拼接进 Shell 字符串。
+
+若必须本地运行或测试外部 PR，先使用无秘密、受限网络的临时隔离环境，检查 `package.json` 生命周期脚本和依赖安装行为，再显式执行；不得在宿主环境直接安装或运行不可信仓库代码。
 
 ### 场景 3 · catch-up（远程追进度）
 
