@@ -7,6 +7,7 @@
 | 需要 | 文档 |
 |---|---|
 | 了解 Lens | [README](../../README.md) · [VISION](../VISION.md) |
+| 不知道文档该放哪 | [文档地图](../README.md) |
 | 新人第一天，不知道从哪开始 | [新人引导](./onboarding.md) |
 | 零基础 / 会 vibe coding，先建心智 | [AI 协作](./engineering-with-ai.md) |
 | 查术语和关系 | [CONTEXT](../../CONTEXT.md) |
@@ -29,6 +30,7 @@
 | `README.md` | 项目门面：是什么 / 为什么 / 技术栈 | 入项目第一眼 |
 | `CONTEXT.md` | 术语表（领域语言精确定义） | 遇到不认识的词 |
 | `docs/VISION.md` | 产品与设计意图：领域骨架 / 约束 / 范围 / 场景 / 验收 / ADR-OD 映射 | 生成或理解全局设计 |
+| `docs/README.md` | 文档职责、阅读顺序、修改落点和 Phase 0 边界 | 进入 `docs/` 或判断文档应放哪里 |
 | `docs/design/phase-0-harness_v5.md` | Phase 0 Harness、HTTP/SSE、Demo CLI 的完整设计、协议、DoD 和实施拆分 | 实现、收尾和 review 时 |
 | `docs/retro/phase-0-harness_v1.md` | Phase 0 验证证据、边界和发布 review gate | 合入 dev 后收尾时 |
 | `docs/architecture.md` | 分层边界、事实与投影、运行时和控制边界 | 设计全局模块时 |
@@ -46,6 +48,7 @@
 | `docs/OPEN-DECISIONS.md` | 推迟的决策 + 重访触发 | 想知道“还没定什么” |
 | `docs/knowledge/` | onboarding、AI 协作和技术栈速成 | 学习和贡献时 |
 | `docs/grill-with-docs/` | 结构化追问方法论 | 要把计划 / 决策烤透时 |
+| `docs/reference/agent-architecture-comparison.md` | pi 与 Claude Code 的公开架构参考及 Lens 的取舍 | 讨论 Agent loop、Hook、权限、扩展和 subagent 时 |
 
 ## 三、外部学习资源（零基础友好）
 

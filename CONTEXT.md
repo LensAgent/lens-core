@@ -70,15 +70,35 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Compression**：在 Effective Context 接近 provider 限制或用户手动触发时生成的结构化摘要；全部历史可查看，只有当前有效的最后一次可创建 revision。
 
+**Memory**（future）：跨 Run 持久化、**主动召回**并影响后续 Effective Context 的显式 Context source；必须项目隔离、Owner 可查看/修改/删除、带版本与 provenance。首条和第二条验收纵切不包含隐式 Memory 写入或自动跨 Run 召回。与 Traceability 区分：Memory 主动影响未来决策，Traceability 只被动查询已发生事实。
+
+**Traceability**：对已发生事实（Requirement、Change、Call/Result、Verification 等）的**被动**查询与追溯，基于不可变事件流 + causation/correlation ref + projection，跨 Run 持久。它不主动影响未来 Effective Context（那是 Memory 的职责）。工程纪律支柱的追溯链（Requirement→Change→Verification）走 Traceability，不需等 Memory 落地——这化解了「README 承诺 Agent 维护追溯链」与「Memory 推迟」之间的假矛盾。
+
 **Plan**：Agent 最多一个的六态工作流 aggregate（draft、pending_approval、approved、active、paused、completed）；active iteration 强制约束新 Run，运行中获批 revision 通过追加绑定事件在安全边界生效，不改写 Run 的初始绑定，proposal 可保留为 approved/rejected/abandoned。
 
-**Budget**：token/time/provider 资源预算；耗尽不创建 Wait，直接把 Run 置 `suspended`；Owner 修改预算后须显式 `run-retry` 才能恢复。
+**Progress**（provisional）：Run 内 Agent 维护的实时进度 checklist（step: `pending`/`in_progress`/`completed`），用户可见可干预、默认存在；与 Plan 正交——Plan 是需审批的工作流契约（重/可选），Progress 是实时进度视图（轻/默认）。一个 Run 可同时有 Plan + Progress，也可只有 Progress。区别于从 events/run.* 投影的「已发生」视图：Progress 表达 Agent 计划做但尚未做的事。
+
+**Budget**：token/time/provider 资源预算；耗尽不创建 Wait，直接把 Run 置 `suspended`；Owner 修改预算后须显式 `run-retry` 才能恢复。首条验收纵切还要求对 provider attempt、Capability 调用次数和运行时长提供可观测、可取消、可配置的预算守卫，但默认数值暂不固化。
+
+**LLM output loop**：LLM 在一次输出流中重复相同或近似相同的内容、结构或调用意图而没有可解释进展的失控模式。它是需要保留原始片段和检测依据的安全事实；具体检测算法、阈值和与 Run lifecycle 的映射仍属 provisional。
+
+**Capability selection loop**：Agent/LLM 连续请求被 registry/Policy 判定为特化冲突或不可接受的通用 Capability，却没有产生可解释进展的失控模式。它与文本输出循环分开计数和审计；达到预算后 Run 进入 `suspended(reason=capability_selection_loop)`，不得静默改用通用 Capability。
 
 **Provider**：只提供 LLM 请求、流式响应和能力声明。Provider 不拥有 Agent loop、权限、工具执行或历史。
 
+**Model Preset**：Owner 定义的命名模型配置，绑定一个 primary provider/model、可选的有序 fallback、场景/用途描述、能力需求、`credentialRef`、Lens 可移植核心字段和经 Provider adapter schema 校验的 `adapterConfig`；按请求角色分别绑定 `executionPreset`、`compressionPreset` 或 `reviewPreset`，首条纵切只允许显式选择 preset，不根据自然语言隐式切换。Preset 不保存凭据原文，不携带隐式 system prompt、Skill、工具集或权限策略；`adapterConfig` 不包含秘密、Prompt 或未定义字段。被 Profile、Agent 或历史 request 引用的 revision 不能物理删除，只能退役/停用；停用只阻止新 request，历史 snapshot 仍可回放，迁移必须创建新的 Preset/Profile revision。选择后以角色、preset revision、解析出的 provider/model 和实际请求配置写入 request snapshot，也不改变 Context source priority、Access、Risk、Policy 或 Capability 授权。
+
+**Model Profile**：Owner 定义的版本化模型组合，只允许一层引用多个 `Model Preset`，不允许 Profile 嵌套 Profile，并按 request role 绑定 `executionPreset`、`compressionPreset`、`reviewPreset` 等角色。Profile 只绑定不可变 Preset revisions，不做 provider/model、fallback、参数或能力要求的字段级 override；需要不同配置时创建新的 Preset revision。Profile 不携带 Prompt、Skill、工具集或 Policy；Owner 显式选择 Profile 后，Lens 必须保存 Profile revision、解析出的 Preset revisions 和各 request 的实际 provider/model snapshot。
+
 **ModelPort**：Harness/Agent runtime 与 Provider 实现之间的 typed 解耦端口；Harness 只依赖 ModelPort，不绑具体 provider SDK 或协议，provider 实现位于此端口之后。
 
-**Capability**：Lens 管理的统一可执行抽象，涵盖 LLM 产生的 Call（MCP/tool/function）与 Owner-direct Capability command；所有 Call 先进入 pending 管线经风险与权限处理，Owner-direct command 绕过该管线。
+**Capability**：Lens 管理的统一可执行抽象，涵盖 LLM 产生的 Call（MCP/tool/function）与 Owner-direct Capability command；每个 provider 输出的 tool-call intent 先成为可追踪的 Call，再进行工具解析与 schema 校验，合法 Call 才进入 pending 管线经风险与权限处理，Owner-direct command 绕过该管线。
+
+**Specialized Capability precedence**：当 Agent/LLM 自动选择 Capability 时，Lens-owned registry 或 Owner 显式确认的映射才可以声明可审计的特化关系与版本化优先级。MCP、Skill、Provider、模型或项目文件自报的候选元数据不能自我授予优先级、创建 Capability 或扩大执行面。Lens-owned operation contract 可以是全局的；Owner 的优先级映射默认按 Project 隔离，全局 baseline 必须允许 Project 显式禁用或替换，但只能由 Owner command 创建 mapping revision，项目内容只能提供候选。满足能力、配置和权限要求的特化 Capability 必须优先于通用 Capability；副作用不可互换的候选必须表达为不同语义操作；没有唯一最高优先级时由 Owner 决定，不由注册顺序或模型偏好暗中选择。模型可见工具面按语义重叠限制：通用 Capability 仍可用于不重叠的操作，重叠操作由 registry/Policy 阻止。每个 request snapshot 固定实际生效的 mapping scope、registry revision 和工具面，修订只影响后续 request，不能重绑已发送 request 或 pending Call。特化 Capability 被拒绝、不可用或执行失败时，Agent 不得静默退回通用实现。Owner-direct command 可以显式选择通用 Capability，但必须展示特化候选、重新计算 Risk/Policy 并记录为 override；它不修改原 Call。
+
+**Capability operation ID**：由 Lens-owned registry 或 Owner 确认的版本化结构化语义契约键，用于表达 Capability 能做什么以及特化关系如何匹配。它至少关联不可变的 contract version、输入 schema、Result schema、effect/Risk、幂等、取消和影响对象契约。不兼容变化必须创建新的 contract version，不得原地重绑已有 request、Call 或 Result。它不从工具名称、自然语言相似度或模型猜测推导；通用 `shell.execute` 不自动等价于 Shell 中的任意具体操作。需要限制具体 Shell 命令时，由结构化 Policy 表达，而不是由 Capability 选择器重写 Shell。
+
+**Built-in Capability registry**（provisional）：Lens 自有的最小核心工具集，作为一等 Capability 内置于 lens-core：`read`/`grep`/`glob`（只读）、`edit`/`write`/`bash`（副作用）、`apply_patch`（复用 plan-patch 契约）。这是独立 harness（V-PROD-001）的试金石——工具的 Call/Result/revision/脱敏全受 Lens 控制。区别于 MCP catalog：后者是外部来源，需 Owner 按 digest 激活，返回默认不可信；内置工具是 Lens-owned，无激活步骤但仍逐 Call 经过 pending 管线。
 
 **MCP / tool / function**：由 Lens 管理的可执行 Capability；所有由 LLM 产生的 Call 先进入 pending 管线，经过风险和权限处理。
 
@@ -86,11 +106,15 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Skill / MCP source priority**：用户级 Skill/MCP 永远优先于项目级同名或冲突来源；项目不得遮蔽或降级用户配置，所有来源与覆盖关系可见。
 
-**Project MCP activation**：项目 MCP manifest 只声明能力，首次启动或连接必须由 Owner 按配置 digest 显式启用；配置变化后重新确认。
+**Project MCP activation**：项目 MCP manifest 只声明能力，首次启动或连接必须由 Owner 按配置 digest 显式启用；activation 只确认连接配置与 catalog，不授予其中所有 Capability 自动执行权；每个 Call 仍需独立经过 Lens 管线，配置或 schema 变化后重新确认。
+
+**Hook / Extension**：接入 Lens 生命周期的受控扩展。首条验收纵切中的 Hook 只能观察 typed event/query 并产生可审计的派生输出；不得直接修改 Context、Policy、权限、Call 或 Event。需要改变状态的扩展必须提交 typed command，经过正常的 actor、版本、幂等、权限和审计流程。
 
 **Agent rules**：按 global baseline → project root/nested → global override 合成；override 只高于其他 Markdown，仍低于 Agent config、用户级 Skill、Task material 和 Owner explicit revision。
 
-**Result**：Capability 返回原始结果，Owner revision 可成为新的有效影响事实；两者分别标记 `capability-reported` 与 `owner-asserted`，原始值不覆盖。
+**Result**：Capability 返回原始结果，Owner revision 可成为新的有效影响事实；两者分别标记 `capability-reported` 与 `owner-asserted`，原始值不覆盖。目标协议中每个已接受的 Call 都有终结 Result：确定失败使用 `ok=false`，无法确认外部副作用使用 `unknown outcome`；两者不能混为普通成功或静默缺失。特化冲突等可修复失败使用稳定错误 code、operation ID、推荐 Capability/schema 和 registry revision，但不得泄露凭据、秘密路径或隐藏 Policy 细节。
+
+**Subagent handoff**：父 Agent 读取子 Agent 的完成、失败或审查结果时产生的显式结果快照；它是可追溯但不可信的工程证据，不携带权限、Policy、Context 或 Capability 授权。父 Agent 采取行动时必须按自己的边界重新生成并审批 Call。
 
 **Transparency**：用户能查看有效信息、原始信息、修订关系、调用 payload、Result、审批、事件和依据 Result 判定的影响。
 
@@ -114,7 +138,11 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Approval mode**：`auto-approve`、`auto-review`、`ask`、`deny`。权限决定“能否”，审批决定“如何放行”；Owner 直接 Capability command 不进入该管线。注意区分三个相关概念：Approval（call-approval Wait 的解决结果）、Approval mode（本条，决策模式）、approved（Plan revision 状态）。
 
+**Review LLM**：独立的 Call 审查器，只在 Policy 已选择 `auto-review` 且 Access/Risk/规则允许进入审查时产生本次 `allowed | ask | denied` 结果；`allowed` 不是 Policy、Owner 或权限边界的覆盖授权，review LLM 不能修改 Policy。
+
 **Event**：不可变的事实记录，携带 `schemaVersion`；预留 `EventUpcaster` boundary，当前每种 eventType 仅支持现行版本。用户修改、重放、审批和投影变化都产生新事件，不覆盖原始事件。
+
+**Command outcome**：一次 typed command 的可查询幂等处理记录，至少关联 `commandId`、canonical request hash、actor、当前状态/最终结果和事件引用；记录可以先处于 `in_progress`，随后以追加事实形成终态。进程崩溃使处理中断且无法证明已完成时，记录进入 `recovery_required`，不等同于外部副作用的 `unknown outcome`，也不得自动重跑。Owner 处理该状态必须以新的、领域特定的 commandId 重新提交意图，并以 causation ref 关联原 command；不得用通用命令直接重放旧 payload，原 command 不可变。重复提交相同 commandId 与 hash 返回当前 outcome，不重新产生副作用；hash 不同则不是同一意图。它可由 Owner 通过 `command-get` 查询，但不得泄露已脱敏或已删除的秘密 payload。
 
 **Causation ref / Correlation ref**：`causationId` 标记事件的直接因果来源；`correlationId` 连接一次用户意图或调用链。
 
