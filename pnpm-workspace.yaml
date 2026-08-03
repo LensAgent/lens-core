@@ -1,3 +1,0 @@
-# Vitest uses esbuild; allow its postinstall under pnpm's strict build policy.
-allowBuilds:
-  esbuild: true
