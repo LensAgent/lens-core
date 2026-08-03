@@ -25,6 +25,12 @@
 | `docs/adr/0004-phase0-http-sse-transport.md` | `waste/docs/adr/0004-phase0-http-sse-transport.md` | `docs/adr/0007-local-http-control-api.md` | Phase 0 阶段性 HTTP/SSE 决策并入全局 ADR 0007，避免重复决策 |
 | `docs/design/phase-0-harness_v1–v4.md` | `waste/docs/design/phase-0-harness_v1–v4.md` | `docs/design/phase-0-harness_v5.md` | Phase 0 设计历史版本按根 `waste/` 规则归档 |
 
+## 清理归档（2026-08-03）
+
+| 原路径 | 历史副本 | 替代 canonical 文档 | 原因 |
+|---|---|---|---|
+| `.agents/skills/`、`.claude/skills/`、`dist/`、`docs/` | `waste/2026.8.3-151306-clearrepo/` | 无 | 仓库结构清理，保留完整历史副本以便追溯 |
+
 ## 保留依赖
 
 以下内容不迁移：Grill 方法论、Skill 本体与格式模板、`docs/reference/` 参考母本。它们不是 Lens 当前产品规范，canonical 文档只引用其方法或背景。
