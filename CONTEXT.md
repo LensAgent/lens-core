@@ -1,11 +1,11 @@
 # Lens
 
-一个把“软件系统工程”内建于软件层的透明编程 Agent。AI 执行，人驾驭，全程透明。
+...透明编程 Agent。AI 执行，人驾驭，全程透明。
 
 ## Language
 
 **Lens**：
-产品名。一个以信息为核心的透明编程 Agent，等于**后端核心 + 多形态前端**。两大支柱是驾驭工程 + 透明。
+产品名。一个以信息为核心的透明编程 Agent，等于**后端核心 + 多形态前端**。
 _Avoid_: the agent、the tool（指代产品时统一用 Lens）。
 
 **lens-core**：
@@ -117,7 +117,6 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 - Lens 是产品；`lens-core` 是后端核心；前端消费 control API 和事件流。
 - 首版每个 Lens 实例只有一个 Owner，可由多个 Client 操作；认证连接有可信 clientId，免认证 loopback 统一归因 `local-anonymous`。
 - Provider 只负责 LLM；Lens 负责 loop、History/Window/Effective Context、Plan、权限、Capability、Skill、subagent、Compression 和历史。
-- 透明与驾驭工程一体两面：透明是看得见，驾驭是管得住；User operability 提供可操作性。
 - Event 是事实来源；projection 是查询视图；用户 revision 是对事实的追加表达，不是事实覆盖。
 - History 保留压缩前事实，Window 承载当前可操作段，Effective Context 是两者及配置来源合成后的 provider 实际输入。
 - 一个 Thread 绑定且仅绑定一个 Agent；Agent 的 History、Window、Effective Context、压缩、Plan、权限、调用记录和 Run 不与其他 Thread 隐式共享。
@@ -132,7 +131,4 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 ## Flagged ambiguities
 
-- **“透明 / Transparency”** 有信息流可见、执行前请示、决策可审计可回滚三种头条含义，另有“驾驭工程”作为上位框架候选，详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。
-- **“驾驭工程 / 软件层实现软件工程”** 当前为方向性定义，精确定义随全局设计细化。
-- **“Harness”与“server”** 曾被混用；约定 Harness 指模型–工具循环核心，server 指承载它并对外通信的进程边界。
-- **Conversation 的公开 API 与跨 Run Context 选择方式** 尚未确定；当前只固定其与 Run 的领域关系，详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。
+
