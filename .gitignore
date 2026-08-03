@@ -7,11 +7,12 @@ build/
 
 # Logs
 *.log
+!**/waste.log
 npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
-# Env / secrets —— 绝不提交真实密钥(安全底线)
+# Env / secrets
 .env
 .env.*
 !.env.example
@@ -27,10 +28,5 @@ Thumbs.db
 
 # Test coverage
 coverage/
-
-# Packaging artifacts(grill-with-docs 分发包,脚本生成)
-# 忽略 dist/ 内容,但放行分发包 zip 入库(组员可直接从仓库下载)
-dist/*
-!dist/grill-with-docs.zip
 
 # Note: waste/ 不在此忽略 —— 废弃文件需入库归档并记 waste.log,绝不直接删除
