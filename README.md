@@ -2,80 +2,93 @@
 
 # lens-core
 
-`lens-core` 是 Lens 的后端核心。Lens 是在单台设备上为一个用户运行的可编辑 Agent 执行系统（Agent Harness）。它负责 Agent、Context、模型调用、Capability 执行、结果处理、持久化和恢复。客户端通过 HTTP API 使用这些能力。
+`lens-core` 是 Lens Harness 的后端核心。它在单台设备上为一个用户管理 Task、Agent、Context、模型调用、Capability、Result、持久化和恢复。客户端通过 HTTP API 使用这些能力。
 
-> **状态：架构基线，尚无可运行实现。** 当前仓库不包含 `package.json`、应用源码或可用的安装命令。Level 1、Level 2 和 Level 3 架构文档定义了后续实现必须满足的行为。
+> **状态：架构基线，尚无可运行实现。** 仓库当前没有 `package.json`、应用源码或安装命令。Level 1、Level 2 和 Level 3 文档定义后续实现。
 
-## 核心约束
+## 设计要点
 
-- 一个 Lens 实例只服务一个用户。认证用户可以管理整个实例。
-- LLM、外部内容、Tool Result、插件、Worker 和远程 Provider 均不可信。
-- SQLite WAL 中的已提交状态是客户端的事实来源。内存事件只提示客户端重新读取 Snapshot。
-- Step 和 Call 使用创建时冻结的配置快照。后续配置变更不得修改既有执行。
-- Capability 必须先持久化 Call，再经过对应检查。系统必须先提交状态，再执行外部动作。
-- 异常重启不得自动重试正在执行的 Call。副作用无法确认时，系统必须标记“可能已经执行”。
+- 一个 Task 可以包含多个 Root Agent。每个 Agent 也可以包含多个 Subagent。
+- Root Agent 和 Subagent 使用同一个 Agent 实体和执行模型。Parent 关系只由 `parent_agent_id` 表示。
+- Context 支持追加、编辑、重排、Compaction 和 Fork。最近一次 Compaction 之前的范围在原 Session 中锁定。
+- 模型流中的完整 Tool block 会立即创建 Call。Scheduler 按资源冲突构造有序并行分区。
+- 每个 Capability 只保存一个 Policy 值。Policy 热加载不重新检查已经完成判定的 Call。
+- 每个 Call 只保存一个规范化 Result。Context 可以引用 Result 和 Artifact。
+- Server 启动时把中断的执行标记为 `INTERRUPTED`。系统不自动重试。
 
-## 系统路径
+## 主路径
 
 ```mermaid
 flowchart LR
     CLIENT["Web UI / CLI / Extension"] --> ACCESS["Access Server"]
-    ACCESS --> AGENT["Agent Runtime"]
-    AGENT --> CONTEXT["Context Engine"]
+    ACCESS --> TASK["Task / Agent Runtime"]
+    TASK --> CONTEXT["Context Engine"]
     CONTEXT --> MODEL["Model Gateway"]
-    MODEL --> AGENT
-    AGENT --> INVOCATION["Invocation Runtime"]
-    ACCESS --> INVOCATION
-    INVOCATION --> EXECUTION["Execution Runtime"]
-    EXECUTION --> RESULT["Result Pipeline"]
+    MODEL --> STREAM["Tool block parser"]
+    STREAM --> POLICY["Policy Engine"]
+    POLICY --> SCHEDULER["Partition Scheduler"]
+    SCHEDULER --> EXECUTION["Execution Runtime"]
+    EXECUTION --> RESULT["Result normalizer"]
     RESULT --> CONTEXT
-    AGENT --> STORE["SQLite WAL + Content Store"]
-    INVOCATION --> STORE
+    TASK --> STORE["SQLite WAL"]
+    SCHEDULER --> STORE
     RESULT --> STORE
 ```
 
-用户发起的 Direct Call 使用 `source=user`。模型声明的结构化 Call 使用 `source=llm`。两类 Call 都必须通过 Definition、Schema、目标和 Runtime 配置校验。只有 LLM-owned Call 进入 Policy、Review 和 Approval 流程。
+模型文本本身不会触发执行。Provider 完整结束一个结构化 Tool block 后，Harness 才创建 Call。并发分析使用操作类型、目标资源和读写 Claim。分区按生成顺序执行，Result 按 `call_ordinal` 写回 Context。
+
+## Access
+
+Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTPS。
+
+- 原生客户端每次请求提交 MAC 和硬件 ID。
+- 浏览器每次请求提交浏览器指纹。
+- 未知客户端会写入 `config/pair.json`，初始值为 `isVerified=false`。
+- 用户手动把 `isVerified` 改为 `true` 后，客户端可以访问实例。
+
+该机制是本地设备白名单，不是强身份认证。Lens 不使用登录 Session、随机 Token、CSRF 校验或 Origin 校验。用户负责网络和传输安全。启用 TLS 时，Server 不会回退到 HTTP。
 
 ## v1 范围
 
 | 包含 | 不包含 |
 |---|---|
-| 单进程模块化单体 | 多用户隔离和对象级用户权限 |
-| HTTP、SSE 和 Snapshot | 多机调度、故障接管和分布式事务 |
-| Agent、Run、Step 和独立 Subagent | 持久任务队列和失联 Worker 自动恢复 |
-| 可版本化 Resource 和配置快照 | 完整内部事件历史和 SSE 补发 |
-| Direct Call、LLM Call、Policy 和 Review | 在 Server 进程中动态加载用户插件 |
-| SQLite WAL、Content Store 和安全审计 | Web UI、CLI 或浏览器扩展的界面实现 |
-| 每个 Call 一个受限 Worker | Windows 之外的平台 Sandbox 实现 |
+| 单用户、单机、模块化单体 | 多用户隔离和对象级权限 |
+| loopback/LAN 上的 HTTP 或 HTTPS | 强客户端身份认证和自动证书管理 |
+| Task、多 Root Agent 和 Subagent | 多机调度和分布式事务 |
+| 可编辑 Context、Compaction 和 Fork | 旧 Prompt 的逐字重建保证 |
+| Skill、LSP、Tool、Function、MCP 和 Command | 配置变化后自动刷新既有 Agent 的 Capability |
+| 可替换 Harness 行为的插件 | 插件或 Worker 的 OS 权限隔离 |
+| 有序并行 Call 和资源冲突检测 | 中断 Call 的自动重试 |
+| 单一规范化 Result、Artifact 和 Snapshot | 可回放的完整事件历史 |
 
 ## 实现基线
 
 | 领域 | v1 设计 |
 |---|---|
 | 语言 | TypeScript `strict`、ESM |
-| 运行时 | Node.js 24 LTS 为参考运行时。Bun 运行同一份共享核心 |
+| 运行时 | Node.js 优先。Bun 运行同一份业务代码 |
 | 首发平台 | Windows 11 x64 和 arm64 |
 | HTTP | Fastify、TypeBox、Ajv |
-| 状态存储 | `better-sqlite3`、SQLite WAL、单连接 FIFO Store Command 队列 |
-| 内容存储 | SHA-256 去重。小内容 inline，大内容使用不可变文件 |
-| 隔离 | 每个 Call 一个 Worker。Windows 使用 `lens-sandbox-host` |
-| 测试 | Vitest、fast-check、Node/Bun 兼容测试、恢复测试和安全测试 |
+| 状态存储 | SQLite WAL、单连接 Store Actor |
+| Worker | 普通 OS 子进程、超时、取消和输出限制 |
+| 插件 | 启动时加载，可提供或替换 Harness Port |
+| 通知 | RuntimeEvent、SSE 和结构化日志。具体合同暂定 |
 
-具体库是 v1 默认实现。替代实现必须保留相同的 Port、事务行为、安全限制和验收条件。
+具体库是 v1 默认实现。替代实现必须遵守公开 Port 和 Level 2 不变量。
 
 ## 文档入口
 
 | 目的 | 文档 |
 |---|---|
-| 快速理解请求、Agent、Call 和 Result 的主路径 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
-| 确认系统行为、安全要求和不变量 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
-| 查看 TypeScript、协议、数据库和事务实现 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
-| 按实现领域阅读 Level 3 分册 | [Level 3 分册目录](./docs/architecture/harness-level3/) |
-| 查询统一术语和对象关系 | [CONTEXT.md](./CONTEXT.md) |
-| 查看编码 Agent 的项目规则 | [AGENTS.md](./AGENTS.md) |
+| 理解端到端主路径 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
+| 确认系统行为和不变量 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
+| 查看 TypeScript、HTTP、数据库、事务和测试设计 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
+| 按实现领域读取 Level 3 | [Level 3 分册目录](./docs/architecture/harness-level3/) |
+| 查询统一术语 | [CONTEXT.md](./CONTEXT.md) |
+| 查看编码 Agent 规则 | [AGENTS.md](./AGENTS.md) |
 | 查看 Claude Code 入口 | [CLAUDE.md](./CLAUDE.md) |
 
-文档冲突时，以 Level 2 的行为和安全约束为准。Level 3 负责实现方法。Level 1 只提供总览。
+Level 2 定义系统行为和不变量。Level 3 定义实现方法。Level 1 只提供总览。发生冲突时采用 Level 2。
 
 ## 许可证
 

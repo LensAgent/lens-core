@@ -1,494 +1,409 @@
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R4 V4 -->
+
 # 06 事务与恢复
 
-本册说明每个 Store Command 必须在同一事务中提交哪些变更，以及系统如何在进程重启后恢复状态。先读通用执行器和 Finalizer。再按 22 个 `DomainStoreCommand`、SecurityStoreCommand、启动恢复和提交后动作的顺序阅读。正文解析、网络、Worker 和大文件 I/O 都必须在 SQLite 事务外执行。
+本册定义 Store Command、提交顺序、有序分区、Yield、Cancel 和 Recovery。
 
-#### 事务提交前后的执行顺序
+## 1. Store Command 执行器
 
-```mermaid
-flowchart LR
-    COMMAND["Store Command"] --> PREPARE["事务外准备<br>Content · 解析 · I/O"]
-    PREPARE --> TX["SQLite 事务<br>CAS · 关系 · 审计"]
-    TX --> EVENTS["提交后发布事件"]
-    TX --> EFFECTS["提交后效果"]
-```
+Store Actor 使用一个 FIFO 队列和一个 SQLite 写连接。
 
-事务内只能执行有索引的读取、CAS、关系写入和必要的安全审计。事务提交前不得发布内存事件。如果提交后动作失败，系统必须根据当前状态记录 late Result、执行 Recovery 或返回安全错误。如果重复执行事务可能再次产生副作用，系统不得重新执行它。
+每个 Command 按以下顺序执行：
 
-## 1. Command 分类
+1. 校验 Command Schema。
+2. 开始短事务。
+3. 按固定顺序读取对象。
+4. 校验状态、revision 和关系。
+5. 写业务状态。
+6. 提交事务。
+7. 返回提交结果。
+8. 发布 RuntimeEvent。
+9. 触发提交后动作。
 
-Store Actor 接受两类写命令：
+步骤 8 和 9 失败时，Store 不回滚已提交事务。
 
-- `DomainStoreCommand` 固定为二级架构的 22 个事务。
-- `SecurityStoreCommand` 只管理 Pairing Token verifier 和认证审计。
+Store Command 不执行：
 
-SecurityStoreCommand 不得修改二级架构定义的 17 类业务记录。该类命令包括 `RotateBrowserSessionRevision`、`RevokeBrowserSession`、`CreatePairingToken`、`RevokePairingToken` 和 `RecordAuthenticationOutcome`。
+- Model Request。
+- Worker 或 Adapter。
+- Compaction。
+- 插件 Hook。
+- 配置文件解析。
+- Artifact 大文件写入。
+- 日志接收器 I/O。
 
-## 2. 通用执行器
+## 2. Command 分类
 
-```ts
-async function executeDomainCommand<C extends DomainStoreCommand>(
-  command: C,
-): Promise<CommandResult<C>> {
-  validateCommandSchema(command)
-  const prepared = await prepareContentOutsideTransaction(command)
+Command Catalog 不固定数量。核心 Command 分为：
 
-  return storeQueue.enqueue(() => {
-    const result = database.transaction(() => {
-      const result = dispatchDomainHandler(command, prepared)
-      validateAuditSchema(result.audit)
-      insertSecurityAuditEvent(result.audit)
-      return result
-    })()
+| 分类 | Command |
+|---|---|
+| Task/Agent | `CreateTask`、`CreateAgent`、`CreateSubagent`、`ForkAgentContext` |
+| Message/Context | `EnqueueMessage`、`BroadcastMessage`、`EditContext`、`ReorderContext`、`CommitCompaction` |
+| Capability | `RefreshAgentCapabilities` |
+| Run/Step | `BeginStep`、`CloseModelStream`、`FailModelStream` |
+| Call | `CreateStreamCall`、`ApproveCall`、`RejectCall`、`StartCallExecution`、`CompleteCall` |
+| Result | `YieldStepResults`、`IncludeResult` |
+| Direct | `CreateDirectCall` |
+| Control | `CancelCall`、`CancelRun`、`RecoverRuntime` |
+| Maintenance | migration、Artifact 清理和 Snapshot 维护 |
 
-    eventBus.publish(result.stateChanges)
-    runPostCommitEffects(result.effects)
-    return result.response
-  })
-}
-```
+插件可以替换 Store Port。核心 Store 不在事务内执行任意插件 callback。
 
-系统必须在事务外执行正文解析、压缩、网络、Worker、keystore 和大文件 I/O。事务内只能执行有索引的读取、CAS、关系写入和安全审计。
+## 3. 读取顺序
 
-并非所有 Domain Command 都需要安全审计。二级架构列出的关键状态必须提供审计。如果需要审计的 handler 没有返回符合 Schema 的事件，事务必须失败。
+Command 同时修改多个对象时，按以下顺序读取：
 
-## 3. 逻辑读取顺序
+1. Task。
+2. Agent。
+3. AgentSession。
+4. Run。
+5. Step。
+6. CallPartition。
+7. Call。
+8. Result 和 Artifact。
+9. Message、PendingMessage 和 ContextItem。
 
-所有 handler 必须按以下顺序读取并验证：
+统一顺序减少逻辑死锁和状态遗漏。SQLite 仍只有一个写事务。
 
-1. Resource 和 ConfigSnapshot。
-2. Agent 和 Session。
-3. Run 和 Step。
-4. Call 和 Result。
-5. Context 关系。
-6. SecurityAuditEvent 输入。
+## 4. Task 与 Agent Command
 
-SQLite 只有一个写者，因此该顺序不是为了防止数据库死锁。该顺序用于统一前置条件并减少遗漏。
+### 4.1 `CreateTask`
 
-## 4. FinalizeStepIfLastCall
+输入：title。
 
-系统只能在外层事务内调用 Finalizer。
+事务写入 Task。Task 的 `agent_seq_high_water` 初始为 0。
 
-```text
-FinalizeStepIfLastCall(step_id)
-  read Step and Run
-  if Step.status != WAITING_CALLS
-    return no_change
+### 4.2 `CreateAgent`
 
-  read all Step Calls ordered by call_ordinal
-  if any Call is non-terminal
-    return no_change
+输入：Task、名称、模型、推理强度、Policy 预设和已解析 Capability 暴露集合。
 
-  read each normal Result and PreparedResult
-  if any PreparedResult is missing
-    return no_change
+事务必须：
 
-  allocate consecutive Context ordinals
-  append every call_result in call_ordinal order
-  set Step = COMPLETED
-  set Run = READY
-  increment Step, Run, Session and context revisions
-  preserve SchedulingState
-  return finalized
-```
+1. 验证 Task。
+2. 递增 `agent_seq_high_water`。
+3. 创建 Root Agent。
+4. 创建唯一 AgentSession。
+5. 写 Capability 暴露集合。
+6. 创建初始 Message 和 ContextItem。
 
-Finalizer 不得读取或消费 PendingMessage，也不得把 Run 置为 `COMPLETED`。下一次 `BeginStep` 处理结果和 PendingMessage。
+空的可选初始内容不得创建空 Message。
 
-同一外层事务最多只能让 Finalizer 修改一次状态。Step 版本号和 `status=WAITING_CALLS` 用于防止重复追加 Result。
+### 4.3 `CreateSubagent`
 
-Cancel、`FailStepAndRun` 和 Recovery 不得调用 Finalizer。
+Compaction 或 Context 复制计划必须在事务前准备。输入包含 Parent revision、Parent Context revision、Context high-water 和完整复制计划。
 
-## 5. DomainStoreCommand
+`fork_context=none` 且 `initial_prompt` 和 `initial_message` 都为空时，Store 返回 `SUBAGENT_INPUT_REQUIRED`。Store 不得只依赖事务前校验。
 
-### 5.1 `ActivateResource`
+事务必须：
 
-输入：`resource_id`、`base_revision`、`patch_digest`、已校验的 ResourceRevision。
+1. 验证 Parent 和 Task。
+2. 验证 Parent revision。
+3. 验证 Context revision 和 high-water。
+4. 递增 Task Agent 顺序号。
+5. 创建 Child Agent 和 Session。
+6. 写复制后的 Message。
+7. 写 Result 和 Artifact 引用 ContextItem。
+8. 写 Capability 暴露集合。
+9. 把 `initial_prompt` 写入初始 Context。
+10. 把非空 `initial_message` 写入 PendingMessage。
+11. 创建 `READY` Run。
 
-前置条件：Resource 版本号等于 `base_revision`。草稿的 patch 摘要和 Resource kind 匹配。
+Compact Fork 的缓存输出只作为输入。Store 不写 Parent Compaction。
 
-在同一事务中写入：
+### 4.4 `ForkAgentContext`
 
-1. 插入不可变 ResourceRevision。
-2. 通过 CAS 更新 `active_revision_id` 和 Resource 版本号。
-3. 把草稿标记为已消费或保留为历史输入。
-4. 写配置激活审计。
+输入包含源 Agent、所选 ContextItem、源 revisions 和复制计划。
 
-如果发生冲突，系统不得修改当前生效的版本。草稿保留为 `conflict`。
+事务创建新 Agent 和 Session。Root 源创建 Root。Subagent 源创建相同 Parent 的兄弟 Agent。
 
-### 5.2 `CreateAgent`
+Message 必须复制。Result 和 Artifact 只复制 ContextItem 引用。
 
-输入：稳定 `agent_resource_id`、可选 Context 初始内容、可选 Fork 位置。
+## 5. Message 与 Context Command
 
-前置条件：只接受认证用户。Agent Resource 当前生效的版本有效。Fork 来源 Session 的版本号匹配。
+### 5.1 `EnqueueMessage`
 
-在同一事务中写入：
+事务必须：
 
-1. 创建 `parent_agent_id=null` 的 Agent。
-2. 使用当前生效的 Capability 集合创建或复用 ConfigSnapshot。
-3. 创建唯一 Agent Session。
-4. 没有 Fork 时追加可选的初始内容。
-5. 有 Fork 时复制所选 ContextEntry 和有效 Session Compaction 关系。
-6. 复用 Message、Call、PreparedResult、Compaction 和 Content。
-
-该事务不得创建空 Run。`EnqueuePendingMessage` 在收到第一条消息时创建 Run。
-
-### 5.3 `EnqueuePendingMessage`
-
-输入：目标 Agent、Message Content、origin、trust、producer 和可选 broadcast 目标规则。
-
-前置条件：目标存在。LLM send 符合 Agent tree 的 Policy。终态 Child 重新激活时未超过未结束数量上限。
-
-在同一事务中写入：
-
-1. broadcast 时冻结接收 Agent 集合。
-2. 创建一个不可变 Message。
-3. 为每个目标 Session 分配 `pending_seq`。
+1. 验证目标 Agent 和 Session。
+2. 创建属于目标 Agent 的 Message。
+3. 递增 `pending_seq_high_water`。
 4. 创建 PendingMessage。
-5. 按当前 Run 状态创建、复用或恢复 `READY` Run。
-6. Enqueue 到 `PAUSED` Run 时设置 `ACTIVE`。
+5. 复用当前非终态 Run，或创建 `READY` Run。
 
-如果任一目标校验失败，系统不得写入 broadcast 的任何部分。
+### 5.2 `BroadcastMessage`
 
-### 5.4 `EditContextEntry`
+Runtime 在事务前计算候选目标。Store 在事务中重新验证目标关系。
 
-输入：Session、预期 Context 版本号和编辑命令列表。
+Store 为每个目标创建独立 Message 和 PendingMessage。Store 复用目标的非终态 Run。没有非终态 Run 时，Store 创建 `READY` Run。任一目标失败时，整个 Command 回滚。
 
-前置条件：全部目标 ordinal 未被最后一个有效 Compaction 锁定。命令来源为用户。
+### 5.3 `EditContext`
 
-在同一事务中写入：
+Store 查询最近 Compaction ordinal。目标位于该 ordinal 之前时，返回 `CONTEXT_LOCKED`。
 
-1. 更新 visibility、顺序或允许修改的属性。
-2. 重新分配受影响 ordinal。
-3. 递增 `context_revision` 和 Session 版本号。
+Store 可以更新 Message 正文或 ContextItem 可见性。Compaction ContextItem 必须保持可见。Store 必须递增被修改对象和 Session Context revision。
 
-系统不得自动修复用户生成的 Provider 非法顺序。
+### 5.4 `ReorderContext`
 
-### 5.5 `CreateSubagent`
+Store 验证完整 ID 集和最近 Compaction 边界。它使用临时 ordinal 处理唯一约束，再写最终顺序。
 
-输入：Create Call、role、`inherit_full_context` 和可选 input。
+### 5.5 `CommitCompaction`
 
-前置条件：
+Compactor 在事务外返回摘要。
 
-- Create Call 为 `EXECUTING`。
-- depth、role、全局未结束数量和每个 tree 的未结束数量都在限制内。
-- LLM Create 没有 `parent_agent_id`。
-- Direct Create 提供目标 Parent 和预期版本号。
+Command 输入包含源 Context revision、高水位和摘要正文。Store 重新检查两项值。匹配时，它创建 Compaction Message 和 ContextItem。
 
-快照：
+冲突时，Store 不保存摘要。
 
-- LLM Create 使用调用 Agent 当前 Step 快照。
-- Direct Create 使用事务开始时目标 Parent Agent 快照。
+## 6. Capability 刷新
 
-成功写入：
+`RefreshAgentCapabilities` 只能由用户入口触发。
 
-1. 计算 Parent 快照、Create Policy 和 Child 配置共同允许的范围。
-2. 创建或复用记录 Child 最大执行范围的 ConfigSnapshot。
-3. 创建 Child Agent、唯一 Session 和 `READY` Run。
-4. 按配置复制 ContextEntry 和 Session Compaction 关系。
-5. 按 `pending_seq` 复制已提交 Parent PendingMessage 为 Child ContextEntry。
-6. 保留来源（origin）、信任等级（trust）、生成者（producer）和内容来源记录（provenance）。
-7. 不消费 Parent PendingMessage。
-8. 写可选 input Message 和 ContextEntry。
-9. 把 Create Call 置为 `SUCCEEDED`。
-10. 写结构化 Result。
+Registry 在事务前构造完整暴露集合。Store 比较 Agent revision，并确认 Agent 没有非终态 Run。然后 Store 在一个事务中替换 `agent_capabilities`。Agent 忙碌时，Store 返回 `AGENT_BUSY`。
 
-失败写入：
+## 7. BeginStep
 
-1. 不创建部分 Child 对象。
-2. 把 Create Call 置为 `FAILED`。
-3. 写不含危险正文的 Result。
+`BeginStep` 必须：
 
-无论成功或失败，LLM-owned Call 都必须创建 PreparedResult，并调用 Finalizer。
+1. 验证 Run 为 `READY`。
+2. 验证 Session 的 `current_run_id`。
+3. 固定事务开始时的 PendingMessage 最大 `pending_seq`。
+4. 按 FIFO 追加对应 Message ContextItem。
+5. 删除已消费 PendingMessage。
+6. 创建 `MODEL_STREAMING` Step。
+7. 保存 Context revision 和高水位。
+8. 把 Run 改为 `RUNNING`。
 
-### 5.6 `BeginStep`
+提交后，Runtime 在该 Agent 的 Context 构建锁内构造 Prompt。Prompt 完成物化后，Runtime 释放构建锁并调用 Model Gateway。
 
-输入：Run ID、预期版本号，以及冻结 PendingMessage 最大序号的请求。
+## 8. CreateStreamCall
 
-前置条件：Run 为 `READY`，SchedulingState 为 `ACTIVE`。Subagent 已预留并发槽。
+同一 Step 的 Tool block 由顺序协调器逐个提交。
 
-在同一事务中写入：
+输入包含：
 
-1. 在事务内读取当前最大的 PendingMessage 序号。
-2. 按 `pending_seq` 追加 ContextEntry。
-3. 删除已消费 PendingMessage。
-4. 解析 Agent 当前生效的版本。
-5. 在 Child 最大执行范围内解析全部配置。
-6. 创建 Step、Prompt 范围和快照。
-7. 设置 `Step=MODEL_RUNNING`。
-8. 设置 `Run=RUNNING` 和 current Step。
+- Step 和 Provider Call ID。
+- 原始 selector、Capability ID 和 Definition 摘要。
+- 规范化参数或解析错误。
+- Policy 值和 Effect Scope。
+- Concurrency Analysis。
+- 分区决定。
 
-如果事务失败，调用方必须在事务外释放预留槽。
+事务必须：
 
-### 5.7 `CommitModelOutput`
+1. 验证 Step 为 `MODEL_STREAMING`。
+2. 验证 Provider Call ID 尚未使用。
+3. 递增 `call_ordinal_high_water`。
+4. 验证开放 Partition。
+5. 加入兼容 parallel Partition，或关闭它。
+6. 按决定创建 parallel 或 serial Partition。
+7. 创建 `WAITING_USER` 或 `QUEUED` Call。Validation error Call 固定为 `QUEUED`。
 
-输入：Run/Step 预期版本号、Assistant、全部 Call 请求和初始执行前检查结果。
+Call 创建后，Policy 热加载不得改变该 Call。
 
-前置条件：Run 为 `RUNNING`，current Step 匹配，Step 为 `MODEL_RUNNING`。
+提交后，Scheduler 检查队首 Partition。它不得在事务内调用 Adapter。
 
-在同一事务中写入：
+## 9. 模型流结束
 
-1. 追加 Assistant ContextEntry。
-2. 按 ordinal 追加全部 `call_request` ContextEntry。
-3. 创建全部 Call，并冻结 Definition、Policy、Review、Runtime 和 Postprocess 版本。
-4. 事务提交后再发送释放 Model 槽的信号。
+### 9.1 `CloseModelStream`
 
-零 Call 时：
+输入包含最终 Assistant 的 Provider-neutral content parts。
 
-1. 完成 Step。
-2. 有 PendingMessage 时把 Run 置为 `READY`。
-3. 无 PendingMessage 时把 Run 置为 `COMPLETED`。
+顺序协调器必须先等待此前所有 `tool_end` 完成 `CreateStreamCall`。它不等待 Call 执行完成。
 
-存在 Call 时：
+事务必须：
 
-1. 先设置 `Step=WAITING_CALLS + Run=WAITING`。
-2. 非法或直接拒绝 Call 进入终态。
-3. 每个终态 Call 写安全 Result 和 PreparedResult。
-4. 全部初始判定完成后调用一次 Finalizer。
+1. 验证 Step 为 `MODEL_STREAMING`。
+2. 关闭开放 parallel Partition。
+3. 如果该 Partition 的 Call 均已完成，设置 `completed_at`。
+4. 创建 Assistant Message 和 ContextItem。
+5. 设置 `stream_closed=1`。
+6. 没有 Call 时完成 Step。
+7. 有 Call 时设置 Step 为 `WAITING_CALLS`，并设置 Run 为 `WAITING`。
 
-### 5.8 `CreateDirectCall`
+如果没有 Call，Store 根据 PendingMessage 决定 Run 为 `READY` 或 `COMPLETED`。
 
-输入：已认证客户端的请求键、可选来源 Session、原始 selector、参数、目标和 Runtime 选择。
+提交后，Runtime 尝试执行 `YieldStepResults`。
 
-首次请求：
+### 9.2 `FailModelStream`
 
-1. 先创建解析前摘要。
-2. 创建最小 Call，并冻结请求来源快照。
-3. 解析成功后写入稳定摘要、Definition 和已解析目标摘要。
-4. 校验成功时设置 `READY`。
-5. 校验失败时设置 `FAILED` 并写安全 Result。
+顺序协调器必须先等待此前所有 `tool_end` 完成 `CreateStreamCall`。事务随后：
 
-重放请求：
+1. 关闭开放 Partition。
+2. 保留已 `COMPLETED` 或 `YIELDED` 的 Call 和 Result。
+3. 为 `WAITING_USER` 和 `QUEUED` Call 创建取消 Result。
+4. 为 `EXECUTING` Call 创建 interrupted Result，并按需设置 `outcome_unknown=true`。
+5. 把 Step 和 Run 设为 `FAILED`。
 
-1. 只读取原 Call。
-2. 根据原 Call 已完成的解析阶段比较对应摘要。
-3. 匹配时返回原记录。
-4. 不匹配时返回 key conflict，并写拒绝审计。
+提交后，Runtime 取消模型和执行中 Adapter。Claim Coordinator 等到底层执行 settled 后，再释放这些执行中 Call 的 `ActiveExecutionLease`，并唤醒两个调度器。失败 Step 不执行 Yield，也不自动开始新模型请求。
 
-Direct 失败不得创建 PreparedResult。
+## 10. 用户决定
 
-### 5.9 `AdvanceCallGate`
+### 10.1 `ApproveCall`
 
-输入：Review 结果、用户决定或到期检查，以及预期 Call 状态、版本号和摘要值。
+Store 验证 Call 为 `WAITING_USER` 和 revision 匹配。然后把 Call 设为 `QUEUED`。
 
-前置条件：Call 为 LLM-owned，且输入分支与当前状态匹配。
+提交后，Scheduler 检查所属 Partition。
 
-状态映射：
+### 10.2 `RejectCall`
 
-- `allowed/approved` 进入 `READY`。
-- 待复核请求发生变化、判断依赖受不可信内容影响的数据、信息不足或所有 Review Provider 都失败时，Call 进入 `WAITING_USER`。
-- 硬拒绝、`denied/rejected` 或 deny mode 进入 `DENIED`。
-- 到达 `approval_expires_at` 进入 `EXPIRED`。
-
-`DENIED` 和 `EXPIRED` 分支必须在同一事务中写入安全 Result、PreparedResult 和执行前检查审计，并调用 Finalizer。
-
-### 5.10 `StartCallExecution`
-
-输入：Call ID、预期版本号和事务外生成的最终目标检查摘要。
-
-前置条件：Call 为 `READY`。LLM-owned Call 的 Run 和 Step 仍处于等待状态。
-
-同一事务中的处理：
-
-- 暂停或缺少 Subagent 槽时，不改变 Call。
-- 待复核请求发生变化或新增内容受不可信输入影响时，进入 `WAITING_USER`。
-- 硬规则拒绝时，进入 `DENIED`。
-- Definition、目标、凭据或资源不可用时，进入 `FAILED`。
-- 全部通过时，CAS 设置 `EXECUTING`。
-
-`DENIED` 和 `FAILED` 分支必须写入安全 Result。LLM-owned Call 还必须写入 PreparedResult，并调用 Finalizer。
-
-只有 `EXECUTING` 分支可以在事务提交后派发 Adapter。
-
-### 5.11 `CompleteCall`
-
-输入：Call 预期版本号、Capture Guard 处理后的 Raw Result 和终态分类。
-
-前置条件：Call 仍为 `EXECUTING`。
-
-在同一事务中写入：
-
-1. 把 Call 设置为对应终态。
-2. 创建 normal Result。
-3. LLM-owned Call 创建或复用 PreparedResult。
-4. LLM-owned Call 调用 Finalizer。
-5. 写 Capability 终态审计。
-
-Direct Call 不得创建 PreparedResult。如果 Subagent Run 没有其他执行中请求，系统在事务提交后释放槽。
-
-### 5.12 `RecordLateResult`
-
-输入：终态 Call、late Result 摘要、长度和可选 Raw Content。
-
-前置条件：Call 已终结。`(call_id, late=true)` 尚不存在。
-
-在同一事务中写入：保存第一个 late Result。只有冻结的 Runtime 配置允许时才引用 Raw Content。
-
-该事务不得修改 Call、创建 PreparedResult、运行 Finalizer 或写入 Context。事务提交后可以释放残留执行资源。
-
-### 5.13 `FailStepAndRun`
-
-输入：Run/Step 预期版本号和安全错误 Content。
-
-前置条件：Step 仍为可失败的当前 Step。
-
-在同一事务中写入：设置 `Step=FAILED + Run=FAILED`，保存安全错误引用。事务提交后释放 Model 槽。
-
-该事务不调用 Finalizer。
-
-### 5.14 `IncludeResult`
-
-输入：Result ID、目标 Session、预期 Context 版本号和当前生效的 Postprocess 版本。
-
-前置条件：Result 为 Direct、normal、非 late，且来源 Session 等于目标 Session。
-
-在同一事务中写入：创建或复用 PreparedResult，并追加 `call_result` ContextEntry。递增 Session Context 版本号。
-
-每次合法 Include 都必须新增 ContextEntry。该事务不得创建或恢复 Run。
-
-### 5.15 `CommitCompaction`
-
-输入：摘要 Content、截止位置、来源摘要、配置版本和预期 Session/Agent 版本号。
-
-前置条件：来源范围和 Context 版本号未变。Child 的可用 Capability 集合不超过其最大执行范围。
-
-在同一事务中写入：
-
-1. 创建 Compaction。
-2. 创建 `compaction` ContextEntry 和 Session 本地关系。
-3. 更新 `last_compaction_id` 和 Context 版本号。
-4. 刷新可用 Capability 集合。
-
-如果发生任何失败，系统都不得留下摘要条目或只更新一部分可用 Capability 集合。
-
-### 5.16 `RefreshAgentExposure`
-
-输入：Agent ID、预期版本号和目标快照。
-
-前置条件：来源为用户。Root 目标来自当前生效的集合。Child 目标不超过新的最大执行范围。
-
-在同一事务中写入：更新 `capability_snapshot_id`。Child 同时替换 `delegated_execution_ceiling_id`。写入可用 Capability 集合刷新审计。
-
-既有 Step 和 Call 必须保留旧快照。
-
-### 5.17 `RetryRun`
-
-输入：终态 Run、Session 预期版本号。
-
-前置条件：Run 已进入终态。Child 未超过未结束数量上限。
-
-在同一事务中写入：创建新 `READY` Run，并更新 Session current Run。旧 Run、Step 和 Call 不变。
-
-### 5.18 `SetSchedulingState`
-
-输入：Run 预期版本号和 `ACTIVE|PAUSED`。
-
-前置条件：Run 非终态。
-
-在同一事务中写入：更新 SchedulingState 和 Run 版本号。业务主状态不变。
-
-Resume 根据原主状态继续。Pause 不得撤销已经派发的工作。
-
-### 5.19 `CancelRun`
-
-输入：Run 预期版本号。
-
-前置条件：Run 非终态。
-
-在同一事务中写入：
-
-1. 设置目标 Run 为 `CANCELLED`。
-2. 设置当前非终态 Step 为 `CANCELLED`。
-3. 设置所属非终态 Call 为 `CANCELLED`。
-4. 对已派发且可能有副作用的 Call 设置 `outcome_unknown=true`。
-5. 写取消审计。
-
-Parent 和 Child 之间不得级联取消。事务提交后触发 AbortSignal。系统必须拒绝迟到的 Assistant。
-
-### 5.20 `CancelDirectCall`
-
-输入：Direct Call 预期版本号。
-
-前置条件：`step_id IS NULL`，且 Call 非终态。
-
-在同一事务中写入：设置 `CANCELLED`。已派发且可能有副作用时设置 `outcome_unknown=true`。写取消审计。
-
-事务提交后触发 AbortSignal。迟到结果只能进入 `RecordLateResult`。
-
-### 5.21 `RecoverInterruptedWork`
-
-输入：一个受影响 Run 的预期状态和版本号。
-
-前置条件：启动阶段，HTTP 和 Scheduler 尚未派发工作。
-
-在同一事务中写入：
-
-1. `MODEL_RUNNING` Step 使 Run、Step 和非终态 sibling Call 一起进入 `INTERRUPTED`。
-2. Run-owned `READY`、`PENDING_REVIEW` 或 `EXECUTING` Call 使所属 Run、Step 和非终态 sibling Call 一起中断。
-3. 原状态为 `EXECUTING` 且可能有副作用时，设置 `outcome_unknown=true`。
-4. 写 Recovery 审计。
-
-系统按 Run 独立提交事务，处理范围不得扩大到 Parent。
-
-### 5.22 `RecoverStandaloneCalls`
-
-输入：一个不属于 Run 的 Direct Call 的预期状态和版本号。
-
-前置条件：`step_id IS NULL`，状态为 `READY` 或 `EXECUTING`。
-
-在同一事务中写入：设置 `INTERRUPTED`。原状态为 `EXECUTING` 且可能有副作用时，设置 `outcome_unknown=true`。写 Recovery 审计。
-
-原客户端请求键只能返回该 Call 已中断。重试必须使用新的请求键。
-
-## 6. SecurityStoreCommand
-
-SecurityStoreCommand 必须使用相同的 FIFO 队列、SQLite 事务和审计校验器。
-
-### `RotateBrowserSessionRevision`
-
-认证或重新认证成功后，系统创建 `authenticated_clients` 记录或递增 `auth_revision`。同一事务必须插入认证成功审计。Server 只能在事务提交后签发带新版本号的 Cookie。
-
-### `RevokeBrowserSession`
-
-退出登录时，系统递增 `auth_revision`，并插入 Session 撤销审计。Server 只能在事务提交后清除 Cookie。旧 Cookie 在下一次请求中因版本号不匹配而失效。
-
-### `CreatePairingToken`
-
-系统创建独立的 `authenticated_clients` 记录，并插入 verifier、30 天到期时间和 Token 元数据。系统还必须插入 `pairing_token_created` 审计。如果任一写入失败，事务必须回滚。明文 secret 在事务外生成，只能返回一次。
-
-### `RevokePairingToken`
-
-系统按版本号设置 `revoked_at`，并递增绑定客户端的 `auth_revision`。同一事务必须插入 `pairing_token_revoked` 审计。Server 不缓存成功验证，因此 Token 和已派生 Browser Session 在下一次请求中失效。
-
-### `RecordAuthenticationOutcome`
-
-该命令只插入未与 Session 或 Token 状态写入绑定的认证结果，通常用于记录凭据校验失败。如果审计失败，系统必须拒绝认证请求。该命令不得保存 Pairing Token、Cookie 或 Session ID。
-
-## 7. 启动恢复
-
-HTTP Listener 和 Scheduler 必须等待以下步骤全部完成：
+Store 创建取消 Result，并把 Call 设为：
 
 ```text
-open SQLite
-apply migrations
-recover every affected Run
-recover every standalone Direct Call
-expire overdue WAITING_USER Calls
-reconcile dispatchable READY Runs
-open HTTP Listener
-start Scheduler
+state=COMPLETED
+outcome=cancelled
+error_code=user_rejected
 ```
 
-尚未到期且只等待用户的 `WAITING_USER` Run 必须保持等待。普通 `READY` Run、PendingMessage 和因并发限制保持 `READY` 的 Subagent Run 不变。
+Store 同时检查 Partition 是否完成。提交后，Scheduler 推进下一 Partition，Runtime 尝试 Yield。
 
-如果 Recovery 事务失败，启动过程必须停止或重试。系统不得跳过失败对象并开放新派发。
+## 11. StartCallExecution
 
-## 8. 事务提交后才能执行的动作
+Scheduler 为队首 Partition 调用该 Command。Direct Call Coordinator 也使用该 Command，但不检查 Partition。两者必须先通过 Instance Claim Coordinator。
 
-以下动作只能在事务提交后执行：
+Store 必须验证：
 
-- 发布内存事件。
-- 派发 Model、Adapter 或 Worker。
-- 触发 AbortSignal。
-- 释放进程内执行槽。
-- 返回成功 HTTP 响应。
+- Call 为 `QUEUED`。
+- Call revision 匹配。
+- LLM-owned Call 的所属 Partition 没有未完成前置 Partition。
+- LLM-owned Call 的 Parallel Partition 已开放或已关闭。
+- LLM-owned Call 的 Serial Partition 只包含当前 Call。
+- LLM-owned Call 的 Step 未取消或中断。
+- Direct Call 的 Step 和 Partition 均为 `null`。
 
-如果提交后动作失败，系统不得回滚已提交状态。Coordinator 必须根据当前状态记录 late Result、执行 Recovery 或返回安全错误。如果重复执行事务可能再次产生副作用，系统不得重新执行它。
+Store 提交 `QUEUED -> EXECUTING` 和 `started_at`。
+
+提交后，Execution Runtime 调用 Adapter。只有赢得该状态转换的执行者可以派发。
+
+## 12. CompleteCall
+
+Result normalizer 和 Artifact 文件写入在事务前完成。
+
+Command 输入包含 Call revision、Result、Artifact 元数据、outcome 和 `outcome_unknown`。
+
+事务必须：
+
+1. 验证 Call 为 `EXECUTING`。
+2. 创建唯一 Result。
+3. 创建 Artifact 元数据和关系。
+4. 设置 `state=COMPLETED`。
+5. 保存 outcome 和错误码。
+6. 对 LLM-owned Call，检查所属 Partition 是否已关闭且全部完成。
+7. 对完成的 LLM-owned Partition，设置 `completed_at`。
+
+提交后，Claim Coordinator 释放 `ActiveExecutionLease`，并唤醒 Partition Scheduler 和 Direct Call Coordinator。Runtime 也尝试 Yield。
+
+解析失败等内部屏障仍使用 `StartCallExecution` 和 `CompleteCall`。它不调用外部 Adapter。
+
+## 13. YieldStepResults
+
+该 Command 是唯一的有序 Result 屏障。
+
+Store 必须验证：
+
+- Step 为 `WAITING_CALLS`。
+- `stream_closed=1`。
+- 所有 Partition 已关闭。
+- 所有 Partition 已完成。
+- 所有 Call 为 `COMPLETED`。
+
+事务按 `call_ordinal`：
+
+1. 创建 Result ContextItem。
+2. 把 Call 设为 `YIELDED`。
+3. 设置 `yielded_at`。
+4. 完成 Step。
+5. 把 Run 设为 `READY`。
+
+提交后，Agent Runtime 开始下一 Step。新 PendingMessage 会在该 Step 中按 FIFO 消费。
+
+## 14. Direct Call
+
+### 14.1 `CreateDirectCall`
+
+输入包含 `client_id`、`client_request_id`、Definition、参数、请求摘要、Effect Scope 和 Concurrency Analysis。
+
+Store 先查询唯一键。相同请求返回原 Call。摘要冲突返回 `DIRECT_REQUEST_KEY_CONFLICT`。
+
+新请求创建带 `concurrency_json` 的独立 `QUEUED` Call。提交后，Direct Call Coordinator 请求 Instance Claim Coordinator 原子检查实例全局上限、Adapter 上限和 Claim，再派发 Call。
+
+### 14.2 Direct Complete
+
+Direct Call 使用 `StartCallExecution` 和 `CompleteCall`。它没有 Partition，也不执行 Yield。
+
+### 14.3 `IncludeResult`
+
+Store 验证 Result、目标 Agent 和 Context revision。然后创建 Result ContextItem。
+
+Include 不复制 Result 或 Artifact。重复 Include 会创建新的 ContextItem。
+
+## 15. Cancel
+
+### 15.1 `CancelCall`
+
+Call 为 `WAITING_USER` 或 `QUEUED` 时，Store 直接创建取消 Result 并设为 `COMPLETED`。
+
+Call 为 `EXECUTING` 时，Store 创建取消 Result，并设为 `COMPLETED + outcome=cancelled`。Capability 可能有副作用时，Store 设置 `outcome_unknown=true`。
+
+对于 LLM-owned Call，Store 同时重新计算 Partition 完成状态。事务提交后，Execution Runtime 发送 AbortSignal，Scheduler 推进后续 Partition，Runtime 尝试 Yield。Claim Coordinator 保留 `ActiveExecutionLease`，直到 Adapter Promise settled 或 Worker 进程退出。释放 Lease 后，Coordinator 唤醒 Partition Scheduler 和 Direct Call Coordinator。
+
+### 15.2 `CancelRun`
+
+Store 把 Run 和当前 Step 设为 `CANCELLED`。
+
+Store 关闭当前开放 Partition。
+
+- `WAITING_USER` 和 `QUEUED` Call 形成取消 Result。
+- `EXECUTING` Call 形成取消 Result，并按需设置 `outcome_unknown`。
+- 已 `COMPLETED` 或 `YIELDED` Call 不变。
+
+提交后，Runtime 取消模型和 Worker。Claim Coordinator 保留每个 `ActiveExecutionLease`，直到对应 Adapter Promise settled 或 Worker 进程退出。释放 Lease 后，Coordinator 唤醒 Partition Scheduler 和 Direct Call Coordinator。
+
+## 16. Recovery
+
+启动时，Store 在开放业务请求前执行 `RecoverRuntime`。
+
+`RecoverRuntime` 首先固定所有在扫描开始时处于 `EXECUTING` 的 Call。它不依赖 Call 的 source 或 Step 状态。每个 Call 都形成 `COMPLETED + outcome=interrupted` Result。Call 可能有副作用时，Store 同时设置 `outcome_unknown=true`。
+
+### 16.1 `MODEL_STREAMING` Step
+
+- Step 设为 `INTERRUPTED`。
+- Run 设为 `INTERRUPTED`。
+- 扫描开始时为 `EXECUTING` 的 Call 已按 Recovery 全局规则终结。
+- 未执行的 `WAITING_USER` 和 `QUEUED` Call 形成 `outcome=cancelled` Result。
+- 已完成 Call 保持不变。
+
+### 16.2 `WAITING_CALLS` Step
+
+扫描开始时存在 `EXECUTING` Call 时：
+
+- Step 和 Run 设为 `INTERRUPTED`。
+- 执行中 Call 已按 Recovery 全局规则形成 interrupted Result。
+- `WAITING_USER` 和 `QUEUED` Call 形成取消 Result。
+
+不存在 `EXECUTING` Call 时：
+
+- `WAITING_USER` 保持等待。
+- `QUEUED` Call 可以在 Recovery 完成后继续派发。
+- 全部 Call 已 `COMPLETED` 时，Recovery 可以执行 `YieldStepResults`。
+
+继续派发从未执行的 `QUEUED` Call 不是重试。
+
+### 16.3 Direct Call
+
+- 扫描开始时为 `EXECUTING` 的 Direct Call 按 Recovery 全局规则终结。
+- `QUEUED` Direct Call 可以在 Recovery 后首次派发。
+
+### 16.4 Recovery 结果
+
+Recovery 不自动重试任何曾进入 `EXECUTING` 的 Call。用户重试必须创建新 Run 或使用新的 Direct Call 请求键。
+
+Recovery 提交完成后，Server 才能启动 Scheduler 和监听业务 Route。
+
+## 17. 提交后动作
+
+每个提交后动作必须携带对象 ID 和已提交 revision。动作开始前必须重新读取当前状态。
+
+如果状态已经变化，动作退出。它不得重复事务或重复外部副作用。
+
+RuntimeEvent 和日志都在提交后发送。发送失败不改变业务状态。

@@ -1,292 +1,327 @@
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R4 V4 -->
+
 # 04 Agent、Context 与 Model Runtime
 
-本文中的 Session 是指 Agent Session。浏览器认证 Session 只在 02 分册中使用。
+本册定义 Task、Agent、PendingMessage、Run、Step、Context、Fork、Compaction 和模型流。
 
-本册说明消息如何进入下一次 Step，以及 Agent、Context、Model 和 Scheduler 如何协作。Run 记录 Agent 的一次连续任务，Step 记录其中一次模型请求。先读组件和状态。再按 `BeginStep`、PendingMessage、Subagent、PromptBuilder、Compaction 和 Model Gateway 的顺序阅读。所有业务状态变更都必须通过 Store Command 完成。
+## 1. Task 与 Agent
 
-#### 一个 Step 的执行顺序
+Task 是 Agent 树的容器。一个 Task 可以有多个 Root Agent。
 
-```mermaid
-flowchart LR
-    MSG["PendingMessage"] --> BEGIN["BeginStep"]
-    BEGIN --> STEP["Step snapshot"]
-    STEP --> MODEL["Model Gateway"]
-    MODEL --> COMMIT["CommitModelOutput"]
-    COMMIT --> CALL["Call 或 Finalizer"]
-```
-
-消息先进入 PendingMessage。`BeginStep` 冻结本次消费的消息和执行快照。然后，`CommitModelOutput` 在同一事务中提交 Assistant、Call 和下一步所需的状态。
-
-## 1. 组件
-
-| 组件 | 责任 |
-|---|---|
-| `AgentService` | 处理 Agent、Run、消息、暂停、取消和 Retry 命令 |
-| `Scheduler` | 查找可派发的 Run 和 Call，并管理进程内执行槽 |
-| `StepCoordinator` | 调用 `BeginStep`、Model Gateway 和 `CommitModelOutput` |
-| `SubagentService` | Create、Send、Broadcast、深度和未结束数量限制 |
-| `ContextEditor` | 编辑、排除、恢复或重排未锁定的 ContextEntry |
-| `PromptBuilder` | 生成 Effective Context、Prompt manifest 和摘要值 |
-| `CompactionService` | 生成摘要候选并提交 `CommitCompaction` |
-| `ModelGateway` | 按顺序选择 Provider、检查 Provider 可以接收的数据、失败后重试和统一输出格式 |
-
-这些组件不得自行保存业务状态。每次状态变更都必须调用 Store Command。
-
-## 2. Agent 与 Session
-
-每个 Agent 只有一个 Session。Agent 不保存当前 Run。只有 Session 的 `current_run_id` 可以指定当前 Run。
-
-Root Agent 的 `parent_agent_id` 为 null。Store 从 Parent 链计算 Child 的 depth。Store 必须检测 Parent 环和最大深度。
-
-Agent 使用稳定的 `agent_resource_id`。`BeginStep` 在事务内解析该 Resource 当前生效的版本。既有 Agent 的 `capability_snapshot_id` 只能在 Compaction 成功或用户刷新可用 Capability 集合后变化。
-
-## 3. Run 与 Step 状态
+Root Agent 和 Subagent 使用同一个 `AgentRuntime`。实现不得根据 `is_subagent` 选择另一套状态机。
 
 ```ts
-export type RunStatus =
-  | 'READY'
-  | 'RUNNING'
-  | 'WAITING'
-  | 'COMPLETED'
-  | 'FAILED'
-  | 'CANCELLED'
-  | 'INTERRUPTED'
-
-export type SchedulingState = 'ACTIVE' | 'PAUSED'
-
-export type StepStatus =
-  | 'MODEL_RUNNING'
-  | 'WAITING_CALLS'
-  | 'COMPLETED'
-  | 'FAILED'
-  | 'CANCELLED'
-  | 'INTERRUPTED'
+export interface AgentRecord {
+  readonly agentId: string
+  readonly taskId: string
+  readonly parentAgentId: string | null
+  readonly isSubagent: boolean
+  readonly name: string
+  readonly model: string
+  readonly modelReasoningEffort: string
+  readonly policyPreset: string
+  readonly revision: number
+}
 ```
 
-Run 主状态与 `SchedulingState` 相互独立。`PAUSED` 不修改主状态。暂停只阻止下一次外部派发。
+`isSubagent` 来自数据库生成列。`subagentList` 来自 `task_id + parent_agent_id` 查询。
 
-一个 Run 同时最多有一个当前 Step。一个 Step 同时最多有一个 Model Request。一个 Step 可以有多个并行 Call。
+创建 Parent 关系时，Store 必须验证：
 
-## 4. Scheduler
+- Parent 存在。
+- Parent 与 Child 属于同一 Task。
+- 新关系不形成环。
 
-Scheduler 不持久保存待执行队列。它从 SQLite 查询以下记录：
+## 2. AgentSession
 
-- `READY + ACTIVE` Run。
-- `WAITING` Run 中可执行的 `READY` Call。
-- 到期的 `WAITING_USER` Call。
+每个 Agent 只有一个 AgentSession。Session 保存：
 
-Store 提交后通过 Event Bus 发送对象 ID。Scheduler 收到事件后重新查询对象。事件只用于降低延迟，不得包含调度决定。
+- 当前 Run。
+- PendingMessage 顺序号。
+- ContextItem 顺序号。
+- Context revision。
 
-Scheduler 会定期重新查询 SQLite。收到事件或存在可执行记录时，查询间隔为 1 秒。连续空闲后，间隔逐步增加到 10 秒。即使内存事件丢失，该查询也能让任务继续执行。查询不得更新心跳，也不得写数据库。
+普通 Context Fork 创建新 Agent 和新 AgentSession。它不在同一个 Agent 下创建第二个 Session。
 
-调度顺序：
+源 Agent 是 Root 时，Fork Agent 也是 Root。源 Agent 是 Subagent 时，Fork Agent 使用相同 Parent。
 
-1. 先处理到期 Approval。
-2. 再按 Agent 轮转处理 `READY` Run。
-3. 再按 Step 和 `call_ordinal` 处理可执行 Call。
-4. 同一 Agent 每轮最多取得一个新外部派发机会。
-5. 达到 Runtime 配置或 Provider 并发上限时，不修改数据库状态。
+## 3. PendingMessage
 
-调度公平性只影响性能，不得影响状态机。重启后，轮转顺序可以改变。
+用户消息、`subagent_message` 和 `subagent_broadcast` 都写入目标 Session 的 PendingMessage。
+
+Store 在一个事务中：
+
+1. 递增目标 Session 的 `pending_seq_high_water`。
+2. 创建属于目标 Agent 的 Message。
+3. 创建 PendingMessage。
+4. 创建或复用非终态 Run。
+
+`BeginStep` 按 `pending_seq` 消费事务开始时已经存在的全部 PendingMessage。新到达的消息保留到下一 Step。
+
+已经发送给模型的输入不得因为新消息而变化。
+
+## 4. Run
+
+每个 AgentSession 最多有一个非终态 Run。
+
+```text
+READY -> RUNNING -> WAITING -> RUNNING
+  |         |          |
+  +-------> COMPLETED
+  +-------> FAILED
+  +-------> CANCELLED
+  +-------> INTERRUPTED
+```
+
+- `READY` 表示可以开始 Step。
+- `RUNNING` 表示模型流或当前分区正在执行。
+- `WAITING` 表示 Call 等待用户或执行结果。
+
+Run 终态后，新用户消息创建新 Run。用户重试也创建新 Run。
 
 ## 5. BeginStep
 
-`StepCoordinator` 执行以下流程：
+`BeginStep` 使用短事务：
 
-1. 查询候选 Run 和预期版本号。
-2. 调用 PromptBuilder 预估预算和资源需求。
-3. 对 Subagent Run 预留一个并发槽。
-4. 调用 `BeginStep`。
-5. Store 在事务内记录当前最大的 PendingMessage 序号。
-6. Store 按 `pending_seq` 追加 ContextEntry。
-7. Store 删除已消费 PendingMessage。
-8. Store 解析 Agent 版本、Context 配置和 Model 路由。
-9. Store 创建 Step 快照。
-10. Store 提交 `Step=MODEL_RUNNING` 和 `Run=RUNNING`。
-11. PromptBuilder 根据已提交 Step 构建最终 Prompt。
-12. Model Gateway 发起请求。
+1. 验证 Run 为 `READY`。
+2. 读取当前 Context revision。
+3. 按 FIFO 读取 PendingMessage。
+4. 把对应 Message 追加为 ContextItem。
+5. 删除已消费 PendingMessage。
+6. 创建 `MODEL_STREAMING` Step。
+7. 把 Run 设为 `RUNNING`。
+8. 保存 Context ordinal 高水位。
 
-步骤 2 只用于拒绝明显超限的请求。PromptBuilder 必须根据步骤 10 提交后的 Step 快照构建最终 Prompt。
+事务提交后，Context Builder 构造模型输入。Agent Runtime 从 `BeginStep` 开始持有该 Agent 的 Context 构建锁，直到模型输入完成物化。Context 编辑、重排和 Compaction 在构建锁释放后执行。构建锁不覆盖模型请求。构造失败时，Runtime 使用 Store Command 结束 Step 和 Run。
 
-如果 `BeginStep` CAS 失败，Coordinator 必须释放预留槽并重新查询。Coordinator 不得在内存中修补状态。
+Step 保存 `context_revision_at_start` 和 `context_high_water`。它不保存不可变 PromptManifest。
 
-## 6. PendingMessage
+## 6. Agent Capability 暴露
 
-同一 Agent Session 的全部输入使用一个 `pending_seq`：
+创建 Agent 时，Capability Registry 计算暴露集合。输入包括：
 
-- 用户消息。
-- `subagent_send_input`。
-- 每个 broadcast 接收项。
-- Run 尚未结束时到达的新消息。
+- 核心默认 Capability。
+- 插件自动分配。
+- 用户配置。
+- Parent 暴露集合。该项只用于 Subagent。
 
-Store 使用 `MAX(pending_seq) + 1` 分配序号。单写事务保证序号不重复。消费者只能删除本次记录的最大序号以内的 PendingMessage。
+Subagent 默认复制 Parent 暴露集合。插件自动分配不能借创建 Subagent 绕过 Parent 集合。
 
-Enqueue 与模型输出竞争时，SQLite 提交顺序决定结果：
+系统把最终 Definition 写入 `agent_capabilities`。Context Builder 只向模型提供这些 Definition。
 
-- 如果 Enqueue 先提交，`CommitModelOutput` 必须看到 PendingMessage。
-- 如果模型输出先完成终态 Run，后到 Enqueue 必须创建新 `READY` Run。
-- 任何顺序都不得丢失或重复消费消息。
+配置、插件或环境变化后，既有 Agent 不自动刷新。用户只能在 Agent 没有非终态 Run 时调用 `RefreshAgentCapabilities`。刷新后的下一 Step 使用新集合。
 
-显式 Include 不使用 PendingMessage，只追加 ContextEntry。
+## 7. Subagent Tool
 
-## 7. Subagent
-
-### 7.1 默认限制
+### 7.1 `subagent_create`
 
 ```ts
-export interface SubagentLimits {
-  readonly maxDepth: 2
-  readonly maxConcurrentRuns: 5
-  readonly maxLiveGlobal: 10
-  readonly maxLivePerTree: 5
+export interface SubagentCreateInput {
+  readonly name: string
+  readonly forkContext: 'full' | 'compact' | 'none'
+  readonly model?: string
+  readonly modelReasoningEffort?: string
+  readonly initialPrompt?: string
+  readonly initialMessage?: string
 }
 ```
 
-Store 根据 Agent、Session 和 current Run 关系计算尚未结束的 Subagent 数量。系统不保存计数列。
+Task 和 Parent 从调用 Call 推导。模型和推理强度未提供时，Child 使用 Parent 当前值。
 
-Subagent Run 从首次 Model 或 Capability 实际派发开始占用一个并发槽。它的全部请求结束后，系统释放该槽。并行 sibling Call 共用该槽。
+Child 取得 Parent 当前 Policy 预设和 Capability 暴露集合。之后的配置热加载按普通 Agent 规则处理。
 
-`READY`、等待 Review、等待用户和没有执行中请求的 `PAUSED` Run 不占槽，但计入未结束数量上限。
+`initial_prompt` 作为初始 Context Message。`initial_message` 作为首个 PendingMessage。创建 Child 时必须创建 `READY` Run。缺失的可选项不创建空 Message。
 
-### 7.2 Create 快照
+`fork_context=none` 时，`initial_prompt` 和 `initial_message` 至少有一项必须是非空字符串。否则 `subagent_create` 返回 `SUBAGENT_INPUT_REQUIRED`，并且不创建 Agent 或 Run。
 
-LLM Create 固定使用调用 Agent 当前 Step 的 `step_config_snapshot_id` 和 `capability_snapshot_id`。请求中的 `parent_agent_id` 必须拒绝。
+### 7.2 `fork_context=full`
 
-Direct Create 在 `CreateSubagent` 事务开始时读取目标 Parent Agent 的版本和快照。并发刷新可用 Capability 集合时，刷新和 Create 必须通过版本号 CAS 确定提交顺序。Create 成功后，后提交的刷新不得影响 Child。
+Context Engine 构造 Parent 当前有效 Context。它复制从最近 Compaction 或第一项到最新项的范围。
 
-Child Agent 的最大执行范围由以下三项共同决定：
+- Message 和 Compaction 创建 Child Message。
+- ContextItem 使用新的 ID 和 ordinal。
+- Result 和 Artifact 保留引用。
+- Parent PendingMessage 不复制。
 
-1. Parent 执行快照。
-2. Create Call Policy 版本。
-3. Child role 和 `subagent_profile` 版本。
+### 7.3 `fork_context=compact`
 
-该交集覆盖 Capability、Access、Policy、Runtime、Model、Context、Compaction、Postprocess 和凭据引用。如果交集为空，系统必须拒绝创建。
-
-### 7.3 完整 Context 继承
-
-`inherit_full_context=true` 时，Store 在一个事务快照中读取：
-
-- Parent 已提交 ContextEntry。
-- Parent Session 本地 Compaction 关系。
-- Parent 已提交 PendingMessage，按 `pending_seq` 排序。
-
-Child 创建新的 ContextEntry 和 Session 关系。它复用 Message、Call、PreparedResult、Compaction 和 Content。系统把 PendingMessage 追加为 Child ContextEntry，但不得从 Parent 删除该消息。
-
-复制必须保留来源、`ingress_trust`、`effective_trust`、生成者和内容来源记录。复制不得把 Agent 或 broadcast 消息改成 user 消息。
-
-`inherit_full_context=false` 时，只写 Child role/system Context 和可选 `input`。
-
-### 7.4 通信
-
-LLM send 只允许 Policy 许可的同一 Agent tree。Direct send 可以指定任意 Agent。
-
-LLM broadcast 冻结发送者的活跃 sibling。Root Agent 没有 sibling，因此该调用失败。Direct broadcast 冻结指定 Parent 的活跃 Child。
-
-一次 broadcast 只能创建一个 Message 和一个 Content。系统为每个接收 Session 创建独立的 PendingMessage，并分配各自的 `pending_seq`。
-
-Child 进入终态时不得生成 Parent Result。Child 必须通过 `subagent_send_input` 汇报。
-
-## 8. Context
-
-ContextEntry 分为消息、调用、memory 和 compaction。系统必须连续保存同一个 Step 生成的 Assistant、Call Request 和 Call Result。
-
-Request 与 Result 都按 `call_ordinal` 排序。完成时间不得改变顺序。用户可以修改未锁定条目，但 Provider 校验器可以拒绝不支持的顺序。
-
-只有 `source=user` Context 编辑可以改变 role、trust 或 system 属性。普通模型文本、Result、Include 和 Compaction 都不得提升信任。
-
-## 9. PromptBuilder
-
-PromptBuilder 输入以下不可变引用：
+Context Engine 先构造 Parent 当前有效 Context，再调用 Compactor。
 
 ```ts
-export interface PromptBuildInput {
-  readonly sessionId: SessionId
-  readonly stepId: StepId
+export interface CompactForkCacheKey {
+  readonly parentAgentId: string
   readonly contextRevision: number
-  readonly stepConfigSnapshotId: ConfigSnapshotId
-  readonly capabilitySnapshotId: ConfigSnapshotId
+  readonly contextHighWater: number
+  readonly compactionModel: string
+  readonly compactionConfigDigest: string
 }
 ```
 
-输出为 `PromptManifest`：
+相同 Key 使用 single-flight 和进程内缓存。并发或连续创建的 Child 共享一次 Compactor 调用。
+
+Compactor 返回后，Context Engine 必须重新读取 Parent Context revision 和 high-water。任一值变化时，结果失效。系统必须重新构建或返回冲突。
+
+每个 Child 创建自己的 Compaction Message。缓存只复用输出字节，不共享 Child Message。
+
+Compact Fork 不向 Parent 追加 Compaction ContextItem。Server 重启后允许重新压缩。
+
+### 7.4 `fork_context=none`
+
+Child 初始 Context 只包含：
+
+- Child 系统配置。
+- `initial_prompt`。
+
+`initial_message` 只进入 PendingMessage。它在首个 `BeginStep` 中加入 Context。缺失的可选项不创建空 Message。
+
+## 8. Agent 消息
+
+### 8.1 `subagent_message`
 
 ```ts
-export interface PromptManifest {
-  readonly orderedEntries: readonly PromptEntryRef[]
-  readonly capabilityDefinitions: readonly CapabilityPromptRef[]
-  readonly trustSummary: TrustSummary
-  readonly tokenEstimate: number
-  readonly digest: string
+export interface SubagentMessageInput {
+  readonly targetAgentId: string
+  readonly message: string
 }
 ```
 
-Prompt manifest 必须先保存到 Content Store。Step 只保存 `prompt_manifest_content_id`、ordinal 范围和摘要值。Provider Adapter 可以临时渲染正文，但不得再保存一份可供后续执行使用的 Prompt。
+目标必须是同一 Task 中的 Subagent。Store 为目标创建新的 Message 和 PendingMessage。
 
-## 10. Compaction
+### 8.2 `subagent_broadcast`
 
-CompactionService 必须先在事务外生成摘要候选。候选包含以下前置条件：
+Root 调用时，目标是全部直接 Child。
 
-- Session Context 版本。
-- 截止顺序号。
-- 来源范围摘要。
-- Compaction 配置版本。
-- 当前 Capability 快照。
+Subagent 调用时，目标是 Parent 和全部兄弟 Agent。调用者不在目标中。
 
-`CommitCompaction` 使用 Session 和 Agent 版本号 CAS。事务成功时，它创建 Compaction、ContextEntry 和 Session 本地关系，并更新 `last_compaction_id`。
+Store 先固定目标列表，再在一个事务中为每个目标创建：
 
-Root Agent 的可用 Capability 集合可以刷新为当前生效的集合。Child 只能在委派给它的最大执行范围内刷新。如果 CAS 失败，系统不得留下摘要条目。
+- 新 `message_id`。
+- Message 正文副本。
+- 独立 `pending_seq`。
+- PendingMessage。
+- 目标没有非终态 Run 时，创建 `READY` Run。
 
-用户不得编辑最后一次有效 Compaction 的 cutoff 范围。如需修改该范围，用户必须从 cutoff 前创建新的 Root Agent 和 Session。
+一个目标失败时，整个 Broadcast 回滚。
 
-## 11. Model Gateway
+## 9. Context Build
 
-Model Gateway 只能使用 Step 快照中的有序 `model_route`。每一项定义 Provider、Model、该 Provider 可以接收的数据、凭据引用、超时和重试上限。
+Context Builder 从最大 ordinal 向前读取 ContextItem：
 
-每次尝试 Provider 前必须检查：
+1. 读取当前最大 ordinal。
+2. 在全部项中向前查找最近的 `kind=compaction`。
+3. 如果没有 Compaction，则使用 Session 第一项作为边界。
+4. 在边界到最大 ordinal 的范围内过滤不可见项。
+5. 反转结果。
+6. 解析 Message、Result 和 Artifact 引用。
+7. 从 Assistant Message 的 Provider-neutral part 和 Result 引用构造 Tool transcript。
+8. 为当前 Provider 映射 Tool Call ID 和内容块格式。
+9. 加入 Agent Capability Definition。
+10. 应用模型输入限制。
 
-1. Prompt 数据分类是否允许发送。
-2. Provider 获准接收的数据是否符合路由要求。
-3. 凭据允许的目标是否匹配 Provider 和 Model。
-4. 当前 Step 和 Run 是否仍允许完成。
+Compaction ContextItem 必须进入有效 Context。它是压缩前历史的替代输入。
 
-未获准 Provider 不得收到任何 Prompt 字节。
+Result 和 Artifact 可以来自其他 Agent。Message 必须属于当前 Agent。
 
-Streaming token、用量估计和临时错误只能保存在内存中。Model Gateway 只在最终成功或所有路由项都失败后返回一个统一格式的结果。
+如果 Fork 在一组 Tool turn 中间截断，Prompt Builder 只输出已经同时具有 `tool_use` 和 Result 的完整 Tool turn。它保留该 Assistant Message 中的普通 text part，但不向 Provider 发送缺少 Result 的 `tool_use` part。
+
+## 10. Context 编辑
+
+### 10.1 编辑
+
+用户可以修改当前 Agent 的 Message。Store 必须验证：
+
+- ContextItem 属于目标 Session。
+- ContextItem 引用 Message。
+- Message 属于目标 Agent。
+- ContextItem 不在最近 Compaction 之前。
+- `expected_revision` 匹配。
+
+Store 直接更新 Message 正文和 revision。系统不保存 MessageRevision 历史。
+
+用户也可以修改未锁定 ContextItem 的 `visible`。`kind=compaction` 的项必须保持可见。修改正文或可见性都必须递增 Session Context revision。
+
+修改只影响之后的 Context Build。系统不承诺复现修改前的逐字 Prompt。
+
+### 10.2 重排
+
+最近 Compaction ContextItem 是固定边界。用户只能重排该项之后的 ContextItem。
+
+Store 在一个事务中：
+
+1. 验证输入 ID 完整且没有重复。
+2. 验证所有项位于未锁定范围。
+3. 把目标项移动到临时 ordinal。
+4. 写入新的连续 ordinal。
+5. 递增 Context revision。
+
+## 11. 普通 Fork
+
+用户选择一个 ContextItem。Context Engine 从该项向前读取到 Session 第一项。
+
+Store 创建同一 Task 中的新 Agent 和 Session。新 Agent 复制源 Agent 的模型、推理强度、Policy 预设和 Capability 暴露集合。
+
+复制规则：
+
+- 每个 Message 和 Compaction 正文取得新的 `message_id`。
+- 每个 ContextItem 取得新的 ID 和 ordinal。
+- Result 和 Artifact 保留引用。
+- 所选项之后的内容不复制。
+
+如果选择位置位于最近 Compaction 之前，新 Agent 不包含该 Compaction。复制后的 Message 可以独立编辑。
+
+## 12. Compaction
+
+普通 Compaction 不使用独立持久化任务。
+
+1. Context Engine 构造当前有效 Context。
+2. Compactor 在事务外生成摘要。
+3. Context Engine 记录源 Context revision 和高水位。
+4. Store 再次验证 revision 和高水位。
+5. Store 创建 Compaction Message。
+6. Store 追加 `kind=compaction` ContextItem。
+7. Store 递增 Context revision。
+
+revision 冲突时，Store 不写摘要。调用者可以重新构建。
+
+旧 ContextItem 不删除。最近 Compaction 之前的项在当前 Session 中锁定。
+
+## 13. Model Gateway
+
+Model Gateway 把 Provider 流转换为统一事件：
 
 ```ts
-export type NormalizedModelOutput =
-  | {
-      readonly kind: 'success'
-      readonly assistant: ContentRef
-      readonly calls: readonly NormalizedCallRequest[]
-      readonly providerReceipt: ProviderReceipt
-    }
-  | {
-      readonly kind: 'terminal_error'
-      readonly safeError: SafeModelError
-    }
+export type ModelStreamEvent =
+  | { readonly kind: 'text_delta'; readonly text: string }
+  | { readonly kind: 'tool_start'; readonly providerCallId: string }
+  | { readonly kind: 'tool_delta'; readonly providerCallId: string; readonly bytes: string }
+  | { readonly kind: 'tool_end'; readonly providerCallId: string }
+  | { readonly kind: 'stream_end' }
+  | { readonly kind: 'stream_error'; readonly error: LensError }
 ```
 
-如果 Provider 输出无法转换为统一格式，Model Gateway 返回 `terminal_error`。StepCoordinator 随后调用 `FailStepAndRun`。它不得提交部分 Assistant 或部分 Call。
+普通文本只产生 `stream.delta`。它不得触发 Capability。
 
-## 12. CommitModelOutput
+Model Gateway 在 `tool_end` 后把完整 block 交给 Call Coordinator。Call Coordinator 不等待 `stream_end`。
 
-成功输出先完成以下事务外工作：
+## 14. 模型流结束
 
-1. 保存 Assistant Content。
-2. 保存每个 Call 的原始参数 Content。
-3. 解析 Step 可用的 Capability 版本。
-4. 构造每个 Call 的初始执行前检查输入。
-5. 为非法 Call 构造安全 Result 和 PreparedResult Content。
+`stream_end` 到达后，Runtime：
 
-随后，系统调用一次 `CommitModelOutput`。该事务一次提交 Assistant、全部 Request、全部 Call、顺序号和 Postprocess 版本。
+1. 等待此前所有 `tool_end` 完成 Call 持久化。
+2. 关闭当前开放分区。
+3. 保存包含有序 `text` 和 `tool_use` part 的最终 Assistant Message。
+4. 设置 `steps.stream_closed=1`。
+5. 没有 Call 时完成 Step。
+6. 有 Call 时把 Step 设为 `WAITING_CALLS`，并把 Run 设为 `WAITING`。
 
-如果有 Call，事务先设置 `Step=WAITING_CALLS + Run=WAITING`。非法或直接拒绝的 Call 在同一事务中进入终态。事务最后调用一次 Finalizer。
+如果所有 Call 已经 `COMPLETED`，Store 可以立即 Yield。
 
-如果没有 Call，事务根据 PendingMessage 把 Run 设置为 `READY` 或 `COMPLETED`。
+如果 Assistant 没有 Call，且没有新 PendingMessage，Run 进入 `COMPLETED`。存在新 PendingMessage 时，Run 回到 `READY`。
 
-## 13. Model 取消
+## 15. 模型流失败
 
-Model 请求使用 `AbortSignal`。Cancel 事务必须先提交。随后，Coordinator 触发 AbortSignal。
+Model Gateway 失败时，Runtime 先等待此前所有 `tool_end` 完成 Call 持久化。Store 再关闭开放分区。已完成 Result 保持不变。Store 为 `WAITING_USER` 和 `QUEUED` Call 创建取消 Result，并为 `EXECUTING` Call 创建 interrupted Result。Store 按需设置 `outcome_unknown=true`，最后把 Step 和 Run 设为 `FAILED`。
 
-迟到的 Model 输出必须再次匹配 `Run=RUNNING`、current Step、`Step=MODEL_RUNNING` 和版本号。如果匹配失败，系统只能释放内存资源，不得写入 Assistant、Call 或 Context。
+事务提交后，Runtime 取消模型和执行中 Adapter。Claim Coordinator 等到底层 Adapter Promise settled 或 Worker 进程退出后，再释放这些执行中 Call 的 `ActiveExecutionLease`，并唤醒两个调度器。失败 Step 不执行 Yield，也不自动启动下一次模型请求。
+
+新 PendingMessage 保留。用户可以创建新 Run 重试。

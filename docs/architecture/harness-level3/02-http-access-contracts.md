@@ -1,277 +1,298 @@
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R4 V4 -->
+
 # 02 HTTP 与 Access
 
-本册说明 HTTP、认证、可信来源和 Snapshot/SSE。Snapshot 是客户端读取的 SQLite 已提交状态。先读第 1-7 节，确认请求如何成为 `TrustedIngress`。再读第 8-10 节，确认 HTTP Route、修改请求和 Snapshot。最后用第 11 节核对 Access 审计。浏览器认证 Session 和 Agent Session 是不同概念，必须按各自章节理解。
+本册定义监听方式、客户端标识、pair 文件、HTTP Route、Snapshot 和 SSE。
 
-## 1. HTTP 请求如何进入业务模块
+## 1. 网络绑定
 
-Node 和 Bun 共用同一套 Fastify Route。Fastify 只接受通过 TypeBox Schema 编译并校验的请求。系统默认拒绝未知字段。请求正文、查询参数和 Header 都不得设置 `source`、`role`、`authority`、`actor_ref` 或内部版本号。
+`lens.jsonc` 使用以下结构：
 
-Access Module 必须在认证后创建 `TrustedIngress`。业务模块只能接收该对象，不得接收原始 Fastify Request。
+```json
+{
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 4317
+  },
+  "tls": {
+    "enabled": false,
+    "certFile": null,
+    "keyFile": null
+  }
+}
+```
+
+用户可以把 `host` 配置为 loopback、LAN 地址或通配地址。HTTP 和 HTTPS 都允许用于 loopback 和 LAN。
+
+启用 TLS 时，启动器必须在监听前读取证书和私钥。文件无效时，启动失败。Server 不得静默回退到 HTTP。
+
+Lens 不自动生成证书，也不声称 HTTP 可以保护客户端标识或正文。
+
+## 2. 客户端标识 Header
+
+每个 `/api/v1/*` 请求必须包含 `X-Lens-Client-Kind`。
+
+### 2.1 原生客户端
+
+```http
+X-Lens-Client-Kind: native
+X-Lens-Client-Mac: 00:11:22:33:44:55
+X-Lens-Hardware-Id: <client supplied value>
+```
+
+Access Server 规范化 MAC 的大小写和分隔符。它删除标识两端的空白，但不得改变硬件 ID 的内部字节。
+
+### 2.2 浏览器客户端
+
+```http
+X-Lens-Client-Kind: browser
+X-Lens-Browser-Fingerprint: <client supplied value>
+```
+
+浏览器负责生成稳定指纹。Server 把指纹当作不透明字符串。具体指纹算法属于客户端合同，不属于强身份认证。
+
+### 2.3 `client_id`
+
+Access Server 使用规范化标识计算：
+
+```text
+client_id = sha256(client_kind + "\n" + canonical_identifier_fields)
+```
+
+`client_id` 是稳定索引，不是 secret。日志可以记录 `client_id`，但默认不记录 MAC、硬件 ID 或完整浏览器指纹。
+
+## 3. pair 文件
+
+`config/pair.json` 的结构为：
+
+```json
+{
+  "clients": [
+    {
+      "client_id": "sha256:...",
+      "client_kind": "native",
+      "mac": "00:11:22:33:44:55",
+      "hardware_id": "example",
+      "browser_fingerprint": null,
+      "isVerified": false,
+      "label": null,
+      "first_seen_at": "2026-08-04T00:00:00.000Z",
+      "last_seen_at": "2026-08-04T00:00:00.000Z"
+    }
+  ]
+}
+```
+
+原生记录必须包含 `mac` 和 `hardware_id`。浏览器记录必须包含 `browser_fingerprint`。其他标识字段必须为 `null`。
+
+### 3.1 未知客户端
+
+1. Access Server 计算 `client_id`。
+2. Access Server 在当前有效 pair 文件中查询。
+3. 如果记录不存在，Access Server 串行追加 `isVerified=false` 的记录。
+4. 写回前，Access Server 重新读取并校验磁盘文件。
+5. 文件摘要变化时，Access Server 把未知记录合并到新版本。
+6. Access Server 使用临时文件和原子 rename 写回。
+7. Access Server 返回 `403 CLIENT_UNVERIFIED`。
+
+未知客户端的首次请求不得进入业务模块。
+
+pair 文件不提供跨进程锁或 compare-and-swap。最后一次重读之后发生的外部修改仍可能被 Server rename 覆盖。并发写入采用最后写入者生效。UI 和 pair 文件文档必须提示用户等待未知记录出现后再修改 `isVerified`。
+
+### 3.2 手动验证
+
+用户手动把 `isVerified` 改为 `true`。pair 文件监听器完整解析文件。解析成功后，它原子替换当前白名单。
+
+解析失败时，Access Server 继续使用最后一次有效白名单，并发送 `runtime.notice`。它不得部分应用文件。
+
+### 3.3 每次请求检查
+
+Server 不创建登录 Session，也不签发 Token。每个请求都重新计算 `client_id` 并检查当前 `isVerified`。
+
+MAC、硬件 ID 和浏览器指纹都由客户端声明。该流程只提供用户维护的设备白名单。
+
+## 4. Fastify 处理顺序
+
+Fastify 按以下顺序处理请求：
+
+1. 分配 `correlation_id`。
+2. 应用请求大小限制。
+3. 解析客户端标识 Header。
+4. 检查 pair 文件。
+5. 解析 Route Schema。
+6. 删除或拒绝保留字段。
+7. 创建 `TrustedIngress`。
+8. 调用业务 Port。
+9. 规范化错误。
+10. 写结构化日志。
 
 ```ts
 export interface TrustedIngress {
   readonly source: 'user'
-  readonly authenticatedClientId: AuthenticatedClientId
-  readonly authMethod: 'session' | 'pairing_token'
-  readonly correlationId: CorrelationId
-  readonly origin: string | null
+  readonly clientId: string
+  readonly clientKind: 'native' | 'browser'
+  readonly correlationId: string
+  readonly transport: 'http' | 'https'
+  readonly remoteAddress: string
 }
 ```
 
-只有 Agent Runtime 可以创建 `source=llm`。Access Module 必须拒绝客户端请求该来源。
+业务 Route 只接收 Server 创建的 `TrustedIngress`。请求正文不得提交 `source`、`role`、`authority` 或 `client_id`。
 
-#### 业务模块只能接收 TrustedIngress
-
-原始 HTTP 请求必须先经过 Access Module。业务模块只能接收已认证且带可信来源的 `TrustedIngress`。
-
-```mermaid
-flowchart LR
-    REQUEST["HTTP Request"] --> ACCESS["Access Module<br>认证 · CSRF · Schema"]
-    ACCESS --> INGRESS["TrustedIngress<br>source=user · clientId"]
-    INGRESS --> SERVICE["Application Service"]
-    FORBIDDEN["客户端保留字段"] --> REJECT["拒绝请求"]
-```
-
-请求正文、查询参数和 Header 不得设置 `source`、`role`、`authority`、`actor_ref` 或内部版本号。如果认证或 Schema 校验失败，系统不得创建业务记录。
-
-## 2. Fastify 插件顺序
-
-1. 建立 correlation ID。
-2. 限制 Header、URL 和正文大小。
-3. 解析可信代理地址和 TLS 状态。
-4. 执行连接级内存限流。
-5. 执行 Host 和 Origin 粗检。
-6. 执行结构化日志脱敏。
-7. 验证 Session Cookie 或 Pairing Token。
-8. 执行 CSRF 校验。
-9. 编译并执行 Route Schema。
-10. 构造 `TrustedIngress`。
-11. 调用应用服务。
-12. 统一序列化响应和错误。
-
-认证失败的请求不得进入业务 Route handler。Schema 校验失败的请求不得创建业务记录。
-
-连接级限流在凭据解析前生效。被限流请求没有执行认证，因此系统不创建认证失败审计。限流指标和窗口摘要只能保存在内存日志中。
-
-## 3. 网络绑定
-
-- 默认只绑定 loopback。
-- loopback HTTP 不得同时监听 LAN 地址。
-- loopback HTTP Cookie 必须为 host-only。
-- 非 loopback 连接必须使用 TLS。
-- 可信反向代理后端只能绑定 loopback、本地 IPC 或代理允许列表中的地址。
-- Server 只信任允许列表中连接传入的 Forwarded Header。
-- Host Header 必须匹配配置的 Origin 允许列表。
-
-网络配置变更后必须重启 Listener。运行中的请求不得读取可变网络配置。
-
-## 4. 浏览器 Session
-
-浏览器 Session 使用 `@fastify/secure-session` 加密 Cookie。OS keystore 保存加密密钥。Cookie 只能保存以下字段：
-
-Node 和 Bun 必须使用相同的 `@fastify/secure-session` 配置、Cookie 格式和密钥轮换规则。依赖升级后，两个运行时必须能读取对方签发的 Cookie。如果任一方向失败，对应版本组合不得发布。系统不得增加运行时专用 Cookie 格式。
-
-```ts
-export interface BrowserSessionClaims {
-  readonly sessionId: string
-  readonly authenticatedClientId: string
-  readonly authenticatedAt: number
-  readonly lastSeenBucket: number
-  readonly csrfSecret: string
-  readonly authRevision: number
-}
-```
-
-Cookie 规则：
-
-- TLS Origin 的名称固定为 `__Host-lens_session`。
-- loopback HTTP 的名称固定为 `lens_loopback_session`。
-- Path 固定为 `/`。
-- 设置 `HttpOnly` 和 `SameSite=Strict`。
-- TLS Origin 必须设置 `Secure`。
-- loopback HTTP 不设置 `Secure`，但必须使用 host-only Cookie。
-- 不设置 Domain。
-- 绝对期限为认证时间后 7 天。
-- 空闲期限为 12 小时。
-
-Server 在认证和重新认证后生成新的 256-bit `sessionId` 和新的 `csrfSecret`。同一事务必须递增 `authenticated_clients.auth_revision`。事务提交后，旧 Cookie 中的版本号立即失效。
-
-每个 Cookie 认证请求都必须读取 `authenticated_clients`，并比较 `authRevision`。该查询只读，不产生磁盘写入。退出登录时，Server 必须先递增版本号，再清除 Cookie。
-
-Server 按 15 分钟时间桶更新 `lastSeenBucket`。同一时间桶内不得重发 Cookie。该策略不产生服务端磁盘写入。空闲期限按 Cookie 中的桶起点计算。因此，重启后最多可以提前 15 分钟要求重新认证，但不得延后过期。
-
-Session Cookie 不保存 Agent Session ID、Pairing Token、权限列表或用户正文。
-
-## 5. 配对 Token
-
-Pairing Token 的格式为 `lns1.<token_id>.<secret>`。`secret` 是 256-bit 随机值。Server 只能在创建响应中返回一次明文。
-
-SQLite 只保存 `token_id`、HMAC verifier、创建时间、到期时间、撤销时间和说明。OS keystore 保存 HMAC pepper。Server 不得保存明文，也不得记录 Authorization Header。
-
-每个 Pairing Token 绑定一个 `authenticated_client_id`。Direct 请求使用该 ID 构造 `TrustedIngress`。创建者和 Token 所代表的客户端可以是不同记录。
-
-验证顺序：
-
-1. 解析固定前缀和长度。
-2. 按 `token_id` 读取记录。
-3. 读取绑定的 `authenticated_clients` 记录。
-4. 拒绝已撤销、已到期或 client 已撤销的记录。
-5. 使用 pepper 计算 HMAC verifier。
-6. 使用恒定时间比较。
-7. 创建 `TrustedIngress`。
-
-Server 不得缓存成功验证结果。撤销 Token 时，Server 还必须递增客户端认证版本号。Token 和已派生 Browser Session 都必须在下一次请求失效。失败限流只能保存在内存中，不得创建新的认证记录。
-
-Pairing Token 默认在 30 天后到期。创建或撤销 Token 时，系统必须在同一 SQLite 事务中提交 SecurityAuditEvent。
-
-## 6. CSRF 与 Origin
-
-Cookie 认证的状态修改请求必须同时满足：
-
-- Origin 精确匹配允许列表。
-- `X-Lens-CSRF` 存在。
-- Header 值与 `csrfSecret` 派生值恒定时间匹配。
-- Content-Type 符合 Route Schema。
-
-Pairing Token 请求不使用 Cookie，因此不要求 CSRF Header。系统仍必须执行 Host、TLS、Schema 和目标校验。
-
-GET、HEAD 和 SSE 不修改状态，但仍需认证。任何跨 Origin 响应都不得启用宽泛 CORS。
-
-## 7. 所有 HTTP Route 共用的格式
-
-API 前缀固定为 `/api/v1`。JSON 使用 UTF-8。时间在 API 中使用 RFC 3339 UTC，在 SQLite 中使用 Unix epoch milliseconds。
+## 5. 通用 HTTP 格式
 
 成功响应：
 
 ```json
 {
   "data": {},
-  "correlation_id": "uuid",
-  "revision": 4
+  "correlation_id": "..."
 }
 ```
 
-失败响应：
+错误响应：
 
 ```json
 {
   "error": {
-    "code": "CALL_REVISION_CONFLICT",
-    "message": "The call changed before this request was committed.",
+    "code": "CLIENT_UNVERIFIED",
+    "message": "This client is not verified.",
     "retryable": true,
     "details": {}
   },
-  "correlation_id": "uuid"
+  "correlation_id": "..."
 }
 ```
 
-`message` 不得包含 secret、原始 Provider 正文、完整参数或文件内容。`details` 只能包含 Schema 明确允许的字段。
+修改请求使用 `expected_revision`。发生冲突时，Server 返回 `409 REVISION_CONFLICT`。客户端必须读取新 Snapshot。
 
-## 8. HTTP Route 清单
+Direct Call 必须携带 `Idempotency-Key`。该 Header 只防止请求重放造成重复副作用。它不是登录 Token。
 
-### 8.1 认证
+## 6. Route
 
-| Method | Path | 作用 |
+### 6.1 Health
+
+| Method | Route | 白名单 | 说明 |
+|---|---|---|---|
+| GET | `/health/live` | 否 | 进程可以响应 |
+| GET | `/health/ready` | 是 | migration 和 Recovery 已完成 |
+
+### 6.2 Snapshot 与事件
+
+| Method | Route | 说明 |
 |---|---|---|
-| POST | `/auth/sessions` | 验证 Pairing Token，创建 Browser Session，并轮换 Session ID |
-| POST | `/auth/reauthenticate` | 重新验证 Pairing Token，然后轮换 Session ID |
-| DELETE | `/auth/session` | 先递增认证版本号使当前 Cookie 失效，再清除 Cookie |
-| POST | `/pairing-tokens` | 创建 Pairing Token，明文只返回一次 |
-| DELETE | `/pairing-tokens/:tokenId` | 撤销 Token，下一请求生效 |
-| GET | `/pairing-tokens` | 返回元数据，不返回 verifier 或明文 |
+| GET | `/api/v1/snapshot` | 读取完整实例 Snapshot |
+| GET | `/api/v1/events` | 打开 SSE RuntimeEvent 流 |
 
-首次 Pairing Token 由本机启动命令创建。该命令只能在 loopback 和当前 OS 用户身份下执行。它必须调用相同的 Store Command，并按相同规则写入审计。
+### 6.3 配置和插件
 
-### 8.2 Resource
-
-| Method | Path | Store Command 或 Query |
+| Method | Route | 说明 |
 |---|---|---|
-| GET | `/resources` | `ListResources` |
-| GET | `/resources/:id` | `GetResource` |
-| PUT | `/resources/:id/draft` | 保存或更新草稿文件 |
-| POST | `/resources/:id/activate` | `ActivateResource` |
-| POST | `/resources/validate` | 只解析和校验，不激活 |
+| GET | `/api/v1/config` | 读取当前配置和摘要 |
+| PUT | `/api/v1/config` | 写入 `lens.jsonc` |
+| POST | `/api/v1/config/validate` | 只校验候选配置 |
+| GET | `/api/v1/plugins` | 读取插件和兼容状态 |
+| GET | `/api/v1/capabilities` | 读取当前 Registry |
 
-激活请求必须包含 `base_revision` 和 `patch_digest`。
+插件代码和需要重启的字段不能通过 Route 热激活。响应必须返回 `pending_restart`。
 
-### 8.3 Agent、Run 与 Context
+### 6.4 Task 与 Agent
 
-| Method | Path | Store Command 或 Query |
+| Method | Route | 说明 |
 |---|---|---|
-| POST | `/agents` | `CreateAgent` |
-| GET | `/agents/:id/snapshot` | `GetAgentSnapshot` |
-| POST | `/agents/:id/messages` | `EnqueuePendingMessage` |
-| POST | `/agents/:id/subagents` | `CreateSubagent` |
-| POST | `/agents/:id/broadcast` | `EnqueuePendingMessage` broadcast variant |
-| PATCH | `/sessions/:id/context` | `EditContextEntry` |
-| POST | `/sessions/:id/compactions` | `CommitCompaction` |
-| POST | `/agents/:id/exposure/refresh` | `RefreshAgentExposure` |
-| POST | `/runs/:id/retry` | `RetryRun` |
-| PUT | `/runs/:id/scheduling` | `SetSchedulingState` |
-| DELETE | `/runs/:id` | `CancelRun` |
+| POST | `/api/v1/tasks` | 创建 Task |
+| GET | `/api/v1/tasks/:task_id` | 读取 Task 和 Agent 树 |
+| POST | `/api/v1/tasks/:task_id/agents` | 创建 Root Agent |
+| GET | `/api/v1/agents/:agent_id` | 读取 Agent Snapshot |
+| POST | `/api/v1/agents/:agent_id/messages` | 创建 Message 和 PendingMessage |
+| GET | `/api/v1/messages/:message_id` | 读取 Message 正文和结构化 part |
+| POST | `/api/v1/agents/:agent_id/cancel` | 取消当前 Run |
+| POST | `/api/v1/agents/:agent_id/capabilities/refresh` | 手动刷新暴露集合 |
 
-所有修改现有记录的请求都必须包含预期版本号。缺少该字段时，Server 返回 `EXPECTED_REVISION_REQUIRED`。
+### 6.5 Context
 
-### 8.4 Call 与 Result
-
-| Method | Path | Store Command 或 Query |
+| Method | Route | 说明 |
 |---|---|---|
-| POST | `/calls` | `CreateDirectCall` |
-| GET | `/calls/:id` | `GetCall` |
-| POST | `/calls/:id/decision` | 用户通过 `AdvanceCallGate` 提交决定 |
-| DELETE | `/calls/:id` | 只允许 `CancelDirectCall`。LLM-owned Call 必须取消所属 Run |
-| GET | `/results/:id` | `GetResult` |
-| POST | `/results/:id/include` | `IncludeResult` |
-| GET | `/artifacts/:id` | 返回元数据或安全下载流 |
+| GET | `/api/v1/agents/:agent_id/context` | 读取 ContextItem |
+| PATCH | `/api/v1/context/:context_item_id` | 编辑 Message 或可见性 |
+| POST | `/api/v1/agents/:agent_id/context/reorder` | 重排未锁定范围 |
+| POST | `/api/v1/agents/:agent_id/context/compact` | 执行 Compaction |
+| POST | `/api/v1/agents/:agent_id/context/fork` | 从指定位置创建新 Agent |
 
-Direct Call 必须带 `Idempotency-Key`。Server 将该值与 `authenticatedClientId` 组合成唯一客户端请求键。系统不得把该 Header 写入普通日志。
+### 6.6 Call 与 Result
 
-## 9. 修改请求字段
+| Method | Route | 说明 |
+|---|---|---|
+| POST | `/api/v1/calls` | 创建 Direct Call |
+| GET | `/api/v1/calls/:call_id` | 读取 Call |
+| POST | `/api/v1/calls/:call_id/approve` | 批准 `WAITING_USER` Call |
+| POST | `/api/v1/calls/:call_id/reject` | 拒绝 `WAITING_USER` Call |
+| POST | `/api/v1/calls/:call_id/cancel` | 取消 Call |
+| GET | `/api/v1/results/:result_id` | 读取规范化 Result |
+| POST | `/api/v1/results/:result_id/include` | 在目标 Agent 中追加 Result 引用 |
+| GET | `/api/v1/artifacts/:artifact_id` | 下载 Artifact |
 
-| 操作 | 必填字段 |
-|---|---|
-| Activate Resource | `base_revision`、`patch_digest`、草稿 ID |
-| Create Agent | `agent_resource_id`，可选初始内容或 Fork 说明 |
-| Enqueue Message | `content`、`declared_media_type`、预期 Session 版本号 |
-| Create Subagent | `role_resource_id`、`inherit_full_context`、预期 Parent 版本号，可选 input |
-| Edit Context | `expected_context_revision`、有序 `operations` |
-| Request Compaction | `expected_context_revision`、配置版本。服务生成摘要后内部调用 `CommitCompaction` |
-| 刷新可用 Capability 集合 | 预期 Agent 版本号、目标快照摘要 |
-| Retry Run | 预期 Run 版本号和 Session 版本号 |
-| Set Scheduling | 预期 Run 版本号、`ACTIVE|PAUSED` |
-| Cancel Run | 预期 Run 版本号 |
-| Create Direct Call | `Idempotency-Key`、Capability selector、args、target、可选来源 Session |
-| Decide Call | 预期 Call 状态、版本号、待复核请求摘要、`approved|rejected`，按需确认接收原始 secret |
-| Cancel Direct Call | 预期 Call 版本号 |
-| Include Result | `session_id`、预期 Context 版本号 |
+Include 只创建 ContextItem。它不得复制 Result 或 Artifact 文件。
 
-Context `operations` 只允许 `exclude`、`include`、`move`、`replace_content` 和 `set_trust`。`set_trust` 只接受用户来源。服务端必须按列表顺序在同一事务中执行这些操作。
+## 7. Snapshot
 
-## 10. Snapshot 与 SSE
+Snapshot Query 必须在一个 SQLite 只读事务中执行。
 
-`GET /api/v1/snapshot` 返回调用方可见的 SQLite 已提交状态。客户端可以按 Agent、Run 或 Call 过滤结果。响应包含 `snapshot_revision` 和 `instance_epoch`。
-
-`GET /api/v1/events` 建立 SSE。事件只存在于当前进程。Server 不接受客户端提交的历史事件位置，也不补发断线期间遗漏的事件。
-
-连接建立后，Server 先发送：
-
-```text
-event: snapshot_required
-data: {"instance_epoch":"uuid"}
+```ts
+export interface SnapshotEnvelope {
+  readonly instanceEpoch: string
+  readonly snapshotRevision: string
+  readonly generatedAt: string
+  readonly tasks: readonly TaskSnapshot[]
+  readonly agents: readonly AgentSnapshot[]
+  readonly agentSessions: readonly AgentSessionSnapshot[]
+  readonly runs: readonly RunSnapshot[]
+  readonly steps: readonly StepSnapshot[]
+  readonly partitions: readonly PartitionSnapshot[]
+  readonly calls: readonly CallSnapshot[]
+  readonly messages: readonly MessageSnapshot[]
+  readonly pendingMessages: readonly PendingMessageSnapshot[]
+  readonly contextItems: readonly ContextItemSnapshot[]
+  readonly results: readonly ResultSnapshot[]
+  readonly artifacts: readonly ArtifactSnapshot[]
+  readonly attention: readonly AttentionItem[]
+}
 ```
 
-后续事件只能包含对象 ID、状态、版本号和变更类型，不得包含正文。重连后，客户端必须读取 Snapshot。
+`AgentSnapshot.subagent_list` 通过 `task_id + parent_agent_id` 查询生成。数据库不保存该列表。
 
-## 11. 哪些 Access 结果必须写入审计
+Call Snapshot 必须返回 `state`、`outcome`、`partition_ordinal`、`call_ordinal` 和 `outcome_unknown`。
 
-以下结果必须写 SecurityAuditEvent：
+Snapshot 必须列出全部业务对象的 ID、关联键、顺序和状态。可变对象还必须包含 revision。PendingMessage Snapshot 必须包含 `session_id`、`message_id` 和 `pending_seq`。Message、Result 和 Artifact 正文通过对象 Route 按需读取。Snapshot 不需要内联大正文。
 
-- 认证成功和失败。
-- Pairing Token 创建和撤销。
-- 来源字段伪造。
-- Origin、CSRF、Host 或可信代理拒绝。
-- `direct_secret_delivery` 决定。
+## 8. SSE
 
-建立 Browser Session、重新认证或首次绑定 Pairing Token 都属于认证成功事件。对已有 Browser Session 或 paired client 的常规逐请求校验不属于新的认证事件，因此不得重复写入成功审计。任何凭据校验失败都必须写入失败审计。
+`GET /api/v1/events` 使用 `text/event-stream`。每个 RuntimeEvent 包含当前 `instance_epoch` 和进程内 `sequence`。
 
-如果审计 Schema 缺少必填字段，相关状态修改必须回滚。认证失败且没有业务状态时，Server 必须先成功写入审计，再返回失败响应。如果审计不可用，Server 必须拒绝认证和状态修改请求。
+Server 不补发断线事件。客户端连接或重连后必须先读取 Snapshot。
+
+事件订阅缓冲区满时，Server 尝试发送：
+
+```json
+{
+  "kind": "runtime.notice",
+  "code": "snapshot_required"
+}
+```
+
+随后 Server 关闭订阅。该格式属于暂定合同。
+
+## 9. 明确移除的 Access 机制
+
+实现不得重新加入以下隐式要求：
+
+- Cookie 登录 Session。
+- 随机登录 Token。
+- Pairing Token。
+- CSRF Token。
+- Origin 白名单认证。
+- LAN 强制 HTTPS。
+- Session 空闲期限或绝对期限。
+- 登录 Token 轮换。
+
+以上合同适用于核心 AccessPort。受信任插件可以替换 AccessPort 或核心 Route。替换后，插件必须声明自己的 Access 合同和兼容模式。Snapshot 和 Health 必须显示当前 Access 合同由哪个插件提供。

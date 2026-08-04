@@ -1,330 +1,407 @@
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R4 V4 -->
+
 # 05 调用、执行和 Result
 
-本册说明 Capability Call 从整理输入格式到交付 Result 的完整过程。Call 是用户或 Agent 对 Capability 的一次执行请求，Result 是该请求的输出记录。先读组件和 Definition。再按摘要值、Access、Policy/Review、执行、凭据、Capture Guard、PreparedResult 和 Include 的顺序阅读。阅读时应重点比较 `source=user` 和 `source=llm` 的处理差异。
+本册定义 Capability、Policy、Tool block、资源冲突、有序分区、Adapter、Worker 和 Result。
 
-#### 由模型输出创建的 Call 如何执行
+## 1. Capability Registry
 
-```mermaid
-flowchart LR
-    INPUT["Call input"] --> NORMALIZE["ArgumentNormalizer"]
-    NORMALIZE --> CLASSIFY["AccessClassifier"]
-    CLASSIFY --> GATE["Policy / Review / Approval"]
-    GATE --> EXEC["Execution Runtime"]
-    EXEC --> CAPTURE["CaptureGuard"]
-    CAPTURE --> PREP["PreparedResult"]
-```
-
-该图只表示由模型输出创建的 LLM-owned Call 如何通过安全检查。Direct Call 从 Invocation 进入 Execution，但仍必须通过 Definition、Schema、目标和 Runtime 配置校验。Direct Result 默认只交付给用户。系统只在 Include 时执行 Context 后处理。
-
-## 1. 组件
-
-| 组件 | 责任 |
-|---|---|
-| `CapabilityResolver` | 按冻结版本读取 Definition 和 Schema |
-| `ArgumentNormalizer` | 规范化参数并计算稳定编码 |
-| `TargetResolver` | 解析文件、网络、进程和 Resource 目标 |
-| `AccessClassifier` | 计算 `required_access` 和确定性规则结果 |
-| `PolicyEngine` | 合并 Approval mode 和规则结果 |
-| `ReviewGateway` | 构造待复核请求，并按顺序尝试获准的 Provider |
-| `CallCoordinator` | 创建 Call、执行前检查、开始执行、完成、取消和处理 late Result |
-| `AdapterRegistry` | 只注册内置 Adapter 工厂和 Worker Adapter |
-| `WorkerSupervisor` | 创建受限子进程并执行协议 |
-| `CredentialBroker` | 校验凭据允许的目标，并为单次请求附加凭据 |
-| `CaptureGuard` | 限制输出、检测类型，并对注入凭据脱敏 |
-| `ResultProcessor` | 生成 PreparedResult 和 Artifact |
-
-## 2. Capability Definition
+Registry 合并核心和插件贡献。
 
 ```ts
+export type CapabilityKind =
+  | 'command'
+  | 'function'
+  | 'tool'
+  | 'mcp'
+  | 'skill'
+  | 'lsp'
+
 export interface CapabilityDefinition {
-  readonly capabilityRevisionId: ResourceRevisionId
+  readonly id: string
   readonly name: string
-  readonly kind: 'command' | 'function' | 'tool' | 'mcp' | 'skill' | 'lsp'
-  readonly allowedSources: readonly ('user' | 'llm')[]
+  readonly kind: CapabilityKind
   readonly inputSchema: TSchema
-  readonly outputSchema: TSchema
-  readonly minimumAccess: AccessLevel
-  readonly classifierRevisionId: ResourceRevisionId
-  readonly approvalMode: 'auto-approve' | 'auto-review' | 'ask' | 'deny'
-  readonly policyRevisionId: ResourceRevisionId
-  readonly runtimeProfileRevisionId: ResourceRevisionId
-  readonly postprocessProfileRevisionId: ResourceRevisionId
-  readonly sideEffect: 'none' | 'local' | 'external' | 'unknown'
-  readonly idempotency: 'idempotent' | 'keyed' | 'non_idempotent'
-  readonly adapter: AdapterDescriptor
+  readonly outputSchema?: TSchema
+  readonly adapterId: string
+  readonly staticEffectScope?: EffectScope
+  readonly effectAnalyzerId?: string
+  readonly concurrencyAnalyzerId?: string
+  readonly resultNormalizerId?: string
+  readonly defaultAssignment?: 'all_new_agents' | 'configured' | 'none'
+  readonly timeoutMs: number
+  readonly outputLimitBytes: number
 }
 ```
 
-Registry 必须先验证 Resource Schema，再生成 Definition。Execution Runtime 不得接受未经 Registry 激活的内联 Definition。
+Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 Command Call。
 
-## 3. 统一输入格式并计算摘要
+插件可以注册任何 Capability kind。插件也可以替换 Registry 或 Adapter Port。
 
-机器 JSON 使用符合 RFC 8785 规则的稳定编码。系统把文件路径转换为绝对规范形式，但摘要仍包含原始 selector。URL 的 scheme 和 host 使用小写，默认端口会被移除。系统保留会影响请求含义的 path、query 和 fragment。
+## 2. Agent 暴露集合
 
-Direct Call 使用两个摘要值：
+Model Gateway 只发送 `agent_capabilities` 中的 Definition。Call Coordinator 也只能解析该集合中的 Capability。
+
+手动刷新前，既有 Agent 保持原 Definition JSON 和摘要。Registry 中出现同名新 Definition 时，系统不得静默替换。
+
+Adapter 在执行前已经不存在时，Call 使用 `CAPABILITY_UNAVAILABLE` 失败。
+
+## 3. Effect Scope
 
 ```ts
-export interface DirectDigests {
-  readonly preResolutionRequestDigest: string
-  readonly stableInputDigest?: string
-  readonly resolvedTargetDigest?: string
+export type EffectScope =
+  | 'read_only'
+  | 'workspace_write'
+  | 'external'
+  | 'full'
+```
+
+Definition 可以声明静态范围。动态 Capability 使用 Effect Analyzer。
+
+```ts
+export interface EffectAnalysisInput {
+  readonly capability: CapabilityDefinition
+  readonly arguments: unknown
+  readonly resolvedTargets: readonly ResolvedTarget[]
+}
+
+export interface EffectAnalysis {
+  readonly scope: EffectScope
+  readonly reason: string
 }
 ```
 
-`preResolutionRequestDigest` 覆盖原始 Capability selector、原始参数、请求目标和 `session_id|null`。
+以下情况必须返回 `full`：
 
-`stableInputDigest` 覆盖冻结的 Definition 版本、规范化参数、规范化的原始目标、首次冻结的目标摘要、来源 Session 和安全相关请求选项。重放时，系统可以重算原始目标部分，但不得重新解析实际目标。
+- 没有静态范围和 Effect Analyzer。
+- Analyzer 抛错或超时。
+- 参数不能完整解析。
+- 目标不能规范化。
+- Capability 可以执行任意命令或代码。
 
-重放按以下顺序处理：
+Shell 和通用 Command 默认是 `full`。
 
-1. 按 `(authenticated_client_id, client_request_id)` 读取原 Call。
-2. 原 Call 解析成功时，只使用原 Definition 重算稳定摘要。
-3. 原 Call 预解析失败时，只比较解析前摘要。
-4. 摘要匹配时返回原 Call 和 Result。
-5. 摘要不匹配时返回 `DIRECT_REQUEST_KEY_CONFLICT`。
+## 4. Policy
 
-重放不得读取当前 Active Definition，也不得重新解析目标或再次派发。
+Policy 预设保存在当前热加载配置中。Agent 保存预设名称。
 
-## 4. Access 分类
+Call Coordinator 在完整 Tool block 到达时：
 
-AccessClassifier 输入 Definition、规范化参数、已解析目标、凭据需求和 Runtime 配置。
+1. 读取 Agent 的预设名称。
+2. 读取当前配置中的 Capability policy。
+3. 读取 Effect Scope。
+4. 计算 `auto` 或 `ask`。
+5. 把使用的 policy 和 scope 写入 Call。
+
+| policy | 自动通过范围 |
+|---|---|
+| `read_only` | `read_only` |
+| `workspace_write` | `read_only`、`workspace_write` |
+| `external` | `read_only`、`workspace_write`、`external` |
+| `ask` | 无 |
+| `auto_approve` | 全部 |
+
+范围超过自动通过范围时，Call 进入 `WAITING_USER`。缺失 preset 或 Capability policy 时，也进入 `WAITING_USER`。
+
+Policy 热加载只影响之后创建的 Call。现有 `WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED` 和 `YIELDED` Call 不重新判定。
+
+用户批准后，Call 进入 `QUEUED`。用户拒绝后，Call 形成取消 Result 并进入 `COMPLETED`。
+
+## 5. Tool block
+
+Provider Adapter 必须明确发送 `tool_end`。Call Coordinator 不使用括号计数或普通文本猜测 Call。
+
+处理顺序：
+
+1. 读取 Provider Call ID。
+2. 解析 Capability selector。
+3. 解析完整参数 JSON。
+4. 读取 Agent 暴露 Definition。
+5. 校验 input Schema。
+6. 解析目标。
+7. 计算 Effect Scope。
+8. 计算 Policy。
+9. 计算并发分析。
+10. 提交 `CreateStreamCall`。
+
+步骤 2-9 在事务外执行。同一 Step 的 Tool block 必须由一个顺序协调器处理，防止两个 block 取得相同 ordinal 或开放分区。
+
+selector、参数或 Schema 无效时，协调器仍创建 validation error Call。`requested_capability` 保存原 selector 或固定值 `<missing>`。无法解析 Definition 时，`capability_id` 和 Definition 摘要为 `null`。该 Call 不经过 Policy，固定以 `QUEUED` 进入 serial Partition。轮到该屏障时，系统生成失败 Result，不调用 Adapter。
+
+顺序协调器把 `stream_end` 和 `stream_error` 当作屏障。它必须先完成此前所有 Tool block 的 `CreateStreamCall`，再提交 `CloseModelStream` 或 `FailModelStream`。它不等待这些 Call 执行完成。
+
+## 6. 并发分析
 
 ```ts
-export interface Classification {
-  readonly requiredAccess: 'Read Only' | 'Workspace' | 'External' | 'Full Access'
-  readonly ruleDecision: 'allowed' | 'needs_review' | 'ask' | 'denied'
-  readonly matchedRules: readonly RuleMatch[]
-  readonly taintDependencies: readonly TaintRef[]
-  readonly digest: string
+export type ResourceAccess = 'read' | 'write' | 'exclusive'
+
+export interface ResourceClaim {
+  readonly key: string
+  readonly access: ResourceAccess
+}
+
+export interface ConcurrencyAnalysis {
+  readonly safe: boolean
+  readonly claims: readonly ResourceClaim[]
+  readonly reason: string
 }
 ```
 
-如果系统无法解析最终文件、网络目的地、凭据允许的目标或副作用，`ruleDecision` 必须为 `ask`。Review 或用户设置的较低权限不得覆盖硬拒绝规则。
+Concurrency Analyzer 必须使用完整参数和已解析目标。它不能只使用 Capability 名称。
 
-Direct Call 不经过 LLM Policy、Review 和 Approval。它仍必须校验 Definition、Schema、目标、Runtime 配置和最终访问对象。
+### 6.1 资源键
 
-## 5. Policy 和执行前检查
+资源键必须使用稳定命名空间：
 
-默认 Approval mode 为 `auto-review`。
+```text
+file:<canonical path>
+directory:<canonical path>
+workspace:<workspace id>
+url:<canonical URL or authority>
+process:<logical process id>
+plugin:<plugin id>:<resource>
+global:<resource>
+```
 
-| 规则结果 | auto-approve | auto-review | ask | deny |
-|---|---|---|---|---|
-| `allowed` | `READY` | `READY` | `WAITING_USER` | `DENIED` |
-| `needs_review` | `WAITING_USER` | `PENDING_REVIEW` | `WAITING_USER` | `DENIED` |
-| `ask` | `WAITING_USER` | `WAITING_USER` | `WAITING_USER` | `DENIED` |
-| `denied` | `DENIED` | `DENIED` | `DENIED` | `DENIED` |
+Windows 文件键使用规范化绝对路径和不区分大小写的比较。无法确认 symlink、junction、别名或父子目录重叠时，Analyzer 返回不安全。
 
-进入 `WAITING_USER` 时，Call 必须从冻结 Policy snapshot 保存 `approval_expires_at`。
+插件可以定义自己的资源键，但必须包含插件 ID。
 
-## 6. 使用独立模型复核请求
+### 6.2 冲突
 
-Review Gateway 构造不可变的待复核请求：
+两个 Claim 在以下情况冲突：
+
+- 相同或重叠资源上的 write/write。
+- 相同或重叠资源上的 write/read。
+- 相同或重叠资源上的 read/write。
+- 任一 Claim 为 exclusive，且资源范围相交。
+
+read/read 默认兼容。
+
+写操作只有在 Analyzer 明确返回 safe，且资源集合与开放分区兼容时，才可以并发。
+
+### 6.3 Fail-closed
+
+以下情况返回 `safe=false`：
+
+- 没有 Concurrency Analyzer。
+- Analyzer 抛错或超时。
+- Claim 不完整。
+- 目标解析失败。
+- 资源别名不明确。
+- 实现不能证明调用可以并发。
+
+Fail-closed 结果必须包含 `key=global:unclassified, access=exclusive` 的回退 Claim。该 Claim 让无法分类的 Call 在全实例中串行。
+
+Policy 的 `auto_approve` 不改变该结果。
+
+## 7. 在线分区
+
+Store 按 Tool block 到达顺序分配 `call_ordinal`。
 
 ```ts
-export interface ReviewEnvelope {
-  readonly callId: CallId
-  readonly capabilityRevisionId: ResourceRevisionId
-  readonly normalizedArgumentSummary: ContentRef
-  readonly requestedTarget: TargetSummary
-  readonly resolvedTarget: TargetSummary
-  readonly requiredAccess: AccessLevel
-  readonly runtimeLimits: RuntimeLimitSummary
-  readonly matchedRules: readonly RuleMatch[]
-  readonly taint: readonly TaintRef[]
-  readonly provenance: readonly ProvenanceRef[]
-  readonly digest: string
+export interface PartitionDecision {
+  readonly kind: 'parallel' | 'serial'
+  readonly joinOpenPartition: boolean
+  readonly reason: string
 }
 ```
 
-自由文本只能放入明确限制类型和大小的数据字段。系统默认不得发送完整 Agent Session。
+`isConcurrencySafe(input, openPartition)` 使用 Concurrency Analysis 和开放分区 Claim。
 
-每次尝试 Review Provider 时执行以下检查：
+分区算法：
 
-1. 读取 Call 冻结的 `review_route`。
-2. 检查 Provider 是否获准处理待复核请求中的数据。
-3. 检查凭据是否允许用于该 Provider。
-4. 未获准时，在发送任何字节前跳过该 Provider。
-5. 发送待复核请求，并只接受 `allowed` 或 `denied`。
-6. 超时、限流、Provider 错误、Schema 错误或非法输出时尝试下一项。
+1. 如果没有开放分区，安全 Call 创建 parallel 分区。
+2. 如果安全 Call 与开放 parallel 分区兼容，它加入该分区。
+3. 如果 Call 不安全或冲突，Store 关闭开放分区。
+4. Store 为该 Call 创建一个 closed serial 分区。
+5. serial 分区之后的安全 Call 创建新 parallel 分区。
+6. `stream_end` 关闭最后一个开放 parallel 分区。
 
-如果所有 Provider 都失败，Call 进入 `WAITING_USER`。Review Gateway 不得采用 Agent 提供的判定建议。
+Parallel 分区到达队首后可以立即执行。只要该分区仍开放，后续兼容 Call 可以加入并立即争取并发槽。
 
-`allowed` 返回后，PolicyEngine 必须重新执行确定性分类。如果摘要值变化、判断依赖受不可信内容影响的数据，或信息不足，Call 进入 `WAITING_USER`。如果硬规则拒绝，Call 进入 `DENIED`。
+Serial 分区只包含一个 Call。
 
-## 7. Call 状态
+## 8. Partition Scheduler
 
-```ts
-export type CallStatus =
-  | 'PENDING_REVIEW'
-  | 'WAITING_USER'
-  | 'READY'
-  | 'EXECUTING'
-  | 'SUCCEEDED'
-  | 'FAILED'
-  | 'DENIED'
-  | 'EXPIRED'
-  | 'CANCELLED'
-  | 'INTERRUPTED'
+Scheduler 只能启动没有未完成前置分区的 Partition。
+
+Parallel 分区中的 Call 可以并行执行。Execution admission 检查：
+
+- 每 Step 并发上限。
+- 实例全局并发上限。
+- Adapter 自己的并发上限。
+
+Instance Claim Coordinator 使用一个共享临界区完成以下动作：
+
+1. 比较当前进程中的全部 Resource Claim。
+2. 检查实例全局并发上限。
+3. 检查 Adapter 并发上限。
+4. 对 LLM-owned Call 检查每 Step 并发上限。
+5. 保留包含 Claim 和槽的 `ActiveExecutionLease`。
+6. 执行 `StartCallExecution` CAS。
+
+CAS 失败时，Coordinator 立即释放 Lease。存在 Claim 冲突或没有可用槽时，Call 保持 `QUEUED`。正常完成时，Result 事务提交后释放 Lease。取消、超时、Model stream 失败或 Run 取消先终结 Call，但必须等到底层 Adapter Promise settled 或 Worker 进程退出后再释放 Lease。
+
+Lease 释放后，Coordinator 必须同时唤醒 Partition Scheduler 和 Direct Call Coordinator。Recovery 必须先终结旧 `EXECUTING` Call，再启动 Coordinator。
+
+`WAITING_USER` Call 保留在所属分区。Parallel 分区中的其他 Call 可以执行，但整个 Partition 必须等待用户决定。Serial 分区中的 `WAITING_USER` Call 会阻止后续 Partition。
+
+Partition 完成需要：
+
+- Partition 已关闭。
+- 所有 Call 已进入 `COMPLETED` 或 `YIELDED`。
+
+一个 Call 失败不取消同分区其他 Call。失败也不阻止后续 Partition。
+
+## 9. Call 生命周期
+
+```text
+WAITING_USER -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
+                       \-> COMPLETED -> YIELDED
 ```
 
-终态不可逆。异步回调必须携带预期状态和版本号。如果 CAS 失败，系统把结果交给 late Result 处理流程。
+自动通过的 Call 从 `QUEUED` 开始。
 
-LLM-owned Call 正常结束时，必须在同一事务中生成 Result 和 PreparedResult，并调用 Finalizer。Cancel、Fail 和 Recovery 不得调用 Finalizer。
+Store 使用状态和 revision CAS。只有成功提交 `QUEUED -> EXECUTING` 的执行者可以调用 Adapter。
 
-## 8. StartCallExecution
+`outcome` 独立于 state：
 
-派发前必须重新验证：
+- `success`
+- `failed`
+- `cancelled`
+- `interrupted`
 
-- Call 为 `READY`，版本号匹配。
-- Definition 版本和 `call_config_snapshot_id` 存在。
-- 规范化参数摘要未变。
-- 已解析目标的摘要未变。
-- Call 未取消或到期。
-- LLM-owned Call 仍属于当前 `WAITING` Run 和 `WAITING_CALLS` Step。
-- Run 的 `scheduling_state` 为 `ACTIVE`。
-- Subagent Run 已有槽或可以取得槽。
+`COMPLETED` 必须有 Result 和 outcome。`YIELDED` 表示 Result 已进入 Context。
 
-如果待复核请求发生变化或新增内容受到不可信输入影响，Call 进入 `WAITING_USER`。如果硬规则拒绝，Call 进入 `DENIED`。如果 Definition、目标、凭据或运行资源不可用，Call 进入 `FAILED`。
+## 10. Direct Call
 
-`DENIED` 和 `FAILED` 分支必须生成安全 Result。LLM-owned Call 还必须生成 PreparedResult，并运行 Finalizer。
+Direct Call 来自已验证客户端。它不属于 Step 或 Partition。
 
-全部检查通过后，Store 使用 CAS 提交 `READY -> EXECUTING`。只有赢得 CAS 的执行者可以调用 Adapter。
+处理顺序：
 
-## 9. Adapter
+1. 校验 `Idempotency-Key`。
+2. 从当前 Registry 解析 Capability。
+3. 解析参数和目标。
+4. 校验 Schema。
+5. 使用空的开放分区计算 Effect Scope 和 Concurrency Analysis。
+6. 创建带 `concurrency_json` 的 `QUEUED` Call。
+7. 提交后等待 Direct Call Coordinator 派发。
+8. 保存规范化 Result。
+
+Direct Call 不经过 Agent Policy。它仍需要可用 Definition 和 Adapter。
+
+Direct Call 也必须经过 Instance Claim Coordinator。它不参加 Step Partition 排序。Direct Call Coordinator 把 admission 交给 Instance Claim Coordinator。该 Coordinator 在共享临界区中检查实例全局并发上限、Adapter 并发上限和 Claim。Direct Call 不占用每 Step 并发槽。
+
+`client_id + Idempotency-Key` 唯一。重复请求内容一致时，Server 返回原 Call。内容冲突时返回 `DIRECT_REQUEST_KEY_CONFLICT`。
+
+Direct Call 通常停在 `COMPLETED`。Include 创建 ContextItem，但不改变 Direct Call state，也不复制 Result。
+
+## 11. Adapter
 
 ```ts
 export interface CapabilityAdapter {
-  execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput>
+  execute(
+    input: AdapterInput,
+    signal: AbortSignal
+  ): Promise<AdapterOutput>
 }
 ```
 
-只有编译进 Server 且列入内置允许列表的低风险 Adapter 可以在进程内执行。Capability 配置不得改变该允许列表。
+核心和插件都可以提供 Adapter。
 
-Shell、Skill、用户插件和不可信代码必须使用 Worker Adapter。Remote MCP 和 LSP 使用专用网络 Adapter，但仍必须遵守相同的 Runtime 配置。
+- Function 可以在 Server 进程内执行。
+- MCP 和 LSP 使用对应 Adapter。
+- Skill 可以组合 Prompt、Tool 和 Command。
+- 进程类 Tool 和 Command 使用 Worker。
 
-## 10. Worker 协议
+插件 Adapter 与 Server 具有相同权限。用户负责插件和 Capability 配置。
 
-Server 为每个 Worker 生成一次性 `worker_session_id`。协议使用专用控制 pipe，并传输带长度前缀的 UTF-8 JSON 帧。系统必须把 stdout 和 stderr 作为不可信受限日志处理。
+## 12. Worker
 
-每个发布包只包含一个应用可执行文件 `lens.exe`。Sandbox Host 使用同一包内的 `lens.exe --internal-worker` 启动 Worker 模式。Worker 模式必须取得继承的控制 pipe 和有效的 `worker_session_id`。如果缺少任一条件，进程必须立即退出。
+WorkerSupervisor 使用普通子进程。
+
+它必须设置：
+
+- `cwd`。
+- 参数数组。
+- 显式环境变量。
+- 超时。
+- stdout 上限。
+- stderr 上限。
+- 总输出上限。
+- AbortSignal。
+
+超时后，Supervisor 先请求终止，再尽力终止进程树。
+
+Harness 不提供 OS Sandbox。Worker 可以使用当前用户能够访问的文件、网络和系统资源。
+
+配置可以向 Adapter 或 Worker 提供凭据。Harness 不承诺隔离这些凭据。日志过滤器必须删除配置 Schema 标记为 secret 的字段。
+
+## 13. Result normalizer
+
+每个 Adapter 输出只经过一次 Result normalizer。
 
 ```ts
-export type WorkerRequest = {
-  readonly protocolVersion: 1
-  readonly workerSessionId: string
-  readonly callId: string
-  readonly capabilityRevisionId: string
-  readonly args: unknown
-  readonly limits: WorkerLimits
+export interface NormalizedResult {
+  readonly text?: string
+  readonly structured?: Readonly<Record<string, unknown>>
+  readonly artifacts: readonly ArtifactCandidate[]
+  readonly truncated: boolean
 }
-
-export type WorkerResponse =
-  | { readonly kind: 'result'; readonly output: unknown }
-  | { readonly kind: 'artifact'; readonly descriptor: ArtifactDescriptor }
-  | { readonly kind: 'error'; readonly error: SafeWorkerError }
 ```
 
-协议限制：
+Normalizer 必须：
 
-- 单帧默认上限 1 MiB。
-- 总输出默认上限由 Runtime 配置指定。
-- Artifact 通过预分配的临时目录返回，不内联大文件。
-- 控制 pipe 出现非协议字节时，Call 失败。
-- stdout 和 stderr 按大小和速率截断。
-- 超时后先发送终止信号，再按宽限期强制结束。
-- Worker 不得连接 SQLite、Content Store 根目录或 OS keystore。
+1. 限制总输出。
+2. 规范化文本编码。
+3. 规范化错误。
+4. 把大内容写入 Artifact。
+5. 生成一个 Result。
 
-Worker 是 OS 进程，不是 Worker Thread。Server 只能启动同一发布包中的 Worker 模式。一个进程生命周期内不得切换运行时。共享 Execution Module 不得检测运行时，也不得改变协议。Windows v1 使用 `lens-sandbox-host` 创建 Restricted Token、Job Object 和 AppContainer。平台 Adapter 必须限制工作目录、文件、网络、子进程、CPU、内存和打开句柄。
+系统不得同时保存 Raw Result 和 PreparedResult。
 
-Worker 默认不得访问网络。需要网络的 Capability 应优先由 Server 的受控 Adapter 代发。后续平台只有实现同一 Sandbox Port 并通过安全测试后，才能声明支持。
+Normalizer 失败时，系统创建 `outcome=failed` 的错误 Result。错误 Result 必须能安全序列化和显示。
 
-## 11. 执行前再次检查最终目标
+## 14. Artifact
 
-预解析不得替代执行时检查。
+Artifact 文件写入应用 Artifact 目录。写入过程：
 
-文件操作必须：
+1. 为稳定路径取得 Artifact Coordinator 锁。
+2. 把稳定路径加入 `pending_artifact_paths`。
+3. 释放锁，并在临时路径写文件。
+4. 计算 SHA-256 和字节长度。
+5. 原子移动到稳定路径。
+6. 提交 Artifact 和 Result 关系。
+7. 在 `finally` 中取得 Artifact Coordinator 锁，并移除 pending 路径。
 
-1. 规范化路径。
-2. 打开最终对象或父目录句柄。
-3. 拒绝指向允许目录之外的符号链接和 reparse point。
-4. 在句柄上执行操作。
-5. 验证结果仍在 Runtime 配置允许的范围内。
+步骤 3-6 任一步失败时也必须执行步骤 7。清理任务必须从 pending 检查到文件删除一直持有同一把锁，并跳过 `pending_artifact_paths` 中的文件。数据库提交失败时，临时或无引用文件由维护任务清理。
 
-网络操作必须：
+Result 和 Artifact 可以被多个 Agent ContextItem 引用。
 
-1. 规范化 URL。
-2. 解析 DNS。
-3. 拒绝未获准的 IP 范围。
-4. 每次重定向后重新判断 Access 等级。
-5. 在连接建立后核对实际 remote address。
-6. 校验 TLS hostname 和证书。
+## 15. Yield
 
-如果目的地发生变化，系统不得沿用原批准结果。
+LLM-owned Result 可以乱序完成。系统不得按完成顺序写入 Context。
 
-## 12. Credential Broker
+只有以下条件都成立时，Store 执行 Yield：
 
-Credential Broker 位于 Worker 外。它接收凭据引用、规范化操作、最终目的地和凭据允许的目标。
+- 模型流已关闭。
+- 所有 Partition 已关闭。
+- 所有 Call 为 `COMPLETED`。
+- Step 仍为 `WAITING_CALLS`。
 
-Broker 只允许以下两种模式：
+Store 按 `call_ordinal` 创建 Result ContextItem，并把 Call 改为 `YIELDED`。
 
-- Server 代发网络请求，并在单次请求上增加认证。
-- Server 对单次请求生成签名，并直接发送签名后的请求。
+## 16. 超时、取消和迟到输出
 
-凭据不得写入 Worker 输入、环境变量、普通日志、Result、Artifact 或 Context。请求完成后，Broker 必须丢弃临时 Header 和签名材料。
+每个 Call 有独立超时。超时形成 `COMPLETED + outcome=failed` Result。
 
-如果 Capability 必须把原始 secret 交给 Worker，该 Capability 必须声明 `direct_secret_delivery`。该调用固定为 `Full Access`。每个 LLM Call 都必须进入 `WAITING_USER`。auto-review 不得批准。
+取消先提交状态，再发送 AbortSignal。Call 已开始且副作用无法确认时，Store 设置 `outcome_unknown=true`。`ActiveExecutionLease` 保留到底层执行 settled。冲突或达到并发上限的 Call 在此之前保持 `QUEUED`。Lease 释放后必须重新唤醒两个调度器。
 
-用户决定响应必须包含 `raw_secret_exposure_ack=true`。该字段只确认当前精确 Call，不得持久化为通用许可。
+Call 进入 `COMPLETED` 后到达的输出是迟到输出。Execution Runtime 丢弃正文并写结构化日志。迟到输出不得：
 
-## 13. Capture Guard
-
-所有 Adapter 输出先进入 Capture Guard：
-
-1. 限制总字节数和 Artifact 数量。
-2. 检测媒体类型，不信任声明类型。
-3. 扫描 Harness 注入的 secret 和派生编码。
-4. 规范化错误结构。
-5. 保存 Raw Result Content。
-
-Capture Guard 必须测试直接读取、Base64、分片、哈希、Artifact 和通过允许连接发送数据。它只执行最后一道内容检查，不得替代 Credential Broker 和 Sandbox。
-
-## 14. PreparedResult
-
-`prepare_for_context` 使用冻结的 Postprocess 配置执行：
-
-1. 解析正文、结构化数据和 Artifact。
-2. 校验类型和大小。
-3. 执行隐私、有害内容和 secret 过滤。
-4. 按 Result 属性选择性压缩。
-5. 执行最终扫描。
-6. 保存内容来源记录、信任等级和 PreparedResult。
-
-复用键固定为 `result_id + postprocess_profile_revision_id + pipeline_version`。目标 Session 和 Context 预算不进入复用键。
-
-如果后处理失败，系统必须创建不含 Raw 正文的安全 PreparedResult。系统不得把 Raw Result 直接放入 Context。
-
-## 15. Direct Result 与 Include
-
-Direct Call 无论成功或失败，都只向客户端交付 Raw Result 或安全错误。系统不得提前创建 PreparedResult。
-
-Include 请求只能提交 `result_id`、目标 `session_id` 和预期 Context 版本号。Server 从数据库读取 Raw Result，不接受客户端重新提交正文。
-
-系统只能把 Result 加入创建 Direct Call 时绑定的来源 Session。没有来源 Session 的 Result 不得 Include。
-
-每次合法 Include 都必须追加 ContextEntry。重复 Include 复用 PreparedResult 和 Content，但仍会新增 ContextEntry。
-
-## 16. Artifact 与主动内容
-
-Artifact 元数据与 Content 分离。每个 Artifact 只能有一个 producer。
-
-HTML、SVG 和其他主动内容默认使用 `Content-Disposition: attachment`。如果后续增加预览服务，该服务必须使用不同 Origin、无 Lens Cookie 的 sandbox，并设置严格 CSP。
-
-## 17. 取消和迟到的 Result
-
-Cancel 事务必须先把 Call 或 Run 置为终态。事务提交后，系统才能触发 AbortSignal 或终止 Worker。
-
-如果 Call 已经派发且可能产生副作用，系统必须设置 `outcome_unknown=true`。Snapshot 的状态文本固定为“可能已经执行”。
-
-终态后到达的执行结果必须调用 `RecordLateResult`。系统默认只保存摘要值、长度和审计元数据。只有 Runtime 配置明确允许时，系统才保存 Raw Content。
-
-late Result 不生成 PreparedResult，不运行 Finalizer，不进入 Context，也不恢复 Run。
+- 修改 Result。
+- 改变 outcome。
+- 进入 Context。
+- 恢复 Run。
+- 启动后续分区两次。
