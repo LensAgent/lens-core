@@ -1,0 +1,79 @@
+# 权限、风险与审批
+
+## 1. 两个维度
+
+**Access** 表示 Agent/LLM 自动执行的默认递增能力范围：
+
+| Access | 范围 |
+|---|---|
+| `Read` | 读取明确允许的 History、Window、Effective Context 和项目内容 |
+| `Workspace` | 包含 Read，并允许项目工作区内的读写与受约束命令 |
+| `External` | 包含 Workspace，并允许按规则访问项目外文件、网络、外部服务和普通外部进程；不含宿主级高敏能力 |
+| `Full` | 包含 External，并允许按规则访问系统目录、凭据/密钥、权限提升、设备、系统服务管理及其他宿主级高敏能力 |
+
+四级 Access 是 Agent/LLM 的默认基线，不取代操作级控制。Owner command 可以按 tool、path、command、network/service target 等对象配置 Agent 规则，既可收紧也可放宽基线；免认证 loopback 的 `owner/local-anonymous` 具有同等配置权。Agent/LLM 只能提议或收紧，不能自行放宽。最终 Agent Call 判定必须同时展示基线等级和命中的操作级规则。
+
+Owner 直接发起 patch apply、Call replay 或其他 Capability command 时，完全绕过 Access、Risk、Policy 和 approval 计算，只执行 command schema、状态、expectedVersion、幂等和目标存在性校验。Delete、replay 等两阶段确认仍由各自 command contract 强制，但不属于 Agent Policy。
+
+Reveal session 与 Task Persistent Reveal 都是 Owner-only 控制能力。Task Persistent Reveal 不能由 Agent、Skill、项目 AGENTS.md 或项目配置启用；在 `trusted-local` 模式下，`owner/local-anonymous` 仍具有完整开关控制权。
+
+项目级 MCP manifest 不自动启动进程或连接 endpoint。首次激活必须由 Owner 通过 MCP activation contract 显式确认 Project、server ID、command/endpoint、配置 digest、所需环境变量名称和能力范围；秘密值不回显。配置 digest 变化使旧启用失效并要求重新确认。该确认与 Delete/replay 一样属于 command 自身契约，不属于 Agent Policy。
+
+`AGENTS.md` 与 Skill 中的自然语言约束只作为 Agent 指令和审计来源，不参与可强制授权计算。需要硬执行的约束必须存在于结构化 Policy；两者冲突时，Policy 决定 Call 能否执行，API 同时展示自然语言指令可能被违反的提示。
+
+**Risk** 表示副作用：
+
+| Level | 含义 |
+|---|---|
+| `L0` | 无副作用 |
+| `L1` | 轻副作用，可逆或影响有限 |
+| `L2` | 高副作用，可能影响项目或外部状态 |
+| `L3` | 重副作用，破坏性、敏感或难以恢复 |
+
+Lens 提供基础分类；用户可按 tool、path、command 和 target 自定义。
+
+## 2. Approval mode
+
+- `auto-approve`：规则允许后直接执行。
+- `auto-review`：先由规则引擎判定，必要时调用用户选择的 review LLM。
+- `ask`：暂停并要求用户确认。
+- `deny`：拒绝执行。
+
+默认策略：`L0 → auto-approve`、`L1 → auto-review`、`L2 → ask`、`L3 → deny`。无法可靠分类的调用按 `ask` 处理。
+
+规则作用域从低到高为：
+
+```text
+global → project → Agent → task → single-call
+```
+
+后层可以覆盖前层，但只有 Owner command 可以放宽上层基线；这包括免认证 loopback 的 `owner/local-anonymous`。Agent/LLM 产生的规则只能收紧。API 必须展示最终规则、覆盖来源、actor 和原因。所有安全策略最终由 Owner 配置；系统不设置不可绕过的产品硬门。
+
+五级规则使用统一 Policy aggregate 与 `policy-get/list/create/revise/delete` contract。每项携带 scopeType/scopeId、rule target、aggregate version 和 actor；修改使用 expectedVersion。不同 scope 不使用彼此分叉的 command schema。
+
+Policy 修改提交后，所有受该 Policy 影响的 active `call-approval` Wait 必须在同一变更流程中按新版本重新计算；Plan approval、user input、compression recovery、budget 等非 Call Wait 不参与。旧 policyVersion、旧判定和重算因果关系保留在事件中。重算结果完全生效：`deny` 立即拒绝，`ask` 保持等待，`auto-review` 重新 review，`auto-approve` 立即执行对应 Call。之后新建的 Call Wait 直接使用新 Policy。
+
+因此 Policy 修改本身可能触发外部副作用。提交前必须展示受影响 Wait、Call payload、旧新判定和预期动作，并要求用户确认这组影响；单个 Call 的执行失败不得回滚已经提交的 Policy revision，失败结果分别进入事件流。
+
+## 3. Review LLM
+
+review LLM 使用独立的、用户可配置的 review provider/model，不由被审查 Agent 任意替换。规则引擎先运行，只有需要时才调用 review LLM。
+
+review 结果只能是 `allowed`、`ask` 或 `denied`，不能绕过用户规则。敏感字段默认脱敏；用户可以配置是否向 review LLM 发送原文，并保留授权记录。
+
+review LLM 使用与执行 Agent 分离的有序 provider/model fallback 列表。超时、限流、provider error 或未通过 review schema 校验时尝试下一配置；全部失败后结果降级为 `ask` 并创建 `call-approval` Wait。不得自动 allow、自动 deny或采用被审查 Agent 的建议替代独立 review。
+
+## 4. Pending 管线
+
+所有由 LLM 生成的 MCP/tool/function Call 先进入 pending：
+
+1. 保存原始调用；
+2. 展示精确 payload 和结构化视图，默认折叠；
+3. 默认脱敏敏感值；
+4. 计算 Access、Risk、规则命中和审批结果；
+5. 执行、等待或拒绝；
+6. 保存 Result、由 Result 声明的影响和后续 LLM 可见版本。
+
+LLM 调用本身和 Skill activation 不属于外部可执行 Call。Lens 内部 `skill-list`、`skill-load` 固定为无需人工审批的只读操作并完整记录事件；Skill 引发的 MCP/tool/function Call 仍必须遵守 pending 管线。
+
+Owner 修改当前 pending Call 后提交，保存 revision 并以 Owner 直接意图绕过 Access/Risk/Policy，解决原 Wait 后继续首次执行。历史 Call revision 不执行；Owner replay 同样绕过 Agent Policy，但仍需 replay contract 的独立确认。
