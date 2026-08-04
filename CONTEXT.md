@@ -142,14 +142,6 @@ _Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
 
 **Review LLM**：独立的 Call 审查器，只在 Policy 已选择 `auto-review` 且 Access/Risk/规则允许进入审查时产生本次 `allowed | ask | denied` 结果；`allowed` 不是 Policy、Owner 或权限边界的覆盖授权，review LLM 不能修改 Policy。
 
-**判断权**：V-PRIN-001 保留给 Owner 的四类最终决定权：产品、工程、安全和合并。判断权不可下放给 AI；AI 只提供分析、预审、推荐与执行。
-_Avoid_: 与「决策类」「放行判定」混用（口语「决策」覆盖三层，规范书写应分层用词）。
-
-**决策类**：开发流程中经 Owner 显式枚举、可下放给 AI 自主执行的执行层决策类别（如文件命名、版本号递增、格式排版、条目化）。枚举清单是治理文件，新增或调整决策类必须显式修订并留痕；AI 对清单外事项只有建议升级权，无自分类权。当前为 provisional 试点方向，见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md#od-decision-delegation)。
-_Avoid_: 决策（未分层口语）、自主权。
-
-**放行判定**：产品层对单个 Capability Call 的本次放行结论：`auto-approve` 直接执行、`auto-review` 经 review LLM 给出 `allowed | ask | denied`、`ask` 等待 Owner、`deny` 拒绝。放行判定是执行层机制结论，不是判断权下放；`allowed` 不覆盖 Access、Risk、Policy 或 Owner 硬约束。
-
 **Event**：不可变的事实记录，携带 `schemaVersion`；预留 `EventUpcaster` boundary，当前每种 eventType 仅支持现行版本。用户修改、重放、审批和投影变化都产生新事件，不覆盖原始事件。
 
 **Command outcome**：一次 typed command 的可查询幂等处理记录，至少关联 `commandId`、canonical request hash、actor、当前状态/最终结果和事件引用；记录可以先处于 `in_progress`，随后以追加事实形成终态。进程崩溃使处理中断且无法证明已完成时，记录进入 `recovery_required`，不等同于外部副作用的 `unknown outcome`，也不得自动重跑。Owner 处理该状态必须以新的、领域特定的 commandId 重新提交意图，并以 causation ref 关联原 command；不得用通用命令直接重放旧 payload，原 command 不可变。重复提交相同 commandId 与 hash 返回当前 outcome，不重新产生副作用；hash 不同则不是同一意图。它可由 Owner 通过 `command-get` 查询，但不得泄露已脱敏或已删除的秘密 payload。
