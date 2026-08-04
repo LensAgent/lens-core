@@ -38,8 +38,6 @@ Pre-alpha、全局设计期。Phase 0 Harness、HTTP/SSE adapter 和 Demo CLI �
 
 用户定义的 Skill/MCP 永远优先于项目级来源。用户要求审查、压测或 grill 计划/设计/决策时：如果环境中已有用户级 `grill-with-docs`，只加载用户级版本，不加载项目 `.claude/skills/grill-with-docs/`，但提示用户仓库内存在项目 fallback；只有用户级版本不存在时，才使用项目 Skill 与 [Grill 方法](./docs/grill-with-docs/METHOD.md)。按所加载版本逐支追问；用户无法决定时走降风险协议，并即时沉淀 CONTEXT、ADR 或 OPEN-DECISIONS。
 
-场景分工：项目启动初始化与重大功能设计（VISION → HLD → LLD 的批量决策）使用用户级 `design-questionnaire`（多波次问卷，作答后按类型落盘，已用问卷归档 `docs/questionnaires/archive/`）；已有计划/决策/架构/ADR/设计草稿的批量压测使用用户级 `grill-questionnaire`（8 压测维度问卷，只产出发现不替改工件，`design-questionnaire` 收尾后接上 write→review 闭环）；`grill` / `grill-with-docs` 保留给实现期单点二义性深钻；问卷处理中发现的单点深水区，转 grill-with-docs 补刀后再回问卷流程。
-
 ## 文件规则
 
 - 稳定入口保留原名；并存版本使用 `_v1`、`_v2` 递增，禁用 `final`、`new`、`copy`。
