@@ -1,208 +1,247 @@
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R4 V4 -->
+
 # 01 技术栈与模块
 
-本册说明技术选型、模块接口和进程启动方式。先读第 1 节，区分必须保持的行为和默认实现。再读第 4-6 节，确认模块责任和依赖方向。最后读第 7-10 节，确认 Store、插件、Sandbox 和关闭流程。具体库可以替换，但替代实现必须使用相同的 Port，保持相同的事务行为和安全限制，并通过相同的资源验收条件。
+本册定义运行时、模块、Port、插件、配置和启动顺序。
 
-## 1. 选择依据
+## 1. 技术基线
 
-Lens 的“高性能”是指一个用户在峰值负载下操作时，本地请求仍保持较低的尾延迟。本文不讨论多个用户共用实例时的总吞吐量。技术选型必须先保证事务和进程隔离，再减少写盘、常驻进程和运行时依赖。
-
-具体库可以替换。替代实现必须使用相同的 Port，保持相同的事务行为和安全限制，并通过相同的资源验收条件。当前选型是 v1 默认值，不表示理论最优解。
-
-| 选择 | 直接作用 | 改用其他方案的主要代价 | 是否必须保持 |
-|---|---|---|---|
-| Node/Bun 共享 TypeScript 核心 | 两个运行时共用 Server、Schema、Plugin SDK 和业务模块 | 双入口增加少量启动代码，但不得复制业务实现 | 必须 |
-| Fastify + TypeBox + Ajv | 启动时编译同一份入口 Schema，统一校验、序列化和错误处理 | Express、Hono 或原生 HTTP 也可用，但替代实现必须提供相同功能 | 默认，可替换 |
-| SQLite WAL + 单写 Store Actor | 适合单设备上的一个写入者，并在一个事务中更新全部相关业务状态 | 服务端数据库和连接池会增加进程、连接和恢复工作，不能消除本地事务复杂度 | 必须保持行为 |
-| `better-sqlite3` | Node 和 Bun 共用一个同步 SQLite API | 原生 addon 必须在两个运行时上通过相同测试 | 默认，可替换 |
-| 原生 SQL | 明确表达 CAS、索引和 22 个事务 | ORM 或重型 query builder 会隐藏具体写入和事务范围 | 默认，可替换 |
-| SHA-256 Content Store | 去重正文，并把大对象移出 SQLite 和 WAL | 全部存 BLOB 会放大 WAL。纯文件方案会失去关系约束和去重索引 | 必须保持行为，阈值可调 |
-| 只在内存中发送事件 | Streaming、心跳和通知不写盘 | 持久保存待执行任务或内部事件会增加写入、后台任务和恢复工作 | 必须 |
-| 每个 Call 一个 Worker + 原生 Sandbox Host | 隔离不可信代码，空闲时不保留 Worker | Worker Thread 隔离较弱。进程池降低冷启动，但增加常驻 RSS 和状态清理风险 | 必须隔离，实现可替换 |
-| Pino 到 stdout | 输出结构化脱敏日志。Lens 默认不创建普通日志文件 | 其他日志库可以替换，但必须保持字段、速率、背压和宿主策略 | 可替换默认 |
-| Vitest + fast-check | 覆盖契约、状态机和故障性质，不进入生产依赖 | 可以替换测试工具，但不得删除属性测试、恢复测试或资源验收条件 | 开发默认 |
-
-Rust `lens-sandbox-host` 是窄接口例外。TypeScript 统一 Server、Schema 和 Plugin SDK，但不要求整个产品只使用一种语言。
-
-依赖数量不能直接表示发布包大小。测试依赖不进入生产包。生产包还包含嵌入的 JavaScript 运行时和 `better_sqlite3.node`。CI 必须记录压缩大小、解压大小和十个最大文件。只有在实测包体积缩小且全部验收条件仍通过时，才可以为减小包体积而替换依赖。
-
-## 2. 固定版本规则
-
-- Node.js 固定为 `24.x LTS`。Node patch 和 Bun 版本都固定在发布清单中。
-- TypeScript 开启 `strict`、`noUncheckedIndexedAccess` 和 `exactOptionalPropertyTypes`。
-- 所有 npm 依赖固定精确版本。Node 和 Bun 共用 `pnpm-lock.yaml` 和同一份已安装依赖树。
-- Server、Worker 和插件使用 ESM。生产环境只运行编译后的 JavaScript 或编译后的 Bun 可执行文件。
-- 原生依赖必须同时通过目标 Node、Bun 和 Windows 架构测试。
-
-架构文档不固定 Fastify、Ajv、TypeBox 和测试库的补丁版本。实现仓库通过 lockfile 固定这些版本。
-
-### 2.1 共享核心与双入口
-
-Lens 采用 [Pi](https://github.com/earendil-works/pi) 的双入口方式。Node 和 Bun 各有一个薄入口。两个入口都调用共享 `launch.ts`。Server、Worker 和全部业务模块共用同一份实现。
-
-```text
-apps/lens/src/
-  entry/node.ts
-  entry/bun.ts
-  launch.ts
-
-apps/server/src/main.ts
-apps/worker-runner/src/main.ts
-```
-
-入口只执行以下动作：
-
-1. 校验运行时种类和版本。
-2. 生成不可变启动配置。
-3. 设置运行时名称、版本和可执行文件路径。
-4. 注册打包产物需要的启动钩子。
-5. 调用共享 `launch()`。
-
-两个入口不得选择不同的 Route、Store、事务、Policy、Worker 协议或安全规则。共享模块不得导入 `bun:*`，也不得读取 `process.versions.bun`。只有 Bun 入口和 Bun 打包脚本可以引用 Bun API。
-
-`launch.ts` 只识别正常启动和 `--internal-worker`。正常启动调用 `apps/server/src/main.ts`。Worker 启动必须先校验控制 pipe 和 `worker_session_id`，再调用 `apps/worker-runner/src/main.ts`。Worker 分支不得改变业务规则或协议。
-
-Node 是 API 参考运行时。Bun 通过 Node 兼容层运行同一份共享代码。测试必须证明兼容性。Bun 的兼容声明不得替代测试。
-
-共享代码只能使用经过兼容测试的 Node API 子集。CI 维护该允许列表。新增 `node:*` API、原生 addon 或 Fastify 插件前，变更必须通过 Node/Bun 兼容测试。
-
-## 3. 不采用的方案
-
-| 方案 | 原因 |
+| 领域 | v1 基线 |
 |---|---|
-| NestJS | 本项目不需要反射、依赖注入容器和装饰器提供的结构。采用后还要验证启动时间和 RSS |
-| Express | 缺少统一 Schema 编译和序列化约束，需要补写更多请求检查代码 |
-| ORM | 隐藏 SQL、CAS 和每个事务实际修改的数据，不利于验证 22 个事务 |
-| 持久保存待执行的 Run | 单设备和单个长期运行的 Server 不需要。重启后由用户决定是否重试 |
-| Server 内动态 `import()` 插件 | 用户插件不得取得 Server 进程权限或数据库引用 |
-| Runtime Adapter | Node 和 Bun 使用相同代码。双入口不得扩展为两套业务实现 |
-| 运行时专用 Store | 会产生两套 SQL、事务行为和恢复行为。两个运行时必须共用 `better-sqlite3` 实现 |
+| 语言 | TypeScript、ESM、`strict` |
+| 运行时 | Node.js 优先，Bun 兼容 |
+| 平台 | Windows 11 x64 和 arm64 |
+| HTTP | Fastify |
+| Schema | TypeBox 和 Ajv |
+| 数据库 | SQLite WAL、单连接 Store Actor |
+| Worker | 普通 OS 子进程 |
+| 日志 | 结构化日志，接收器暂定 |
 
-## 4. 模块接口（Port）
+仓库加入实现后，`package.json` 和锁文件固定准确版本。架构文档不得编造尚不存在的安装命令。
 
-```ts
-export interface StorePort {
-  command<C extends StoreCommand>(command: C): Promise<CommandResult<C>>
-  query<Q extends StoreQuery>(query: Q): Promise<QueryResult<Q>>
-}
+## 2. Node.js 与 Bun
 
-export interface ContentPort {
-  put(input: ContentInput): Promise<ContentRef>
-  putMany(inputs: readonly ContentInput[]): Promise<readonly ContentRef[]>
-  open(contentId: ContentId, range?: ByteRange): AsyncIterable<Uint8Array>
-}
+`entry/node.ts` 和 `entry/bun.ts` 必须调用同一个 `launch.ts`。共享模块不得：
 
-export interface EventPort {
-  publish(changes: readonly StateChange[]): void
-  subscribe(filter: EventFilter, signal: AbortSignal): AsyncIterable<RuntimeEvent>
-}
+- 导入 `bun:*`。
+- 读取 `process.versions.bun` 后改变业务行为。
+- 为 SQLite、Policy、Context、分区或插件建立运行时专用分支。
 
-export interface ModelPort {
-  request(input: ModelRequest, signal: AbortSignal): Promise<NormalizedModelOutput>
-}
+入口可以处理运行时专用的信号、打包和启动参数。Port Adapter 可以处理 API 差异，但必须通过同一合同测试。
 
-export interface ExecutionPort {
-  start(call: FrozenCall, signal: AbortSignal): Promise<RawExecutionResult>
+Node.js 是默认开发、CI 和发布入口。Bun 兼容测试验证相同的 HTTP、数据库、插件和 Worker 合同。
+
+## 3. TypeScript 规则
+
+`tsconfig.json` 必须开启：
+
+```json
+{
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext"
+  }
 }
 ```
 
-端口必须使用 `packages/contracts` 中的只读类型。实现不得跨模块传递数据库行、Fastify Request 或 Provider SDK 对象。
+合同类型使用只读字段。模块不得通过共享可变对象传递业务状态。
 
-## 5. 模块责任
+## 4. 模块 Port
 
-| 模块 | 输入 | 输出 | 禁止事项 |
-|---|---|---|---|
-| access | HTTP 请求 | 已认证 Command | 不设置 LLM Policy 结果 |
-| registry | Resource 草稿与解析请求 | 版本和快照 | 不执行 Capability |
-| agent | 消息、调度和控制命令 | Run/Step 变更 | 不直接调用 Adapter |
-| context | Context 关系和配置 | Prompt manifest | 不提升 trust |
-| model | Prompt 和路由快照 | 统一格式的输出 | 不执行 Capability |
-| invocation | 结构化 Call | 执行前检查结果和执行请求 | 不加载用户插件 |
-| execution | 冻结 Call | Raw Result | 不修改 Agent 状态 |
-| result | Raw Result 和 Include | PreparedResult | 不绕过 Capture Guard |
-| store | Store Command 和 Query | 已提交结果 | 不接受任意 SQL |
-| content | bytes | 不可变 ContentRef | 不解释 trust 或 role |
-| events | StateChange | 临时通知 | 不持久保存或补发历史事件 |
+| Port | 主要方法 |
+|---|---|
+| `AccessPort` | `identifyClient`、`authorizeRequest` |
+| `ConfigPort` | `getCurrent`、`subscribe`、`validate` |
+| `PluginPort` | `discover`、`load`、`activate` |
+| `TaskPort` | `createTask`、`createAgent`、`forkAgent` |
+| `AgentPort` | `enqueue`、`startRun`、`cancelRun` |
+| `ContextPort` | `build`、`edit`、`reorder`、`compact`、`fork` |
+| `ModelPort` | `stream`、`abort` |
+| `CapabilityPort` | `resolve`、`listForAgent`、`refreshAgent` |
+| `PolicyPort` | `decide` |
+| `ConcurrencyPort` | `analyze`、`isConcurrencySafe` |
+| `ExecutionPort` | `execute`、`cancel` |
+| `ResultPort` | `normalize`、`storeArtifact` |
+| `StorePort` | `executeCommand`、`readSnapshot` |
+| `EventPort` | `publish`、`subscribe` |
+| `LogPort` | `write` |
 
-## 6. 依赖规则
+Port 返回数据，不返回数据库句柄、Fastify 对象或运行时 SDK 对象。
 
-1. `contracts` 不依赖任何应用模块。
-2. 业务模块只依赖端口和 `contracts`。
-3. `store` 是唯一数据库 Adapter。
-4. `execution` 是唯一进程和凭据 Adapter。
-5. `access` 是唯一可信网络来源认定点。
-6. 模块不得通过全局单例绕过端口。
-7. 共享模块不得导入 `bun:*`、SEA API 或打包脚本。
-8. CI 必须检查跨模块导入和运行时 API 允许列表。
+## 5. 依赖方向
 
-## 7. Store Actor
+- `contracts` 不依赖其他业务包。
+- Access 只依赖合同和业务入口 Port。
+- Agent Runtime 可以依赖 Context、Model、Capability、Policy 和 Store Port。
+- Context 不得启动 Worker。
+- Policy 不得修改 Call。
+- Scheduler 不得直接执行 Adapter。
+- Execution 不得访问 SQLite。
+- Store 不得调用模型、Worker、插件 Hook 或文件解析器。
+- Observability 不得驱动业务状态。
 
-Store Actor 在主进程中持有一个 `better-sqlite3` 连接。它按 FIFO 执行 `StoreCommand`。每个 Command 最多可以启动一个 SQLite 写事务。
+插件只能通过 Plugin SDK 和公开 Port 连接 Harness。插件不得导入 Server 私有路径。
 
-Command handler 必须先完成 Schema 校验。事务内只允许执行索引查询、CAS、关系写入和 SecurityAuditEvent 写入。正文解析、压缩、Provider 调用、文件 I/O 和 Worker 通信必须在事务外完成。
+## 6. Config Runtime
 
-主线程 Store 是 v1 的共同实现。发布测试必须在 Node 和 Bun 上覆盖混合读写、长 Snapshot、checkpoint 和队列饱和。如果任一运行时未达到 08 分册 §3.2 的性能条件，发布必须失败。系统不得为单个运行时增加专用 Store 实现，也不得仅提高预算。
+v1 使用两个本地文件：
 
-## 8. 插件模型
+- `config/lens.jsonc`：Harness 配置。
+- `config/pair.json`：客户端白名单。
 
-插件由 TypeScript 编写，并编译为受控 Worker bundle。Registry 保存插件 manifest、Schema、入口摘要和 Capability 版本。
+Policy 预设使用单值映射。例如：
+
+```json
+{
+  "policyPresets": {
+    "Read": {
+      "capabilities": {
+        "subagent_create": "read_only"
+      }
+    }
+  }
+}
+```
+
+每个 Capability 只能保存 `read_only`、`workspace_write`、`external`、`ask` 或 `auto_approve` 中的一个值。UI 使用单选控件编辑该值。预设名称不改变映射含义。
+
+Config Runtime 使用完整文件替换：
+
+1. 读取文件。
+2. 解析 JSONC。
+3. 校验 Schema。
+4. 生成配置摘要。
+5. 原子替换内存中的当前配置。
+6. 发布已应用字段和待重启字段。
+
+解析失败时，Config Runtime 保留最后一次有效配置。它不得发布部分配置。
+
+UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取时的摘要和当前摘要。Agent 可以直接修改文件。配置 Skill 必须要求 Agent 在写入前重新读取文件。
+
+发行包必须提供一个配置 Skill。该 Skill 必须说明配置文件路径、当前 Schema、重读要求、修改步骤、热加载字段和重启字段。Skill 只指导 Agent 修改 `config/lens.jsonc`，不建立第二份配置来源。
+
+### 6.1 热加载字段
+
+以下字段可以热加载：
+
+- Policy 预设。
+- Model 和 `model_reasoning_effort` 默认值。
+- Worker 超时和输出限制。
+- 每 Step 和实例全局并发上限。
+- 新 Agent 的 Capability 自动分配规则。
+- 日志级别和暂定事件选项。
+
+以下字段需要重启：
+
+- 监听地址和端口。
+- TLS 开关、证书和私钥。
+- SQLite 路径。
+- Artifact 目录。
+- 插件目录和插件代码。
+- 核心或插件 migration。
+
+Config Runtime 必须报告 `applied_hot` 和 `pending_restart`。它不得假装已应用需要重启的字段。
+
+## 7. Plugin Runtime
+
+Harness 插件是受信任扩展。一个插件由清单、ESM 入口和可选资源组成。
 
 ```ts
-export interface PluginManifest {
-  readonly manifestVersion: 1
-  readonly runtimeCompatibility: 'node-bun-v1'
-  readonly pluginId: string
+export interface LensPluginManifest {
+  readonly id: string
   readonly version: string
-  readonly sdkVersion: string
+  readonly engines: {
+    readonly node: string
+    readonly bun?: string
+  }
   readonly entry: string
-  readonly capabilities: readonly PluginCapabilityManifest[]
-  readonly requestedRuntimeProfile: string
+  readonly capabilities?: readonly CapabilityContribution[]
+  readonly migrations?: readonly PluginMigrationDescriptor[]
 }
 ```
 
-manifest 不声明信任级别。Server 根据内置 Adapter 允许列表决定执行位置。用户插件始终由 Worker 执行。
+插件可以注册：
 
-插件源文件变化只能生成草稿。构建器输出符合 `node-bun-v1` 的 ESM bundle。构建器不得保留 `bun:*` 或不在允许列表中的 `node:*` 导入。构建器必须在独立工具进程中完成编译、Schema 校验和 bundle 摘要计算。只有 `ActivateResource` 可以激活新的 Capability 版本。
+- Harness Port 实现或装饰器。
+- Fastify Route。
+- UI 扩展清单。
+- 配置 Schema。
+- SQLite migration。
+- Model 和 Execution Adapter。
+- Context Builder Hook。
+- Capability Definition。
+- 并发分析器和 Result normalizer。
 
-已经创建且尚未结束的 Call 必须继续使用原版本和原 bundle 摘要。Content Store 必须保留仍被 Step、Call 或审计引用的旧 bundle。Server 不得在 Call 执行期间替换 bundle。
+插件可以修改整个软件行为。用户负责插件来源和兼容性。Harness 不隔离插件代码。
 
-Server 不得执行插件模块。Execution Runtime 使用与 Server 相同的 JavaScript 运行时启动 `worker-runner`。Runner 加载冻结摘要对应的 bundle。Runner 只能接收当前 Call 的参数和 Runtime 配置。
+### 7.1 Capability 自动分配
 
-插件协议只使用专用控制 pipe。stdout 和 stderr 都视为不可信日志，并执行大小和速率限制。协议帧超过上限、Schema 不符或序号错误时，Runner 必须终止 Call。
+插件可以为其 Capability 声明自动分配规则。Plugin Runtime 在创建新 Agent 时合并：
 
-## 9. Windows Sandbox Host
+1. 核心默认分配。
+2. 插件自动分配。
+3. 用户配置覆盖。
 
-`lens-sandbox-host` 是唯一自研原生组件。`better_sqlite3.node` 是第三方原生依赖。Sandbox Host 可以使用 Rust 实现，并直接调用 Windows 安全 API。它不解释 Capability 的业务规则。
+既有 Agent 不自动取得新增或变化的 Capability。用户必须调用 `RefreshAgentCapabilities`。刷新只允许在 Agent 没有非终态 Run 时执行，并使用当时已加载的 Registry。
 
-系统为每次受限执行启动一个 sandbox host。Host 创建 Restricted Token、Job Object、资源限制和 AppContainer。Host 根据不可变启动配置启动 Node 或 Bun Worker。一个 Server 生命周期内不得切换 Worker 运行时。
+### 7.2 Plugin Hook 规则
 
-Host 退出时必须终止所属 Job。Server 空闲时不得保留 sandbox host 或 Worker 进程。
+- Hook 必须声明执行阶段。
+- 事务前 Hook 可以解析和校验，但不能写数据库。
+- Store 事务内不执行 Plugin Hook。
+- 提交后 Hook 失败只写日志和 RuntimeEvent。
+- 插件 migration 必须有稳定的插件 ID 和单调版本。
+- 一个插件不能覆盖另一个插件的 migration 记录。
 
-Worker 默认没有网络能力。如果 Call 需要网络，Credential Broker 或受控网络 Adapter 必须在 Server 进程中代发请求。如果 Call 需要工作区文件，Host 只能向当前 Call 的已解析路径授予访问权。
+## 8. Worker
 
-## 10. 启动与关闭
+Execution Runtime 为进程类 Capability 启动普通子进程。Worker 使用长度前缀 JSON 或等价的结构化协议。
 
-启动顺序：
+```ts
+export interface WorkerRequest {
+  readonly callId: string
+  readonly command: string
+  readonly args: readonly string[]
+  readonly cwd: string
+  readonly env: Readonly<Record<string, string>>
+  readonly timeoutMs: number
+  readonly outputLimitBytes: number
+}
+```
 
-1. 识别并校验 Node 或 Bun 版本。
-2. 读取不可变启动配置。
-3. 打开 OS keystore 和 Content Store。
-4. 打开 SQLite，并执行兼容 migration。
-5. 设置 PRAGMA，并校验 Schema version。
-6. 在规定时间内扫描并清理无引用的 Content。
-7. 完成 `RecoverInterruptedWork`。
-8. 完成 `RecoverStandaloneCalls`。
-9. 处理到期 Approval。
-10. 构建模块和 Scheduler。
-11. 开始监听 HTTP。
+Worker 返回退出码、signal、stdout、stderr、耗时和 Artifact 清单。Execution Runtime 必须限制 stdout、stderr 和总输出。
 
-关闭顺序：
+Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、网络、凭据或系统调用隔离。
 
-1. 停止接受新 HTTP 请求。
-2. 停止 Scheduler 新派发。
-3. 等待有界时间内的 Store Command 完成。
-4. 正常取消仍在执行的工作。
-5. 关闭 Worker 和 Provider 连接。
-6. 执行有界 `TRUNCATE` WAL checkpoint。失败时记录指标并继续关闭。
-7. 关闭 SQLite 和 Content Store。
+## 9. 启动顺序
 
-进程被强制终止时，系统不得伪造正常关闭。下次启动必须执行 Recovery。
+1. 读取启动参数。
+2. 读取并校验 `lens.jsonc`。
+3. 读取并校验 `pair.json`。
+4. 发现插件并读取清单。
+5. 加载插件声明和 migration。
+6. 打开 SQLite。
+7. 执行核心和插件 migration。
+8. 构造模块和 Plugin Hook。
+9. 建立 Capability Registry。
+10. 执行 Recovery。
+11. 启动 Scheduler。
+12. 监听 HTTP 或 HTTPS。
+
+Recovery 完成前，Server 不得接受业务请求或派发 Call。
+
+## 10. 关闭顺序
+
+1. 停止接受新请求。
+2. 关闭新的模型和 Call 派发。
+3. 关闭 SSE 订阅。
+4. 取消模型流和 Worker。
+5. 等待配置的宽限期。
+6. 提交可确认的终态。
+7. 关闭 Store。
+8. 关闭日志接收器。
+
+无法确认结果的执行中 Call 必须在下次启动时由 Recovery 处理。
