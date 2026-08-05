@@ -67,14 +67,14 @@
 - Deferred Capability 加载和卸载只影响下一次 eligible `initial|reactive_compaction` ModelAttempt，当前 Attempt Schema Manifest 保持逐字不变。
 - 在 `provider_retry|fallback` 两次 preparation 之间发生 UI load 或 unload 时，新 Attempt 仍使用原 Manifest；之后下一次 eligible `initial|reactive_compaction` Attempt 才读取当前 Loaded 集合。
 - eager Capability 不能卸载，Assignment 外 Capability 不能加载。
-- Attempt Schema 按 `kind + capability_id + version` 稳定排序并保存对应摘要。
+- Attempt Schema 按 `kind + capability_id + definition_version` 稳定排序并保存对应摘要。
 - 纯 `callable_schema`、纯 `prompt_instruction` 和双 surface Definition 都保存完整 Manifest 并映射到正确 Provider 容器；instruction-only Definition 被伪造为 Tool selector 时只能形成 validation error，不能执行 Adapter。
 - 完整 Schema 或 Skill 正文超过预算时拒绝 ModelAttempt，不截断 Definition。
 - Policy 配置界面每行只能选择一个值。
 - 预设名称变化不改变其中的 Policy 映射。
 - Context Projection 和 Compaction 配置热加载只影响之后开始的 Context preparation。
 - Automatic Compaction 阈值固定为 90%，不能由配置覆盖。
-- 未配置预算时使用核心默认值：输出预留 `16000`、安全余量 `4096`、Catalog `8000`、搜索 Result `4000`、Result `12000`、`snip` `16000/8000`、`microcompact` `8000/2000`、Context Collapse `12000/2000`、Preserved Segment `32000`、Compaction summary `8000`、最小缓存前缀 `1024`。
+- 未配置预算时使用核心默认值：输出预留 `outputReserveTokens=16000`、安全余量 `safetyMarginTokens=4096`、Catalog View `catalogMaxTokens=8000`、Capability 搜索结果 `searchResultMaxTokens=4000`、Tool Result Budget `toolResultMaxTokens=12000`、`snip=16000/8000`、`microcompact=8000/2000`、Context Collapse `12000/2000`、Preserved Segment `preservedSegmentTokens=32000`、Compaction summary `summaryMaxTokens=8000`、最小缓存前缀 `minimumEligiblePrefixTokens=1024`。
 - 用户可以覆盖任一 Context 预算，未覆盖字段继续使用核心默认值。
 - 非正整数或输出预算大于触发预算时，整个新配置不生效。
 
@@ -153,7 +153,7 @@ Fork、关系修改和并发创建后必须重新检查这些属性。
 - `microcompact` 和 Context Collapse 不拆开 `tool_use + Result`。
 - 投影保留 Call outcome、错误、`outcome_unknown` 和 Artifact 引用。
 - Context Collapse 不折叠 `user`、`system`、Compaction、Tool turn、Result 或 Artifact。
-- 任一投影层失败时，下一层接收失败层之前的完整投影。
+- 任一投影层失败时，下一层接收失败层之前的完整投影，并产生 `runtime.notice/context_projection_degraded`；该诊断不形成 HTTP `LensError`，也不阻止 Provider 请求。
 - 静态 System Prompt 的 Cache 提示不改变模型输入或业务状态。
 - Context Budget Plan 覆盖 `proceed|project|compact|reject`，并验证输出预留和安全余量后的最终硬上限。
 - Budget Plan 不替代或改变 Automatic Compaction 的可靠 usage 90% admission。

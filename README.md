@@ -25,7 +25,7 @@ flowchart LR
     CLIENT["Web UI / CLI / Extension"] --> ACCESS["Access Server"]
     ACCESS --> TASK["Task / Agent Runtime"]
     TASK --> CONTEXT["Context Engine"]
-    CONTEXT --> CACHE["Budget / prompt cache adapter"]
+    CONTEXT --> CACHE["Provider Cache Adapter"]
     CACHE --> MODEL["ModelAttempt / Model Gateway"]
     MODEL --> STREAM["Tool block parser"]
     STREAM --> POLICY["Policy Engine"]
