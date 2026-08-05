@@ -10,8 +10,10 @@
 
 - 一个 Task 可以包含多个 Root Agent。每个 Agent 也可以包含多个 Subagent。
 - Root Agent 和 Subagent 使用同一个 Agent 实体和执行模型。Parent 关系只由 `parent_agent_id` 表示。
-- Context 支持追加、编辑、重排、Compaction 和 Fork。最近一次 Compaction 之前的范围在原 Session 中锁定。
-- 模型流中的完整 Tool block 会立即创建 Call。Scheduler 按资源冲突构造有序并行分区。
+- ContextOverride 先改变后续模型视图，四层临时投影再缩减输入；两者都不改写原事实。Compaction 保留近期完整 TurnGroup，最近一次 Compaction 之前的范围在原 Session 中锁定。
+- Capability 使用 Assigned、Loaded 和 Attempt Schema Manifest 三层集合；Manifest 同时容纳 Callable Schema 和 Skill instruction 等 model surface。轻量 Catalog 与 `capability_search` 支持按需加载。
+- 每次 Provider 请求使用独立 ModelAttempt。当前 Attempt 的完整 Tool block 会立即创建 Call，Scheduler 按资源冲突构造有序并行分区。
+- Prompt 使用稳定分段和 metadata-only Prefix Manifest。Provider Cache 只优化命中，不限制 Context 编辑或改变业务状态。
 - 每个 Capability 只保存一个 Policy 值。Policy 热加载不重新检查已经完成判定的 Call。
 - 每个 Call 只保存一个规范化 Result。Context 可以引用 Result 和 Artifact。
 - Server 启动时把中断的执行标记为 `INTERRUPTED`。系统不自动重试。
@@ -23,7 +25,8 @@ flowchart LR
     CLIENT["Web UI / CLI / Extension"] --> ACCESS["Access Server"]
     ACCESS --> TASK["Task / Agent Runtime"]
     TASK --> CONTEXT["Context Engine"]
-    CONTEXT --> MODEL["Model Gateway"]
+    CONTEXT --> CACHE["Budget / prompt cache adapter"]
+    CACHE --> MODEL["ModelAttempt / Model Gateway"]
     MODEL --> STREAM["Tool block parser"]
     STREAM --> POLICY["Policy Engine"]
     POLICY --> SCHEDULER["Partition Scheduler"]
@@ -55,8 +58,8 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | 单用户、单机、模块化单体 | 多用户隔离和对象级权限 |
 | loopback/LAN 上的 HTTP 或 HTTPS | 强客户端身份认证和自动证书管理 |
 | Task、多 Root Agent 和 Subagent | 多机调度和分布式事务 |
-| 可编辑 Context、Compaction 和 Fork | 旧 Prompt 的逐字重建保证 |
-| Skill、LSP、Tool、Function、MCP 和 Command | 配置变化后自动刷新既有 Agent 的 Capability |
+| 可编辑 Context、Override、分级投影、Compaction 和 Fork | 旧 Prompt 的逐字重建保证 |
+| Skill、LSP、Tool、Function、MCP、Command 和按需加载 | 配置变化后自动刷新既有 Agent 的 Assignment |
 | 可替换 Harness 行为的插件 | 插件或 Worker 的 OS 权限隔离 |
 | 有序并行 Call 和资源冲突检测 | 中断 Call 的自动重试 |
 | 单一规范化 Result、Artifact 和 Snapshot | 可回放的完整事件历史 |
@@ -67,11 +70,12 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 |---|---|
 | 语言 | TypeScript `strict`、ESM |
 | 运行时 | Node.js 优先。Bun 运行同一份业务代码 |
-| 首发平台 | Windows 11 x64 和 arm64 |
+| 首发平台 | Windows 11 x64 和 Linux x64 |
 | HTTP | Fastify、TypeBox、Ajv |
 | 状态存储 | SQLite WAL、单连接 Store Actor |
 | Worker | 普通 OS 子进程、超时、取消和输出限制 |
 | 插件 | 启动时加载，可提供或替换 Harness Port |
+| 模型输入 | ModelAttempt、稳定 Prompt 分段、可选 Provider Cache 提示 |
 | 通知 | RuntimeEvent、SSE 和结构化日志。具体合同暂定 |
 
 具体库是 v1 默认实现。替代实现必须遵守公开 Port 和 Level 2 不变量。

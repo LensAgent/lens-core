@@ -12,8 +12,8 @@
 |---|---|
 | 运行时、模块、插件、启动 | [01 技术栈与模块](harness-level3/01-stack-and-module-map.md) |
 | HTTP、设备白名单、TLS、SSE | [02 HTTP 与 Access](harness-level3/02-http-access-contracts.md) |
-| SQLite、表、索引、Artifact | [03 SQLite 与数据存储](harness-level3/03-sqlite-schema-and-content-store.md) |
-| Task、Agent、Context、Model | [04 Agent 与 Context](harness-level3/04-agent-context-model-runtime.md) |
+| SQLite、表、索引、ModelAttempt、Artifact | [03 SQLite 与数据存储](harness-level3/03-sqlite-schema-and-content-store.md) |
+| Task、Agent、Context、ModelAttempt | [04 Agent 与 Context](harness-level3/04-agent-context-model-runtime.md) |
 | Capability、Policy、分区、Worker、Result | [05 调用、执行和 Result](harness-level3/05-invocation-execution-result.md) |
 | Store Command、事务、Cancel、Recovery | [06 事务与恢复](harness-level3/06-transactions-and-recovery.md) |
 | 错误、Snapshot、事件、日志 | [07 错误与监控](harness-level3/07-errors-events-observability.md) |
@@ -22,6 +22,7 @@
 ## 1. 实现目标
 
 - 使用 TypeScript、ESM 和严格类型检查。
+- 支持 Windows 11 x64 和 Linux x64。
 - Node.js 是默认运行时。
 - Bun 运行同一份业务代码和协议。
 - Server 使用模块化单体。
@@ -39,7 +40,8 @@ flowchart LR
     CLIENT["Web / CLI / Extension"] --> ACCESS["Access Server"]
     ACCESS --> TASK["Task and Agent Runtime"]
     TASK --> CONTEXT["Context Engine"]
-    CONTEXT --> MODEL["Model Gateway"]
+    CONTEXT --> CACHE["Provider Cache Adapter"]
+    CACHE --> MODEL["Model Gateway"]
     MODEL --> CALLS["Call Coordinator"]
     CALLS --> POLICY["Policy Engine"]
     CALLS --> PARTITION["Partition Scheduler"]
@@ -109,14 +111,16 @@ test/
 1. Access Server 检查 pair 文件。
 2. Store 创建 Message 和 PendingMessage。
 3. Agent Runtime 启动或复用当前 Run。
-4. `BeginStep` 消费 PendingMessage。
-5. Context Builder 构造有效 Context。
-6. Model Gateway 启动流式请求。
+4. Agent Runtime 检查是否需要 Automatic Compaction。
+5. `BeginStep` 消费 PendingMessage。
+6. Context Builder 应用 Override，构造预算、四层 Projection、Capability Catalog/Schema Manifest 和 Prompt 段。
+7. Store 创建 `PREPARED` ModelAttempt。
+8. Attempt 以 CAS 进入 `STREAMING` 后，Model Gateway 启动流式请求。
 
 ### 4.2 流式 Call
 
-1. Model Gateway 收到完整 Tool block。
-2. Call Coordinator 解析 Definition、Schema 和目标。
+1. Model Gateway 从当前 ModelAttempt 收到完整 Tool block。
+2. Call Coordinator 从 Attempt Schema Manifest 解析 Definition、Schema 和目标。
 3. Policy Engine 使用当前 Policy 判定。
 4. Concurrency Analyzer 生成读写资源集合。
 5. Store 创建 Call 并分配有序分区。
@@ -128,7 +132,7 @@ test/
 ### 4.3 Subagent
 
 1. Agent 调用 `subagent_create`。
-2. Context Engine 执行 `full`、`compact` 或 `none` Fork。
+2. Context Engine 执行 `full`、带 Preserved Segment 的 `compact` 或 `none` Fork。
 3. Store 创建 Child Agent、Session 和 Context。
 4. Child 使用独立 Run。
 5. Parent 与 Child 通过复制后的 PendingMessage 通信。
@@ -138,13 +142,15 @@ test/
 | 动作 | 事务内 | 提交后 |
 |---|---|---|
 | 用户消息 | Message、PendingMessage、顺序号 | 调度 Agent |
+| 准备模型请求 | ModelAttempt、Schema/Prefix metadata、顺序号 | CAS 后派发 Provider |
 | 完整 Tool block | Call、Policy 结果、分区、顺序号 | 尝试派发队首分区 |
 | 开始 Call | `QUEUED -> EXECUTING` | 调用 Adapter 或 Worker |
 | 完成 Call | Result、`COMPLETED`、outcome | 推进分区 |
-| Yield | Result ContextItem、`YIELDED`、Step 状态 | 启动下一次模型请求 |
+| Yield | Assistant/Result TurnGroup、`YIELDED`、Step 状态 | 启动下一次 Context preparation |
 | Broadcast | 每个目标的 Message 和 PendingMessage | 通知目标 Agent |
-| Compaction | Compaction Message 和 ContextItem | 发布 Context 变化 |
-| Recovery | 中断或取消状态 | 开放 HTTP 和调度 |
+| Compaction | Compaction、Preserved Segment 和 Context revision | 发布 Context 变化 |
+| Reactive Compaction | Compaction、Preserved Segment、Attempt 终态和尝试标记 | 创建新 ModelAttempt |
+| Recovery | Attempt/Call 中断或取消状态、Side-Effect Ledger | 开放 HTTP 和调度 |
 
 事务内不得等待模型、Worker、网络、Compaction 或配置文件。
 
@@ -154,9 +160,9 @@ test/
 |---|---|
 | 01 | Port、依赖方向、插件阶段、Node/Bun 和启动顺序 |
 | 02 | pair 文件、标识 Header、HTTP Route、HTTPS、Snapshot 和 SSE |
-| 03 | DDL、索引、数据所有权、Message 复制和 Artifact 文件 |
-| 04 | Task、Agent、PendingMessage、Fork、Compaction 和模型流 |
-| 05 | Definition、Policy、资源冲突、分区、Worker 和 Result |
+| 03 | DDL、索引、ModelAttempt、ContextOverride、Capability 状态、Message 复制和 Artifact 文件 |
+| 04 | Task、Agent、PendingMessage、Fork、Context 编辑/Projection、Prompt Cache、Compaction 和模型流 |
+| 05 | Capability 发现/加载、Definition、Policy、资源冲突、分区、Worker 和 Result |
 | 06 | Store Command、提交顺序、Yield、Cancel 和 Recovery |
 | 07 | LensError、RuntimeEvent、日志和待定项 |
 | 08 | 合同、属性、集成、恢复和双运行时测试 |
@@ -168,14 +174,14 @@ test/
 | I1 Access 白名单 | 02、07、08 |
 | I2-I3 Agent 树 | 03、04、06、08 |
 | I4 Message 复制 | 03、04、06、08 |
-| I5 Context 与 Compaction | 03、04、06、08 |
-| I6 Capability 手动刷新 | 01、04、05、08 |
-| I7 Tool block | 04、05、06、08 |
+| I5 Context、Override、Projection 与 Compaction | 03、04、06、08 |
+| I6 Capability Assignment、加载与 Manifest | 01、03、04、05、06、08 |
+| I7 ModelAttempt 与 Tool block | 03、04、05、06、08 |
 | I8 Policy 热加载 | 01、05、06、08 |
 | I9 有序分区 | 03、05、06、08 |
-| I10 Result 与单 Run | 03、04、05、08 |
-| I11 状态与事件 | 02、03、07、08 |
-| I12 Recovery | 06、07、08 |
+| I10 Result、Side-Effect Ledger 与单 Run | 03、04、05、06、08 |
+| I11 状态、事件、Projection Decision 与 Cache | 01、02、03、04、07、08 |
+| I12 Attempt fencing 与 Recovery | 03、04、06、07、08 |
 
 ## 8. 暂定设计
 
