@@ -22,7 +22,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Lens Harness**：协调 Task、Agent、Context、Model、Capability、Result、持久化和恢复的系统。
 
-**Lens 实例**：一套本地配置、数据和运行进程。一个实例只服务一个用户。
+**Lens 实例**：一套本地配置、数据和运行进程。一个实例只服务一个用户。v1 不提供进程级单实例互斥。
 
 **客户端**：访问 Access Server 的 Web UI、CLI 或 Extension。客户端通过 Snapshot 读取已提交状态。
 
@@ -47,6 +47,16 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 ## 配置与插件
 
 **Harness 配置**：`config/lens.jsonc`。UI 和配置 Skill 都修改该文件。
+
+**`active_config_digest`**：当前进程实际使用的 effective config 摘要。它包含已经应用的新 hot 值和仍在使用的旧 restart-only 值。待重启值不进入该摘要。Runtime Snapshot、SSE、ModelAttempt 和缓存键中的 `config_digest` 都指该摘要。`file_digest` 覆盖磁盘原文。无效候选文件只改变 `file_digest` 和校验诊断。
+
+**Provider**：通过 AI SDK Provider 包连接模型服务的配置实例。核心适配器包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。插件可以增加其他 Provider Adapter。
+
+**Model Reference**：模型的稳定引用，格式为 `provider/model`。第一个 `/` 分隔 Provider ID 与 Provider 内模型 ID。不同 Provider 可以使用相同模型名称。
+
+**Model Role**：Harness 为特定用途选择的 Model Reference。`default` 用于 Agent，`compactor` 用于 Compaction，`auto-review` 用于 `auto_approve` Policy 的模型复核。
+
+**Tokenizer Port**：为未来外部 tokenizer 程序保留的 Port。v1 定义接口和配置占位，但不启动外部 tokenizer。没有可靠 tokenizer 时，Runtime 必须把本地 token 预算标记为未验证。
 
 **热加载**：Config Runtime 在完整文件通过 Schema 校验后原子替换当前配置。新 Policy 只影响尚未完成判定的 Call。
 
@@ -82,13 +92,17 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **AgentSession**：每个 Agent 唯一的 Session。它保存 PendingMessage 顺序、Context 顺序和 Context revision。当前非终态 Run 通过 Session 上的唯一性查询取得。
 
-**Run**：Agent 的一次连续执行。每个 AgentSession 最多有一个非终态 Run。
+**Run**：Agent 的一次连续执行。每个 AgentSession 最多有一个非终态 Run。Run 累计本次执行已经消费的目标 Message，并保存两个 Step pending 标记。
 
 **Step**：Run 中的一次逻辑模型轮次及其 Call。Provider retry、fallback 或 Reactive Compaction retry 分别创建独立 ModelAttempt。
 
-**ModelAttempt**：Step 中一次不可变输入快照对应的 Provider 请求尝试。它保存输入 revision、预算、Schema 和 Prefix 摘要；已经派发后不受 Context 编辑影响。
+**ModelAttempt**：一次不可变模型输入对应的 Provider 请求尝试。`kind=agent` 绑定 Step，`kind=compaction` 绑定 Compaction operation，`kind=auto_review` 绑定待复核 Call。每次 Provider 请求创建独立 ModelAttempt。
 
-**PendingMessage**：下一次 `BeginStep` 按 FIFO 消费的消息。所有入队路径都会创建或复用目标 Agent 的 `READY` Run。
+**PendingMessage**：下一次 `BeginStep` 按 FIFO 消费的消息。所有入队路径都会复用目标 Agent 的唯一非终态 Run；只有不存在非终态 Run 时才创建 `READY` Run。入队不得改变既有 Run 的状态。普通 Run 终结时，如果仍有尚未消费的 PendingMessage，Store 在同一事务中创建只承接这些消息的新 `READY` Run；它不恢复旧 Run。`COMPACTION_FAILED` 例外，必须等待显式 retry。
+
+**`initial_step_pending`**：新 Subagent 需要从初始或复制 Context 开始首个 Step 时的持久化 Run 标记。
+
+**`tool_continuation_pending`**：Tool Result 已经 Yield，但还没有通过下一次模型请求发送时的持久化 Run 标记。该标记可以在没有 PendingMessage 时触发 `BeginStep`。
 
 ## Subagent Tool
 
@@ -134,7 +148,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Compaction**：把较旧 Context 前缀总结为普通 `kind=compaction` ContextItem 的持久化操作。它没有独立状态机或当前指针。
 
-**Preserved Segment**：完整 Compaction 后复制到新 Compaction boundary 之后的近期完整 Context 片段。它不得拆开 TurnGroup。
+**Preserved Segment**：完整 Compaction 后复制到新 Compaction boundary 之后的近期完整 Context 片段。它不得拆开 TurnGroup。Tokenizer 可用时使用 token 软预算。Tokenizer 不可用时使用确定性 UTF-8 byte 软预算。
 
 **`compact_before(pivot)`**：在未锁定完整 TurnGroup 起点前执行手动 Compaction，并把 pivot 到最新项作为 Preserved Segment。v1 不提供 `compact_from`。
 
@@ -162,6 +176,10 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Policy**：每个 Capability 保存的单值。可选值为 `read_only`、`workspace_write`、`external`、`ask` 或 `auto_approve`。
 
+**Auto Review**：`auto_approve` Policy 使用 `auto-review` Model Role 发起的模型复核。Call 和 `kind=auto_review` ModelAttempt 先持久化。模型明确批准后，Call 进入 `QUEUED`。拒绝、无效输出、超时或 Provider 失败时，Call 进入 `WAITING_USER`。
+
+**CurrentGoalView**：Auto Review 从当前 Step 固定的 Run 目标 Message 快照构造的本地确定性视图。Tool continuation Step 继承该 Run 已消费的目标 Message。该视图使用 byte 预算和来源摘要，不调用模型。Review retry/fallback 复用同一输入。
+
 **Effect scope**：调用的实际影响范围。顺序为 `read_only < workspace_write < external < full`。无法可靠判断时使用 `full`。
 
 **Call**：一次持久化的 Capability 调用。Call 必须先提交，再派发 Adapter。
@@ -186,6 +204,8 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Instance Claim Coordinator**：在一个临界区中检查并保留 ActiveExecutionLease，再执行 `StartCallExecution` CAS。强制终结的 Call 在底层执行结束前仍保留 Lease。释放 Lease 时，Coordinator 唤醒 Partition Scheduler 和 Direct Call Coordinator。
 
+**Tool ordinal**：Provider Adapter 按 LLM 返回的 Tool choice 逻辑顺序分配的稳定序号。`tool_start`、`tool_delta` 和 `tool_end` 必须携带同一个 ordinal。
+
 **Yield**：模型流关闭且全部 Call 完成后，Store 按 `call_ordinal` 把 Result 加入 Context，并把 Call 设为 `YIELDED`。
 
 ## 状态
@@ -195,7 +215,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 | Run | `READY`、`RUNNING`、`WAITING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
 | Step | `MODEL_STREAMING`、`WAITING_CALLS`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
 | ModelAttempt | `PREPARED`、`STREAMING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
-| Call | `WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED`、`YIELDED` |
+| Call | `WAITING_REVIEW`、`WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED`、`YIELDED` |
 
 **Call outcome**：与 Call state 分离的执行结果。值为 `success`、`failed`、`cancelled` 或 `interrupted`。
 
@@ -209,13 +229,21 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Worker**：进程类 Capability 使用的普通 OS 子进程。它支持固定工作目录、超时、取消和输出限制。Harness 不承诺 OS 隔离。
 
-**Snapshot**：客户端在 SQLite 只读事务中读取的已提交状态。
+**Runtime Snapshot**：客户端在 SQLite 只读事务中读取的有界运行状态。它包含未归档 Task、当前运行对象、PendingMessage、attention 和关联 revision。终态历史通过分页 Route 读取。
 
-**RuntimeEvent**：内存中的临时通知。它不持久化，也不补发。事件合同仍是暂定设计。
+**`state_revision`**：每次客户端可见 SQLite 业务提交递增的实例级 revision。Runtime Snapshot、`entity.changed`、`attention.required`、`subscription.ready` 和 SSE 心跳都携带该值。Projection Decision 和其他性能缓存写入不递增该值。
+
+**`metadata_revision`**：Config、pair 文件、Plugin Runtime 或相关诊断每次发生客户端可见变化时递增的进程级 revision。Runtime Snapshot、`subscription.ready` 和 SSE 心跳携带该值。Server 重启后由新的 `instance_epoch` 隔离。
+
+**Task Archive**：停止 Task 新执行并把 Task 排除出默认 Runtime Snapshot 的逻辑状态。归档不删除历史。
+
+**Controlled Purge**：对已归档 Task 执行的显式物理清理。Store 必须先验证无运行对象和跨 Task 引用，再删除数据库对象。Artifact 文件在事务提交后清理。
+
+**RuntimeEvent**：内存中的临时通知。它不持久化，也不补发。客户端先建立 SSE 并缓冲事件，收到 `subscription.ready` 后读取 Runtime Snapshot。每个 SQLite 业务事务最多产生一个列出全部变更引用的 `entity.changed`。客户端使用 `state_revision` 检测遗漏并重新读取 Snapshot。
 
 **结构化日志**：记录组件、对象 ID、状态、耗时、配置摘要、错误码和输出大小的诊断记录。日志不是业务事实。
 
-**Recovery**：Server 启动时终结中断对象的过程。`PREPARED` 或 `STREAMING` ModelAttempt 进入 `INTERRUPTED`；执行中的 Call 形成 `COMPLETED + outcome=interrupted` Result。相关 Step 和 Run 进入 `INTERRUPTED`。系统不自动重试。
+**Recovery**：Server 启动时终结中断对象的过程。`PREPARED` 或 `STREAMING` ModelAttempt 进入 `INTERRUPTED`；执行中的 Call 形成 `COMPLETED + outcome=interrupted` Result。中断的 Agent Step 及其所属 Run 进入 `INTERRUPTED`，其尚未执行的 Call 形成取消 Result。没有中断 Step 的 `READY` Run 保持不变。中断的 Automatic Compaction 使关联 Run 进入 `FAILED + COMPACTION_FAILED`。系统不恢复 Agent 工作流，也不自动重试。
 
 ## 核心关系
 
@@ -225,9 +253,11 @@ Agent 0..1 parent -- N direct child Agent
 Agent 1 -- 1 AgentSession
 AgentSession 1 -- N Run
 Run 1 -- N Step
-Step 1 -- N ModelAttempt
+Step 1 -- N kind=agent ModelAttempt
+Compaction operation 1 -- N kind=compaction ModelAttempt
+LLM-owned Call 1 -- N kind=auto_review ModelAttempt
 Step 1 -- N LLM-owned Call
-ModelAttempt 1 -- N LLM-owned Call
+kind=agent ModelAttempt 1 -- N LLM-owned Call
 Call 1 -- 0..1 Result
 AgentSession 1 -- N ContextItem
 AgentSession 1 -- N PendingMessage
@@ -242,5 +272,5 @@ AgentSession 1 -- N PendingMessage
 - 使用 `ModelAttempt` 表示一次 Provider 请求，不要把 retry 或 fallback 写成覆盖原 Step 输入。
 - 使用 `Agent Assigned Capabilities`、`Loaded Capabilities` 和 `Attempt Schema Manifest` 区分分配、加载和实际发送。
 - 使用 `Result`，不要使用 `Raw Result` 或 `PreparedResult`。
-- 使用 `Policy`，不要引入独立 `Review` 或 `Approval mode`。
+- 使用 `Policy` 和 `Auto Review`。不要引入独立 Review 实体、Route、状态机或 `Approval mode`。
 - 使用 `RuntimeEvent` 表示临时通知。不要把它描述为状态或可回放历史。

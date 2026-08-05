@@ -6,7 +6,7 @@
 
 ## 1. 网络绑定
 
-`lens.jsonc` 使用以下结构：
+`config/lens.jsonc` 使用以下结构：
 
 ```json
 {
@@ -51,13 +51,25 @@ X-Lens-Browser-Fingerprint: <client supplied value>
 
 浏览器负责生成稳定指纹。Server 把指纹当作不透明字符串。具体指纹算法属于客户端合同，不属于强身份认证。
 
+`X-Lens-Hardware-Id` 和 `X-Lens-Browser-Fingerprint` 的 UTF-8 长度上限均为 1024 byte。超过上限时返回 `CLIENT_ID_INVALID`。MAC Header 只接受规范格式可归一化为 6 个 octet 的值。
+
 ### 2.3 `client_id`
 
 Access Server 使用规范化标识计算：
 
 ```text
-client_id = sha256(client_kind + "\n" + canonical_identifier_fields)
+native_payload =
+  "lens-client-id-v1\nkind=native\nmac=" + canonical_mac
+  + "\nhardware_id_b64=" + base64url(utf8(trim_ascii_ows(hardware_id)))
+
+browser_payload =
+  "lens-client-id-v1\nkind=browser\nbrowser_fingerprint_b64="
+  + base64url(utf8(trim_ascii_ows(browser_fingerprint)))
+
+client_id = "sha256:" + lowercase_hex(sha256(payload))
 ```
+
+`canonical_mac` 使用小写十六进制和冒号分隔的 6 个 octet。`trim_ascii_ows` 只删除两端的 SP 和 HTAB。Server 不执行 Unicode normalization，也不改变标识内部字符。标识必须是有效 Unicode scalar sequence，且不能包含 CR、LF、NUL 或其他 ASCII control。空标识无效。
 
 `client_id` 是稳定索引，不是 secret。日志可以记录 `client_id`，但默认不记录 MAC、硬件 ID 或完整浏览器指纹。
 
@@ -85,6 +97,8 @@ client_id = sha256(client_kind + "\n" + canonical_identifier_fields)
 
 原生记录必须包含 `mac` 和 `hardware_id`。浏览器记录必须包含 `browser_fingerprint`。其他标识字段必须为 `null`。
 
+核心 pair 文件上限为 1 MiB 和 4096 条记录。达到任一上限时，Server 不再追加未知记录，并返回 `503 PAIR_FILE_CAPACITY`。用户必须删除不需要的未验证记录后重试。`label` 的 UTF-8 长度上限为 256 byte。
+
 ### 3.1 未知客户端
 
 1. Access Server 计算 `client_id`。
@@ -104,6 +118,8 @@ pair 文件不提供跨进程锁或 compare-and-swap。最后一次重读之后�
 用户手动把 `isVerified` 改为 `true`。pair 文件监听器完整解析文件。解析成功后，它原子替换当前白名单。
 
 解析失败时，Access Server 继续使用最后一次有效白名单，并发送 `runtime.notice`。它不得部分应用文件。
+
+热加载使已连接 SSE 客户端变为未验证时，Access Server 必须立即关闭该客户端的全部订阅。后续 HTTP 请求仍按当前 pair 文件重新检查。
 
 ### 3.3 每次请求检查
 
@@ -126,6 +142,10 @@ Fastify 按以下顺序处理请求：
 9. 规范化错误。
 10. 写结构化日志。
 
+该顺序适用于 `/api/v1/*`。`GET /health/live` 和 `GET /health/ready` 是无白名单探针。它们只分配 `correlation_id`、校验空 Params/Query/Body、读取 HealthPort 并规范化响应。它们不解析客户端标识，不检查 pair 白名单，也不创建 `TrustedIngress`。Health 响应只能返回 02A 定义的状态摘要和稳定错误码，不得返回客户端标识、Secret、路径或原始异常。
+
+01 分册定义的 health-only 模式位于上述业务处理链之前。该模式只把两个 Health Route 交给 HealthPort；所有其他请求直接返回当前 `/health/ready` 的 `503 ErrorEnvelope`，不解析客户端标识、不执行业务 Route Schema，也不创建 `TrustedIngress`。Recovery 成功且 Scheduler 启动后，Server 才原子切换到完整处理链。初始配置、TLS 初始化或端口绑定失败发生在 listener 可用前，进程退出，不能静默建立备用 HTTP listener。
+
 ```ts
 export interface TrustedIngress {
   readonly source: 'user'
@@ -138,6 +158,8 @@ export interface TrustedIngress {
 ```
 
 业务 Route 只接收 Server 创建的 `TrustedIngress`。请求正文不得提交 `source`、`role`、`authority` 或 `client_id`。
+
+核心 Web UI 必须与 API 同源。核心 Access Server 不发送 `Access-Control-Allow-Origin`，也不为跨源请求提供 `OPTIONS` 预检。需要跨源浏览器访问时，受信任插件必须替换 AccessPort，并声明自己的 CORS 和 Access 合同。
 
 ## 5. 通用 HTTP 格式
 
@@ -164,142 +186,100 @@ export interface TrustedIngress {
 }
 ```
 
-修改请求使用 `expected_revision`。发生冲突时，Server 返回 `409 REVISION_CONFLICT`。客户端必须读取新 Snapshot。
+更新或删除已有可变对象的请求使用 `expected_revision`。发生冲突时，Server 返回 `409 REVISION_CONFLICT`。带 Idempotency-Key 的创建入口不使用对象 revision。客户端必须重新读取发生冲突的对象或集合 Route。只有 Runtime 视图、`state_revision` 或关联对象集合失配时才重新读取 Snapshot。
 
-Direct Call 必须携带 `Idempotency-Key`。该 Header 只防止请求重放造成重复副作用。它不是登录 Token。
+Direct Call 和用户 Message 入队必须携带 `Idempotency-Key`。02A 定义 Header 字符集、长度、重复 Header 和请求摘要规则。该 Header 只防止响应丢失后的请求重放。它不是登录 Token。
 
 ## 6. Route
 
-### 6.1 Health
+核心 Route 的请求、响应、分页、状态码和稳定错误码见 [02A HTTP Route Schema](./02a-http-route-schemas.md)。本册只定义传输和 Access 规则。02A 是本册的规范性组成部分。
 
-| Method | Route | 白名单 | 说明 |
-|---|---|---|---|
-| GET | `/health/live` | 否 | 进程可以响应 |
-| GET | `/health/ready` | 是 | migration 和 Recovery 已完成 |
+| 领域 | 入口 |
+|---|---|
+| Health | `/health/live`、`/health/ready` |
+| Runtime 状态 | `/api/v1/snapshot`、`/api/v1/events` |
+| 配置和插件 | `/api/v1/config`、`/api/v1/plugins`、`/api/v1/capabilities` |
+| Task 和 Agent | `/api/v1/tasks/*`、`/api/v1/agents/*`、`/api/v1/messages/*`、`/api/v1/pending-messages/*` |
+| Context | `/api/v1/agents/:agent_id/context/*`、`/api/v1/context/*`、`/api/v1/context-overrides/*` |
+| Call 和历史 | `/api/v1/calls/*`、`/api/v1/model-attempts/*`、`/api/v1/results/*`、`/api/v1/artifacts/*` |
 
-### 6.2 Snapshot 与事件
+插件代码和需要重启的字段不能通过 Route 热激活。配置响应必须返回 `pending_restart`。
 
-| Method | Route | 说明 |
-|---|---|---|
-| GET | `/api/v1/snapshot` | 读取完整实例 Snapshot |
-| GET | `/api/v1/events` | 打开 SSE RuntimeEvent 流 |
+## 7. Runtime Snapshot
 
-### 6.3 配置和插件
+`GET /api/v1/snapshot` 必须在一个 SQLite 只读事务中读取 `state_revision` 和运行状态。它还在 metadata lock 内读取进程级 `metadata_revision`。Snapshot 只包含未归档 Task、Agent 摘要、Session revision 和高水位、PendingMessage、非终态 Run、当前 Step、关联 ModelAttempt、Partition、Call、attention 和 Capability 摘要。
 
-| Method | Route | 说明 |
-|---|---|---|
-| GET | `/api/v1/config` | 读取当前配置和摘要 |
-| PUT | `/api/v1/config` | 写入 `lens.jsonc` |
-| POST | `/api/v1/config/validate` | 只校验候选配置 |
-| GET | `/api/v1/plugins` | 读取插件和兼容状态 |
-| GET | `/api/v1/capabilities` | 读取当前 Registry |
+Access Server 必须先按 Config、pair、Plugin Runtime 的固定顺序取得只读 metadata lock，再开始 SQLite 只读事务。Snapshot 在这些锁内读取三个 digest、Access 合同和非 SQLite attention。SQLite 事务结束后，Server 释放 metadata lock。Config、pair 和 Plugin 热加载必须等待该短读取，因此一个 Snapshot 内的 runtime metadata 与摘要一致。
 
-插件代码和需要重启的字段不能通过 Route 热激活。响应必须返回 `pending_restart`。
+Runtime Snapshot 不返回全部终态历史，也不内联大正文。客户端通过 02A 定义的分页 Route 读取历史，通过对象 Route 读取 Message、Result 和 Artifact 正文。
 
-### 6.4 Task 与 Agent
+`subagent_list` 必须按 `task_id + parent_agent_id` 查询生成。数据库不得保存该列表。
 
-| Method | Route | 说明 |
-|---|---|---|
-| POST | `/api/v1/tasks` | 创建 Task |
-| GET | `/api/v1/tasks/:task_id` | 读取 Task 和 Agent 树 |
-| POST | `/api/v1/tasks/:task_id/agents` | 创建 Root Agent |
-| GET | `/api/v1/agents/:agent_id` | 读取 Agent Snapshot |
-| POST | `/api/v1/agents/:agent_id/messages` | 创建 Message 和 PendingMessage |
-| GET | `/api/v1/messages/:message_id` | 读取 Message 正文和结构化 part |
-| POST | `/api/v1/agents/:agent_id/cancel` | 取消当前 Run |
-| GET | `/api/v1/agents/:agent_id/capabilities` | 读取 Assignment、Catalog 和 Loaded 状态 |
-| POST | `/api/v1/agents/:agent_id/capabilities/refresh` | 手动刷新 Assignment |
-| POST | `/api/v1/agents/:agent_id/capabilities/load` | 加载 Assigned deferred Capability，下个 Attempt 生效 |
-| POST | `/api/v1/agents/:agent_id/capabilities/unload` | 卸载 deferred Capability，下个 Attempt 生效 |
-
-### 6.5 Context
-
-| Method | Route | 说明 |
-|---|---|---|
-| GET | `/api/v1/agents/:agent_id/context` | 读取 ContextItem |
-| PATCH | `/api/v1/context/:context_item_id` | 编辑普通 Message；结构化事实不能直接改写 |
-| POST | `/api/v1/context-overrides` | 用 TurnGroup 与稳定 selector 创建模型可见 ContextOverride |
-| PUT | `/api/v1/context-overrides/:context_override_id` | 替换 Override 正文或模式，不改变 selector |
-| DELETE | `/api/v1/context-overrides/:context_override_id` | 删除 ContextOverride |
-| POST | `/api/v1/agents/:agent_id/context/visibility` | 原子修改完整 TurnGroup 可见性 |
-| POST | `/api/v1/agents/:agent_id/context/reorder` | 按完整 TurnGroup 重排未锁定范围 |
-| POST | `/api/v1/agents/:agent_id/context/projection/reset` | 重置 Projection Decision |
-| POST | `/api/v1/agents/:agent_id/context/preview` | 只读预览下一次 provider-neutral Context Build |
-| POST | `/api/v1/agents/:agent_id/context/compact` | 自动选点或执行 `compact_before(pivot)` |
-| POST | `/api/v1/agents/:agent_id/context/fork` | 从完整 TurnGroup 末项创建新 Agent |
-
-### 6.6 Call 与 Result
-
-| Method | Route | 说明 |
-|---|---|---|
-| POST | `/api/v1/calls` | 创建 Direct Call |
-| GET | `/api/v1/calls/:call_id` | 读取 Call |
-| GET | `/api/v1/model-attempts/:attempt_id` | 读取 Attempt metadata、预算、Schema 和 Prefix 摘要 |
-| POST | `/api/v1/calls/:call_id/approve` | 批准 `WAITING_USER` Call |
-| POST | `/api/v1/calls/:call_id/reject` | 拒绝 `WAITING_USER` Call |
-| POST | `/api/v1/calls/:call_id/cancel` | 取消 Call |
-| GET | `/api/v1/results/:result_id` | 读取规范化 Result |
-| POST | `/api/v1/results/:result_id/include` | 在目标 Agent 中追加 Result 引用 |
-| GET | `/api/v1/artifacts/:artifact_id` | 下载 Artifact |
-
-Include 只创建 ContextItem。它不得复制 Result 或 Artifact 文件。
-
-## 7. Snapshot
-
-Snapshot Query 必须在一个 SQLite 只读事务中执行。
-
-```ts
-export interface SnapshotEnvelope {
-  readonly instanceEpoch: string
-  readonly snapshotRevision: string
-  readonly generatedAt: string
-  readonly tasks: readonly TaskSnapshot[]
-  readonly agents: readonly AgentSnapshot[]
-  readonly agentSessions: readonly AgentSessionSnapshot[]
-  readonly runs: readonly RunSnapshot[]
-  readonly steps: readonly StepSnapshot[]
-  readonly modelAttempts: readonly ModelAttemptSnapshot[]
-  readonly attemptCapabilitySchemas: readonly AttemptCapabilitySchemaSnapshot[]
-  readonly partitions: readonly PartitionSnapshot[]
-  readonly calls: readonly CallSnapshot[]
-  readonly messages: readonly MessageSnapshot[]
-  readonly pendingMessages: readonly PendingMessageSnapshot[]
-  readonly contextItems: readonly ContextItemSnapshot[]
-  readonly turnGroups: readonly TurnGroupSnapshot[]
-  readonly contextOverrides: readonly ContextOverrideSnapshot[]
-  readonly attemptSideEffectLedgers: readonly AttemptSideEffectLedgerSnapshot[]
-  readonly capabilityAssignments: readonly CapabilityAssignmentSnapshot[]
-  readonly loadedCapabilities: readonly LoadedCapabilitySnapshot[]
-  readonly results: readonly ResultSnapshot[]
-  readonly artifacts: readonly ArtifactSnapshot[]
-  readonly attention: readonly AttentionItem[]
-}
-```
-
-`AgentSnapshot.subagent_list` 通过 `task_id + parent_agent_id` 查询生成。数据库不保存该列表。
-
-Call Snapshot 必须返回 `attempt_id`、`state`、`outcome`、`partition_ordinal`、`call_ordinal` 和 `outcome_unknown`。ModelAttempt Snapshot 必须返回状态、ordinal、reason、Context revision、预算/Schema/Prefix 摘要、内容开始标记、可靠 usage 和缓存诊断，不内联完整 Prompt。
-
-`ContextOverrideSnapshot` 必须返回 `turn_group_id`、`target_kind`、`target_key`、mode、来源摘要和 revision。`AttemptSideEffectLedgerSnapshot` 必须返回 `attempt_id`、`step_id`、`message_id`、`turn_group_id`、`context_item_id` 和 `termination_kind`。
-
-Snapshot 必须列出全部业务对象的 ID、关联键、顺序和状态。可变对象还必须包含 revision。PendingMessage Snapshot 必须包含 `session_id`、`message_id` 和 `pending_seq`。Message、Result 和 Artifact 正文通过对象 Route 按需读取。Snapshot 不需要内联大正文。
+Snapshot 达到配置的实体上限时，Server 返回 `413 SNAPSHOT_TOO_LARGE`。响应必须按对象类型返回计数和归档建议。Server 不得截断 Snapshot，也不得返回缺少关联对象的局部状态。
 
 ## 8. SSE
 
-`GET /api/v1/events` 使用 `text/event-stream`。每个 RuntimeEvent 包含当前 `instance_epoch` 和进程内 `sequence`。
+`GET /api/v1/events` 成功时返回 `200`、`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache` 和 `X-Accel-Buffering: no`。响应不得设置 `Content-Length`，也不得压缩。`Last-Event-ID` 只用于诊断，不触发回放。
 
-Server 不补发断线事件。客户端连接或重连后必须先读取 Snapshot。
+每个事件使用 UTF-8 和 LF 序列化为一个完整 frame：
 
-事件订阅缓冲区满时，Server 尝试发送：
+```text
+id: <instance_epoch>:<subscription_id>:<sequence>
+event: <kind>
+data: <single-line compact RuntimeEvent JSON>
 
-```json
-{
-  "kind": "runtime.notice",
-  "code": "snapshot_required"
-}
 ```
 
-随后 Server 关闭订阅。该格式属于暂定合同。
+`data` JSON 不包含字面换行。Server 不使用多行 `data:`，也不使用 SSE comment 作为 heartbeat。Header 尚未发送时，Access 或 Schema 失败返回普通 `ErrorEnvelope`。Header 已发送后发生的不可恢复错误只能尝试发送 `runtime.notice/snapshot_required`，然后关闭连接。无法发送 notice 时直接关闭。客户端把没有完整空行终止的尾部 frame 丢弃。
+
+浏览器客户端必须使用带 `X-Lens-Client-Kind` 和 `X-Lens-Browser-Fingerprint` Header 的 `fetch()` 打开流，并自行解析 SSE frame。标准 `EventSource` 不能设置这些 Header，因此不属于核心浏览器合同。
+
+每个 SSE `data` 是 07 分册定义的 RuntimeEvent JSON。每个事件携带 `instance_epoch`、`subscription_id`、该订阅内的 `sequence` 和提交时可见的十进制 `state_revision`。SSE `id` 使用 `<instance_epoch>:<subscription_id>:<sequence>`。Server 重启后生成新的 `instance_epoch`。每次连接生成新的 `subscription_id`，并把该连接的 `sequence` 从 1 重新计数。
+
+SQLite 业务事务递增 `state_revision`。Config、pair 文件和 Plugin Runtime 不递增该值。Access Runtime 在每次可见 metadata 状态变化时递增进程级 `metadata_revision`。这包括无效配置候选、未验证 pair 记录、label 和诊断变化。`config_digest` 只覆盖当前进程的 effective config。无效候选文件不改变该摘要。`pair_digest` 只覆盖按 `client_id` 排序的 `isVerified=true` 授权集合，不包含未验证记录、label 或时间。`runtime_contract_digest` 覆盖已加载插件和 Access 合同偏离项。`subscription.ready` 和心跳必须携带 `metadata_revision` 和三个摘要。客户端使用它们检测已应用运行状态变化。
+
+### 8.1 订阅握手
+
+客户端必须按以下顺序建立状态视图：
+
+1. 客户端打开 SSE，并立即开始缓冲事件。
+2. Event Bus 在 subscription admission 临界区生成 `subscription_id` 并注册订阅者。
+3. Event Bus 在同一临界区把该订阅的 sequence 1 分配给 `subscription.ready`。
+4. Event Bus 读取最近提交的 `state_revision` mirror、`metadata_revision` mirror 和三个运行摘要。
+5. Event Bus 把 `runtime.notice/subscription.ready` 作为订阅者的第一个事件。
+6. Event Bus 激活订阅者。之后写入该订阅的事件必须使用连续且更大的 `sequence`。
+7. 客户端收到 `subscription.ready` 后读取 Runtime Snapshot，同时继续缓冲该订阅的事件。
+8. 客户端验证 Snapshot 与 SSE 的 `instance_epoch` 相同。Snapshot 的两个 revision 必须分别大于或等于 ready 中的 revision。
+9. 如果 Snapshot 的 `metadata_revision` 等于 ready 中的值，三个摘要也必须相同。Snapshot 的 `metadata_revision` 更大时，以 Snapshot 的 revision 和摘要为新基线。
+10. 客户端从 sequence 2 开始检查全部缓冲事件的连续性。它丢弃 `state_revision` 小于或等于 Snapshot `state_revision` 的 `entity.changed`，并按顺序应用其余 `entity.changed`。
+11. 客户端可以幂等丢弃 `metadata_revision` 小于或等于 Snapshot 基线的 metadata notice。缓冲事件或心跳显示更大的 `metadata_revision` 时，客户端重新读取 Snapshot。
+12. `stream.delta`、`attention.required` 和其他临时事件不推进 revision。客户端按 sequence 处理这些事件，并从对象 Route 或 Snapshot 校准最终状态。
+
+Snapshot revision 小于 ready revision、相同 metadata revision 对应不同摘要、sequence 缺口或后续 `entity.changed.state_revision` 缺口都表示客户端不能证明视图完整。客户端必须重新执行握手。正常的连续 `entity.changed` 只触发引用对象读取，不触发完整握手。
+
+业务事件先进入 Event Bus publication 队列，再为每个活动订阅者封装独立 wire sequence。`subscription.ready`、`snapshot_required` 和其他单播控制事件只消耗目标订阅的 sequence。它们不得在其他订阅者的序列中制造缺口。
+
+Store 必须在业务事务提交后、发布 RuntimeEvent 前更新 Event Bus 的 `state_revision` mirror。Config、pair 和 Plugin Runtime 修改可见 metadata 时，必须持有对应 metadata write lock。它们先原子替换可见状态，再在释放锁前递增 `metadata_revision`，更新相关摘要 mirror，并把 notice publication 入队。Snapshot 和 subscription admission 使用相同锁顺序读取状态、revision 和摘要。订阅注册前提交的状态由 Snapshot 覆盖。订阅激活后提交的状态由缓冲事件或 Snapshot 覆盖。事件发布失败时，后续 revision gap、metadata revision 变化、摘要变化或心跳必须使客户端重新读取 Snapshot。
+
+`entity.changed` 是状态提交的通知，不是状态补丁。每个客户端可见业务事务最多发布一个 `entity.changed`。该事件列出本次事务修改的全部实体引用。客户端只有在读取并应用全部引用后，才能把本地已应用 revision 推进到该事件的 `state_revision`。
+
+`stream.delta`、`attention.required` 和 `runtime.notice` 不得推进客户端的已应用 revision。它们只提供临时内容或用户界面提示。
+
+### 8.2 漏失和重连
+
+Server 必须按 `sse.heartbeatIntervalMs` 发送 `runtime.notice/heartbeat`。心跳携带当前 `state_revision` 和 `metadata_revision`。以下任一条件成立时，客户端必须丢弃未确认的增量状态并重新执行完整握手：
+
+- 业务事件的 `sequence` 不连续。
+- `entity.changed.state_revision` 大于本地已应用 revision 加 1。
+- 心跳的 `state_revision` 高于本地已应用 revision，且客户端没有可完成该 revision 的 `entity.changed`。
+- 心跳的 `metadata_revision` 高于本地已应用 metadata revision。
+- Snapshot、事件或 SSE 连接的 `instance_epoch` 不一致。
+- `config_digest`、`pair_digest` 或 `runtime_contract_digest` 不一致。
+- 对象 Route 返回 revision 冲突或引用对象不存在。
+
+重新执行握手时，客户端必须清空所有历史分页缓存。客户端也可以保留归档历史页，但必须在复用前用新的 `collection_revision` 重新验证。
+
+订阅缓冲区达到配置的事件数或字节上限时，Server 尝试发送 `runtime.notice/snapshot_required`，然后关闭连接。客户端必须重新执行完整握手。若缓冲区无法容纳该 notice，Server 可以直接关闭连接。`sse.maxBufferedBytes` 统计该订阅尚未写入 socket 的完整 UTF-8 frame byte 数，包含 `id:`、`event:`、`data:`、换行和 Event Bus 添加的 wire 字段。
 
 ## 9. 明确移除的 Access 机制
 
