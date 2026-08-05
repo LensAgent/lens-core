@@ -41,11 +41,15 @@ Lens 不签发登录 Token，也不创建 Cookie Session。MAC、硬件 ID 和�
 
 ## 2. 配置、插件和 Capability
 
-`lens.jsonc` 是 Harness 配置来源。用户可以通过 UI 修改配置。Agent 可以按照配置 Skill 直接修改文件。
+`config/lens.jsonc` 是 Harness 配置来源。用户可以通过 UI 修改配置。Agent 可以按照配置 Skill 直接修改文件。
+
+Provider 通过 AI SDK npm 包接入。核心包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。模型使用 `provider/model` 引用，第一个 `/` 分隔 Provider ID。`default`、`compactor` 和 `auto-review` Model Role 都走相同 Model Gateway。
+
+v1 只保留外部 `TokenizerPort` 和配置占位，不启动 tokenizer 程序。Tokenizer 不可用时，Runtime 明确标记 token 预算未验证，并使用确定性 byte 规则选择 Preserved Segment。
 
 ```mermaid
 flowchart LR
-    FILE["lens.jsonc"] --> CONFIG["Config Runtime"]
+    FILE["config/lens.jsonc"] --> CONFIG["Config Runtime"]
     UI["UI"] --> FILE
     AGENT["Agent + Config Skill"] --> FILE
     CONFIG --> POLICY["Policy"]
@@ -67,7 +71,7 @@ Policy、模型默认值和分配规则可以热加载。监听地址、TLS、�
 
 ## 3. Task 与 Agent
 
-一个 Task 可以包含多个 Root Agent。每个 Agent 也可以包含多个 Child Agent。
+一个 Task 可以包含多个 Root Agent。每个 Agent 也可以包含多个 Subagent。
 
 ```mermaid
 flowchart TD
@@ -127,7 +131,9 @@ Context Builder 先应用 ContextOverride，再依次应用 Tool Result Budget�
 
 每次 Context Build 都生成 Context Budget Plan，为输出和安全余量预留窗口，再决定继续、投影、压缩或拒绝。该计划负责硬上限，不替代 Automatic Compaction 的 90% 触发合同。
 
-上一模型请求的可靠 usage 达到上下文窗口 90% 时，Lens 在下一次 `BeginStep` 前先生成四层投影。投影后仍达到 90% 时，Lens 才执行完整 Compaction。usage 缺失时，Lens 不猜测。
+上一模型请求的可靠 usage 达到上下文窗口 90% 时，Lens 在下一次 `BeginStep` 前判断 Automatic Compaction。Tokenizer 可用时，Lens 先生成四层投影，并只在投影后仍达到 90% 时执行完整 Compaction。Tokenizer 不可用时，Lens 根据可靠 Provider usage 直接执行完整 Compaction。usage 缺失时，Lens 不猜测。
+
+Automatic Compaction 失败时，当前 `READY` Run 进入 `FAILED + COMPACTION_FAILED`。PendingMessage、Run 目标 Message 和 Step pending 标记保持不变。用户修改 Compactor 或 Provider 配置后，显式创建新 Run 重试。系统不自动重试。
 
 Provider 可以在输出任何内容前拒绝过长 Prompt。此时 Lens 可以为该 Step 执行一次 Reactive Compaction，并创建新的 ModelAttempt 重试模型请求。Lens 不重试 Call。媒体大小错误直接终结 Step。
 
@@ -166,10 +172,15 @@ flowchart LR
     PARSE --> POLICY["Current Policy"]
     POLICY --> CLAIMS["Resource claims"]
     CLAIMS --> PARTITION["Ordered partition"]
-    PARTITION --> EXECUTE["Adapter / Worker"]
+    PARTITION -->|allowed| EXECUTE["Adapter / Worker"]
+    PARTITION -->|auto_approve| REVIEW["WAITING_REVIEW + Auto Review"]
+    PARTITION -->|ask| WAIT_USER["WAITING_USER"]
+    REVIEW -->|approve| EXECUTE
+    REVIEW -->|escalate or fail| WAIT_USER
+    WAIT_USER -->|user approves| EXECUTE
 ```
 
-Call 在完整 Tool block 到达后立即进入 Policy 和 Scheduler。它不等待整个模型响应结束。
+Provider Adapter 按 LLM Tool choice 逻辑顺序分配稳定 ordinal。较晚 block 先完成时只缓冲该 block。前序 ordinal 已提交或记为不完整后，后续完整 block 立即进入 Policy 和 Scheduler。它不等待整个模型响应结束。
 
 Provider 只有在尚未返回任何模型内容且没有 Call 时才能按配置 retry 或 fallback。收到 text、thinking 或 Tool part 后不得透明重试。失败 Attempt 已经创建 Call 时，Lens 会在这些 Call 终结后追加 Failed Attempt Side-Effect Ledger，使后续 Context 明确看到成功、失败和 `outcome_unknown` 副作用。
 
@@ -182,6 +193,8 @@ Policy 使用一个互斥值：
 - `auto_approve`
 
 无法判断 Effect Scope 时，系统使用 `full`。已经判定的 Call 不受后续 Policy 热加载影响。
+
+`auto_approve` 不直接通过 Call。Store 先创建 `WAITING_REVIEW` Call 和 Auto Review ModelAttempt。Auto Review 只有明确返回 `approve` 才把 Call 改为 `QUEUED`。其他结果进入 `WAITING_USER`。
 
 配置界面把五个 Policy 显示为互斥选项。每个 Capability 只保存一个 `policy` 值。预设名称只标识一组映射，不隐含权限。
 
@@ -204,6 +217,8 @@ Partition 按生成顺序执行。前一 Partition 全部完成后，下一 Part
 Call 使用以下状态：
 
 ```text
+WAITING_REVIEW -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
+               -> WAITING_USER -> QUEUED
 WAITING_USER -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
 ```
 
@@ -244,9 +259,13 @@ RuntimeEvent 当前包括：
 - `attention.required`
 - `runtime.notice`
 
-事件不持久化，也不补发。客户端重连后重新读取 Snapshot。事件和日志的最终合同仍待确定。
+事件不持久化，也不补发。客户端先建立 SSE 并缓冲事件。收到 `subscription.ready` 后，客户端读取有界 Runtime Snapshot，再按 `state_revision` 和对象 revision 处理增量。心跳、revision gap 或 `instance_epoch` 变化会触发重新握手。
+
+Runtime Snapshot 只包含未归档 Task 和当前运行对象。终态历史使用 keyset pagination Route。用户可以归档终态 Task，并对归档 Task 执行受控清理。清理前必须检查跨 Task Result/Artifact 引用。
 
 模型流失败时，Runtime 保留已完成 Result，终结该 Attempt 的其他 Call，并在存在 Call 时写入副作用账本。Server 重启时，Recovery 把丢失执行上下文的 ModelAttempt、Step、Run 和 Call 标为中断或取消。已经进入 `EXECUTING` 的 Call 不自动重试。副作用不明时，Call 设置 `outcome_unknown=true`。
+
+Server shutdown 先停止 ingress 和新派发，再发送取消并等待宽限期。宽限期后，Store 只提交可以确认的终态。无法确认的对象保持非终态，并由下次 Recovery 处理。Lens 不实现进程级单实例互斥。
 
 ## 完整路径
 
