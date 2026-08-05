@@ -6,6 +6,8 @@
 
 Lens 是单用户 Agent Harness。客户端通过 loopback 或 LAN 访问 Lens。Task 组织 Agent。Agent 使用可编辑 Context 调用模型，并通过 Capability 执行 Tool。
 
+v1 发布目标是 Windows 11 x64 和 Linux x64。
+
 ## 阅读指南
 
 本文回答六个问题：
@@ -59,7 +61,9 @@ Policy、模型默认值和分配规则可以热加载。监听地址、TLS、�
 
 插件可以修改 Harness 模块、Route、UI、migration 和 Capability。插件注册的 Capability 可以自动分配给新 Agent。
 
-既有 Agent 的 Tool、MCP、Function、Skill、LSP 和 Command 不自动变化。用户必须手动刷新。
+既有 Agent 的 Tool、MCP、Function、Skill、LSP 和 Command Assignment 不自动变化。用户必须在 Agent 空闲时手动刷新。
+
+每个 Agent 使用三层 Capability 集合：Assigned Capabilities 是用户允许的全集，Loaded Capabilities 是已经加载的子集，Attempt Schema Manifest 是本次模型请求真正发送的有序 Capability Definition 输入，包含各 Definition 的 Callable Schema 和/或完整 instruction surface。`capability_search` 始终可用，用轻量 Catalog 发现按需 Capability；新加载的 Definition 从下一次模型请求开始生效。Manifest 在 ModelAttempt 创建时相对于当时的 Loaded 和 Assigned 快照验证，之后保持不变。
 
 ## 3. Task 与 Agent
 
@@ -96,14 +100,14 @@ Agent 使用三个结构化 Tool：
 | 值 | 初始 Context |
 |---|---|
 | `full` | 复制 Parent 当前有效 Context |
-| `compact` | 先压缩 Parent 当前有效 Context，再复制压缩正文 |
+| `compact` | 生成分级投影，压缩较旧前缀，再复制摘要和近期完整片段 |
 | `none` | 只使用 Child 配置和初始消息 |
 
-连续的 compact 创建可以复用同一次压缩输出。每个 Child 仍保存自己的正文副本。
+连续的 compact 创建可以复用同一次压缩输出。每个 Child 仍保存自己的摘要和近期 Message 副本。Result 和 Artifact 保留引用。
 
 ## 5. Context、Compaction 与 Fork
 
-Context 支持追加、编辑、重排、Compaction 和 Fork。
+Context 支持追加、编辑、Override、重排、Compaction 和 Fork。未锁定 Message 可以直接编辑；Result、Artifact 和 Tool 事实保持原样，用户可以通过稳定 selector 对完整 TurnGroup、单个 ContextItem、Assistant part 或 Call 设置 ContextOverride，改变后续模型看到的内容。每次成功修改递增 `context_revision`，不影响已经派发的 ModelAttempt。
 
 Context Builder 从最新项向上扫描。遇到最近一个 Compaction ContextItem 时停止。没有 Compaction 时，它扫描到第一项。
 
@@ -117,11 +121,21 @@ older history
     [Message]     <- 从最新项开始向上扫描
 ```
 
-Compaction 是历史中的普通 ContextItem 和 Message 正文。Lens 不维护独立 Compaction 状态机。
+Context Builder 先应用 ContextOverride，再依次应用 Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。这四层只生成临时模型输入。它们不修改 Message、Result、Artifact、ContextItem 或 Call。用户可以重置用于稳定投影的 Projection Decision。
+
+同一 Assistant response 的 text、thinking、全部 Tool Call 和 Result 是不可拆分的 TurnGroup。完整 Compaction 只总结较旧前缀，并保留近期完整 TurnGroup。摘要作为普通 ContextItem 和 Message 正文保存。Lens 不维护独立 Compaction 状态机。用户可以在合法 TurnGroup 边界执行 `compact_before(pivot)`。
+
+每次 Context Build 都生成 Context Budget Plan，为输出和安全余量预留窗口，再决定继续、投影、压缩或拒绝。该计划负责硬上限，不替代 Automatic Compaction 的 90% 触发合同。
+
+上一模型请求的可靠 usage 达到上下文窗口 90% 时，Lens 在下一次 `BeginStep` 前先生成四层投影。投影后仍达到 90% 时，Lens 才执行完整 Compaction。usage 缺失时，Lens 不猜测。
+
+Provider 可以在输出任何内容前拒绝过长 Prompt。此时 Lens 可以为该 Step 执行一次 Reactive Compaction，并创建新的 ModelAttempt 重试模型请求。Lens 不重试 Call。媒体大小错误直接终结 Step。
 
 最近 Compaction 之前的项在当前 Agent 中不能编辑。用户可以从更早位置 Fork。Fork 创建同一 Task 中的新 Agent 和新 Session。
 
-Fork 复制 Message 和 ContextItem。Result 和 Artifact 继续引用原记录或原文件。
+Fork 复制 Message、ContextItem 和适用的 ContextOverride。Result 和 Artifact 继续引用原记录或原文件。
+
+Prompt 按稳定核心、项目/Agent 指令、Catalog、已加载 Capability、动态环境、有效 Context 和本轮输入分段并稳定序列化。Provider Cache 只为这些已构造段添加缓存提示；它不保存业务事实，也不限制用户编辑 Context。
 
 ## 6. 消息与 Step
 
@@ -131,17 +145,19 @@ Fork 复制 Message 和 ContextItem。Result 和 Artifact 继续引用原记录�
 flowchart LR
     INPUT["User or Agent Message"] --> PENDING["PendingMessage"]
     PENDING --> BEGIN["BeginStep"]
-    BEGIN --> CONTEXT["Context Build"]
-    CONTEXT --> MODEL["Model stream"]
+    BEGIN --> CONTEXT["Effective Context"]
+    CONTEXT --> PROJECTION["Override + budget + projection"]
+    PROJECTION --> ATTEMPT["ModelAttempt"]
+    ATTEMPT --> MODEL["Model stream"]
 ```
 
-`BeginStep` 只消费事务开始时已经存在的 PendingMessage。模型流开始后到达的新消息进入下一 Step。
+`BeginStep` 只消费事务开始时已经存在的 PendingMessage。模型流开始后到达的新消息进入下一 Step。Step 是逻辑轮次；retry、fallback 或 Reactive Compaction retry 各自创建新的不可变 ModelAttempt。
 
 因此，新消息不会改变已经发送的模型输入。
 
 ## 7. 实时 Tool Call
 
-Model Gateway 流式接收 Provider 输出。普通文本只发送 UI delta。完整 `tool_use` block 才能创建 Call。
+Model Gateway 流式接收 Provider 输出。所有事件绑定 `attempt_id`，旧 Attempt 的迟到事件只能进入诊断。普通文本只发送 UI delta。当前 Attempt Schema Manifest 中的完整 `tool_use` block 才能创建 Call。
 
 ```mermaid
 flowchart LR
@@ -154,6 +170,8 @@ flowchart LR
 ```
 
 Call 在完整 Tool block 到达后立即进入 Policy 和 Scheduler。它不等待整个模型响应结束。
+
+Provider 只有在尚未返回任何模型内容且没有 Call 时才能按配置 retry 或 fallback。收到 text、thinking 或 Tool part 后不得透明重试。失败 Attempt 已经创建 Call 时，Lens 会在这些 Call 终结后追加 Failed Attempt Side-Effect Ledger，使后续 Context 明确看到成功、失败和 `outcome_unknown` 副作用。
 
 Policy 使用一个互斥值：
 
@@ -228,7 +246,7 @@ RuntimeEvent 当前包括：
 
 事件不持久化，也不补发。客户端重连后重新读取 Snapshot。事件和日志的最终合同仍待确定。
 
-模型流失败时，Runtime 保留已完成 Result，并终结该 Step 的其他 Call。Server 重启时，Recovery 把丢失执行上下文的对象标为中断或取消。已经进入 `EXECUTING` 的 Call 不自动重试。副作用不明时，Call 设置 `outcome_unknown=true`。
+模型流失败时，Runtime 保留已完成 Result，终结该 Attempt 的其他 Call，并在存在 Call 时写入副作用账本。Server 重启时，Recovery 把丢失执行上下文的 ModelAttempt、Step、Run 和 Call 标为中断或取消。已经进入 `EXECUTING` 的 Call 不自动重试。副作用不明时，Call 设置 `outcome_unknown=true`。
 
 ## 完整路径
 
@@ -237,8 +255,9 @@ flowchart LR
     CLIENT["Client"] --> ACCESS["Access + pair file"]
     ACCESS --> TASK["Task / Agent"]
     TASK --> PENDING["PendingMessage"]
-    PENDING --> CONTEXT["Context Build"]
-    CONTEXT --> MODEL["Model stream"]
+    PENDING --> CONTEXT["Override + Context Build"]
+    CONTEXT --> ATTEMPT["Budget + schemas + ModelAttempt"]
+    ATTEMPT --> MODEL["Model stream"]
     MODEL --> CALL["Complete Tool block"]
     CALL --> POLICY["Policy"]
     POLICY --> PARTITION["Ordered partitions"]

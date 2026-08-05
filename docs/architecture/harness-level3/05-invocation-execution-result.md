@@ -19,10 +19,16 @@ export type CapabilityKind =
 
 export interface CapabilityDefinition {
   readonly id: string
+  readonly version: string
   readonly name: string
   readonly kind: CapabilityKind
-  readonly inputSchema: TSchema
+  readonly shortDescription: string
+  readonly searchHints: readonly string[]
+  readonly loadMode: 'eager' | 'deferred'
+  readonly modelSurfaces: readonly ('callable_schema' | 'prompt_instruction')[]
+  readonly inputSchema?: TSchema
   readonly outputSchema?: TSchema
+  readonly promptText?: string
   readonly adapterId: string
   readonly staticEffectScope?: EffectScope
   readonly effectAnalyzerId?: string
@@ -36,13 +42,42 @@ export interface CapabilityDefinition {
 
 Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 Command Call。
 
+`modelSurfaces` 必须非空且不能重复。包含 `callable_schema` 时 `inputSchema` 必须存在；包含 `prompt_instruction` 时 `promptText` 必须存在。只有 `prompt_instruction` 的 Definition 不注册为 Provider Callable。同一 Skill 可以同时提供指令和 Callable surface，但两部分使用同一个版本和 Definition digest。
+
 插件可以注册任何 Capability kind。插件也可以替换 Registry 或 Adapter Port。
 
-## 2. Agent 暴露集合
+## 2. Assignment、Catalog、Loaded 与 Attempt Manifest
 
-Model Gateway 只发送 `agent_capabilities` 中的 Definition。Call Coordinator 也只能解析该集合中的 Capability。
+Capability Registry 从 `agent_assigned_capabilities` 生成完整 Catalog。Catalog Entry 只包含 `id`、`version`、`kind`、短描述、搜索提示、加载模式、model surfaces 和 Definition digest。完整 Skill 正文、Callable Schema、MCP 描述和 Command/LSP 说明不得进入 Entry。
 
-手动刷新前，既有 Agent 保持原 Definition JSON 和摘要。Registry 中出现同名新 Definition 时，系统不得静默替换。
+Prompt 中的 Catalog View 是完整 Catalog 的稳定预算视图。它只由 Assignment、load mode 和 Definition metadata 决定，不写入当前 Loaded 标记；先列 eager Entry，再按 `kind + capability_id + version` 填入 deferred Entry。这样，加载 deferred Capability 不会使 Catalog 前缀本身变化。超过 Catalog 预算时，末尾必须包含各 kind 的省略数量和使用 `capability_search` 的机器可读提示。省略只影响目录视图，`capability_search` 仍搜索完整 Catalog。
+
+`capability_search` 是核心 eager Capability：
+
+```ts
+export interface CapabilitySearchInput {
+  readonly query: string
+  readonly kinds?: readonly CapabilityKind[]
+  readonly limit?: number
+  readonly load?: readonly string[]
+}
+```
+
+搜索只在当前 Agent Catalog 中执行，使用规范化 token、名称、kind、短描述和 search hints 做确定性排序。`limit` 的核心范围为 1-20。`load` 中的 ID 必须来自本次查询结果并仍位于 Assignment；成功后写入 Loaded 集合。Result 返回匹配 Entry、已加载 ID 和 `effective_from=next_eligible_model_attempt`。该值表示下一次 `reason=initial|reactive_compaction` preparation；`provider_retry|fallback` 继续使用固定 Manifest。搜索不得调用外部模型或把 Definition 加入当前流。
+
+`capability_search` 只查询时 Effect Scope 为 `read_only`；携带非空 `load` 时按 Harness 内部状态写入处理，核心默认 Scope 为 `workspace_write`。这两个范围都必须经过 Agent 当前 Policy。Assignment 表示可加载上限，不等于自动批准加载 Call。
+
+核心 `capability_search` Adapter 不直接访问 SQLite。它在执行阶段通过 Capability Port 计算匹配，在需要加载时提交 `LoadAgentCapabilities` Store Command，提交成功后才生成规范化 Result。模型流随后失败时不回滚已提交加载；Side-Effect Ledger 会记录该 Call，且新 Definition 仍只对下一次 eligible fresh/reactive ModelAttempt 可见。
+
+用户可以通过 UI 加载或卸载 deferred Capability。加载状态变化只影响后续 `PrepareModelAttempt(reason=initial|reactive_compaction)`，不改变已创建 Attempt；`provider_retry|fallback` 必须复用原 Manifest。eager Capability 不能卸载。加载和卸载都不能改变 Assignment，也不能绕过 Call 时的 Policy。
+
+`PrepareModelAttempt` 从事务中同一时刻的 Assigned/Loaded 集合快照选择本次输入并生成 Attempt Schema Manifest。默认选择全部 eager 和 Loaded deferred Definition；若预算无法容纳完整有效 Callable Schema 或 instruction 正文，Builder 必须返回可诊断的 `MODEL_CONTEXT_LIMIT`，不得截断 Definition 或静默换成别的 Capability。Manifest 按 `kind + capability_id + version` 稳定排序并把每项实际发送的全部 model surface 复制到 `attempt_capability_schemas`。
+
+Definition 的 `callable_schema` surface 进入 Provider Tool/Function 容器，`prompt_instruction` surface 进入稳定 Capability Prompt 段。两者都属于 Attempt Schema Manifest 和预算。Model Gateway 和 Call Coordinator 只能使用当前 Attempt Manifest 中包含 callable surface 的 Definition。
+
+Manifest 创建事务必须验证 `AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities`。创建后，Manifest 是 ModelAttempt 的不可变历史输入；卸载 deferred Capability 或刷新 Assignment 只改变后续 Attempt，不能修改历史 Manifest，也不要求历史 Manifest 继续是当前集合的子集。
+
+手动刷新前，既有 Agent 保持原 Assignment Definition JSON 和摘要。Registry 中出现同名新 Definition 时，系统不得静默替换。刷新重建 Assignment 和 Catalog，并只保留摘要仍匹配的 Loaded deferred Definition。
 
 Adapter 在执行前已经不存在时，Call 使用 `CAPABILITY_UNAVAILABLE` 失败。
 
@@ -116,7 +151,7 @@ Provider Adapter 必须明确发送 `tool_end`。Call Coordinator 不使用括�
 1. 读取 Provider Call ID。
 2. 解析 Capability selector。
 3. 解析完整参数 JSON。
-4. 读取 Agent 暴露 Definition。
+4. 从 `attempt_capability_schemas` 读取该 Attempt 实际发送的 Definition。
 5. 校验 input Schema。
 6. 解析目标。
 7. 计算 Effect Scope。
@@ -124,11 +159,11 @@ Provider Adapter 必须明确发送 `tool_end`。Call Coordinator 不使用括�
 9. 计算并发分析。
 10. 提交 `CreateStreamCall`。
 
-步骤 2-9 在事务外执行。同一 Step 的 Tool block 必须由一个顺序协调器处理，防止两个 block 取得相同 ordinal 或开放分区。
+步骤 2-9 在事务外执行。同一 ModelAttempt 的 Tool block 必须由一个顺序协调器处理，防止两个 block 取得相同 ordinal 或开放分区。
 
-selector、参数或 Schema 无效时，协调器仍创建 validation error Call。`requested_capability` 保存原 selector 或固定值 `<missing>`。无法解析 Definition 时，`capability_id` 和 Definition 摘要为 `null`。该 Call 不经过 Policy，固定以 `QUEUED` 进入 serial Partition。轮到该屏障时，系统生成失败 Result，不调用 Adapter。
+selector、参数或 Schema 无效，或者 selector 不在当前 Attempt Manifest 时，协调器仍创建 validation error Call。`requested_capability` 保存原 selector 或固定值 `<missing>`。无法解析 Definition 时，`capability_id` 和 Definition 摘要为 `null`；已 Assigned 或 Loaded 但未进入当前 Attempt 时使用 `CAPABILITY_NOT_LOADED`。该 Call 不经过 Policy，固定以 `QUEUED` 进入 serial Partition。轮到该屏障时，系统生成失败 Result，不调用 Adapter。
 
-顺序协调器把 `stream_end` 和 `stream_error` 当作屏障。它必须先完成此前所有 Tool block 的 `CreateStreamCall`，再提交 `CloseModelStream` 或 `FailModelStream`。它不等待这些 Call 执行完成。
+顺序协调器把 `stream_end` 和 `stream_error` 当作 Attempt 级屏障。它必须先完成此前所有完整 Tool block 的 `CreateStreamCall`，再提交 `CloseModelStream` 或 `FailModelStream`。不完整 block 不创建 Call。协调器不等待这些 Call 执行完成。满足 04 分册第 12.3 节条件的 Prompt 大小错误先进入 Reactive Compaction。恢复不适用或失败时，协调器才提交 `FailModelStream`。媒体大小错误直接提交 `FailModelStream`。
 
 ## 6. 并发分析
 
@@ -163,7 +198,7 @@ plugin:<plugin id>:<resource>
 global:<resource>
 ```
 
-Windows 文件键使用规范化绝对路径和不区分大小写的比较。无法确认 symlink、junction、别名或父子目录重叠时，Analyzer 返回不安全。
+Windows 文件键使用规范化绝对路径和不区分大小写的比较。Linux 文件键使用规范化绝对路径和区分大小写的比较。无法确认 symlink、Windows junction、别名或父子目录重叠时，Analyzer 返回不安全。
 
 插件可以定义自己的资源键，但必须包含插件 ID。
 
@@ -197,7 +232,7 @@ Policy 的 `auto_approve` 不改变该结果。
 
 ## 7. 在线分区
 
-Store 按 Tool block 到达顺序分配 `call_ordinal`。
+Store 按当前 ModelAttempt 的 Tool block 到达顺序分配 `call_ordinal`。
 
 ```ts
 export interface PartitionDecision {
@@ -216,7 +251,7 @@ export interface PartitionDecision {
 3. 如果 Call 不安全或冲突，Store 关闭开放分区。
 4. Store 为该 Call 创建一个 closed serial 分区。
 5. serial 分区之后的安全 Call 创建新 parallel 分区。
-6. `stream_end` 关闭最后一个开放 parallel 分区。
+6. 当前 Attempt 的 `stream_end` 关闭最后一个开放 parallel 分区。
 
 Parallel 分区到达队首后可以立即执行。只要该分区仍开放，后续兼容 Call 可以加入并立即争取并发槽。
 
@@ -332,7 +367,7 @@ WorkerSupervisor 使用普通子进程。
 - 总输出上限。
 - AbortSignal。
 
-超时后，Supervisor 先请求终止，再尽力终止进程树。
+超时后，Supervisor 先请求终止，再尽力终止进程树。Windows Adapter 可以使用 Job Object。Linux Adapter 可以使用独立进程组。两种平台都必须遵守相同的超时、取消和 Result 合同。
 
 Harness 不提供 OS Sandbox。Worker 可以使用当前用户能够访问的文件、网络和系统资源。
 
@@ -383,14 +418,14 @@ Result 和 Artifact 可以被多个 Agent ContextItem 引用。
 
 LLM-owned Result 可以乱序完成。系统不得按完成顺序写入 Context。
 
-只有以下条件都成立时，Store 执行 Yield：
+只有以下条件都成立时，Store 执行正常 Yield：
 
-- 模型流已关闭。
+- 产生这些 Call 的 ModelAttempt 已 `COMPLETED`，且 Step 模型流已关闭。
 - 所有 Partition 已关闭。
 - 所有 Call 为 `COMPLETED`。
 - Step 仍为 `WAITING_CALLS`。
 
-Store 按 `call_ordinal` 创建 Result ContextItem，并把 Call 改为 `YIELDED`。
+Store 先把 Assistant Message ContextItem 写入该 response 的 `OPEN` TurnGroup，再按 `call_ordinal` 追加 Result ContextItem，把 Call 改为 `YIELDED`，最后原子完成 TurnGroup。失败或中断 Attempt 不执行正常 Yield；04 分册定义的 Side-Effect Ledger 负责把已发生副作用带入后续 Context。
 
 ## 16. 超时、取消和迟到输出
 
