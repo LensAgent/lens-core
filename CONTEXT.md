@@ -58,7 +58,13 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Capability Definition**：Capability 的版本化名称、Schema、Adapter、Policy 范围和并发分析合同。
 
-**Agent Capability 暴露集合**：当前 Agent 可向模型提供的 Capability Definition。配置、插件或环境变化不会自动修改既有 Agent。用户只能在 Agent 空闲时刷新。
+**Agent Assigned Capabilities**：用户刷新后固定给 Agent 的 Capability Definition 全集。配置、插件或环境变化不会自动修改既有 Agent。用户只能在 Agent 空闲时刷新。
+
+**Capability Catalog**：从 Assigned Capabilities 生成的轻量、确定性目录。它只包含发现所需的名称、类型、短描述、搜索提示、加载模式和 Definition 摘要。Prompt 可以只放入预算视图；`capability_search` 始终搜索完整 Catalog。
+
+**Loaded Capabilities**：Assigned Capabilities 中已经为当前 AgentSession 按需加载的子集。加载不改变 Assignment，也不绕过 Policy。
+
+**Attempt Schema Manifest**：一次 ModelAttempt 真正发送给 Provider 的有序 Capability Definition 输入清单。每项声明 `callable_schema`、`prompt_instruction` 或两种 model surface；Callable surface 提供 Schema，Skill 等 instruction surface 提供完整指令正文。它必须在该 Attempt 创建时来自当时的 Loaded Capabilities 快照，创建后不随当前 Loaded 或 Assigned 集合变化。
 
 ## Task 与 Agent
 
@@ -74,11 +80,13 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **`subagent_list`**：Snapshot 中按 `task_id + parent_agent_id` 查询生成的直接 Child 列表。
 
-**AgentSession**：每个 Agent 唯一的 Session。它保存当前 Run、PendingMessage 顺序、Context 顺序和 Context revision。
+**AgentSession**：每个 Agent 唯一的 Session。它保存 PendingMessage 顺序、Context 顺序和 Context revision。当前非终态 Run 通过 Session 上的唯一性查询取得。
 
 **Run**：Agent 的一次连续执行。每个 AgentSession 最多有一个非终态 Run。
 
-**Step**：Run 中的一次模型流以及该模型流生成的 Call。
+**Step**：Run 中的一次逻辑模型轮次及其 Call。Provider retry、fallback 或 Reactive Compaction retry 分别创建独立 ModelAttempt。
+
+**ModelAttempt**：Step 中一次不可变输入快照对应的 Provider 请求尝试。它保存输入 revision、预算、Schema 和 Prefix 摘要；已经派发后不受 Context 编辑影响。
 
 **PendingMessage**：下一次 `BeginStep` 按 FIFO 消费的消息。所有入队路径都会创建或复用目标 Agent 的 `READY` Run。
 
@@ -88,7 +96,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **`fork_context=full`**：复制 Parent 当前有效 Context。Message 和 Compaction 创建副本。Result 和 Artifact 保留引用。
 
-**`fork_context=compact`**：先构造 Parent 当前有效 Context，再执行 Compaction。相同 Context revision、高水位、模型和配置使用 single-flight。每个 Child 保存自己的压缩正文副本。
+**`fork_context=compact`**：先为 Parent 当前有效 Context 生成 Context Projection，再总结 Preserved Segment 之前的前缀。相同 Context revision、高水位、模型和配置使用 single-flight。每个 Child 保存自己的 Preserved Segment 正文副本。存在摘要时，Child 也保存自己的 Compaction 副本。
 
 **`fork_context=none`**：不复制 Parent Context。Child 只取得系统配置和显式初始内容。`initial_prompt` 和 `initial_message` 至少有一项必须非空。
 
@@ -104,11 +112,47 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Context Build**：Context Builder 从最新项向前扫描到最近 Compaction 或第一项，再按正序构造模型输入。
 
-**Compaction**：保存为普通 `kind=compaction` ContextItem 的压缩正文。它没有独立状态机或当前指针。
+**Context Build Preview**：使用同一纯计算管线预览下一次 provider-neutral 输入、来源映射、Override、预算、Projection、Capability 和 Prompt 分段的只读操作。它不消费消息、创建 Attempt 或调用外部服务。
+
+**TurnGroup**：不能被 Context Projection、Compaction 或 Fork 拆开的模型协议单元。它包含同一 Assistant response 的 text、thinking、全部 `tool_use` part 及其 Result。
+
+**ContextOverride**：用户为不能直接改写的 TurnGroup、ContextItem、Assistant Message part 或 Call 指定的模型可见替代内容或注释。Override 归属于一个 TurnGroup，并用稳定 selector 精确定位来源；Assistant Provider-neutral part 必须有稳定 `part_id`。它不修改原 Message、Result、Artifact 或 Call，并在 Context Projection 前应用。
+
+**Context Budget Plan**：一次 Context Build 对窗口、输出预留、安全余量、Prompt 分段和各 Projection 层预算的确定性计划。它输出 `proceed|project|compact|reject` 诊断，但 Automatic Compaction 仍使用可靠 Provider usage 的 90% 触发条件。
+
+**Context Projection**：Context Builder 在 ContextOverride 之后，为一次模型请求生成的本地确定性输入视图。它可以裁剪或折叠低价值内容，但不得修改 Message、Result、Artifact 或 ContextItem，也不得调用外部服务。
+
+**Projection Decision**：对一个或多个来源内容作出的可检查投影决定。Decision 可以通过独立 best-effort 缓存写入持久化以稳定后续 Prompt；写入失败不得影响 ModelAttempt 或其他业务状态。多来源 Decision 必须使用全部依赖的聚合来源摘要和聚合 Override 摘要。只有来源、Override、tokenizer、阶段版本和配置摘要全部匹配时才能复用。用户可以重置。
+
+**Tool Result Budget**：Context Projection 的第一层。它把过大的 Result 转成带来源 ID、省略标记和 Artifact 引用的模型输入片段。完整 Result 保持不变。
+
+**`snip`**：Context Projection 的第二层。它对单个过长文本 part 做局部裁剪，并保留来源和省略范围。
+
+**`microcompact`**：Context Projection 的第三层。它按完整 TurnGroup 压缩较旧 Tool turn，同时保留 Call、outcome、错误和 Artifact 引用。
+
+**Context Collapse**：Context Projection 的第四层。它把符合条件的较旧完整片段折叠为结构化视图。该视图不持久化。
+
+**Compaction**：把较旧 Context 前缀总结为普通 `kind=compaction` ContextItem 的持久化操作。它没有独立状态机或当前指针。
+
+**Preserved Segment**：完整 Compaction 后复制到新 Compaction boundary 之后的近期完整 Context 片段。它不得拆开 TurnGroup。
+
+**`compact_before(pivot)`**：在未锁定完整 TurnGroup 起点前执行手动 Compaction，并把 pivot 到最新项作为 Preserved Segment。v1 不提供 `compact_from`。
+
+**Automatic Compaction**：上一 Provider 请求的可靠 `input_tokens + output_tokens` 达到上下文窗口 90% 后，在下一次 `BeginStep` 前按条件执行的 Compaction。
+
+**Reactive Compaction**：Provider 在输出任何 text、thinking 或 Tool part 前拒绝过长 Prompt 时，系统每 Step 最多执行一次的恢复性 Compaction。它为同一 Step 创建新的 ModelAttempt，但不得重试 Call。媒体过大错误不进入该流程。
 
 **锁定范围**：最近 Compaction 之前的 ContextItem。原 AgentSession 不能编辑或重排该范围。
 
-**Context Fork**：从指定 ContextItem 向前复制到新 AgentSession。Message 和 Compaction 映射为新副本。Result 和 Artifact 保留引用。新 Session 可以独立编辑复制内容。
+**Context Fork**：从完整 TurnGroup 末项向前复制到新 AgentSession。Message、Compaction、TurnGroup 和适用 ContextOverride 映射为新副本。Result 和 Artifact 保留引用。新 Session 可以独立编辑复制内容。
+
+**Prompt Prefix Manifest**：ModelAttempt 的 metadata-only 有序段摘要。它保存来源版本、字节数、token 数、digest 和缓存资格，不保存完整 Prompt，也不阻止 Context 编辑。
+
+**Provider Cache Adapter**：只为已构造的模型输入增加 Provider 缓存提示的 Adapter。它不得改变正文、Context、Policy、Call 或 Recovery。
+
+**Session Memory**：可选插件或 Compactor 生成的长期信息。v1 没有隐藏 Memory 事实层；持久 Memory 必须表现为可见 Message、Artifact 或 Capability 输入。
+
+**Failed Attempt Side-Effect Ledger**：ModelAttempt 或其所属 Step 在失败、取消或 Recovery 中非正常终结且已经创建 Call 时追加的可见 Message。它按 `call_ordinal` 记录 Call、Result、`outcome_unknown` 和错误，使下一次 Context Build 不会遗忘已发生的副作用。即使模型流已完成、Step 在等待 Call 时才中断，也使用该 Ledger。
 
 **Message 引用范围**：Message 只能在所属 Agent 内引用。跨 Agent 发送或 Fork 必须复制正文。
 
@@ -150,6 +194,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 |---|---|
 | Run | `READY`、`RUNNING`、`WAITING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
 | Step | `MODEL_STREAMING`、`WAITING_CALLS`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
+| ModelAttempt | `PREPARED`、`STREAMING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
 | Call | `WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED`、`YIELDED` |
 
 **Call outcome**：与 Call state 分离的执行结果。值为 `success`、`failed`、`cancelled` 或 `interrupted`。
@@ -170,7 +215,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **结构化日志**：记录组件、对象 ID、状态、耗时、配置摘要、错误码和输出大小的诊断记录。日志不是业务事实。
 
-**Recovery**：Server 启动时终结中断对象的过程。执行中的 Call 形成 `COMPLETED + outcome=interrupted` Result。相关 Step 和 Run 进入 `INTERRUPTED`。系统不自动重试。
+**Recovery**：Server 启动时终结中断对象的过程。`PREPARED` 或 `STREAMING` ModelAttempt 进入 `INTERRUPTED`；执行中的 Call 形成 `COMPLETED + outcome=interrupted` Result。相关 Step 和 Run 进入 `INTERRUPTED`。系统不自动重试。
 
 ## 核心关系
 
@@ -180,7 +225,9 @@ Agent 0..1 parent -- N direct child Agent
 Agent 1 -- 1 AgentSession
 AgentSession 1 -- N Run
 Run 1 -- N Step
+Step 1 -- N ModelAttempt
 Step 1 -- N LLM-owned Call
+ModelAttempt 1 -- N LLM-owned Call
 Call 1 -- 0..1 Result
 AgentSession 1 -- N ContextItem
 AgentSession 1 -- N PendingMessage
@@ -192,6 +239,8 @@ AgentSession 1 -- N PendingMessage
 - 使用 `AgentSession` 指代 Agent 的唯一 Session。Access 不存在登录 Session。
 - 使用 `Root Agent` 和 `Subagent` 描述关系，不要把它们写成两种实体。
 - 使用 `ContextItem`，不要使用旧术语 `ContextEntry`。
+- 使用 `ModelAttempt` 表示一次 Provider 请求，不要把 retry 或 fallback 写成覆盖原 Step 输入。
+- 使用 `Agent Assigned Capabilities`、`Loaded Capabilities` 和 `Attempt Schema Manifest` 区分分配、加载和实际发送。
 - 使用 `Result`，不要使用 `Raw Result` 或 `PreparedResult`。
 - 使用 `Policy`，不要引入独立 `Review` 或 `Approval mode`。
 - 使用 `RuntimeEvent` 表示临时通知。不要把它描述为状态或可回放历史。

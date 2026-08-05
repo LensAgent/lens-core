@@ -45,7 +45,9 @@ export interface LensError {
 | `CONFIG_RESTART_REQUIRED` | 202 | 变化已保存，但需要重启 |
 | `PLUGIN_LOAD_FAILED` | 503 | 插件无法加载 |
 | `PLUGIN_RUNTIME_UNSUPPORTED` | 422 | 插件不支持当前运行时 |
-| `CAPABILITY_UNAVAILABLE` | 422 | Agent 暴露的 Capability 已无法解析 |
+| `CAPABILITY_UNAVAILABLE` | 422 | 已绑定的 Capability Definition 或 Adapter 无法解析 |
+| `CAPABILITY_NOT_ASSIGNED` | 422 | 加载请求不在 Agent Assignment 中 |
+| `CAPABILITY_NOT_LOADED` | 422 | Call selector 不在当前 Attempt Schema Manifest 中 |
 
 ### 2.3 Task、Agent 与 Context
 
@@ -59,6 +61,9 @@ export interface LensError {
 | `REVISION_CONFLICT` | 409 | 对象 revision 已变化 |
 | `CONTEXT_LOCKED` | 409 | 目标位于最近 Compaction 之前 |
 | `CONTEXT_ORDER_INVALID` | 422 | 重排列表不完整或包含重复项 |
+| `CONTEXT_GROUP_INVALID` | 422 | 操作拆分、引用或遇到不完整 TurnGroup |
+| `CONTEXT_OVERRIDE_CONFLICT` | 409 | Override 的来源摘要已经变化 |
+| `CONTEXT_OVERRIDE_OVERLAP` | 409 | 新 Override 与同一 TurnGroup 中的既有来源覆盖范围相交 |
 | `FORK_SOURCE_CHANGED` | 409 | Fork 构建期间源 Context 已变化 |
 | `SUBAGENT_TARGET_INVALID` | 422 | 消息目标不满足同 Task Subagent 规则 |
 | `SUBAGENT_INPUT_REQUIRED` | 422 | `fork_context=none` 缺少非空初始内容 |
@@ -81,7 +86,11 @@ export interface LensError {
 | Code | HTTP | 含义 |
 |---|---:|---|
 | `MODEL_STREAM_FAILED` | 502 | Provider 流失败 |
+| `MODEL_ATTEMPT_CONFLICT` | 409 | ModelAttempt 已终态、不是当前 Attempt 或 revision 已变化 |
+| `MODEL_CONTEXT_LIMIT` | 413 | 模型输入超过 Provider 上下文限制 |
+| `MODEL_MEDIA_TOO_LARGE` | 413 | 模型输入中的媒体超过 Provider 限制 |
 | `MODEL_TOOL_BLOCK_INVALID` | 422 | Tool block 不完整或无效 |
+| `COMPACTION_FAILED` | 502 | 完整 Compaction 请求或提交失败 |
 | `WORKER_START_FAILED` | 503 | 子进程不能启动 |
 | `WORKER_TIMEOUT` | 504 | Call 超时 |
 | `WORKER_CANCELLED` | 409 | Call 已取消 |
@@ -114,11 +123,18 @@ export interface SnapshotEnvelope {
   readonly agentSessions: readonly AgentSessionSnapshot[]
   readonly runs: readonly RunSnapshot[]
   readonly steps: readonly StepSnapshot[]
+  readonly modelAttempts: readonly ModelAttemptSnapshot[]
+  readonly attemptCapabilitySchemas: readonly AttemptCapabilitySchemaSnapshot[]
   readonly partitions: readonly PartitionSnapshot[]
   readonly calls: readonly CallSnapshot[]
   readonly messages: readonly MessageSnapshot[]
   readonly pendingMessages: readonly PendingMessageSnapshot[]
   readonly contextItems: readonly ContextItemSnapshot[]
+  readonly turnGroups: readonly TurnGroupSnapshot[]
+  readonly contextOverrides: readonly ContextOverrideSnapshot[]
+  readonly attemptSideEffectLedgers: readonly AttemptSideEffectLedgerSnapshot[]
+  readonly capabilityAssignments: readonly CapabilityAssignmentSnapshot[]
+  readonly loadedCapabilities: readonly LoadedCapabilitySnapshot[]
   readonly results: readonly ResultSnapshot[]
   readonly artifacts: readonly ArtifactSnapshot[]
   readonly attention: readonly AttentionItem[]
@@ -127,11 +143,16 @@ export interface SnapshotEnvelope {
 
 Store 在一个 SQLite 只读事务中生成 Snapshot。`snapshotRevision` 只标识本次读取结果。写入仍使用各可变对象的 `revision`。Snapshot 列出状态发现所需的全部对象 ID、关联键和顺序，但不内联大正文。
 
+`AttemptSideEffectLedgerSnapshot` 返回 `attemptId`、`stepId`、`messageId`、`turnGroupId`、`contextItemId` 和 `terminationKind`。客户端由此可以把异常终结、可见 Ledger Message 和 Context 位置稳定关联。
+
+`StepSnapshot` 必须包含 `reactiveCompactionAttempted`、逻辑轮次状态和当前 Attempt 关联。Provider usage 属于 `ModelAttemptSnapshot`。ModelAttempt Snapshot 还必须包含 Attempt ordinal、reason、Context revision、高水位、预算摘要、Schema/Prefix digest、内容开始标记、缓存 usage、状态和错误码；三个 Provider token usage 字段必须同时有值或同时为空。
+
 `CallSnapshot` 至少包含：
 
 ```ts
 export interface CallSnapshot {
   readonly callId: string
+  readonly attemptId: string | null
   readonly state: 'WAITING_USER' | 'QUEUED' | 'EXECUTING' | 'COMPLETED' | 'YIELDED'
   readonly outcome: 'success' | 'failed' | 'cancelled' | 'interrupted' | null
   readonly callOrdinal: number | null
@@ -173,8 +194,9 @@ export interface RuntimeEventBase {
 export interface StreamDeltaEvent extends RuntimeEventBase {
   readonly kind: 'stream.delta'
   readonly stepId: string
+  readonly attemptId: string
   readonly streamSequence: number
-  readonly deltaType: 'text' | 'tool' | 'progress'
+  readonly deltaType: 'text' | 'thinking' | 'tool' | 'progress'
   readonly text?: string
   readonly providerCallId?: string
 }
@@ -187,7 +209,7 @@ export interface StreamDeltaEvent extends RuntimeEventBase {
 ```ts
 export interface EntityChangedEvent extends RuntimeEventBase {
   readonly kind: 'entity.changed'
-  readonly entityType: 'task' | 'agent' | 'run' | 'step' | 'call' | 'context' | 'result'
+  readonly entityType: 'task' | 'agent' | 'run' | 'step' | 'model_attempt' | 'call' | 'context' | 'result' | 'capability'
   readonly entityId: string
   readonly revision: number | null
 }
@@ -220,6 +242,8 @@ export interface RuntimeNoticeEvent extends RuntimeEventBase {
 }
 ```
 
+Context Projection 层降级使用 `runtime.notice`，固定诊断 code 为 `context_projection_degraded`。该 code 不是 `LensError`，没有 HTTP status，也不得使 Context Build 或 Provider 请求失败。Automatic Compaction 跳过、完整 Compaction 提交和 Reactive Compaction 结果也可以使用 `runtime.notice`。事件只携带对象 ID、计数、触发原因和诊断 code。它不得携带被裁剪正文或 Compaction 摘要。
+
 ## 5. Event Bus 与 SSE
 
 Event Bus 在进程内为事件分配单调 sequence。Server 重启时生成新的 `instanceEpoch`，并从 1 开始计数。
@@ -235,7 +259,7 @@ RuntimeEvent 的发布失败不得回滚业务状态。
 当前基线使用结构化日志。日志分为：
 
 - `operation`：HTTP、模型、Call、Worker 和 Store 操作。
-- `audit`：配置修改、插件加载、用户批准、Context 编辑和 Capability 刷新。
+- `audit`：配置修改、插件加载、用户批准、Context 编辑/Override/重排、Projection 重置和 Capability 刷新/加载。
 - `diagnostic`：内部错误、性能和调试信息。
 
 `audit` 是日志类别。它不是 SQLite 事务记录。日志失败不得回滚业务状态。
@@ -253,16 +277,44 @@ export interface LogFields {
   readonly agentId?: string
   readonly runId?: string
   readonly stepId?: string
+  readonly attemptId?: string
   readonly callId?: string
   readonly state?: string
   readonly outcome?: string
   readonly durationMs?: number
   readonly errorCode?: string
   readonly configDigest?: string
+  readonly contextRevision?: number
+  readonly contextHighWater?: number
+  readonly contextWindowTokens?: number
+  readonly outputReserveTokens?: number
+  readonly safetyMarginTokens?: number
+  readonly contextBudgetDecision?: 'proceed' | 'project' | 'compact' | 'reject'
+  readonly capabilityCatalogDigest?: string
+  readonly schemaManifestDigest?: string
+  readonly schemaCount?: number
+  readonly promptPrefixDigest?: string
+  readonly promptSegmentTokenCounts?: string
+  readonly providerCacheStatus?: 'disabled' | 'unsupported' | 'miss' | 'write' | 'hit' | 'unknown'
+  readonly providerCacheReadTokens?: number
+  readonly providerCacheWriteTokens?: number
   readonly inputBytes?: number
   readonly outputBytes?: number
+  readonly providerInputTokens?: number
+  readonly providerOutputTokens?: number
+  readonly providerContextWindowTokens?: number
+  readonly projectedInputTokens?: number
+  readonly projectionStagesApplied?: string
+  readonly projectionTokensRemoved?: number
+  readonly compactionTrigger?: 'manual' | 'automatic' | 'reactive' | 'fork'
+  readonly preservedItemCount?: number
+  readonly reactiveCompactionAttempted?: boolean
 }
 ```
+
+Context Projection 和 Compaction 日志必须区分“层未启用”“低于阈值”“执行成功”“降级继续”和“请求失败”。usage 缺失时不得记录推测值。省略范围只记录长度和来源 ID，不记录正文。
+
+每个 ModelAttempt 至少记录 preparation、CAS 派发、首个内容、正常结束或失败。日志必须包含 Attempt ordinal/reason、Context revision、高水位、预算决定、Schema/Prefix digest、各段 token 数、Provider usage、缓存 usage 和错误码。迟到事件记录原 `attempt_id`、sequence、当前 Attempt ID 和丢弃原因。日志不得用缓存命中推断业务成功。
 
 日志可以引用同一 Agent 中的 Message ID。日志不得通过共享 Message 引用连接多个 Agent。
 
@@ -295,6 +347,14 @@ export interface LogFields {
 - HTTP 延迟和错误。
 - Store 队列深度和事务耗时。
 - Model stream 耗时。
+- Provider input、output 和 context window token。
+- Context Projection 各层的执行数、失败数和 token 减少量。
+- Context Budget 的 `proceed|project|compact|reject` 数量和预留不足次数。
+- Capability Catalog、Loaded 集合和 Attempt Schema token 数。
+- Provider Prompt Cache 的命中、写入、未命中和节省 token；未提供可靠 usage 时记为 unknown。
+- ModelAttempt retry、fallback、Reactive retry、迟到事件和 fencing 拒绝。
+- Automatic Compaction 的触发、投影后跳过、成功和失败。
+- Reactive Compaction 的尝试、成功、第二次大小错误和失败。
 - Partition 等待和并发数。
 - Worker 耗时、超时和取消。
 - Result 大小。

@@ -25,7 +25,7 @@ Lens 是在单台设备上为一个用户运行的可编辑 Agent 执行系统�
 - 一个 Lens 实例只服务一个用户。
 - 客户端可以通过 loopback 或 LAN 访问实例。
 - loopback 和 LAN 都可以使用 HTTP 或 HTTPS。是否启用 TLS 由用户配置。
-- v1 发布目标是 Windows 11 x64 和 arm64。
+- v1 发布目标是 Windows 11 x64 和 Linux x64。
 - Node.js 是优先运行时。Bun 必须运行同一份业务代码。
 - Task、Agent、Context 编辑、Compaction、Capability、并行 Call、插件和恢复属于 v1。
 - 多用户隔离、多机调度、分布式事务和执行中 Call 的自动重试不属于 v1。
@@ -50,9 +50,9 @@ Lens 不承诺抵抗可以伪造客户端标识、修改本机文件、控制本
 - Cookie Session、随机登录 Token、Pairing Token、CSRF 和 Origin 认证流程。
 - Review LLM、Review Route、动态安全复核和 Approval 到期。
 - Raw Result、PreparedResult 和 Content Store 三层结果处理。
-- Windows Restricted Token、AppContainer 或强文件和网络隔离承诺。
+- Windows Restricted Token、AppContainer、Linux namespaces、seccomp、cgroups 或强文件和网络隔离承诺。
 - 与业务事务绑定的 SecurityAuditEvent。
-- 自动更新既有 Agent 的 Capability 暴露集合。
+- 自动更新既有 Agent 的 Capability Assignment。
 - 独立 Compaction 聚合、锁表或当前 Compaction 指针。
 
 ## 2. 模块职责
@@ -63,10 +63,11 @@ Lens 不承诺抵抗可以伪造客户端标识、修改本机文件、控制本
 | Config Runtime | 读取、校验、热加载配置，标记需要重启的变化 |
 | Plugin Runtime | 在启动时加载 Harness 插件及其模块、路由、UI 扩展和 Capability |
 | Task Runtime | 管理 Task、Agent 关系和 Agent 生命周期 |
-| Agent Runtime | 管理 PendingMessage、Run、Step、调度和 Subagent Tool |
-| Context Engine | 追加、编辑、重排、Fork、Context Build 和 Compaction |
-| Model Gateway | 统一模型流、Tool block 解析和 Provider 差异 |
-| Capability Registry | 注册 Skill、LSP、Tool、Function、MCP 和 Command |
+| Agent Runtime | 管理 PendingMessage、Run、Step、ModelAttempt、调度和 Subagent Tool |
+| Context Engine | 追加、编辑、Override、重排、Fork、Context Build、Projection 和 Compaction |
+| Model Gateway | 统一模型流、Attempt 隔离、Tool block 解析和 Provider 差异 |
+| Provider Cache Adapter | 为已构造 Prompt 增加 Provider 缓存提示，不改变业务输入 |
+| Capability Registry | 注册 Skill、LSP、Tool、Function、MCP 和 Command，并生成 Catalog |
 | Policy Engine | 解析 Capability 范围并应用当前 Policy |
 | Execution Runtime | Adapter、普通子进程、超时、取消和输出限制 |
 | Result Pipeline | 规范化一次 Result，并管理 Artifact 引用 |
@@ -86,7 +87,8 @@ Agent 0..1 parent -- N direct child Agent
 Agent 1 -- 1 AgentSession
 AgentSession 1 -- N Run
 Run 1 -- N Step
-Step 1 -- N Call
+Step 1 -- N ModelAttempt
+ModelAttempt 1 -- N LLM-owned Call
 Call 1 -- 0..1 Result
 AgentSession 1 -- N ContextItem
 AgentSession 1 -- N PendingMessage
@@ -107,13 +109,14 @@ Root Agent 和 Subagent 使用相同的 Agent、Session、Run、Step 和 Call �
 |---|---|
 | Run | `READY`、`RUNNING`、`WAITING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
 | Step | `MODEL_STREAMING`、`WAITING_CALLS`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
+| ModelAttempt | `PREPARED`、`STREAMING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
 | Call | `WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED`、`YIELDED` |
 
 Call 使用独立的 `outcome=null|success|failed|cancelled|interrupted` 保存执行结果。`COMPLETED` 表示执行已经结束且 Result 已保存，不表示执行一定成功。`YIELDED` 表示该 Result 已按原始顺序加入 Context，并可在下一次模型请求中使用。
 
 自动通过的 Call 从 `QUEUED` 开始。需要用户决定的 Call 先进入 `WAITING_USER`。批准后，Call 进入 `QUEUED`。拒绝后，Call 形成 `COMPLETED + outcome=cancelled + error_code=user_rejected`。如果 Step 可以 Yield，该 Call 再按顺序进入 `YIELDED`。系统不使用 `PENDING_REVIEW`、`DENIED` 或 `EXPIRED`。
 
-每个 AgentSession 同时最多有一个非终态 Run。一个 Step 可以有多个并行 Call。
+Step 是逻辑模型轮次。Provider retry、fallback 和 Reactive Compaction retry 必须分别创建新的 ModelAttempt；系统不得用新请求覆盖旧 Attempt。每个 AgentSession 同时最多有一个非终态 Run。一个 Step 可以有多个并行 Call。
 
 ## 4. Access
 
@@ -156,7 +159,7 @@ MAC、硬件 ID 和浏览器指纹均由客户端声明。该流程是设备白�
 - Access Server 不使用 Cookie、随机 Token、CSRF Token 或 Origin 作为身份依据。
 - 修改请求不得提交 `source`、`role` 或其他 Runtime 保留字段。
 
-## 5. 配置、插件和 Capability 暴露
+## 5. 配置、插件和 Capability 输入
 
 ### 5.1 配置文件
 
@@ -189,13 +192,27 @@ Policy、模型参数、限额和 Capability 分配规则可以热加载。监�
 
 插件替换核心 Port 后，必须声明替换后的合同是否兼容对应核心不变量。声明不兼容时，Snapshot 和 Health 必须显示偏离项。用户负责接受该插件改变的行为。
 
-### 5.3 Agent 的 Capability 暴露
+### 5.3 Agent 的 Capability Assignment 与加载
 
-新 Agent 根据当前配置、已加载插件和自动分配规则取得 Capability 暴露集合。
+Capability 输入分为三层：
 
-配置、插件或环境变化后，既有 Agent 的 Tool、MCP、Function、Skill、LSP 和 Command 暴露集合不得自动变化。用户必须显式执行 Capability 刷新。刷新只允许在 Agent 没有非终态 Run 时执行。刷新后的下一 Step 使用新集合。
+1. **Agent Assigned Capabilities**：用户刷新后固定给 Agent 的 Definition 全集。
+2. **Loaded Capabilities**：Assigned Capabilities 中已为 AgentSession 加载的子集。
+3. **Attempt Schema Manifest**：一次 ModelAttempt 实际发送给 Provider 的有序 Capability Definition 输入清单。每项明确包含 `callable_schema`、`prompt_instruction` 或两种 model surface。
 
-如果 Agent 暴露的 Capability 已经无法从 Registry 解析，新 Call 必须以 `CAPABILITY_UNAVAILABLE` 失败。系统不得静默替换为同名的其他实现。
+创建 ModelAttempt 时，三层必须相对于同一时刻的集合快照满足：
+
+```text
+AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities
+```
+
+新 Agent 根据当前配置、已加载插件和自动分配规则取得 Assigned Capabilities。Capability Registry 必须从该集合生成轻量、确定性的 Capability Catalog。Catalog 只包含发现所需的名称、类型、短描述、搜索提示、加载模式和 Definition 摘要；完整 Skill 正文、Tool/MCP/Function Schema、LSP 说明和 Command 说明只在加载后进入候选输入。
+
+`capability_search` 是核心 eager Capability，始终进入 Attempt Schema Manifest。它只能搜索当前 Agent 的 Catalog。搜索或加载不得发现、注入或调用 Assignment 之外的 Definition。Deferred Capability 被选中并成功加载后，只能从下一次 eligible `initial|reactive_compaction` ModelAttempt 开始进入 Manifest；`provider_retry|fallback` 必须继续使用原 Attempt 的固定 Manifest。系统不得在正在流式执行的 Attempt 中改变输入。
+
+Attempt Schema Manifest 必须按 `kind + capability_id + definition_version` 稳定排序，并保存每项实际发送的全部 model surface。ModelAttempt 创建后，其 Manifest 是独立历史快照，不再要求是当前 Loaded 或 Assigned 集合的子集，也不得因配置、插件、加载状态或 Registry 变化而改变。Definition 在执行时已经无法解析的 Call 必须以 `CAPABILITY_UNAVAILABLE` 失败，系统不得静默替换为同名实现。
+
+配置、插件或环境变化后，既有 Agent 的 Assigned Capabilities 不得自动变化。用户必须显式执行 Capability 刷新。刷新只允许在 Agent 没有非终态 Run 时执行，并重建 Catalog；刷新不会自动加载全部 deferred Capability。Capability 加载只改变 Assigned 集合内的 Loaded 子集，不等同于刷新，也不绕过 Policy。
 
 ## 6. Policy
 
@@ -253,7 +270,7 @@ Policy Engine 在完整 Tool block 形成 Call 时读取当前有效 Policy，�
 - `initial_prompt|null`
 - `initial_message|null`
 
-`task_id` 和 `parent_agent_id` 从调用 Agent 推导。Child 默认继承 Parent 当前的模型、Policy 预设和 Capability 暴露集合，再应用显式的模型与推理强度覆盖。
+`task_id` 和 `parent_agent_id` 从调用 Agent 推导。Child 默认复制 Parent 当前的模型、Policy 预设、Assigned Capabilities 和 Loaded Capabilities，再应用显式的模型与推理强度覆盖。Child 必须生成自己的 Catalog 和后续 Attempt Schema Manifest，不共享 Parent 的可变加载记录。
 
 `initial_prompt` 直接进入 Child 初始 Context。`initial_message` 进入 Child PendingMessage。Child 创建事务必须同时创建一个 `READY` Run。缺失的可选字段不得生成空 Message。
 
@@ -275,11 +292,13 @@ Context Engine 先构造 Parent 当前有效 Context。有效范围从最近一�
 Child 真正创建前，Context Engine 必须：
 
 1. 构造 Parent 当前有效 Context。
-2. 对该 Context 执行一次 Compaction。
-3. 使用压缩后的 Context 正文创建 Child 的初始 Message。
-4. 再创建 Child Agent、Session 和初始 Context。
+2. 按 8.3 节生成 Context Projection。
+3. 从末尾选择不拆分 Tool turn 的 Preserved Segment。
+4. Preserved Segment 之前存在前缀时，执行一次 Compaction。
+5. 使用可选 Compaction 和 Preserved Segment 创建 Child 的初始 Context。
+6. 再创建 Child Agent、Session 和初始 Run。
 
-连续创建多个 `fork_context=compact` Child 时，如果 Parent 的有效 Context、Compaction 配置和模型均未变化，系统必须复用同一次 Compaction 输出。该复用可以使用进程内缓存。缓存丢失后允许重新压缩。每个 Child 仍保存自己的正文副本。
+连续创建多个 `fork_context=compact` Child 时，如果 Parent 的有效 Context、Override、投影输入摘要、Provider tokenizer、Context Projection、Preserved Segment、Compaction 配置和模型均未变化，系统必须复用同一次 Compaction 输出。该复用可以使用进程内缓存。缓存丢失后允许重新压缩。存在摘要时，每个 Child 保存自己的 Compaction 副本。每个 Child 都保存自己的 Message 副本。
 
 `fork_context=compact` 不要求把这次临时压缩写入 Parent Context。
 
@@ -305,14 +324,22 @@ Context 必须支持：
 
 - 追加 Message、Result、Artifact 和 Compaction。
 - 编辑未锁定的 Message。
+- 为未锁定的完整 TurnGroup、ContextItem、Assistant Message part、Call 或其他不可直接改写的事实增加、修改或删除 ContextOverride。
 - 修改未锁定 ContextItem 的可见性。Compaction ContextItem 不能隐藏。
-- 重排未锁定的 ContextItem。
+- 按完整 TurnGroup 重排未锁定的 ContextItem。
 - 从指定 ContextItem Fork 新 Session。
 - 手动或自动执行 Compaction。
+- 在完整 TurnGroup 边界执行 `compact_before(pivot)`。
 
 Message 可以在所属 Agent 内被 ContextItem、运行记录和日志元数据引用。Message 不得跨 Agent 共享。
 
-### 8.2 Context Build
+ContextOverride 归属于一个 TurnGroup，并使用 `turn_group|context_item|message_part|call` 稳定 selector 定位来源。Assistant Message 的 Provider-neutral 每个 part 必须有稳定 `part_id`；Call 使用 Harness `call_id`。`call` selector 覆盖对应 `tool_use` part、Result 和该 Tool turn 的 Artifact 引用；`message_part` 只覆盖所选 part。Store 必须验证 selector 确实属于该 TurnGroup。同一来源原子最多被一个 Override 覆盖；新 Override 与既有 Override 的覆盖范围相交时必须返回冲突，不得依赖隐含优先级。
+
+ContextOverride 只改变后续 ModelAttempt 看到的投影视图，不得改写原 Result、Artifact、Call、Message 或审计记录。直接编辑、Override、可见性和重排每次成功提交都必须递增 AgentSession 的 `context_revision`。已经创建的 ModelAttempt 绑定创建时的 revision，不受后续编辑影响。
+
+同一 Assistant response 的 text、thinking、全部 `tool_use` part 及其对应 Result 形成一个 TurnGroup。Context Projection、Compaction、Fork、可见性和重排不得拆分 TurnGroup。尚未取得 Result 的开放 Tool turn 不能成为手动编辑、重排、Compaction 或 Fork 的边界。
+
+### 8.2 有效 Context
 
 Context Builder 从最新 ContextItem 向上扫描：
 
@@ -321,17 +348,86 @@ Context Builder 从最新 ContextItem 向上扫描：
 3. 收集起点到最新项之间的可见 ContextItem。
 4. Compaction ContextItem 必须可见，并作为范围内第一项进入模型输入。
 5. 反转扫描结果，得到本次有效 Context。
-6. 加入当前 Agent 暴露的 Capability Definition 和模型配置。
+6. 应用与来源摘要匹配的 ContextOverride，再进入 Context Projection。
 
 新 PendingMessage 只在下一次 `BeginStep` 中进入 Context。它不得改变已经发送给模型的输入。
 
-### 8.3 Compaction
+### 8.3 分级 Context Projection
 
-Compaction 输出作为 `kind=compaction` 的 ContextItem 和 Message 正文保存在历史中。系统不建立独立 Compaction 聚合、当前 Compaction 指针或锁表。
+Context Builder 必须先生成 Context Budget Plan，再按以下顺序生成本次模型输入：
+
+1. Tool Result Budget 先替换超过模型输入预算的 Result 正文。
+2. `snip` 再裁剪单个过长文本 part 中的低价值范围。
+3. `microcompact` 再按 Call 关系压缩较旧的完整 Tool turn。
+4. Context Collapse 再折叠符合条件的较旧完整片段。
+5. Context Builder 加入稳定 System Prompt、动态系统内容、Capability Catalog、Attempt Schema Manifest 中的 Definition 和模型配置。
+6. Provider Adapter 映射最终输入格式。
+7. Context Builder 使用对应 Provider 和模型的 tokenizer 计算最终输入 token，并执行硬上限校验。
+
+Context Budget Plan 必须至少计算上下文窗口、期望输出预留、安全余量、稳定 Prompt、动态 Prompt、Catalog、Schema Manifest、有效 Context 和四个投影层的 token 预算，并给出 `proceed|project|compact|reject` 诊断。`compact` 表示四层投影后仍需完整 Compaction，`reject` 表示固定 Prompt、Schema 或预留本身不能容纳。它不得替代 8.5 节的 Automatic Compaction 90% admission；未满足 Automatic admission 时，`compact` 只能返回可操作诊断，等待用户手动 Compaction 或 Provider 的 Reactive Compaction。窗口和 tokenizer 可靠时，最终输入必须满足 `input_tokens <= context_window_tokens - output_reserve_tokens - safety_margin_tokens`；无法取得可靠窗口或 tokenizer 时不得假装预算精确。
+
+前四步生成 Context Projection。后三步组装最终模型输入。四个轻量层只修改本次 Context Projection。它们不得修改或新建 Message、Result、Artifact、ContextItem 或 Call。每个替换片段必须保留来源对象 ID、替换原因、省略范围和可用的 Artifact 引用。
+
+四个轻量层必须是本地确定性转换。它们不得调用模型、网络、Worker、Plugin Hook 或其他外部服务。相同的阶段输入、Provider tokenizer 和配置必须产生相同投影。Context Collapse 不得折叠 `user`、`system`、Compaction、Tool turn、Result 或 Artifact。
+
+Tool Result Budget 和 `snip` 不得改变已持久化 Result。`microcompact` 和 Context Collapse 不得拆开 TurnGroup，不得删除 `outcome_unknown`、错误状态或 Artifact 引用。某一层失败时，Context Builder 必须使用该层之前的投影，并记录诊断。失败层不得静默丢弃内容。
+
+系统可以持久化 Projection Decision，以稳定后续 Prompt 和提高缓存命中。跨多个 ContextItem 的 `microcompact` 或 Context Collapse Decision 必须把全部依赖项按稳定顺序计算为聚合来源摘要和聚合 ContextOverride 摘要，不能只校验锚点。Decision 只有在来源摘要、ContextOverride 摘要、Provider tokenizer、阶段版本和相关配置摘要全部相同时才能复用。任何不匹配都必须重新计算。用户可以重置 Decision。Decision 不是 Compaction boundary、commit、snapshot 或业务事实，不得锁定 Context。
+
+Projection Decision 必须在业务 `PREPARED` ModelAttempt 提交后通过独立 best-effort 缓存事务写入。candidate 无效、约束冲突、Store busy、禁用缓存或写入失败时，系统丢弃该批缓存并记录诊断；不得回滚 Attempt、终结 Step/Run、改变模型输入或阻止 Provider 派发。
+
+用户必须可以请求只读 Context Build Preview。Preview 使用与真实 preparation 相同的 Context 扫描、Override、预算、四层 Projection、Catalog、Schema Manifest 和 Prompt 分段代码，返回 provider-neutral 段正文、来源映射、Decision、token 数、摘要和诊断。它不得消费 PendingMessage、创建 Step/ModelAttempt、调用 Provider、执行 Capability 或写 Provider Cache。响应必须带 Context revision、高水位、配置和 Registry 摘要；任一值变化后，Preview 只表示旧快照，不能作为后续派发授权。
+
+### 8.4 完整 Compaction
+
+完整 Compaction 只总结当前有效 Context 中 Preserved Segment 之前的前缀。Compactor 使用应用 ContextOverride 和前四层处理后的投影前缀，不总结 System Prompt、Capability Catalog、Capability Definition 或模型配置。Preserved Segment 从末尾选择，并使用可配置 token 预算。选择边界不得拆开 TurnGroup。单个完整 TurnGroup 可以超过该软预算。
+
+Preserved Segment 已覆盖全部有效 Context 时，系统不得创建空 Compaction。手动和 Automatic Compaction 是无变化成功。Compact Fork 只复制 Preserved Segment。Reactive Compaction 不可用，并保留原 Provider 大小错误。最终输入已知超过模型限制时，Context Build 返回 `MODEL_CONTEXT_LIMIT`。
+
+Compaction 摘要必须保留当前目标、用户约束、已完成工作、未完成工作、关键对象 ID、路径、错误、Call outcome、`outcome_unknown` 和下一步。摘要不得把未确认结果写成成功，也不得编造来源中不存在的事实。
+
+只有完整 Compactor 可以为压缩调用模型。它不得向模型暴露 Capability Definition 或 Tool。模型输出中的 Tool 外形内容不得创建 Call。Compactor 只接受非空纯文本摘要，默认上限为 8,000 token。配置可以覆盖该上限。空摘要、超限摘要或模型失败必须返回 `COMPACTION_FAILED`，不得截断后提交。
+
+Store 在一个事务中追加 `kind=compaction` ContextItem，再把 Preserved Segment 复制到该 boundary 之后。Message 和 Compaction 正文必须复制。Result 和 Artifact 可以继续引用原记录或文件。适用于复制 Group 的 ContextOverride 必须取得新 ID 并复制正文；Group 和 ContextItem selector 映射为新 ID，Message `part_id` 与所复制 Tool turn 的 `call_id` selector 保持稳定。旧 ContextItem 不删除。
+
+系统不建立独立 Compaction 聚合、当前 Compaction 指针或锁表。四个轻量层也不持久化自己的 boundary、commit 或 snapshot。
+
+v1 不建立隐藏的 Session Memory 事实层。插件或用户配置的 Compactor 可以生成 Memory，但必须把它作为可见、可编辑或可 Override 的普通 Message、Artifact 或 Capability 输入，并在 Prompt Prefix Manifest 中标出来源。Context Builder 不得从未出现在 Snapshot 或配置中的隐式 Memory Store 注入内容。
 
 最近一个 Compaction 之前的 ContextItem 在当前 Session 中不可编辑或重排。Store 可以通过从末尾查找最近 Compaction 的 ordinal 来判定锁定范围。
 
-### 8.4 普通 Fork
+手动 `compact_before(pivot)` 只接受当前有效 Context 中完整 TurnGroup 的起点。它总结起点到 `pivot` 之前的前缀，并把 `pivot` 到最新项作为 Preserved Segment。`pivot` 位于锁定范围、开放 Tool turn、第一项之前或最新项之后时必须拒绝。v1 不提供会从历史中段创建多个有效起点的 `compact_from`；最近 Compaction 仍是唯一有效 Context 起点。
+
+### 8.5 Automatic Compaction
+
+Provider 必须在可用时返回该 Session 最近一个已完成 Step 的最终成功 ModelAttempt 的 `input_tokens`、`output_tokens` 和 `context_window_tokens`。以下条件全部满足时，Agent Runtime 才可以启动 Automatic Compaction：
+
+- 三个 token 值都存在且可靠。
+- 上一 Step 已完成。
+- 上一 Step 的全部 Call 已按顺序 Yield。
+- Run 为 `READY`。
+- `(input_tokens + output_tokens) / context_window_tokens >= 0.90`。
+
+Agent Runtime 必须在下一次 `BeginStep` 前取得该 Agent 的 Context preparation lock。它先生成四层 Context Projection，再重新计算预计输入。如果投影后的输入低于上下文窗口 90%，Runtime 跳过完整 Compaction。如果投影后仍达到 90%，Runtime 执行完整 Compaction。
+
+Provider usage、上下文窗口或可靠 tokenizer 缺失时，系统不得根据字符数猜测并自动执行完整 Compaction。用户仍可以手动执行 Compaction。Context Build 确认输入已经超限时，系统必须返回明确错误，不得发送已知过长的请求。
+
+### 8.6 Reactive Compaction
+
+Provider 以 Prompt 大小错误拒绝请求时，系统只有在以下条件全部满足时才可以执行 Reactive Compaction：
+
+- Provider 尚未返回任何 text、thinking、Tool part 或其他内容事件。
+- 当前 Step 尚未创建 Call。
+- 当前 Step 尚未尝试 Reactive Compaction。
+- 请求没有收到用户取消。
+
+Context Engine 必须重新生成四层 Context Projection，再执行一次完整 Compaction。Compaction 提交后，Runtime 为同一 Step 创建新的 ModelAttempt，并使用新 Context 重试模型请求。每个 Step 最多执行一次 Reactive Compaction。第二次大小错误、Compaction 失败或 Provider 已返回内容时，系统必须按模型流失败终结 Step。
+
+Reactive Compaction 只重试模型请求。它不得重试任何 Call，也不得绕过 `outcome_unknown` 或 Recovery 规则。
+
+Provider 返回媒体大小错误时，系统不得执行 Reactive Compaction。Runtime 必须按模型流失败终结 Step。
+
+### 8.7 普通 Fork
 
 普通 Fork 创建同一 Task 中的新 Agent 和新 AgentSession。源 Agent 是 Root 时，新 Agent 也是 Root。源 Agent 是 Subagent 时，新 Agent 使用相同的 `parent_agent_id`，因此成为源 Agent 的兄弟 Agent。
 
@@ -340,15 +436,44 @@ Compaction 输出作为 `kind=compaction` 的 ContextItem 和 Message 正文保�
 - Message 和 Compaction 正文映射为新 Session 中的新 Message。
 - ContextItem 使用新的 ID 和 ordinal。
 - Result 和 Artifact 继续引用原记录或原文件。
+- ContextOverride 只在其整个来源覆盖集都包含于复制范围时复制。Group 和 ContextItem selector 映射为新 ID；Message `part_id` 与所复制 Tool turn 的 `call_id` selector 保持稳定。
 - 所选位置之后的 ContextItem 不复制。
 
 如果用户在最近 Compaction 之前选择 Fork，后续 Compaction 不会进入新 Session，因此新 Session 可以独立编辑复制后的 Message。
 
-本架构不要求保存不可变 PromptManifest，也不保证在 Context 编辑后重建过去模型请求的逐字输入。
+本架构不保存完整不可变 Prompt，也不保证在 Context 编辑后重建过去模型请求的逐字输入。ModelAttempt 只保存输入 revision、各段 digest、token 数和必要诊断。
+
+### 8.8 Prompt 分段与 Provider Cache
+
+Context Builder 必须以稳定顺序构造逻辑 Prompt 段：
+
+1. Harness 和 Provider 的稳定核心指令。
+2. 稳定的用户、项目和 Agent 指令。
+3. Capability Catalog。
+4. Attempt Schema Manifest 对应的完整 Skill、Tool、MCP、Function、LSP 和 Command 定义。
+5. 必需的动态运行环境内容。
+6. Compaction 与投影后的有效 Context。
+7. 本轮 PendingMessage 和其他必须位于末尾的动态输入。
+
+每一段内部必须使用稳定序列化和稳定排序。动态运行环境只包含模型本轮确实需要的数据；时间戳、随机 ID、usage 和其他每次变化的诊断不得插入可缓存稳定段。Provider 格式要求把 Tool Schema 与 Message 分开时，Provider Adapter 可以映射容器，但不得改变逻辑内容或顺序语义。
+
+每个 ModelAttempt 保存 metadata-only Prompt Prefix Manifest。每项至少记录段类型、来源版本、字节数、token 数、digest 和缓存资格，不保存完整 Prompt。Provider Cache Adapter 只能在 Context Build 和硬上限校验完成后添加缓存提示。缓存命中、未命中、过期或 Provider 不支持缓存都不得改变正文、Context revision、Schema Manifest、Policy、Call、Result、Recovery 或输出顺序。
+
+Context 编辑只使从首个变化段开始的后缀失效；未变化的稳定前缀仍可命中 Provider Cache。Provider Cache 不是事实层。禁用缓存后，相同 ModelAttempt 输入必须保持相同业务行为。
 
 ## 9. 模型流与有序并行 Call
 
-### 9.1 Tool block 实时解析
+### 9.1 ModelAttempt 与 Tool block 实时解析
+
+`BeginStep` 提交后，Runtime 必须构造 Context Budget Plan、Context Projection、Attempt Schema Manifest 和 Prompt Prefix Manifest，再在一个短事务中创建 `PREPARED` ModelAttempt。Attempt 必须绑定 `step_id`、`attempt_ordinal`、`context_revision`、模型、Provider、推理参数、预算摘要、Schema Manifest 摘要和 Prefix Manifest。派发 Provider 请求前，以 CAS 把 Attempt 推进为 `STREAMING`。
+
+`BeginStep` 已提交但 Prompt 构造或 `PrepareModelAttempt` 失败时，Store 必须以 CAS 在一个事务中把仍为 `MODEL_STREAMING` 且没有活动 Attempt 或 Call 的 Step 与所属 Run 设为 `FAILED`。已消费并追加到 Context 的 PendingMessage 和已提交 Compaction 保持不变；系统不得创建空 ModelAttempt 或 Side-Effect Ledger。该规则也适用于 retry、fallback 或 Reactive Compaction 后无法创建下一 Attempt 的情况。
+
+Provider retry、fallback 或 Reactive Compaction retry 必须创建更高 `attempt_ordinal` 的新 ModelAttempt。只有 Provider 尚未返回任何 text、thinking、Tool part 或其他模型内容，并且当前 Attempt 没有 Call 时，Runtime 才可以依据显式配置进行 retry 或 fallback。收到任何模型内容后，系统不得透明重试或切换 Provider。
+
+`provider_retry` 必须复用上一 Attempt 的进程内逻辑 Prompt、Context revision、高水位和 Schema Manifest，只允许改变传输级参数或缓存提示。`fallback` 必须使用同一进程内固定的来源视图、Context revision、高水位和 Capability 集合；切换模型后可以重新执行 tokenizer、预算、Projection 和 Provider 映射，并把差异写入新 Attempt。两者都不得重新读取并吸收其间发生的 Context 编辑、PendingMessage 或 Capability 加载。Reactive Compaction retry 使用 Compaction 提交后的新 revision。完整 Prompt 不持久化，因此进程内物化输入已经丢失时不得自动恢复 retry。
+
+所有流事件必须绑定 `attempt_id`。只有当前 Step 的活动 Attempt 可以推进模型流、创建 Call 或写入模型输出。旧 Attempt 的迟到事件、重复结束事件和终态后的事件只能记入诊断，不得改变业务状态。
 
 Model Gateway 只能从 Provider 的结构化 Tool、Function 或等价内容块创建 Call。普通文本、Markdown 代码块或看似 JSON 的文本不得触发执行。
 
@@ -357,13 +482,16 @@ Model Gateway 只能从 Provider 的结构化 Tool、Function 或等价内容块
 - Provider 已明确结束该 Tool block。
 - Capability selector 完整。
 - 参数 JSON 完整且可以解析。
-- `step_id + call_ordinal` 尚未使用。
+- selector 对应的 Definition 和版本存在于该 Attempt 的 Schema Manifest。
+- `attempt_id + call_ordinal` 尚未使用。
 
 条件满足后，系统立即创建并判定 Call，不等待整个模型响应结束。
 
-如果 Tool block 已结束但 selector、参数或 Schema 无效，系统仍按该 block 的 `call_ordinal` 创建 validation error Call。该 Call 不经过 Policy，也不等待用户。它以 `QUEUED` 状态单独形成串行屏障，并在轮到该屏障时生成错误 Result。这样可以保持后续 Result 的原始顺序。
+如果 Tool block 已结束但 selector、参数或 Schema 无效，或者 Capability 尚未加载进该 Attempt，系统仍按该 block 的 `call_ordinal` 创建 validation error Call。该 Call 不经过 Policy，也不等待用户。它以 `QUEUED` 状态单独形成串行屏障，并在轮到该屏障时生成错误 Result。这样可以保持后续 Result 的原始顺序。
 
-`stream_end` 和 `stream_error` 是流顺序屏障。Runtime 必须先等待此前所有 `tool_end` 完成 Call 持久化，再关闭或终止模型流。该屏障不等待 Call 执行完成。
+`stream_end` 和 `stream_error` 是 Attempt 级流顺序屏障。Runtime 必须先等待此前所有完整 `tool_end` 完成 Call 持久化，再关闭或终止模型流。未完成 Tool block 只记录诊断，不创建 Call。该屏障不等待 Call 执行完成。
+
+满足 8.6 节条件的 Prompt 大小错误先进入 Reactive Compaction。Runtime 只有在该恢复不适用或失败时才终止模型流。
 
 ### 9.2 并发安全分析
 
@@ -432,7 +560,7 @@ QUEUED -> EXECUTING -> COMPLETED -> YIELDED
 
 Direct Call 不属于 Step。它在 `COMPLETED` 停止，不进入 `YIELDED`。
 
-Result 可以按任意顺序完成，但不能按完成顺序回传。模型流结束且该 Step 的全部 Call 都达到 `COMPLETED` 后，Store 必须在一个事务中按 `call_ordinal` 追加 Result ContextItem，并把对应 Call 推进为 `YIELDED`。
+Result 可以按任意顺序完成，但不能按完成顺序回传。模型流结束且该 Step 的全部 Call 都达到 `COMPLETED` 后，Store 必须在一个事务中先追加 Assistant Message ContextItem，再按 `call_ordinal` 追加 Result ContextItem，完成整个 TurnGroup，并把对应 Call 推进为 `YIELDED`。
 
 Tool Result 只能在下一次模型请求中发送。系统不假定 Provider 支持向仍在进行的响应流写回 Result。
 
@@ -447,7 +575,11 @@ Tool Result 只能在下一次模型请求中发送。系统不假定 Provider �
 - 并行分区使用配置的每 Step 并发上限和实例全局并发上限。
 - 分类器抛错、返回不完整数据或超时时，Call 自动降级为串行屏障。
 
-如果 Provider 返回 `stream_error`，Runtime 必须先关闭开放分区。已完成 Result 保持不变。`WAITING_USER` 和 `QUEUED` Call 形成取消 Result。`EXECUTING` Call 形成 interrupted Result，并在提交后收到取消信号。Claim Coordinator 在底层执行实际结束后释放这些 Call 的 `ActiveExecutionLease`，再唤醒调度器。副作用不明时，Call 设置 `outcome_unknown=true`。Runtime 最后把 Step 和 Run 设为 `FAILED`。失败 Step 不执行 Yield。进程退出或连接丢失导致 Recovery 时，Step 和 Run 进入 `INTERRUPTED`。系统不得自动重试 Call。
+如果 Provider 返回 `stream_error` 且 Retry 不再允许，Runtime 必须先终结当前 ModelAttempt 并关闭开放分区。已完成 Result 保持不变。`WAITING_USER` 和 `QUEUED` Call 形成取消 Result。`EXECUTING` Call 形成 interrupted Result，并在提交后收到取消信号。Claim Coordinator 在底层执行实际结束后释放这些 Call 的 `ActiveExecutionLease`，再唤醒调度器。副作用不明时，Call 设置 `outcome_unknown=true`。
+
+失败 Attempt 已创建任何 Call 时，Runtime 必须等待这些 Call 全部进入 `COMPLETED`，再在一个事务中按 `call_ordinal` 追加 Failed Attempt Side-Effect Ledger。Ledger 是不可直接改写的 Runtime Message，并以 `side_effect_ledger` TurnGroup 中的可见单项 ContextItem 进入 Context；它至少记录 `attempt_id`、Call selector、outcome、`outcome_unknown`、错误以及 Result 和 Artifact ID 引用。它以结构化 Message 呈现这些引用，不创建缺少 `tool_use` 对应关系的孤立 Result ContextItem。Ledger 不改写 Result，也不把失败 Attempt 的 Call 标为 `YIELDED`；用户只能通过 ContextOverride 调整后续模型可见内容。同一 `attempt_id` 的 Message、TurnGroup 和 ContextItem 必须一起幂等创建。Ledger 提交后，Runtime 才把 Step 和 Run 设为 `FAILED`。这样，下一次 Context Build 必须能看到已经发生或结果不明的副作用。
+
+失败 Attempt 没有创建 Call 时，不生成空 Ledger。Attempt 已经输出部分 text 或 thinking 时，系统必须保存带 `incomplete=true` 的不可直接改写 Assistant Message；没有 Call 时，该 Message 通过单项完整 TurnGroup 进入 Context。有 Call 时，Ledger 引用该 Message。用户可以通过 ContextOverride 调整其后续模型视图。进程退出或连接丢失导致 Recovery 时，只有 `PREPARED` 或 `STREAMING` ModelAttempt 进入 `INTERRUPTED`；已经 `COMPLETED` 的 ModelAttempt 保持终态，即使所属 Step 和 Run 因未完成 Call 而进入 `INTERRUPTED`。系统不得自动重试 Call。
 
 ## 10. Execution、Result、事件与恢复
 
@@ -486,7 +618,7 @@ RuntimeEvent 和结构化日志采用暂定设计，详见 Level 3 的 07 分册
 
 RuntimeEvent 不持久化，也不补发。SSE 重连后，客户端重新读取 Snapshot。
 
-结构化日志应记录组件、事件、Task/Agent/Run/Step/Call ID、状态、耗时、配置摘要、错误码和输出大小。日志失败不得回滚业务事务。
+结构化日志应记录组件、事件、Task/Agent/Run/Step/ModelAttempt/Call ID、状态、耗时、配置摘要、预算与 Prompt 段摘要、缓存状态、错误码和输出大小。正文默认不得进入日志。日志失败不得回滚业务事务。
 
 以下事项仍待定：
 
@@ -498,16 +630,17 @@ RuntimeEvent 不持久化，也不补发。SSE 重连后，客户端重新读取
 
 ### 10.4 Cancel 与 Recovery
 
-取消必须先提交终态，再发送 AbortSignal 或终止 Worker。终态后到达的输出不得修改 Call 或进入 Context。
+取消必须先提交终态，再发送 AbortSignal 或终止 Worker。终态后到达的输出不得修改 Call 或进入 Context。被取消的 ModelAttempt 已创建 Call 时，系统必须在终结 Call 后追加 Failed Attempt Side-Effect Ledger。
 
 Server 启动时必须执行以下恢复：
 
 - 把 `MODEL_STREAMING` Step 设为 `INTERRUPTED`。
+- 把 `PREPARED` 或 `STREAMING` ModelAttempt 设为 `INTERRUPTED`。
 - 所有 `EXECUTING` Call 形成 `COMPLETED + outcome=interrupted`，不受其 Step 当前状态影响。
 - 属于中断 Step 且尚未执行的 `WAITING_USER` 或 `QUEUED` Call 形成 `COMPLETED + outcome=cancelled`。
 - 包含中断 Step 的非终态 Run 设为 `INTERRUPTED`。
 
-已派发但无法确认副作用结果的 Call 必须设置 `outcome_unknown=true`。系统不得自动重试。用户重试时创建新 Run 或新 Call。
+已派发但无法确认副作用结果的 Call 必须设置 `outcome_unknown=true`。中断 Attempt 已创建 Call 时，Recovery 必须在终结这些 Call 后追加 Failed Attempt Side-Effect Ledger。系统不得自动重试。用户重试时创建新 Run、Step、ModelAttempt 或 Direct Call；旧对象保持终态。
 
 ## 11. 必须始终成立的规则
 
@@ -517,14 +650,14 @@ Server 启动时必须执行以下恢复：
 | I2 | Task 可以有多个 Root Agent。所有 Agent 使用同一实现。Parent 关系必须同 Task 且无环 |
 | I3 | `is_subagent` 从 `parent_agent_id` 生成。`subagent_list` 只能查询生成 |
 | I4 | 跨 Agent Message 必须复制。Result 和 Artifact 可以引用 |
-| I5 | Context Builder 从最新项扫描到最近 Compaction 或第一项。最近 Compaction 之前的范围不可编辑 |
-| I6 | 既有 Agent 的 Capability 暴露只在用户显式刷新后变化。刷新只允许在 Agent 空闲时执行 |
-| I7 | Call 只在完整结构化 Tool block 结束后创建。普通模型文本不得执行。解析失败也必须占用原始顺序位置 |
+| I5 | Context Builder 从最新项扫描到最近 Compaction 或第一项。ContextOverride 先于四层 Projection 应用；编辑和投影不得改写事实或拆开 TurnGroup。完整 Compaction 保留完整近期轮次，且最近 Compaction 之前的范围不可编辑 |
+| I6 | 创建 ModelAttempt 时，`AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities` 必须相对于同一集合快照成立。历史 Manifest 独立于当前集合；Assignment 只在 Agent 空闲时由用户刷新，加载只影响下一次 eligible `initial|reactive_compaction` Attempt，不能越过 Assignment 或 Policy；`provider_retry|fallback` 使用固定 Manifest |
+| I7 | 每次 Provider 请求使用独立 ModelAttempt。Call 只在该 Attempt 的完整结构化 Tool block 结束后创建。普通模型文本不得执行。解析失败也必须占用原始顺序位置 |
 | I8 | Call 创建时使用当前 Policy。完成判定后不因热加载重新检查 |
 | I9 | Call 必须先持久化再派发。分区严格按生成顺序执行。分类失败或冲突不明时必须降级为串行屏障。Execution admission 必须原子保留 Claim 和并发槽 |
-| I10 | 每个 Call 只保存一个规范化 Result。每个 AgentSession 最多一个非终态 Run |
-| I11 | RuntimeEvent 和日志不代表业务事实。SQLite 已提交状态是事实来源 |
-| I12 | 执行中对象在启动时转为 `INTERRUPTED`，不得自动重试 |
+| I10 | 每个 Call 只保存一个规范化 Result。Attempt 或所属 Step 非正常终结时，已创建 Call 必须形成可见副作用账本。每个 AgentSession 最多一个非终态 Run |
+| I11 | RuntimeEvent、日志、Projection Decision 和 Provider Cache 不代表业务事实。SQLite 已提交状态是事实来源，禁用缓存不得改变业务行为 |
+| I12 | 执行中对象在启动时转为 `INTERRUPTED`，不得自动重试。迟到 Attempt 事件不得改变终态 |
 
 ## 12. 验收条件
 
@@ -532,13 +665,13 @@ Server 启动时必须执行以下恢复：
 |---|---|
 | A1 Access | 覆盖 loopback/LAN、HTTP/HTTPS、原生标识、浏览器指纹、未知客户端写入、手动验证和 pair 文件热加载 |
 | A2 Runtime | Node.js 为默认入口。Node.js 与 Bun 对共享合同、数据库和插件协议产生相同行为 |
-| A3 Plugin | 插件可以扩展 Harness 和自动分配 Capability。既有 Agent 在空闲期手动刷新前保持原暴露集合 |
+| A3 Plugin | 插件可以扩展 Harness 和自动分配 Capability。既有 Agent 在空闲期手动刷新前保持 Assigned 集合；加载不得越界或改变运行中的 Attempt |
 | A4 Policy | 覆盖互斥配置界面、可编辑预设、五个 policy、四个实际范围、未知范围转 `full`、热加载和已判定 Call 不重检 |
 | A5 Agent | 覆盖一个 Task 多 Root、Parent/Child 查询、无环约束、三个 Subagent Tool 和消息复制 |
-| A6 Fork | 覆盖 `full`、`compact`、`none`、连续 compact 复用、普通 Fork 和跨 Agent Message 映射 |
-| A7 Context | 覆盖追加、编辑、重排、最近 Compaction 锁定、向上扫描和 PendingMessage 下一 Step 消费 |
-| A8 Streaming | 覆盖 Tool block 增量解析、validation error 屏障、完整块立即持久化、流结束顺序屏障、资源冲突分析、在线分区、实例级 Claim admission、分区顺序、并发上限、乱序完成、有序 Yield、分类失败降级和单 Call 失败隔离 |
+| A6 Fork | 覆盖 `full`、`compact`、`none`、compact 的分级投影与 Preserved Segment、连续 compact 复用、普通 Fork、Override 映射和跨 Agent Message 映射 |
+| A7 Context | 覆盖追加、编辑、Override、TurnGroup 原子重排、`compact_before`、最近 Compaction 锁定、向上扫描、预算硬上限、四层 Context Projection、Decision 失效与重置、90% 自动升级、usage 缺失、Preserved Segment、Reactive Compaction 和 PendingMessage 下一 Step 消费 |
+| A8 Streaming | 覆盖 preparation 失败原子终结、Attempt fencing、retry/fallback 边界、Schema Manifest、Tool block 增量解析、validation error 屏障、完整块立即持久化、流结束顺序屏障、资源冲突分析、在线分区、实例级 Claim admission、分区顺序、并发上限、乱序完成、有序 Yield、失败副作用账本、分类失败降级和单 Call 失败隔离 |
 | A9 Result | 覆盖单一规范化 Result、截断、Artifact、跨 Agent Result 引用和终态后输出丢弃 |
-| A10 Recovery | 覆盖 Model、Worker 和 Server 中断、`outcome_unknown`、无自动重试和新 Run 重试 |
-| A11 Events | 覆盖 RuntimeEvent 可丢失、SSE 重连后 Snapshot，以及暂定事件合同 |
+| A10 Recovery | 覆盖 ModelAttempt、Worker 和 Server 中断、迟到事件、失败副作用账本、`outcome_unknown`、无自动重试和新对象重试 |
+| A11 Events | 覆盖 RuntimeEvent 可丢失、SSE 重连后 Snapshot、Prompt Prefix 诊断、缓存命中不影响业务行为，以及暂定事件合同 |
 | A12 Config | 覆盖原子热加载、非法配置保留最后有效值、重启字段和 UI/Agent 并发修改提示 |

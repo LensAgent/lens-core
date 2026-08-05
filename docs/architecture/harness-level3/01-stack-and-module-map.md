@@ -10,7 +10,7 @@
 |---|---|
 | 语言 | TypeScript、ESM、`strict` |
 | 运行时 | Node.js 优先，Bun 兼容 |
-| 平台 | Windows 11 x64 和 arm64 |
+| 平台 | Windows 11 x64 和 Linux x64 |
 | HTTP | Fastify |
 | Schema | TypeBox 和 Ajv |
 | 数据库 | SQLite WAL、单连接 Store Actor |
@@ -27,7 +27,7 @@
 - 读取 `process.versions.bun` 后改变业务行为。
 - 为 SQLite、Policy、Context、分区或插件建立运行时专用分支。
 
-入口可以处理运行时专用的信号、打包和启动参数。Port Adapter 可以处理 API 差异，但必须通过同一合同测试。
+入口可以处理运行时和平台专用的信号、打包和启动参数。Port Adapter 可以处理 API 差异，但必须通过同一合同测试。
 
 Node.js 是默认开发、CI 和发布入口。Bun 兼容测试验证相同的 HTTP、数据库、插件和 Worker 合同。
 
@@ -58,9 +58,10 @@ Node.js 是默认开发、CI 和发布入口。Bun 兼容测试验证相同的 H
 | `PluginPort` | `discover`、`load`、`activate` |
 | `TaskPort` | `createTask`、`createAgent`、`forkAgent` |
 | `AgentPort` | `enqueue`、`startRun`、`cancelRun` |
-| `ContextPort` | `build`、`edit`、`reorder`、`compact`、`fork` |
-| `ModelPort` | `stream`、`abort` |
-| `CapabilityPort` | `resolve`、`listForAgent`、`refreshAgent` |
+| `ContextPort` | `build`、`edit`、`setOverride`、`reorder`、`resetProjection`、`compactBefore`、`fork` |
+| `ModelPort` | `prepareAttempt`、`stream`、`abort` |
+| `ProviderCachePort` | `annotateEligibleSegments`、`readCacheUsage` |
+| `CapabilityPort` | `resolve`、`buildCatalog`、`loadForAgent`、`buildAttemptManifest`、`refreshAgent` |
 | `PolicyPort` | `decide` |
 | `ConcurrencyPort` | `analyze`、`isConcurrencySafe` |
 | `ExecutionPort` | `execute`、`cancel` |
@@ -77,6 +78,7 @@ Port 返回数据，不返回数据库句柄、Fastify 对象或运行时 SDK �
 - Access 只依赖合同和业务入口 Port。
 - Agent Runtime 可以依赖 Context、Model、Capability、Policy 和 Store Port。
 - Context 不得启动 Worker。
+- Provider Cache Adapter 不得修改 Context Builder 生成的正文或 Schema。
 - Policy 不得修改 Call。
 - Scheduler 不得直接执行 Adapter。
 - Execution 不得访问 SQLite。
@@ -131,6 +133,10 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - Model 和 `model_reasoning_effort` 默认值。
 - Worker 超时和输出限制。
 - 每 Step 和实例全局并发上限。
+- Tool Result Budget、`snip`、`microcompact` 和 Context Collapse 的预算。
+- Context 输出预留、安全余量和 Provider Prompt Cache 提示。
+- Capability Catalog View 和 Capability 搜索结果预算。
+- Preserved Segment token 预算、Compaction 模型和 Compaction 配置。
 - 新 Agent 的 Capability 自动分配规则。
 - 日志级别和暂定事件选项。
 
@@ -144,6 +150,56 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - 核心或插件 migration。
 
 Config Runtime 必须报告 `applied_hot` 和 `pending_restart`。它不得假装已应用需要重启的字段。
+
+Context Projection、Prompt 分段和 Compaction 在取得 Context preparation lock 后固定一次配置快照。热加载只影响之后开始的 Context preparation。已创建 ModelAttempt 的预算、Schema Manifest、Prefix Manifest 和缓存提示不得变化。Automatic Compaction 的阈值固定为上下文窗口的 90%，不是热加载字段。
+
+### 6.2 Context 预算默认值
+
+`config/lens.jsonc` 可以覆盖以下字段。任一字段缺失时，Config Runtime 使用对应核心默认值。
+
+```json
+{
+  "contextBudget": {
+    "outputReserveTokens": 16000,
+    "safetyMarginTokens": 4096
+  },
+  "capabilityInput": {
+    "catalogMaxTokens": 8000,
+    "searchResultMaxTokens": 4000
+  },
+  "contextProjection": {
+    "toolResultMaxTokens": 12000,
+    "snip": {
+      "triggerTokens": 16000,
+      "retainedTokens": 8000
+    },
+    "microcompact": {
+      "triggerTokens": 8000,
+      "projectedTokens": 2000
+    },
+    "contextCollapse": {
+      "triggerTokens": 12000,
+      "projectedTokens": 2000
+    }
+  },
+  "compaction": {
+    "preservedSegmentTokens": 32000,
+    "summaryMaxTokens": 8000
+  },
+  "providerPromptCache": {
+    "enabled": true,
+    "minimumEligiblePrefixTokens": 1024
+  }
+}
+```
+
+这些值是固定 token 数，不按模型窗口缩放，也不使用模型档案。所有 token 值必须是正整数。`retainedTokens` 和两个 `projectedTokens` 不得大于对应 `triggerTokens`。Catalog 或搜索结果超过软预算时保留完整 Entry 边界、明确省略计数和继续搜索提示，不截断单个 Entry。`outputReserveTokens + safetyMarginTokens` 不小于模型窗口时，本次 Context Build 返回 `MODEL_CONTEXT_LIMIT`，不得静默缩小用户配置。无效覆盖使整个新配置失效。
+
+Context Budget Plan 使用 Provider 声明的窗口、对应 tokenizer 和这两个预留值计算最终输入硬上限。Provider 缺少可靠窗口或 tokenizer 时，Plan 必须标记预算不精确；系统可以继续发送未被确认超限的请求，但不得宣称已完成硬上限证明。Automatic Compaction 仍只使用 Level 2 规定的可靠 usage 90% admission。
+
+`providerPromptCache.enabled=false` 时，Provider Cache Adapter 原样透传输入。`minimumEligiblePrefixTokens` 只控制是否增加缓存提示，不得改变段正文、段顺序或 ModelAttempt 的业务语义。
+
+省略 `compaction.model` 时，手动、Automatic 和 Reactive Compaction 使用当前 Agent 模型。Compact Fork 使用请求中的 Child 模型。请求未指定 Child 模型时，它使用 Parent 当前模型。
 
 ## 7. Plugin Runtime
 
@@ -172,6 +228,7 @@ export interface LensPluginManifest {
 - SQLite migration。
 - Model 和 Execution Adapter。
 - Context Builder Hook。
+- Provider Cache Adapter。
 - Capability Definition。
 - 并发分析器和 Result normalizer。
 
@@ -185,7 +242,7 @@ export interface LensPluginManifest {
 2. 插件自动分配。
 3. 用户配置覆盖。
 
-既有 Agent 不自动取得新增或变化的 Capability。用户必须调用 `RefreshAgentCapabilities`。刷新只允许在 Agent 没有非终态 Run 时执行，并使用当时已加载的 Registry。
+既有 Agent 不自动取得新增或变化的 Assigned Capability。用户必须调用 `RefreshAgentCapabilities`。刷新只允许在 Agent 没有非终态 Run 时执行，并使用当时已加载的 Registry。`LoadAgentCapabilities` 只能把 Assigned 集合中的 Definition 加入 Loaded 集合，并从下一次 eligible `initial|reactive_compaction` ModelAttempt 生效；`provider_retry|fallback` 继续使用固定 Manifest。加载不要求 Agent 空闲，也不能重建 Assignment。
 
 ### 7.2 Plugin Hook 规则
 
@@ -195,6 +252,8 @@ export interface LensPluginManifest {
 - 提交后 Hook 失败只写日志和 RuntimeEvent。
 - 插件 migration 必须有稳定的插件 ID 和单调版本。
 - 一个插件不能覆盖另一个插件的 migration 记录。
+- 核心四层 Context Projection 不调用 Plugin Hook。声明兼容核心 Context 合同的 Builder Hook 只能根据声明输入执行本地确定性转换，不得调用模型、网络、Worker 或其他外部服务。它可以在投影前提供临时输入，也可以在最终映射后读取诊断，但不得插入到四层之间或改变固定顺序。不满足该规则的插件必须声明偏离 Level 2 Preview/Projection 不变量。
+- Plugin Compactor 或 Memory 扩展不得建立隐藏 Prompt 输入。持久内容必须物化为 Message、Artifact 或 Capability Definition；临时 Hook 输出必须成为带插件 ID 的命名 Prompt 段，并进入本次 Prefix Manifest 和 Context Build 预览。
 
 ## 8. Worker
 

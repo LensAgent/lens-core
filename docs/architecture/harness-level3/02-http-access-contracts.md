@@ -207,17 +207,26 @@ Direct Call 必须携带 `Idempotency-Key`。该 Header 只防止请求重放造
 | POST | `/api/v1/agents/:agent_id/messages` | 创建 Message 和 PendingMessage |
 | GET | `/api/v1/messages/:message_id` | 读取 Message 正文和结构化 part |
 | POST | `/api/v1/agents/:agent_id/cancel` | 取消当前 Run |
-| POST | `/api/v1/agents/:agent_id/capabilities/refresh` | 手动刷新暴露集合 |
+| GET | `/api/v1/agents/:agent_id/capabilities` | 读取 Assignment、Catalog 和 Loaded 状态 |
+| POST | `/api/v1/agents/:agent_id/capabilities/refresh` | 手动刷新 Assignment |
+| POST | `/api/v1/agents/:agent_id/capabilities/load` | 加载 Assigned deferred Capability，下个 Attempt 生效 |
+| POST | `/api/v1/agents/:agent_id/capabilities/unload` | 卸载 deferred Capability，下个 Attempt 生效 |
 
 ### 6.5 Context
 
 | Method | Route | 说明 |
 |---|---|---|
 | GET | `/api/v1/agents/:agent_id/context` | 读取 ContextItem |
-| PATCH | `/api/v1/context/:context_item_id` | 编辑 Message 或可见性 |
-| POST | `/api/v1/agents/:agent_id/context/reorder` | 重排未锁定范围 |
-| POST | `/api/v1/agents/:agent_id/context/compact` | 执行 Compaction |
-| POST | `/api/v1/agents/:agent_id/context/fork` | 从指定位置创建新 Agent |
+| PATCH | `/api/v1/context/:context_item_id` | 编辑普通 Message；结构化事实不能直接改写 |
+| POST | `/api/v1/context-overrides` | 用 TurnGroup 与稳定 selector 创建模型可见 ContextOverride |
+| PUT | `/api/v1/context-overrides/:context_override_id` | 替换 Override 正文或模式，不改变 selector |
+| DELETE | `/api/v1/context-overrides/:context_override_id` | 删除 ContextOverride |
+| POST | `/api/v1/agents/:agent_id/context/visibility` | 原子修改完整 TurnGroup 可见性 |
+| POST | `/api/v1/agents/:agent_id/context/reorder` | 按完整 TurnGroup 重排未锁定范围 |
+| POST | `/api/v1/agents/:agent_id/context/projection/reset` | 重置 Projection Decision |
+| POST | `/api/v1/agents/:agent_id/context/preview` | 只读预览下一次 provider-neutral Context Build |
+| POST | `/api/v1/agents/:agent_id/context/compact` | 自动选点或执行 `compact_before(pivot)` |
+| POST | `/api/v1/agents/:agent_id/context/fork` | 从完整 TurnGroup 末项创建新 Agent |
 
 ### 6.6 Call 与 Result
 
@@ -225,6 +234,7 @@ Direct Call 必须携带 `Idempotency-Key`。该 Header 只防止请求重放造
 |---|---|---|
 | POST | `/api/v1/calls` | 创建 Direct Call |
 | GET | `/api/v1/calls/:call_id` | 读取 Call |
+| GET | `/api/v1/model-attempts/:attempt_id` | 读取 Attempt metadata、预算、Schema 和 Prefix 摘要 |
 | POST | `/api/v1/calls/:call_id/approve` | 批准 `WAITING_USER` Call |
 | POST | `/api/v1/calls/:call_id/reject` | 拒绝 `WAITING_USER` Call |
 | POST | `/api/v1/calls/:call_id/cancel` | 取消 Call |
@@ -248,11 +258,18 @@ export interface SnapshotEnvelope {
   readonly agentSessions: readonly AgentSessionSnapshot[]
   readonly runs: readonly RunSnapshot[]
   readonly steps: readonly StepSnapshot[]
+  readonly modelAttempts: readonly ModelAttemptSnapshot[]
+  readonly attemptCapabilitySchemas: readonly AttemptCapabilitySchemaSnapshot[]
   readonly partitions: readonly PartitionSnapshot[]
   readonly calls: readonly CallSnapshot[]
   readonly messages: readonly MessageSnapshot[]
   readonly pendingMessages: readonly PendingMessageSnapshot[]
   readonly contextItems: readonly ContextItemSnapshot[]
+  readonly turnGroups: readonly TurnGroupSnapshot[]
+  readonly contextOverrides: readonly ContextOverrideSnapshot[]
+  readonly attemptSideEffectLedgers: readonly AttemptSideEffectLedgerSnapshot[]
+  readonly capabilityAssignments: readonly CapabilityAssignmentSnapshot[]
+  readonly loadedCapabilities: readonly LoadedCapabilitySnapshot[]
   readonly results: readonly ResultSnapshot[]
   readonly artifacts: readonly ArtifactSnapshot[]
   readonly attention: readonly AttentionItem[]
@@ -261,7 +278,9 @@ export interface SnapshotEnvelope {
 
 `AgentSnapshot.subagent_list` 通过 `task_id + parent_agent_id` 查询生成。数据库不保存该列表。
 
-Call Snapshot 必须返回 `state`、`outcome`、`partition_ordinal`、`call_ordinal` 和 `outcome_unknown`。
+Call Snapshot 必须返回 `attempt_id`、`state`、`outcome`、`partition_ordinal`、`call_ordinal` 和 `outcome_unknown`。ModelAttempt Snapshot 必须返回状态、ordinal、reason、Context revision、预算/Schema/Prefix 摘要、内容开始标记、可靠 usage 和缓存诊断，不内联完整 Prompt。
+
+`ContextOverrideSnapshot` 必须返回 `turn_group_id`、`target_kind`、`target_key`、mode、来源摘要和 revision。`AttemptSideEffectLedgerSnapshot` 必须返回 `attempt_id`、`step_id`、`message_id`、`turn_group_id`、`context_item_id` 和 `termination_kind`。
 
 Snapshot 必须列出全部业务对象的 ID、关联键、顺序和状态。可变对象还必须包含 revision。PendingMessage Snapshot 必须包含 `session_id`、`message_id` 和 `pending_seq`。Message、Result 和 Artifact 正文通过对象 Route 按需读取。Snapshot 不需要内联大正文。
 
