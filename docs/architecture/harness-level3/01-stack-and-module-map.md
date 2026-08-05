@@ -14,6 +14,7 @@
 | HTTP | Fastify |
 | Schema | TypeBox 和 Ajv |
 | 数据库 | SQLite WAL、单连接 Store Actor |
+| 模型 | AI SDK Provider Adapter；`provider/model` 引用 |
 | Worker | 普通 OS 子进程 |
 | 日志 | 结构化日志，接收器暂定 |
 
@@ -59,7 +60,8 @@ Node.js 是默认开发、CI 和发布入口。Bun 兼容测试验证相同的 H
 | `TaskPort` | `createTask`、`createAgent`、`forkAgent` |
 | `AgentPort` | `enqueue`、`startRun`、`cancelRun` |
 | `ContextPort` | `build`、`edit`、`setOverride`、`reorder`、`resetProjection`、`compactBefore`、`fork` |
-| `ModelPort` | `prepareAttempt`、`stream`、`abort` |
+| `ModelPort` | `prepareAttempt`、`stream`、`abort`；支持 `agent|compaction|auto_review` |
+| `TokenizerPort` | `count`；v1 只提供接口和 unavailable 实现 |
 | `ProviderCachePort` | `annotateEligibleSegments`、`readCacheUsage` |
 | `CapabilityPort` | `resolve`、`buildCatalog`、`loadForAgent`、`buildAttemptManifest`、`refreshAgent` |
 | `PolicyPort` | `decide` |
@@ -78,6 +80,7 @@ Port 返回数据，不返回数据库句柄、Fastify 对象或运行时 SDK �
 - Access 只依赖合同和业务入口 Port。
 - Agent Runtime 可以依赖 Context、Model、Capability、Policy 和 Store Port。
 - Context 不得启动 Worker。
+- Context 只能通过 `TokenizerPort` 请求 token 计数。v1 核心不得启动外部 tokenizer。
 - Provider Cache Adapter 不得修改 Context Builder 生成的正文或 Schema。
 - Policy 不得修改 Call。
 - Scheduler 不得直接执行 Adapter。
@@ -121,6 +124,8 @@ Config Runtime 使用完整文件替换：
 
 解析失败时，Config Runtime 保留最后一次有效配置。它不得发布部分配置。
 
+Config Runtime 分别保存观察到的 `file_digest` 和当前 effective config 的 `active_config_digest`。合法文件同时修改 hot 与 restart-only 字段时，effective config 使用新 hot 值和当前进程仍在使用的旧 restart-only 值。待重启值只进入 `pending_restart`。下一次启动成功读取完整文件后，这些值才进入 effective config。Context、ModelAttempt、缓存键、Runtime Snapshot 和 SSE 中的 `config_digest` 都指 `active_config_digest`。`file_digest` 始终覆盖磁盘原文。无效候选文件只改变 `file_digest` 和校验诊断，不得使 effective config 或其摘要变化。
+
 UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取时的摘要和当前摘要。Agent 可以直接修改文件。配置 Skill 必须要求 Agent 在写入前重新读取文件。
 
 发行包必须提供一个配置 Skill。该 Skill 必须说明配置文件路径、当前 Schema、重读要求、修改步骤、热加载字段和重启字段。Skill 只指导 Agent 修改 `config/lens.jsonc`，不建立第二份配置来源。
@@ -130,15 +135,17 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 以下字段可以热加载：
 
 - Policy 预设。
-- Model 和 `model_reasoning_effort` 默认值。
+- Provider、fallback、Model Role 和 `model_reasoning_effort` 默认值。
 - Worker 超时和输出限制。
 - 每 Step 和实例全局并发上限。
 - Tool Result Budget、`snip`、`microcompact` 和 Context Collapse 的预算。
 - Context 输出预留、安全余量和 Provider Prompt Cache 提示。
 - Capability Catalog View 和 Capability 搜索结果预算。
-- Preserved Segment token 预算、Compaction 模型和 Compaction 配置。
+- Preserved Segment token/byte 软预算、Compaction 模型和 Compaction 配置。
+- Auto Review goal byte 预算。
 - 新 Agent 的 Capability 自动分配规则。
 - 日志级别和暂定事件选项。
+- Task 归档保留期、受控清理模式和 Runtime Snapshot 上限。
 
 以下字段需要重启：
 
@@ -184,7 +191,11 @@ Context Projection、Prompt 分段和 Compaction 在取得 Context preparation l
   },
   "compaction": {
     "preservedSegmentTokens": 32000,
+    "preservedSegmentBytes": 131072,
     "summaryMaxTokens": 8000
+  },
+  "autoReview": {
+    "goalMaxBytes": 32768
   },
   "providerPromptCache": {
     "enabled": true,
@@ -193,13 +204,101 @@ Context Projection、Prompt 分段和 Compaction 在取得 Context preparation l
 }
 ```
 
-这些值是固定 token 数，不按模型窗口缩放，也不使用模型档案。所有 token 值必须是正整数。`retainedTokens` 和两个 `projectedTokens` 不得大于对应 `triggerTokens`。Catalog 或搜索结果超过软预算时保留完整 Entry 边界、明确省略计数和继续搜索提示，不截断单个 Entry。`outputReserveTokens + safetyMarginTokens` 不小于模型窗口时，本次 Context Build 返回 `MODEL_CONTEXT_LIMIT`，不得静默缩小用户配置。无效覆盖使整个新配置失效。
+token 配置值是固定 token 数，不按模型窗口缩放，也不使用模型档案。`preservedSegmentBytes` 是 UTF-8 byte 数，默认值为 131072。`autoReview.goalMaxBytes` 也是 UTF-8 byte 数，默认值为 32768。所有预算值必须是正整数。`retainedTokens` 和两个 `projectedTokens` 不得大于对应 `triggerTokens`。Catalog 或搜索结果超过软预算时保留完整 Entry 边界、明确省略计数和继续搜索提示，不截断单个 Entry。`outputReserveTokens + safetyMarginTokens` 不小于模型窗口时，本次 Context Build 返回 `MODEL_CONTEXT_LIMIT`，不得静默缩小用户配置。无效覆盖使整个新配置失效。
 
 Context Budget Plan 使用 Provider 声明的窗口、对应 tokenizer 和这两个预留值计算最终输入硬上限。Provider 缺少可靠窗口或 tokenizer 时，Plan 必须标记预算不精确；系统可以继续发送未被确认超限的请求，但不得宣称已完成硬上限证明。Automatic Compaction 仍只使用 Level 2 规定的可靠 usage 90% admission。
 
 `providerPromptCache.enabled=false` 时，Provider Cache Adapter 原样透传输入。`minimumEligiblePrefixTokens` 只控制是否增加缓存提示，不得改变段正文、段顺序或 ModelAttempt 的业务语义。
 
-省略 `compaction.model` 时，手动、Automatic 和 Reactive Compaction 使用当前 Agent 模型。Compact Fork 使用请求中的 Child 模型。请求未指定 Child 模型时，它使用 Parent 当前模型。
+省略 `modelRoles.compactor` 时，手动、Automatic 和 Reactive Compaction 使用 `modelRoles.default`。Compact Fork 优先使用请求中的 Child Model Reference。请求未指定 Child Model Reference 时，它使用 Parent 当前模型。
+
+### 6.3 Provider 与 Model Role
+
+核心使用 AI SDK Provider 包。首发包包括：
+
+- `@ai-sdk/openai-compatible`
+- `@ai-sdk/openai`
+- `@ai-sdk/anthropic`
+
+插件可以注册其他 Provider Adapter。每个 Adapter 必须声明 package、factory、配置 Schema、缓存提示能力、usage 可靠性和错误映射。核心不得假定第三方包使用相同 factory export。
+
+配置使用以下结构。该结构参考 OpenCode 的 Provider 分组方式，但字段和语义由 Lens 定义。
+
+```json
+{
+  "providers": {
+    "openai": {
+      "adapter": "@ai-sdk/openai",
+      "options": {
+        "apiKey": { "env": "OPENAI_API_KEY" }
+      },
+      "models": {
+        "gpt-5": {
+          "providerModelId": "gpt-5",
+          "contextWindowTokens": 400000
+        }
+      }
+    },
+    "local": {
+      "adapter": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "http://127.0.0.1:11434/v1",
+        "apiKey": { "env": "LOCAL_MODEL_API_KEY", "optional": true }
+      },
+      "models": {
+        "gpt-5": { "providerModelId": "gpt-5" }
+      }
+    }
+  },
+  "modelRoles": {
+    "default": "openai/gpt-5",
+    "compactor": "openai/gpt-5",
+    "auto-review": "openai/gpt-5"
+  },
+  "providerRouting": {
+    "retry": { "maxAttempts": 2 },
+    "fallback": ["local/gpt-5"]
+  },
+  "tokenizer": {
+    "mode": "unavailable"
+  }
+}
+```
+
+Provider ID 长度为 1 至 128，必须匹配 `[a-z0-9][a-z0-9._-]*`，并且不得包含 `/`。Model Reference 总长度不超过 512，使用第一个 `/` 分隔 Provider ID 和 Provider 内模型 ID。Provider 内模型 ID 非空，不得包含 ASCII control 或 whitespace，但可以包含 `/`。`openai/gpt-5` 与 `local/gpt-5` 是不同模型。
+
+`apiKey.env` 只保存环境变量名称。Config Runtime 在调用 Adapter 前读取环境变量。Snapshot、HTTP 响应和日志不得返回 secret 值。Adapter Schema 可以把其他字段标记为 secret。
+
+`modelRoles.default` 必须存在。`compactor` 和 `auto-review` 省略时使用 `default`。三个 Model Role 都通过相同 `ModelPort`、Provider Adapter、retry/fallback 和错误归一化路径执行。Compactor 和 Auto Review 不加载 Capability Schema，也不解析 Tool block。
+
+`TokenizerPort` 预留外部程序输入和输出合同。输入包含 Model Reference、Provider-neutral 内容和稳定序列化版本。输出包含 token 数、tokenizer ID 和可靠性。v1 核心固定返回 `unavailable`，且不得启动外部程序。配置中除 `mode=unavailable` 外的值必须返回 `CONFIG_INVALID`。
+
+### 6.4 历史保留
+
+```json
+{
+  "historyRetention": {
+    "purgeMode": "manual",
+    "purgeArchivedAfterDays": null
+  },
+  "snapshot": {
+    "maxRuntimeEntities": 50000,
+    "pageSizeDefault": 100,
+    "pageSizeMax": 500
+  },
+  "sse": {
+    "heartbeatIntervalMs": 15000,
+    "maxBufferedEvents": 1024,
+    "maxBufferedBytes": 1048576
+  }
+}
+```
+
+`purgeMode` 为 `manual|after_days`。`after_days` 要求 `purgeArchivedAfterDays` 为正整数。受控清理仍必须通过 Store 引用检查。达到 Runtime Snapshot 上限时，Access 返回 `SNAPSHOT_TOO_LARGE` 和归档建议，不得静默截断。
+
+`historyRetention` 只清理已归档 Task 图。v1 永久保留全局 Direct Call 及其 Result 和 Artifact，以维持幂等重放与审计。实现必须把该行为视为存储增长限制，不能把 Direct Call 误纳入 Task 清理。
+
+`heartbeatIntervalMs` 范围为 1000 至 60000。`maxBufferedEvents` 范围为 16 至 10000。`maxBufferedBytes` 范围为 65536 至 16777216。Event Bus 对每个订阅者分别应用两个缓冲上限。
 
 ## 7. Plugin Runtime
 
@@ -278,19 +377,19 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 ## 9. 启动顺序
 
 1. 读取启动参数。
-2. 读取并校验 `lens.jsonc`。
-3. 读取并校验 `pair.json`。
-4. 发现插件并读取清单。
-5. 加载插件声明和 migration。
-6. 打开 SQLite。
-7. 执行核心和插件 migration。
-8. 构造模块和 Plugin Hook。
-9. 建立 Capability Registry。
-10. 执行 Recovery。
-11. 启动 Scheduler。
-12. 监听 HTTP 或 HTTPS。
+2. 读取并校验 `config/lens.jsonc`。
+3. 按已校验的 listener 和 TLS 配置绑定 HTTP 或 HTTPS，并进入 health-only 模式。启用 TLS 时不得回退到 HTTP。绑定失败使进程退出。
+4. 读取并校验 `pair.json`。
+5. 发现插件并读取清单。
+6. 加载插件声明和 migration。
+7. 打开 SQLite。
+8. 执行核心和插件 migration。
+9. 构造模块和 Plugin Hook。
+10. 建立 Capability Registry。
+11. 执行 Recovery。
+12. 启动 Scheduler，并把已绑定 listener 原子切换到 full-ingress 模式。
 
-Recovery 完成前，Server 不得接受业务请求或派发 Call。
+health-only 模式只处理 `/health/live` 和 `/health/ready`。其他请求在 Access、Schema 或 Handler 之前返回当前 readiness 的 `503 ErrorEnvelope`，不得创建 `TrustedIngress`。步骤 4-11 失败时，不启动 Scheduler，也不开放业务 ingress；进程保留 health-only listener，让 `/health/ready` 暴露稳定阻断 code。配置在 listener 绑定前无效、TLS 初始化失败或端口绑定失败时，进程直接退出，此时不能承诺 Health Route 可达。
 
 ## 10. 关闭顺序
 
@@ -299,8 +398,10 @@ Recovery 完成前，Server 不得接受业务请求或派发 Call。
 3. 关闭 SSE 订阅。
 4. 取消模型流和 Worker。
 5. 等待配置的宽限期。
-6. 提交可确认的终态。
+6. 使用 `FinalizeShutdown` 提交可确认的终态。
 7. 关闭 Store。
 8. 关闭日志接收器。
 
-无法确认结果的执行中 Call 必须在下次启动时由 Recovery 处理。
+shutdown 开始后，Runtime 禁止 retry、fallback、Reactive Compaction、Auto Review retry、新 Step 和新 Call 派发。宽限期内已经确认完成的操作仍按正常完成路径提交。无法确认结果的执行中 Call 和 Provider 请求保持非终态，并在下次启动时由 Recovery 处理。
+
+该顺序是普通 Cancel 规则的 Server shutdown 特例。Server 在发送取消后等待宽限期，并在宽限期后提交可以确认的终态。普通用户 Cancel 仍先提交终态，再发送取消信号。

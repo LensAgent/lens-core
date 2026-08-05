@@ -26,10 +26,11 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 |---|---|
 | 技术栈、模块、配置、插件、Worker、启动 | [01 技术栈与模块](./docs/architecture/harness-level3/01-stack-and-module-map.md) |
 | HTTP、HTTPS、客户端标识、pair 文件、SSE | [02 HTTP 与 Access](./docs/architecture/harness-level3/02-http-access-contracts.md) |
+| 核心 HTTP Route、请求、响应、分页、状态码 | [02A HTTP Route Schema](./docs/architecture/harness-level3/02a-http-route-schemas.md) |
 | SQLite、DDL、索引、ModelAttempt、Message、Result、Artifact | [03 SQLite 与数据存储](./docs/architecture/harness-level3/03-sqlite-schema-and-content-store.md) |
 | Task、Agent、Subagent、Context、ModelAttempt | [04 Agent、Context 与 Model Runtime](./docs/architecture/harness-level3/04-agent-context-model-runtime.md) |
 | Capability、Policy、并行 Call、Worker、Result | [05 调用、执行和 Result](./docs/architecture/harness-level3/05-invocation-execution-result.md) |
-| Store Command、事务、Cancel、Recovery | [06 事务与恢复](./docs/architecture/harness-level3/06-transactions-and-recovery.md) |
+| Store Command、事务、Cancel、shutdown、Recovery | [06 事务与恢复](./docs/architecture/harness-level3/06-transactions-and-recovery.md) |
 | 错误、Snapshot、RuntimeEvent、日志、指标 | [07 错误、事件和监控](./docs/architecture/harness-level3/07-errors-events-observability.md) |
 | 测试、性能、兼容和发布 | [08 测试与交付](./docs/architecture/harness-level3/08-testing-and-delivery.md) |
 
@@ -43,17 +44,23 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - Context 必须支持追加、编辑、Override、TurnGroup 原子重排、Compaction 和 Fork。最近 Compaction 之前的范围在原 Session 中锁定。
 - ContextOverride 必须在 Tool Result Budget、`snip`、`microcompact`、Context Collapse 之前应用。四层是本地确定性转换，不得修改持久化事实或调用外部服务。
 - Automatic Compaction 使用可靠 Provider usage 的 90% 阈值。Reactive Compaction 每 Step 最多一次，且只重试模型请求。
+- Provider 使用 AI SDK 包。Model Reference 使用 `provider/model`。Compactor 和 Auto Review 都通过普通 Model Gateway。v1 不启动外部 Tokenizer。
+- Automatic Compaction 失败必须终结当前 `READY` Run，并保留 PendingMessage、Run 目标 Message 和 Step pending 标记。用户只能显式创建新 Run 重试。
 - 创建 ModelAttempt 时，`AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities` 必须相对于同一集合快照成立；历史 Manifest 不随当前集合变化。Assignment 只能由用户在 Agent 空闲时刷新；加载只影响下一次 eligible `initial|reactive_compaction` ModelAttempt，`provider_retry|fallback` 继续使用固定 Manifest。
-- 每次 Provider 请求必须创建独立 ModelAttempt。完整结构化 Tool block 才能创建 Call。普通模型文本不得触发执行，旧 Attempt 事件不得改变状态。
+- 每次 Provider 请求必须创建独立 ModelAttempt。完整结构化 Tool block 才能创建 Call。`call_ordinal` 使用 LLM Tool choice 逻辑顺序。不完整 block 必须保留 ordinal 账本，但不能创建 Call。普通模型文本不得触发执行，旧 Attempt 事件不得改变状态。
+- `auto_approve` 必须创建 `WAITING_REVIEW` Call 和 Auto Review ModelAttempt。只有明确 `approve` 才能进入 `QUEUED`。
 - Policy 和并发安全是两个独立判断。无法确定 Effect scope 时使用 `full`。无法确定并发安全时使用串行分区。
 - Call 必须先持久化再派发。分区必须按生成顺序执行。Result 必须按 `call_ordinal` Yield。
 - Instance Claim Coordinator 必须阻止不同 Agent、Step 和 Direct Call 的执行中资源冲突。
 - 每个 Call 最多保存一个规范化 Result。
 - SQLite 已提交状态是事实来源。RuntimeEvent、SSE、日志、Projection Decision 和 Provider Cache 不得驱动业务状态。
+- Runtime Snapshot 只包含未归档 Task 和当前运行对象。终态历史使用分页 Route。SSE 必须先订阅和缓冲，再在 `subscription.ready` 后读取 Snapshot，并用 `state_revision` 检测漏失。
+- Task 只能在运行对象全部终态后归档。物理删除只能通过受控清理，并必须检查跨 Task Result/Artifact 引用。
 - Recovery 必须终结执行中的 ModelAttempt 和 Call。系统不得自动重试中断对象；存在 Call 时必须保留副作用账本。
 - Node.js 是默认运行时。Bun 必须运行同一份业务代码。
 - 插件可以替换 Harness Port。插件必须声明兼容情况，Harness 不隔离插件代码。
 - Worker 使用普通 OS 子进程。实现不得声称它提供 OS Sandbox。
+- Server shutdown 先停止 ingress 和新派发，再发送取消并等待宽限期，最后提交可确认终态。无法确认的对象留给 Recovery。v1 不实现进程级单实例互斥。
 - Level 2 的 I1-I12 和 A1-A12 是实现与验收边界。
 
 ## 工作步骤
@@ -75,11 +82,14 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 修改以下领域时，必须增加对应的合同或故障测试：
 
 - 客户端标识、pair 文件、HTTP、HTTPS 或 TLS。
+- HTTP Route Schema、分页、Runtime Snapshot、SSE 握手、归档或受控清理。
 - Policy、Effect scope、Capability Assignment/加载、Prompt Cache 或插件替换。
+- Provider、Model Role、Auto Review 或 Tokenizer 占位。
 - Store 事务、CAS、Context revision 或 Recovery。
 - Context 编辑、Override、TurnGroup、Projection、Compaction、Fork 或跨 Agent Message 复制。
 - ModelAttempt、Tool block 解析、资源 Claim、Partition、Yield 或全局并发限制。
 - Worker 超时、取消、输出限制、Result、Artifact 或 `outcome_unknown`。
+- Automatic Compaction 失败、显式 Run retry 或 Server shutdown。
 
 发布条件见 [08 测试与交付](./docs/architecture/harness-level3/08-testing-and-delivery.md)。不得用一种测试替代另一种测试。
 

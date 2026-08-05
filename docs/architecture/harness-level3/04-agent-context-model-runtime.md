@@ -36,10 +36,11 @@ export interface AgentRecord {
 
 每个 Agent 只有一个 AgentSession。Session 保存：
 
-- 当前 Run。
 - PendingMessage 顺序号。
 - ContextItem 顺序号。
 - Context revision。
+
+Session 不保存可变 `current_run_id`。Runtime 通过唯一索引查询该 Session 的非终态 Run。
 
 普通 Context Fork 创建新 Agent 和新 AgentSession。它不在同一个 Agent 下创建第二个 Session。
 
@@ -65,19 +66,23 @@ Store 在一个事务中：
 每个 AgentSession 最多有一个非终态 Run。
 
 ```text
-READY -> RUNNING -> WAITING -> RUNNING
-  |         |          |
-  +-------> COMPLETED
-  +-------> FAILED
-  +-------> CANCELLED
-  +-------> INTERRUPTED
+READY -> RUNNING -> WAITING -> READY
+  |         |          |        |
+  +---------+----------+------> COMPLETED
+  +---------+----------+------> FAILED
+  +---------+----------+------> CANCELLED
+  +---------+----------+------> INTERRUPTED
 ```
 
-- `READY` 表示可以开始 Step。
-- `RUNNING` 表示模型流或当前分区正在执行。
-- `WAITING` 表示 Call 等待用户或执行结果。
+- `READY` 表示存在 PendingMessage、`initial_step_pending=true`、`tool_continuation_pending=true` 或这些条件的组合，可以开始 Step。
+- `RUNNING` 表示 Step 正在准备或接收模型流。
+- `WAITING` 表示模型流已关闭，Step 正在等待 Review、用户决定、Call 执行或 Yield。
 
-Run 终态后，新用户消息创建新 Run。用户重试也创建新 Run。
+Call 从 `QUEUED` 进入 `EXECUTING` 时，Run 保持 `WAITING`。Yield 完成后，Store 设置 `tool_continuation_pending=true`，并把 Run 设为 `READY`。Tool Result 必须通过下一 Step 的模型请求发送。该 Step 不依赖新 PendingMessage。
+
+模型流在没有 Call 时直接完成 Step。有 PendingMessage 时，Run 可以从 `RUNNING` 进入 `READY`。
+
+Run 终态后，新用户 Message 创建新 Run。普通失败或 `INTERRUPTED` Run 没有无 Message retry 入口。只有 Automatic Compaction 的 `COMPACTION_FAILED` 可以使用显式 retry Route 创建新 Run，并复用原目标和 Step pending 标记。
 
 ## 5. BeginStep
 
@@ -102,11 +107,13 @@ Runtime 在锁内按以下顺序工作：
 3. 按 FIFO 读取 PendingMessage。
 4. 把对应 Message 追加为 ContextItem。
 5. 删除已消费 PendingMessage。
-6. 创建 `MODEL_STREAMING` Step。
-7. 把 Run 设为 `RUNNING`。
-8. 保存 Context ordinal 高水位。
+6. 把已消费 Message ID 按顺序追加到 Run 的 `goal_message_ids_json`，并把结果保存为 Step 的同名快照。
+7. 清除 Run 的 `initial_step_pending` 和 `tool_continuation_pending`。
+8. 创建 `MODEL_STREAMING` Step。
+9. 把 Run 设为 `RUNNING`。
+10. 保存 Context ordinal 高水位。
 
-锁不覆盖模型请求。Prompt 构造或 `PrepareModelAttempt` 失败时，Runtime 调用 `FailStepPreparation` 以 CAS 结束 Step 和 Run，不派发 Provider。已经消费并追加到 Context 的 PendingMessage 保持已提交；没有创建 Call 时不生成空 Side-Effect Ledger。Automatic Compaction 在 `BeginStep` 前失败时，Runtime 保持 Run 为 `READY`，并返回 `COMPACTION_FAILED`。
+锁不覆盖模型请求。Prompt 构造或 `PrepareModelAttempt` 失败时，Runtime 调用 `FailStepPreparation` 以 CAS 结束 Step 和 Run，不派发 Provider。已经消费并追加到 Context 的 PendingMessage 保持已提交；没有创建 Call 时不生成空 Side-Effect Ledger。Automatic Compaction 在 `BeginStep` 前失败时，Store 把当前 `READY` Run 设为 `FAILED`，保留尚未消费的 PendingMessage、Run 目标 Message 和两个 Step pending 标记，并返回 `COMPACTION_FAILED`。用户修改 `compactor` Model Role 或 Provider 配置后创建新 Run 重试。
 
 Step 保存逻辑轮次开始时的 `context_revision_at_start` 和 `context_high_water`。每次 ModelAttempt 保存自己的 Context revision 和 metadata-only Prefix Manifest。系统不保存完整不可变 Prompt。
 
@@ -146,7 +153,7 @@ Task 和 Parent 从调用 Call 推导。模型和推理强度未提供时，Chil
 
 Child 取得 Parent 当前 Policy 预设、Assigned Capabilities 和 Loaded Capabilities 的副本。之后的配置热加载按普通 Agent 规则处理。
 
-`initial_prompt` 作为初始 Context Message。`initial_message` 作为首个 PendingMessage。创建 Child 时必须创建 `READY` Run。缺失的可选项不创建空 Message。
+`initial_prompt` 作为初始 Context Message。`initial_message` 作为首个 PendingMessage。创建 Child 时必须创建 `READY` Run，并设置 `initial_step_pending=true`。缺失的可选项不创建空 Message。
 
 `fork_context=none` 时，`initial_prompt` 和 `initial_message` 至少有一项必须是非空字符串。否则 `subagent_create` 返回 `SUBAGENT_INPUT_REQUIRED`，并且不创建 Agent 或 Run。
 
@@ -255,13 +262,13 @@ Context Builder 根据 Provider 窗口、输出预留、安全余量和各段成
 4. Context Collapse 折叠符合配置的较旧完整片段。
 5. 加入稳定 System Prompt、动态系统内容、Capability Catalog、Attempt Schema Manifest 中的完整 Definition 和模型配置。
 6. Provider Adapter 映射 Tool Call ID 和最终内容块格式。
-7. 使用当前 Provider 和模型的 tokenizer 计算最终输入 token，并检查输出预留和安全余量后的硬上限。
+7. `TokenizerPort` 可用时计算最终输入 token，并检查输出预留和安全余量后的硬上限。v1 默认返回 unavailable。
 
-Plan 的 `proceed` 表示原输入可直接容纳，`project` 表示应用四层后可容纳，`compact` 表示四层后仍需完整 Compaction，`reject` 表示稳定 Prompt、完整 Schema 或输出预留本身已不可能容纳。`compact` 不授权绕过 Automatic Compaction 的 90% admission：未满足该条件时，当前 preparation 返回 `MODEL_CONTEXT_LIMIT` 和手动 Compaction 建议；Provider 在发出任何内容前拒绝时仍可进入 Reactive Compaction。
+Tokenizer 可用时，Plan 使用 `proceed|project|compact|reject`。Tokenizer 不可用时，Plan 设置 `budgetVerified=false` 和 `tokenCount=null`。Builder 跳过依赖 token 阈值的投影决定，但可以应用显式结构规则。Runtime 可以发送未被确认超限的输入，并在 Provider 拒绝时进入 Reactive Compaction。
 
 前四步生成 Context Projection。后三步组装最终模型输入。每一层接收上一层的输出。`snip` 和 `microcompact` 可以在同一次构建中同时生效。四层计算本身是纯函数，不得修改或创建持久化业务对象；`PREPARED` Attempt 提交后，Runtime 可以通过独立 best-effort `CacheProjectionDecisions` 缓存成功使用的 Decision，Preview 不执行该写入。
 
-四层只使用本地 tokenizer、结构规则和已读取的持久化数据。它们不得调用模型、网络、Worker、Plugin Hook 或其他外部服务。相同输入、tokenizer 和配置必须产生相同投影。
+四层只使用 `TokenizerPort`、结构规则和已读取的持久化数据。它们不得调用模型、网络、Worker、Plugin Hook 或其他外部服务。Tokenizer 可用时，相同输入、tokenizer 和配置必须产生相同投影。Tokenizer 不可用时，阶段必须跳过 token 阈值规则并记录诊断。
 
 Context Builder 先从应用 Override 后的有效 Context 末尾按完整 TurnGroup 选择 32,000 token 近期片段。配置可以覆盖该值。边界不得拆分 TurnGroup。`microcompact` 和 Context Collapse 只处理该片段之前的内容。Tool Result Budget 和 `snip` 可以处理近期片段中的单个过大内容。
 
@@ -286,7 +293,7 @@ Prompt Builder 为每段生成 digest、字节数、token 数、来源版本和�
 
 Provider Cache Adapter 必须根据 Provider/模型声明的最小可缓存 token、最大断点数和支持的容器确定性选择提示位置。断点不足时，优先保留最长公共稳定前缀和靠近稳定/动态边界的候选；Adapter 不能为命中缓存而重排、合并、截断或删除 Prompt 段。Provider 不支持缓存时原样发送。缓存提示在 Provider 返回任何内容前被拒绝时，Runtime 可以按显式 retry 策略创建一个正文和 Schema 相同、仅移除缓存提示的新 ModelAttempt。
 
-`PreviewContextBuild` 在 Context preparation lock 下读取当前 Context、PendingMessage 高水位、配置、Registry 和 Capability 状态，但不消费 PendingMessage。它按 FIFO 把该高水位内的 PendingMessage 虚拟追加到预览输入，再调用真实 Builder 的纯计算路径，返回 provider-neutral Prompt 段、每段来源、Override、Projection Decision、token 数、Budget Plan、Catalog/Schema 和 Prefix Manifest。Preview 不调用 `BeginStep`、`PrepareModelAttempt`、Provider Cache Adapter 或任何外部服务，也不写 Projection Decision。响应带全部输入摘要；UI 必须在摘要变化时标记 Preview 已过期。
+`PreviewContextBuild` 在 Context preparation lock 下读取当前 Context、`pending_seq_high_water`、配置、Registry 和 Capability 状态，但不消费 PendingMessage。它按 FIFO 把该高水位内的 PendingMessage 虚拟追加到预览输入，再调用真实 Builder 的纯计算路径，返回 provider-neutral Prompt 段、每段来源、Override、Projection Decision、token 数、Budget Plan、Catalog/Schema 和 Prefix Manifest。Preview 不调用 `BeginStep`、`PrepareModelAttempt`、Provider Cache Adapter 或任何外部服务，也不写 Projection Decision。响应至少携带 `context_revision`、`context_high_water`、`pending_seq_high_water`、配置摘要和 Registry 摘要；UI 必须在任一输入水位或摘要变化时标记 Preview 已过期。
 
 ## 10. Context 编辑
 
@@ -353,15 +360,15 @@ Store 创建同一 Task 中的新 Agent 和 Session。新 Agent 复制源 Agent 
 8. Store 在 Compaction 之后复制 Preserved Segment。
 9. Store 递增 Context revision。
 
-Preserved Segment 使用可配置的 token 软预算。Context Engine 按完整 TurnGroup 从末尾向前选择。一个完整 TurnGroup 可以超过软预算。边界不得拆开 TurnGroup。
+Context Engine 按完整 TurnGroup 从末尾向前选择 Preserved Segment。Tokenizer 可用时，它使用 `preservedSegmentTokens` 软预算。Tokenizer 不可用时，它稳定序列化每个候选 TurnGroup，并使用 UTF-8 `preservedSegmentBytes` 软预算。byte 计数不得记录为 token 计数。一个完整 TurnGroup 可以超过软预算。边界不得拆开 TurnGroup。
 
 Preserved Segment 已覆盖全部有效 Context 时，Context Engine 不调用 Compactor，也不创建空 Compaction。手动和 Automatic Compaction 返回无变化成功。Compact Fork 只复制 Preserved Segment。Reactive Compaction 不可用，并保留原 Provider 大小错误。最终输入已知超过模型限制时，Context Build 返回 `MODEL_CONTEXT_LIMIT`。
 
 摘要必须保留当前目标、用户约束、已完成工作、未完成工作、关键对象 ID、路径、错误、Call outcome、`outcome_unknown` 和下一步。Message、已有 Compaction、TurnGroup 和 ContextOverride 复制并映射。Result 和 Artifact 保留引用。Projection Decision 不复制。
 
-Compactor 使用独立的摘要请求。该请求只包含摘要指令和投影后的旧前缀，不包含 Agent Capability Definition 或 Tool。Model Gateway 不解析该请求中的 Tool block。
+Compactor 使用 `modelRoles.compactor` 和普通 Model Gateway。每个摘要 Provider 请求创建 `kind=compaction` ModelAttempt。请求只包含摘要指令和投影后的旧前缀，不包含 Agent Capability Definition 或 Tool。Model Gateway 不解析该请求中的 Tool block。
 
-Compactor 只接受非空纯文本。摘要默认不能超过 8,000 token。配置可以覆盖该值。空摘要、超限摘要或 Provider 失败时，Compactor 返回 `COMPACTION_FAILED`。它不得截断摘要后提交。
+Compactor 只接受非空纯文本，并把 `summaryMaxTokens` 作为 Provider 输出上限。Provider 返回可靠 usage 且确认超限时，Compactor 返回 `COMPACTION_FAILED`。空摘要或 Provider 失败也返回该错误。Compactor 不得截断摘要后提交。
 
 revision 冲突时，Store 不写摘要。调用者可以重新构建。
 
@@ -378,9 +385,9 @@ revision 冲突时，Store 不写摘要。调用者可以重新构建。
 - ModelAttempt 的 `provider_input_tokens`、`provider_output_tokens` 和 `provider_context_window_tokens` 都存在。
 - `(provider_input_tokens + provider_output_tokens) / provider_context_window_tokens >= 0.90`。
 
-Runtime 在下一次 `BeginStep` 前生成四层 Context Projection。投影输入低于窗口 90% 时，Runtime 跳过完整 Compaction。投影输入仍达到 90% 时，Runtime 执行完整 Compaction。
+Tokenizer 可用时，Runtime 在下一次 `BeginStep` 前生成四层 Context Projection。投影输入低于窗口 90% 时，Runtime 跳过完整 Compaction。投影输入仍达到 90% 时，Runtime 执行完整 Compaction。Tokenizer 不可用时，Runtime 根据上一成功 Agent ModelAttempt 的可靠 Provider usage 直接执行完整 Compaction。
 
-usage、窗口大小或可靠 tokenizer 缺失时，Runtime 不得猜测并自动执行完整 Compaction。用户仍可以手动执行。Context Build 确认投影输入超过模型限制时，它返回 `MODEL_CONTEXT_LIMIT`，不得发送已知过长的请求。
+usage 或窗口大小缺失时，Runtime 不得猜测并自动执行完整 Compaction。用户仍可以手动执行。Context Build 确认投影输入超过模型限制时，它返回 `MODEL_CONTEXT_LIMIT`，不得发送已知过长的请求。
 
 ### 12.3 Reactive Compaction
 
@@ -405,9 +412,9 @@ Model Gateway 把 Provider 流转换为统一事件：
 export type ModelStreamPayload =
   | { readonly kind: 'text_delta'; readonly text: string }
   | { readonly kind: 'thinking_delta'; readonly text: string }
-  | { readonly kind: 'tool_start'; readonly providerCallId: string }
-  | { readonly kind: 'tool_delta'; readonly providerCallId: string; readonly bytes: string }
-  | { readonly kind: 'tool_end'; readonly providerCallId: string }
+  | { readonly kind: 'tool_start'; readonly providerCallId: string; readonly toolOrdinal: number }
+  | { readonly kind: 'tool_delta'; readonly providerCallId: string; readonly toolOrdinal: number; readonly bytes: string }
+  | { readonly kind: 'tool_end'; readonly providerCallId: string; readonly toolOrdinal: number }
   | { readonly kind: 'stream_end'; readonly usage?: ProviderUsage }
   | { readonly kind: 'stream_error'; readonly error: LensError }
 
@@ -426,11 +433,15 @@ export interface ProviderUsage {
 }
 ```
 
+Provider Adapter 必须在构造 `ModelStreamEvent` 前验证每个 `providerCallId` 非空、UTF-8 不超过 4096 byte，且不含 ASCII control。start/delta/end 任一事件违反规则，或同一 ordinal 的 ID 不一致时，Adapter 只生成规范化 `stream_error(code=MODEL_TOOL_BLOCK_INVALID)`，不得把无效 ID 放入统一事件、日志正文或 RuntimeEvent。顺序协调器先提交此前已经接受的连续 ordinal，再执行最终 `FailModelStream`；无效 ID 对应的 block 不是已接受 ordinal，不写 `incomplete` 账本项。
+
 Model Gateway 只在 Provider Adapter 确认三个值可靠时返回 `usage`。部分值或估算值必须省略。
+
+Provider Adapter 必须按 LLM 返回的 Tool choice 逻辑顺序分配从 1 开始的 `toolOrdinal`。交错 Tool block 的所有事件保留各自 ordinal。Adapter 必须按 ordinal 向 Call Coordinator 交付完整 block。较晚 block 先完成时，Adapter 只缓冲该 block，不得重新编号。连续 ordinal 的完整 block 必须立即交付，不能等待后续 block。
 
 Model stream coordinator gate 必须按 `attempt_id + sequence` 串行处理内容事件、`stream_end`、`stream_error` 和 Reactive Compaction admission。`tool_end` 引发的 Call 持久化也在该顺序内登记。该 gate 必须防止首个内容事件与 retry、fallback 或 Reactive Compaction 同时通过。
 
-只有 Step 当前活动且状态为 `STREAMING` 的 ModelAttempt 可以通过 gate。旧 Attempt、重复 sequence、终态后的事件和不匹配的 Provider Call ID 只写诊断。它们不得追加 Message、创建 Call、关闭 Partition 或改变状态。
+只有 Step 当前活动且状态为 `STREAMING` 的 `kind=agent` ModelAttempt 可以通过 Agent stream gate。旧 Attempt、重复 sequence、终态后的事件、不匹配的 Provider Call ID 和不匹配的 Tool ordinal 只写诊断。它们不得追加 Message、创建 Call、关闭 Partition 或改变状态。
 
 首个 text、thinking 或 Tool part 到达时，Store 以 CAS 写入 `content_started_at`。从该时刻开始，该 Attempt 禁止透明 retry 和 fallback。Provider retry、fallback 和 Reactive Compaction retry 都必须先终结当前 Attempt，再通过第 5 节的 preparation 路径创建更高 ordinal 的新 ModelAttempt。
 
@@ -440,13 +451,34 @@ Model stream coordinator gate 必须按 `attempt_id + sequence` 串行处理内�
 
 Model Gateway 在 `tool_end` 后把完整 block 和 Attempt Schema Manifest 交给 Call Coordinator。Call Coordinator 不等待 `stream_end`，也不读取此后变化的 Loaded Capabilities。
 
+### 13.1 Compaction 与 Auto Review
+
+`kind=compaction` 和 `kind=auto_review` ModelAttempt 使用相同 Provider Adapter、状态、retry/fallback 和 usage 归一化。它们不通过 Agent stream gate，不加载 Attempt Schema Manifest，也不产生 Tool Call。
+
+Auto Review 使用 `modelRoles.auto-review`。Runtime 从 Step 的 `goal_message_ids_json` 构造 `CurrentGoalView`。该列表是当前 Run 截至该 Step 已消费的全部 PendingMessage 快照。Tool continuation Step 没有消费新 Message 时沿用上一列表。Runtime 按已保存顺序读取这些 Message，并稳定序列化 Message ID、origin、origin Agent、正文 byte length、正文 SHA-256 和正文。该过程是本地确定性转换，不调用模型，也不读取该 Step 开始后到达的 Message。
+
+完整序列化超过 `autoReview.goalMaxBytes` 时，Runtime 保存完整来源摘要和 byte length，并在 UTF-8 code point 边界保留等量头尾正文。奇数字节保留给头部。该 excerpt 明确记录省略 byte 数。byte 上限不表示 token 估算。默认 `goalMaxBytes=32768`。
+
+Auto Review 输入包含固定 review prompt、`CurrentGoalView`、Capability Definition 摘要、规范化参数、解析目标、Effect Scope 和 Resource Claim。Call 和 ModelAttempt 保存相同 `review_input_digest`/`input_digest`。`provider_retry|fallback` 必须复用同一份进程内 Provider-neutral 输入。进程重启后不得重建自动 retry。Recovery 中断所属 Step，并为仍在复核的 Call 创建取消 Result；它不得把 Call 恢复为可继续处理的 `WAITING_USER`。
+
+输出 Schema 为：
+
+```ts
+export interface AutoReviewOutput {
+  readonly decision: 'approve' | 'escalate'
+  readonly reason: string
+}
+```
+
+Store 必须先在一个事务中创建 `WAITING_REVIEW` Call 和第一个 `kind=auto_review` ModelAttempt。Runtime 以 CAS 启动 Attempt，再派发 Provider。明确 `approve` 时，Store 原子完成 Attempt，并把 Call 改为 `QUEUED`。`escalate`、拒绝性非结构化输出、Schema 错误、超时或 Provider 失败时，Store 终结 Attempt，并把 Call 改为 `WAITING_USER`。Auto Review 不直接创建取消 Result。
+
 ## 14. 模型流结束
 
 `stream_end` 到达后，Runtime：
 
-1. 验证事件属于当前活动 ModelAttempt，并等待此前所有完整 `tool_end` 完成 Call 持久化。
+1. 验证事件属于当前活动 ModelAttempt，并等待全部已知 Tool ordinal 写入 `call|incomplete` 顺序账本。
 2. 关闭当前开放分区。
-3. 保存包含有序 `text`、`thinking` 和 `tool_use` part 的最终 Assistant Message。存在 Call 时只创建不含 ContextItem 的 `OPEN` TurnGroup；没有 Call 时创建单项 `COMPLETE` TurnGroup 和 ContextItem。
+3. 保存包含有序 `text`、`thinking` 和已形成 Call 的 `tool_use` part 的最终 Assistant Message。`disposition=incomplete` 不生成 `tool_use` part。存在 Call 时只创建不含 ContextItem 的 `OPEN` TurnGroup；没有 Call 时创建单项 `COMPLETE` TurnGroup 和 ContextItem。
 4. 把 ModelAttempt 设为 `COMPLETED`，保存可靠 Provider usage 和缓存 usage 诊断。
 5. 设置 `steps.stream_closed=1`。
 6. 没有 Call 时完成 TurnGroup 和 Step。
@@ -462,10 +494,10 @@ Model Gateway 返回错误时，Runtime 先判断第 12.3 节的 Reactive Compac
 
 Provider 尚未返回任何模型内容并且当前 Attempt 没有 Call 时，Runtime 可以依据显式 retry/fallback 配置终结当前 Attempt，再准备新的 ModelAttempt。收到任意 text、thinking 或 Tool part 后禁止该路径。Prompt 大小错误优先按第 12.3 节判断 Reactive Compaction。
 
-最终失败处理先等待此前所有完整 `tool_end` 完成 Call 持久化。Store 把当前 ModelAttempt 设为 `FAILED` 并关闭开放分区。已完成 Result 保持不变。Store 为 `WAITING_USER` 和 `QUEUED` Call 创建取消 Result，并为 `EXECUTING` Call 创建 interrupted Result。Store 按需设置 `outcome_unknown=true`。
+最终失败处理先等待此前所有 Tool ordinal 进入顺序账本。Store 把当前 ModelAttempt 设为 `FAILED` 并关闭开放分区。已完成 Result 保持不变。Store 先取消 `WAITING_REVIEW` Call 的活动 Auto Review Attempt，再为 `WAITING_REVIEW`、`WAITING_USER` 和 `QUEUED` Call 创建取消 Result。`EXECUTING` Call 创建 interrupted Result。Store 按需设置 `outcome_unknown=true`。
 
 Attempt 已输出部分 text 或 thinking 时，Store 保存带 `incomplete=true` 和 `attempt_id` 的不可直接改写 Assistant Message。没有 Call 时，该 Message 使用单项 `COMPLETE` TurnGroup 和 ContextItem。Attempt 已创建 Call 时，Store 等全部 Call 达到 `COMPLETED`，再按 `call_ordinal` 创建 Failed Attempt Side-Effect Ledger Message、`side_effect_ledger` TurnGroup 和可见单项 ContextItem。Ledger 的 `structured_json` 保存 Call selector、outcome、`outcome_unknown`、错误、Result/Artifact ID 和部分 Assistant Message ID；它不创建孤立 Result ContextItem，也不把 Call 标为 `YIELDED`。Message、Group 和 ContextItem 以 `attempt_id` 一起幂等创建，并与 Step、Run 转 `FAILED` 位于同一事务。
 
-事务提交后，Runtime 取消模型和执行中 Adapter。Claim Coordinator 等到底层 Adapter Promise settled 或 Worker 进程退出后，再释放这些执行中 Call 的 `ActiveExecutionLease`，并唤醒两个调度器。失败 Step 不执行正常 Yield，也不自动启动下一次模型请求。没有 Call 时不创建空 Ledger。
+事务提交后，Runtime 取消模型和执行中 Adapter。Claim Coordinator 等到底层 Adapter Promise settled 或 Worker 进程退出后，再释放这些执行中 Call 的 `ActiveExecutionLease`，并唤醒两个调度器。失败 Step 不执行正常 Yield，也不创建 retry 或 continuation 模型请求。没有 Call 时不创建空 Ledger。
 
-新 PendingMessage 保留。用户可以创建新 Run 重试。
+新 PendingMessage 保留。失败事务提交时已经存在未消费 PendingMessage，则按 06 分册的终结规则创建只承接这些消息的新 `READY` Run；否则，后续用户 Message 入队时创建新 Run。该路径不复制失败 Run 的目标或 Step pending 标记，也不恢复失败 Step。
