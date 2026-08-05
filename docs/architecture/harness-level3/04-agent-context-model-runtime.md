@@ -278,7 +278,7 @@ Context Builder 先从应用 Override 后的有效 Context 末尾按完整 TurnG
 
 每个投影单元的 Projection Decision 可以写入 `projection_decisions`。Builder 为同一 anchor 和 stage 内的每个单元生成稳定 `decision_key`，因此一个 Message 中多个可裁剪 part 不会互相覆盖。单来源 Decision 使用该来源摘要；跨多个 ContextItem 的 Decision 必须对全部有序依赖项计算 `source_set_digest` 和 `override_set_digest`，`anchor_context_item_id` 只用于归属，不能代替依赖校验。复用前必须逐项匹配键、来源集合摘要、Override 集合摘要、tokenizer ID、阶段版本和配置摘要。不匹配时重新计算。用户重置时删除所选 Decision；它不删除 ContextItem，也不移动 Compaction 边界。
 
-某一层失败时，Context Builder 使用该层之前的投影继续，并记录 `CONTEXT_PROJECTION_FAILED` 诊断。它不得输出失败层的部分结果。Provider 或模型没有可靠 tokenizer 时，Runtime 不得用字符数判断是否触发 Automatic Compaction，也不得把估算值标记为已验证硬上限。
+某一层失败时，Context Builder 使用该层之前的投影继续，并记录 `runtime.notice/context_projection_degraded` 诊断。该诊断不是 `LensError`，不得终止 Context Build 或阻止 Provider 请求。Builder 不得输出失败层的部分结果。Provider 或模型没有可靠 tokenizer 时，Runtime 不得用字符数判断是否触发 Automatic Compaction，也不得把估算值标记为已验证硬上限。
 
 Prompt Builder 依次物化稳定核心、稳定项目与 Agent 指令、Catalog、Attempt Schema Manifest、必需动态环境、有效 Context、本轮输入。每段内部稳定序列化；Capability Schema 按 `kind + capability_id + definition_version` 排序。动态时间戳、随机 ID、usage 和诊断不能进入可缓存稳定前缀，非本轮必需的波动环境数据不得默认注入。
 

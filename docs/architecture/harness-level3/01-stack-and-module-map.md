@@ -135,7 +135,7 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - 每 Step 和实例全局并发上限。
 - Tool Result Budget、`snip`、`microcompact` 和 Context Collapse 的预算。
 - Context 输出预留、安全余量和 Provider Prompt Cache 提示。
-- Capability Catalog View 和搜索 Result 预算。
+- Capability Catalog View 和 Capability 搜索结果预算。
 - Preserved Segment token 预算、Compaction 模型和 Compaction 配置。
 - 新 Agent 的 Capability 自动分配规则。
 - 日志级别和暂定事件选项。

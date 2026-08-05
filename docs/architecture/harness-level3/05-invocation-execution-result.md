@@ -50,7 +50,7 @@ Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 
 
 Capability Registry 从 `agent_assigned_capabilities` 生成完整 Catalog。Catalog Entry 只包含 `id`、`version`、`kind`、短描述、搜索提示、加载模式、model surfaces 和 Definition digest。完整 Skill 正文、Callable Schema、MCP 描述和 Command/LSP 说明不得进入 Entry。
 
-Prompt 中的 Catalog View 是完整 Catalog 的稳定预算视图。它只由 Assignment、load mode 和 Definition metadata 决定，不写入当前 Loaded 标记；先列 eager Entry，再按 `kind + capability_id + version` 填入 deferred Entry。这样，加载 deferred Capability 不会使 Catalog 前缀本身变化。超过 Catalog 预算时，末尾必须包含各 kind 的省略数量和使用 `capability_search` 的机器可读提示。省略只影响目录视图，`capability_search` 仍搜索完整 Catalog。
+Prompt 中的 Catalog View 是完整 Catalog 的稳定预算视图。它只由 Assignment、load mode 和 Definition metadata 决定，不写入当前 Loaded 标记；先列 eager Entry，再按 `kind + capability_id + definition_version` 填入 deferred Entry。这样，加载 deferred Capability 不会使 Catalog 前缀本身变化。超过 Catalog 预算时，末尾必须包含各 kind 的省略数量和使用 `capability_search` 的机器可读提示。省略只影响目录视图，`capability_search` 仍搜索完整 Catalog。
 
 `capability_search` 是核心 eager Capability：
 
@@ -71,7 +71,7 @@ export interface CapabilitySearchInput {
 
 用户可以通过 UI 加载或卸载 deferred Capability。加载状态变化只影响后续 `PrepareModelAttempt(reason=initial|reactive_compaction)`，不改变已创建 Attempt；`provider_retry|fallback` 必须复用原 Manifest。eager Capability 不能卸载。加载和卸载都不能改变 Assignment，也不能绕过 Call 时的 Policy。
 
-`PrepareModelAttempt` 从事务中同一时刻的 Assigned/Loaded 集合快照选择本次输入并生成 Attempt Schema Manifest。默认选择全部 eager 和 Loaded deferred Definition；若预算无法容纳完整有效 Callable Schema 或 instruction 正文，Builder 必须返回可诊断的 `MODEL_CONTEXT_LIMIT`，不得截断 Definition 或静默换成别的 Capability。Manifest 按 `kind + capability_id + version` 稳定排序并把每项实际发送的全部 model surface 复制到 `attempt_capability_schemas`。
+`PrepareModelAttempt` 从事务中同一时刻的 Assigned/Loaded 集合快照选择本次输入并生成 Attempt Schema Manifest。默认选择全部 eager 和 Loaded deferred Definition；若预算无法容纳完整有效 Callable Schema 或 instruction 正文，Builder 必须返回可诊断的 `MODEL_CONTEXT_LIMIT`，不得截断 Definition 或静默换成别的 Capability。Manifest 按 `kind + capability_id + definition_version` 稳定排序并把每项实际发送的全部 model surface 复制到 `attempt_capability_schemas`。
 
 Definition 的 `callable_schema` surface 进入 Provider Tool/Function 容器，`prompt_instruction` surface 进入稳定 Capability Prompt 段。两者都属于 Attempt Schema Manifest 和预算。Model Gateway 和 Call Coordinator 只能使用当前 Attempt Manifest 中包含 callable surface 的 Definition。
 

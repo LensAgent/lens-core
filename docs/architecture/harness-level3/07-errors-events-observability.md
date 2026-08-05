@@ -64,7 +64,6 @@ export interface LensError {
 | `CONTEXT_GROUP_INVALID` | 422 | 操作拆分、引用或遇到不完整 TurnGroup |
 | `CONTEXT_OVERRIDE_CONFLICT` | 409 | Override 的来源摘要已经变化 |
 | `CONTEXT_OVERRIDE_OVERLAP` | 409 | 新 Override 与同一 TurnGroup 中的既有来源覆盖范围相交 |
-| `CONTEXT_PROJECTION_FAILED` | 422 | 某层投影失败并降级到上一层输入 |
 | `FORK_SOURCE_CHANGED` | 409 | Fork 构建期间源 Context 已变化 |
 | `SUBAGENT_TARGET_INVALID` | 422 | 消息目标不满足同 Task Subagent 规则 |
 | `SUBAGENT_INPUT_REQUIRED` | 422 | `fork_context=none` 缺少非空初始内容 |
@@ -243,7 +242,7 @@ export interface RuntimeNoticeEvent extends RuntimeEventBase {
 }
 ```
 
-Context Projection 层降级、Automatic Compaction 跳过、完整 Compaction 提交和 Reactive Compaction 结果可以使用 `runtime.notice`。事件只携带对象 ID、计数、触发原因和错误码。它不得携带被裁剪正文或 Compaction 摘要。
+Context Projection 层降级使用 `runtime.notice`，固定诊断 code 为 `context_projection_degraded`。该 code 不是 `LensError`，没有 HTTP status，也不得使 Context Build 或 Provider 请求失败。Automatic Compaction 跳过、完整 Compaction 提交和 Reactive Compaction 结果也可以使用 `runtime.notice`。事件只携带对象 ID、计数、触发原因和诊断 code。它不得携带被裁剪正文或 Compaction 摘要。
 
 ## 5. Event Bus 与 SSE
 
