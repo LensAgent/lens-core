@@ -1,0 +1,419 @@
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R4 V4 -->
+
+# 07 错误、事件和监控
+
+状态：RuntimeEvent 基础字段、Snapshot/SSE 握手和漏失检测是稳定合同。扩展事件、日志接收器、指标和 Trace 设计暂定。
+
+本册定义当前错误合同、Snapshot、RuntimeEvent、结构化日志和健康检查。业务状态仍以 SQLite 为准。
+
+## 1. LensError
+
+模块必须把外部错误转换为 `LensError`。
+
+```ts
+export interface LensError {
+  readonly code: ErrorCode
+  readonly safeMessage: string
+  readonly retryable: boolean
+  readonly httpStatus: number
+  readonly details?: Readonly<Record<string, string | number | boolean | null>>
+  readonly cause?: unknown
+}
+```
+
+`cause` 只供进程内诊断。HTTP、Result、Context 和 RuntimeEvent 不得包含原始异常对象。
+
+## 2. 错误码
+
+### 2.1 Access
+
+| Code | HTTP | 含义 |
+|---|---:|---|
+| `CLIENT_ID_REQUIRED` | 401 | 缺少客户端标识 Header |
+| `CLIENT_ID_INVALID` | 400 | 客户端标识格式无效 |
+| `CLIENT_UNVERIFIED` | 403 | pair 文件中的记录未验证 |
+| `PAIR_FILE_INVALID` | 503 | 当前没有可用的 pair 文件 |
+| `PAIR_FILE_CAPACITY` | 503 | pair 文件达到记录数或 byte 上限 |
+| `REQUEST_TOO_LARGE` | 413 | 请求超过大小限制 |
+| `RESERVED_FIELD_FORBIDDEN` | 400 | 请求提交 Runtime 保留字段 |
+| `SCHEMA_INVALID` | 400 | Route 参数、query 或正文不符合 Schema |
+
+### 2.2 Config 与 Plugin
+
+| Code | HTTP | 含义 |
+|---|---:|---|
+| `CONFIG_INVALID` | 422 | 配置不能通过 Schema |
+| `CONFIG_CONFLICT` | 409 | 文件摘要已经变化 |
+| `PLUGIN_LOAD_FAILED` | 503 | 插件无法加载 |
+| `PLUGIN_RUNTIME_UNSUPPORTED` | 422 | 插件不支持当前运行时 |
+| `CAPABILITY_UNAVAILABLE` | 422 | 已绑定的 Capability Definition 或 Adapter 无法解析 |
+| `CAPABILITY_NOT_ASSIGNED` | 422 | 加载请求不在 Agent Assignment 中 |
+| `CAPABILITY_NOT_LOADED` | 422 | Call selector 不在当前 Attempt Schema Manifest 中 |
+
+### 2.3 Task、Agent 与 Context
+
+| Code | HTTP | 含义 |
+|---|---:|---|
+| `TASK_NOT_FOUND` | 404 | Task 不存在 |
+| `AGENT_NOT_FOUND` | 404 | Agent 不存在 |
+| `RUN_NOT_FOUND` | 404 | Run 不存在 |
+| `STEP_NOT_FOUND` | 404 | Step 不存在 |
+| `MODEL_ATTEMPT_NOT_FOUND` | 404 | ModelAttempt 不存在 |
+| `MESSAGE_NOT_FOUND` | 404 | Message 不存在 |
+| `PENDING_MESSAGE_NOT_FOUND` | 404 | PendingMessage 不存在或已经被消费 |
+| `CONTEXT_ITEM_NOT_FOUND` | 404 | ContextItem 不存在 |
+| `AGENT_PARENT_INVALID` | 422 | Parent 不存在、跨 Task 或形成环 |
+| `AGENT_BUSY` | 409 | Agent 有非终态 Run，不能刷新 Capability |
+| `RUN_TERMINAL` | 409 | Run 已经终结 |
+| `RUN_NOT_RETRYABLE` | 409 | Run 不满足显式重试条件 |
+| `REVISION_CONFLICT` | 409 | 对象 revision 已变化 |
+| `TASK_ARCHIVED` | 409 | 归档 Task 不接受该修改 |
+| `TASK_NOT_ARCHIVABLE` | 409 | Task 仍有非终态运行对象 |
+| `PURGE_REFERENCE_CONFLICT` | 409 | 受控清理仍存在运行对象或跨 Task 引用 |
+| `PAGE_CURSOR_INVALID` | 400 | cursor 无效或不匹配 Route 和过滤条件 |
+| `PAGE_REVISION_CONFLICT` | 409 | 分页集合已变化 |
+| `SNAPSHOT_TOO_LARGE` | 413 | Runtime Snapshot 超过实体上限 |
+| `CONTEXT_LOCKED` | 409 | 目标位于最近 Compaction 之前 |
+| `CONTEXT_ORDER_INVALID` | 422 | 重排列表不完整或包含重复项 |
+| `CONTEXT_GROUP_INVALID` | 422 | 操作拆分、引用或遇到不完整 TurnGroup |
+| `CONTEXT_OVERRIDE_CONFLICT` | 409 | Override 的来源摘要已经变化 |
+| `CONTEXT_OVERRIDE_OVERLAP` | 409 | 新 Override 与同一 TurnGroup 中的既有来源覆盖范围相交 |
+| `CONTEXT_OVERRIDE_NOT_FOUND` | 404 | ContextOverride 不存在 |
+| `FORK_SOURCE_CHANGED` | 409 | Fork 构建期间源 Context 已变化 |
+| `SUBAGENT_TARGET_INVALID` | 422 | 消息目标不满足同 Task Subagent 规则 |
+| `SUBAGENT_INPUT_REQUIRED` | 422 | `fork_context=none` 缺少非空初始内容 |
+| `MESSAGE_REQUEST_KEY_REQUIRED` | 428 | 用户 Message 缺少 Idempotency-Key |
+| `MESSAGE_REQUEST_KEY_CONFLICT` | 409 | 同一 Message 请求键绑定不同目标或正文 |
+| `IDEMPOTENCY_KEY_INVALID` | 400 | Idempotency-Key 重复、长度或字符集无效 |
+
+### 2.4 Call 与 Policy
+
+| Code | HTTP | 含义 |
+|---|---:|---|
+| `CALL_NOT_FOUND` | 404 | Call 不存在 |
+| `CALL_STATE_CONFLICT` | 409 | Call state 不允许当前操作；`expected_revision` 失配仍使用 `REVISION_CONFLICT` |
+| `CALL_ARGUMENTS_INVALID` | 422 | Tool 参数不能解析或不符合 Schema |
+| `CALL_WAITING_USER` | 409 | Call 等待用户决定 |
+| `POLICY_PRESET_MISSING` | 409 | 当前预设或 Capability policy 不存在 |
+| `DIRECT_REQUEST_KEY_REQUIRED` | 428 | Direct Call 缺少 Idempotency-Key |
+| `DIRECT_REQUEST_KEY_CONFLICT` | 409 | 同一请求键绑定不同内容 |
+| `PARTITION_CONFLICT` | 409 | Call 不能加入预期分区 |
+
+### 2.5 Model、Worker 与 Result
+
+| Code | HTTP | 含义 |
+|---|---:|---|
+| `MODEL_STREAM_FAILED` | 502 | Provider 流失败 |
+| `MODEL_ATTEMPT_CONFLICT` | 409 | ModelAttempt 已终态、不是当前 Attempt 或 revision 已变化 |
+| `MODEL_CONTEXT_LIMIT` | 413 | 模型输入超过 Provider 上下文限制 |
+| `MODEL_MEDIA_TOO_LARGE` | 413 | 模型输入中的媒体超过 Provider 限制 |
+| `MODEL_TOOL_BLOCK_INVALID` | 422 | Tool block 不完整或无效 |
+| `COMPACTION_FAILED` | 502 | 完整 Compaction 请求或提交失败 |
+| `AUTO_REVIEW_FAILED` | 502 | Auto Review 输出无效、超时或 Provider 失败 |
+| `WORKER_START_FAILED` | 503 | 子进程不能启动 |
+| `WORKER_TIMEOUT` | 504 | Call 超时 |
+| `WORKER_CANCELLED` | 409 | Call 已取消 |
+| `RESULT_NORMALIZATION_FAILED` | 422 | 输出不能规范化 |
+| `RESULT_TOO_LARGE` | 413 | 输出超过上限 |
+| `ARTIFACT_NOT_FOUND` | 404 | Artifact 文件不存在 |
+| `RESULT_NOT_FOUND` | 404 | Result 不存在 |
+| `RANGE_NOT_SATISFIABLE` | 416 | Artifact Range 无效或不受支持 |
+| `OUTCOME_UNKNOWN` | 409 | Call 可能已经产生副作用 |
+
+### 2.6 Store 与 Recovery
+
+| Code | HTTP | 含义 |
+|---|---:|---|
+| `STORE_BUSY` | 503 | Store 队列暂时不可用 |
+| `STORE_UNAVAILABLE` | 503 | Store 尚未启动或已经关闭 |
+| `STORE_CONSTRAINT_FAILED` | 409 | 数据关系或唯一约束失败 |
+| `MIGRATION_FAILED` | 503 | migration 失败 |
+| `RECOVERY_INCOMPLETE` | 503 | Recovery 尚未完成 |
+| `INTERNAL_ERROR` | 500 | 未分类内部错误 |
+
+## 3. Snapshot
+
+Runtime Snapshot 是客户端建立当前运行视图的入口。它不是完整历史导出。
+
+Store 在一个 SQLite 只读事务中读取有界运行状态和十进制 `state_revision`。Snapshot 只包含 02A 定义的未归档 Task、Agent、Session、PendingMessage、非终态运行对象、attention 和 Capability 摘要。Config、pair 和插件状态分别使用 `config_digest`、`pair_digest` 和 `runtime_contract_digest`。
+
+终态 Run、Step、ModelAttempt、Partition、Call、Message、Context、Result 和 Artifact 通过 02A 的对象或分页 Route 读取。客户端不得假定 Snapshot 能替代历史 Route。
+
+Snapshot 不得静默截断。达到实体上限时，Access Server 返回 `SNAPSHOT_TOO_LARGE`。客户端必须使用 Task Route 归档不再运行的 Task，再重新读取 Snapshot。
+
+每个允许客户端更新的可变对象仍使用自己的 `revision` 执行 CAS。只通过 owner-scoped 分页 Route 暴露的派生或内部对象可以没有独立 revision。`state_revision` 只用于标识 SQLite 客户端可见事务和检测 SSE 漏失。它不能替代对象 revision。
+
+## 4. RuntimeEvent
+
+当前事件合同只有四个 kind：
+
+```ts
+export type RuntimeEvent =
+  | StreamDeltaEvent
+  | EntityChangedEvent
+  | AttentionRequiredEvent
+  | RuntimeNoticeEvent
+```
+
+通用字段：
+
+```ts
+export interface RuntimeEventBase {
+  readonly instance_epoch: string
+  readonly subscription_id: string
+  readonly sequence: number
+  readonly state_revision: string
+  readonly metadata_revision: string
+  readonly occurred_at: string
+  readonly kind: string
+}
+```
+
+`state_revision` 和 `metadata_revision` 使用 02A 的 `DecimalRevisionStringSchema`。它们是规范的非负 SQLite int64 十进制字符串。实现必须以 `BigInt` 或等价精确整数比较，不得转为 JavaScript `Number` 或执行字典序比较。
+
+`RuntimeEventBase` 是 SSE wire envelope。Event Bus 入队前使用下列 publication 类型：
+
+```ts
+type RuntimeDeliveryKey = 'instance_epoch' | 'subscription_id' | 'sequence'
+type RuntimeRevisionKey = 'state_revision' | 'metadata_revision'
+
+type WithoutRuntimeEnvelope<T> = T extends RuntimeEventBase
+  ? Omit<T, RuntimeDeliveryKey | RuntimeRevisionKey>
+  : never
+
+export type RuntimeEventPublication =
+  | Omit<EntityChangedEvent, RuntimeDeliveryKey | 'metadata_revision'>
+  | WithoutRuntimeEnvelope<Exclude<RuntimeEvent, EntityChangedEvent>>
+```
+
+Store 创建 `entity.changed` publication，并提供该事务提交的 `state_revision`。Model Gateway 和其他生产者创建的 publication 不含 revision。Event Bus 入队时从 mirror 为非业务事件补齐两个 revision，并为 `entity.changed` 补齐 `metadata_revision`。Event Bus fanout 时再为每个订阅者加入 `instance_epoch`、`subscription_id` 和连续 `sequence`，形成 `RuntimeEvent`。生产者不得预分配 wire sequence，也不得自行读取 revision mirror。
+
+### 4.1 `stream.delta`
+
+用于模型文本、Tool 参数和短进度通知。
+
+```ts
+export interface StreamDeltaEvent extends RuntimeEventBase {
+  readonly kind: 'stream.delta'
+  readonly step_id: string
+  readonly attempt_id: string
+  readonly stream_sequence: number
+  readonly delta_type: 'text' | 'thinking' | 'tool' | 'progress'
+  readonly text?: string
+  readonly provider_call_id?: string
+}
+```
+
+`stream.delta` 可以丢失。最终 Assistant、Call 和 Result 必须从对象 Route 或分页 Route 读取。该事件不能推进客户端的已应用 `state_revision`。
+
+### 4.2 `entity.changed`
+
+```ts
+export interface ChangedEntityRef {
+  readonly entity_type: 'task' | 'agent' | 'session' | 'pending_message' | 'run' | 'step' | 'model_attempt' | 'partition' | 'call' | 'message' | 'context_item' | 'context_override' | 'result' | 'artifact' | 'capability_assignment' | 'loaded_capability'
+  readonly entity_id: string
+  readonly owner_id: string | null
+  readonly read_route: string
+  readonly revision: number | null
+  readonly change: 'created' | 'updated' | 'deleted'
+}
+
+export interface EntityChangedEvent extends RuntimeEventBase {
+  readonly kind: 'entity.changed'
+  readonly changes: readonly ChangedEntityRef[]
+}
+```
+
+每个客户端可见 SQLite 事务发布一个 `entity.changed`。`changes` 必须列出该事务修改的全部客户端可见实体。删除项保留已删除 ID，并使用 `change=deleted`。事件只告诉客户端重新读取对象或使本地缓存失效。它不携带状态补丁。
+
+`entity_id` 是实体自己的主 ID。Capability Assignment 和 Loaded Capability 使用 `capability_id`，并把 `agent_id` 放入 `owner_id`。Session 使用 `session_id`，并把 `agent_id` 放入 `owner_id`。PendingMessage 使用 `pending_message_id`，并把 `session_id` 放入 `owner_id`。Partition 使用 `partition_id`，并把 `step_id` 放入 `owner_id`。ContextItem 和 ContextOverride 使用自己的 ID，并把 `agent_id` 放入 `owner_id`。其他实体的 `owner_id` 可以为空。
+
+`read_route` 是已替换 path 参数的相对核心 Route。Session 指向 Agent detail。PendingMessage 指向 `/api/v1/pending-messages/:pending_message_id` 对象 Route，且 `revision=null`；对象已经被消费时返回 `404 PENDING_MESSAGE_NOT_FOUND`。Partition 指向 Step partition page，且 `revision=null`。Capability 指向 Agent capability page。ContextItem 指向 Agent Context page。ContextOverride 指向其对象 Route。删除事件的 Route 可以返回 `404`，客户端仍须使本地项失效。
+
+### 4.3 `attention.required`
+
+用于 `WAITING_USER` Call、无效配置和其他需要用户处理的状态。
+
+```ts
+export interface AttentionRequiredEvent extends RuntimeEventBase {
+  readonly kind: 'attention.required'
+  readonly code: string
+  readonly entity_type: string
+  readonly entity_id: string
+}
+```
+
+`attention.required` 是界面提示。它不能推进客户端的已应用 `state_revision`。对应状态必须能从 Snapshot 或对象 Route 读取。
+
+### 4.4 `runtime.notice`
+
+用于启动、Recovery、配置热加载、插件状态和 SSE 控制提示。
+
+```ts
+export interface RuntimeNoticeEvent extends RuntimeEventBase {
+  readonly kind: 'runtime.notice'
+  readonly code: string
+  readonly config_digest?: string
+  readonly pair_digest?: string
+  readonly runtime_contract_digest?: string
+  readonly details?: Readonly<Record<string, string | number | boolean | null>>
+}
+```
+
+`subscription.ready` 和 `heartbeat` 必须同时包含 `metadata_revision` 和三个 digest。其他 notice 可以省略。Config、pair 和 Plugin Runtime 的每次可见状态变化都递增进程级 `metadata_revision`，但不递增 `state_revision`。
+
+Context Projection 层降级使用 `runtime.notice`，固定诊断 code 为 `context_projection_degraded`。该 code 不是 `LensError`，没有 HTTP status，也不得使 Context Build 或 Provider 请求失败。Automatic Compaction 跳过、完整 Compaction 提交和 Reactive Compaction 结果也可以使用 `runtime.notice`。事件只携带对象 ID、计数、触发原因和诊断 code。它不得携带被裁剪正文或 Compaction 摘要。
+
+## 5. Event Bus 与 SSE
+
+Event Bus 为每个订阅连接生成 `subscription_id`，并独立分配连续递增的 wire `sequence`。每个连接的 `subscription.ready` 固定为 sequence 1。Server 重启时生成新的 `instance_epoch`。系统不持久化 RuntimeEvent，也不补发断线事件。
+
+Store Actor 必须按提交顺序执行以下动作：
+
+1. 提交客户端可见业务事务和新 `state_revision`。
+2. 更新 Event Bus 的 committed revision mirror。
+3. 把该事务唯一的 `entity.changed` publication 入队。
+4. 完成 Store Command Promise。
+5. 处理下一个 Store Command。
+
+事件入队失败只记录诊断。它不得回滚业务事务。下一业务事件的 revision gap 或心跳必须使客户端重新读取 Snapshot。
+
+Event Bus 在 subscription admission 临界区生成 `subscription_id`、注册订阅者、把 sequence 1 分配给 `subscription.ready`、读取 committed state revision、metadata revision 和三个运行摘要 mirror，并把 ready event 放入空缓冲区。激活订阅者后，写入该订阅的事件依次取得更大的 sequence。业务 publication 在 fanout 时为每个订阅者封装各自的 wire sequence。单播控制事件不得消耗其他订阅的 sequence。02 分册定义完整客户端握手。
+
+Event Bus 必须按 `sse.heartbeatIntervalMs` 发送 `runtime.notice/heartbeat`。心跳包含当前 `state_revision`、`metadata_revision`、`config_digest`、`pair_digest` 和 `runtime_contract_digest`。
+
+每个订阅者分别使用 `sse.maxBufferedEvents` 和 `sse.maxBufferedBytes`。达到任一上限时，Event Bus 尝试发送 `runtime.notice/snapshot_required`，然后关闭订阅。缓冲区无法容纳 notice 时可以直接关闭。客户端必须重新执行握手。
+
+RuntimeEvent 的发布失败不得回滚业务状态。`entity.changed` 以外的事件不能推进客户端的已应用 `state_revision`。
+
+## 6. 结构化日志
+
+当前基线使用结构化日志。日志分为：
+
+- `operation`：HTTP、模型、Call、Worker 和 Store 操作。
+- `audit`：配置修改、插件加载、用户批准、Context 编辑/Override/重排、Projection 重置和 Capability 刷新/加载。
+- `diagnostic`：内部错误、性能和调试信息。
+
+`audit` 是日志类别。它不是 SQLite 事务记录。日志失败不得回滚业务状态。
+
+```ts
+export interface LogFields {
+  readonly timestamp: string
+  readonly level: 'debug' | 'info' | 'warn' | 'error'
+  readonly class: 'operation' | 'audit' | 'diagnostic'
+  readonly event: string
+  readonly component: string
+  readonly correlationId?: string
+  readonly clientId?: string
+  readonly taskId?: string
+  readonly agentId?: string
+  readonly runId?: string
+  readonly stepId?: string
+  readonly attemptId?: string
+  readonly callId?: string
+  readonly state?: string
+  readonly outcome?: string
+  readonly durationMs?: number
+  readonly errorCode?: string
+  readonly configDigest?: string
+  readonly contextRevision?: number
+  readonly contextHighWater?: number
+  readonly contextWindowTokens?: number
+  readonly outputReserveTokens?: number
+  readonly safetyMarginTokens?: number
+  readonly contextBudgetDecision?: 'proceed' | 'project' | 'compact' | 'reject'
+  readonly capabilityCatalogDigest?: string
+  readonly schemaManifestDigest?: string
+  readonly schemaCount?: number
+  readonly promptPrefixDigest?: string
+  readonly promptSegmentTokenCounts?: string
+  readonly providerCacheStatus?: 'disabled' | 'unsupported' | 'miss' | 'write' | 'hit' | 'unknown'
+  readonly providerCacheReadTokens?: number
+  readonly providerCacheWriteTokens?: number
+  readonly inputBytes?: number
+  readonly outputBytes?: number
+  readonly providerInputTokens?: number
+  readonly providerOutputTokens?: number
+  readonly providerContextWindowTokens?: number
+  readonly projectedInputTokens?: number
+  readonly projectionStagesApplied?: string
+  readonly projectionTokensRemoved?: number
+  readonly compactionTrigger?: 'manual' | 'automatic' | 'reactive' | 'fork'
+  readonly preservedItemCount?: number
+  readonly reactiveCompactionAttempted?: boolean
+}
+```
+
+Context Projection 和 Compaction 日志必须区分“层未启用”“低于阈值”“执行成功”“降级继续”和“请求失败”。usage 缺失时不得记录推测值。省略范围只记录长度和来源 ID，不记录正文。
+
+每个 ModelAttempt 至少记录 preparation、CAS 派发、首个内容、正常结束或失败。日志必须包含 Attempt ordinal/reason、Context revision、高水位、预算决定、Schema/Prefix digest、各段 token 数、Provider usage、缓存 usage 和错误码。迟到事件记录原 `attempt_id`、sequence、当前 Attempt ID 和丢弃原因。日志不得用缓存命中推断业务成功。
+
+日志可以引用同一 Agent 中的 Message ID。日志不得通过共享 Message 引用连接多个 Agent。
+
+默认日志不得保存：
+
+- 完整 Prompt。
+- 完整 Message 或 Result 正文。
+- MAC、硬件 ID 或浏览器指纹。
+- 配置 Schema 标记为 secret 的字段。
+- Worker 完整环境变量。
+
+诊断模式是否允许正文属于待定项。
+
+## 7. 日志输出
+
+以下内容尚未固定：
+
+- stdout 或文件是否为默认接收器。
+- 文件轮转方式。
+- 保留期和磁盘配额。
+- 慢接收器的丢弃策略。
+- 插件日志接收器合同。
+
+无论采用哪种接收器，日志 I/O 都不得阻塞 Store transaction 或 Result 终结。
+
+## 8. 指标与 Trace
+
+指标和 Trace 不属于当前稳定合同。首发实现可以记录以下类别：
+
+- HTTP 延迟和错误。
+- Store 队列深度和事务耗时。
+- Model stream 耗时。
+- Provider input、output 和 context window token。
+- Context Projection 各层的执行数、失败数和 token 减少量。
+- Context Budget 的 `proceed|project|compact|reject` 数量和预留不足次数。
+- Capability Catalog、Loaded 集合和 Attempt Schema token 数。
+- Provider Prompt Cache 的命中、写入、未命中和节省 token；未提供可靠 usage 时记为 unknown。
+- ModelAttempt retry、fallback、Reactive retry、迟到事件和 fencing 拒绝。
+- Automatic Compaction 的触发、投影后跳过、成功和失败。
+- Reactive Compaction 的尝试、成功、第二次大小错误和失败。
+- Partition 等待和并发数。
+- Worker 耗时、超时和取消。
+- Result 大小。
+- RuntimeEvent 和日志丢弃数。
+- Recovery 结果。
+
+指标标签不得使用正文、路径、URL、Agent ID 或 Call ID 等高基数字段。
+
+Trace 默认关闭。启用时，它只记录模块、状态、耗时和错误码。
+
+## 9. Health
+
+| Route | 条件 |
+|---|---|
+| `GET /health/live` | JavaScript 事件循环可以响应 |
+| `GET /health/ready` | 配置、pair 文件、migration、Store 和 Recovery 已就绪 |
+
+Provider、MCP、LSP 或单个插件 Capability 故障不自动使整个 Server 未就绪。核心 Plugin Runtime 启动失败可以使 Server 未就绪。
+
+## 10. 待定项
+
+- RuntimeEvent 是否增加更多专用 kind。新增 kind 不得改变现有四个 kind 的语义。
+- `stream.delta` 是否发送 Tool 参数正文。
+- 日志默认接收器。
+- 日志轮转、保留和磁盘配额。
+- 诊断正文开关。
+- 指标名称、Bucket 和导出协议。
+- Trace Exporter 和采样策略。
+
+Snapshot/SSE 握手、`state_revision`、四个现有 kind、`subscription.ready`、`heartbeat` 和 `snapshot_required` 不属于待定项。其他内容固定前，插件不得把暂定字段作为长期兼容接口。

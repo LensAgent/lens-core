@@ -1,0 +1,459 @@
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R4 V4 -->
+
+# 05 调用、执行和 Result
+
+本册定义 Capability、Policy、Tool block、资源冲突、有序分区、Adapter、Worker 和 Result。
+
+## 1. Capability Registry
+
+Registry 合并核心和插件贡献。
+
+```ts
+export type CapabilityKind =
+  | 'command'
+  | 'function'
+  | 'tool'
+  | 'mcp'
+  | 'skill'
+  | 'lsp'
+
+export interface CapabilityDefinition {
+  readonly id: string
+  readonly version: string
+  readonly name: string
+  readonly kind: CapabilityKind
+  readonly shortDescription: string
+  readonly searchHints: readonly string[]
+  readonly loadMode: 'eager' | 'deferred'
+  readonly modelSurfaces: readonly ('callable_schema' | 'prompt_instruction')[]
+  readonly inputSchema?: TSchema
+  readonly outputSchema?: TSchema
+  readonly promptText?: string
+  readonly adapterId: string
+  readonly staticEffectScope?: EffectScope
+  readonly effectAnalyzerId?: string
+  readonly concurrencyAnalyzerId?: string
+  readonly resultNormalizerId?: string
+  readonly defaultAssignment?: 'all_new_agents' | 'configured' | 'none'
+  readonly timeoutMs: number
+  readonly outputLimitBytes: number
+}
+```
+
+Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 Command Call。
+
+`modelSurfaces` 必须非空且不能重复。包含 `callable_schema` 时 `inputSchema` 必须存在；包含 `prompt_instruction` 时 `promptText` 必须存在。只有 `prompt_instruction` 的 Definition 不注册为 Provider Callable。同一 Skill 可以同时提供指令和 Callable surface，但两部分使用同一个版本和 Definition digest。
+
+插件可以注册任何 Capability kind。插件也可以替换 Registry 或 Adapter Port。
+
+核心 Registry 中的 `capability_id` 必须全局唯一。核心与插件、两个插件或同一插件重复注册相同 ID 时，Plugin Runtime 必须以 `PLUGIN_LOAD_FAILED` 拒绝该 Registry 版本。核心不得按加载顺序覆盖 Definition。替换整个 Registry Port 的插件必须声明自己的冲突合同。
+
+## 2. Assignment、Catalog、Loaded 与 Attempt Manifest
+
+Capability Registry 从 `agent_assigned_capabilities` 生成完整 Catalog。Catalog Entry 只包含 `id`、`version`、`kind`、短描述、搜索提示、加载模式、model surfaces 和 Definition digest。完整 Skill 正文、Callable Schema、MCP 描述和 Command/LSP 说明不得进入 Entry。
+
+Prompt 中的 Catalog View 是完整 Catalog 的稳定预算视图。它只由 Assignment、load mode 和 Definition metadata 决定，不写入当前 Loaded 标记；先列 eager Entry，再按 `kind + capability_id + definition_version` 填入 deferred Entry。这样，加载 deferred Capability 不会使 Catalog 前缀本身变化。超过 Catalog 预算时，末尾必须包含各 kind 的省略数量和使用 `capability_search` 的机器可读提示。省略只影响目录视图，`capability_search` 仍搜索完整 Catalog。
+
+`capability_search` 是核心 eager Capability：
+
+```ts
+export interface CapabilitySearchInput {
+  readonly query: string
+  readonly kinds?: readonly CapabilityKind[]
+  readonly limit?: number
+  readonly load?: readonly string[]
+}
+```
+
+搜索只在当前 Agent Catalog 中执行。核心搜索使用以下确定性规则：
+
+1. 把 ASCII `A-Z` 转为 `a-z`。其他 Unicode code point 保持不变。不得执行 locale-sensitive case folding 或 Unicode normalization。
+2. 按一个或多个 ASCII whitespace 拆分 query。忽略拆分产生的空 token。没有 token 时返回 Schema 错误。
+3. 对 `capability_id`、`name`、`kind`、`shortDescription` 和每个 `searchHint` 应用相同的 ASCII 大小写转换。
+4. 每个 query token 必须是至少一个候选字段的连续 code point 子串。
+5. 精确匹配完整 `capability_id|name` 的结果 rank 为 0。前缀匹配完整 `capability_id|name` 的结果 rank 为 1。全部 token 都在 `capability_id|name` 中匹配的结果 rank 为 2。其他匹配结果 rank 为 3。
+6. 结果按 `rank + kind + capability_id + definition_version` 升序排列。字符串使用 Unicode code point 顺序，不使用 locale collation。
+
+`limit` 的核心范围为 1-20。`load` 中的 ID 必须来自本次查询结果并仍位于 Assignment；成功后写入 Loaded 集合。Result 返回匹配 Entry、已加载 ID 和 `effective_from=next_eligible_model_attempt`。该值表示下一次 `reason=initial|reactive_compaction` preparation；`provider_retry|fallback` 继续使用固定 Manifest。搜索不得调用外部模型或把 Definition 加入当前流。
+
+`capability_search` 只查询时 Effect Scope 为 `read_only`；携带非空 `load` 时按 Harness 内部状态写入处理，核心默认 Scope 为 `workspace_write`。这两个范围都必须经过 Agent 当前 Policy。Assignment 表示可加载上限，不等于自动批准加载 Call。
+
+核心 `capability_search` Adapter 不直接访问 SQLite。它在执行阶段通过 Capability Port 计算匹配，在需要加载时提交 `LoadAgentCapabilities` Store Command，提交成功后才生成规范化 Result。模型流随后失败时不回滚已提交加载；Side-Effect Ledger 会记录该 Call，且新 Definition 仍只对下一次 eligible fresh/reactive ModelAttempt 可见。
+
+用户可以通过 UI 加载或卸载 deferred Capability。加载状态变化只影响后续 `PrepareModelAttempt(reason=initial|reactive_compaction)`，不改变已创建 Attempt；`provider_retry|fallback` 必须复用原 Manifest。eager Capability 不能卸载。加载和卸载都不能改变 Assignment，也不能绕过 Call 时的 Policy。
+
+`PrepareModelAttempt` 从事务中同一时刻的 Assigned/Loaded 集合快照选择本次输入并生成 Attempt Schema Manifest。默认选择全部 eager 和 Loaded deferred Definition；若预算无法容纳完整有效 Callable Schema 或 instruction 正文，Builder 必须返回可诊断的 `MODEL_CONTEXT_LIMIT`，不得截断 Definition 或静默换成别的 Capability。Manifest 按 `kind + capability_id + definition_version` 稳定排序并把每项实际发送的全部 model surface 复制到 `attempt_capability_schemas`。
+
+Definition 的 `callable_schema` surface 进入 Provider Tool/Function 容器，`prompt_instruction` surface 进入稳定 Capability Prompt 段。两者都属于 Attempt Schema Manifest 和预算。Model Gateway 和 Call Coordinator 只能使用当前 Attempt Manifest 中包含 callable surface 的 Definition。
+
+Manifest 创建事务必须验证 `AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities`。创建后，Manifest 是 ModelAttempt 的不可变历史输入；卸载 deferred Capability 或刷新 Assignment 只改变后续 Attempt，不能修改历史 Manifest，也不要求历史 Manifest 继续是当前集合的子集。
+
+手动刷新前，既有 Agent 保持原 Assignment Definition JSON 和摘要。Registry 中出现同名新 Definition 时，系统不得静默替换。刷新重建 Assignment 和 Catalog，并只保留摘要仍匹配的 Loaded deferred Definition。
+
+Adapter 在执行前已经不存在时，Call 使用 `CAPABILITY_UNAVAILABLE` 失败。
+
+## 3. Effect Scope
+
+```ts
+export type EffectScope =
+  | 'read_only'
+  | 'workspace_write'
+  | 'external'
+  | 'full'
+```
+
+Definition 可以声明静态范围。动态 Capability 使用 Effect Analyzer。
+
+```ts
+export interface EffectAnalysisInput {
+  readonly capability: CapabilityDefinition
+  readonly arguments: unknown
+  readonly resolvedTargets: readonly ResolvedTarget[]
+}
+
+export interface EffectAnalysis {
+  readonly scope: EffectScope
+  readonly reason: string
+}
+```
+
+以下情况必须返回 `full`：
+
+- 没有静态范围和 Effect Analyzer。
+- Analyzer 抛错或超时。
+- 参数不能完整解析。
+- 目标不能规范化。
+- Capability 可以执行任意命令或代码。
+
+Shell 和通用 Command 默认是 `full`。
+
+## 4. Policy
+
+Policy 预设保存在当前热加载配置中。Agent 保存预设名称。
+
+Call Coordinator 在完整 Tool block 到达时：
+
+1. 读取 Agent 的预设名称。
+2. 读取当前配置中的 Capability policy。
+3. 读取 Effect Scope。
+4. 计算 `auto` 或 `ask`。
+5. 把使用的 policy 和 scope 写入 Call。
+
+| policy | 自动通过范围 |
+|---|---|
+| `read_only` | `read_only` |
+| `workspace_write` | `read_only`、`workspace_write` |
+| `external` | `read_only`、`workspace_write`、`external` |
+| `ask` | 无 |
+| `auto_approve` | 不直接通过；进入 Auto Review |
+
+范围超过自动通过范围时，Call 进入 `WAITING_USER`。缺失 preset 或 Capability policy 时，也进入 `WAITING_USER`。Policy 为 `auto_approve` 时，Call 进入 `WAITING_REVIEW`。Auto Review 明确批准后才进入 `QUEUED`；其他结果进入 `WAITING_USER`。
+
+Policy Engine 只读取一次当时可见的配置快照。该读取不与配置热加载同步。Policy 热加载只影响之后读取到新值的 Call。现有 `WAITING_REVIEW`、`WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED` 和 `YIELDED` Call 不重新判定。
+
+用户批准后，Call 进入 `QUEUED`。用户拒绝后，Call 形成取消 Result 并进入 `COMPLETED`。
+
+## 5. Tool block
+
+Provider Adapter 必须明确发送 `tool_end` 和稳定 `toolOrdinal`。`toolOrdinal` 按 LLM 返回的 Tool choice 逻辑顺序从 1 开始。Call Coordinator 不使用括号计数或普通文本猜测 Call，也不得按 `tool_end` 时间重新编号。`providerCallId` 必须先通过 04 分册的外部 ID 验证；无效 ID 不得进入本节处理顺序或 Tool ordinal 账本，当前流按 `MODEL_TOOL_BLOCK_INVALID` 失败。
+
+处理顺序：
+
+1. 读取 Provider Call ID 和 `toolOrdinal`。
+2. 解析 Capability selector。
+3. 解析完整参数 JSON。
+4. 从 `attempt_capability_schemas` 读取该 Attempt 实际发送的 Definition。
+5. 校验 input Schema。
+6. 解析目标。
+7. 计算 Effect Scope。
+8. 计算 Policy。
+9. 计算并发分析。
+10. 提交 `CreateStreamCall`。`call_ordinal` 必须等于 `toolOrdinal`。
+
+步骤 2-9 在事务外执行。同一 ModelAttempt 的 Tool block 必须由一个顺序协调器处理。Provider Adapter 必须按 ordinal 交付完整 block。协调器收到连续 ordinal 后立即提交 Call、更新开放分区并唤醒 Scheduler，不等待后续 block 或 `stream_end`。
+
+selector、参数或 Schema 无效，或者 selector 不在当前 Attempt Manifest 时，协调器仍创建 validation error Call。`requested_capability` 保存原 selector 或固定值 `<missing>`。无法解析 Definition 时，`capability_id` 和 Definition 摘要为 `null`；已 Assigned 或 Loaded 但未进入当前 Attempt 时使用 `CAPABILITY_NOT_LOADED`。该 Call 不经过 Policy，固定以 `QUEUED` 进入 serial Partition。轮到该屏障时，系统生成失败 Result，不调用 Adapter。
+
+顺序协调器把 `stream_end` 和 `stream_error` 当作 Attempt 级屏障。它必须按 ordinal 处理此前所有 Tool block。完整 block 调用 `CreateStreamCall`。已确认不完整的 block 调用 `RecordIncompleteToolOrdinal`，但不创建 Call。记录缺口后，协调器立即提交后续已完整的连续 block。全部 ordinal 进入账本后，协调器才提交 `CloseModelStream` 或 `FailModelStream`。协调器不等待 Call 执行完成。满足 04 分册第 12.3 节条件的 Prompt 大小错误先进入 Reactive Compaction。恢复不适用或失败时，协调器才提交 `FailModelStream`。媒体大小错误直接提交 `FailModelStream`。
+
+## 6. 并发分析
+
+```ts
+export type ResourceAccess = 'read' | 'write' | 'exclusive'
+
+export interface ResourceClaim {
+  readonly key: string
+  readonly access: ResourceAccess
+}
+
+export interface ConcurrencyAnalysis {
+  readonly safe: boolean
+  readonly claims: readonly ResourceClaim[]
+  readonly reason: string
+}
+```
+
+Concurrency Analyzer 必须使用完整参数和已解析目标。它不能只使用 Capability 名称。
+
+### 6.1 资源键
+
+资源键必须使用稳定命名空间：
+
+```text
+file:<canonical path>
+directory:<canonical path>
+workspace:<workspace id>
+url:<canonical URL or authority>
+process:<logical process id>
+plugin:<plugin id>:<resource>
+global:<resource>
+```
+
+Windows 文件键使用规范化绝对路径和不区分大小写的比较。Linux 文件键使用规范化绝对路径和区分大小写的比较。无法确认 symlink、Windows junction、别名或父子目录重叠时，Analyzer 返回不安全。
+
+插件可以定义自己的资源键，但必须包含插件 ID。
+
+### 6.2 冲突
+
+两个 Claim 在以下情况冲突：
+
+- 相同或重叠资源上的 write/write。
+- 相同或重叠资源上的 write/read。
+- 相同或重叠资源上的 read/write。
+- 任一 Claim 为 exclusive，且资源范围相交。
+
+read/read 默认兼容。
+
+写操作只有在 Analyzer 明确返回 safe，且资源集合与开放分区兼容时，才可以并发。
+
+### 6.3 Fail-closed
+
+以下情况返回 `safe=false`：
+
+- 没有 Concurrency Analyzer。
+- Analyzer 抛错或超时。
+- Claim 不完整。
+- 目标解析失败。
+- 资源别名不明确。
+- 实现不能证明调用可以并发。
+
+Fail-closed 结果必须包含 `key=global:unclassified, access=exclusive` 的回退 Claim。该 Claim 让无法分类的 Call 在全实例中串行。
+
+Policy 的 `auto_approve` 不改变该结果。
+
+## 7. 在线分区
+
+Store 使用 Provider Adapter 提供的 Tool choice ordinal 作为 `call_ordinal`。Store 必须拒绝重复、未登记缺口的跳号提交或与 Provider Call ID 不一致的 ordinal。`attempt_tool_ordinals` 必须连续记录 `call|incomplete` disposition。连续完整 block 可以立即进入开放分区并执行。
+
+```ts
+export interface PartitionDecision {
+  readonly kind: 'parallel' | 'serial'
+  readonly joinOpenPartition: boolean
+  readonly reason: string
+}
+```
+
+`isConcurrencySafe(input, openPartition)` 使用 Concurrency Analysis 和开放分区 Claim。
+
+分区算法：
+
+1. 如果没有开放分区，安全 Call 创建 parallel 分区。
+2. 如果安全 Call 与开放 parallel 分区兼容，它加入该分区。
+3. 如果 Call 不安全或冲突，Store 关闭开放分区。
+4. Store 为该 Call 创建一个 closed serial 分区。
+5. serial 分区之后的安全 Call 创建新 parallel 分区。
+6. 当前 Attempt 的 `stream_end` 关闭最后一个开放 parallel 分区。
+
+Parallel 分区到达队首后可以立即执行。只要该分区仍开放，后续兼容 Call 可以加入并立即争取并发槽。
+
+Serial 分区只包含一个 Call。
+
+## 8. Partition Scheduler
+
+Scheduler 只能启动没有未完成前置分区的 Partition。
+
+Parallel 分区中的 Call 可以并行执行。Execution admission 检查：
+
+- 每 Step 并发上限。
+- 实例全局并发上限。
+- Adapter 自己的并发上限。
+
+Instance Claim Coordinator 使用一个共享临界区完成以下动作：
+
+1. 比较当前进程中的全部 Resource Claim。
+2. 检查实例全局并发上限。
+3. 检查 Adapter 并发上限。
+4. 对 LLM-owned Call 检查每 Step 并发上限。
+5. 保留包含 Claim 和槽的 `ActiveExecutionLease`。
+6. 执行 `StartCallExecution` CAS。
+
+CAS 失败时，Coordinator 立即释放 Lease。存在 Claim 冲突或没有可用槽时，Call 保持 `QUEUED`。正常完成时，Result 事务提交后释放 Lease。取消、超时、Model stream 失败或 Run 取消先终结 Call，但必须等到底层 Adapter Promise settled 或 Worker 进程退出后再释放 Lease。
+
+Lease 释放后，Coordinator 必须同时唤醒 Partition Scheduler 和 Direct Call Coordinator。Recovery 必须先终结旧 `EXECUTING` Call，再启动 Coordinator。
+
+`WAITING_REVIEW` 和 `WAITING_USER` Call 保留在所属分区。Parallel 分区中的其他可执行 Call 可以执行，但整个 Partition 必须等待复核或用户决定。Serial 分区中的等待 Call 会阻止后续 Partition。
+
+Partition 完成需要：
+
+- Partition 已关闭。
+- 所有 Call 已进入 `COMPLETED` 或 `YIELDED`。
+
+一个 Call 失败不取消同分区其他 Call。失败也不阻止后续 Partition。
+
+## 9. Call 生命周期
+
+```text
+WAITING_REVIEW -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
+               \-> WAITING_USER -> QUEUED
+WAITING_USER -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
+                       \-> COMPLETED -> YIELDED
+```
+
+自动通过的 Call 从 `QUEUED` 开始。
+
+`auto_approve` Call 从 `WAITING_REVIEW` 开始。Call 和第一个 Auto Review ModelAttempt 必须在同一事务中持久化。Auto Review 明确批准后进入 `QUEUED`。其他 Review 结果进入 `WAITING_USER`。
+
+Store 使用状态和 revision CAS。只有成功提交 `QUEUED -> EXECUTING` 的执行者可以调用 Adapter。
+
+`outcome` 独立于 state：
+
+- `success`
+- `failed`
+- `cancelled`
+- `interrupted`
+
+`COMPLETED` 必须有 Result 和 outcome。`YIELDED` 表示 Result 已进入 Context。
+
+## 10. Direct Call
+
+Direct Call 来自已验证客户端。它不属于 Step 或 Partition。
+
+处理顺序：
+
+1. 校验 `Idempotency-Key`。
+2. 对 Capability selector 和原始 JSON arguments 计算版本化 wire 请求摘要。
+3. 调用 `LookupDirectCallRequest`。摘要一致时立即返回原 Call，冲突时失败。
+4. 只有新请求才从当前 Registry 解析 Capability。
+5. 解析参数和目标。
+6. 校验 Schema。
+7. 使用空的开放分区计算 Effect Scope 和 Concurrency Analysis。
+8. 调用 `CreateDirectCall`。Store 在事务中再次检查请求键，再创建带 `concurrency_json` 的 `QUEUED` Call。
+9. 提交后等待 Direct Call Coordinator 派发。
+10. 保存规范化 Result。
+
+Direct Call 不经过 Agent Policy。它仍需要可用 Definition 和 Adapter。
+
+Direct Call 也必须经过 Instance Claim Coordinator。它不参加 Step Partition 排序。Direct Call Coordinator 把 admission 交给 Instance Claim Coordinator。该 Coordinator 在共享临界区中检查实例全局并发上限、Adapter 并发上限和 Claim。Direct Call 不占用每 Step 并发槽。
+
+`client_id + Idempotency-Key` 唯一。重复请求的 wire 摘要一致时，Server 返回原 Call。该路径不读取当前 Registry。内容冲突时返回 `DIRECT_REQUEST_KEY_CONFLICT`。
+
+Direct Call 通常停在 `COMPLETED`。Include 创建 ContextItem，但不改变 Direct Call state，也不复制 Result。
+
+## 11. Adapter
+
+```ts
+export interface CapabilityAdapter {
+  execute(
+    input: AdapterInput,
+    signal: AbortSignal
+  ): Promise<AdapterOutput>
+}
+```
+
+核心和插件都可以提供 Adapter。
+
+- Function 可以在 Server 进程内执行。
+- MCP 和 LSP 使用对应 Adapter。
+- Skill 可以组合 Prompt、Tool 和 Command。
+- 进程类 Tool 和 Command 使用 Worker。
+
+插件 Adapter 与 Server 具有相同权限。用户负责插件和 Capability 配置。
+
+## 12. Worker
+
+WorkerSupervisor 使用普通子进程。
+
+它必须设置：
+
+- `cwd`。
+- 参数数组。
+- 显式环境变量。
+- 超时。
+- stdout 上限。
+- stderr 上限。
+- 总输出上限。
+- AbortSignal。
+
+超时后，Supervisor 先请求终止，再尽力终止进程树。Windows Adapter 可以使用 Job Object。Linux Adapter 可以使用独立进程组。两种平台都必须遵守相同的超时、取消和 Result 合同。
+
+Harness 不提供 OS Sandbox。Worker 可以使用当前用户能够访问的文件、网络和系统资源。
+
+配置可以向 Adapter 或 Worker 提供凭据。Harness 不承诺隔离这些凭据。日志过滤器必须删除配置 Schema 标记为 secret 的字段。
+
+## 13. Result normalizer
+
+每个 Adapter 输出只经过一次 Result normalizer。
+
+```ts
+export interface NormalizedResult {
+  readonly text?: string
+  readonly structured?: Readonly<Record<string, unknown>>
+  readonly artifacts: readonly ArtifactCandidate[]
+  readonly truncated: boolean
+}
+```
+
+Normalizer 必须：
+
+1. 限制总输出。
+2. 规范化文本编码。
+3. 规范化错误。
+4. 把大内容写入 Artifact。
+5. 生成一个 Result。
+
+系统不得同时保存 Raw Result 和 PreparedResult。
+
+Normalizer 失败时，系统创建 `outcome=failed` 的错误 Result。错误 Result 必须能安全序列化和显示。
+
+## 14. Artifact
+
+Artifact 文件写入应用 Artifact 目录。写入过程：
+
+1. 为稳定路径取得 Artifact Coordinator 锁。
+2. 把稳定路径加入 `pending_artifact_paths`。
+3. 释放锁，并在临时路径写文件。
+4. 计算 SHA-256 和字节长度。
+5. 原子移动到稳定路径。
+6. 提交 Artifact 和 Result 关系。
+7. 在 `finally` 中取得 Artifact Coordinator 锁，并移除 pending 路径。
+
+步骤 3-6 任一步失败时也必须执行步骤 7。清理任务必须从 pending 检查到文件删除一直持有同一把锁，并跳过 `pending_artifact_paths` 中的文件。数据库提交失败时，临时或无引用文件由维护任务清理。
+
+Result 和 Artifact 可以被多个 Agent ContextItem 引用。
+
+## 15. Yield
+
+LLM-owned Result 可以乱序完成。系统不得按完成顺序写入 Context。
+
+只有以下条件都成立时，Store 执行正常 Yield：
+
+- 产生这些 Call 的 ModelAttempt 已 `COMPLETED`，且 Step 模型流已关闭。
+- 所有 Partition 已关闭。
+- 所有 Call 为 `COMPLETED`。
+- Step 仍为 `WAITING_CALLS`。
+
+Store 先把 Assistant Message ContextItem 写入该 response 的 `OPEN` TurnGroup，再按 `call_ordinal` 追加 Result ContextItem，把 Call 改为 `YIELDED`，最后原子完成 TurnGroup。失败或中断 Attempt 不执行正常 Yield；04 分册定义的 Side-Effect Ledger 负责把已发生副作用带入后续 Context。
+
+## 16. 超时、取消和迟到输出
+
+每个 Call 有独立超时。超时形成 `COMPLETED + outcome=failed` Result。
+
+取消先提交状态，再发送 AbortSignal。Call 已开始且副作用无法确认时，Store 设置 `outcome_unknown=true`。`ActiveExecutionLease` 保留到底层执行 settled。冲突或达到并发上限的 Call 在此之前保持 `QUEUED`。Lease 释放后必须重新唤醒两个调度器。
+
+Call 进入 `COMPLETED` 后到达的输出是迟到输出。Execution Runtime 丢弃正文并写结构化日志。迟到输出不得：
+
+- 修改 Result。
+- 改变 outcome。
+- 进入 Context。
+- 恢复 Run。
+- 启动后续分区两次。

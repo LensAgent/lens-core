@@ -1,138 +1,276 @@
-# Lens
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V4 -->
 
-一个把“软件系统工程”内建于软件层的透明编程 Agent。AI 执行，人驾驭，全程透明。
+# Lens 统一语境
 
-## Language
+本文定义 `lens-core` 的统一术语、状态和对象关系。本文用于检索，不替代 Architecture。
 
-**Lens**：
-产品名。一个以信息为核心的透明编程 Agent，等于**后端核心 + 多形态前端**。两大支柱是驾驭工程 + 透明。
-_Avoid_: the agent、the tool（指代产品时统一用 Lens）。
+## 规范来源
 
-**lens-core**：
-Lens 的**后端核心**（本仓库）。TypeScript、跨平台 Windows / Linux / macOS、headless Agent 引擎，产出透明信息（上下文流、决策、追溯），供前端消费。
-_Avoid_: backend、服务端（指代本仓库 / 后端核心时用 lens-core）。
+| 优先级 | 文档 | 作用 |
+|---:|---|---|
+| 1 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) | 定义系统行为、不变量和验收范围 |
+| 2 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) | 定义 TypeScript、HTTP、数据库、事务、测试和交付方法 |
+| 3 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) | 解释端到端主路径 |
 
-**Harness**：
-驱动一次模型–工具协作循环的 lens-core 核心概念。
-_Avoid_: server、Agent server（服务边界不等同于循环核心）。
+Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存历史资料。
 
-**Owner / Client**：Owner 是单个 Lens 实例唯一的人类控制主体；Client 是代表该 Owner 访问 control API 的前端或脚本，认证连接具有可信 clientId，免认证 loopback 连接统一视为拥有完整 Owner 权限的 `local-anonymous`。
+## 产品与进程
 
-**Unverified device hint**：Client 自报的 MAC 地址或设备标签，只用于 UI 辨认，不参与认证、授权或可信审计。
+**Lens**：在单台设备上为一个用户运行的可编辑 Agent 执行系统。
 
-**Agent**：绑定且仅绑定一个 Thread，并拥有独立 History、Window、Effective Context、Compression、Plan、权限、模型、Capability、Skill、事件视图和 Run 的执行主体。
+**lens-core**：本仓库。它承载 Lens Harness 的架构和后端核心实现，不包含客户端界面。
 
-**主 Agent / subagent**：二者是同一种完整 Agent；subagent 只是绑定独立子 Thread、具有父级来源与当前托管关系的 Agent，不另设对象类型或专属生命周期。`subagent-run` 可选择 wait 阻塞父级或 parallel 并行。子 Agent 成功完成 Run/answer 时自动关闭；failed/cancelled 后保持 open，等待 retry 或人工关闭。终态通知不自动注入答案正文，结果仍由父 LLM 显式 `subagent-answer-get`。
+**Lens Harness**：协调 Task、Agent、Context、Model、Capability、Result、持久化和恢复的系统。
 
-**Project → Task → Thread → Agent**：持久化与执行层级；每个 Task 恰好一个 root Thread/Main Agent，其他 Thread 都是带父引用的 subagent 子节点，每个 Thread 绑定一个 Agent。
+**Lens 实例**：一套本地配置、数据和运行进程。一个实例只服务一个用户。v1 不提供进程级单实例互斥。
 
-**Task completion**：Owner 或 Agent/LLM 都可通过同一 typed `task-complete` 路径请求 Task completed；事件以 actor 区分完成者。
+**客户端**：访问 Access Server 的 Web UI、CLI 或 Extension。客户端通过 Snapshot 读取已提交状态。
 
-**Task state axes**：Task 的 `archiveState=active | archived` 与 `completionState=open | completed` 相互独立；Hide 只影响查询投影，Delete 则移除当前实例中的对象。
+**Access Server**：处理 HTTP、HTTPS、客户端标识、pair 文件、Route、Snapshot 和 SSE 的模块。
 
-**Run**：Agent 在所属 Thread 中的一次具体执行；每个 Agent 同时最多一个非终态 Run，`suspended` 可恢复，`completed`、`failed`、`cancelled` 是终态；terminal Run 可承载 Owner-only post-terminal execution segment，但自身状态不重开。Run 也是一次从任务输入开始、到终止状态结束的 Lens 执行尝试。
+**TrustedIngress**：Access Server 在客户端通过 pair 文件检查后创建的请求对象。它携带 `source=user`、`client_id`、传输类型和关联 ID。
 
-**Conversation（对话）**：未来面向用户的连续交互容器，可包含多个 Run，但不等同于一次执行。
-_Avoid_: 会话、Session（可能指模型上下文或通信状态）。
+**Store Actor**：持有唯一 SQLite 连接并按 FIFO 执行 Store Command 的模块。其他模块不得直接访问 SQLite。
 
-**Canonical Event**：描述 Run 生命周期或中间结果、可以按顺序回放的统一事件记录。
-_Avoid_: log（普通日志不一定属于 Run 的可回放事实）。
+## Access
 
-**Context（上下文）**：喂给模型的全部信息，包括文件、检索结果、对话历史、系统提示等。Context 不等同于单轮 prompt。
+**客户端标识**：客户端在每个请求中提交的设备信息。原生客户端使用 MAC 和硬件 ID。浏览器使用浏览器指纹。
 
-**Context revision**：用户对可见 Context 投影的版本化修改。原始事件不变，revision 只影响后续 LLM 调用，默认先作为 runtime overlay。
+**`client_id`**：Access Server 从规范化客户端标识计算的稳定摘要。它是索引，不是 secret。
 
-**Execution segment**：Run 内有边界的执行阶段；primary segment 对应原 Run 尝试，Owner-direct 可在 terminal Run 下追加 post-terminal segment，使用独立 lifecycle。
+**pair 文件**：`config/pair.json`。它保存客户端标识和 `isVerified`。未知客户端先以 `isVerified=false` 写入。用户必须手动验证。外部编辑与 Server rename 并发时，最后写入者生效。
 
-**Agent activity**：Agent 当前是否 idle、running、waiting_approval、waiting_input、waiting_subagent 或 interrupting 的瞬时状态；它不表示 Run 的最终结果，active post-terminal segment 也会使 activity=running。
+**设备白名单**：pair 文件提供的访问机制。它不提供强身份认证。Server 不创建登录 Session，也不签发随机 Token。
 
-**Agent lifecycle**：所有主 Agent 与 subagent 共用的 `open | closed` 持久状态轴，独立于 Agent activity 和 Run lifecycle；`closed` 记录 outcome/reason 并拒绝新 Run，只有显式领域动作才能重新打开。
+**HTTP/HTTPS**：loopback 和 LAN 都可以使用 HTTP 或 HTTPS。启用 TLS 时，证书错误会阻止启动。
 
-**Wait**：Run 暂停推进时产生的待解决对象，以 `kind` 区分调用审批、Plan 审批或用户输入，并由 `waiting-resolve` 提交对应类型的结果。
+## 配置与插件
 
-**Interrupt / Cancel / Retry**：Interrupt 暂停同一 Run，Cancel 终结 Run；Retry 派生新 Run，若原 Run suspended 则先以 `superseded_by_retry` 原子取消。
+**Harness 配置**：`config/lens.jsonc`。UI 和配置 Skill 都修改该文件。
 
-**History**：Agent 在最后一次 Compression 之前的不可修改信息段；没有 Compression 时为空。
+**`active_config_digest`**：当前进程实际使用的 effective config 摘要。它包含已经应用的新 hot 值和仍在使用的旧 restart-only 值。待重启值不进入该摘要。Runtime Snapshot、SSE、ModelAttempt 和缓存键中的 `config_digest` 都指该摘要。`file_digest` 覆盖磁盘原文。无效候选文件只改变 `file_digest` 和校验诊断。
 
-**Window**：Agent 从最后一次 Compression（含其有效 revision）到当前的消息、调用和结果段；没有 Compression 时从 Thread 开始。
+**Provider**：通过 AI SDK Provider 包连接模型服务的配置实例。核心适配器包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。插件可以增加其他 Provider Adapter。
 
-**Effective Context**：Lens 合成并实际发送给 provider 的完整有序输入；用户可精确只读查看，但只能通过 Window revision 或上游配置间接改变。
+**Model Reference**：模型的稳定引用，格式为 `provider/model`。第一个 `/` 分隔 Provider ID 与 Provider 内模型 ID。不同 Provider 可以使用相同模型名称。
 
-**Window revision**：用户对可见 Window 投影的版本化修改；提交不需要审批，原始事件不变，只影响后续 LLM 调用，默认先作为 runtime overlay。
+**Model Role**：Harness 为特定用途选择的 Model Reference。`default` 用于 Agent，`compactor` 用于 Compaction，`auto-review` 用于 `auto_approve` Policy 的模型复核。
 
-**Compression**：在 Effective Context 接近 provider 限制或用户手动触发时生成的结构化摘要；全部历史可查看，只有当前有效的最后一次可创建 revision。
+**Tokenizer Port**：为未来外部 tokenizer 程序保留的 Port。v1 定义接口和配置占位，但不启动外部 tokenizer。没有可靠 tokenizer 时，Runtime 必须把本地 token 预算标记为未验证。
 
-**Plan**：Agent 最多一个的六态工作流 aggregate（draft、pending_approval、approved、active、paused、completed）；active iteration 强制约束新 Run，运行中获批 revision 通过追加绑定事件在安全边界生效，不改写 Run 的初始绑定，proposal 可保留为 approved/rejected/abandoned。
+**热加载**：Config Runtime 在完整文件通过 Schema 校验后原子替换当前配置。新 Policy 只影响尚未完成判定的 Call。
 
-**Provider**：只提供 LLM 请求、流式响应和能力声明。Provider 不拥有 Agent loop、权限、工具执行或历史。
+**重启加载**：监听地址、TLS 文件、数据库位置、Artifact 目录、插件代码和 migration 只能在重启时应用。
 
-**MCP / tool / function**：由 Lens 管理的可执行 Capability；所有由 LLM 产生的 Call 先进入 pending 管线，经过风险和权限处理。
+**Harness Plugin**：启动时加载的受信任扩展。插件可以提供或替换 Port、Route、Migration、Adapter、Context Hook、Capability 和配置 Schema。Harness 不隔离插件代码。
 
-**Skill**：按目录发现、按需加载的指令与资源来源；默认只向 LLM 展示基础/用户配置摘要，正文经 `skill-load` 或 Agent rules 自动加载，加载无需人工审批。
+**Capability**：Lens 可以调用的 Skill、LSP、Tool、Function、MCP 或 Command。
 
-**Skill / MCP source priority**：用户级 Skill/MCP 永远优先于项目级同名或冲突来源；项目不得遮蔽或降级用户配置，所有来源与覆盖关系可见。
+**Capability Definition**：Capability 的版本化名称、Schema、Adapter、Policy 范围和并发分析合同。
 
-**Project MCP activation**：项目 MCP manifest 只声明能力，首次启动或连接必须由 Owner 按配置 digest 显式启用；配置变化后重新确认。
+**Agent Assigned Capabilities**：用户刷新后固定给 Agent 的 Capability Definition 全集。配置、插件或环境变化不会自动修改既有 Agent。用户只能在 Agent 空闲时刷新。
 
-**Agent rules**：按 global baseline → project root/nested → global override 合成；override 只高于其他 Markdown，仍低于 Agent config、用户级 Skill、Task material 和 Owner explicit revision。
+**Capability Catalog**：从 Assigned Capabilities 生成的轻量、确定性目录。它只包含发现所需的名称、类型、短描述、搜索提示、加载模式和 Definition 摘要。Prompt 可以只放入预算视图；`capability_search` 始终搜索完整 Catalog。
 
-**Result**：Capability 返回原始结果，Owner revision 可成为新的有效影响事实；两者分别标记 `capability-reported` 与 `owner-asserted`，原始值不覆盖。
+**Loaded Capabilities**：Assigned Capabilities 中已经为当前 AgentSession 按需加载的子集。加载不改变 Assignment，也不绕过 Policy。
 
-**Transparency**：用户能查看有效信息、原始信息、修订关系、调用 payload、Result、审批、事件和依据 Result 判定的影响。
+**Attempt Schema Manifest**：一次 ModelAttempt 真正发送给 Provider 的有序 Capability Definition 输入清单。每项声明 `callable_schema`、`prompt_instruction` 或两种 model surface；Callable surface 提供 Schema，Skill 等 instruction surface 提供完整指令正文。它必须在该 Attempt 创建时来自当时的 Loaded Capabilities 快照，创建后不随当前 Loaded 或 Assigned 集合变化。
 
-**Reveal session**：Owner 开启的敏感原文查看会话；scope 最大为单 Task，TTL 由 Owner 配置且可无限，但 backend 重启后失效，所有读取均审计。
+## Task 与 Agent
 
-**Task Persistent Reveal**：每个 Task 自带的版本化 `enabled | disabled` 原文配置；启用后整个 Task Thread 树的匹配查询跨重启直接返回原文，不使用 bearer，且每次读取仍审计。
+**Task**：Agent 的容器。一个 Task 可以有多个 Root Agent。
 
-**User operability**：用户可在静态状态查看、修改、禁用、重排和恢复 Lens 管理的信息，并能中断、重试和单独控制 subagent。
+**Agent**：Lens 管理的执行主体。Root Agent 和 Subagent 使用同一个实体和状态机。
 
-**驾驭工程（Engineering Mastery）**：把需求、设计、决策、验证、追溯和复盘写进软件层，让人保留判断权、AI 承担执行。
+**Root Agent**：`parent_agent_id=null` 的 Agent。
 
-**软件层实现软件工程（Software-layer Engineering）**：把软件系统工程的纪律作为软件的一等能力内建于软件，而不是靠人脑或外部流程维持，使工程过程可执行、可验证、可追溯。
+**Subagent**：`parent_agent_id` 指向同一 Task 中 Parent 的 Agent。
 
-**Access**：约束 Agent/LLM 自动执行的 `Read < Workspace < External < Full` 递增基线；Owner 直接 Capability command 不受 Access/Policy 限制。`External` 包含项目外文件、网络、外部服务和外部进程。
+**`is_subagent`**：从 `parent_agent_id` 生成的只读值。它不得独立持久化或修改。
 
-**Risk level**：`L0` 无副作用、`L1` 轻副作用、`L2` 高副作用、`L3` 重副作用。
+**`subagent_list`**：Snapshot 中按 `task_id + parent_agent_id` 查询生成的直接 Child 列表。
 
-**Approval mode**：`auto-approve`、`auto-review`、`ask`、`deny`。权限决定“能否”，审批决定“如何放行”；Owner 直接 Capability command 不进入该管线。
+**AgentSession**：每个 Agent 唯一的 Session。它保存 PendingMessage 顺序、Context 顺序和 Context revision。当前非终态 Run 通过 Session 上的唯一性查询取得。
 
-**Event**：不可变的事实记录。用户修改、重放、审批和投影变化都产生新事件，不覆盖原始事件。
+**Run**：Agent 的一次连续执行。每个 AgentSession 最多有一个非终态 Run。Run 累计本次执行已经消费的目标 Message，并保存两个 Step pending 标记。
 
-**Actor**：触发事件的 Owner、Client、Agent 或系统主体；认证命令记录可信 clientId，免认证 loopback 命令只能记录 `local-anonymous`。
+**Step**：Run 中的一次逻辑模型轮次及其 Call。Provider retry、fallback 或 Reactive Compaction retry 分别创建独立 ModelAttempt。
 
-**Archive / Hide / Delete**：Archive 级联停用目标闭包但可局部 Restore，Hide 只改变默认投影，Delete 经确认后从当前实例活动存储物理清除目标，不包含备份或外部副本。
+**ModelAttempt**：一次不可变模型输入对应的 Provider 请求尝试。`kind=agent` 绑定 Step，`kind=compaction` 绑定 Compaction operation，`kind=auto_review` 绑定待复核 Call。每次 Provider 请求创建独立 ModelAttempt。
 
-## Example dialogue
+**PendingMessage**：下一次 `BeginStep` 按 FIFO 消费的消息。所有入队路径都会复用目标 Agent 的唯一非终态 Run；只有不存在非终态 Run 时才创建 `READY` Run。入队不得改变既有 Run 的状态。普通 Run 终结时，如果仍有尚未消费的 PendingMessage，Store 在同一事务中创建只承接这些消息的新 `READY` Run；它不恢复旧 Run。`COMPACTION_FAILED` 例外，必须等待显式 retry。
 
-> **Dev：**“Owner 能直接改这次 LLM 已收到的 Effective Context 吗？”
->
-> **Domain expert：**“不能改已经发送的 snapshot；Owner 修改 Window 或上游来源，下一次请求会生成新的 Effective Context。”
->
-> **Dev：**“subagent 和主 Agent 共用一个 Thread 吗？”
->
-> **Domain expert：**“不共用。每个 subagent 绑定独立子 Thread，父级通过结果引用协作。”
+**`initial_step_pending`**：新 Subagent 需要从初始或复制 Context 开始首个 Step 时的持久化 Run 标记。
 
-## Relationships
+**`tool_continuation_pending`**：Tool Result 已经 Yield，但还没有通过下一次模型请求发送时的持久化 Run 标记。该标记可以在没有 PendingMessage 时触发 `BeginStep`。
 
-- Lens 是产品；`lens-core` 是后端核心；前端消费 control API 和事件流。
-- 首版每个 Lens 实例只有一个 Owner，可由多个 Client 操作；认证连接有可信 clientId，免认证 loopback 统一归因 `local-anonymous`。
-- Provider 只负责 LLM；Lens 负责 loop、History/Window/Effective Context、Plan、权限、Capability、Skill、subagent、Compression 和历史。
-- 透明与驾驭工程一体两面：透明是看得见，驾驭是管得住；User operability 提供可操作性。
-- Event 是事实来源；projection 是查询视图；用户 revision 是对事实的追加表达，不是事实覆盖。
-- History 保留压缩前事实，Window 承载当前可操作段，Effective Context 是两者及配置来源合成后的 provider 实际输入。
-- 一个 Thread 绑定且仅绑定一个 Agent；Agent 的 History、Window、Effective Context、压缩、Plan、权限、调用记录和 Run 不与其他 Thread 隐式共享。
-- 一个 Task 恰好一个 root Thread；所有其他 Thread 都有 parentThreadId，并形成 subagent Thread 树。
-- 每个 Call、Result 和 Wait 都属于一个具体 Run；Result 属于 Call，Wait 引用其阻塞的目标。
-- 每个 Agent 最多拥有一个 Plan aggregate；多个方案或执行阶段以 Plan revision/iteration 表达，不创建并存 Plan。
-- Agent lifecycle、Agent activity 与 Run lifecycle 是三个状态轴；Run 结束后 open Agent 回到 `idle`，Thread 与 Agent 可继续使用，closed Agent 必须先 reopen。
-- 多 Agent 的 History、Window、Effective Context、Compression 和运行配置相互隔离；继承关系必须显式记录。
-- Harness 驱动一个 Run；一个 Run 产出有序的 Canonical Events；客户端消费这些事件。
-- 一个 Conversation 可包含多个 Run；一个 Run 最多属于一个 Conversation。
-- 不同 Run 默认不共享 Context；未来若需要连续上下文，应通过显式 Context 选择或 snapshot 定义。
+## Subagent Tool
 
-## Flagged ambiguities
+**`subagent_create`**：创建 Child。它接受 `fork_context=full|compact|none`、`model`、`model_reasoning_effort` 和初始内容。
 
-- **“透明 / Transparency”** 有信息流可见、执行前请示、决策可审计可回滚三种头条含义，另有“驾驭工程”作为上位框架候选，详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。
-- **“驾驭工程 / 软件层实现软件工程”** 当前为方向性定义，精确定义随全局设计细化。
-- **“Harness”与“server”** 曾被混用；约定 Harness 指模型–工具循环核心，server 指承载它并对外通信的进程边界。
-- **Conversation 的公开 API 与跨 Run Context 选择方式** 尚未确定；当前只固定其与 Run 的领域关系，详见 [docs/OPEN-DECISIONS.md](./docs/OPEN-DECISIONS.md)。
+**`fork_context=full`**：复制 Parent 当前有效 Context。Message 和 Compaction 创建副本。Result 和 Artifact 保留引用。
+
+**`fork_context=compact`**：先为 Parent 当前有效 Context 生成 Context Projection，再总结 Preserved Segment 之前的前缀。相同 Context revision、高水位、模型和配置使用 single-flight。每个 Child 保存自己的 Preserved Segment 正文副本。存在摘要时，Child 也保存自己的 Compaction 副本。
+
+**`fork_context=none`**：不复制 Parent Context。Child 只取得系统配置和显式初始内容。`initial_prompt` 和 `initial_message` 至少有一项必须非空。
+
+**`subagent_message`**：向同一 Task 中的指定 Subagent 发送 PendingMessage。目标保存独立 Message 正文。
+
+**`subagent_broadcast`**：Root 向全部直接 Child 发送消息。Subagent 向 Parent 和全部兄弟 Agent 发送消息，并排除自己。每个目标保存正文副本。
+
+## Context
+
+**ContextItem**：AgentSession 中的有序项。类型为 `message`、`result`、`artifact` 或 `compaction`。
+
+**有效 Context**：从最近 Compaction 到最新项的可见范围。没有 Compaction 时，范围从第一项开始。
+
+**Context Build**：Context Builder 从最新项向前扫描到最近 Compaction 或第一项，再按正序构造模型输入。
+
+**Context Build Preview**：使用同一纯计算管线预览下一次 provider-neutral 输入、来源映射、Override、预算、Projection、Capability 和 Prompt 分段的只读操作。它不消费消息、创建 Attempt 或调用外部服务。
+
+**TurnGroup**：不能被 Context Projection、Compaction 或 Fork 拆开的模型协议单元。它包含同一 Assistant response 的 text、thinking、全部 `tool_use` part 及其 Result。
+
+**ContextOverride**：用户为不能直接改写的 TurnGroup、ContextItem、Assistant Message part 或 Call 指定的模型可见替代内容或注释。Override 归属于一个 TurnGroup，并用稳定 selector 精确定位来源；Assistant Provider-neutral part 必须有稳定 `part_id`。它不修改原 Message、Result、Artifact 或 Call，并在 Context Projection 前应用。
+
+**Context Budget Plan**：一次 Context Build 对窗口、输出预留、安全余量、Prompt 分段和各 Projection 层预算的确定性计划。它输出 `proceed|project|compact|reject` 诊断，但 Automatic Compaction 仍使用可靠 Provider usage 的 90% 触发条件。
+
+**Context Projection**：Context Builder 在 ContextOverride 之后，为一次模型请求生成的本地确定性输入视图。它可以裁剪或折叠低价值内容，但不得修改 Message、Result、Artifact 或 ContextItem，也不得调用外部服务。
+
+**Projection Decision**：对一个或多个来源内容作出的可检查投影决定。Decision 可以通过独立 best-effort 缓存写入持久化以稳定后续 Prompt；写入失败不得影响 ModelAttempt 或其他业务状态。多来源 Decision 必须使用全部依赖的聚合来源摘要和聚合 Override 摘要。只有来源、Override、tokenizer、阶段版本和配置摘要全部匹配时才能复用。用户可以重置。
+
+**Tool Result Budget**：Context Projection 的第一层。它把过大的 Result 转成带来源 ID、省略标记和 Artifact 引用的模型输入片段。完整 Result 保持不变。
+
+**`snip`**：Context Projection 的第二层。它对单个过长文本 part 做局部裁剪，并保留来源和省略范围。
+
+**`microcompact`**：Context Projection 的第三层。它按完整 TurnGroup 压缩较旧 Tool turn，同时保留 Call、outcome、错误和 Artifact 引用。
+
+**Context Collapse**：Context Projection 的第四层。它把符合条件的较旧完整片段折叠为结构化视图。该视图不持久化。
+
+**Compaction**：把较旧 Context 前缀总结为普通 `kind=compaction` ContextItem 的持久化操作。它没有独立状态机或当前指针。
+
+**Preserved Segment**：完整 Compaction 后复制到新 Compaction boundary 之后的近期完整 Context 片段。它不得拆开 TurnGroup。Tokenizer 可用时使用 token 软预算。Tokenizer 不可用时使用确定性 UTF-8 byte 软预算。
+
+**`compact_before(pivot)`**：在未锁定完整 TurnGroup 起点前执行手动 Compaction，并把 pivot 到最新项作为 Preserved Segment。v1 不提供 `compact_from`。
+
+**Automatic Compaction**：上一 Provider 请求的可靠 `input_tokens + output_tokens` 达到上下文窗口 90% 后，在下一次 `BeginStep` 前按条件执行的 Compaction。
+
+**Reactive Compaction**：Provider 在输出任何 text、thinking 或 Tool part 前拒绝过长 Prompt 时，系统每 Step 最多执行一次的恢复性 Compaction。它为同一 Step 创建新的 ModelAttempt，但不得重试 Call。媒体过大错误不进入该流程。
+
+**锁定范围**：最近 Compaction 之前的 ContextItem。原 AgentSession 不能编辑或重排该范围。
+
+**Context Fork**：从完整 TurnGroup 末项向前复制到新 AgentSession。Message、Compaction、TurnGroup 和适用 ContextOverride 映射为新副本。Result 和 Artifact 保留引用。新 Session 可以独立编辑复制内容。
+
+**Prompt Prefix Manifest**：ModelAttempt 的 metadata-only 有序段摘要。它保存来源版本、字节数、token 数、digest 和缓存资格，不保存完整 Prompt，也不阻止 Context 编辑。
+
+**Provider Cache Adapter**：只为已构造的模型输入增加 Provider 缓存提示的 Adapter。它不得改变正文、Context、Policy、Call 或 Recovery。
+
+**Session Memory**：可选插件或 Compactor 生成的长期信息。v1 没有隐藏 Memory 事实层；持久 Memory 必须表现为可见 Message、Artifact 或 Capability 输入。
+
+**Failed Attempt Side-Effect Ledger**：ModelAttempt 或其所属 Step 在失败、取消或 Recovery 中非正常终结且已经创建 Call 时追加的可见 Message。它按 `call_ordinal` 记录 Call、Result、`outcome_unknown` 和错误，使下一次 Context Build 不会遗忘已发生的副作用。即使模型流已完成、Step 在等待 Call 时才中断，也使用该 Ledger。
+
+**Message 引用范围**：Message 只能在所属 Agent 内引用。跨 Agent 发送或 Fork 必须复制正文。
+
+## Policy 与 Call
+
+**Policy preset**：`Capability ID -> policy` 的映射。预设名称不代表权限，用户可以修改或新建预设。
+
+**Policy**：每个 Capability 保存的单值。可选值为 `read_only`、`workspace_write`、`external`、`ask` 或 `auto_approve`。
+
+**Auto Review**：`auto_approve` Policy 使用 `auto-review` Model Role 发起的模型复核。Call 和 `kind=auto_review` ModelAttempt 先持久化。模型明确批准后，Call 进入 `QUEUED`。拒绝、无效输出、超时或 Provider 失败时，Call 进入 `WAITING_USER`。
+
+**CurrentGoalView**：Auto Review 从当前 Step 固定的 Run 目标 Message 快照构造的本地确定性视图。Tool continuation Step 继承该 Run 已消费的目标 Message。该视图使用 byte 预算和来源摘要，不调用模型。Review retry/fallback 复用同一输入。
+
+**Effect scope**：调用的实际影响范围。顺序为 `read_only < workspace_write < external < full`。无法可靠判断时使用 `full`。
+
+**Call**：一次持久化的 Capability 调用。Call 必须先提交，再派发 Adapter。
+
+**LLM-owned Call**：从 Provider 的完整结构化 Tool block 创建的 `source=llm` Call。普通模型文本不能创建 Call。
+
+**Direct Call**：已验证客户端发起的 `source=user` Call。它不属于 Step 或 Partition，也不经过 Agent Policy。
+
+**validation error Call**：完整 Tool block 的 selector、参数或 Schema 无效时创建的失败 Call。它占用原始 `call_ordinal`，并形成串行屏障。
+
+## 有序并行执行
+
+**Resource Claim**：并发分析器根据操作、目标资源和读写行为生成的资源占用描述。
+
+**`isConcurrencySafe`**：根据当前 Call 和开放分区的 Claim 判断能否并发。分析失败、目标不明或 Claim 不完整时返回不安全。
+
+**Parallel Partition**：包含互不冲突 Call 的有序分区。区内 Call 可以并发执行。
+
+**Serial Partition**：只包含一个不安全或冲突 Call 的顺序屏障。
+
+**ActiveExecutionLease**：一次已经派发但底层执行尚未结束的进程内记录。它同时占用 Resource Claim、实例并发槽、Adapter 并发槽和可选的每 Step 并发槽。
+
+**Instance Claim Coordinator**：在一个临界区中检查并保留 ActiveExecutionLease，再执行 `StartCallExecution` CAS。强制终结的 Call 在底层执行结束前仍保留 Lease。释放 Lease 时，Coordinator 唤醒 Partition Scheduler 和 Direct Call Coordinator。
+
+**Tool ordinal**：Provider Adapter 按 LLM 返回的 Tool choice 逻辑顺序分配的稳定序号。`tool_start`、`tool_delta` 和 `tool_end` 必须携带同一个 ordinal。
+
+**Yield**：模型流关闭且全部 Call 完成后，Store 按 `call_ordinal` 把 Result 加入 Context，并把 Call 设为 `YIELDED`。
+
+## 状态
+
+| 对象 | 状态 |
+|---|---|
+| Run | `READY`、`RUNNING`、`WAITING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
+| Step | `MODEL_STREAMING`、`WAITING_CALLS`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
+| ModelAttempt | `PREPARED`、`STREAMING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
+| Call | `WAITING_REVIEW`、`WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED`、`YIELDED` |
+
+**Call outcome**：与 Call state 分离的执行结果。值为 `success`、`failed`、`cancelled` 或 `interrupted`。
+
+**`outcome_unknown`**：Call 已派发，但 Harness 无法确认副作用结果。系统不得自动重试该 Call。
+
+## Result、事件与恢复
+
+**Result**：Call 的唯一规范化结果。它可以包含文本、结构化数据和 Artifact 引用。
+
+**Artifact**：Result 或 Context 引用的文件内容。多个 Agent 可以引用同一个 Result 或 Artifact。
+
+**Worker**：进程类 Capability 使用的普通 OS 子进程。它支持固定工作目录、超时、取消和输出限制。Harness 不承诺 OS 隔离。
+
+**Runtime Snapshot**：客户端在 SQLite 只读事务中读取的有界运行状态。它包含未归档 Task、当前运行对象、PendingMessage、attention 和关联 revision。终态历史通过分页 Route 读取。
+
+**`state_revision`**：每次客户端可见 SQLite 业务提交递增的实例级 revision。Runtime Snapshot、`entity.changed`、`attention.required`、`subscription.ready` 和 SSE 心跳都携带该值。Projection Decision 和其他性能缓存写入不递增该值。
+
+**`metadata_revision`**：Config、pair 文件、Plugin Runtime 或相关诊断每次发生客户端可见变化时递增的进程级 revision。Runtime Snapshot、`subscription.ready` 和 SSE 心跳携带该值。Server 重启后由新的 `instance_epoch` 隔离。
+
+**Task Archive**：停止 Task 新执行并把 Task 排除出默认 Runtime Snapshot 的逻辑状态。归档不删除历史。
+
+**Controlled Purge**：对已归档 Task 执行的显式物理清理。Store 必须先验证无运行对象和跨 Task 引用，再删除数据库对象。Artifact 文件在事务提交后清理。
+
+**RuntimeEvent**：内存中的临时通知。它不持久化，也不补发。客户端先建立 SSE 并缓冲事件，收到 `subscription.ready` 后读取 Runtime Snapshot。每个 SQLite 业务事务最多产生一个列出全部变更引用的 `entity.changed`。客户端使用 `state_revision` 检测遗漏并重新读取 Snapshot。
+
+**结构化日志**：记录组件、对象 ID、状态、耗时、配置摘要、错误码和输出大小的诊断记录。日志不是业务事实。
+
+**Recovery**：Server 启动时终结中断对象的过程。`PREPARED` 或 `STREAMING` ModelAttempt 进入 `INTERRUPTED`；执行中的 Call 形成 `COMPLETED + outcome=interrupted` Result。中断的 Agent Step 及其所属 Run 进入 `INTERRUPTED`，其尚未执行的 Call 形成取消 Result。没有中断 Step 的 `READY` Run 保持不变。中断的 Automatic Compaction 使关联 Run 进入 `FAILED + COMPACTION_FAILED`。系统不恢复 Agent 工作流，也不自动重试。
+
+## 核心关系
+
+```text
+Task 1 -- N Agent
+Agent 0..1 parent -- N direct child Agent
+Agent 1 -- 1 AgentSession
+AgentSession 1 -- N Run
+Run 1 -- N Step
+Step 1 -- N kind=agent ModelAttempt
+Compaction operation 1 -- N kind=compaction ModelAttempt
+LLM-owned Call 1 -- N kind=auto_review ModelAttempt
+Step 1 -- N LLM-owned Call
+kind=agent ModelAttempt 1 -- N LLM-owned Call
+Call 1 -- 0..1 Result
+AgentSession 1 -- N ContextItem
+AgentSession 1 -- N PendingMessage
+```
+
+## 命名规则
+
+- 使用 `Task`，不要使用 `Thread`、`Plan` 或 `Conversation` 指代同一对象。
+- 使用 `AgentSession` 指代 Agent 的唯一 Session。Access 不存在登录 Session。
+- 使用 `Root Agent` 和 `Subagent` 描述关系，不要把它们写成两种实体。
+- 使用 `ContextItem`，不要使用旧术语 `ContextEntry`。
+- 使用 `ModelAttempt` 表示一次 Provider 请求，不要把 retry 或 fallback 写成覆盖原 Step 输入。
+- 使用 `Agent Assigned Capabilities`、`Loaded Capabilities` 和 `Attempt Schema Manifest` 区分分配、加载和实际发送。
+- 使用 `Result`，不要使用 `Raw Result` 或 `PreparedResult`。
+- 使用 `Policy` 和 `Auto Review`。不要引入独立 Review 实体、Route、状态机或 `Approval mode`。
+- 使用 `RuntimeEvent` 表示临时通知。不要把它描述为状态或可回放历史。
