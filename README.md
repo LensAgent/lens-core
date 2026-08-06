@@ -4,7 +4,22 @@
 
 `lens-core` 是 Lens Harness 的后端核心。它在单台设备上为一个用户管理 Task、Agent、Context、模型调用、Capability、Result、持久化和恢复。客户端通过 HTTP API 使用这些能力。
 
-> **状态：架构基线，尚无可运行实现。** 仓库当前没有 `package.json`、应用源码或安装命令。Level 1、Level 2 和 Level 3 文档定义后续实现。
+> **状态：v1 核心实现基线。** 仓库包含可运行的 TypeScript/ESM 后端、SQLite migration、HTTP/SSE API、Node.js 入口和合同测试。Level 2 定义行为与不变量，Level 3 定义实现和交付边界。
+
+## 开发与运行
+
+要求 Node.js 24 或更高版本。首发运行目标仅为 Windows 11 x64 和 Linux x64。
+
+```bash
+npm ci
+npm run typecheck
+npm run lint
+npm test
+npm run build
+npm run dev
+```
+
+默认配置位于 `config/lens.jsonc`。首次启动会创建 `config/pair.json`；未知设备先以 `isVerified=false` 写入，用户确认并改为 `true` 后才允许访问。生产环境需要按配置提供 Provider API key，并根据监听网络决定是否启用 TLS。
 
 ## 设计要点
 

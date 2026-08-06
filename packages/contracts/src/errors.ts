@@ -1,0 +1,134 @@
+export const ERROR_CODES = [
+  'CLIENT_ID_REQUIRED',
+  'CLIENT_ID_INVALID',
+  'CLIENT_UNVERIFIED',
+  'PAIR_FILE_INVALID',
+  'PAIR_FILE_CAPACITY',
+  'REQUEST_TOO_LARGE',
+  'RESERVED_FIELD_FORBIDDEN',
+  'SCHEMA_INVALID',
+  'CONFIG_INVALID',
+  'CONFIG_CONFLICT',
+  'PLUGIN_LOAD_FAILED',
+  'PLUGIN_RUNTIME_UNSUPPORTED',
+  'CAPABILITY_UNAVAILABLE',
+  'CAPABILITY_NOT_ASSIGNED',
+  'CAPABILITY_NOT_LOADED',
+  'TASK_NOT_FOUND',
+  'AGENT_NOT_FOUND',
+  'RUN_NOT_FOUND',
+  'STEP_NOT_FOUND',
+  'MODEL_ATTEMPT_NOT_FOUND',
+  'MESSAGE_NOT_FOUND',
+  'PENDING_MESSAGE_NOT_FOUND',
+  'CONTEXT_ITEM_NOT_FOUND',
+  'AGENT_PARENT_INVALID',
+  'AGENT_BUSY',
+  'RUN_TERMINAL',
+  'RUN_NOT_RETRYABLE',
+  'REVISION_CONFLICT',
+  'TASK_ARCHIVED',
+  'TASK_NOT_ARCHIVABLE',
+  'PURGE_REFERENCE_CONFLICT',
+  'PAGE_CURSOR_INVALID',
+  'PAGE_REVISION_CONFLICT',
+  'SNAPSHOT_TOO_LARGE',
+  'STARTUP_PENDING',
+  'CONTEXT_LOCKED',
+  'CONTEXT_ORDER_INVALID',
+  'CONTEXT_GROUP_INVALID',
+  'CONTEXT_OVERRIDE_CONFLICT',
+  'CONTEXT_OVERRIDE_OVERLAP',
+  'CONTEXT_OVERRIDE_NOT_FOUND',
+  'FORK_SOURCE_CHANGED',
+  'SUBAGENT_TARGET_INVALID',
+  'SUBAGENT_INPUT_REQUIRED',
+  'MESSAGE_REQUEST_KEY_REQUIRED',
+  'MESSAGE_REQUEST_KEY_CONFLICT',
+  'IDEMPOTENCY_KEY_INVALID',
+  'CALL_NOT_FOUND',
+  'CALL_STATE_CONFLICT',
+  'CALL_ARGUMENTS_INVALID',
+  'CALL_WAITING_USER',
+  'POLICY_PRESET_MISSING',
+  'DIRECT_REQUEST_KEY_REQUIRED',
+  'DIRECT_REQUEST_KEY_CONFLICT',
+  'PARTITION_CONFLICT',
+  'MODEL_STREAM_FAILED',
+  'MODEL_ATTEMPT_CONFLICT',
+  'MODEL_CONTEXT_LIMIT',
+  'MODEL_MEDIA_TOO_LARGE',
+  'MODEL_TOOL_BLOCK_INVALID',
+  'COMPACTION_FAILED',
+  'AUTO_REVIEW_FAILED',
+  'WORKER_START_FAILED',
+  'WORKER_TIMEOUT',
+  'WORKER_CANCELLED',
+  'RESULT_NORMALIZATION_FAILED',
+  'RESULT_TOO_LARGE',
+  'ARTIFACT_NOT_FOUND',
+  'RESULT_NOT_FOUND',
+  'RANGE_NOT_SATISFIABLE',
+  'OUTCOME_UNKNOWN',
+  'STORE_BUSY',
+  'STORE_UNAVAILABLE',
+  'STORE_CONSTRAINT_FAILED',
+  'MIGRATION_FAILED',
+  'RECOVERY_INCOMPLETE',
+  'INTERNAL_ERROR'
+] as const
+
+export type ErrorCode = (typeof ERROR_CODES)[number]
+
+export interface LensErrorShape {
+  readonly code: ErrorCode
+  readonly safeMessage: string
+  readonly retryable: boolean
+  readonly httpStatus: number
+  readonly details?: Readonly<Record<string, string | number | boolean | null>>
+  readonly cause?: unknown
+}
+
+export class LensError extends Error implements LensErrorShape {
+  readonly code: ErrorCode
+  readonly safeMessage: string
+  readonly retryable: boolean
+  readonly httpStatus: number
+  readonly details?: Readonly<Record<string, string | number | boolean | null>>
+  override readonly cause?: unknown
+
+  constructor(input: LensErrorShape) {
+    super(input.safeMessage, input.cause === undefined ? undefined : { cause: input.cause })
+    this.name = 'LensError'
+    this.code = input.code
+    this.safeMessage = input.safeMessage
+    this.retryable = input.retryable
+    this.httpStatus = input.httpStatus
+    if (input.details !== undefined) this.details = input.details
+    if (input.cause !== undefined) this.cause = input.cause
+  }
+}
+
+export function lensError(
+  code: ErrorCode,
+  safeMessage: string,
+  httpStatus: number,
+  options: {
+    readonly retryable?: boolean
+    readonly details?: Readonly<Record<string, string | number | boolean | null>>
+    readonly cause?: unknown
+  } = {}
+): LensError {
+  return new LensError({
+    code,
+    safeMessage,
+    httpStatus,
+    retryable: options.retryable ?? false,
+    ...(options.details === undefined ? {} : { details: options.details }),
+    ...(options.cause === undefined ? {} : { cause: options.cause })
+  })
+}
+
+export function isLensError(error: unknown): error is LensError {
+  return error instanceof LensError
+}
