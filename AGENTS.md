@@ -73,7 +73,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 6. 使用仓库实际存在的脚本验证。
 7. 检查最终差异、链接、术语和未提交文件。
 
-必须从 `package.json` 和 `package-lock.json` 读取实际命令及版本。当前脚本包括 `npm test`、`npm run typecheck`、`npm run lint`、`npm run build`、`npm run dev` 和 `npm start`；不得编造其他命令。
+必须从 `package.json` 和 `pnpm-lock.yaml` 读取实际命令及版本。当前脚本包括 `pnpm test`、`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run dev` 和 `pnpm start`；不得编造其他命令。
 
 ## 测试与交付
 
