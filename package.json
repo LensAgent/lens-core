@@ -2,6 +2,7 @@
   "name": "lens-core",
   "version": "0.1.0",
   "private": true,
+  "packageManager": "pnpm@11.16.0",
   "type": "module",
   "engines": {
     "node": ">=24.0.0"

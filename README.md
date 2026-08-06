@@ -11,12 +11,12 @@
 要求 Node.js 24 或更高版本。首发运行目标仅为 Windows 11 x64 和 Linux x64。
 
 ```bash
-npm ci
-npm run typecheck
-npm run lint
-npm test
-npm run build
-npm run dev
+pnpm install
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm run build
+pnpm run dev
 ```
 
 默认配置位于 `config/lens.jsonc`。首次启动会创建 `config/pair.json`；未知设备先以 `isVerified=false` 写入，用户确认并改为 `true` 后才允许访问。生产环境需要按配置提供 Provider API key，并根据监听网络决定是否启用 TLS。
