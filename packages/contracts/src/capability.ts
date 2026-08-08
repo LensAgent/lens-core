@@ -1,0 +1,63 @@
+import type { TSchema } from '@sinclair/typebox'
+import type { EffectScope } from './domain.js'
+
+export type CapabilityKind = 'command' | 'function' | 'tool' | 'mcp' | 'skill' | 'lsp'
+export type ModelSurface = 'callable_schema' | 'prompt_instruction'
+
+export interface CapabilityDefinition {
+  readonly id: string
+  readonly version: string
+  readonly name: string
+  readonly kind: CapabilityKind
+  readonly shortDescription: string
+  readonly searchHints: readonly string[]
+  readonly loadMode: 'eager' | 'deferred'
+  readonly modelSurfaces: readonly ModelSurface[]
+  readonly inputSchema?: TSchema
+  readonly outputSchema?: TSchema
+  readonly promptText?: string
+  readonly adapterId: string
+  readonly staticEffectScope?: EffectScope
+  readonly effectAnalyzerId?: string
+  readonly concurrencyAnalyzerId?: string
+  readonly resultNormalizerId?: string
+  readonly defaultAssignment?: 'all_new_agents' | 'configured' | 'none'
+  readonly timeoutMs: number
+  readonly outputLimitBytes: number
+}
+
+export interface CapabilityCatalogEntry {
+  readonly capability_id: string
+  readonly kind: CapabilityKind
+  readonly name: string
+  readonly short_description: string
+  readonly search_hints: readonly string[]
+  readonly load_mode: 'eager' | 'deferred'
+  readonly model_surfaces: readonly ModelSurface[]
+  readonly definition_version: string
+  readonly definition_digest: string
+}
+
+export interface AdapterInput {
+  readonly callId: string
+  readonly capability: CapabilityDefinition
+  readonly arguments: Readonly<Record<string, unknown>>
+  readonly agentId: string | null
+  readonly workspaceRoot: string
+}
+
+export interface ArtifactCandidate {
+  readonly name: string
+  readonly mediaType: string
+  readonly bytes: Uint8Array
+}
+
+export interface AdapterOutput {
+  readonly text?: string
+  readonly structured?: Readonly<Record<string, unknown>> | readonly unknown[]
+  readonly artifacts?: readonly ArtifactCandidate[]
+}
+
+export interface CapabilityAdapter {
+  execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput>
+}

@@ -1,0 +1,5598 @@
+import { resolve } from 'node:path'
+import {
+  lensError,
+  type CapabilityCatalogEntry,
+  type CapabilityDefinition,
+  type ChangedEntityRef,
+  type ConcurrencyAnalysis,
+  type Page
+} from '../../../../../packages/contracts/src/index.js'
+import {
+  canonicalJson,
+  containsAsciiControl,
+  createId,
+  digestBytes,
+  digestJson,
+  now,
+  parseStringArray
+} from '../../shared/codec.js'
+import { Mutex } from '../../shared/mutex.js'
+import type { EventBus } from '../events/event-bus.js'
+import { ArtifactCoordinator } from '../execution/artifact-coordinator.js'
+import {
+  assembleContextProjection,
+  buildProviderNeutralUnits,
+  defaultContextBuildSettings,
+  projectedSegments,
+  type ContextBuildSettings,
+  type ContextItemSource,
+  type MessagePartSource,
+  type OverrideInput
+} from '../context/builder.js'
+import type { ProjectionDecision } from '../context/projection.js'
+import type { SqliteDatabase } from './database.js'
+
+type Row = Readonly<Record<string, unknown>>
+
+interface WriteResult<T> {
+  readonly value: T
+  readonly changes: readonly ChangedEntityRef[]
+  readonly collectionKeys?: readonly string[]
+}
+
+export interface AgentDefaults {
+  readonly model: string
+  readonly modelReasoningEffort: string
+  readonly policyPreset: string
+}
+
+export interface DefinitionSnapshot {
+  readonly definition: CapabilityDefinition
+  readonly definitionJson: string
+  readonly definitionDigest: string
+  readonly catalogEntry: CapabilityCatalogEntry
+}
+
+export interface CancelRunResult {
+  readonly run: Readonly<Record<string, unknown>>
+  readonly activeAttemptIds: readonly string[]
+  readonly executingCallIds: readonly string[]
+}
+
+export class LensStore {
+  readonly #writeMutex = new Mutex()
+  readonly #contextLocks = new Map<string, Mutex>()
+  readonly #artifacts: ArtifactCoordinator
+
+  constructor(
+    readonly database: SqliteDatabase,
+    readonly events: EventBus,
+    artifacts?: ArtifactCoordinator
+  ) {
+    this.#artifacts = artifacts ?? new ArtifactCoordinator()
+    const revision = this.database.prepare(
+      'SELECT state_revision FROM instance_state WHERE singleton_id = 1'
+    ).pluck().get() as number
+    this.events.updateCommittedRevision(BigInt(revision))
+  }
+
+  close(): void {
+    this.database.close()
+  }
+
+  get stateRevision(): string {
+    return String(this.#stateRevision())
+  }
+
+  async createTask(title: string): Promise<Row> {
+    const taskId = createId('task')
+    const timestamp = now()
+    return this.#write(() => {
+      this.database.prepare(`
+        INSERT INTO tasks(task_id, title, created_at, updated_at)
+        VALUES (?, ?, ?, ?)
+      `).run(taskId, title, timestamp, timestamp)
+      return {
+        value: this.#taskSummary(taskId),
+        changes: [entity('task', taskId, null, `/api/v1/tasks/${taskId}`, 0, 'created')],
+        collectionKeys: ['tasks']
+      }
+    })
+  }
+
+  async createAgent(input: {
+    readonly taskId: string
+    readonly parentAgentId?: string | null
+    readonly name: string
+    readonly initialPrompt?: string
+    readonly defaults: AgentDefaults
+    readonly definitions: readonly DefinitionSnapshot[]
+  }): Promise<Row> {
+    const agentId = createId('agent')
+    const sessionId = createId('session')
+    const timestamp = now()
+    return this.#write(() => {
+      const task = this.#requireTask(input.taskId)
+      this.#ensureTaskActive(task)
+      const parentAgentId = input.parentAgentId ?? null
+      if (parentAgentId !== null) {
+        const parent = this.#requireAgent(parentAgentId)
+        if (stringField(parent, 'task_id') !== input.taskId) {
+          throw lensError('AGENT_PARENT_INVALID', 'Parent and child must belong to one Task.', 422)
+        }
+      }
+      this.database.prepare(`
+        UPDATE tasks SET agent_seq_high_water = agent_seq_high_water + 1, updated_at = ?, revision = revision + 1
+        WHERE task_id = ?
+      `).run(timestamp, input.taskId)
+      const createdSeq = this.database.prepare(
+        'SELECT agent_seq_high_water FROM tasks WHERE task_id = ?'
+      ).pluck().get(input.taskId) as number
+      this.database.prepare(`
+        INSERT INTO agents(
+          agent_id, task_id, parent_agent_id, name, model, model_reasoning_effort,
+          policy_preset, created_seq, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        agentId,
+        input.taskId,
+        parentAgentId,
+        input.name,
+        input.defaults.model,
+        input.defaults.modelReasoningEffort,
+        input.defaults.policyPreset,
+        createdSeq,
+        timestamp,
+        timestamp
+      )
+      this.database.prepare(`
+        INSERT INTO agent_sessions(session_id, agent_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?)
+      `).run(sessionId, agentId, timestamp, timestamp)
+      this.#replaceAssignments(agentId, input.definitions, timestamp, 'creation')
+      if (input.initialPrompt !== undefined && input.initialPrompt.length > 0) {
+        this.#appendMessageContext({
+          agentId,
+          sessionId,
+          role: 'system',
+          origin: 'system',
+          bodyText: input.initialPrompt,
+          timestamp
+        })
+      }
+      const changes: ChangedEntityRef[] = [
+        entity('task', input.taskId, null, `/api/v1/tasks/${input.taskId}`, numberField(task, 'revision') + 1, 'updated'),
+        entity('agent', agentId, input.taskId, `/api/v1/agents/${agentId}`, 0, 'created'),
+        entity('session', sessionId, agentId, `/api/v1/agents/${agentId}`, null, 'created')
+      ]
+      return {
+        value: this.#agentSummary(agentId),
+        changes,
+        collectionKeys: ['tasks', `task:${input.taskId}:agents`]
+      }
+    })
+  }
+
+  async enqueueMessage(input: {
+    readonly agentId: string
+    readonly clientId: string
+    readonly idempotencyKey: string
+    readonly requestDigest: string
+    readonly text: string
+  }): Promise<Row> {
+    return this.#write(() => {
+      const previous = this.database.prepare(`
+        SELECT request_digest, message_id, pending_seq, run_id
+        FROM message_ingress_requests WHERE client_id = ? AND client_request_id = ?
+      `).get(input.clientId, input.idempotencyKey) as Row | undefined
+      if (previous !== undefined) {
+        if (stringField(previous, 'request_digest') !== input.requestDigest) {
+          throw lensError('MESSAGE_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+        }
+        return {
+          value: {
+            message_id: stringField(previous, 'message_id'),
+            pending_seq: numberField(previous, 'pending_seq'),
+            run_id: stringField(previous, 'run_id')
+          },
+          changes: []
+        }
+      }
+      const agent = this.#requireAgent(input.agentId)
+      this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
+      const session = this.#requireSessionByAgent(input.agentId)
+      const sessionId = stringField(session, 'session_id')
+      const timestamp = now()
+      const messageId = createId('message')
+      const pendingMessageId = createId('pending')
+      this.database.prepare(`
+        INSERT INTO messages(
+          message_id, agent_id, role, origin, body_text, client_id, client_request_id,
+          client_request_digest, created_at, updated_at
+        ) VALUES (?, ?, 'user', 'user', ?, ?, ?, ?, ?, ?)
+      `).run(
+        messageId, input.agentId, input.text, input.clientId, input.idempotencyKey,
+        input.requestDigest, timestamp, timestamp
+      )
+      this.database.prepare(`
+        UPDATE agent_sessions
+        SET pending_seq_high_water = pending_seq_high_water + 1, updated_at = ?
+        WHERE session_id = ?
+      `).run(timestamp, sessionId)
+      const pendingSeq = this.database.prepare(
+        'SELECT pending_seq_high_water FROM agent_sessions WHERE session_id = ?'
+      ).pluck().get(sessionId) as number
+      this.database.prepare(`
+        INSERT INTO pending_messages(pending_message_id, session_id, message_id, pending_seq, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(pendingMessageId, sessionId, messageId, pendingSeq, timestamp)
+      let run = this.#liveRun(sessionId)
+      if (run === undefined) {
+        const runId = createId('run')
+        this.database.prepare(`
+          INSERT INTO runs(run_id, session_id, status, created_at)
+          VALUES (?, ?, 'READY', ?)
+        `).run(runId, sessionId, timestamp)
+        run = this.#requireRun(runId)
+      }
+      const runId = stringField(run, 'run_id')
+      this.database.prepare(`
+        INSERT INTO message_ingress_requests(
+          client_id, client_request_id, request_digest, message_id, session_id,
+          pending_seq, run_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        input.clientId, input.idempotencyKey, input.requestDigest, messageId,
+        sessionId, pendingSeq, runId, timestamp
+      )
+      return {
+        value: { message_id: messageId, pending_seq: pendingSeq, run_id: runId },
+        changes: [
+          entity('message', messageId, input.agentId, `/api/v1/messages/${messageId}`, 0, 'created'),
+          entity('pending_message', pendingMessageId, sessionId, `/api/v1/pending-messages/${pendingMessageId}`, null, 'created'),
+          entity('run', runId, sessionId, `/api/v1/agents/${input.agentId}/runs`, numberField(run, 'revision'), 'created')
+        ],
+        collectionKeys: [`agent:${input.agentId}:runs`]
+      }
+    })
+  }
+
+  async forkContext(input: {
+    readonly agentId: string
+    readonly throughTurnGroupId: string
+    readonly expectedContextRevision: number
+    readonly name: string
+    readonly model?: string
+    readonly modelReasoningEffort?: string
+  }): Promise<Row> {
+    return this.#write(() => {
+      const source = this.#requireAgent(input.agentId)
+      const taskId = stringField(source, 'task_id')
+      this.#ensureTaskActive(this.#requireTask(taskId))
+      const sourceSession = this.#requireSessionByAgent(input.agentId)
+      if (numberField(sourceSession, 'context_revision') !== input.expectedContextRevision) {
+        throw lensError('FORK_SOURCE_CHANGED', 'The source Context changed.', 409)
+      }
+      const sourceSessionId = stringField(sourceSession, 'session_id')
+      const throughGroup = this.#requireCompleteGroup(input.throughTurnGroupId, sourceSessionId)
+      this.#ensureGroupUnlocked(throughGroup)
+      const timestamp = now()
+      const created = this.#insertDerivedAgent({
+        taskId,
+        parentAgentId: nullableField(source, 'parent_agent_id'),
+        sourceAgentId: input.agentId,
+        name: input.name,
+        model: input.model ?? stringField(source, 'model'),
+        modelReasoningEffort: input.modelReasoningEffort ?? stringField(source, 'model_reasoning_effort'),
+        policyPreset: stringField(source, 'policy_preset'),
+        timestamp
+      })
+      this.#copyContextRange(
+        input.agentId,
+        sourceSessionId,
+        created.agentId,
+        created.sessionId,
+        input.throughTurnGroupId,
+        timestamp
+      )
+      return {
+        value: this.#agentSummary(created.agentId),
+        changes: [
+          entity('task', taskId, null, `/api/v1/tasks/${taskId}`, null, 'updated'),
+          entity('agent', created.agentId, taskId, `/api/v1/agents/${created.agentId}`, 0, 'created'),
+          entity('session', created.sessionId, created.agentId, `/api/v1/agents/${created.agentId}`, null, 'created')
+        ],
+        collectionKeys: ['tasks', `task:${taskId}:agents`]
+      }
+    })
+  }
+
+  async createSubagent(input: {
+    readonly parentAgentId: string
+    readonly name: string
+    readonly forkContext: 'full' | 'compact' | 'none'
+    readonly model?: string
+    readonly modelReasoningEffort?: string
+    readonly initialPrompt?: string
+    readonly initialMessage?: string
+    readonly compactFork?: {
+      readonly attemptId: string
+      readonly operationId: string
+      readonly pivotTurnGroupId: string
+      readonly sourceContextRevision: number
+      readonly sourceContextHighWater: number
+    }
+  }): Promise<Row> {
+    return this.#write(() => {
+      if (input.forkContext === 'none'
+        && (input.initialPrompt === undefined || input.initialPrompt.length === 0)
+        && (input.initialMessage === undefined || input.initialMessage.length === 0)) {
+        throw lensError('SUBAGENT_INPUT_REQUIRED', 'A Subagent without forked Context requires initial input.', 422)
+      }
+      const parent = this.#requireAgent(input.parentAgentId)
+      const taskId = stringField(parent, 'task_id')
+      this.#ensureTaskActive(this.#requireTask(taskId))
+      const parentSession = this.#requireSessionByAgent(input.parentAgentId)
+      const timestamp = now()
+      const created = this.#insertDerivedAgent({
+        taskId,
+        parentAgentId: input.parentAgentId,
+        sourceAgentId: input.parentAgentId,
+        name: input.name,
+        model: input.model ?? stringField(parent, 'model'),
+        modelReasoningEffort: input.modelReasoningEffort ?? stringField(parent, 'model_reasoning_effort'),
+        policyPreset: stringField(parent, 'policy_preset'),
+        timestamp
+      })
+      if (input.forkContext === 'compact') {
+        const compact = input.compactFork
+        if (compact === undefined) {
+          throw lensError('COMPACTION_FAILED', 'Compact Subagent creation requires a Compactor result.', 502)
+        }
+        if (numberField(parentSession, 'context_revision') !== compact.sourceContextRevision
+          || numberField(parentSession, 'context_ordinal_high_water') !== compact.sourceContextHighWater) {
+          throw lensError('FORK_SOURCE_CHANGED', 'The Parent Context changed during Compact Fork.', 409)
+        }
+        const attempt = this.#requireAttempt(compact.attemptId)
+        if (stringField(attempt, 'attempt_kind') !== 'compaction'
+          || stringField(attempt, 'status') !== 'COMPLETED'
+          || nullableField(attempt, 'operation_purpose') !== 'fork'
+          || nullableField(attempt, 'operation_id') !== compact.operationId
+          || stringField(attempt, 'session_id') !== stringField(parentSession, 'session_id')) {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Compact Fork Attempt is invalid.', 409)
+        }
+        const output = JSON.parse(stringField(attempt, 'output_json')) as Readonly<Record<string, unknown>>
+        if (typeof output.text !== 'string' || output.text.length === 0) {
+          throw lensError('COMPACTION_FAILED', 'The Compact Fork summary is empty.', 502)
+        }
+        const summaryMessageId = createId('message')
+        const summaryGroupId = createId('turn')
+        this.database.prepare(`
+          INSERT INTO messages(
+            message_id, agent_id, role, origin, body_text, structured_json, created_at, updated_at
+          ) VALUES (?, ?, 'system', 'system', ?, ?, ?, ?)
+        `).run(
+          summaryMessageId, created.agentId, output.text,
+          canonicalJson({
+            kind: 'compaction', operation_id: compact.operationId,
+            source_context_revision: compact.sourceContextRevision,
+            source_context_high_water: compact.sourceContextHighWater,
+            pivot_turn_group_id: compact.pivotTurnGroupId
+          }),
+          timestamp, timestamp
+        )
+        this.database.prepare(`
+          INSERT INTO context_turn_groups(
+            turn_group_id, session_id, kind, state, created_at, completed_at
+          ) VALUES (?, ?, 'compaction', 'COMPLETE', ?, ?)
+        `).run(summaryGroupId, created.sessionId, timestamp, timestamp)
+        this.database.prepare(`
+          INSERT INTO context_items(
+            context_item_id, session_id, turn_group_id, turn_group_ordinal, ordinal,
+            kind, message_id, visible, created_at
+          ) VALUES (?, ?, ?, 1, 1, 'compaction', ?, 1, ?)
+        `).run(createId('context'), created.sessionId, summaryGroupId, summaryMessageId, timestamp)
+        this.database.prepare(`
+          UPDATE agent_sessions SET context_ordinal_high_water = 1, context_revision = 1,
+            updated_at = ? WHERE session_id = ?
+        `).run(timestamp, created.sessionId)
+        const lastGroupId = this.database.prepare(`
+          SELECT turn_group_id FROM context_items WHERE session_id = ?
+          ORDER BY ordinal DESC LIMIT 1
+        `).pluck().get(stringField(parentSession, 'session_id')) as string | undefined
+        if (lastGroupId !== undefined) {
+          this.#copyContextRange(
+            input.parentAgentId,
+            stringField(parentSession, 'session_id'),
+            created.agentId,
+            created.sessionId,
+            lastGroupId,
+            timestamp,
+            compact.pivotTurnGroupId
+          )
+        }
+      } else if (input.forkContext === 'full') {
+        const lastGroupId = this.database.prepare(`
+          SELECT turn_group_id FROM context_items WHERE session_id = ?
+          ORDER BY ordinal DESC LIMIT 1
+        `).pluck().get(stringField(parentSession, 'session_id')) as string | undefined
+        if (lastGroupId !== undefined) {
+          this.#copyContextRange(
+            input.parentAgentId,
+            stringField(parentSession, 'session_id'),
+            created.agentId,
+            created.sessionId,
+            lastGroupId,
+            timestamp
+          )
+        }
+      }
+      if (input.initialPrompt !== undefined && input.initialPrompt.length > 0) {
+        this.#appendMessageContext({
+          agentId: created.agentId,
+          sessionId: created.sessionId,
+          role: 'system',
+          origin: 'system',
+          bodyText: input.initialPrompt,
+          timestamp
+        })
+      }
+      if (input.initialMessage !== undefined && input.initialMessage.length > 0) {
+        this.#enqueueAgentMessage(input.parentAgentId, created.agentId, input.initialMessage, timestamp)
+      }
+      let run = this.#liveRun(created.sessionId)
+      if (run === undefined) {
+        const runId = createId('run')
+        this.database.prepare(`
+          INSERT INTO runs(run_id, session_id, initial_step_pending, status, created_at)
+          VALUES (?, ?, 1, 'READY', ?)
+        `).run(runId, created.sessionId, timestamp)
+        run = this.#requireRun(runId)
+      } else {
+        this.database.prepare(`
+          UPDATE runs SET initial_step_pending = 1, revision = revision + 1 WHERE run_id = ?
+        `).run(stringField(run, 'run_id'))
+        run = this.#requireRun(stringField(run, 'run_id'))
+      }
+      return {
+        value: { agent: this.#agentSummary(created.agentId), run: runSummary(run) },
+        changes: [
+          entity('agent', created.agentId, taskId, `/api/v1/agents/${created.agentId}`, 0, 'created'),
+          entity('run', stringField(run, 'run_id'), created.sessionId, `/api/v1/agents/${created.agentId}/runs`, numberField(run, 'revision'), 'created')
+        ],
+        collectionKeys: [`task:${taskId}:agents`, `agent:${created.agentId}:runs`]
+      }
+    })
+  }
+
+  async sendSubagentMessage(sourceAgentId: string, targetAgentId: string, message: string): Promise<Row> {
+    return this.#write(() => {
+      const source = this.#requireAgent(sourceAgentId)
+      const target = this.#requireAgent(targetAgentId)
+      if (stringField(source, 'task_id') !== stringField(target, 'task_id')
+        || nullableField(target, 'parent_agent_id') === null) {
+        throw lensError('SUBAGENT_TARGET_INVALID', 'The target must be a Subagent in the same Task.', 422)
+      }
+      this.#ensureTaskActive(this.#requireTask(stringField(source, 'task_id')))
+      const created = this.#enqueueAgentMessage(sourceAgentId, targetAgentId, message, now())
+      return {
+        value: created,
+        changes: [
+          entity('message', stringField(created, 'message_id'), targetAgentId, `/api/v1/messages/${stringField(created, 'message_id')}`, 0, 'created'),
+          entity('pending_message', stringField(created, 'pending_message_id'), stringField(created, 'session_id'), `/api/v1/pending-messages/${stringField(created, 'pending_message_id')}`, null, 'created')
+        ],
+        collectionKeys: [`agent:${targetAgentId}:runs`]
+      }
+    })
+  }
+
+  async broadcastSubagentMessage(sourceAgentId: string, message: string): Promise<readonly Row[]> {
+    return this.#write(() => {
+      const source = this.#requireAgent(sourceAgentId)
+      const taskId = stringField(source, 'task_id')
+      this.#ensureTaskActive(this.#requireTask(taskId))
+      const parentId = nullableField(source, 'parent_agent_id')
+      const targetIds = parentId === null
+        ? this.database.prepare(`
+            SELECT agent_id FROM agents WHERE task_id = ? AND parent_agent_id = ? ORDER BY created_seq
+          `).pluck().all(taskId, sourceAgentId) as string[]
+        : [
+            parentId,
+            ...(this.database.prepare(`
+              SELECT agent_id FROM agents WHERE task_id = ? AND parent_agent_id = ? AND agent_id <> ?
+              ORDER BY created_seq
+            `).pluck().all(taskId, parentId, sourceAgentId) as string[])
+          ]
+      const timestamp = now()
+      const created = targetIds.map((targetId) => this.#enqueueAgentMessage(sourceAgentId, targetId, message, timestamp))
+      return {
+        value: created,
+        changes: created.flatMap((item) => [
+          entity('message', stringField(item, 'message_id'), stringField(item, 'agent_id'), `/api/v1/messages/${stringField(item, 'message_id')}`, 0, 'created'),
+          entity('pending_message', stringField(item, 'pending_message_id'), stringField(item, 'session_id'), `/api/v1/pending-messages/${stringField(item, 'pending_message_id')}`, null, 'created')
+        ]),
+        collectionKeys: targetIds.map((targetId) => `agent:${targetId}:runs`)
+      }
+    }, true)
+  }
+
+  async beginStep(runId: string): Promise<Row> {
+    return this.#write(() => {
+      const run = this.#requireRun(runId)
+      if (stringField(run, 'status') !== 'READY') {
+        throw lensError('RUN_TERMINAL', 'The Run is not ready.', 409)
+      }
+      const sessionId = stringField(run, 'session_id')
+      const session = this.#requireSession(sessionId)
+      const agent = this.#requireAgent(stringField(session, 'agent_id'))
+      const pending = this.database.prepare(`
+        SELECT * FROM pending_messages WHERE session_id = ? ORDER BY pending_seq
+      `).all(sessionId) as Row[]
+      const initialPending = numberField(run, 'initial_step_pending') === 1
+      const toolPending = numberField(run, 'tool_continuation_pending') === 1
+      if (pending.length === 0 && !initialPending && !toolPending) {
+        throw lensError('RUN_TERMINAL', 'The Run has no pending work.', 409)
+      }
+      const timestamp = now()
+      const inputMessageIds: string[] = []
+      for (const item of pending) {
+        const messageId = stringField(item, 'message_id')
+        inputMessageIds.push(messageId)
+        this.#appendExistingMessageContext(sessionId, messageId, timestamp)
+      }
+      if (pending.length > 0) {
+        this.database.prepare('DELETE FROM pending_messages WHERE session_id = ?').run(sessionId)
+      }
+      const goals = [
+        ...parseStringArray(stringField(run, 'goal_message_ids_json')),
+        ...inputMessageIds
+      ]
+      const stepOrdinal = (this.database.prepare(
+        'SELECT coalesce(max(step_ordinal), 0) FROM steps WHERE run_id = ?'
+      ).pluck().get(runId) as number) + 1
+      const stepId = createId('step')
+      const currentSession = this.#requireSession(sessionId)
+      this.database.prepare(`
+        INSERT INTO steps(
+          step_id, run_id, step_ordinal, status, model, model_reasoning_effort,
+          input_message_ids_json, goal_message_ids_json, context_revision_at_start,
+          context_high_water, created_at
+        ) VALUES (?, ?, ?, 'MODEL_STREAMING', ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        stepId, runId, stepOrdinal, stringField(agent, 'model'),
+        stringField(agent, 'model_reasoning_effort'), canonicalJson(inputMessageIds),
+        canonicalJson(goals), numberField(currentSession, 'context_revision'),
+        numberField(currentSession, 'context_ordinal_high_water'), timestamp
+      )
+      this.database.prepare(`
+        UPDATE runs SET goal_message_ids_json = ?, initial_step_pending = 0,
+          tool_continuation_pending = 0, status = 'RUNNING',
+          started_at = coalesce(started_at, ?), revision = revision + 1
+        WHERE run_id = ?
+      `).run(canonicalJson(goals), timestamp, runId)
+      return {
+        value: this.#stepSummary(stepId),
+        changes: [
+          entity('step', stepId, runId, `/api/v1/runs/${runId}/steps`, 0, 'created'),
+          entity('run', runId, sessionId, `/api/v1/agents/${stringField(session, 'agent_id')}/runs`, numberField(run, 'revision') + 1, 'updated')
+        ],
+        collectionKeys: [`run:${runId}:steps`, `agent:${stringField(session, 'agent_id')}:runs`]
+      }
+    })
+  }
+
+  readyRunForAgent(agentId: string): Row | null {
+    const session = this.#requireSessionByAgent(agentId)
+    const row = this.database.prepare(`
+      SELECT * FROM runs WHERE session_id = ? AND status = 'READY'
+    `).get(stringField(session, 'session_id')) as Row | undefined
+    return row === undefined ? null : runSummary(row)
+  }
+
+  readyAgentIds(): readonly string[] {
+    return this.database.prepare(`
+      SELECT DISTINCT a.agent_id FROM agents a
+      JOIN agent_sessions s ON s.agent_id = a.agent_id
+      JOIN runs r ON r.session_id = s.session_id
+      JOIN tasks t ON t.task_id = a.task_id
+      WHERE r.status = 'READY' AND t.archived_at IS NULL ORDER BY a.agent_id
+    `).pluck().all() as string[]
+  }
+
+  async withContextPreparationLock<T>(agentId: string, work: () => Promise<T> | T): Promise<T> {
+    const session = this.#requireSessionByAgent(agentId)
+    return this.#withContextLock(stringField(session, 'session_id'), work)
+  }
+
+  async #withContextLock<T>(sessionId: string, work: () => Promise<T> | T): Promise<T> {
+    const lock = this.#contextLocks.get(sessionId) ?? new Mutex()
+    this.#contextLocks.set(sessionId, lock)
+    return lock.runExclusive(work)
+  }
+
+  loadedCapabilityDefinitions(agentId: string): readonly CapabilityDefinition[] {
+    this.#requireSessionByAgent(agentId)
+    const rows = this.database.prepare(`
+      SELECT aac.definition_json FROM agent_loaded_capabilities alc
+      JOIN agent_assigned_capabilities aac
+        ON aac.agent_id = alc.agent_id AND aac.capability_id = alc.capability_id
+        AND aac.definition_digest = alc.definition_digest
+      WHERE alc.agent_id = ?
+      ORDER BY json_extract(aac.catalog_entry_json, '$.kind'), aac.capability_id, aac.definition_version
+    `).all(agentId) as Row[]
+    return rows.map((row) => parseJsonValue(stringField(row, 'definition_json')) as CapabilityDefinition)
+  }
+
+  async failStepPreparation(stepId: string, errorCode: string): Promise<void> {
+    await this.#write(() => {
+      const step = this.#requireStep(stepId)
+      if (stringField(step, 'status') !== 'MODEL_STREAMING') return { value: undefined, changes: [] }
+      const active = this.database.prepare(`
+        SELECT 1 FROM model_attempts WHERE step_id = ? AND status IN ('PREPARED','STREAMING') LIMIT 1
+      `).get(stepId)
+      if (active !== undefined) throw lensError('MODEL_ATTEMPT_CONFLICT', 'A ModelAttempt is still active.', 409)
+      const run = this.#requireRun(stringField(step, 'run_id'))
+      const session = this.#requireSession(stringField(run, 'session_id'))
+      const agentId = stringField(session, 'agent_id')
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE steps SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1 WHERE step_id = ?
+      `).run(timestamp, errorCode, stepId)
+      this.database.prepare(`
+        UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1 WHERE run_id = ?
+      `).run(timestamp, errorCode, stringField(run, 'run_id'))
+      this.#ensurePendingRun(stringField(session, 'session_id'), timestamp)
+      return {
+        value: undefined,
+        changes: [
+          entity('step', stepId, stringField(run, 'run_id'), `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated'),
+          entity('run', stringField(run, 'run_id'), stringField(session, 'session_id'), `/api/v1/agents/${agentId}/runs`, numberField(run, 'revision') + 1, 'updated')
+        ]
+      }
+    })
+  }
+
+  contextBuildSource(agentId: string): {
+    readonly sessionId: string
+    readonly contextRevision: number
+    readonly contextHighWater: number
+    readonly messages: readonly { readonly role: string; readonly text: string }[]
+  } {
+    const session = this.#requireSessionByAgent(agentId)
+    const sessionId = stringField(session, 'session_id')
+    const preview = this.contextPreview(
+      agentId,
+      numberField(session, 'context_revision'),
+      'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+      'sha256:0000000000000000000000000000000000000000000000000000000000000000'
+    )
+    const segments = preview.provider_neutral_segments as readonly Row[]
+    const messages = segments.map((segment) => ({
+      role: stringField(segment, 'role'),
+      text: stringField(segment, 'text')
+    }))
+    return {
+      sessionId,
+      contextRevision: numberField(session, 'context_revision'),
+      contextHighWater: numberField(session, 'context_ordinal_high_water'),
+      messages
+    }
+  }
+
+  async prepareAgentAttempt(input: {
+    readonly stepId: string
+    readonly model: string
+    readonly modelReasoningEffort: string
+    readonly reason: 'initial' | 'provider_retry' | 'fallback' | 'reactive_compaction'
+    readonly inputDigest: string
+    readonly projectionDigest: string
+    readonly configDigest: string
+    readonly sourceAttemptId?: string
+    readonly promptPrefixManifest?: readonly Readonly<Record<string, unknown>>[]
+  }): Promise<Row> {
+    return this.#write(() => {
+      const step = this.#requireStep(input.stepId)
+      if (stringField(step, 'status') !== 'MODEL_STREAMING') {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Step is not accepting a ModelAttempt.', 409)
+      }
+      const active = this.database.prepare(`
+        SELECT 1 FROM model_attempts WHERE step_id = ? AND status IN ('PREPARED','STREAMING')
+      `).get(input.stepId)
+      if (active !== undefined) throw lensError('MODEL_ATTEMPT_CONFLICT', 'A ModelAttempt is already active.', 409)
+      const run = this.#requireRun(stringField(step, 'run_id'))
+      const session = this.#requireSession(stringField(run, 'session_id'))
+      const agentId = stringField(session, 'agent_id')
+      const copiesFixedInput = input.reason === 'provider_retry' || input.reason === 'fallback'
+      let sourceAttempt: Row | undefined
+      let manifest: Row[]
+      if (copiesFixedInput) {
+        if (input.sourceAttemptId === undefined) {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'A retry source ModelAttempt is required.', 409)
+        }
+        sourceAttempt = this.#requireAttempt(input.sourceAttemptId)
+        const call = this.database.prepare('SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1').get(input.sourceAttemptId)
+        if (stringField(sourceAttempt, 'attempt_kind') !== 'agent'
+          || nullableField(sourceAttempt, 'step_id') !== input.stepId
+          || stringField(sourceAttempt, 'status') !== 'FAILED'
+          || sourceAttempt.content_started_at !== null
+          || call !== undefined) {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'The source ModelAttempt cannot be retried.', 409)
+        }
+        manifest = this.database.prepare(`
+          SELECT schema_ordinal, capability_id, definition_digest, definition_json
+          FROM attempt_capability_schemas WHERE attempt_id = ? ORDER BY schema_ordinal
+        `).all(input.sourceAttemptId) as Row[]
+      } else {
+        manifest = this.database.prepare(`
+          SELECT aac.* FROM agent_loaded_capabilities alc
+          JOIN agent_assigned_capabilities aac
+            ON aac.agent_id = alc.agent_id AND aac.capability_id = alc.capability_id
+            AND aac.definition_digest = alc.definition_digest
+          WHERE alc.agent_id = ?
+          ORDER BY json_extract(aac.catalog_entry_json, '$.kind'), aac.capability_id, aac.definition_version
+        `).all(agentId) as Row[]
+      }
+      if (!manifest.some((row) => stringField(row, 'capability_id') === 'capability_search')) {
+        throw lensError('CAPABILITY_NOT_LOADED', 'capability_search must be loaded.', 422)
+      }
+      const slash = input.model.indexOf('/')
+      if (slash <= 0) throw lensError('CONFIG_INVALID', 'The model reference is invalid.', 422)
+      const attemptId = createId('attempt')
+      const attemptOrdinal = numberField(step, 'attempt_ordinal_high_water') + 1
+      const schemaManifestDigest = sourceAttempt === undefined
+        ? digestJson(manifest.map((row) => ({
+            capability_id: stringField(row, 'capability_id'),
+            definition_digest: stringField(row, 'definition_digest')
+          })))
+        : stringField(sourceAttempt, 'schema_manifest_digest')
+      const contextRevision = sourceAttempt === undefined
+        ? numberField(session, 'context_revision')
+        : numberField(sourceAttempt, 'context_revision')
+      const contextHighWater = sourceAttempt === undefined
+        ? numberField(session, 'context_ordinal_high_water')
+        : numberField(sourceAttempt, 'context_high_water')
+      const inputDigest = sourceAttempt === undefined ? input.inputDigest : stringField(sourceAttempt, 'input_digest')
+      const projectionDigest = sourceAttempt === undefined
+        ? input.projectionDigest
+        : stringField(sourceAttempt, 'context_projection_digest')
+      const promptPrefixManifestJson = sourceAttempt === undefined
+        ? canonicalJson(input.promptPrefixManifest ?? [])
+        : stringField(sourceAttempt, 'prompt_prefix_manifest_json')
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE steps SET attempt_ordinal_high_water = ?, revision = revision + 1 WHERE step_id = ?
+      `).run(attemptOrdinal, input.stepId)
+      this.database.prepare(`
+        INSERT INTO model_attempts(
+          attempt_id, attempt_kind, session_id, step_id, attempt_ordinal, status,
+          reason, provider_id, model, model_reasoning_effort, context_revision,
+          context_high_water, input_digest, context_projection_digest,
+          context_budget_plan_json, schema_manifest_digest,
+          prompt_prefix_manifest_json, provider_cache_json, created_at
+        ) VALUES (?, 'agent', ?, ?, ?, 'PREPARED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        attemptId,
+        stringField(session, 'session_id'),
+        input.stepId,
+        attemptOrdinal,
+        input.reason,
+        input.model.slice(0, slash),
+        input.model,
+        input.modelReasoningEffort,
+        contextRevision,
+        contextHighWater,
+        inputDigest,
+        projectionDigest,
+        canonicalJson({ budget_verified: false, decision: 'proceed', config_digest: input.configDigest }),
+        schemaManifestDigest,
+        promptPrefixManifestJson,
+        canonicalJson({ status: 'unsupported' }),
+        timestamp
+      )
+      manifest.forEach((row, index) => {
+        this.database.prepare(`
+          INSERT INTO attempt_capability_schemas(
+            attempt_id, schema_ordinal, capability_id, definition_digest, definition_json
+          ) VALUES (?, ?, ?, ?, ?)
+        `).run(
+          attemptId,
+          index + 1,
+          stringField(row, 'capability_id'),
+          stringField(row, 'definition_digest'),
+          stringField(row, 'definition_json')
+        )
+      })
+      return {
+        value: {
+          ...attemptSummary(this.#requireAttempt(attemptId)),
+          schema_entries: manifest.map((row) => parseJsonValue(stringField(row, 'definition_json'))),
+          agent_id: agentId
+        },
+        changes: [entity('model_attempt', attemptId, input.stepId, `/api/v1/model-attempts/${attemptId}`, 0, 'created')],
+        collectionKeys: [`step:${input.stepId}:attempts`, `agent:${agentId}:model-attempts`]
+      }
+    })
+  }
+
+  async failAgentAttemptForRetry(attemptId: string, errorCode: string): Promise<Row> {
+    return this.#write(() => {
+      const attempt = this.#requireAttempt(attemptId)
+      if (stringField(attempt, 'attempt_kind') !== 'agent'
+        || !['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))
+        || attempt.content_started_at !== null
+        || this.database.prepare('SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1').get(attemptId) !== undefined) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt cannot be retried.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1
+        WHERE attempt_id = ?
+      `).run(timestamp, errorCode, attemptId)
+      const stepId = stringField(attempt, 'step_id')
+      const session = this.#requireSession(stringField(attempt, 'session_id'))
+      const agentId = stringField(session, 'agent_id')
+      return {
+        value: attemptSummary(this.#requireAttempt(attemptId)),
+        changes: [entity(
+          'model_attempt', attemptId, stepId, `/api/v1/model-attempts/${attemptId}`,
+          numberField(attempt, 'revision') + 1, 'updated'
+        )],
+        collectionKeys: [`step:${stepId}:attempts`, `agent:${agentId}:model-attempts`]
+      }
+    })
+  }
+
+  async startModelAttempt(attemptId: string, expectedRevision: number): Promise<Row> {
+    return this.#write(() => {
+      const attempt = this.#requireAttempt(attemptId)
+      this.#expectRevision(attempt, expectedRevision)
+      if (stringField(attempt, 'status') !== 'PREPARED') {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not prepared.', 409)
+      }
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'STREAMING', started_at = ?, revision = revision + 1 WHERE attempt_id = ?
+      `).run(now(), attemptId)
+      return {
+        value: attemptSummary(this.#requireAttempt(attemptId)),
+        changes: [entity('model_attempt', attemptId, nullableField(attempt, 'step_id'), `/api/v1/model-attempts/${attemptId}`, expectedRevision + 1, 'updated')]
+      }
+    })
+  }
+
+  async markAttemptContentStarted(attemptId: string): Promise<void> {
+    await this.#write(() => {
+      const attempt = this.#requireAttempt(attemptId)
+      if (stringField(attempt, 'status') !== 'STREAMING') {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not streaming.', 409)
+      }
+      if (attempt.content_started_at !== null) return { value: undefined, changes: [] }
+      this.database.prepare(`
+        UPDATE model_attempts SET content_started_at = ?, revision = revision + 1 WHERE attempt_id = ?
+      `).run(now(), attemptId)
+      return {
+        value: undefined,
+        changes: [entity('model_attempt', attemptId, nullableField(attempt, 'step_id'), `/api/v1/model-attempts/${attemptId}`, numberField(attempt, 'revision') + 1, 'updated')]
+      }
+    })
+  }
+
+  async createStreamCall(input: {
+    readonly attemptId: string
+    readonly providerCallId: string
+    readonly toolOrdinal: number
+    readonly requestedCapability: string
+    readonly capabilityId: string | null
+    readonly definitionDigest: string | null
+    readonly arguments: Readonly<Record<string, unknown>> | null
+    readonly policyValue: string | null
+    readonly effectScope: string | null
+    readonly concurrency: ConcurrencyAnalysis
+    readonly initialState: 'QUEUED' | 'WAITING_USER' | 'WAITING_REVIEW'
+    readonly errorCode: string | null
+    readonly reviewInput?: Readonly<Record<string, unknown>>
+    readonly reviewModel?: string
+    readonly reviewModelReasoningEffort?: string
+  }): Promise<Row> {
+    return this.#write(() => {
+      const attempt = this.#requireAttempt(input.attemptId)
+      if (stringField(attempt, 'status') !== 'STREAMING' || stringField(attempt, 'attempt_kind') !== 'agent') {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not active.', 409)
+      }
+      if (numberField(attempt, 'call_ordinal_high_water') + 1 !== input.toolOrdinal) {
+        throw lensError('MODEL_TOOL_BLOCK_INVALID', 'Tool ordinal is not continuous.', 422)
+      }
+      if (Buffer.byteLength(input.providerCallId) > 4096 || containsAsciiControl(input.providerCallId)) {
+        throw lensError('MODEL_TOOL_BLOCK_INVALID', 'Provider Call ID is invalid.', 422)
+      }
+      const stepId = stringField(attempt, 'step_id')
+      const open = this.database.prepare(`
+        SELECT * FROM call_partitions WHERE attempt_id = ? AND is_closed = 0 ORDER BY partition_ordinal DESC LIMIT 1
+      `).get(input.attemptId) as Row | undefined
+      const openCalls = open === undefined ? [] : this.database.prepare(`
+        SELECT concurrency_json FROM calls WHERE partition_id = ? ORDER BY call_ordinal
+      `).pluck().all(stringField(open, 'partition_id')) as string[]
+      const compatible = input.concurrency.safe && open !== undefined && stringField(open, 'kind') === 'parallel'
+        && openCalls.every((json) => !concurrencyConflict(
+          JSON.parse(json) as ConcurrencyAnalysis,
+          input.concurrency
+        ))
+      let partitionId: string
+      let partitionOrdinal: number
+      let partitionKind: 'parallel' | 'serial'
+      if (compatible) {
+        partitionId = stringField(open, 'partition_id')
+        partitionOrdinal = numberField(open, 'partition_ordinal')
+        partitionKind = 'parallel'
+      } else {
+        if (open !== undefined) {
+          this.database.prepare('UPDATE call_partitions SET is_closed = 1 WHERE partition_id = ?').run(stringField(open, 'partition_id'))
+          const unfinished = this.database.prepare(`
+            SELECT 1 FROM calls WHERE partition_id = ? AND state NOT IN ('COMPLETED','YIELDED') LIMIT 1
+          `).get(stringField(open, 'partition_id'))
+          if (unfinished === undefined) {
+            this.database.prepare(`
+              UPDATE call_partitions SET completed_at = ? WHERE partition_id = ?
+            `).run(now(), stringField(open, 'partition_id'))
+          }
+        }
+        partitionId = createId('partition')
+        partitionOrdinal = numberField(attempt, 'partition_ordinal_high_water') + 1
+        partitionKind = input.concurrency.safe ? 'parallel' : 'serial'
+        this.database.prepare(`
+          INSERT INTO call_partitions(
+            partition_id, step_id, attempt_id, partition_ordinal, kind, is_closed, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          partitionId, stepId, input.attemptId, partitionOrdinal, partitionKind,
+          partitionKind === 'serial' ? 1 : 0, now()
+        )
+        this.database.prepare(`
+          UPDATE model_attempts SET partition_ordinal_high_water = ? WHERE attempt_id = ?
+        `).run(partitionOrdinal, input.attemptId)
+      }
+      const callId = createId('call')
+      const timestamp = now()
+      if (input.initialState === 'WAITING_REVIEW'
+        && (input.reviewInput === undefined || input.reviewModel === undefined
+          || input.reviewModelReasoningEffort === undefined)) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'Auto Review input metadata is required.', 409)
+      }
+      const reviewDigest = input.reviewInput === undefined ? null : digestJson(input.reviewInput)
+      const reviewInputJson = input.reviewInput === undefined ? null : canonicalJson(input.reviewInput)
+      this.database.prepare(`
+        INSERT INTO calls(
+          call_id, step_id, attempt_id, partition_id, call_ordinal, provider_call_id,
+          source, requested_capability, capability_id, capability_definition_digest,
+          arguments_json, policy_value, effect_scope, concurrency_json, state,
+          review_input_digest, error_code, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'llm', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        callId, stepId, input.attemptId, partitionId, input.toolOrdinal, input.providerCallId,
+        input.requestedCapability, input.capabilityId, input.definitionDigest,
+        input.arguments === null ? null : canonicalJson(input.arguments), input.policyValue,
+        input.effectScope, canonicalJson(input.concurrency), input.initialState,
+        reviewDigest, input.errorCode, timestamp
+      )
+      this.database.prepare(`
+        INSERT INTO attempt_tool_ordinals(
+          attempt_id, tool_ordinal, provider_call_id, disposition, call_id, created_at
+        ) VALUES (?, ?, ?, 'call', ?, ?)
+      `).run(input.attemptId, input.toolOrdinal, input.providerCallId, callId, timestamp)
+      this.database.prepare(`
+        UPDATE model_attempts SET call_ordinal_high_water = ?, revision = revision + 1 WHERE attempt_id = ?
+      `).run(input.toolOrdinal, input.attemptId)
+      if (input.initialState === 'WAITING_REVIEW') {
+        const reviewAttemptId = createId('attempt')
+        const model = input.reviewModel as string
+        const slash = model.indexOf('/')
+        if (slash <= 0) throw lensError('CONFIG_INVALID', 'The Auto Review model reference is invalid.', 422)
+        this.database.prepare(`
+          INSERT INTO model_attempts(
+            attempt_id, attempt_kind, session_id, operation_id, operation_purpose,
+            subject_call_id, attempt_ordinal, status, reason, provider_id, model,
+            model_reasoning_effort, context_revision, context_high_water, input_digest,
+            context_projection_digest, context_budget_plan_json, prompt_prefix_manifest_json,
+            created_at
+          ) VALUES (?, 'auto_review', ?, ?, 'auto_review', ?, 1, 'PREPARED', 'initial',
+            ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)
+        `).run(
+          reviewAttemptId, stringField(attempt, 'session_id'), createId('review'), callId,
+          model.slice(0, slash), model, input.reviewModelReasoningEffort,
+          numberField(attempt, 'context_revision'), numberField(attempt, 'context_high_water'),
+          reviewDigest, reviewDigest,
+          canonicalJson([{
+            segment_type: 'auto_review_input',
+            source_version: 'auto-review-input-v1',
+            byte_length: Buffer.byteLength(reviewInputJson ?? ''),
+            token_count: null,
+            digest: reviewDigest,
+            cache_eligible: false
+          }]),
+          timestamp
+        )
+      }
+      const row = this.database.prepare(`
+        SELECT c.*, p.partition_ordinal, p.kind AS partition_kind FROM calls c
+        JOIN call_partitions p ON p.partition_id = c.partition_id WHERE c.call_id = ?
+      `).get(callId) as Row
+      return {
+        value: callSummary(row),
+        changes: [
+          entity('partition', partitionId, stepId, `/api/v1/steps/${stepId}/partitions`, null, compatible ? 'updated' : 'created'),
+          entity('call', callId, stepId, `/api/v1/calls/${callId}`, 0, 'created')
+        ],
+        collectionKeys: [`step:${stepId}:partitions`, `step:${stepId}:calls`, 'calls']
+      }
+    })
+  }
+
+  async recordIncompleteToolOrdinal(input: {
+    readonly attemptId: string
+    readonly providerCallId: string
+    readonly toolOrdinal: number
+  }): Promise<void> {
+    await this.#write(() => {
+      const attempt = this.#requireAttempt(input.attemptId)
+      if (stringField(attempt, 'status') !== 'STREAMING'
+        || stringField(attempt, 'attempt_kind') !== 'agent') {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not active.', 409)
+      }
+      if (numberField(attempt, 'call_ordinal_high_water') + 1 !== input.toolOrdinal) {
+        throw lensError('MODEL_TOOL_BLOCK_INVALID', 'Tool ordinal is not continuous.', 422)
+      }
+      if (Buffer.byteLength(input.providerCallId) > 4096 || containsAsciiControl(input.providerCallId)) {
+        throw lensError('MODEL_TOOL_BLOCK_INVALID', 'Provider Call ID is invalid.', 422)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        INSERT INTO attempt_tool_ordinals(
+          attempt_id, tool_ordinal, provider_call_id, disposition, call_id, created_at
+        ) VALUES (?, ?, ?, 'incomplete', NULL, ?)
+      `).run(input.attemptId, input.toolOrdinal, input.providerCallId, timestamp)
+      this.database.prepare(`
+        UPDATE model_attempts SET call_ordinal_high_water = ?, revision = revision + 1 WHERE attempt_id = ?
+      `).run(input.toolOrdinal, input.attemptId)
+      return {
+        value: undefined,
+        changes: [entity('model_attempt', input.attemptId, nullableField(attempt, 'step_id'), `/api/v1/model-attempts/${input.attemptId}`, numberField(attempt, 'revision') + 1, 'updated')]
+      }
+    })
+  }
+
+  currentGoalView(stepId: string, goalMaxBytes = 32768): Row {
+    const step = this.#requireStep(stepId)
+    const messages = parseStringArray(stringField(step, 'goal_message_ids_json')).map((messageId) => {
+      const message = this.database.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId) as Row | undefined
+      if (message === undefined) throw lensError('MESSAGE_NOT_FOUND', 'A goal Message is missing.', 404)
+      const body = stringField(message, 'body_text')
+      return {
+        message_id: messageId,
+        origin: stringField(message, 'origin'),
+        origin_agent_id: nullableField(message, 'origin_agent_id'),
+        body_byte_length: Buffer.byteLength(body),
+        body_sha256: digestBytes(body),
+        body_text: body
+      }
+    })
+    const serialized = canonicalJson(messages)
+    const sourceByteLength = Buffer.byteLength(serialized)
+    const sourceDigest = digestBytes(serialized)
+    const maximum = Number.isSafeInteger(goalMaxBytes) && goalMaxBytes > 0 ? goalMaxBytes : 32768
+    if (sourceByteLength <= maximum) {
+      return {
+        source_digest: sourceDigest,
+        source_byte_length: sourceByteLength,
+        truncated: false,
+        messages
+      }
+    }
+    const body = messages.map((message) => stringField(message, 'body_text')).join('\n')
+    const bodyBytes = Buffer.byteLength(body)
+    const headBudget = Math.ceil(maximum / 2)
+    const tailBudget = Math.floor(maximum / 2)
+    const head = utf8Prefix(body, headBudget)
+    const tail = utf8Suffix(body, tailBudget)
+    const keptBytes = Buffer.byteLength(head) + Buffer.byteLength(tail)
+    return {
+      source_digest: sourceDigest,
+      source_byte_length: sourceByteLength,
+      truncated: true,
+      messages: messages.map((message) => ({
+        message_id: stringField(message, 'message_id'),
+        origin: stringField(message, 'origin'),
+        origin_agent_id: nullableField(message, 'origin_agent_id'),
+        body_byte_length: numberField(message, 'body_byte_length'),
+        body_sha256: stringField(message, 'body_sha256')
+      })),
+      excerpt: {
+        head,
+        tail,
+        omitted_body_bytes: Math.max(0, bodyBytes - keptBytes)
+      }
+    }
+  }
+
+  async closeModelStream(input: {
+    readonly attemptId: string
+    readonly text: string
+    readonly thinking: string
+    readonly toolParts: readonly Readonly<Record<string, unknown>>[]
+    readonly usage?: { readonly inputTokens: number; readonly outputTokens: number; readonly contextWindowTokens: number }
+  }): Promise<Row> {
+    return this.#write(() => {
+      const attempt = this.#requireAttempt(input.attemptId)
+      if (stringField(attempt, 'status') !== 'STREAMING') {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not streaming.', 409)
+      }
+      const stepId = stringField(attempt, 'step_id')
+      const step = this.#requireStep(stepId)
+      const run = this.#requireRun(stringField(step, 'run_id'))
+      const session = this.#requireSession(stringField(run, 'session_id'))
+      const agentId = stringField(session, 'agent_id')
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE call_partitions SET is_closed = 1 WHERE attempt_id = ? AND is_closed = 0
+      `).run(input.attemptId)
+      this.database.prepare(`
+        UPDATE call_partitions SET completed_at = ?
+        WHERE attempt_id = ? AND is_closed = 1 AND completed_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM calls c WHERE c.partition_id = call_partitions.partition_id
+              AND c.state NOT IN ('COMPLETED','YIELDED')
+          )
+      `).run(timestamp, input.attemptId)
+      const callCount = this.database.prepare(`SELECT count(*) FROM calls WHERE attempt_id = ?`).pluck().get(input.attemptId) as number
+      const messageId = createId('message')
+      const groupId = createId('turn')
+      const parts: Readonly<Record<string, unknown>>[] = []
+      if (input.text.length > 0) parts.push({ part_id: createId('part'), type: 'text', text: input.text })
+      if (input.thinking.length > 0) parts.push({ part_id: createId('part'), type: 'thinking', text: input.thinking })
+      parts.push(...input.toolParts)
+      this.database.prepare(`
+        INSERT INTO messages(
+          message_id, agent_id, role, origin, body_text, structured_json, created_at, updated_at
+        ) VALUES (?, ?, 'assistant', 'llm', ?, ?, ?, ?)
+      `).run(
+        messageId, agentId, input.text,
+        canonicalJson({ kind: 'provider_neutral', parts, incomplete: false, attempt_id: input.attemptId }),
+        timestamp, timestamp
+      )
+      this.database.prepare(`
+        INSERT INTO context_turn_groups(turn_group_id, session_id, kind, state, created_at, completed_at)
+        VALUES (?, ?, 'assistant_turn', ?, ?, ?)
+      `).run(groupId, stringField(session, 'session_id'), callCount > 0 ? 'OPEN' : 'COMPLETE', timestamp, callCount > 0 ? null : timestamp)
+      if (callCount === 0) {
+        this.#appendMessageToGroup(stringField(session, 'session_id'), groupId, messageId, timestamp)
+      }
+      this.database.prepare(`
+        UPDATE steps SET assistant_message_id = ?, stream_closed = 1, stream_closed_at = ?,
+          status = ?, ended_at = ?, revision = revision + 1 WHERE step_id = ?
+      `).run(messageId, timestamp, callCount > 0 ? 'WAITING_CALLS' : 'COMPLETED', callCount > 0 ? null : timestamp, stepId)
+      const usage = input.usage
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'COMPLETED', output_json = ?,
+          provider_input_tokens = ?, provider_output_tokens = ?, provider_context_window_tokens = ?,
+          ended_at = ?, revision = revision + 1 WHERE attempt_id = ?
+      `).run(
+        canonicalJson({ text: input.text, thinking: input.thinking }),
+        usage?.inputTokens ?? null, usage?.outputTokens ?? null, usage?.contextWindowTokens ?? null,
+        timestamp, input.attemptId
+      )
+      if (callCount > 0) {
+        this.database.prepare(`UPDATE runs SET status = 'WAITING', revision = revision + 1 WHERE run_id = ?`).run(stringField(run, 'run_id'))
+      } else {
+        const pending = this.database.prepare(`SELECT 1 FROM pending_messages WHERE session_id = ? LIMIT 1`).get(stringField(session, 'session_id'))
+        this.database.prepare(`
+          UPDATE runs SET status = ?, ended_at = ?, revision = revision + 1 WHERE run_id = ?
+        `).run(pending === undefined ? 'COMPLETED' : 'READY', pending === undefined ? timestamp : null, stringField(run, 'run_id'))
+      }
+      return {
+        value: stepSummary(this.#requireStep(stepId)),
+        changes: [
+          entity('message', messageId, agentId, `/api/v1/messages/${messageId}`, 0, 'created'),
+          entity('step', stepId, stringField(run, 'run_id'), `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated'),
+          entity('model_attempt', input.attemptId, stepId, `/api/v1/model-attempts/${input.attemptId}`, numberField(attempt, 'revision') + 1, 'updated')
+        ],
+        collectionKeys: [`run:${stringField(run, 'run_id')}:steps`, `agent:${agentId}:model-attempts`]
+      }
+    })
+  }
+
+  pendingAutoReview(callId: string): Row {
+    const call = this.#requireCall(callId)
+    if (stringField(call, 'state') !== 'WAITING_REVIEW') {
+      throw lensError('CALL_STATE_CONFLICT', 'The Call is not waiting for Auto Review.', 409)
+    }
+    const attempt = this.database.prepare(`
+      SELECT * FROM model_attempts WHERE subject_call_id = ? AND attempt_kind = 'auto_review'
+        AND status = 'PREPARED' ORDER BY attempt_ordinal DESC LIMIT 1
+    `).get(callId) as Row | undefined
+    if (attempt === undefined) throw lensError('MODEL_ATTEMPT_NOT_FOUND', 'Auto Review ModelAttempt not found.', 404)
+    return {
+      attempt: attemptSummary(attempt),
+      call: this.callDetail(callId)
+    }
+  }
+
+  async completeAutoReview(
+    callId: string,
+    attemptId: string,
+    decision: 'approve' | 'escalate',
+    reason: string,
+    output: Readonly<Record<string, unknown>>
+  ): Promise<Row> {
+    return this.#write(() => {
+      const call = this.#requireCall(callId)
+      const attempt = this.#requireAttempt(attemptId)
+      if (stringField(call, 'state') !== 'WAITING_REVIEW'
+        || stringField(attempt, 'status') !== 'STREAMING'
+        || nullableField(attempt, 'subject_call_id') !== callId) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'Auto Review is no longer active.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'COMPLETED', output_json = ?, ended_at = ?, revision = revision + 1
+        WHERE attempt_id = ?
+      `).run(canonicalJson(output), timestamp, attemptId)
+      this.database.prepare(`
+        UPDATE calls SET state = ?, review_decision = ?, review_reason = ?, revision = revision + 1
+        WHERE call_id = ?
+      `).run(decision === 'approve' ? 'QUEUED' : 'WAITING_USER', decision, reason, callId)
+      return {
+        value: callSummary(this.#requireCall(callId)),
+        changes: [
+          entity('model_attempt', attemptId, callId, `/api/v1/model-attempts/${attemptId}`, numberField(attempt, 'revision') + 1, 'updated'),
+          entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, numberField(call, 'revision') + 1, 'updated')
+        ],
+        collectionKeys: ['calls']
+      }
+    })
+  }
+
+  async failAutoReview(callId: string, attemptId: string, errorCode: string): Promise<Row> {
+    return this.#write(() => {
+      const call = this.#requireCall(callId)
+      const attempt = this.#requireAttempt(attemptId)
+      if (stringField(call, 'state') !== 'WAITING_REVIEW'
+        || !['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))) {
+        return { value: callSummary(call), changes: [] }
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1
+        WHERE attempt_id = ?
+      `).run(timestamp, errorCode, attemptId)
+      this.database.prepare(`
+        UPDATE calls SET state = 'WAITING_USER', review_decision = 'escalate',
+          review_reason = 'Auto Review failed.', review_error_code = 'AUTO_REVIEW_FAILED',
+          revision = revision + 1 WHERE call_id = ?
+      `).run(callId)
+      return {
+        value: callSummary(this.#requireCall(callId)),
+        changes: [
+          entity('model_attempt', attemptId, callId, `/api/v1/model-attempts/${attemptId}`, numberField(attempt, 'revision') + 1, 'updated'),
+          entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, numberField(call, 'revision') + 1, 'updated')
+        ],
+        collectionKeys: ['calls']
+      }
+    })
+  }
+
+  async failModelStream(attemptId: string, errorCode: string, partialText: string): Promise<void> {
+    await this.#write(() => {
+      const attempt = this.#requireAttempt(attemptId)
+      if (!['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))) return { value: undefined, changes: [] }
+      const step = this.#requireStep(stringField(attempt, 'step_id'))
+      const run = this.#requireRun(stringField(step, 'run_id'))
+      const session = this.#requireSession(stringField(run, 'session_id'))
+      const agentId = stringField(session, 'agent_id')
+      const sessionId = stringField(session, 'session_id')
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'FAILED', output_json = ?, ended_at = ?, error_code = ?, revision = revision + 1
+        WHERE attempt_id = ?
+      `).run(canonicalJson({ text: partialText, incomplete: true }), timestamp, errorCode, attemptId)
+      const calls = this.database.prepare(`
+        SELECT * FROM calls WHERE attempt_id = ? ORDER BY call_ordinal, call_id
+      `).all(attemptId) as Row[]
+      let partialMessageId: string | null = null
+      if (partialText.length > 0) {
+        partialMessageId = createId('message')
+        this.database.prepare(`
+          INSERT INTO messages(
+            message_id, agent_id, role, origin, body_text, structured_json, created_at, updated_at
+          ) VALUES (?, ?, 'assistant', 'llm', ?, ?, ?, ?)
+        `).run(
+          partialMessageId,
+          agentId,
+          partialText,
+          canonicalJson({ attempt_id: attemptId, incomplete: true }),
+          timestamp,
+          timestamp
+        )
+        if (calls.length === 0) this.#appendExistingMessageContext(sessionId, partialMessageId, timestamp)
+      }
+      if (calls.length > 0) {
+        this.database.prepare(`
+          UPDATE model_attempts SET status = 'CANCELLED', ended_at = ?, error_code = 'WORKER_CANCELLED', revision = revision + 1
+          WHERE attempt_kind = 'auto_review' AND subject_call_id IN (
+            SELECT call_id FROM calls WHERE attempt_id = ?
+          ) AND status IN ('PREPARED','STREAMING')
+        `).run(timestamp, attemptId)
+        for (const call of calls) {
+          const state = stringField(call, 'state')
+          if (['COMPLETED', 'YIELDED'].includes(state)) continue
+          this.#completeCancelledCall(
+            call,
+            timestamp,
+            state === 'EXECUTING' ? 'interrupted' : 'cancelled',
+            state === 'EXECUTING' ? 'OUTCOME_UNKNOWN' : errorCode,
+            state === 'EXECUTING'
+          )
+        }
+        this.database.prepare(`
+          UPDATE call_partitions SET is_closed = 1, completed_at = coalesce(completed_at, ?)
+          WHERE attempt_id = ?
+        `).run(timestamp, attemptId)
+        this.#appendAttemptLedger(attempt, step, session, timestamp, 'failed', partialMessageId)
+      }
+      this.database.prepare(`
+        UPDATE steps SET status = 'FAILED', stream_closed = 1, stream_closed_at = ?,
+          ended_at = ?, error_code = ?, revision = revision + 1 WHERE step_id = ?
+      `).run(timestamp, timestamp, errorCode, stringField(step, 'step_id'))
+      this.database.prepare(`
+        UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1 WHERE run_id = ?
+      `).run(timestamp, errorCode, stringField(run, 'run_id'))
+      this.#ensurePendingRun(sessionId, timestamp)
+      return {
+        value: undefined,
+        changes: [
+          entity('model_attempt', attemptId, stringField(step, 'step_id'), `/api/v1/model-attempts/${attemptId}`, numberField(attempt, 'revision') + 1, 'updated'),
+          entity('step', stringField(step, 'step_id'), stringField(run, 'run_id'), `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated'),
+          entity('run', stringField(run, 'run_id'), stringField(session, 'session_id'), `/api/v1/agents/${agentId}/runs`, numberField(run, 'revision') + 1, 'updated')
+        ]
+      }
+    })
+  }
+
+  async yieldStepIfReady(stepId: string): Promise<{ readonly yielded: boolean; readonly agentId: string | null }> {
+    return this.#write<{ readonly yielded: boolean; readonly agentId: string | null }>(() => {
+      const step = this.#requireStep(stepId)
+      const run = this.#requireRun(stringField(step, 'run_id'))
+      const session = this.#requireSession(stringField(run, 'session_id'))
+      const agentId = stringField(session, 'agent_id')
+      if (stringField(step, 'status') !== 'WAITING_CALLS' || numberField(step, 'stream_closed') !== 1) {
+        return { value: { yielded: false, agentId }, changes: [] }
+      }
+      const remaining = this.database.prepare(`
+        SELECT 1 FROM calls WHERE step_id = ? AND state <> 'COMPLETED' LIMIT 1
+      `).get(stepId)
+      const open = this.database.prepare(`SELECT 1 FROM call_partitions WHERE step_id = ? AND is_closed = 0 LIMIT 1`).get(stepId)
+      if (remaining !== undefined || open !== undefined) return { value: { yielded: false, agentId }, changes: [] }
+      const messageId = nullableField(step, 'assistant_message_id')
+      if (messageId === null) throw lensError('CONTEXT_GROUP_INVALID', 'Assistant Message is missing.', 422)
+      const group = this.database.prepare(`
+        SELECT g.* FROM context_turn_groups g JOIN messages m ON m.message_id = ?
+        WHERE g.session_id = ? AND g.state = 'OPEN' ORDER BY g.created_at DESC LIMIT 1
+      `).get(messageId, stringField(session, 'session_id')) as Row | undefined
+      if (group === undefined) throw lensError('CONTEXT_GROUP_INVALID', 'Assistant TurnGroup is missing.', 422)
+      const timestamp = now()
+      this.#appendMessageToGroup(stringField(session, 'session_id'), stringField(group, 'turn_group_id'), messageId, timestamp)
+      const calls = this.database.prepare(`SELECT * FROM calls WHERE step_id = ? ORDER BY call_ordinal`).all(stepId) as Row[]
+      let groupOrdinal = 1
+      for (const call of calls) {
+        groupOrdinal += 1
+        const resultId = this.database.prepare('SELECT result_id FROM results WHERE call_id = ?').pluck().get(stringField(call, 'call_id')) as string
+        this.#appendResultToGroup(
+          stringField(session, 'session_id'), stringField(group, 'turn_group_id'), resultId, groupOrdinal, timestamp
+        )
+        this.database.prepare(`
+          UPDATE calls SET state = 'YIELDED', yielded_at = ?, revision = revision + 1 WHERE call_id = ?
+        `).run(timestamp, stringField(call, 'call_id'))
+      }
+      this.database.prepare(`
+        UPDATE context_turn_groups SET state = 'COMPLETE', completed_at = ?, revision = revision + 1 WHERE turn_group_id = ?
+      `).run(timestamp, stringField(group, 'turn_group_id'))
+      this.database.prepare(`
+        UPDATE steps SET status = 'COMPLETED', ended_at = ?, revision = revision + 1 WHERE step_id = ?
+      `).run(timestamp, stepId)
+      this.database.prepare(`
+        UPDATE runs SET status = 'READY', tool_continuation_pending = 1, revision = revision + 1 WHERE run_id = ?
+      `).run(stringField(run, 'run_id'))
+      return {
+        value: { yielded: true, agentId },
+        changes: [
+          ...calls.map((call) => entity('call', stringField(call, 'call_id'), stepId, `/api/v1/calls/${stringField(call, 'call_id')}`, numberField(call, 'revision') + 1, 'updated')),
+          entity('step', stepId, stringField(run, 'run_id'), `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated')
+        ],
+        collectionKeys: [`step:${stepId}:calls`, `run:${stringField(run, 'run_id')}:steps`]
+      }
+    })
+  }
+
+  modelAttemptsForAgent(agentId: string): Page<Row> {
+    const session = this.#requireSessionByAgent(agentId)
+    const rows = this.database.prepare(`
+      SELECT * FROM model_attempts WHERE session_id = ? ORDER BY created_at, attempt_id
+    `).all(stringField(session, 'session_id')) as Row[]
+    return { items: rows.map(attemptSummary), next_cursor: null, collection_revision: this.#collectionRevision(`agent:${agentId}:model-attempts`) }
+  }
+
+  modelAttemptDetail(attemptId: string, diagnostics: boolean): Row {
+    const row = this.#requireAttempt(attemptId)
+    if (!diagnostics) return attemptSummary(row)
+    const schemas = this.database.prepare(`
+      SELECT definition_json FROM attempt_capability_schemas WHERE attempt_id = ? ORDER BY schema_ordinal
+    `).pluck().all(attemptId) as string[]
+    return {
+      summary: attemptSummary(row),
+      context_revision: numberField(row, 'context_revision'),
+      context_high_water: numberField(row, 'context_high_water'),
+      input_digest: stringField(row, 'input_digest'),
+      context_projection_digest: stringField(row, 'context_projection_digest'),
+      context_budget_plan: parseJsonValue(stringField(row, 'context_budget_plan_json')),
+      schema_manifest_digest: nullableField(row, 'schema_manifest_digest'),
+      prompt_prefix_manifest: parseJsonValue(stringField(row, 'prompt_prefix_manifest_json')),
+      provider_cache: row.provider_cache_json === null ? null : parseJsonValue(stringField(row, 'provider_cache_json')),
+      schema_entries: schemas.map(parseJsonValue),
+      output: row.output_json === null ? null : parseJsonValue(stringField(row, 'output_json'))
+    }
+  }
+
+  async archiveTask(taskId: string, expectedRevision: number, purgeAfter: string | null | undefined): Promise<Row> {
+    return this.#write(() => {
+      const task = this.#requireTask(taskId)
+      this.#expectRevision(task, expectedRevision)
+      const nonterminal = this.database.prepare(`
+        SELECT 1 FROM agents a JOIN agent_sessions s ON s.agent_id = a.agent_id
+        WHERE a.task_id = ? AND (
+          EXISTS (
+            SELECT 1 FROM runs r WHERE r.session_id = s.session_id
+              AND r.status IN ('READY','RUNNING','WAITING')
+          ) OR EXISTS (
+            SELECT 1 FROM steps st JOIN runs r ON r.run_id = st.run_id
+            WHERE r.session_id = s.session_id
+              AND st.status IN ('MODEL_STREAMING','WAITING_CALLS')
+          ) OR EXISTS (
+            SELECT 1 FROM model_attempts ma WHERE ma.session_id = s.session_id
+              AND ma.status IN ('PREPARED','STREAMING')
+          ) OR EXISTS (
+            SELECT 1 FROM calls c JOIN steps st ON st.step_id = c.step_id
+              JOIN runs r ON r.run_id = st.run_id
+            WHERE r.session_id = s.session_id
+              AND c.state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+          )
+        ) LIMIT 1
+      `).get(taskId)
+      if (nonterminal !== undefined) {
+        throw lensError('TASK_NOT_ARCHIVABLE', 'The Task still has active runtime objects.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE tasks SET archived_at = ?, purge_after = ?, updated_at = ?, revision = revision + 1
+        WHERE task_id = ?
+      `).run(timestamp, purgeAfter ?? null, timestamp, taskId)
+      return {
+        value: this.#taskSummary(taskId),
+        changes: [entity('task', taskId, null, `/api/v1/tasks/${taskId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: ['tasks']
+      }
+    })
+  }
+
+  async restoreTask(taskId: string, expectedRevision: number): Promise<Row> {
+    return this.#write(() => {
+      const task = this.#requireTask(taskId)
+      this.#expectRevision(task, expectedRevision)
+      if (task.archived_at === null) throw lensError('REVISION_CONFLICT', 'The Task is not archived.', 409)
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE tasks SET archived_at = NULL, purge_after = NULL, updated_at = ?, revision = revision + 1
+        WHERE task_id = ?
+      `).run(timestamp, taskId)
+      return {
+        value: this.#taskSummary(taskId),
+        changes: [entity('task', taskId, null, `/api/v1/tasks/${taskId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: ['tasks']
+      }
+    })
+  }
+
+  /**
+   * Archived Tasks whose retention window has elapsed. An explicit `purge_after`
+   * is always honored; without one, `afterDays` (from `historyRetention` config)
+   * is measured from `archived_at`. Read-only, no revision side effects.
+   */
+  duePurgeTasks(input: { readonly now: string; readonly afterDays: number | null }):
+    readonly { readonly task_id: string; readonly revision: number }[] {
+    const rows = this.database.prepare(`
+      SELECT task_id, revision, archived_at, purge_after FROM tasks WHERE archived_at IS NOT NULL
+    `).all() as Row[]
+    const due: Array<{ readonly task_id: string; readonly revision: number }> = []
+    for (const row of rows) {
+      const purgeAfter = nullableField(row, 'purge_after')
+      if (purgeAfter !== null) {
+        if (purgeAfter <= input.now) {
+          due.push({ task_id: stringField(row, 'task_id'), revision: numberField(row, 'revision') })
+        }
+        continue
+      }
+      if (input.afterDays === null) continue
+      const archivedAt = new Date(stringField(row, 'archived_at')).getTime()
+      const cutoff = new Date(archivedAt + input.afterDays * 86_400_000).toISOString()
+      if (cutoff <= input.now) {
+        due.push({ task_id: stringField(row, 'task_id'), revision: numberField(row, 'revision') })
+      }
+    }
+    return due
+  }
+
+  artifactFilePaths(): readonly string[] {
+    return this.database.prepare('SELECT file_path FROM artifacts').pluck().all() as string[]
+  }
+
+  async retryRun(agentId: string, failedRunId: string, expectedFailedRevision: number): Promise<Row> {
+    return this.#write(() => {
+      const session = this.#requireSessionByAgent(agentId)
+      const sessionId = stringField(session, 'session_id')
+      const failed = this.#requireRun(failedRunId)
+      this.#expectRevision(failed, expectedFailedRevision)
+      if (stringField(failed, 'session_id') !== sessionId
+        || stringField(failed, 'status') !== 'FAILED'
+        || nullableField(failed, 'error_code') !== 'COMPACTION_FAILED') {
+        throw lensError('RUN_NOT_RETRYABLE', 'Only an Automatic Compaction failure can be retried.', 409)
+      }
+      const latestFailedId = this.database.prepare(`
+        SELECT run_id FROM runs WHERE session_id = ? AND status = 'FAILED'
+        ORDER BY created_at DESC, run_id DESC LIMIT 1
+      `).pluck().get(sessionId) as string | undefined
+      const alreadyRetried = this.database.prepare(
+        'SELECT 1 FROM runs WHERE retry_of_run_id = ? LIMIT 1'
+      ).get(failedRunId)
+      if (latestFailedId !== failedRunId || alreadyRetried !== undefined || this.#liveRun(sessionId) !== undefined) {
+        throw lensError('RUN_NOT_RETRYABLE', 'The failed Run is no longer retryable.', 409)
+      }
+      const hasPending = this.database.prepare(
+        'SELECT 1 FROM pending_messages WHERE session_id = ? LIMIT 1'
+      ).get(sessionId) !== undefined
+      if (!hasPending
+        && numberField(failed, 'initial_step_pending') !== 1
+        && numberField(failed, 'tool_continuation_pending') !== 1) {
+        throw lensError('RUN_NOT_RETRYABLE', 'The failed Run has no pending work.', 409)
+      }
+      const runId = createId('run')
+      const timestamp = now()
+      this.database.prepare(`
+        INSERT INTO runs(
+          run_id, session_id, retry_of_run_id, goal_message_ids_json,
+          initial_step_pending, tool_continuation_pending, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'READY', ?)
+      `).run(
+        runId,
+        sessionId,
+        failedRunId,
+        stringField(failed, 'goal_message_ids_json'),
+        numberField(failed, 'initial_step_pending'),
+        numberField(failed, 'tool_continuation_pending'),
+        timestamp
+      )
+      return {
+        value: this.#runSummary(runId),
+        changes: [entity('run', runId, sessionId, `/api/v1/agents/${agentId}/runs`, 0, 'created')],
+        collectionKeys: [`agent:${agentId}:runs`]
+      }
+    })
+  }
+
+  async purgeTask(taskId: string, expectedRevision: number): Promise<{
+    readonly ok: true
+    readonly artifact_paths: readonly string[]
+  }> {
+    return this.#write(() => {
+      const task = this.#requireTask(taskId)
+      this.#expectRevision(task, expectedRevision)
+      if (task.archived_at === null) {
+        throw lensError('TASK_NOT_ARCHIVABLE', 'The Task must be archived before it can be purged.', 409)
+      }
+      const runtime = this.database.prepare(`
+        SELECT 1 FROM agents a
+        JOIN agent_sessions s ON s.agent_id = a.agent_id
+        LEFT JOIN runs r ON r.session_id = s.session_id AND r.status IN ('READY','RUNNING','WAITING')
+        LEFT JOIN steps st ON st.run_id = r.run_id AND st.status IN ('MODEL_STREAMING','WAITING_CALLS')
+        LEFT JOIN model_attempts ma ON ma.session_id = s.session_id AND ma.status IN ('PREPARED','STREAMING')
+        LEFT JOIN calls c ON c.step_id = st.step_id AND c.state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+        WHERE a.task_id = ? AND (r.run_id IS NOT NULL OR st.step_id IS NOT NULL
+          OR ma.attempt_id IS NOT NULL OR c.call_id IS NOT NULL) LIMIT 1
+      `).get(taskId)
+      if (runtime !== undefined) {
+        throw lensError('TASK_NOT_ARCHIVABLE', 'The Task still has active runtime objects.', 409)
+      }
+      const externalResultReference = this.database.prepare(`
+        WITH task_results AS (
+          SELECT r.result_id FROM results r
+          JOIN calls c ON c.call_id = r.call_id
+          JOIN steps st ON st.step_id = c.step_id
+          JOIN runs ru ON ru.run_id = st.run_id
+          JOIN agent_sessions owner_session ON owner_session.session_id = ru.session_id
+          JOIN agents owner_agent ON owner_agent.agent_id = owner_session.agent_id
+          WHERE owner_agent.task_id = ?
+        )
+        SELECT 1 FROM context_items ci
+        JOIN agent_sessions consumer_session ON consumer_session.session_id = ci.session_id
+        JOIN agents consumer_agent ON consumer_agent.agent_id = consumer_session.agent_id
+        WHERE ci.result_id IN task_results AND consumer_agent.task_id <> ? LIMIT 1
+      `).get(taskId, taskId)
+      const externalArtifactReference = this.database.prepare(`
+        WITH task_artifacts AS (
+          SELECT ar.artifact_id FROM artifacts ar
+          JOIN calls c ON c.call_id = ar.producer_call_id
+          JOIN steps st ON st.step_id = c.step_id
+          JOIN runs ru ON ru.run_id = st.run_id
+          JOIN agent_sessions owner_session ON owner_session.session_id = ru.session_id
+          JOIN agents owner_agent ON owner_agent.agent_id = owner_session.agent_id
+          WHERE owner_agent.task_id = ?
+        )
+        SELECT 1 FROM context_items ci
+        JOIN agent_sessions consumer_session ON consumer_session.session_id = ci.session_id
+        JOIN agents consumer_agent ON consumer_agent.agent_id = consumer_session.agent_id
+        WHERE ci.artifact_id IN task_artifacts AND consumer_agent.task_id <> ? LIMIT 1
+      `).get(taskId, taskId)
+      if (externalResultReference !== undefined || externalArtifactReference !== undefined) {
+        throw lensError('PURGE_REFERENCE_CONFLICT', 'Another Task still references this Task output.', 409)
+      }
+      const artifactRows = this.database.prepare(`
+        SELECT DISTINCT ar.artifact_id, ar.file_path FROM artifacts ar
+        JOIN calls c ON c.call_id = ar.producer_call_id
+        JOIN steps st ON st.step_id = c.step_id
+        JOIN runs ru ON ru.run_id = st.run_id
+        JOIN agent_sessions s ON s.session_id = ru.session_id
+        JOIN agents a ON a.agent_id = s.agent_id
+        WHERE a.task_id = ?
+      `).all(taskId) as Row[]
+      const artifactIds = artifactRows.map((row) => stringField(row, 'artifact_id'))
+      const pendingArtifacts = new Set(this.#artifacts.pendingPaths().map((path) => resolve(path)))
+      if (artifactRows.some((row) => pendingArtifacts.has(resolve(stringField(row, 'file_path'))))) {
+        throw lensError(
+          'PURGE_REFERENCE_CONFLICT',
+          'An Artifact write is still in flight for this Task.',
+          409
+        )
+      }
+      // Level 3 `03-sqlite-schema-and-content-store.md` §14 step 7: delete the Task
+      // graph leaf-to-root inside one transaction. The implementation must not rely
+      // on `DELETE FROM tasks` cascades.
+      const agentIds = this.database.prepare(
+        'SELECT agent_id FROM agents WHERE task_id = ?'
+      ).pluck().all(taskId) as string[]
+      const runIds = this.database.prepare(`
+        SELECT r.run_id FROM runs r
+        JOIN agent_sessions s ON s.session_id = r.session_id
+        JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+      `).pluck().all(taskId) as string[]
+      const stepIds = this.database.prepare(`
+        SELECT st.step_id FROM steps st
+        JOIN runs r ON r.run_id = st.run_id
+        JOIN agent_sessions s ON s.session_id = r.session_id
+        JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+      `).pluck().all(taskId) as string[]
+      // 1. Session context graph: Side-Effect Ledger (before ContextItem), Projection
+      //    Decision, ContextOverride, ContextItem (releases RESTRICT on Message,
+      //    Result and Artifact) and TurnGroup.
+      this.database.prepare(`
+        DELETE FROM attempt_side_effect_ledgers WHERE attempt_id IN (
+          SELECT ma.attempt_id FROM model_attempts ma
+          JOIN agent_sessions s ON s.session_id = ma.session_id
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM projection_decisions WHERE anchor_context_item_id IN (
+          SELECT ci.context_item_id FROM context_items ci
+          JOIN agent_sessions s ON s.session_id = ci.session_id
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM context_overrides WHERE turn_group_id IN (
+          SELECT tg.turn_group_id FROM context_turn_groups tg
+          JOIN agent_sessions s ON s.session_id = tg.session_id
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM context_items WHERE session_id IN (
+          SELECT s.session_id FROM agent_sessions s
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM context_turn_groups WHERE session_id IN (
+          SELECT s.session_id FROM agent_sessions s
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      // 2. Tool ordinal ledger and Calls under Task Steps. Call deletion removes
+      //    Results and cascades Auto Review Attempts via subject_call_id.
+      this.database.prepare(`
+        DELETE FROM attempt_tool_ordinals WHERE attempt_id IN (
+          SELECT ma.attempt_id FROM model_attempts ma
+          JOIN agent_sessions s ON s.session_id = ma.session_id
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM calls WHERE step_id IN (
+          SELECT st.step_id FROM steps st
+          JOIN runs r ON r.run_id = st.run_id
+          JOIN agent_sessions s ON s.session_id = r.session_id
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      // 3. Remaining Partitions, ModelAttempts and Steps.
+      this.database.prepare(`
+        DELETE FROM call_partitions WHERE step_id IN (
+          SELECT st.step_id FROM steps st
+          JOIN runs r ON r.run_id = st.run_id
+          JOIN agent_sessions s ON s.session_id = r.session_id
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM attempt_capability_schemas WHERE attempt_id IN (
+          SELECT ma.attempt_id FROM model_attempts ma
+          JOIN agent_sessions s ON s.session_id = ma.session_id
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM model_attempts WHERE session_id IN (
+          SELECT s.session_id FROM agent_sessions s
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM steps WHERE run_id IN (
+          SELECT r.run_id FROM runs r
+          JOIN agent_sessions s ON s.session_id = r.session_id
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      // 4. Runs leaf-to-root by retry_of_run_id.
+      const deleteRuns = this.database.prepare(`
+        DELETE FROM runs WHERE session_id IN (
+          SELECT s.session_id FROM agent_sessions s
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        ) AND run_id NOT IN (
+          SELECT retry_of_run_id FROM runs WHERE retry_of_run_id IS NOT NULL
+        )
+      `)
+      const remainingRuns = this.database.prepare(`
+        SELECT 1 FROM runs r
+        JOIN agent_sessions s ON s.session_id = r.session_id
+        JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ? LIMIT 1
+      `)
+      for (;;) {
+        if (remainingRuns.get(taskId) === undefined) break
+        if (deleteRuns.run(taskId).changes === 0) {
+          throw lensError('PURGE_REFERENCE_CONFLICT', 'A Run of this Task is still referenced.', 409)
+        }
+      }
+      // 5. Message ingress ledger, PendingMessage and Message.
+      this.database.prepare(`
+        DELETE FROM message_ingress_requests WHERE session_id IN (
+          SELECT s.session_id FROM agent_sessions s
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM pending_messages WHERE session_id IN (
+          SELECT s.session_id FROM agent_sessions s
+          JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM messages WHERE agent_id IN (
+          SELECT agent_id FROM agents WHERE task_id = ?
+        )
+      `).run(taskId)
+      // 6. Agent Loaded/Assigned capabilities and Session rows.
+      this.database.prepare(`
+        DELETE FROM agent_loaded_capabilities WHERE agent_id IN (
+          SELECT agent_id FROM agents WHERE task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM agent_assigned_capabilities WHERE agent_id IN (
+          SELECT agent_id FROM agents WHERE task_id = ?
+        )
+      `).run(taskId)
+      this.database.prepare(`
+        DELETE FROM agent_sessions WHERE agent_id IN (
+          SELECT agent_id FROM agents WHERE task_id = ?
+        )
+      `).run(taskId)
+      // 7. Agents leaf-to-root by parent_agent_id.
+      const deleteAgents = this.database.prepare(`
+        DELETE FROM agents WHERE task_id = ? AND agent_id NOT IN (
+          SELECT parent_agent_id FROM agents WHERE parent_agent_id IS NOT NULL
+        )
+      `)
+      const remainingAgents = this.database.prepare(
+        'SELECT 1 FROM agents WHERE task_id = ? LIMIT 1'
+      )
+      for (;;) {
+        if (remainingAgents.get(taskId) === undefined) break
+        if (deleteAgents.run(taskId).changes === 0) {
+          throw lensError('PURGE_REFERENCE_CONFLICT', 'An Agent of this Task is still referenced.', 409)
+        }
+      }
+      // 8. Candidate Artifact metadata no longer referenced by any Result or ContextItem.
+      const artifactPathByArtifact = new Map(artifactRows.map((row) => [
+        stringField(row, 'artifact_id'),
+        stringField(row, 'file_path')
+      ]))
+      const deletedArtifactPaths: string[] = []
+      for (const artifactId of artifactIds) {
+        const retained = this.database.prepare(`
+          SELECT 1 FROM result_artifacts WHERE artifact_id = ?
+          UNION ALL
+          SELECT 1 FROM context_items WHERE artifact_id = ?
+          LIMIT 1
+        `).get(artifactId, artifactId)
+        if (retained !== undefined) continue
+        this.database.prepare('DELETE FROM artifacts WHERE artifact_id = ?').run(artifactId)
+        const path = artifactPathByArtifact.get(artifactId)
+        if (path !== undefined) deletedArtifactPaths.push(path)
+      }
+      // 9. Owner-scoped collection revisions; global `tasks` and `calls` bump via
+      //    `#write` collection keys.
+      const ownerCollectionKeys = new Set<string>([`task:${taskId}:agents`])
+      for (const agentId of agentIds) {
+        ownerCollectionKeys.add(`agent:${agentId}:runs`)
+        ownerCollectionKeys.add(`agent:${agentId}:model-attempts`)
+      }
+      for (const runId of runIds) ownerCollectionKeys.add(`run:${runId}:steps`)
+      for (const stepId of stepIds) {
+        ownerCollectionKeys.add(`step:${stepId}:attempts`)
+        ownerCollectionKeys.add(`step:${stepId}:partitions`)
+        ownerCollectionKeys.add(`step:${stepId}:calls`)
+      }
+      const deleteCollectionRevision = this.database.prepare(
+        'DELETE FROM collection_revisions WHERE collection_key = ?'
+      )
+      for (const key of ownerCollectionKeys) deleteCollectionRevision.run(key)
+      // 10. Task row last.
+      this.database.prepare('DELETE FROM tasks WHERE task_id = ?').run(taskId)
+      return {
+        value: { ok: true, artifact_paths: deletedArtifactPaths },
+        changes: [entity('task', taskId, null, `/api/v1/tasks/${taskId}`, expectedRevision, 'deleted')],
+        collectionKeys: ['tasks', 'calls']
+      }
+    })
+  }
+
+  async cancelRun(agentId: string, runId: string, expectedRevision: number): Promise<CancelRunResult> {
+    return this.#write(() => {
+      const run = this.#requireRun(runId)
+      this.#expectRevision(run, expectedRevision)
+      const session = this.#requireSession(stringField(run, 'session_id'))
+      if (stringField(session, 'agent_id') !== agentId) throw lensError('RUN_NOT_FOUND', 'Run not found.', 404)
+      if (!['READY', 'RUNNING', 'WAITING'].includes(stringField(run, 'status'))) {
+        throw lensError('RUN_TERMINAL', 'The Run is already terminal.', 409)
+      }
+      const timestamp = now()
+      const activeAttempts = this.database.prepare(`
+        SELECT ma.* FROM model_attempts ma
+        WHERE ma.status IN ('PREPARED','STREAMING') AND (
+          ma.step_id IN (SELECT step_id FROM steps WHERE run_id = ?)
+          OR ma.operation_run_id = ?
+          OR ma.subject_call_id IN (
+            SELECT c.call_id FROM calls c JOIN steps st ON st.step_id = c.step_id
+            WHERE st.run_id = ?
+          )
+        )
+        ORDER BY ma.created_at, ma.attempt_id
+      `).all(runId, runId, runId) as Row[]
+      const activeCalls = this.database.prepare(`
+        SELECT c.* FROM calls c JOIN steps st ON st.step_id = c.step_id
+        WHERE st.run_id = ? AND c.state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+        ORDER BY c.call_ordinal, c.call_id
+      `).all(runId) as Row[]
+      const activeSteps = this.database.prepare(`
+        SELECT * FROM steps WHERE run_id = ? AND status IN ('MODEL_STREAMING','WAITING_CALLS')
+        ORDER BY step_ordinal, step_id
+      `).all(runId) as Row[]
+      const executingCallIds = activeCalls
+        .filter((call) => stringField(call, 'state') === 'EXECUTING')
+        .map((call) => stringField(call, 'call_id'))
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'CANCELLED', ended_at = ?, error_code = 'WORKER_CANCELLED', revision = revision + 1
+        WHERE status IN ('PREPARED','STREAMING') AND (
+          step_id IN (SELECT step_id FROM steps WHERE run_id = ?)
+          OR operation_run_id = ?
+          OR subject_call_id IN (
+            SELECT c.call_id FROM calls c JOIN steps st ON st.step_id = c.step_id
+            WHERE st.run_id = ?
+          )
+        )
+      `).run(timestamp, runId, runId, runId)
+      this.database.prepare(`
+        UPDATE steps SET status = 'CANCELLED', stream_closed = 1,
+          stream_closed_at = coalesce(stream_closed_at, ?), ended_at = ?,
+          error_code = 'WORKER_CANCELLED', revision = revision + 1
+        WHERE run_id = ? AND status IN ('MODEL_STREAMING','WAITING_CALLS')
+      `).run(timestamp, timestamp, runId)
+      this.#cancelCallsForRun(runId, timestamp, 'cancelled')
+      this.database.prepare(`
+        UPDATE call_partitions SET is_closed = 1, completed_at = coalesce(completed_at, ?)
+        WHERE step_id IN (SELECT step_id FROM steps WHERE run_id = ?)
+      `).run(timestamp, runId)
+      this.database.prepare(`
+        UPDATE context_turn_groups SET state = 'ABORTED', completed_at = ?, revision = revision + 1
+        WHERE session_id = ? AND state = 'OPEN'
+      `).run(timestamp, stringField(session, 'session_id'))
+      const ledgerAttempts = this.database.prepare(`
+        SELECT DISTINCT ma.* FROM model_attempts ma
+        JOIN steps st ON st.step_id = ma.step_id
+        JOIN calls c ON c.attempt_id = ma.attempt_id
+        WHERE st.run_id = ? AND ma.attempt_kind = 'agent'
+        ORDER BY ma.attempt_ordinal, ma.attempt_id
+      `).all(runId) as Row[]
+      for (const attempt of ledgerAttempts) {
+        const step = this.#requireStep(stringField(attempt, 'step_id'))
+        this.#appendAttemptLedger(
+          attempt,
+          step,
+          session,
+          timestamp,
+          'cancelled',
+          nullableField(step, 'assistant_message_id')
+        )
+      }
+      this.database.prepare(`
+        UPDATE runs SET status = 'CANCELLED', ended_at = ?, error_code = 'WORKER_CANCELLED', revision = revision + 1
+        WHERE run_id = ?
+      `).run(timestamp, runId)
+      this.#ensurePendingRun(stringField(run, 'session_id'), timestamp)
+      const resultRows = activeCalls.map((call) => ({
+        call,
+        resultId: this.database.prepare(
+          'SELECT result_id FROM results WHERE call_id = ?'
+        ).pluck().get(stringField(call, 'call_id')) as string
+      }))
+      return {
+        value: {
+          run: this.#runSummary(runId),
+          activeAttemptIds: activeAttempts.map((attempt) => stringField(attempt, 'attempt_id')),
+          executingCallIds
+        },
+        changes: [
+          ...activeAttempts.map((attempt) => entity(
+            'model_attempt', stringField(attempt, 'attempt_id'),
+            nullableField(attempt, 'step_id') ?? nullableField(attempt, 'operation_id')
+              ?? nullableField(attempt, 'subject_call_id'),
+            `/api/v1/model-attempts/${stringField(attempt, 'attempt_id')}`,
+            numberField(attempt, 'revision') + 1, 'updated'
+          )),
+          ...activeSteps.map((step) => entity(
+            'step', stringField(step, 'step_id'), runId, `/api/v1/runs/${runId}/steps`,
+            numberField(step, 'revision') + 1, 'updated'
+          )),
+          ...resultRows.flatMap(({ call, resultId }) => [
+            entity(
+              'call', stringField(call, 'call_id'), nullableField(call, 'step_id'),
+              `/api/v1/calls/${stringField(call, 'call_id')}`,
+              numberField(call, 'revision') + 1, 'updated'
+            ),
+            entity('result', resultId, stringField(call, 'call_id'), `/api/v1/results/${resultId}`, null, 'created')
+          ]),
+          entity('run', runId, stringField(run, 'session_id'), `/api/v1/agents/${agentId}/runs`, expectedRevision + 1, 'updated')
+        ],
+        collectionKeys: [`agent:${agentId}:runs`]
+      }
+    })
+  }
+
+  async createDirectCall(input: {
+    readonly clientId: string
+    readonly idempotencyKey: string
+    readonly requestDigest: string
+    readonly requestedCapability: string
+    readonly definition: DefinitionSnapshot
+    readonly arguments: Readonly<Record<string, unknown>>
+    readonly effectScope: string
+    readonly concurrency: ConcurrencyAnalysis
+  }): Promise<Row> {
+    return this.#write(() => {
+      const previous = this.database.prepare(`
+        SELECT * FROM calls WHERE client_id = ? AND client_request_id = ?
+      `).get(input.clientId, input.idempotencyKey) as Row | undefined
+      if (previous !== undefined) {
+        if (stringField(previous, 'client_request_digest') !== input.requestDigest) {
+          throw lensError('DIRECT_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+        }
+        return { value: callSummary(previous), changes: [] }
+      }
+      const callId = createId('call')
+      const timestamp = now()
+      this.database.prepare(`
+        INSERT INTO calls(
+          call_id, source, requested_capability, capability_id,
+          capability_definition_digest, arguments_json, effect_scope,
+          concurrency_json, state, client_id, client_request_id,
+          client_request_digest, created_at
+        ) VALUES (?, 'user', ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)
+      `).run(
+        callId,
+        input.requestedCapability,
+        input.definition.definition.id,
+        input.definition.definitionDigest,
+        canonicalJson(input.arguments),
+        input.effectScope,
+        canonicalJson(input.concurrency),
+        input.clientId,
+        input.idempotencyKey,
+        input.requestDigest,
+        timestamp
+      )
+      return {
+        value: callSummary(this.#requireCall(callId)),
+        changes: [entity('call', callId, null, `/api/v1/calls/${callId}`, 0, 'created')],
+        collectionKeys: ['calls']
+      }
+    })
+  }
+
+  directCallReplay(clientId: string, idempotencyKey: string, requestDigest: string): Row | null {
+    const previous = this.database.prepare(`
+      SELECT * FROM calls WHERE client_id = ? AND client_request_id = ?
+    `).get(clientId, idempotencyKey) as Row | undefined
+    if (previous === undefined) return null
+    if (stringField(previous, 'client_request_digest') !== requestDigest) {
+      throw lensError('DIRECT_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+    }
+    return callSummary(previous)
+  }
+
+  async startCall(callId: string, expectedRevision: number): Promise<Row> {
+    return this.#write(() => {
+      const call = this.#requireCall(callId)
+      this.#expectRevision(call, expectedRevision)
+      if (stringField(call, 'state') !== 'QUEUED') {
+        throw lensError('CALL_STATE_CONFLICT', 'The Call is not queued.', 409)
+      }
+      const partitionId = nullableField(call, 'partition_id')
+      if (partitionId !== null) {
+        const partition = this.database.prepare('SELECT * FROM call_partitions WHERE partition_id = ?').get(partitionId) as Row
+        const blocker = this.database.prepare(`
+          SELECT 1 FROM call_partitions
+          WHERE attempt_id = ? AND partition_ordinal < ? AND completed_at IS NULL LIMIT 1
+        `).get(stringField(partition, 'attempt_id'), numberField(partition, 'partition_ordinal'))
+        if (blocker !== undefined) throw lensError('PARTITION_CONFLICT', 'A previous Partition is not complete.', 409)
+        if (stringField(partition, 'kind') === 'serial') {
+          const other = this.database.prepare(`
+            SELECT 1 FROM calls WHERE partition_id = ? AND call_id <> ? LIMIT 1
+          `).get(partitionId, callId)
+          if (other !== undefined) throw lensError('PARTITION_CONFLICT', 'A serial Partition contains multiple Calls.', 409)
+        }
+        this.database.prepare(`
+          UPDATE call_partitions SET started_at = coalesce(started_at, ?) WHERE partition_id = ?
+        `).run(now(), partitionId)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE calls SET state = 'EXECUTING', started_at = ?, revision = revision + 1 WHERE call_id = ?
+      `).run(timestamp, callId)
+      return {
+        value: callSummary(this.#requireCall(callId)),
+        changes: [entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: ['calls']
+      }
+    })
+  }
+
+  async completeCall(input: {
+    readonly callId: string
+    readonly expectedRevision: number
+    readonly outcome: 'success' | 'failed' | 'cancelled' | 'interrupted'
+    readonly text: string | null
+    readonly structured: Readonly<Record<string, unknown>> | readonly unknown[] | null
+    readonly truncated: boolean
+    readonly errorCode: string | null
+    readonly outcomeUnknown?: boolean
+    readonly artifacts?: readonly {
+      readonly artifactId: string
+      readonly filePath: string
+      readonly sha256: string
+      readonly byteLength: number
+      readonly mediaType: string
+    }[]
+  }): Promise<Row> {
+    return this.#write(() => {
+      const call = this.#requireCall(input.callId)
+      this.#expectRevision(call, input.expectedRevision)
+      if (stringField(call, 'state') !== 'EXECUTING') {
+        throw lensError('CALL_STATE_CONFLICT', 'The Call is not executing.', 409)
+      }
+      const timestamp = now()
+      const resultId = this.#insertResult(call, timestamp, input.text, input.structured, input.truncated)
+      for (const [ordinal, artifact] of (input.artifacts ?? []).entries()) {
+        this.database.prepare(`
+          INSERT INTO artifacts(
+            artifact_id, producer_call_id, file_path, sha256, byte_length, media_type, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          artifact.artifactId,
+          input.callId,
+          artifact.filePath,
+          artifact.sha256,
+          artifact.byteLength,
+          artifact.mediaType,
+          timestamp
+        )
+        this.database.prepare(`
+          INSERT INTO result_artifacts(result_id, artifact_id, ordinal) VALUES (?, ?, ?)
+        `).run(resultId, artifact.artifactId, ordinal + 1)
+      }
+      this.database.prepare(`
+        UPDATE calls SET state = 'COMPLETED', outcome = ?, outcome_unknown = ?,
+          error_code = ?, completed_at = ?, revision = revision + 1 WHERE call_id = ?
+      `).run(
+        input.outcome,
+        input.outcomeUnknown === true ? 1 : 0,
+        input.errorCode,
+        timestamp,
+        input.callId
+      )
+      const partitionId = nullableField(call, 'partition_id')
+      if (partitionId !== null) {
+        const pending = this.database.prepare(`
+          SELECT 1 FROM calls WHERE partition_id = ? AND state NOT IN ('COMPLETED','YIELDED') LIMIT 1
+        `).get(partitionId)
+        const closed = this.database.prepare(`
+          SELECT is_closed FROM call_partitions WHERE partition_id = ?
+        `).pluck().get(partitionId) as number
+        if (pending === undefined && closed === 1) {
+          this.database.prepare(`UPDATE call_partitions SET completed_at = ? WHERE partition_id = ?`).run(timestamp, partitionId)
+        }
+      }
+      return {
+        value: this.resultDocument(resultId),
+        changes: [
+          entity('call', input.callId, nullableField(call, 'step_id'), `/api/v1/calls/${input.callId}`, input.expectedRevision + 1, 'updated'),
+          entity('result', resultId, input.callId, `/api/v1/results/${resultId}`, null, 'created')
+        ],
+        collectionKeys: ['calls']
+      }
+    })
+  }
+
+  async decideCall(
+    callId: string,
+    expectedRevision: number,
+    decision: 'approve' | 'reject' | 'cancel'
+  ): Promise<Row> {
+    return this.#write<Row>(() => {
+      const call = this.#requireCall(callId)
+      this.#expectRevision(call, expectedRevision)
+      const state = stringField(call, 'state')
+      if (decision === 'approve' || decision === 'reject') {
+        if (state !== 'WAITING_USER') throw lensError('CALL_STATE_CONFLICT', 'The Call is not waiting for the user.', 409)
+      }
+      if (decision === 'approve') {
+        this.database.prepare(`UPDATE calls SET state = 'QUEUED', revision = revision + 1 WHERE call_id = ?`).run(callId)
+        return {
+          value: { call: callSummary(this.#requireCall(callId)), result: null },
+          changes: [entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, expectedRevision + 1, 'updated')],
+          collectionKeys: ['calls']
+        }
+      }
+      if (!['WAITING_REVIEW', 'WAITING_USER', 'QUEUED', 'EXECUTING'].includes(state)) {
+        throw lensError('CALL_STATE_CONFLICT', 'The Call is already terminal.', 409)
+      }
+      const timestamp = now()
+      const outcomeUnknown = state === 'EXECUTING'
+      this.#completeCancelledCall(
+        call,
+        timestamp,
+        'cancelled',
+        decision === 'reject' ? 'user_rejected' : 'WORKER_CANCELLED',
+        outcomeUnknown
+      )
+      const result = this.database.prepare('SELECT result_id FROM results WHERE call_id = ?').pluck().get(callId) as string
+      return {
+        value: { call: callSummary(this.#requireCall(callId)), result: this.resultDocument(result) },
+        changes: [
+          entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, expectedRevision + 1, 'updated'),
+          entity('result', result, callId, `/api/v1/results/${result}`, null, 'created')
+        ],
+        collectionKeys: ['calls']
+      }
+    })
+  }
+
+  callDetail(callId: string): Row {
+    const call = this.database.prepare(`
+      SELECT c.*, p.partition_ordinal, p.kind AS partition_kind, s.run_id,
+        ag.agent_id AS owner_agent_id
+      FROM calls c LEFT JOIN call_partitions p ON p.partition_id = c.partition_id
+      LEFT JOIN steps s ON s.step_id = c.step_id
+      LEFT JOIN runs r ON r.run_id = s.run_id
+      LEFT JOIN agent_sessions ase ON ase.session_id = r.session_id
+      LEFT JOIN agents ag ON ag.agent_id = ase.agent_id
+      WHERE c.call_id = ?
+    `).get(callId) as Row | undefined
+    if (call === undefined) throw lensError('CALL_NOT_FOUND', 'Call not found.', 404)
+    const reviews = this.database.prepare(`
+      SELECT attempt_id FROM model_attempts WHERE subject_call_id = ? ORDER BY attempt_ordinal
+    `).pluck().all(callId) as string[]
+    const resultId = this.database.prepare('SELECT result_id FROM results WHERE call_id = ?').pluck().get(callId) as string | undefined
+    return {
+      summary: callSummary(call),
+      provider_call_id: nullableField(call, 'provider_call_id'),
+      arguments: call.arguments_json === null ? null : JSON.parse(stringField(call, 'arguments_json')),
+      concurrency: JSON.parse(stringField(call, 'concurrency_json')),
+      review_attempt_ids: reviews,
+      review_input_digest: nullableField(call, 'review_input_digest'),
+      review_reason: nullableField(call, 'review_reason'),
+      review_error_code: nullableField(call, 'review_error_code'),
+      result_id: resultId ?? null,
+      agent_id: nullableField(call, 'owner_agent_id')
+    }
+  }
+
+  callsPage(source?: 'user' | 'llm', state?: string): Page<Row> {
+    const clauses: string[] = []
+    const parameters: string[] = []
+    if (source !== undefined) { clauses.push('c.source = ?'); parameters.push(source) }
+    if (state !== undefined) { clauses.push('c.state = ?'); parameters.push(state) }
+    const where = clauses.length === 0 ? '' : `WHERE ${clauses.join(' AND ')}`
+    const rows = this.database.prepare(`
+      SELECT c.*, p.partition_ordinal, p.kind AS partition_kind FROM calls c
+      LEFT JOIN call_partitions p ON p.partition_id = c.partition_id
+      ${where} ORDER BY c.created_at, c.call_id
+    `).all(...parameters) as Row[]
+    return { items: rows.map(callSummary), next_cursor: null, collection_revision: this.#collectionRevision('calls') }
+  }
+
+  resultDocument(resultId: string): Row {
+    const row = this.database.prepare(`SELECT * FROM results WHERE result_id = ?`).get(resultId) as Row | undefined
+    if (row === undefined) throw lensError('RESULT_NOT_FOUND', 'Result not found.', 404)
+    const call = this.#requireCall(stringField(row, 'call_id'))
+    const artifacts = this.database.prepare(`
+      SELECT artifact_id FROM result_artifacts WHERE result_id = ? ORDER BY ordinal
+    `).pluck().all(resultId) as string[]
+    return {
+      result_id: resultId,
+      call_id: stringField(row, 'call_id'),
+      outcome: stringField(call, 'outcome'),
+      text: nullableField(row, 'normalized_text'),
+      structured: row.structured_json === null ? null : JSON.parse(stringField(row, 'structured_json')),
+      artifact_ids: artifacts,
+      truncated: numberField(row, 'truncated') === 1,
+      created_at: stringField(row, 'created_at')
+    }
+  }
+
+  artifactDocument(artifactId: string): Row {
+    return artifactDocument(this.#requireArtifact(artifactId))
+  }
+
+  artifactFile(artifactId: string): {
+    readonly path: string
+    readonly sha256: string
+    readonly byteLength: number
+    readonly mediaType: string
+  } {
+    const row = this.#requireArtifact(artifactId)
+    return {
+      path: stringField(row, 'file_path'),
+      sha256: stringField(row, 'sha256'),
+      byteLength: numberField(row, 'byte_length'),
+      mediaType: stringField(row, 'media_type')
+    }
+  }
+
+  async includeResult(resultId: string, agentId: string, expectedContextRevision: number): Promise<Row> {
+    return this.withContextPreparationLock(agentId, () => this.#write(() => {
+      this.resultDocument(resultId)
+      const agent = this.#requireAgent(agentId)
+      this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
+      const session = this.#requireSessionByAgent(agentId)
+      if (numberField(session, 'context_revision') !== expectedContextRevision) {
+        throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
+      }
+      const timestamp = now()
+      const groupId = createId('turn')
+      const itemId = createId('context')
+      this.database.prepare(`
+        UPDATE agent_sessions SET context_ordinal_high_water = context_ordinal_high_water + 1,
+          context_revision = context_revision + 1, updated_at = ? WHERE session_id = ?
+      `).run(timestamp, stringField(session, 'session_id'))
+      const ordinal = this.database.prepare(
+        'SELECT context_ordinal_high_water FROM agent_sessions WHERE session_id = ?'
+      ).pluck().get(stringField(session, 'session_id')) as number
+      this.database.prepare(`
+        INSERT INTO context_turn_groups(turn_group_id, session_id, kind, state, created_at, completed_at)
+        VALUES (?, ?, 'singleton', 'COMPLETE', ?, ?)
+      `).run(groupId, stringField(session, 'session_id'), timestamp, timestamp)
+      this.database.prepare(`
+        INSERT INTO context_items(
+          context_item_id, session_id, turn_group_id, turn_group_ordinal, ordinal,
+          kind, result_id, created_at
+        ) VALUES (?, ?, ?, 1, ?, 'result', ?, ?)
+      `).run(itemId, stringField(session, 'session_id'), groupId, ordinal, resultId, timestamp)
+      const row = this.database.prepare('SELECT * FROM context_items WHERE context_item_id = ?').get(itemId) as Row
+      return {
+        value: contextItemSummary(row),
+        changes: [entity('context_item', itemId, agentId, `/api/v1/agents/${agentId}/context`, 0, 'created')]
+      }
+    }))
+  }
+
+  async editContext(contextItemId: string, expectedRevision: number, bodyText: string): Promise<Row> {
+    const item = this.database.prepare(`SELECT * FROM context_items WHERE context_item_id = ?`).get(contextItemId) as Row | undefined
+    if (item === undefined) throw lensError('CONTEXT_ITEM_NOT_FOUND', 'Context Item not found.', 404)
+    return this.#withContextLock(stringField(item, 'session_id'), () => this.#write(() => {
+      const item = this.database.prepare(`SELECT * FROM context_items WHERE context_item_id = ?`).get(contextItemId) as Row | undefined
+      if (item === undefined) throw lensError('CONTEXT_ITEM_NOT_FOUND', 'Context Item not found.', 404)
+      this.#expectRevision(item, expectedRevision)
+      const messageId = nullableField(item, 'message_id')
+      if (messageId === null || stringField(item, 'kind') !== 'message') {
+        throw lensError('CONTEXT_GROUP_INVALID', 'This Context Item cannot be edited directly.', 422)
+      }
+      const message = this.database.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId) as Row
+      if (message.structured_json !== null || stringField(message, 'role') === 'assistant') {
+        throw lensError('CONTEXT_GROUP_INVALID', 'Structured facts require a Context Override.', 422)
+      }
+      this.#ensureUnlocked(item)
+      const timestamp = now()
+      this.database.prepare(`UPDATE messages SET body_text = ?, updated_at = ?, revision = revision + 1 WHERE message_id = ?`).run(bodyText, timestamp, messageId)
+      this.database.prepare(`UPDATE context_items SET revision = revision + 1 WHERE context_item_id = ?`).run(contextItemId)
+      this.#incrementContextRevision(stringField(item, 'session_id'), timestamp)
+      const updated = this.database.prepare('SELECT * FROM context_items WHERE context_item_id = ?').get(contextItemId) as Row
+      const agentId = this.#agentIdForSession(stringField(item, 'session_id'))
+      return {
+        value: contextItemSummary(updated),
+        changes: [
+          entity('context_item', contextItemId, agentId, `/api/v1/agents/${agentId}/context`, expectedRevision + 1, 'updated'),
+          entity('message', messageId, agentId, `/api/v1/messages/${messageId}`, numberField(message, 'revision') + 1, 'updated')
+        ]
+      }
+    }))
+  }
+
+  contextOverrideTargets(
+    agentId: string,
+    turnGroupId: string,
+    targetKind?: 'turn_group' | 'context_item' | 'message_part' | 'call'
+  ): Page<Row> {
+    const session = this.#requireSessionByAgent(agentId)
+    const sessionId = stringField(session, 'session_id')
+    const group = this.#requireCompleteGroup(turnGroupId, sessionId)
+    this.#ensureGroupUnlocked(group)
+    const targets = this.#buildOverrideTargets(agentId, session, turnGroupId)
+      .filter((target) => targetKind === undefined || target.document.target_kind === targetKind)
+    return {
+      items: targets.map((target) => target.document),
+      next_cursor: null,
+      collection_revision: String(numberField(session, 'context_revision'))
+    }
+  }
+
+  contextOverrides(agentId: string): Page<Row> {
+    const session = this.#requireSessionByAgent(agentId)
+    const sessionId = stringField(session, 'session_id')
+    const rows = this.database.prepare(`
+      SELECT o.*, g.session_id FROM context_overrides o
+      JOIN context_turn_groups g ON g.turn_group_id = o.turn_group_id
+      WHERE g.session_id = ? ORDER BY o.created_at, o.context_override_id
+    `).all(sessionId) as Row[]
+    return {
+      items: rows.map(contextOverrideDocument),
+      next_cursor: null,
+      collection_revision: String(numberField(session, 'context_revision'))
+    }
+  }
+
+  contextOverride(contextOverrideId: string): Row {
+    const row = this.database.prepare(`
+      SELECT o.*, g.session_id FROM context_overrides o
+      JOIN context_turn_groups g ON g.turn_group_id = o.turn_group_id
+      WHERE o.context_override_id = ?
+    `).get(contextOverrideId) as Row | undefined
+    if (row === undefined) throw lensError('CONTEXT_OVERRIDE_NOT_FOUND', 'Context Override not found.', 404)
+    return contextOverrideDocument(row)
+  }
+
+  async createContextOverride(input: {
+    readonly agentId: string
+    readonly turnGroupId: string
+    readonly targetKind: 'turn_group' | 'context_item' | 'message_part' | 'call'
+    readonly targetKey: string
+    readonly mode: 'replace' | 'append_note'
+    readonly bodyText: string
+    readonly sourceDigest: string
+    readonly expectedContextRevision: number
+  }): Promise<Row> {
+    return this.withContextPreparationLock(input.agentId, () => this.#write(() => {
+      const session = this.#requireSessionByAgent(input.agentId)
+      if (numberField(session, 'context_revision') !== input.expectedContextRevision) {
+        throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
+      }
+      const group = this.#requireCompleteGroup(input.turnGroupId, stringField(session, 'session_id'))
+      this.#ensureGroupUnlocked(group)
+      const target = this.#buildOverrideTargets(input.agentId, session, input.turnGroupId)
+        .find((candidate) => candidate.document.target_kind === input.targetKind
+          && candidate.document.target_key === input.targetKey)
+      if (target === undefined) throw lensError('CONTEXT_GROUP_INVALID', 'The Context Override target is invalid.', 422)
+      if (target.document.source_digest !== input.sourceDigest) {
+        throw lensError('CONTEXT_OVERRIDE_CONFLICT', 'The Context Override source changed.', 409)
+      }
+      if (target.document.can_create !== true) {
+        throw lensError('CONTEXT_OVERRIDE_OVERLAP', 'The Context Override overlaps an existing Override.', 409)
+      }
+      const overrideId = createId('override')
+      const timestamp = now()
+      this.database.prepare(`
+        INSERT INTO context_overrides(
+          context_override_id, turn_group_id, target_kind, target_key, mode,
+          body_text, source_digest, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        overrideId,
+        input.turnGroupId,
+        input.targetKind,
+        input.targetKey,
+        input.mode,
+        input.bodyText,
+        input.sourceDigest,
+        timestamp,
+        timestamp
+      )
+      this.#incrementContextRevision(stringField(session, 'session_id'), timestamp)
+      return {
+        value: this.contextOverride(overrideId),
+        changes: [entity('context_override', overrideId, input.agentId, `/api/v1/context-overrides/${overrideId}`, 0, 'created')]
+      }
+    }))
+  }
+
+  async updateContextOverride(
+    contextOverrideId: string,
+    expectedRevision: number,
+    mode: 'replace' | 'append_note',
+    bodyText: string
+  ): Promise<Row> {
+    const row = this.database.prepare(`
+      SELECT o.*, g.session_id FROM context_overrides o
+      JOIN context_turn_groups g ON g.turn_group_id = o.turn_group_id
+      WHERE o.context_override_id = ?
+    `).get(contextOverrideId) as Row | undefined
+    if (row === undefined) throw lensError('CONTEXT_OVERRIDE_NOT_FOUND', 'Context Override not found.', 404)
+    return this.#withContextLock(stringField(row, 'session_id'), () => this.#write(() => {
+      const row = this.database.prepare(`
+        SELECT o.*, g.session_id FROM context_overrides o
+        JOIN context_turn_groups g ON g.turn_group_id = o.turn_group_id
+        WHERE o.context_override_id = ?
+      `).get(contextOverrideId) as Row | undefined
+      if (row === undefined) throw lensError('CONTEXT_OVERRIDE_NOT_FOUND', 'Context Override not found.', 404)
+      this.#expectRevision(row, expectedRevision)
+      const session = this.#requireSession(stringField(row, 'session_id'))
+      const agentId = stringField(session, 'agent_id')
+      const group = this.#requireCompleteGroup(stringField(row, 'turn_group_id'), stringField(session, 'session_id'))
+      this.#ensureGroupUnlocked(group)
+      const target = this.#buildOverrideTargets(agentId, session, stringField(row, 'turn_group_id'), contextOverrideId)
+        .find((candidate) => candidate.document.target_kind === stringField(row, 'target_kind')
+          && candidate.document.target_key === stringField(row, 'target_key'))
+      if (target === undefined || target.document.source_digest !== stringField(row, 'source_digest')) {
+        throw lensError('CONTEXT_OVERRIDE_CONFLICT', 'The Context Override source changed.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE context_overrides SET mode = ?, body_text = ?, updated_at = ?, revision = revision + 1
+        WHERE context_override_id = ?
+      `).run(mode, bodyText, timestamp, contextOverrideId)
+      this.#incrementContextRevision(stringField(session, 'session_id'), timestamp)
+      return {
+        value: this.contextOverride(contextOverrideId),
+        changes: [entity('context_override', contextOverrideId, agentId, `/api/v1/context-overrides/${contextOverrideId}`, expectedRevision + 1, 'updated')]
+      }
+    }))
+  }
+
+  async deleteContextOverride(contextOverrideId: string, expectedRevision: number): Promise<{ readonly ok: true }> {
+    const row = this.database.prepare(`
+      SELECT o.*, g.session_id FROM context_overrides o
+      JOIN context_turn_groups g ON g.turn_group_id = o.turn_group_id
+      WHERE o.context_override_id = ?
+    `).get(contextOverrideId) as Row | undefined
+    if (row === undefined) throw lensError('CONTEXT_OVERRIDE_NOT_FOUND', 'Context Override not found.', 404)
+    return this.#withContextLock(stringField(row, 'session_id'), () => this.#write(() => {
+      const row = this.database.prepare(`
+        SELECT o.*, g.session_id FROM context_overrides o
+        JOIN context_turn_groups g ON g.turn_group_id = o.turn_group_id
+        WHERE o.context_override_id = ?
+      `).get(contextOverrideId) as Row | undefined
+      if (row === undefined) throw lensError('CONTEXT_OVERRIDE_NOT_FOUND', 'Context Override not found.', 404)
+      this.#expectRevision(row, expectedRevision)
+      const sessionId = stringField(row, 'session_id')
+      const agentId = this.#agentIdForSession(sessionId)
+      const group = this.#requireCompleteGroup(stringField(row, 'turn_group_id'), sessionId)
+      this.#ensureGroupUnlocked(group)
+      this.database.prepare('DELETE FROM context_overrides WHERE context_override_id = ?').run(contextOverrideId)
+      this.#incrementContextRevision(sessionId, now())
+      return {
+        value: { ok: true },
+        changes: [entity('context_override', contextOverrideId, agentId, `/api/v1/context-overrides/${contextOverrideId}`, expectedRevision, 'deleted')]
+      }
+    }))
+  }
+
+  contextPreview(
+    agentId: string,
+    expectedContextRevision: number,
+    configDigest: string,
+    registryDigest: string,
+    settings?: ContextBuildSettings
+  ): Row {
+    const session = this.#requireSessionByAgent(agentId)
+    if (numberField(session, 'context_revision') !== expectedContextRevision) {
+      throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
+    }
+    const sessionId = stringField(session, 'session_id')
+    const boundary = this.#compactionBoundary(sessionId)
+    const items = this.database.prepare(`
+      SELECT * FROM context_items WHERE session_id = ? AND ordinal >= ? AND visible = 1
+      ORDER BY ordinal, context_item_id
+    `).all(sessionId, boundary === 0 ? 1 : boundary) as Row[]
+    for (const groupId of new Set(items.map((item) => stringField(item, 'turn_group_id')))) {
+      this.#requireCompleteGroup(groupId, sessionId)
+    }
+    const overrides = this.database.prepare(`
+      SELECT o.* FROM context_overrides o JOIN context_turn_groups g ON g.turn_group_id = o.turn_group_id
+      WHERE g.session_id = ? ORDER BY o.created_at, o.context_override_id
+    `).all(sessionId) as Row[]
+    const overrideInputs: readonly OverrideInput[] = overrides.map((override) => ({
+      id: stringField(override, 'context_override_id'),
+      turn_group_id: stringField(override, 'turn_group_id'),
+      target_kind: stringField(override, 'target_kind') as OverrideInput['target_kind'],
+      target_key: stringField(override, 'target_key'),
+      mode: stringField(override, 'mode') as OverrideInput['mode'],
+      body_text: stringField(override, 'body_text')
+    }))
+    const overridesById = new Map(overrideInputs.map((override) => [override.id, override]))
+    const sources = items.map((item) => this.#contextItemSource(item))
+    const segments = buildProviderNeutralUnits(sources, overrideInputs)
+    const { budget_plan, projection } = assembleContextProjection(
+      segments,
+      overridesById,
+      settings ?? defaultContextBuildSettings(),
+      configDigest
+    )
+    const providerNeutralSegments = projectedSegments(segments, projection)
+    return {
+      session_id: sessionId,
+      context_revision: numberField(session, 'context_revision'),
+      context_high_water: numberField(session, 'context_ordinal_high_water'),
+      pending_seq_high_water: numberField(session, 'pending_seq_high_water'),
+      config_digest: configDigest,
+      registry_digest: registryDigest,
+      budget_verified: budget_plan.budget_verified,
+      budget_decision: budget_plan.decision,
+      budget_plan,
+      provider_neutral_segments: providerNeutralSegments,
+      source_map: providerNeutralSegments.map((segment) => ({
+        context_item_id: segment.context_item_id,
+        turn_group_id: segment.turn_group_id,
+        part_id: segment.part_id,
+        call_id: segment.call_id,
+        source_item_ids: segment.source_item_ids,
+        applied_override_ids: segment.applied_override_ids,
+        fact_digest: segment.fact_digest
+      })),
+      projection_decisions: projection.decisions,
+      diagnostics: projection.diagnostics
+    }
+  }
+
+  #contextItemSource(item: Row): ContextItemSource {
+    const kind = stringField(item, 'kind')
+    const fact = this.#contextItemFact(item)
+    if (kind === 'result') {
+      const resultId = stringField(item, 'result_id')
+      const result = this.resultDocument(resultId)
+      const callId = stringField(result, 'call_id')
+      const call = this.#requireCall(callId)
+      const artifactIds = (result.artifact_ids as readonly string[] | undefined) ?? []
+      const outcome = nullableField(call, 'outcome')
+      const errorCode = nullableField(call, 'error_code')
+      const outcomeUnknown = numberField(call, 'outcome_unknown') === 1
+      const errorLine = errorCode === null ? '' : ` error=${errorCode}`
+      const unknownLine = outcomeUnknown ? ' outcome_unknown=true' : ''
+      const artifactLine = artifactIds.length === 0
+        ? ''
+        : `\n[Artifact references: ${artifactIds.join(', ')}]`
+      return {
+        context_item_id: stringField(item, 'context_item_id'),
+        turn_group_id: stringField(item, 'turn_group_id'),
+        kind: 'result',
+        role: 'tool',
+        text: `[Tool Result call_id=${callId} outcome=${outcome ?? 'unknown'}${errorLine}${unknownLine}]\n${nullableField(result, 'text') ?? ''}${artifactLine}`,
+        call_id: callId,
+        capability_id: nullableField(call, 'capability_id'),
+        artifact_ids: artifactIds,
+        outcome,
+        error_code: errorCode,
+        outcome_unknown: outcomeUnknown,
+        fact_digest: stringField(fact.sourceRef, 'fact_digest')
+      }
+    }
+    if (kind === 'artifact') {
+      const artifactId = stringField(item, 'artifact_id')
+      const artifact = this.#requireArtifact(artifactId)
+      return {
+        context_item_id: stringField(item, 'context_item_id'),
+        turn_group_id: stringField(item, 'turn_group_id'),
+        kind: 'artifact',
+        role: 'tool',
+        text: fact.text,
+        call_id: nullableField(artifact, 'producer_call_id'),
+        artifact_ids: [artifactId],
+        outcome: null,
+        error_code: null,
+        outcome_unknown: false,
+        fact_digest: stringField(fact.sourceRef, 'fact_digest')
+      }
+    }
+    const structured = fact.structured
+    let parts: readonly MessagePartSource[] | undefined
+    if (typeof structured === 'object' && structured !== null && !Array.isArray(structured)) {
+      const candidate = (structured as Readonly<Record<string, unknown>>).parts
+      if (Array.isArray(candidate)) {
+        parts = candidate
+          .filter((value): value is MessagePartSource => {
+            if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+            const part = value as Readonly<Record<string, unknown>>
+            return typeof part.part_id === 'string'
+              && typeof part.type === 'string'
+          })
+          .map((part) => ({
+            part_id: part.part_id,
+            type: part.type,
+            ...(typeof part.text === 'string' ? { text: part.text } : {}),
+            ...(typeof part.call_id === 'string' ? { call_id: part.call_id } : {}),
+            ...(typeof part.capability_id === 'string' ? { capability_id: part.capability_id } : {}),
+            ...(typeof part.provider_call_id === 'string' ? { provider_call_id: part.provider_call_id } : {})
+          }))
+      }
+    }
+    return {
+      context_item_id: stringField(item, 'context_item_id'),
+      turn_group_id: stringField(item, 'turn_group_id'),
+      kind: kind === 'compaction' ? 'compaction' : 'message',
+      role: fact.role as ContextItemSource['role'],
+      text: fact.text,
+      ...(parts === undefined ? {} : { parts }),
+      fact_digest: stringField(fact.sourceRef, 'fact_digest')
+    }
+  }
+
+  manualCompactionSource(
+    agentId: string,
+    expectedContextRevision: number,
+    pivotTurnGroupId?: string,
+    preservedSegmentBytes = 131072
+  ): Row {
+    const session = this.#requireSessionByAgent(agentId)
+    if (numberField(session, 'context_revision') !== expectedContextRevision) {
+      throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
+    }
+    if (this.#liveRun(stringField(session, 'session_id')) !== undefined) {
+      throw lensError('AGENT_BUSY', 'Manual Compaction requires an idle Agent.', 409)
+    }
+    return this.#buildCompactionSource(agentId, session, pivotTurnGroupId, preservedSegmentBytes)
+  }
+
+  #buildCompactionSource(
+    agentId: string,
+    session: Row,
+    pivotTurnGroupId: string | undefined,
+    preservedSegmentBytes: number
+  ): Row {
+    const sessionId = stringField(session, 'session_id')
+    const boundary = this.#compactionBoundary(sessionId)
+    const groups = this.database.prepare(`
+      SELECT turn_group_id, min(ordinal) AS first_ordinal, max(ordinal) AS last_ordinal
+      FROM context_items WHERE session_id = ? AND ordinal >= ? AND visible = 1
+      GROUP BY turn_group_id ORDER BY first_ordinal
+    `).all(sessionId, boundary === 0 ? 1 : boundary) as Row[]
+    for (const group of groups) this.#requireCompleteGroup(stringField(group, 'turn_group_id'), sessionId)
+    const preview = this.contextPreview(agentId, numberField(session, 'context_revision'), '', '')
+    const previewSegments = preview.provider_neutral_segments as readonly Row[]
+    let preservedStart: number
+    if (pivotTurnGroupId !== undefined) {
+      preservedStart = groups.findIndex((group) => stringField(group, 'turn_group_id') === pivotTurnGroupId)
+      if (preservedStart < 0) throw lensError('CONTEXT_GROUP_INVALID', 'The Compaction pivot is invalid.', 422)
+    } else {
+      const byteLimit = Number.isSafeInteger(preservedSegmentBytes) && preservedSegmentBytes > 0
+        ? preservedSegmentBytes
+        : 131072
+      preservedStart = groups.length
+      let bytes = 0
+      for (let index = groups.length - 1; index >= 0; index -= 1) {
+        const group = groups[index]
+        if (group === undefined) continue
+        const groupId = stringField(group, 'turn_group_id')
+        const groupBytes = Buffer.byteLength(canonicalJson(
+          previewSegments.filter((segment) => stringField(segment, 'turn_group_id') === groupId)
+        ))
+        if (preservedStart < groups.length && bytes + groupBytes > byteLimit) break
+        preservedStart = index
+        bytes += groupBytes
+      }
+    }
+    if (preservedStart <= 0 || preservedStart >= groups.length) {
+      return {
+        changed: false,
+        session_id: sessionId,
+        context_revision: numberField(session, 'context_revision'),
+        context_high_water: numberField(session, 'context_ordinal_high_water')
+      }
+    }
+    const pivot = groups[preservedStart]
+    const summarizedTail = groups[preservedStart - 1]
+    if (pivot === undefined || summarizedTail === undefined) {
+      throw lensError('CONTEXT_GROUP_INVALID', 'The Compaction boundary is invalid.', 422)
+    }
+    const pivotId = stringField(pivot, 'turn_group_id')
+    const prefixLastOrdinal = numberField(summarizedTail, 'last_ordinal')
+    const sourceItemIds = new Set((this.database.prepare(`
+      SELECT context_item_id FROM context_items
+      WHERE session_id = ? AND ordinal >= ? AND ordinal <= ? AND visible = 1
+    `).pluck().all(sessionId, boundary === 0 ? 1 : boundary, prefixLastOrdinal) as string[]))
+    const segments = previewSegments
+      .filter((segment) => sourceItemIds.has(stringField(segment, 'context_item_id')))
+    return {
+      changed: true,
+      agent_id: agentId,
+      session_id: sessionId,
+      pivot_turn_group_id: pivotId,
+      prefix_last_ordinal: prefixLastOrdinal,
+      context_revision: numberField(session, 'context_revision'),
+      context_high_water: numberField(session, 'context_ordinal_high_water'),
+      segments,
+      input_digest: digestJson({
+        version: 'compaction-input-v1',
+        session_id: sessionId,
+        context_revision: numberField(session, 'context_revision'),
+        context_high_water: numberField(session, 'context_ordinal_high_water'),
+        pivot_turn_group_id: pivotId,
+        segments
+      })
+    }
+  }
+
+  compactForkSource(parentAgentId: string, preservedSegmentBytes = 131072): Row {
+    const session = this.#requireSessionByAgent(parentAgentId)
+    return this.#buildCompactionSource(parentAgentId, session, undefined, preservedSegmentBytes)
+  }
+
+  automaticCompactionSource(agentId: string, runId: string, preservedSegmentBytes = 131072): Row {
+    const session = this.#requireSessionByAgent(agentId)
+    const sessionId = stringField(session, 'session_id')
+    const run = this.#requireRun(runId)
+    if (stringField(run, 'session_id') !== sessionId || stringField(run, 'status') !== 'READY') {
+      throw lensError('RUN_TERMINAL', 'Automatic Compaction requires the current READY Run.', 409)
+    }
+    const step = this.database.prepare(`
+      SELECT st.* FROM steps st
+      JOIN runs r ON r.run_id = st.run_id
+      WHERE r.session_id = ? AND st.status = 'COMPLETED'
+      ORDER BY st.created_at DESC, st.step_ordinal DESC, st.step_id DESC LIMIT 1
+    `).get(sessionId) as Row | undefined
+    if (step === undefined) return { eligible: false, reason: 'no_completed_step' }
+    const notYielded = this.database.prepare(`
+      SELECT 1 FROM calls WHERE step_id = ? AND state <> 'YIELDED' LIMIT 1
+    `).get(stringField(step, 'step_id'))
+    if (notYielded !== undefined) return { eligible: false, reason: 'calls_not_yielded' }
+    const attempt = this.database.prepare(`
+      SELECT * FROM model_attempts
+      WHERE step_id = ? AND attempt_kind = 'agent' AND status = 'COMPLETED'
+      ORDER BY attempt_ordinal DESC, attempt_id DESC LIMIT 1
+    `).get(stringField(step, 'step_id')) as Row | undefined
+    if (attempt === undefined
+      || attempt.provider_input_tokens === null
+      || attempt.provider_output_tokens === null
+      || attempt.provider_context_window_tokens === null) {
+      return { eligible: false, reason: 'reliable_usage_unavailable' }
+    }
+    const inputTokens = numberField(attempt, 'provider_input_tokens')
+    const outputTokens = numberField(attempt, 'provider_output_tokens')
+    const contextWindowTokens = numberField(attempt, 'provider_context_window_tokens')
+    if ((inputTokens + outputTokens) / contextWindowTokens < 0.9) {
+      return { eligible: false, reason: 'below_threshold' }
+    }
+    return {
+      eligible: true,
+      run_id: runId,
+      usage_attempt_id: stringField(attempt, 'attempt_id'),
+      usage_ratio: (inputTokens + outputTokens) / contextWindowTokens,
+      ...this.#buildCompactionSource(agentId, session, undefined, preservedSegmentBytes)
+    }
+  }
+
+  reactiveCompactionSource(
+    agentId: string,
+    runId: string,
+    stepId: string,
+    preservedSegmentBytes = 131072
+  ): Row {
+    const session = this.#requireSessionByAgent(agentId)
+    const run = this.#requireRun(runId)
+    const step = this.#requireStep(stepId)
+    if (stringField(run, 'session_id') !== stringField(session, 'session_id')
+      || stringField(step, 'run_id') !== runId
+      || stringField(step, 'status') !== 'MODEL_STREAMING'
+      || numberField(step, 'reactive_compaction_attempted') !== 0
+      || this.database.prepare('SELECT 1 FROM calls WHERE step_id = ? LIMIT 1').get(stepId) !== undefined) {
+      throw lensError('MODEL_ATTEMPT_CONFLICT', 'Reactive Compaction is not allowed for this Step.', 409)
+    }
+    return this.#buildCompactionSource(agentId, session, undefined, preservedSegmentBytes)
+  }
+
+  async prepareManualCompactionAttempt(input: {
+    readonly agentId: string
+    readonly operationId: string
+    readonly model: string
+    readonly modelReasoningEffort: string
+    readonly contextRevision: number
+    readonly contextHighWater: number
+    readonly inputDigest: string
+    readonly configDigest: string
+    readonly purpose?: 'manual' | 'automatic' | 'reactive' | 'fork'
+    readonly runId?: string
+    readonly stepId?: string
+    readonly promptPrefixManifest?: readonly Readonly<Record<string, unknown>>[]
+  }): Promise<Row> {
+    return this.#write(() => {
+      const session = this.#requireSessionByAgent(input.agentId)
+      const sessionId = stringField(session, 'session_id')
+      if (this.database.prepare(
+        'SELECT 1 FROM model_attempts WHERE attempt_kind = \'compaction\' AND operation_id = ? LIMIT 1'
+      ).get(input.operationId) !== undefined) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Compaction operation already has a ModelAttempt.', 409)
+      }
+      if (numberField(session, 'context_revision') !== input.contextRevision
+        || numberField(session, 'context_ordinal_high_water') !== input.contextHighWater) {
+        throw lensError('REVISION_CONFLICT', 'The Context changed before Compaction preparation.', 409)
+      }
+      const purpose = input.purpose ?? 'manual'
+      if (purpose === 'manual') {
+        if (this.#liveRun(sessionId) !== undefined) throw lensError('AGENT_BUSY', 'Manual Compaction requires an idle Agent.', 409)
+      } else if (purpose !== 'fork') {
+        if (input.runId === undefined) throw lensError('MODEL_ATTEMPT_CONFLICT', 'Runtime Compaction requires a Run.', 409)
+        const run = this.#requireRun(input.runId)
+        if (stringField(run, 'session_id') !== sessionId
+          || (purpose === 'automatic' && stringField(run, 'status') !== 'READY')) {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Compaction Run is invalid.', 409)
+        }
+        if (purpose === 'reactive') {
+          if (input.stepId === undefined) throw lensError('MODEL_ATTEMPT_CONFLICT', 'Reactive Compaction requires a Step.', 409)
+          const step = this.#requireStep(input.stepId)
+          if (stringField(step, 'run_id') !== input.runId
+            || stringField(step, 'status') !== 'MODEL_STREAMING'
+            || numberField(step, 'reactive_compaction_attempted') !== 0) {
+            throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Reactive Compaction Step is invalid.', 409)
+          }
+        }
+      }
+      const slash = input.model.indexOf('/')
+      if (slash <= 0) throw lensError('CONFIG_INVALID', 'The compactor model reference is invalid.', 422)
+      const attemptId = createId('attempt')
+      const timestamp = now()
+      this.database.prepare(`
+        INSERT INTO model_attempts(
+          attempt_id, attempt_kind, session_id, operation_id, operation_purpose,
+          operation_run_id, operation_step_id,
+          attempt_ordinal, status, reason, provider_id, model, model_reasoning_effort,
+          context_revision, context_high_water, input_digest, context_projection_digest,
+          context_budget_plan_json, prompt_prefix_manifest_json, provider_cache_json, created_at
+        ) VALUES (?, 'compaction', ?, ?, ?, ?, ?, 1, 'PREPARED', 'initial', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        attemptId,
+        sessionId,
+        input.operationId,
+        purpose,
+        input.runId ?? null,
+        input.stepId ?? null,
+        input.model.slice(0, slash),
+        input.model,
+        input.modelReasoningEffort,
+        input.contextRevision,
+        input.contextHighWater,
+        input.inputDigest,
+        digestJson({ operation_id: input.operationId, input_digest: input.inputDigest }),
+        canonicalJson({ budget_verified: false, decision: 'proceed', config_digest: input.configDigest }),
+        canonicalJson(input.promptPrefixManifest ?? []),
+        canonicalJson({ status: 'unsupported' }),
+        timestamp
+      )
+      return {
+        value: attemptSummary(this.#requireAttempt(attemptId)),
+        changes: [entity('model_attempt', attemptId, input.agentId, `/api/v1/model-attempts/${attemptId}`, 0, 'created')],
+        collectionKeys: [`agent:${input.agentId}:model-attempts`]
+      }
+    })
+  }
+
+  async prepareOperationRetryAttempt(input: {
+    readonly sourceAttemptId: string
+    readonly model: string
+    readonly modelReasoningEffort: string
+    readonly reason: 'provider_retry' | 'fallback'
+  }): Promise<Row> {
+    return this.#write(() => {
+      const source = this.#requireAttempt(input.sourceAttemptId)
+      const attemptKind = stringField(source, 'attempt_kind')
+      const operationId = nullableField(source, 'operation_id')
+      if (!['compaction', 'auto_review'].includes(attemptKind)
+        || operationId === null
+        || stringField(source, 'status') !== 'FAILED'
+        || source.content_started_at !== null) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The operation ModelAttempt cannot be retried.', 409)
+      }
+      const failure = parseOptionalJsonRecord(nullableField(source, 'output_json'))
+      if (failure?.failure_disposition !== 'retry') {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The operation failure does not allow retry.', 409)
+      }
+      const latest = this.database.prepare(`
+        SELECT * FROM model_attempts
+        WHERE attempt_kind = ? AND operation_id = ?
+        ORDER BY attempt_ordinal DESC, attempt_id DESC LIMIT 1
+      `).get(attemptKind, operationId) as Row | undefined
+      if (latest === undefined || stringField(latest, 'attempt_id') !== input.sourceAttemptId) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The source is not the current operation ModelAttempt.', 409)
+      }
+      if (this.database.prepare(`
+        SELECT 1 FROM model_attempts
+        WHERE attempt_kind = ? AND operation_id = ? AND status IN ('PREPARED','STREAMING','COMPLETED')
+        LIMIT 1
+      `).get(attemptKind, operationId) !== undefined) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The operation already has an active or successful ModelAttempt.', 409)
+      }
+      const purpose = stringField(source, 'operation_purpose')
+      if (attemptKind === 'auto_review') {
+        const callId = stringField(source, 'subject_call_id')
+        if (stringField(this.#requireCall(callId), 'state') !== 'WAITING_REVIEW') {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Auto Review Call is no longer waiting.', 409)
+        }
+      } else if (purpose === 'automatic') {
+        const runId = stringField(source, 'operation_run_id')
+        const run = this.#requireRun(runId)
+        const hasPendingWork = this.database.prepare(
+          'SELECT 1 FROM pending_messages WHERE session_id = ? LIMIT 1'
+        ).get(stringField(run, 'session_id')) !== undefined
+          || numberField(run, 'initial_step_pending') === 1
+          || numberField(run, 'tool_continuation_pending') === 1
+        if (stringField(run, 'status') !== 'READY' || !hasPendingWork) {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Automatic Compaction Run is no longer eligible.', 409)
+        }
+      } else if (purpose === 'reactive') {
+        const step = this.#requireStep(stringField(source, 'operation_step_id'))
+        if (stringField(step, 'status') !== 'MODEL_STREAMING'
+          || this.database.prepare('SELECT 1 FROM calls WHERE step_id = ? LIMIT 1')
+            .get(stringField(step, 'step_id')) !== undefined) {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Reactive Compaction Step is no longer eligible.', 409)
+        }
+      }
+      const slash = input.model.indexOf('/')
+      if (slash <= 0) throw lensError('CONFIG_INVALID', 'The operation model reference is invalid.', 422)
+      const attemptId = createId('attempt')
+      const attemptOrdinal = numberField(source, 'attempt_ordinal') + 1
+      const timestamp = now()
+      this.database.prepare(`
+        INSERT INTO model_attempts(
+          attempt_id, attempt_kind, session_id, operation_id, operation_purpose,
+          operation_run_id, operation_step_id, subject_call_id, attempt_ordinal,
+          status, reason, provider_id, model, model_reasoning_effort, context_revision,
+          context_high_water, input_digest, context_projection_digest,
+          context_budget_plan_json, prompt_prefix_manifest_json, provider_cache_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        attemptId,
+        attemptKind,
+        stringField(source, 'session_id'),
+        operationId,
+        purpose,
+        nullableField(source, 'operation_run_id'),
+        nullableField(source, 'operation_step_id'),
+        nullableField(source, 'subject_call_id'),
+        attemptOrdinal,
+        input.reason,
+        input.model.slice(0, slash),
+        input.model,
+        input.modelReasoningEffort,
+        numberField(source, 'context_revision'),
+        numberField(source, 'context_high_water'),
+        stringField(source, 'input_digest'),
+        stringField(source, 'context_projection_digest'),
+        stringField(source, 'context_budget_plan_json'),
+        stringField(source, 'prompt_prefix_manifest_json'),
+        nullableField(source, 'provider_cache_json'),
+        timestamp
+      )
+      const ownerId = attemptKind === 'auto_review'
+        ? nullableField(source, 'subject_call_id')
+        : operationId
+      return {
+        value: attemptSummary(this.#requireAttempt(attemptId)),
+        changes: [entity(
+          'model_attempt', attemptId, ownerId,
+          `/api/v1/model-attempts/${attemptId}`, 0, 'created'
+        )]
+      }
+    })
+  }
+
+  async completeCompactionAttempt(
+    attemptId: string,
+    summaryText: string,
+    usage?: { readonly inputTokens: number; readonly outputTokens: number; readonly contextWindowTokens: number },
+    maximumOutputTokens?: number
+  ): Promise<Row> {
+    return this.#write(() => {
+      const attempt = this.#requireAttempt(attemptId)
+      if (stringField(attempt, 'attempt_kind') !== 'compaction'
+        || stringField(attempt, 'status') !== 'STREAMING'
+        || summaryText.trim().length === 0
+        || (usage !== undefined && maximumOutputTokens !== undefined
+          && usage.outputTokens > maximumOutputTokens)) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Compaction ModelAttempt cannot be completed.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'COMPLETED', output_json = ?,
+          provider_input_tokens = ?, provider_output_tokens = ?, provider_context_window_tokens = ?,
+          ended_at = ?, revision = revision + 1
+        WHERE attempt_id = ?
+      `).run(
+        canonicalJson({ text: summaryText }),
+        usage?.inputTokens ?? null, usage?.outputTokens ?? null, usage?.contextWindowTokens ?? null,
+        timestamp, attemptId
+      )
+      return {
+        value: attemptSummary(this.#requireAttempt(attemptId)),
+        changes: [entity('model_attempt', attemptId, nullableField(attempt, 'operation_id'), `/api/v1/model-attempts/${attemptId}`, numberField(attempt, 'revision') + 1, 'updated')]
+      }
+    })
+  }
+
+  async failCompactionAttempt(attemptId: string, errorCode: string): Promise<void> {
+    await this.#write(() => {
+      const attempt = this.#requireAttempt(attemptId)
+      if (!['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))) {
+        return { value: undefined, changes: [] }
+      }
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1
+        WHERE attempt_id = ?
+      `).run(now(), errorCode, attemptId)
+      return {
+        value: undefined,
+        changes: [entity('model_attempt', attemptId, nullableField(attempt, 'operation_id'), `/api/v1/model-attempts/${attemptId}`, numberField(attempt, 'revision') + 1, 'updated')]
+      }
+    })
+  }
+
+  async failOperationModelAttempt(
+    attemptId: string,
+    errorCode: string,
+    disposition: 'retry' | 'final'
+  ): Promise<Row> {
+    return this.#write(() => {
+      const attempt = this.#requireAttempt(attemptId)
+      const attemptKind = stringField(attempt, 'attempt_kind')
+      const operationId = nullableField(attempt, 'operation_id')
+      const priorFailure = parseOptionalJsonRecord(nullableField(attempt, 'output_json'))
+      const finalizingRetryFailure = disposition === 'final'
+        && stringField(attempt, 'status') === 'FAILED'
+        && priorFailure?.failure_disposition === 'retry'
+      if (!['compaction', 'auto_review'].includes(attemptKind)
+        || operationId === null
+        || (!['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))
+          && !finalizingRetryFailure)
+        || (disposition === 'retry' && attempt.content_started_at !== null)) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The operation ModelAttempt cannot be failed.', 409)
+      }
+      const latestAttemptId = this.database.prepare(`
+        SELECT attempt_id FROM model_attempts
+        WHERE attempt_kind = ? AND operation_id = ?
+        ORDER BY attempt_ordinal DESC, attempt_id DESC LIMIT 1
+      `).pluck().get(attemptKind, operationId) as string | undefined
+      if (latestAttemptId !== attemptId) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The operation ModelAttempt is no longer current.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'FAILED', output_json = ?, ended_at = ?,
+          error_code = ?, revision = revision + 1 WHERE attempt_id = ?
+      `).run(canonicalJson({ failure_disposition: disposition }), timestamp, errorCode, attemptId)
+      const changes: ChangedEntityRef[] = [entity(
+        'model_attempt', attemptId,
+        attemptKind === 'auto_review' ? nullableField(attempt, 'subject_call_id') : operationId,
+        `/api/v1/model-attempts/${attemptId}`, numberField(attempt, 'revision') + 1, 'updated'
+      )]
+      if (disposition === 'final' && attemptKind === 'auto_review') {
+        const callId = stringField(attempt, 'subject_call_id')
+        const call = this.#requireCall(callId)
+        if (stringField(call, 'state') !== 'WAITING_REVIEW') {
+          throw lensError('CALL_STATE_CONFLICT', 'The Auto Review Call is no longer waiting.', 409)
+        }
+        this.database.prepare(`
+          UPDATE calls SET state = 'WAITING_USER', review_decision = 'escalate',
+            review_reason = 'Auto Review failed.', review_error_code = 'AUTO_REVIEW_FAILED',
+            revision = revision + 1 WHERE call_id = ?
+        `).run(callId)
+        changes.push(entity(
+          'call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`,
+          numberField(call, 'revision') + 1, 'updated'
+        ))
+      } else if (disposition === 'final' && attemptKind === 'compaction') {
+        const purpose = stringField(attempt, 'operation_purpose')
+        if (purpose === 'automatic') {
+          const runId = stringField(attempt, 'operation_run_id')
+          const run = this.#requireRun(runId)
+          if (stringField(run, 'status') !== 'READY') {
+            throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Automatic Compaction Run is no longer ready.', 409)
+          }
+          this.database.prepare(`
+            UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+              revision = revision + 1 WHERE run_id = ?
+          `).run(timestamp, runId)
+          const session = this.#requireSession(stringField(run, 'session_id'))
+          changes.push(entity(
+            'run', runId, stringField(run, 'session_id'),
+            `/api/v1/agents/${stringField(session, 'agent_id')}/runs`,
+            numberField(run, 'revision') + 1, 'updated'
+          ))
+        } else if (purpose === 'reactive') {
+          const stepId = stringField(attempt, 'operation_step_id')
+          const step = this.#requireStep(stepId)
+          const run = this.#requireRun(stringField(step, 'run_id'))
+          if (stringField(step, 'status') !== 'MODEL_STREAMING') {
+            throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Reactive Compaction Step is no longer active.', 409)
+          }
+          this.database.prepare(`
+            UPDATE steps SET status = 'FAILED', stream_closed = 1, stream_closed_at = ?,
+              ended_at = ?, error_code = 'COMPACTION_FAILED', revision = revision + 1
+            WHERE step_id = ?
+          `).run(timestamp, timestamp, stepId)
+          this.database.prepare(`
+            UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+              revision = revision + 1 WHERE run_id = ?
+          `).run(timestamp, stringField(run, 'run_id'))
+          this.#ensurePendingRun(stringField(run, 'session_id'), timestamp)
+          changes.push(
+            entity(
+              'step', stepId, stringField(run, 'run_id'),
+              `/api/v1/runs/${stringField(run, 'run_id')}/steps`,
+              numberField(step, 'revision') + 1, 'updated'
+            ),
+            entity(
+              'run', stringField(run, 'run_id'), stringField(run, 'session_id'),
+              `/api/v1/agents/${stringField(this.#requireSession(stringField(run, 'session_id')), 'agent_id')}/runs`,
+              numberField(run, 'revision') + 1, 'updated'
+            )
+          )
+        }
+      }
+      return {
+        value: attemptSummary(this.#requireAttempt(attemptId)),
+        changes,
+        ...(attemptKind === 'auto_review' ? { collectionKeys: ['calls'] } : {})
+      }
+    })
+  }
+
+  async failAutomaticCompaction(runId: string, attemptId?: string): Promise<void> {
+    await this.#write(() => {
+      const run = this.#requireRun(runId)
+      if (stringField(run, 'status') !== 'READY') return { value: undefined, changes: [] }
+      const timestamp = now()
+      const changes: ChangedEntityRef[] = []
+      if (attemptId !== undefined) {
+        const attempt = this.#requireAttempt(attemptId)
+        if (nullableField(attempt, 'operation_run_id') !== runId
+          || nullableField(attempt, 'operation_purpose') !== 'automatic') {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Automatic Compaction Attempt is invalid.', 409)
+        }
+        if (['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))) {
+          this.database.prepare(`
+            UPDATE model_attempts SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+              revision = revision + 1 WHERE attempt_id = ?
+          `).run(timestamp, attemptId)
+          changes.push(entity(
+            'model_attempt', attemptId, runId, `/api/v1/model-attempts/${attemptId}`,
+            numberField(attempt, 'revision') + 1, 'updated'
+          ))
+        }
+      }
+      this.database.prepare(`
+        UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED', revision = revision + 1
+        WHERE run_id = ?
+      `).run(timestamp, runId)
+      const session = this.#requireSession(stringField(run, 'session_id'))
+      changes.push(entity(
+        'run', runId, stringField(run, 'session_id'),
+        `/api/v1/agents/${stringField(session, 'agent_id')}/runs`, numberField(run, 'revision') + 1, 'updated'
+      ))
+      return { value: undefined, changes }
+    })
+  }
+
+  async commitManualCompaction(input: {
+    readonly agentId: string
+    readonly attemptId: string
+    readonly operationId: string
+    readonly pivotTurnGroupId: string
+    readonly sourceContextRevision: number
+    readonly sourceContextHighWater: number
+    readonly purpose?: 'manual' | 'automatic' | 'reactive'
+    readonly runId?: string
+    readonly stepId?: string
+  }): Promise<Row> {
+    return this.#write(() => {
+      const attempt = this.#requireAttempt(input.attemptId)
+      const session = this.#requireSessionByAgent(input.agentId)
+      const sessionId = stringField(session, 'session_id')
+      const purpose = input.purpose ?? 'manual'
+      if (stringField(attempt, 'attempt_kind') !== 'compaction'
+        || stringField(attempt, 'status') !== 'COMPLETED'
+        || nullableField(attempt, 'operation_id') !== input.operationId
+        || nullableField(attempt, 'operation_purpose') !== purpose
+        || nullableField(attempt, 'operation_run_id') !== (input.runId ?? null)
+        || nullableField(attempt, 'operation_step_id') !== (input.stepId ?? null)
+        || stringField(attempt, 'session_id') !== sessionId) {
+        throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Compaction ModelAttempt is invalid.', 409)
+      }
+      if (numberField(session, 'context_revision') !== input.sourceContextRevision
+        || numberField(session, 'context_ordinal_high_water') !== input.sourceContextHighWater) {
+        throw lensError('REVISION_CONFLICT', 'The Context changed before Compaction commit.', 409)
+      }
+      const pivot = this.#requireCompleteGroup(input.pivotTurnGroupId, sessionId)
+      this.#ensureGroupUnlocked(pivot)
+      const pivotFirstOrdinal = this.database.prepare(`
+        SELECT min(ordinal) FROM context_items WHERE turn_group_id = ?
+      `).pluck().get(input.pivotTurnGroupId) as number
+      const preserved = this.database.prepare(`
+        SELECT * FROM context_items WHERE session_id = ? AND ordinal >= ? AND ordinal <= ? AND visible = 1
+        ORDER BY ordinal, context_item_id
+      `).all(sessionId, pivotFirstOrdinal, input.sourceContextHighWater) as Row[]
+      const output = JSON.parse(stringField(attempt, 'output_json')) as Readonly<Record<string, unknown>>
+      if (typeof output.text !== 'string' || output.text.length === 0) {
+        throw lensError('COMPACTION_FAILED', 'The Compactor returned no summary.', 502)
+      }
+      const timestamp = now()
+      const summaryMessageId = createId('message')
+      const summaryGroupId = createId('turn')
+      let ordinal = input.sourceContextHighWater + 1
+      this.database.prepare(`
+        INSERT INTO messages(
+          message_id, agent_id, role, origin, body_text, structured_json, created_at, updated_at
+        ) VALUES (?, ?, 'system', 'system', ?, ?, ?, ?)
+      `).run(
+        summaryMessageId,
+        input.agentId,
+        output.text,
+        canonicalJson({
+          kind: 'compaction', operation_id: input.operationId,
+          source_context_revision: input.sourceContextRevision,
+          source_context_high_water: input.sourceContextHighWater,
+          pivot_turn_group_id: input.pivotTurnGroupId
+        }),
+        timestamp,
+        timestamp
+      )
+      this.database.prepare(`
+        INSERT INTO context_turn_groups(
+          turn_group_id, session_id, kind, state, created_at, completed_at
+        ) VALUES (?, ?, 'compaction', 'COMPLETE', ?, ?)
+      `).run(summaryGroupId, sessionId, timestamp, timestamp)
+      this.database.prepare(`
+        INSERT INTO context_items(
+          context_item_id, session_id, turn_group_id, turn_group_ordinal, ordinal,
+          kind, message_id, visible, created_at
+        ) VALUES (?, ?, ?, 1, ?, 'compaction', ?, 1, ?)
+      `).run(createId('context'), sessionId, summaryGroupId, ordinal, summaryMessageId, timestamp)
+      const groupMap = new Map<string, string>()
+      const messageMap = new Map<string, string>()
+      const contextItemMap = new Map<string, string>()
+      for (const sourceItem of preserved) {
+        const sourceGroupId = stringField(sourceItem, 'turn_group_id')
+        let targetGroupId = groupMap.get(sourceGroupId)
+        if (targetGroupId === undefined) {
+          const sourceGroup = this.#requireCompleteGroup(sourceGroupId, sessionId)
+          targetGroupId = createId('turn')
+          groupMap.set(sourceGroupId, targetGroupId)
+          this.database.prepare(`
+            INSERT INTO context_turn_groups(
+              turn_group_id, session_id, kind, state, created_at, completed_at
+            ) VALUES (?, ?, ?, 'COMPLETE', ?, ?)
+          `).run(targetGroupId, sessionId, stringField(sourceGroup, 'kind'), timestamp, timestamp)
+        }
+        let messageId = nullableField(sourceItem, 'message_id')
+        if (messageId !== null) {
+          const existing = messageMap.get(messageId)
+          if (existing !== undefined) messageId = existing
+          else {
+            const sourceMessage = this.database.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId) as Row
+            const copiedMessageId = createId('message')
+            messageMap.set(messageId, copiedMessageId)
+            this.database.prepare(`
+              INSERT INTO messages(
+                message_id, agent_id, role, origin, origin_agent_id, body_text,
+                structured_json, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+              copiedMessageId, input.agentId, stringField(sourceMessage, 'role'), stringField(sourceMessage, 'origin'),
+              nullableField(sourceMessage, 'origin_agent_id'), stringField(sourceMessage, 'body_text'),
+              nullableField(sourceMessage, 'structured_json'), timestamp, timestamp
+            )
+            messageId = copiedMessageId
+          }
+        }
+        ordinal += 1
+        const copiedContextItemId = createId('context')
+        contextItemMap.set(stringField(sourceItem, 'context_item_id'), copiedContextItemId)
+        this.database.prepare(`
+          INSERT INTO context_items(
+            context_item_id, session_id, turn_group_id, turn_group_ordinal, ordinal,
+            kind, message_id, result_id, artifact_id, visible, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        `).run(
+          copiedContextItemId, sessionId, targetGroupId, numberField(sourceItem, 'turn_group_ordinal'), ordinal,
+          stringField(sourceItem, 'kind'), messageId, nullableField(sourceItem, 'result_id'),
+          nullableField(sourceItem, 'artifact_id'), timestamp
+        )
+      }
+      for (const [sourceGroupId, targetGroupId] of groupMap) {
+        const overrides = this.database.prepare(`
+          SELECT * FROM context_overrides WHERE turn_group_id = ?
+          ORDER BY created_at, context_override_id
+        `).all(sourceGroupId) as Row[]
+        for (const override of overrides) {
+          const targetKind = stringField(override, 'target_kind')
+          const sourceTargetKey = stringField(override, 'target_key')
+          const targetKey = targetKind === 'turn_group' ? targetGroupId
+            : targetKind === 'context_item' ? contextItemMap.get(sourceTargetKey)
+              : sourceTargetKey
+          if (targetKey === undefined) {
+            throw lensError('CONTEXT_OVERRIDE_CONFLICT', 'A copied Context Override target is missing.', 409)
+          }
+          this.database.prepare(`
+            INSERT INTO context_overrides(
+              context_override_id, turn_group_id, target_kind, target_key, mode,
+              body_text, source_digest, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            createId('override'), targetGroupId, targetKind, targetKey,
+            stringField(override, 'mode'), stringField(override, 'body_text'),
+            stringField(override, 'source_digest'), timestamp, timestamp
+          )
+        }
+      }
+      this.database.prepare(`
+        UPDATE agent_sessions SET context_ordinal_high_water = ?, context_revision = context_revision + 1,
+          updated_at = ? WHERE session_id = ?
+      `).run(ordinal, timestamp, sessionId)
+      if (purpose === 'automatic') {
+        const run = input.runId === undefined ? undefined : this.#requireRun(input.runId)
+        if (run === undefined || stringField(run, 'status') !== 'READY' || stringField(run, 'session_id') !== sessionId) {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Automatic Compaction Run changed.', 409)
+        }
+      } else if (purpose === 'reactive') {
+        const step = input.stepId === undefined ? undefined : this.#requireStep(input.stepId)
+        if (step === undefined || stringField(step, 'status') !== 'MODEL_STREAMING'
+          || numberField(step, 'reactive_compaction_attempted') !== 0) {
+          throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Reactive Compaction Step changed.', 409)
+        }
+        this.database.prepare(`
+          UPDATE steps SET reactive_compaction_attempted = 1, revision = revision + 1 WHERE step_id = ?
+        `).run(input.stepId)
+      }
+      return {
+        value: {
+          changed: true,
+          operation_id: input.operationId,
+          model_attempt: attemptSummary(attempt),
+          context: this.#contextRevisionResponse(sessionId)
+        },
+        changes: [
+          entity('message', summaryMessageId, input.agentId, `/api/v1/messages/${summaryMessageId}`, 0, 'created'),
+          entity('session', sessionId, input.agentId, `/api/v1/agents/${input.agentId}`, null, 'updated')
+        ]
+      }
+    })
+  }
+
+  async setContextVisibility(
+    agentId: string,
+    turnGroupIds: readonly string[],
+    visible: boolean,
+    expectedContextRevision: number
+  ): Promise<Row> {
+    return this.withContextPreparationLock(agentId, () => this.#write(() => {
+      const session = this.#requireSessionByAgent(agentId)
+      if (numberField(session, 'context_revision') !== expectedContextRevision) {
+        throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
+      }
+      const sessionId = stringField(session, 'session_id')
+      for (const groupId of turnGroupIds) {
+        const group = this.#requireCompleteGroup(groupId, sessionId)
+        const compaction = this.database.prepare(`
+          SELECT 1 FROM context_items WHERE turn_group_id = ? AND kind = 'compaction'
+        `).get(groupId)
+        if (!visible && compaction !== undefined) {
+          throw lensError('CONTEXT_GROUP_INVALID', 'A Compaction group must remain visible.', 422)
+        }
+        this.#ensureGroupUnlocked(group)
+        this.database.prepare(`
+          UPDATE context_items SET visible = ?, revision = revision + 1 WHERE turn_group_id = ?
+        `).run(visible ? 1 : 0, groupId)
+      }
+      const timestamp = now()
+      this.#incrementContextRevision(sessionId, timestamp)
+      return {
+        value: this.#contextRevisionResponse(sessionId),
+        changes: turnGroupIds.map((groupId) => entity('context_item', groupId, agentId, `/api/v1/agents/${agentId}/context`, null, 'updated'))
+      }
+    }))
+  }
+
+  async reorderContext(
+    agentId: string,
+    orderedTurnGroupIds: readonly string[],
+    expectedContextRevision: number
+  ): Promise<Row> {
+    return this.withContextPreparationLock(agentId, () => this.#write(() => {
+      const session = this.#requireSessionByAgent(agentId)
+      if (numberField(session, 'context_revision') !== expectedContextRevision) {
+        throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
+      }
+      const sessionId = stringField(session, 'session_id')
+      const boundary = this.#compactionBoundary(sessionId)
+      const groups = this.database.prepare(`
+        SELECT DISTINCT turn_group_id FROM context_items
+        WHERE session_id = ? AND ordinal > ? ORDER BY ordinal
+      `).pluck().all(sessionId, boundary) as string[]
+      if (new Set(orderedTurnGroupIds).size !== orderedTurnGroupIds.length
+        || groups.length !== orderedTurnGroupIds.length
+        || groups.some((id) => !orderedTurnGroupIds.includes(id))) {
+        throw lensError('CONTEXT_ORDER_INVALID', 'The complete unlocked TurnGroup order is required.', 422)
+      }
+      for (const groupId of orderedTurnGroupIds) this.#requireCompleteGroup(groupId, sessionId)
+      const offset = numberField(session, 'context_ordinal_high_water') + 1_000_000
+      this.database.prepare(`UPDATE context_items SET ordinal = ordinal + ? WHERE session_id = ? AND ordinal > ?`).run(offset, sessionId, boundary)
+      let ordinal = boundary
+      for (const groupId of orderedTurnGroupIds) {
+        const items = this.database.prepare(`
+          SELECT context_item_id FROM context_items WHERE turn_group_id = ? ORDER BY turn_group_ordinal
+        `).pluck().all(groupId) as string[]
+        for (const itemId of items) {
+          ordinal += 1
+          this.database.prepare(`UPDATE context_items SET ordinal = ?, revision = revision + 1 WHERE context_item_id = ?`).run(ordinal, itemId)
+        }
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE agent_sessions SET context_ordinal_high_water = ?, context_revision = context_revision + 1,
+          updated_at = ? WHERE session_id = ?
+      `).run(ordinal, timestamp, sessionId)
+      return {
+        value: this.#contextRevisionResponse(sessionId),
+        changes: orderedTurnGroupIds.map((id) => entity('context_item', id, agentId, `/api/v1/agents/${agentId}/context`, null, 'updated'))
+      }
+    }))
+  }
+
+  async resetProjection(
+    agentId: string,
+    expectedContextRevision: number,
+    stages?: readonly string[]
+  ): Promise<Row> {
+    return this.withContextPreparationLock(agentId, () => this.#write(() => {
+      const session = this.#requireSessionByAgent(agentId)
+      if (numberField(session, 'context_revision') !== expectedContextRevision) {
+        throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
+      }
+      const sessionId = stringField(session, 'session_id')
+      if (stages === undefined) {
+        this.database.prepare(`
+          DELETE FROM projection_decisions WHERE anchor_context_item_id IN (
+            SELECT context_item_id FROM context_items WHERE session_id = ?
+          )
+        `).run(sessionId)
+      } else {
+        const placeholders = stages.map(() => '?').join(',')
+        this.database.prepare(`
+          DELETE FROM projection_decisions WHERE anchor_context_item_id IN (
+            SELECT context_item_id FROM context_items WHERE session_id = ?
+          ) AND stage IN (${placeholders})
+        `).run(sessionId, ...stages)
+      }
+      this.#incrementContextRevision(sessionId, now())
+      return {
+        value: this.#contextRevisionResponse(sessionId),
+        changes: [entity('session', sessionId, agentId, `/api/v1/agents/${agentId}`, null, 'updated')]
+      }
+    }))
+  }
+
+  async cacheProjectionDecisions(
+    agentId: string,
+    decisions: readonly ProjectionDecision[]
+  ): Promise<{ readonly cached: number; readonly rejected: readonly string[] }> {
+    return this.#writeMutex.runExclusive(() => {
+      const session = this.#requireSessionByAgent(agentId)
+      const sessionId = stringField(session, 'session_id')
+      const timestamp = now()
+      const transaction = this.database.transaction(() => {
+        let cached = 0
+        const rejected: string[] = []
+        for (const decision of decisions) {
+          const anchor = decision.anchor_context_item_id
+          const belongs = this.database.prepare(`
+            SELECT 1 FROM context_items WHERE context_item_id = ? AND session_id = ?
+          `).get(anchor, sessionId)
+          if (belongs === undefined) {
+            rejected.push(decision.decision_key)
+            continue
+          }
+          this.database.prepare(`
+            INSERT INTO projection_decisions(
+              anchor_context_item_id, stage, decision_key, source_set_digest,
+              override_set_digest, tokenizer_id, stage_version, config_digest,
+              decision_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(anchor_context_item_id, stage, decision_key) DO UPDATE SET
+              source_set_digest = excluded.source_set_digest,
+              override_set_digest = excluded.override_set_digest,
+              tokenizer_id = excluded.tokenizer_id,
+              stage_version = excluded.stage_version,
+              config_digest = excluded.config_digest,
+              decision_json = excluded.decision_json,
+              created_at = excluded.created_at
+          `).run(
+            anchor,
+            decision.stage,
+            decision.decision_key,
+            decision.source_set_digest,
+            decision.override_set_digest,
+            decision.tokenizer_id,
+            decision.stage_version,
+            decision.config_digest,
+            canonicalJson(decision.decision_json),
+            timestamp
+          )
+          cached += 1
+        }
+        return { cached, rejected }
+      })
+      return transaction()
+    })
+  }
+
+  projectionDecisionsForAgent(agentId: string): Page<Row> {
+    const session = this.#requireSessionByAgent(agentId)
+    const sessionId = stringField(session, 'session_id')
+    const rows = this.database.prepare(`
+      SELECT d.* FROM projection_decisions d
+      JOIN context_items i ON i.context_item_id = d.anchor_context_item_id
+      WHERE i.session_id = ? ORDER BY d.created_at, d.anchor_context_item_id, d.stage, d.decision_key
+    `).all(sessionId) as Row[]
+    return {
+      items: rows.map((row) => ({
+        anchor_context_item_id: stringField(row, 'anchor_context_item_id'),
+        stage: stringField(row, 'stage'),
+        decision_key: stringField(row, 'decision_key'),
+        source_set_digest: stringField(row, 'source_set_digest'),
+        override_set_digest: nullableField(row, 'override_set_digest'),
+        tokenizer_id: stringField(row, 'tokenizer_id'),
+        stage_version: stringField(row, 'stage_version'),
+        config_digest: stringField(row, 'config_digest'),
+        decision_json: parseJsonValue(stringField(row, 'decision_json')),
+        created_at: stringField(row, 'created_at')
+      })),
+      next_cursor: null,
+      collection_revision: String(numberField(session, 'context_revision'))
+    }
+  }
+
+  async refreshCapabilities(
+    agentId: string,
+    expectedRevision: number,
+    definitions: readonly DefinitionSnapshot[]
+  ): Promise<Row> {
+    return this.#write(() => {
+      const agent = this.#requireAgent(agentId)
+      this.#expectRevision(agent, expectedRevision)
+      const session = this.#requireSessionByAgent(agentId)
+      if (this.#liveRun(stringField(session, 'session_id')) !== undefined) {
+        throw lensError('AGENT_BUSY', 'Capabilities can only be refreshed while the Agent is idle.', 409)
+      }
+      this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
+      const timestamp = now()
+      this.database.prepare('DELETE FROM agent_loaded_capabilities WHERE agent_id = ?').run(agentId)
+      this.database.prepare('DELETE FROM agent_assigned_capabilities WHERE agent_id = ?').run(agentId)
+      this.#replaceAssignments(agentId, definitions, timestamp, 'user_refresh')
+      this.database.prepare(
+        'UPDATE agents SET revision = revision + 1, updated_at = ? WHERE agent_id = ?'
+      ).run(timestamp, agentId)
+      return {
+        value: this.#capabilityState(agentId),
+        changes: [entity('agent', agentId, stringField(agent, 'task_id'), `/api/v1/agents/${agentId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: [`agent:${agentId}:capabilities`]
+      }
+    })
+  }
+
+  async setLoadedCapabilities(
+    agentId: string,
+    expectedRevision: number,
+    capabilityIds: readonly string[],
+    load: boolean
+  ): Promise<Row> {
+    return this.#write(() => {
+      const agent = this.#requireAgent(agentId)
+      this.#expectRevision(agent, expectedRevision)
+      this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
+      const timestamp = now()
+      for (const capabilityId of capabilityIds) {
+        const assigned = this.database.prepare(`
+          SELECT * FROM agent_assigned_capabilities WHERE agent_id = ? AND capability_id = ?
+        `).get(agentId, capabilityId) as Row | undefined
+        if (assigned === undefined) {
+          throw lensError('CAPABILITY_NOT_ASSIGNED', 'A Capability is not assigned to this Agent.', 422)
+        }
+        if (load) {
+          this.database.prepare(`
+            INSERT INTO agent_loaded_capabilities(
+              agent_id, capability_id, definition_digest, loaded_by, loaded_at
+            ) VALUES (?, ?, ?, 'user', ?)
+            ON CONFLICT(agent_id, capability_id) DO NOTHING
+          `).run(agentId, capabilityId, stringField(assigned, 'definition_digest'), timestamp)
+        } else {
+          if (stringField(assigned, 'load_mode') === 'eager') {
+            throw lensError('CALL_STATE_CONFLICT', 'An eager Capability cannot be unloaded.', 409)
+          }
+          this.database.prepare(`
+            DELETE FROM agent_loaded_capabilities WHERE agent_id = ? AND capability_id = ?
+          `).run(agentId, capabilityId)
+        }
+      }
+      this.database.prepare(
+        'UPDATE agents SET revision = revision + 1, updated_at = ? WHERE agent_id = ?'
+      ).run(timestamp, agentId)
+      return {
+        value: this.#capabilityState(agentId),
+        changes: [entity('agent', agentId, stringField(agent, 'task_id'), `/api/v1/agents/${agentId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: [`agent:${agentId}:capabilities`]
+      }
+    })
+  }
+
+  async loadCapabilitiesFromSearch(
+    agentId: string,
+    capabilityIds: readonly string[],
+    allowedCapabilityIds: readonly string[]
+  ): Promise<readonly string[]> {
+    return this.#write(() => {
+      this.#requireAgent(agentId)
+      if (capabilityIds.some((id) => !allowedCapabilityIds.includes(id))) {
+        throw lensError('CALL_ARGUMENTS_INVALID', 'A requested Capability was not returned by this search.', 422)
+      }
+      const timestamp = now()
+      const loaded: string[] = []
+      for (const capabilityId of capabilityIds) {
+        const assigned = this.database.prepare(`
+          SELECT * FROM agent_assigned_capabilities WHERE agent_id = ? AND capability_id = ?
+        `).get(agentId, capabilityId) as Row | undefined
+        if (assigned === undefined) {
+          throw lensError('CAPABILITY_NOT_ASSIGNED', 'A Capability is not assigned to this Agent.', 422)
+        }
+        this.database.prepare(`
+          INSERT INTO agent_loaded_capabilities(
+            agent_id, capability_id, definition_digest, loaded_by, loaded_at
+          ) VALUES (?, ?, ?, 'capability_search', ?)
+          ON CONFLICT(agent_id, capability_id) DO NOTHING
+        `).run(agentId, capabilityId, stringField(assigned, 'definition_digest'), timestamp)
+        loaded.push(capabilityId)
+      }
+      if (loaded.length > 0) {
+        this.database.prepare(`
+          UPDATE agents SET revision = revision + 1, updated_at = ? WHERE agent_id = ?
+        `).run(timestamp, agentId)
+      }
+      return {
+        value: loaded,
+        changes: loaded.length === 0
+          ? []
+          : [entity('agent', agentId, stringField(this.#requireAgent(agentId), 'task_id'), `/api/v1/agents/${agentId}`, null, 'updated')],
+        collectionKeys: [`agent:${agentId}:capabilities`]
+      }
+    }, true)
+  }
+
+  taskPage(archive: 'active' | 'archived' | 'all' = 'active'): Page<Row> {
+    const where = archive === 'active' ? 'WHERE archived_at IS NULL'
+      : archive === 'archived' ? 'WHERE archived_at IS NOT NULL' : ''
+    const items = this.database.prepare(`
+      SELECT * FROM tasks ${where} ORDER BY created_at, task_id
+    `).all().map((row) => taskSummary(row as Row))
+    return { items, next_cursor: null, collection_revision: this.#collectionRevision('tasks') }
+  }
+
+  taskDetail(taskId: string): Row {
+    const task = this.#taskSummary(taskId)
+    const counts = this.database.prepare(`
+      SELECT count(*) AS total_agent_count,
+        sum(CASE WHEN parent_agent_id IS NULL THEN 1 ELSE 0 END) AS root_agent_count
+      FROM agents WHERE task_id = ?
+    `).get(taskId) as Row
+    const active = this.database.prepare(`
+      SELECT count(*) FROM runs r JOIN agent_sessions s ON s.session_id = r.session_id
+      JOIN agents a ON a.agent_id = s.agent_id
+      WHERE a.task_id = ? AND r.status IN ('READY','RUNNING','WAITING')
+    `).pluck().get(taskId) as number
+    return {
+      task,
+      root_agent_count: Number(counts.root_agent_count ?? 0),
+      total_agent_count: numberField(counts, 'total_agent_count'),
+      active_run_count: active
+    }
+  }
+
+  taskAgents(taskId: string, parentAgentId?: string): Page<Row> {
+    this.#requireTask(taskId)
+    const rows = parentAgentId === undefined
+      ? this.database.prepare('SELECT * FROM agents WHERE task_id = ? ORDER BY created_seq, agent_id').all(taskId)
+      : this.database.prepare(`
+          SELECT * FROM agents WHERE task_id = ? AND parent_agent_id = ? ORDER BY created_seq, agent_id
+        `).all(taskId, parentAgentId)
+    return {
+      items: rows.map((row) => this.#agentSummary(stringField(row as Row, 'agent_id'))),
+      next_cursor: null,
+      collection_revision: this.#collectionRevision(`task:${taskId}:agents`)
+    }
+  }
+
+  agentDetail(agentId: string): Row {
+    const agent = this.#agentSummary(agentId)
+    const session = this.#requireSessionByAgent(agentId)
+    const sessionId = stringField(session, 'session_id')
+    const run = this.#liveRun(sessionId)
+    return {
+      agent,
+      session: sessionSummary(session),
+      active_run: run === undefined ? null : runSummary(run)
+    }
+  }
+
+  messageDocument(messageId: string): Row {
+    const row = this.database.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId) as Row | undefined
+    if (row === undefined) throw lensError('MESSAGE_NOT_FOUND', 'Message not found.', 404)
+    return messageDocument(row)
+  }
+
+  taskAgentCursorKey(agentId: string): readonly [number, string] {
+    const row = this.database.prepare('SELECT created_seq FROM agents WHERE agent_id = ?').get(agentId) as Row | undefined
+    if (row === undefined) throw lensError('AGENT_NOT_FOUND', 'Agent not found.', 404)
+    return [numberField(row, 'created_seq'), agentId]
+  }
+
+  modelAttemptCursorKey(attemptId: string): readonly [string, string] {
+    const row = this.database.prepare('SELECT created_at FROM model_attempts WHERE attempt_id = ?').get(attemptId) as Row | undefined
+    if (row === undefined) throw lensError('MODEL_ATTEMPT_NOT_FOUND', 'ModelAttempt not found.', 404)
+    return [stringField(row, 'created_at'), attemptId]
+  }
+
+  callCursorKey(callId: string): readonly [string, string] {
+    const row = this.database.prepare('SELECT created_at FROM calls WHERE call_id = ?').get(callId) as Row | undefined
+    if (row === undefined) throw lensError('CALL_NOT_FOUND', 'Call not found.', 404)
+    return [stringField(row, 'created_at'), callId]
+  }
+
+  pendingMessage(pendingMessageId: string): Row {
+    const row = this.database.prepare(`
+      SELECT * FROM pending_messages WHERE pending_message_id = ?
+    `).get(pendingMessageId) as Row | undefined
+    if (row === undefined) throw lensError('PENDING_MESSAGE_NOT_FOUND', 'Pending Message not found.', 404)
+    return pendingSummary(row)
+  }
+
+  contextPage(agentId: string, direction: 'forward' | 'backward' = 'backward'): Page<Row> {
+    const session = this.#requireSessionByAgent(agentId)
+    const order = direction === 'forward' ? 'ASC' : 'DESC'
+    const rows = this.database.prepare(`
+      SELECT * FROM context_items WHERE session_id = ? ORDER BY ordinal ${order}, context_item_id ${order}
+    `).all(stringField(session, 'session_id')) as Row[]
+    return {
+      items: rows.map(contextItemSummary),
+      next_cursor: null,
+      collection_revision: String(numberField(session, 'context_revision'))
+    }
+  }
+
+  agentCapabilities(agentId: string, view: 'assigned' | 'loaded' | 'catalog'): Page<Row> {
+    const agent = this.#requireAgent(agentId)
+    const rows = view === 'loaded'
+      ? this.database.prepare(`
+          SELECT * FROM agent_loaded_capabilities WHERE agent_id = ? ORDER BY capability_id
+        `).all(agentId) as Row[]
+      : this.database.prepare(`
+          SELECT * FROM agent_assigned_capabilities WHERE agent_id = ? ORDER BY capability_id
+        `).all(agentId) as Row[]
+    const items = view === 'catalog'
+      ? rows.map((row) => JSON.parse(stringField(row, 'catalog_entry_json')) as Row)
+      : view === 'loaded'
+        ? rows.map(loadedCapabilitySummary)
+        : rows.map(assignedCapabilitySummary)
+    return {
+      items,
+      next_cursor: null,
+      collection_revision: digestJson({ agent: agentId, revision: numberField(agent, 'revision'), view })
+    }
+  }
+
+  runsPage(agentId: string): Page<Row> {
+    const session = this.#requireSessionByAgent(agentId)
+    const rows = this.database.prepare(`
+      SELECT * FROM runs WHERE session_id = ? ORDER BY created_at, run_id
+    `).all(stringField(session, 'session_id')) as Row[]
+    return { items: rows.map(runSummary), next_cursor: null, collection_revision: this.#collectionRevision(`agent:${agentId}:runs`) }
+  }
+
+  stepsPage(runId: string): Page<Row> {
+    this.#requireRun(runId)
+    const rows = this.database.prepare(`SELECT * FROM steps WHERE run_id = ? ORDER BY step_ordinal, step_id`).all(runId) as Row[]
+    return { items: rows.map(stepHistorySummary), next_cursor: null, collection_revision: this.#collectionRevision(`run:${runId}:steps`) }
+  }
+
+  stepAttempts(stepId: string): Page<Row> {
+    this.#requireStep(stepId)
+    const rows = this.database.prepare(`
+      SELECT * FROM model_attempts WHERE step_id = ? ORDER BY attempt_ordinal, attempt_id
+    `).all(stepId) as Row[]
+    return { items: rows.map(attemptSummary), next_cursor: null, collection_revision: this.#collectionRevision(`step:${stepId}:attempts`) }
+  }
+
+  stepPartitions(stepId: string): Page<Row> {
+    this.#requireStep(stepId)
+    const rows = this.database.prepare(`
+      SELECT * FROM call_partitions WHERE step_id = ? ORDER BY partition_ordinal, partition_id
+    `).all(stepId) as Row[]
+    return { items: rows.map(partitionSummary), next_cursor: null, collection_revision: this.#collectionRevision(`step:${stepId}:partitions`) }
+  }
+
+  stepCalls(stepId: string): Page<Row> {
+    this.#requireStep(stepId)
+    const rows = this.database.prepare(`
+      SELECT c.*, p.partition_ordinal, p.kind AS partition_kind FROM calls c
+      JOIN call_partitions p ON p.partition_id = c.partition_id
+      WHERE c.step_id = ? ORDER BY c.call_ordinal, c.call_id
+    `).all(stepId) as Row[]
+    return { items: rows.map(callSummary), next_cursor: null, collection_revision: this.#collectionRevision(`step:${stepId}:calls`) }
+  }
+
+  snapshot(maxEntities: number): Row {
+    const transaction = this.database.transaction(() => {
+      const tasks = this.database.prepare('SELECT * FROM tasks WHERE archived_at IS NULL ORDER BY created_at, task_id').all() as Row[]
+      const agents = this.database.prepare(`
+        SELECT a.* FROM agents a JOIN tasks t ON t.task_id = a.task_id
+        WHERE t.archived_at IS NULL ORDER BY a.task_id, a.created_seq
+      `).all() as Row[]
+      const sessions = this.database.prepare(`
+        SELECT s.* FROM agent_sessions s JOIN agents a ON a.agent_id = s.agent_id
+        JOIN tasks t ON t.task_id = a.task_id WHERE t.archived_at IS NULL
+      `).all() as Row[]
+      const pending = this.database.prepare(`
+        SELECT p.* FROM pending_messages p JOIN agent_sessions s ON s.session_id = p.session_id
+        JOIN agents a ON a.agent_id = s.agent_id JOIN tasks t ON t.task_id = a.task_id
+        WHERE t.archived_at IS NULL ORDER BY p.session_id, p.pending_seq
+      `).all() as Row[]
+      const runs = this.database.prepare(`
+        SELECT r.* FROM runs r JOIN agent_sessions s ON s.session_id = r.session_id
+        JOIN agents a ON a.agent_id = s.agent_id JOIN tasks t ON t.task_id = a.task_id
+        WHERE t.archived_at IS NULL AND r.status IN ('READY','RUNNING','WAITING')
+      `).all() as Row[]
+      const steps = this.database.prepare(`
+        SELECT st.* FROM steps st JOIN runs r ON r.run_id = st.run_id
+        WHERE r.status IN ('READY','RUNNING','WAITING')
+          AND st.status IN ('MODEL_STREAMING','WAITING_CALLS')
+      `).all() as Row[]
+      const attempts = this.database.prepare(`
+        SELECT m.* FROM model_attempts m JOIN agent_sessions s ON s.session_id = m.session_id
+        JOIN agents a ON a.agent_id = s.agent_id JOIN tasks t ON t.task_id = a.task_id
+        WHERE t.archived_at IS NULL AND m.status IN ('PREPARED','STREAMING')
+      `).all() as Row[]
+      const partitions = this.database.prepare(`
+        SELECT p.* FROM call_partitions p JOIN steps st ON st.step_id = p.step_id
+        WHERE st.status IN ('MODEL_STREAMING','WAITING_CALLS') AND p.completed_at IS NULL
+      `).all() as Row[]
+      const calls = this.database.prepare(`
+        SELECT * FROM calls WHERE state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+      `).all() as Row[]
+      const assignments = this.database.prepare('SELECT * FROM agent_assigned_capabilities ORDER BY agent_id, capability_id').all() as Row[]
+      const loaded = this.database.prepare('SELECT * FROM agent_loaded_capabilities ORDER BY agent_id, capability_id').all() as Row[]
+      const count = [tasks, agents, sessions, pending, runs, steps, attempts, partitions, calls, assignments, loaded]
+        .reduce((total, rows) => total + rows.length, 0)
+      if (count > maxEntities) {
+        throw lensError('SNAPSHOT_TOO_LARGE', 'The Runtime Snapshot is too large.', 413, {
+          details: { entity_count: count, max_entities: maxEntities }
+        })
+      }
+      return {
+        state_revision: String(this.#stateRevision()),
+        tasks: tasks.map(taskSummary),
+        agents: agents.map((row) => this.#agentSummary(stringField(row, 'agent_id'))),
+        agent_sessions: sessions.map(sessionSummary),
+        pending_messages: pending.map(pendingSummary),
+        runs: runs.map(runSummary),
+        steps: steps.map(stepSummary),
+        model_attempts: attempts.map(attemptSummary),
+        partitions: partitions.map(partitionSummary),
+        calls: calls.map(callSummary),
+        attention: calls
+          .filter((call) => stringField(call, 'state') === 'WAITING_USER')
+          .map((call) => ({ code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: stringField(call, 'call_id') })),
+        capability_assignments: assignments.map(assignedCapabilitySummary),
+        loaded_capabilities: loaded.map(loadedCapabilitySummary)
+      }
+    })
+    return transaction()
+  }
+
+  async recoverRuntime(): Promise<{ readonly interruptedAttempts: number; readonly interruptedCalls: number }> {
+    return this.#write(() => {
+      const timestamp = now()
+      const executing = this.database.prepare("SELECT * FROM calls WHERE state = 'EXECUTING'").all() as Row[]
+      const pendingCalls = this.database.prepare(`
+        SELECT * FROM calls WHERE state IN ('WAITING_REVIEW','WAITING_USER','QUEUED')
+          AND step_id IN (SELECT step_id FROM steps WHERE status IN ('MODEL_STREAMING','WAITING_CALLS'))
+      `).all() as Row[]
+      const activeSteps = this.database.prepare(`
+        SELECT * FROM steps WHERE status IN ('MODEL_STREAMING','WAITING_CALLS')
+      `).all() as Row[]
+      const activeRuns = this.database.prepare(`
+        SELECT * FROM runs WHERE status IN ('RUNNING','WAITING')
+      `).all() as Row[]
+      for (const call of executing) this.#completeCancelledCall(call, timestamp, 'interrupted', 'OUTCOME_UNKNOWN', true)
+      const attempts = this.database.prepare(`
+        SELECT * FROM model_attempts WHERE status IN ('PREPARED','STREAMING')
+      `).all() as Row[]
+      const automaticRunIds = [...new Set(attempts
+        .filter((attempt) => stringField(attempt, 'attempt_kind') === 'compaction'
+          && nullableField(attempt, 'operation_purpose') === 'automatic')
+        .map((attempt) => stringField(attempt, 'operation_run_id')))]
+      this.database.prepare(`
+        UPDATE model_attempts SET status = 'INTERRUPTED', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
+        WHERE status IN ('PREPARED','STREAMING')
+      `).run(timestamp)
+      this.database.prepare(`
+        UPDATE calls SET state = 'COMPLETED', outcome = 'cancelled', error_code = 'RECOVERY_INCOMPLETE',
+          completed_at = ?, revision = revision + 1
+        WHERE state IN ('WAITING_REVIEW','WAITING_USER','QUEUED')
+          AND step_id IN (SELECT step_id FROM steps WHERE status IN ('MODEL_STREAMING','WAITING_CALLS'))
+      `).run(timestamp)
+      const unfinished = this.database.prepare(`
+        SELECT * FROM calls WHERE state = 'COMPLETED' AND outcome = 'cancelled' AND completed_at = ?
+      `).all(timestamp) as Row[]
+      for (const call of unfinished) {
+        if (this.database.prepare('SELECT 1 FROM results WHERE call_id = ?').get(stringField(call, 'call_id')) === undefined) {
+          this.#insertResult(call, timestamp, null, null, false)
+        }
+      }
+      const agentAttempts = attempts.filter((attempt) => stringField(attempt, 'attempt_kind') === 'agent')
+      for (const attempt of agentAttempts) {
+        const stepId = nullableField(attempt, 'step_id')
+        if (stepId === null) continue
+        const step = this.#requireStep(stepId)
+        const run = this.#requireRun(stringField(step, 'run_id'))
+        const session = this.#requireSession(stringField(run, 'session_id'))
+        this.#appendAttemptLedger(attempt, step, session, timestamp, 'interrupted', null)
+      }
+      this.database.prepare(`
+        UPDATE context_turn_groups SET state = 'ABORTED', completed_at = ?, revision = revision + 1
+        WHERE state = 'OPEN'
+      `).run(timestamp)
+      this.database.prepare(`
+        UPDATE steps SET status = 'INTERRUPTED', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
+        WHERE status IN ('MODEL_STREAMING','WAITING_CALLS')
+      `).run(timestamp)
+      this.database.prepare(`
+        UPDATE runs SET status = 'INTERRUPTED', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
+        WHERE status IN ('RUNNING','WAITING')
+      `).run(timestamp)
+      const automaticRuns: Row[] = []
+      for (const runId of automaticRunIds) {
+        const run = this.#requireRun(runId)
+        if (stringField(run, 'status') !== 'READY') continue
+        automaticRuns.push(run)
+        this.database.prepare(`
+          UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+            revision = revision + 1 WHERE run_id = ?
+        `).run(timestamp, runId)
+      }
+      const readySessions = this.database.prepare(`
+        SELECT DISTINCT session_id FROM pending_messages
+      `).pluck().all() as string[]
+      for (const sessionId of readySessions) {
+        const latest = this.database.prepare(`
+          SELECT status, error_code FROM runs WHERE session_id = ?
+          ORDER BY created_at DESC, rowid DESC LIMIT 1
+        `).get(sessionId) as Row | undefined
+        if (latest !== undefined
+          && stringField(latest, 'status') === 'FAILED'
+          && nullableField(latest, 'error_code') === 'COMPACTION_FAILED') continue
+        this.#ensurePendingRun(sessionId, timestamp)
+      }
+      const changes: ChangedEntityRef[] = [
+        ...attempts.map((attempt) => entity(
+          'model_attempt', stringField(attempt, 'attempt_id'),
+          nullableField(attempt, 'step_id') ?? nullableField(attempt, 'operation_id'),
+          `/api/v1/model-attempts/${stringField(attempt, 'attempt_id')}`,
+          numberField(attempt, 'revision') + 1, 'updated'
+        )),
+        ...[...executing, ...pendingCalls].map((call) => entity(
+          'call', stringField(call, 'call_id'), nullableField(call, 'step_id'),
+          `/api/v1/calls/${stringField(call, 'call_id')}`,
+          numberField(call, 'revision') + 1, 'updated'
+        )),
+        ...activeSteps.map((step) => entity(
+          'step', stringField(step, 'step_id'), stringField(step, 'run_id'),
+          `/api/v1/runs/${stringField(step, 'run_id')}/steps`,
+          numberField(step, 'revision') + 1, 'updated'
+        )),
+        ...[...activeRuns, ...automaticRuns].map((run) => {
+          const session = this.#requireSession(stringField(run, 'session_id'))
+          return entity(
+            'run', stringField(run, 'run_id'), stringField(run, 'session_id'),
+            `/api/v1/agents/${stringField(session, 'agent_id')}/runs`,
+            numberField(run, 'revision') + 1, 'updated'
+          )
+        })
+      ]
+      return {
+        value: { interruptedAttempts: attempts.length, interruptedCalls: executing.length },
+        changes,
+        collectionKeys: ['calls']
+      }
+    }, true)
+  }
+
+  async finalizeShutdown(input: {
+    readonly unconfirmedAttemptIds?: readonly string[]
+    readonly unconfirmedCallIds?: readonly string[]
+  }): Promise<{
+    readonly cancelledAttempts: number
+    readonly cancelledCalls: number
+    readonly cancelledSteps: number
+    readonly cancelledRuns: number
+    readonly failedCompactionRuns: number
+    readonly preservedAttempts: number
+    readonly preservedCalls: number
+    readonly preservedSteps: number
+    readonly preservedRuns: number
+  }> {
+    return this.#write(() => {
+      const timestamp = now()
+      const unconfirmedAttemptIds = new Set(input.unconfirmedAttemptIds ?? [])
+      const unconfirmedCallIds = new Set(input.unconfirmedCallIds ?? [])
+      const activeAttempts = this.database.prepare(`
+        SELECT * FROM model_attempts WHERE status IN ('PREPARED','STREAMING')
+        ORDER BY created_at, attempt_id
+      `).all() as Row[]
+      const activeCalls = this.database.prepare(`
+        SELECT * FROM calls WHERE state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+        ORDER BY call_ordinal, call_id
+      `).all() as Row[]
+      const activeSteps = this.database.prepare(`
+        SELECT * FROM steps WHERE status IN ('MODEL_STREAMING','WAITING_CALLS')
+        ORDER BY step_ordinal, step_id
+      `).all() as Row[]
+      const activeRuns = this.database.prepare(`
+        SELECT * FROM runs WHERE status IN ('READY','RUNNING','WAITING')
+      `).all() as Row[]
+
+      const cancelledAttempts: Row[] = []
+      const preservedAttempts: Row[] = []
+      const automaticCompactionRuns = new Map<string, Row>()
+      for (const attempt of activeAttempts) {
+        const attemptId = stringField(attempt, 'attempt_id')
+        if (unconfirmedAttemptIds.has(attemptId)) {
+          preservedAttempts.push(attempt)
+          continue
+        }
+        cancelledAttempts.push(attempt)
+        this.database.prepare(`
+          UPDATE model_attempts SET status = 'CANCELLED', ended_at = ?, error_code = 'SHUTDOWN_CANCELLED',
+            revision = revision + 1 WHERE attempt_id = ?
+        `).run(timestamp, attemptId)
+        if (stringField(attempt, 'attempt_kind') === 'compaction'
+          && nullableField(attempt, 'operation_purpose') === 'automatic') {
+          const runId = nullableField(attempt, 'operation_run_id')
+          if (runId !== null) automaticCompactionRuns.set(runId, attempt)
+        }
+      }
+      const failedCompactionRunRows: Row[] = []
+      for (const runId of automaticCompactionRuns.keys()) {
+        const run = this.#requireRun(runId)
+        if (['READY', 'RUNNING', 'WAITING'].includes(stringField(run, 'status'))) {
+          failedCompactionRunRows.push(run)
+          this.database.prepare(`
+            UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+              revision = revision + 1 WHERE run_id = ?
+          `).run(timestamp, runId)
+        }
+      }
+
+      const cancelledCalls: Row[] = []
+      const preservedCalls: Row[] = []
+      for (const call of activeCalls) {
+        const callId = stringField(call, 'call_id')
+        const state = stringField(call, 'state')
+        if (state === 'WAITING_REVIEW' && [...activeAttempts].some((attempt) =>
+          stringField(attempt, 'attempt_kind') === 'auto_review'
+          && nullableField(attempt, 'subject_call_id') === callId
+          && unconfirmedAttemptIds.has(stringField(attempt, 'attempt_id'))
+        )) {
+          preservedCalls.push(call)
+          continue
+        }
+        if (unconfirmedCallIds.has(callId)) {
+          preservedCalls.push(call)
+          continue
+        }
+        cancelledCalls.push(call)
+        if (state === 'WAITING_REVIEW') {
+          for (const attempt of activeAttempts) {
+            if (stringField(attempt, 'attempt_kind') === 'auto_review'
+              && nullableField(attempt, 'subject_call_id') === callId
+              && !cancelledAttempts.includes(attempt)) {
+              cancelledAttempts.push(attempt)
+            }
+          }
+          this.database.prepare(`
+            UPDATE model_attempts SET status = 'CANCELLED', ended_at = ?, error_code = 'SHUTDOWN_CANCELLED',
+              revision = revision + 1
+            WHERE attempt_kind = 'auto_review' AND subject_call_id = ? AND status IN ('PREPARED','STREAMING')
+          `).run(timestamp, callId)
+        }
+        const executing = state === 'EXECUTING'
+        this.#completeCancelledCall(
+          call,
+          timestamp,
+          'cancelled',
+          executing ? 'OUTCOME_UNKNOWN' : 'SHUTDOWN_CANCELLED',
+          executing
+        )
+      }
+
+      const stepCallsByStep = new Map<string, Row[]>()
+      const stepAttemptsByStep = new Map<string, Row[]>()
+      for (const step of activeSteps) {
+        const stepId = stringField(step, 'step_id')
+        stepCallsByStep.set(stepId, [])
+        stepAttemptsByStep.set(stepId, [])
+      }
+      for (const call of activeCalls) {
+        const stepId = nullableField(call, 'step_id')
+        if (stepId !== null) stepCallsByStep.get(stepId)?.push(call)
+      }
+      for (const attempt of activeAttempts) {
+        const stepId = nullableField(attempt, 'step_id') ?? nullableField(attempt, 'operation_step_id')
+        if (stepId !== null) stepAttemptsByStep.get(stepId)?.push(attempt)
+      }
+      const cancelledSteps: Row[] = []
+      const preservedSteps: Row[] = []
+      const cancelledRunIds = new Set<string>()
+      const preservedCallIdSet = new Set(preservedCalls.map((call) => stringField(call, 'call_id')))
+      const preservedAttemptIdSet = new Set(preservedAttempts.map((attempt) => stringField(attempt, 'attempt_id')))
+      for (const step of activeSteps) {
+        const stepId = stringField(step, 'step_id')
+        const stepCalls = stepCallsByStep.get(stepId) ?? []
+        const stepAttempts = stepAttemptsByStep.get(stepId) ?? []
+        const stepCallIds = new Set(stepCalls.map((call) => stringField(call, 'call_id')))
+        const blocked = stepAttempts.some((attempt) =>
+          preservedAttemptIdSet.has(stringField(attempt, 'attempt_id'))
+        ) || stepCalls.some((call) => preservedCallIdSet.has(stringField(call, 'call_id')))
+          || activeAttempts.some((attempt) =>
+            stringField(attempt, 'attempt_kind') === 'auto_review'
+            && nullableField(attempt, 'subject_call_id') !== null
+            && stepCallIds.has(stringField(attempt, 'subject_call_id'))
+            && unconfirmedAttemptIds.has(stringField(attempt, 'attempt_id'))
+          )
+        if (blocked) {
+          preservedSteps.push(step)
+          continue
+        }
+        cancelledSteps.push(step)
+        this.database.prepare(`
+          UPDATE call_partitions SET is_closed = 1, completed_at = coalesce(completed_at, ?)
+          WHERE step_id = ?
+        `).run(timestamp, stepId)
+        const session = this.#requireSession(stringField(this.#requireRun(stringField(step, 'run_id')), 'session_id'))
+        const stepAgentAttempts = stepAttempts.filter((attempt) => stringField(attempt, 'attempt_kind') === 'agent')
+        let partialMessageId: string | null = null
+        for (const attempt of stepAgentAttempts) {
+          const created = this.database.prepare(
+            'SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1'
+          ).get(stringField(attempt, 'attempt_id'))
+          if (created === undefined) {
+            partialMessageId = this.#appendCancelledAttemptPartialMessage(attempt, step, session, timestamp)
+          }
+        }
+        this.database.prepare(`
+          UPDATE context_turn_groups SET state = 'ABORTED', completed_at = ?, revision = revision + 1
+          WHERE session_id = ? AND state = 'OPEN'
+        `).run(timestamp, stringField(session, 'session_id'))
+        for (const attempt of stepAgentAttempts) {
+          if (this.database.prepare(
+            'SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1'
+          ).get(stringField(attempt, 'attempt_id')) !== undefined) {
+            this.#appendAttemptLedger(attempt, step, session, timestamp, 'cancelled', partialMessageId)
+          }
+        }
+        this.database.prepare(`
+          UPDATE steps SET status = 'CANCELLED', stream_closed = 1,
+            stream_closed_at = coalesce(stream_closed_at, ?), ended_at = ?,
+            error_code = 'SHUTDOWN_CANCELLED', revision = revision + 1 WHERE step_id = ?
+        `).run(timestamp, timestamp, stepId)
+        cancelledRunIds.add(stringField(step, 'run_id'))
+      }
+      const cancelledRuns: Row[] = []
+      const preservedRuns: Row[] = []
+      const cancelledRunRows = new Map<string, Row>()
+      for (const run of activeRuns) {
+        if (automaticCompactionRuns.has(stringField(run, 'run_id'))) continue
+        if (!cancelledRunIds.has(stringField(run, 'run_id'))) {
+          preservedRuns.push(run)
+          continue
+        }
+        cancelledRunRows.set(stringField(run, 'run_id'), run)
+        cancelledRuns.push(run)
+        const session = this.#requireSession(stringField(run, 'session_id'))
+        this.database.prepare(`
+          UPDATE runs SET status = 'CANCELLED', ended_at = ?, error_code = 'SHUTDOWN_CANCELLED',
+            revision = revision + 1 WHERE run_id = ?
+        `).run(timestamp, stringField(run, 'run_id'))
+        this.#ensurePendingRun(stringField(session, 'session_id'), timestamp)
+      }
+      const changes: ChangedEntityRef[] = [
+        ...cancelledAttempts.map((attempt) => entity(
+          'model_attempt', stringField(attempt, 'attempt_id'),
+          nullableField(attempt, 'step_id') ?? nullableField(attempt, 'operation_id')
+            ?? nullableField(attempt, 'subject_call_id'),
+          `/api/v1/model-attempts/${stringField(attempt, 'attempt_id')}`,
+          numberField(attempt, 'revision') + 1, 'updated'
+        )),
+        ...cancelledCalls.map((call) => entity(
+          'call', stringField(call, 'call_id'), nullableField(call, 'step_id'),
+          `/api/v1/calls/${stringField(call, 'call_id')}`,
+          numberField(call, 'revision') + 1, 'updated'
+        )),
+        ...cancelledSteps.map((step) => entity(
+          'step', stringField(step, 'step_id'), stringField(step, 'run_id'),
+          `/api/v1/runs/${stringField(step, 'run_id')}/steps`,
+          numberField(step, 'revision') + 1, 'updated'
+        )),
+        ...[...cancelledRuns, ...failedCompactionRunRows].map((run) => {
+          const session = this.#requireSession(stringField(run, 'session_id'))
+          return entity(
+            'run', stringField(run, 'run_id'), stringField(run, 'session_id'),
+            `/api/v1/agents/${stringField(session, 'agent_id')}/runs`,
+            numberField(run, 'revision') + 1, 'updated'
+          )
+        })
+      ]
+      return {
+        value: {
+          cancelledAttempts: cancelledAttempts.length,
+          cancelledCalls: cancelledCalls.length,
+          cancelledSteps: cancelledSteps.length,
+          cancelledRuns: cancelledRuns.length,
+          failedCompactionRuns: failedCompactionRunRows.length,
+          preservedAttempts: preservedAttempts.length,
+          preservedCalls: preservedCalls.length,
+          preservedSteps: preservedSteps.length,
+          preservedRuns: preservedRuns.length
+        },
+        changes,
+        collectionKeys: ['calls']
+      }
+    }, true)
+  }
+
+  async persistPartialModelOutput(attemptId: string, text: string, thinking: string): Promise<void> {
+    if (text.length === 0 && thinking.length === 0) return
+    await this.#writeMutex.runExclusive(() => {
+      const attempt = this.database.prepare(
+        'SELECT output_json FROM model_attempts WHERE attempt_id = ?'
+      ).get(attemptId) as { readonly output_json: string | null } | undefined
+      if (attempt === undefined || attempt.output_json !== null) return
+      this.database.prepare(`
+        UPDATE model_attempts SET output_json = ? WHERE attempt_id = ?
+      `).run(canonicalJson({ text, thinking, incomplete: true }), attemptId)
+    })
+  }
+
+  #insertDerivedAgent(input: {
+    readonly taskId: string
+    readonly parentAgentId: string | null
+    readonly sourceAgentId: string
+    readonly name: string
+    readonly model: string
+    readonly modelReasoningEffort: string
+    readonly policyPreset: string
+    readonly timestamp: string
+  }): { readonly agentId: string; readonly sessionId: string } {
+    const agentId = createId('agent')
+    const sessionId = createId('session')
+    this.database.prepare(`
+      UPDATE tasks SET agent_seq_high_water = agent_seq_high_water + 1,
+        updated_at = ?, revision = revision + 1 WHERE task_id = ?
+    `).run(input.timestamp, input.taskId)
+    const createdSeq = this.database.prepare(
+      'SELECT agent_seq_high_water FROM tasks WHERE task_id = ?'
+    ).pluck().get(input.taskId) as number
+    this.database.prepare(`
+      INSERT INTO agents(
+        agent_id, task_id, parent_agent_id, name, model, model_reasoning_effort,
+        policy_preset, created_seq, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      agentId,
+      input.taskId,
+      input.parentAgentId,
+      input.name,
+      input.model,
+      input.modelReasoningEffort,
+      input.policyPreset,
+      createdSeq,
+      input.timestamp,
+      input.timestamp
+    )
+    this.database.prepare(`
+      INSERT INTO agent_sessions(session_id, agent_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?)
+    `).run(sessionId, agentId, input.timestamp, input.timestamp)
+    this.database.prepare(`
+      INSERT INTO agent_assigned_capabilities(
+        agent_id, capability_id, definition_version, definition_json, definition_digest,
+        catalog_entry_json, load_mode, assigned_by, assigned_at
+      )
+      SELECT ?, capability_id, definition_version, definition_json, definition_digest,
+        catalog_entry_json, load_mode, 'parent_copy', ?
+      FROM agent_assigned_capabilities WHERE agent_id = ?
+    `).run(agentId, input.timestamp, input.sourceAgentId)
+    this.database.prepare(`
+      INSERT INTO agent_loaded_capabilities(
+        agent_id, capability_id, definition_digest, loaded_by, loaded_at
+      )
+      SELECT ?, capability_id, definition_digest, 'parent_copy', ?
+      FROM agent_loaded_capabilities WHERE agent_id = ?
+    `).run(agentId, input.timestamp, input.sourceAgentId)
+    return { agentId, sessionId }
+  }
+
+  #copyContextRange(
+    sourceAgentId: string,
+    sourceSessionId: string,
+    targetAgentId: string,
+    targetSessionId: string,
+    throughTurnGroupId: string,
+    timestamp: string,
+    fromTurnGroupId?: string
+  ): void {
+    const throughOrdinal = this.database.prepare(`
+      SELECT max(ordinal) FROM context_items WHERE session_id = ? AND turn_group_id = ?
+    `).pluck().get(sourceSessionId, throughTurnGroupId) as number | null
+    if (throughOrdinal === null) throw lensError('CONTEXT_GROUP_INVALID', 'The fork boundary has no Context Items.', 422)
+    const boundary = this.#compactionBoundary(sourceSessionId)
+    if (throughOrdinal < boundary) throw lensError('CONTEXT_LOCKED', 'The fork boundary is before the latest Compaction.', 409)
+    const fromOrdinal = fromTurnGroupId === undefined
+      ? boundary === 0 ? 1 : boundary
+      : this.database.prepare(`
+          SELECT min(ordinal) FROM context_items WHERE session_id = ? AND turn_group_id = ?
+        `).pluck().get(sourceSessionId, fromTurnGroupId) as number | null
+    if (fromOrdinal === null || fromOrdinal < (boundary === 0 ? 1 : boundary) || fromOrdinal > throughOrdinal) {
+      throw lensError('CONTEXT_GROUP_INVALID', 'The fork start boundary is invalid.', 422)
+    }
+    const sourceItems = this.database.prepare(`
+      SELECT * FROM context_items
+      WHERE session_id = ? AND ordinal >= ? AND ordinal <= ? AND visible = 1
+      ORDER BY ordinal, context_item_id
+    `).all(sourceSessionId, fromOrdinal, throughOrdinal) as Row[]
+    const groupIds = [...new Set(sourceItems.map((item) => stringField(item, 'turn_group_id')))]
+    for (const groupId of groupIds) this.#requireCompleteGroup(groupId, sourceSessionId)
+    const groupMap = new Map<string, string>()
+    const itemMap = new Map<string, string>()
+    const messageMap = new Map<string, string>()
+    const initialTargetSession = this.#requireSession(targetSessionId)
+    let ordinal = numberField(initialTargetSession, 'context_ordinal_high_water')
+    for (const sourceItem of sourceItems) {
+      const sourceGroupId = stringField(sourceItem, 'turn_group_id')
+      let targetGroupId = groupMap.get(sourceGroupId)
+      if (targetGroupId === undefined) {
+        const sourceGroup = this.#requireCompleteGroup(sourceGroupId, sourceSessionId)
+        targetGroupId = createId('turn')
+        groupMap.set(sourceGroupId, targetGroupId)
+        this.database.prepare(`
+          INSERT INTO context_turn_groups(
+            turn_group_id, session_id, kind, state, created_at, completed_at
+          ) VALUES (?, ?, ?, 'COMPLETE', ?, ?)
+        `).run(targetGroupId, targetSessionId, stringField(sourceGroup, 'kind'), timestamp, timestamp)
+      }
+      const sourceMessageId = nullableField(sourceItem, 'message_id')
+      let targetMessageId: string | null = null
+      if (sourceMessageId !== null) {
+        targetMessageId = messageMap.get(sourceMessageId) ?? null
+        if (targetMessageId === null) {
+          const message = this.database.prepare('SELECT * FROM messages WHERE message_id = ?').get(sourceMessageId) as Row
+          targetMessageId = createId('message')
+          messageMap.set(sourceMessageId, targetMessageId)
+          this.database.prepare(`
+            INSERT INTO messages(
+              message_id, agent_id, role, origin, origin_agent_id, body_text,
+              structured_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            targetMessageId,
+            targetAgentId,
+            stringField(message, 'role'),
+            stringField(message, 'origin'),
+            nullableField(message, 'origin_agent_id'),
+            stringField(message, 'body_text'),
+            nullableField(message, 'structured_json'),
+            timestamp,
+            timestamp
+          )
+        }
+      }
+      ordinal += 1
+      const targetItemId = createId('context')
+      itemMap.set(stringField(sourceItem, 'context_item_id'), targetItemId)
+      this.database.prepare(`
+        INSERT INTO context_items(
+          context_item_id, session_id, turn_group_id, turn_group_ordinal, ordinal,
+          kind, message_id, result_id, artifact_id, visible, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `).run(
+        targetItemId,
+        targetSessionId,
+        targetGroupId,
+        numberField(sourceItem, 'turn_group_ordinal'),
+        ordinal,
+        stringField(sourceItem, 'kind'),
+        targetMessageId,
+        nullableField(sourceItem, 'result_id'),
+        nullableField(sourceItem, 'artifact_id'),
+        timestamp
+      )
+    }
+    if (ordinal > 0) {
+      this.database.prepare(`
+        UPDATE agent_sessions SET context_ordinal_high_water = ?, context_revision = context_revision + 1,
+          updated_at = ? WHERE session_id = ?
+      `).run(ordinal, timestamp, targetSessionId)
+    }
+    const targetSession = this.#requireSession(targetSessionId)
+    for (const sourceGroupId of groupIds) {
+      const targetGroupId = groupMap.get(sourceGroupId)
+      if (targetGroupId === undefined) continue
+      const overrides = this.database.prepare(`
+        SELECT * FROM context_overrides WHERE turn_group_id = ? ORDER BY created_at, context_override_id
+      `).all(sourceGroupId) as Row[]
+      for (const override of overrides) {
+        const targetKind = stringField(override, 'target_kind') as 'turn_group' | 'context_item' | 'message_part' | 'call'
+        const sourceKey = stringField(override, 'target_key')
+        const targetKey = targetKind === 'turn_group'
+          ? targetGroupId
+          : targetKind === 'context_item'
+            ? itemMap.get(sourceKey)
+            : sourceKey
+        if (targetKey === undefined) continue
+        const target = this.#buildOverrideTargets(targetAgentId, targetSession, targetGroupId)
+          .find((candidate) => candidate.document.target_kind === targetKind
+            && candidate.document.target_key === targetKey)
+        if (target === undefined) continue
+        this.database.prepare(`
+          INSERT INTO context_overrides(
+            context_override_id, turn_group_id, target_kind, target_key, mode,
+            body_text, source_digest, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          createId('override'),
+          targetGroupId,
+          targetKind,
+          targetKey,
+          stringField(override, 'mode'),
+          stringField(override, 'body_text'),
+          stringField(target.document, 'source_digest'),
+          timestamp,
+          timestamp
+        )
+      }
+    }
+    void sourceAgentId
+  }
+
+  #enqueueAgentMessage(sourceAgentId: string, targetAgentId: string, bodyText: string, timestamp: string): Row {
+    const targetSession = this.#requireSessionByAgent(targetAgentId)
+    const sessionId = stringField(targetSession, 'session_id')
+    const messageId = createId('message')
+    const pendingMessageId = createId('pending')
+    this.database.prepare(`
+      INSERT INTO messages(
+        message_id, agent_id, role, origin, origin_agent_id, body_text, created_at, updated_at
+      ) VALUES (?, ?, 'user', 'agent', ?, ?, ?, ?)
+    `).run(messageId, targetAgentId, sourceAgentId, bodyText, timestamp, timestamp)
+    this.database.prepare(`
+      UPDATE agent_sessions SET pending_seq_high_water = pending_seq_high_water + 1,
+        updated_at = ? WHERE session_id = ?
+    `).run(timestamp, sessionId)
+    const pendingSeq = this.database.prepare(`
+      SELECT pending_seq_high_water FROM agent_sessions WHERE session_id = ?
+    `).pluck().get(sessionId) as number
+    this.database.prepare(`
+      INSERT INTO pending_messages(pending_message_id, session_id, message_id, pending_seq, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(pendingMessageId, sessionId, messageId, pendingSeq, timestamp)
+    let run = this.#liveRun(sessionId)
+    if (run === undefined) {
+      const runId = createId('run')
+      this.database.prepare(`
+        INSERT INTO runs(run_id, session_id, status, created_at) VALUES (?, ?, 'READY', ?)
+      `).run(runId, sessionId, timestamp)
+      run = this.#requireRun(runId)
+    }
+    return {
+      agent_id: targetAgentId,
+      session_id: sessionId,
+      message_id: messageId,
+      pending_message_id: pendingMessageId,
+      pending_seq: pendingSeq,
+      run_id: stringField(run, 'run_id')
+    }
+  }
+
+  #appendMessageContext(input: {
+    readonly agentId: string
+    readonly sessionId: string
+    readonly role: 'system' | 'user' | 'assistant' | 'tool'
+    readonly origin: 'system' | 'user' | 'llm' | 'agent'
+    readonly bodyText: string
+    readonly timestamp: string
+  }): string {
+    const messageId = createId('message')
+    this.database.prepare(`
+      INSERT INTO messages(message_id, agent_id, role, origin, body_text, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(messageId, input.agentId, input.role, input.origin, input.bodyText, input.timestamp, input.timestamp)
+    this.#appendExistingMessageContext(input.sessionId, messageId, input.timestamp)
+    return messageId
+  }
+
+  #appendExistingMessageContext(sessionId: string, messageId: string, timestamp: string): void {
+    const groupId = createId('turn')
+    const itemId = createId('context')
+    this.database.prepare(`
+      UPDATE agent_sessions SET context_ordinal_high_water = context_ordinal_high_water + 1,
+        context_revision = context_revision + 1, updated_at = ? WHERE session_id = ?
+    `).run(timestamp, sessionId)
+    const ordinal = this.database.prepare(
+      'SELECT context_ordinal_high_water FROM agent_sessions WHERE session_id = ?'
+    ).pluck().get(sessionId) as number
+    this.database.prepare(`
+      INSERT INTO context_turn_groups(turn_group_id, session_id, kind, state, created_at, completed_at)
+      VALUES (?, ?, 'singleton', 'COMPLETE', ?, ?)
+    `).run(groupId, sessionId, timestamp, timestamp)
+    this.database.prepare(`
+      INSERT INTO context_items(
+        context_item_id, session_id, turn_group_id, turn_group_ordinal, ordinal,
+        kind, message_id, created_at
+      ) VALUES (?, ?, ?, 1, ?, 'message', ?, ?)
+    `).run(itemId, sessionId, groupId, ordinal, messageId, timestamp)
+  }
+
+  #contextItemFact(item: Row): {
+    readonly role: string
+    readonly text: string
+    readonly sourceRef: Row
+    readonly structured: unknown
+  } {
+    const kind = stringField(item, 'kind')
+    if (kind === 'message' || kind === 'compaction') {
+      const messageId = stringField(item, 'message_id')
+      const message = this.database.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId) as Row
+      const structured = message.structured_json === null
+        ? null
+        : JSON.parse(stringField(message, 'structured_json')) as unknown
+      const fact = {
+        message_id: messageId,
+        role: stringField(message, 'role'),
+        origin: stringField(message, 'origin'),
+        origin_agent_id: nullableField(message, 'origin_agent_id'),
+        body_text: stringField(message, 'body_text'),
+        structured,
+        revision: numberField(message, 'revision')
+      }
+      return {
+        role: stringField(message, 'role'),
+        text: stringField(message, 'body_text'),
+        structured,
+        sourceRef: {
+          source_kind: 'message', source_id: messageId, part_id: null,
+          read_route: `/api/v1/messages/${messageId}`, revision: numberField(message, 'revision'),
+          fact_digest: digestJson(fact)
+        }
+      }
+    }
+    if (kind === 'result') {
+      const resultId = stringField(item, 'result_id')
+      const result = this.resultDocument(resultId)
+      return {
+        role: 'tool',
+        text: nullableField(result, 'text') ?? '',
+        structured: result,
+        sourceRef: {
+          source_kind: 'result', source_id: resultId, part_id: null,
+          read_route: `/api/v1/results/${resultId}`, revision: null,
+          fact_digest: digestJson(result)
+        }
+      }
+    }
+    const artifactId = stringField(item, 'artifact_id')
+    const artifact = this.#requireArtifact(artifactId)
+    const fact = artifactDocument(artifact)
+    return {
+      role: 'tool',
+      text: `[Artifact ${artifactId} ${stringField(artifact, 'media_type')} ${numberField(artifact, 'byte_length')} bytes]`,
+      structured: fact,
+      sourceRef: {
+        source_kind: 'artifact', source_id: artifactId, part_id: null,
+        read_route: `/api/v1/artifacts/${artifactId}`, revision: null,
+        fact_digest: digestJson(fact)
+      }
+    }
+  }
+
+  #buildOverrideTargets(
+    agentId: string,
+    session: Row,
+    turnGroupId: string,
+    excludingOverrideId?: string
+  ): readonly { readonly document: Row; readonly members: ReadonlySet<string> }[] {
+    const sessionId = stringField(session, 'session_id')
+    const items = this.database.prepare(`
+      SELECT * FROM context_items WHERE turn_group_id = ? ORDER BY turn_group_ordinal, context_item_id
+    `).all(turnGroupId) as Row[]
+    const itemFacts = items.map((item) => ({ item, fact: this.#contextItemFact(item) }))
+    const rawTargets: Array<{
+      target_kind: 'turn_group' | 'context_item' | 'message_part' | 'call'
+      target_key: string
+      source_refs: readonly Row[]
+      facts: unknown
+      members: Set<string>
+    }> = []
+    const groupMembers = new Set<string>([`turn_group:${turnGroupId}`])
+    for (const { item } of itemFacts) groupMembers.add(`context_item:${stringField(item, 'context_item_id')}`)
+    rawTargets.push({
+      target_kind: 'turn_group', target_key: turnGroupId,
+      source_refs: itemFacts.map(({ fact }) => fact.sourceRef),
+      facts: itemFacts.map(({ item, fact }) => ({ context_item_id: stringField(item, 'context_item_id'), fact })),
+      members: groupMembers
+    })
+    for (const { item, fact } of itemFacts) {
+      const itemId = stringField(item, 'context_item_id')
+      const members = new Set<string>([`context_item:${itemId}`])
+      rawTargets.push({
+        target_kind: 'context_item', target_key: itemId, source_refs: [fact.sourceRef], facts: fact, members
+      })
+      if (typeof fact.structured === 'object' && fact.structured !== null && !Array.isArray(fact.structured)) {
+        const parts = (fact.structured as Readonly<Record<string, unknown>>).parts
+        if (Array.isArray(parts)) {
+          for (const value of parts) {
+            if (typeof value !== 'object' || value === null || Array.isArray(value)) continue
+            const part = value as Readonly<Record<string, unknown>>
+            if (typeof part.part_id === 'string') {
+              const key = `message_part:${part.part_id}`
+              members.add(key)
+              groupMembers.add(key)
+              rawTargets.push({
+                target_kind: 'message_part', target_key: part.part_id,
+                source_refs: [{ ...fact.sourceRef, source_kind: 'message_part', part_id: part.part_id }],
+                facts: part,
+                members: new Set([key])
+              })
+            }
+            if (typeof part.call_id === 'string') {
+              const call = this.#requireCall(part.call_id)
+              const key = `call:${part.call_id}`
+              members.add(key)
+              groupMembers.add(key)
+              rawTargets.push({
+                target_kind: 'call', target_key: part.call_id,
+                source_refs: [{
+                  source_kind: 'call', source_id: part.call_id, part_id: null,
+                  read_route: `/api/v1/calls/${part.call_id}`, revision: numberField(call, 'revision'),
+                  fact_digest: digestJson(callSummary(call))
+                }],
+                facts: this.callDetail(part.call_id),
+                members: new Set([key])
+              })
+            }
+          }
+        }
+      }
+      if (stringField(item, 'kind') === 'result') {
+        const resultId = stringField(item, 'result_id')
+        const callId = this.database.prepare('SELECT call_id FROM results WHERE result_id = ?').pluck().get(resultId) as string
+        const key = `call:${callId}`
+        members.add(key)
+        groupMembers.add(key)
+        if (!rawTargets.some((target) => target.target_kind === 'call' && target.target_key === callId)) {
+          const call = this.#requireCall(callId)
+          rawTargets.push({
+            target_kind: 'call', target_key: callId,
+            source_refs: [{
+              source_kind: 'call', source_id: callId, part_id: null,
+              read_route: `/api/v1/calls/${callId}`, revision: numberField(call, 'revision'),
+              fact_digest: digestJson(callSummary(call))
+            }],
+            facts: this.callDetail(callId),
+            members: new Set([key])
+          })
+        }
+      }
+    }
+    const existing = this.database.prepare(`
+      SELECT * FROM context_overrides WHERE turn_group_id = ? ORDER BY context_override_id
+    `).all(turnGroupId) as Row[]
+    return rawTargets
+      .filter((target, index, all) => all.findIndex((candidate) =>
+        candidate.target_kind === target.target_kind && candidate.target_key === target.target_key) === index)
+      .sort((left, right) => compareCodePoint(
+        `${left.target_kind}\u0000${left.target_key}`,
+        `${right.target_kind}\u0000${right.target_key}`
+      ))
+      .map((target) => {
+        const overlapping = existing.filter((override) => {
+          if (excludingOverrideId !== undefined && stringField(override, 'context_override_id') === excludingOverrideId) return false
+          if (stringField(override, 'target_kind') === 'turn_group' || target.target_kind === 'turn_group') return true
+          return target.members.has(`${stringField(override, 'target_kind')}:${stringField(override, 'target_key')}`)
+        }).map((override) => stringField(override, 'context_override_id'))
+        const sourceDigest = digestJson({
+          version: 'context-override-source-v1',
+          target_kind: target.target_kind,
+          target_key: target.target_key,
+          facts: target.facts
+        })
+        return {
+          members: target.members,
+          document: {
+            agent_id: agentId,
+            session_id: sessionId,
+            context_revision: numberField(session, 'context_revision'),
+            turn_group_id: turnGroupId,
+            target_kind: target.target_kind,
+            target_key: target.target_key,
+            source_digest: sourceDigest,
+            source_refs: target.source_refs,
+            overlapping_override_ids: overlapping,
+            can_create: overlapping.length === 0
+          }
+        }
+      })
+  }
+
+  #replaceAssignments(
+    agentId: string,
+    definitions: readonly DefinitionSnapshot[],
+    timestamp: string,
+    assignedBy: string
+  ): void {
+    for (const item of definitions) {
+      this.database.prepare(`
+        INSERT INTO agent_assigned_capabilities(
+          agent_id, capability_id, definition_version, definition_json, definition_digest,
+          catalog_entry_json, load_mode, assigned_by, assigned_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        agentId, item.definition.id, item.definition.version, item.definitionJson,
+        item.definitionDigest, canonicalJson(item.catalogEntry), item.definition.loadMode,
+        assignedBy, timestamp
+      )
+      if (item.definition.loadMode === 'eager') {
+        this.database.prepare(`
+          INSERT INTO agent_loaded_capabilities(
+            agent_id, capability_id, definition_digest, loaded_by, loaded_at
+          ) VALUES (?, ?, ?, 'eager', ?)
+        `).run(agentId, item.definition.id, item.definitionDigest, timestamp)
+      }
+    }
+  }
+
+  #appendAttemptLedger(
+    attempt: Row,
+    step: Row,
+    session: Row,
+    timestamp: string,
+    terminationKind: 'failed' | 'cancelled' | 'interrupted',
+    partialMessageId: string | null
+  ): void {
+    const attemptId = stringField(attempt, 'attempt_id')
+    if (this.database.prepare(
+      'SELECT 1 FROM attempt_side_effect_ledgers WHERE attempt_id = ?'
+    ).get(attemptId) !== undefined) return
+    const calls = this.database.prepare(`
+      SELECT * FROM calls WHERE attempt_id = ? ORDER BY call_ordinal, call_id
+    `).all(attemptId) as Row[]
+    if (calls.length === 0) return
+    const entries = calls.map((call) => {
+      const callId = stringField(call, 'call_id')
+      const resultId = this.database.prepare(
+        'SELECT result_id FROM results WHERE call_id = ?'
+      ).pluck().get(callId) as string | undefined
+      if (resultId === undefined) {
+        throw lensError('STORE_CONSTRAINT_FAILED', 'A terminal Call is missing its Result.', 503)
+      }
+      const artifactIds = this.database.prepare(`
+        SELECT artifact_id FROM result_artifacts WHERE result_id = ? ORDER BY ordinal
+      `).pluck().all(resultId) as string[]
+      return {
+        call_id: callId,
+        call_ordinal: nullableNumber(call, 'call_ordinal'),
+        requested_capability: stringField(call, 'requested_capability'),
+        capability_id: nullableField(call, 'capability_id'),
+        outcome: nullableField(call, 'outcome'),
+        outcome_unknown: numberField(call, 'outcome_unknown') === 1,
+        error_code: nullableField(call, 'error_code'),
+        result_id: resultId,
+        artifact_ids: artifactIds
+      }
+    })
+    const agentId = stringField(session, 'agent_id')
+    const sessionId = stringField(session, 'session_id')
+    const messageId = createId('message')
+    const groupId = createId('turn')
+    const contextItemId = createId('context')
+    this.database.prepare(`
+      INSERT INTO messages(
+        message_id, agent_id, role, origin, body_text, structured_json, created_at, updated_at
+      ) VALUES (?, ?, 'tool', 'system', ?, ?, ?, ?)
+    `).run(
+      messageId,
+      agentId,
+      'A model attempt ended after creating capability calls.',
+      canonicalJson({
+        type: 'side_effect_ledger',
+        attempt_id: attemptId,
+        termination_kind: terminationKind,
+        partial_assistant_message_id: partialMessageId,
+        calls: entries
+      }),
+      timestamp,
+      timestamp
+    )
+    this.database.prepare(`
+      INSERT INTO context_turn_groups(
+        turn_group_id, session_id, kind, state, created_at, completed_at
+      ) VALUES (?, ?, 'side_effect_ledger', 'COMPLETE', ?, ?)
+    `).run(groupId, sessionId, timestamp, timestamp)
+    this.database.prepare(`
+      UPDATE agent_sessions SET context_ordinal_high_water = context_ordinal_high_water + 1,
+        context_revision = context_revision + 1, updated_at = ? WHERE session_id = ?
+    `).run(timestamp, sessionId)
+    const ordinal = this.database.prepare(`
+      SELECT context_ordinal_high_water FROM agent_sessions WHERE session_id = ?
+    `).pluck().get(sessionId) as number
+    this.database.prepare(`
+      INSERT INTO context_items(
+        context_item_id, session_id, turn_group_id, turn_group_ordinal, ordinal,
+        kind, message_id, visible, created_at
+      ) VALUES (?, ?, ?, 1, ?, 'message', ?, 1, ?)
+    `).run(contextItemId, sessionId, groupId, ordinal, messageId, timestamp)
+    this.database.prepare(`
+      INSERT INTO attempt_side_effect_ledgers(
+        attempt_id, step_id, message_id, turn_group_id, context_item_id, termination_kind, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(attemptId, stringField(step, 'step_id'), messageId, groupId, contextItemId, terminationKind, timestamp)
+  }
+
+  #appendCancelledAttemptPartialMessage(
+    attempt: Row,
+    step: Row,
+    session: Row,
+    timestamp: string
+  ): string | null {
+    if (stringField(attempt, 'attempt_kind') !== 'agent') return null
+    if (nullableField(step, 'assistant_message_id') !== null) {
+      return nullableField(step, 'assistant_message_id')
+    }
+    const output = parseOptionalJsonRecord(nullableField(attempt, 'output_json'))
+    const text = typeof output?.text === 'string' ? output.text : ''
+    const thinking = typeof output?.thinking === 'string' ? output.thinking : ''
+    if (text.length === 0 && thinking.length === 0) return null
+    const messageId = createId('message')
+    const agentId = stringField(session, 'agent_id')
+    this.database.prepare(`
+      INSERT INTO messages(
+        message_id, agent_id, role, origin, body_text, structured_json, created_at, updated_at
+      ) VALUES (?, ?, 'assistant', 'llm', ?, ?, ?, ?)
+    `).run(
+      messageId,
+      agentId,
+      text,
+      canonicalJson({ attempt_id: stringField(attempt, 'attempt_id'), incomplete: true }),
+      timestamp,
+      timestamp
+    )
+    this.#appendExistingMessageContext(stringField(session, 'session_id'), messageId, timestamp)
+    return messageId
+  }
+
+  #cancelCallsForRun(runId: string, timestamp: string, outcome: 'cancelled' | 'interrupted'): void {
+    const rows = this.database.prepare(`
+      SELECT c.* FROM calls c JOIN steps s ON s.step_id = c.step_id
+      WHERE s.run_id = ? AND c.state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+    `).all(runId) as Row[]
+    for (const call of rows) {
+      const executing = stringField(call, 'state') === 'EXECUTING'
+      this.#completeCancelledCall(
+        call,
+        timestamp,
+        outcome,
+        executing ? 'OUTCOME_UNKNOWN' : 'WORKER_CANCELLED',
+        executing || outcome === 'interrupted'
+      )
+    }
+  }
+
+  #completeCancelledCall(
+    call: Row,
+    timestamp: string,
+    outcome: 'cancelled' | 'interrupted',
+    errorCode: string,
+    unknown: boolean
+  ): void {
+    const callId = stringField(call, 'call_id')
+    this.database.prepare(`
+      UPDATE calls SET state = 'COMPLETED', outcome = ?, outcome_unknown = ?, error_code = ?,
+        completed_at = ?, revision = revision + 1 WHERE call_id = ?
+    `).run(outcome, unknown ? 1 : 0, errorCode, timestamp, callId)
+    this.#insertResult(call, timestamp, null, null, false)
+  }
+
+  #insertResult(call: Row, timestamp: string, text: string | null, structured: unknown, truncated: boolean): string {
+    const resultId = createId('result')
+    this.database.prepare(`
+      INSERT INTO results(result_id, call_id, normalized_text, structured_json, truncated, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      resultId, stringField(call, 'call_id'), text,
+      structured === null ? null : canonicalJson(structured), truncated ? 1 : 0, timestamp
+    )
+    return resultId
+  }
+
+  #ensurePendingRun(sessionId: string, timestamp: string): void {
+    if (this.#liveRun(sessionId) !== undefined) return
+    const pending = this.database.prepare('SELECT 1 FROM pending_messages WHERE session_id = ? LIMIT 1').get(sessionId)
+    if (pending === undefined) return
+    this.database.prepare(`
+      INSERT INTO runs(run_id, session_id, status, created_at) VALUES (?, ?, 'READY', ?)
+    `).run(createId('run'), sessionId, timestamp)
+  }
+
+  #capabilityState(agentId: string): Row {
+    const agent = this.#requireAgent(agentId)
+    const assigned = this.database.prepare(`
+      SELECT capability_id, definition_digest FROM agent_assigned_capabilities
+      WHERE agent_id = ? ORDER BY capability_id
+    `).all(agentId) as Row[]
+    const loaded = this.database.prepare(`
+      SELECT capability_id, definition_digest FROM agent_loaded_capabilities
+      WHERE agent_id = ? ORDER BY capability_id
+    `).all(agentId) as Row[]
+    return {
+      agent_id: agentId,
+      agent_revision: numberField(agent, 'revision'),
+      assignment_digest: digestJson(assigned),
+      catalog_digest: digestJson(assigned.map((row) => stringField(row, 'capability_id'))),
+      assigned_count: assigned.length,
+      loaded_count: loaded.length
+    }
+  }
+
+  #requireTask(taskId: string): Row {
+    const row = this.database.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId) as Row | undefined
+    if (row === undefined) throw lensError('TASK_NOT_FOUND', 'Task not found.', 404)
+    return row
+  }
+
+  #requireAgent(agentId: string): Row {
+    const row = this.database.prepare('SELECT * FROM agents WHERE agent_id = ?').get(agentId) as Row | undefined
+    if (row === undefined) throw lensError('AGENT_NOT_FOUND', 'Agent not found.', 404)
+    return row
+  }
+
+  #requireSession(sessionId: string): Row {
+    const row = this.database.prepare('SELECT * FROM agent_sessions WHERE session_id = ?').get(sessionId) as Row | undefined
+    if (row === undefined) throw lensError('AGENT_NOT_FOUND', 'Agent Session not found.', 404)
+    return row
+  }
+
+  #requireSessionByAgent(agentId: string): Row {
+    const row = this.database.prepare('SELECT * FROM agent_sessions WHERE agent_id = ?').get(agentId) as Row | undefined
+    if (row === undefined) throw lensError('AGENT_NOT_FOUND', 'Agent not found.', 404)
+    return row
+  }
+
+  #requireRun(runId: string): Row {
+    const row = this.database.prepare('SELECT * FROM runs WHERE run_id = ?').get(runId) as Row | undefined
+    if (row === undefined) throw lensError('RUN_NOT_FOUND', 'Run not found.', 404)
+    return row
+  }
+
+  #requireStep(stepId: string): Row {
+    const row = this.database.prepare('SELECT * FROM steps WHERE step_id = ?').get(stepId) as Row | undefined
+    if (row === undefined) throw lensError('STEP_NOT_FOUND', 'Step not found.', 404)
+    return row
+  }
+
+  #requireAttempt(attemptId: string): Row {
+    const row = this.database.prepare('SELECT * FROM model_attempts WHERE attempt_id = ?').get(attemptId) as Row | undefined
+    if (row === undefined) throw lensError('MODEL_ATTEMPT_NOT_FOUND', 'ModelAttempt not found.', 404)
+    return row
+  }
+
+  #requireCall(callId: string): Row {
+    const row = this.database.prepare('SELECT * FROM calls WHERE call_id = ?').get(callId) as Row | undefined
+    if (row === undefined) throw lensError('CALL_NOT_FOUND', 'Call not found.', 404)
+    return row
+  }
+
+  #requireArtifact(artifactId: string): Row {
+    const row = this.database.prepare('SELECT * FROM artifacts WHERE artifact_id = ?').get(artifactId) as Row | undefined
+    if (row === undefined) throw lensError('ARTIFACT_NOT_FOUND', 'Artifact not found.', 404)
+    return row
+  }
+
+  #requireCompleteGroup(groupId: string, sessionId: string): Row {
+    const row = this.database.prepare(`
+      SELECT * FROM context_turn_groups WHERE turn_group_id = ? AND session_id = ?
+    `).get(groupId, sessionId) as Row | undefined
+    if (row === undefined || stringField(row, 'state') !== 'COMPLETE') {
+      throw lensError('CONTEXT_GROUP_INVALID', 'A complete TurnGroup is required.', 422)
+    }
+    return row
+  }
+
+  #ensureUnlocked(item: Row): void {
+    const boundary = this.#compactionBoundary(stringField(item, 'session_id'))
+    if (numberField(item, 'ordinal') < boundary) {
+      throw lensError('CONTEXT_LOCKED', 'The Context Item is before the latest Compaction.', 409)
+    }
+    this.#requireCompleteGroup(stringField(item, 'turn_group_id'), stringField(item, 'session_id'))
+  }
+
+  #ensureGroupUnlocked(group: Row): void {
+    const first = this.database.prepare(`
+      SELECT * FROM context_items WHERE turn_group_id = ? ORDER BY ordinal LIMIT 1
+    `).get(stringField(group, 'turn_group_id')) as Row | undefined
+    if (first === undefined) throw lensError('CONTEXT_GROUP_INVALID', 'The TurnGroup has no Context Items.', 422)
+    this.#ensureUnlocked(first)
+  }
+
+  #compactionBoundary(sessionId: string): number {
+    return (this.database.prepare(`
+      SELECT coalesce(max(ordinal), 0) FROM context_items WHERE session_id = ? AND kind = 'compaction'
+    `).pluck().get(sessionId) as number)
+  }
+
+  #incrementContextRevision(sessionId: string, timestamp: string): void {
+    this.database.prepare(`
+      UPDATE agent_sessions SET context_revision = context_revision + 1, updated_at = ? WHERE session_id = ?
+    `).run(timestamp, sessionId)
+  }
+
+  #agentIdForSession(sessionId: string): string {
+    return stringField(this.#requireSession(sessionId), 'agent_id')
+  }
+
+  #contextRevisionResponse(sessionId: string): Row {
+    const session = this.#requireSession(sessionId)
+    return {
+      session_id: sessionId,
+      context_revision: numberField(session, 'context_revision'),
+      context_high_water: numberField(session, 'context_ordinal_high_water')
+    }
+  }
+
+  #appendMessageToGroup(sessionId: string, groupId: string, messageId: string, timestamp: string): void {
+    this.database.prepare(`
+      UPDATE agent_sessions SET context_ordinal_high_water = context_ordinal_high_water + 1,
+        context_revision = context_revision + 1, updated_at = ? WHERE session_id = ?
+    `).run(timestamp, sessionId)
+    const ordinal = this.database.prepare(`
+      SELECT context_ordinal_high_water FROM agent_sessions WHERE session_id = ?
+    `).pluck().get(sessionId) as number
+    this.database.prepare(`
+      INSERT INTO context_items(
+        context_item_id, session_id, turn_group_id, turn_group_ordinal, ordinal,
+        kind, message_id, created_at
+      ) VALUES (?, ?, ?, 1, ?, 'message', ?, ?)
+    `).run(createId('context'), sessionId, groupId, ordinal, messageId, timestamp)
+  }
+
+  #appendResultToGroup(
+    sessionId: string,
+    groupId: string,
+    resultId: string,
+    groupOrdinal: number,
+    timestamp: string
+  ): void {
+    this.database.prepare(`
+      UPDATE agent_sessions SET context_ordinal_high_water = context_ordinal_high_water + 1,
+        context_revision = context_revision + 1, updated_at = ? WHERE session_id = ?
+    `).run(timestamp, sessionId)
+    const ordinal = this.database.prepare(`
+      SELECT context_ordinal_high_water FROM agent_sessions WHERE session_id = ?
+    `).pluck().get(sessionId) as number
+    this.database.prepare(`
+      INSERT INTO context_items(
+        context_item_id, session_id, turn_group_id, turn_group_ordinal, ordinal,
+        kind, result_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'result', ?, ?)
+    `).run(createId('context'), sessionId, groupId, groupOrdinal, ordinal, resultId, timestamp)
+  }
+
+  #liveRun(sessionId: string): Row | undefined {
+    return this.database.prepare(`
+      SELECT * FROM runs WHERE session_id = ? AND status IN ('READY','RUNNING','WAITING')
+    `).get(sessionId) as Row | undefined
+  }
+
+  #ensureTaskActive(task: Row): void {
+    if (task.archived_at !== null) throw lensError('TASK_ARCHIVED', 'The Task is archived.', 409)
+  }
+
+  #expectRevision(row: Row, expected: number): void {
+    if (numberField(row, 'revision') !== expected) {
+      throw lensError('REVISION_CONFLICT', 'The object revision changed.', 409)
+    }
+  }
+
+  #taskSummary(taskId: string): Row {
+    return taskSummary(this.#requireTask(taskId))
+  }
+
+  #agentSummary(agentId: string): Row {
+    const row = this.#requireAgent(agentId)
+    const children = this.database.prepare(`
+      SELECT agent_id FROM agents WHERE task_id = ? AND parent_agent_id = ? ORDER BY created_seq
+    `).pluck().all(stringField(row, 'task_id'), agentId) as string[]
+    return agentSummary(row, children)
+  }
+
+  #runSummary(runId: string): Row {
+    return runSummary(this.#requireRun(runId))
+  }
+
+  #stepSummary(stepId: string): Row {
+    const row = this.database.prepare('SELECT * FROM steps WHERE step_id = ?').get(stepId) as Row | undefined
+    if (row === undefined) throw lensError('STEP_NOT_FOUND', 'Step not found.', 404)
+    return stepSummary(row)
+  }
+
+  #stateRevision(): number {
+    return this.database.prepare('SELECT state_revision FROM instance_state WHERE singleton_id = 1').pluck().get() as number
+  }
+
+  #collectionRevision(key: string): string {
+    const revision = this.database.prepare(
+      'SELECT revision FROM collection_revisions WHERE collection_key = ?'
+    ).pluck().get(key) as number | undefined
+    return String(revision ?? 0)
+  }
+
+  async #write<T>(work: () => WriteResult<T>, allowEmpty = false): Promise<T> {
+    return this.#writeMutex.runExclusive(() => {
+      const transaction = this.database.transaction(() => {
+        const result = work()
+        if (result.changes.length === 0 && !allowEmpty) return { result, revision: null }
+        const timestamp = now()
+        const collectionKeys = new Set(result.collectionKeys ?? [])
+        for (const key of this.#collectionKeysForChanges(result.changes)) collectionKeys.add(key)
+        for (const key of collectionKeys) {
+          this.database.prepare(`
+            INSERT INTO collection_revisions(collection_key, revision, updated_at) VALUES (?, 1, ?)
+            ON CONFLICT(collection_key) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at
+          `).run(key, timestamp)
+        }
+        this.database.prepare(`
+          UPDATE instance_state SET state_revision = state_revision + 1, updated_at = ? WHERE singleton_id = 1
+        `).run(timestamp)
+        return { result, revision: BigInt(this.#stateRevision()) }
+      })
+      const committed = transaction()
+      if (committed.revision !== null) {
+        this.events.updateCommittedRevision(committed.revision)
+        this.events.publish({
+          kind: 'entity.changed',
+          state_revision: String(committed.revision),
+          changes: committed.result.changes,
+          occurred_at: now()
+        })
+      }
+      return committed.result.value
+    })
+  }
+
+  #collectionKeysForChanges(changes: readonly ChangedEntityRef[]): readonly string[] {
+    const keys = new Set<string>()
+    for (const change of changes) {
+      if (change.entity_type === 'task') {
+        keys.add('tasks')
+      } else if (change.entity_type === 'agent' && change.owner_id !== null) {
+        keys.add(`task:${change.owner_id}:agents`)
+      } else if (change.entity_type === 'run') {
+        const match = /^\/api\/v1\/agents\/([^/]+)\/runs$/.exec(change.read_route)
+        if (match?.[1] !== undefined) keys.add(`agent:${match[1]}:runs`)
+      } else if (change.entity_type === 'step' && change.owner_id !== null) {
+        keys.add(`run:${change.owner_id}:steps`)
+      } else if (change.entity_type === 'model_attempt') {
+        const attempt = this.database.prepare(`
+          SELECT m.step_id, s.agent_id FROM model_attempts m
+          JOIN agent_sessions s ON s.session_id = m.session_id WHERE m.attempt_id = ?
+        `).get(change.entity_id) as Row | undefined
+        if (attempt !== undefined) {
+          const stepId = nullableField(attempt, 'step_id')
+          if (stepId !== null) keys.add(`step:${stepId}:attempts`)
+          keys.add(`agent:${stringField(attempt, 'agent_id')}:model-attempts`)
+        }
+      } else if (change.entity_type === 'partition' && change.owner_id !== null) {
+        keys.add(`step:${change.owner_id}:partitions`)
+      } else if (change.entity_type === 'call') {
+        keys.add('calls')
+        const call = this.database.prepare('SELECT step_id FROM calls WHERE call_id = ?').get(change.entity_id) as Row | undefined
+        const stepId = call === undefined ? null : nullableField(call, 'step_id')
+        if (stepId !== null) keys.add(`step:${stepId}:calls`)
+      }
+    }
+    return [...keys]
+  }
+}
+
+function taskSummary(row: Row): Row {
+  return {
+    task_id: stringField(row, 'task_id'),
+    title: stringField(row, 'title'),
+    archived_at: nullableField(row, 'archived_at'),
+    purge_after: nullableField(row, 'purge_after'),
+    created_at: stringField(row, 'created_at'),
+    updated_at: stringField(row, 'updated_at'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function agentSummary(row: Row, children: readonly string[]): Row {
+  const parent = nullableField(row, 'parent_agent_id')
+  return {
+    agent_id: stringField(row, 'agent_id'),
+    task_id: stringField(row, 'task_id'),
+    parent_agent_id: parent,
+    is_subagent: parent !== null,
+    subagent_list: children,
+    name: stringField(row, 'name'),
+    model: stringField(row, 'model'),
+    model_reasoning_effort: stringField(row, 'model_reasoning_effort'),
+    policy_preset: stringField(row, 'policy_preset'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function sessionSummary(row: Row): Row {
+  return {
+    session_id: stringField(row, 'session_id'),
+    agent_id: stringField(row, 'agent_id'),
+    context_revision: numberField(row, 'context_revision'),
+    context_high_water: numberField(row, 'context_ordinal_high_water'),
+    pending_seq_high_water: numberField(row, 'pending_seq_high_water')
+  }
+}
+
+function runSummary(row: Row): Row {
+  return {
+    run_id: stringField(row, 'run_id'),
+    session_id: stringField(row, 'session_id'),
+    retry_of_run_id: nullableField(row, 'retry_of_run_id'),
+    initial_step_pending: numberField(row, 'initial_step_pending') === 1,
+    tool_continuation_pending: numberField(row, 'tool_continuation_pending') === 1,
+    status: stringField(row, 'status'),
+    created_at: stringField(row, 'created_at'),
+    started_at: nullableField(row, 'started_at'),
+    ended_at: nullableField(row, 'ended_at'),
+    error_code: nullableField(row, 'error_code'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function stepSummary(row: Row): Row {
+  return {
+    step_id: stringField(row, 'step_id'),
+    run_id: stringField(row, 'run_id'),
+    step_ordinal: numberField(row, 'step_ordinal'),
+    status: stringField(row, 'status'),
+    stream_closed: numberField(row, 'stream_closed') === 1,
+    reactive_compaction_attempted: numberField(row, 'reactive_compaction_attempted') === 1,
+    assistant_message_id: nullableField(row, 'assistant_message_id'),
+    created_at: stringField(row, 'created_at'),
+    ended_at: nullableField(row, 'ended_at'),
+    error_code: nullableField(row, 'error_code'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function stepHistorySummary(row: Row): Row {
+  return {
+    ...stepSummary(row),
+    input_message_ids: parseStringArray(stringField(row, 'input_message_ids_json')),
+    goal_message_ids: parseStringArray(stringField(row, 'goal_message_ids_json')),
+    context_revision_at_start: numberField(row, 'context_revision_at_start'),
+    context_high_water: numberField(row, 'context_high_water')
+  }
+}
+
+function attemptSummary(row: Row): Row {
+  return {
+    attempt_id: stringField(row, 'attempt_id'),
+    attempt_kind: stringField(row, 'attempt_kind'),
+    session_id: stringField(row, 'session_id'),
+    step_id: nullableField(row, 'step_id'),
+    operation_id: nullableField(row, 'operation_id'),
+    operation_purpose: nullableField(row, 'operation_purpose'),
+    operation_run_id: nullableField(row, 'operation_run_id'),
+    operation_step_id: nullableField(row, 'operation_step_id'),
+    subject_call_id: nullableField(row, 'subject_call_id'),
+    attempt_ordinal: numberField(row, 'attempt_ordinal'),
+    status: stringField(row, 'status'),
+    reason: stringField(row, 'reason'),
+    provider_id: stringField(row, 'provider_id'),
+    model: stringField(row, 'model'),
+    content_started_at: nullableField(row, 'content_started_at'),
+    provider_input_tokens: nullableNumber(row, 'provider_input_tokens'),
+    provider_output_tokens: nullableNumber(row, 'provider_output_tokens'),
+    provider_context_window_tokens: nullableNumber(row, 'provider_context_window_tokens'),
+    error_code: nullableField(row, 'error_code'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function partitionSummary(row: Row): Row {
+  return {
+    partition_id: stringField(row, 'partition_id'),
+    step_id: stringField(row, 'step_id'),
+    attempt_id: stringField(row, 'attempt_id'),
+    partition_ordinal: numberField(row, 'partition_ordinal'),
+    kind: stringField(row, 'kind'),
+    is_closed: numberField(row, 'is_closed') === 1,
+    started_at: nullableField(row, 'started_at'),
+    completed_at: nullableField(row, 'completed_at')
+  }
+}
+
+export function callSummary(row: Row): Row {
+  const concurrency = JSON.parse(stringField(row, 'concurrency_json')) as ConcurrencyAnalysis
+  return {
+    call_id: stringField(row, 'call_id'),
+    source: stringField(row, 'source'),
+    step_id: nullableField(row, 'step_id'),
+    attempt_id: nullableField(row, 'attempt_id'),
+    partition_id: nullableField(row, 'partition_id'),
+    partition_ordinal: row.partition_ordinal === undefined ? null : nullableNumber(row, 'partition_ordinal'),
+    partition_kind: row.partition_kind === undefined ? null : nullableField(row, 'partition_kind'),
+    call_ordinal: nullableNumber(row, 'call_ordinal'),
+    requested_capability: stringField(row, 'requested_capability'),
+    capability_id: nullableField(row, 'capability_id'),
+    policy_value: nullableField(row, 'policy_value'),
+    effect_scope: nullableField(row, 'effect_scope'),
+    state: stringField(row, 'state'),
+    review_decision: nullableField(row, 'review_decision'),
+    outcome: nullableField(row, 'outcome'),
+    outcome_unknown: numberField(row, 'outcome_unknown') === 1,
+    error_code: nullableField(row, 'error_code'),
+    revision: numberField(row, 'revision'),
+    concurrency
+  }
+}
+
+function contextItemSummary(row: Row): Row {
+  const kind = stringField(row, 'kind')
+  const sourceId = kind === 'result' ? stringField(row, 'result_id')
+    : kind === 'artifact' ? stringField(row, 'artifact_id') : stringField(row, 'message_id')
+  return {
+    context_item_id: stringField(row, 'context_item_id'),
+    session_id: stringField(row, 'session_id'),
+    ordinal: numberField(row, 'ordinal'),
+    kind,
+    source_id: sourceId,
+    turn_group_id: stringField(row, 'turn_group_id'),
+    visible: numberField(row, 'visible') === 1,
+    created_at: stringField(row, 'created_at'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function pendingSummary(row: Row): Row {
+  return {
+    pending_message_id: stringField(row, 'pending_message_id'),
+    session_id: stringField(row, 'session_id'),
+    message_id: stringField(row, 'message_id'),
+    pending_seq: numberField(row, 'pending_seq'),
+    created_at: stringField(row, 'created_at')
+  }
+}
+
+function messageDocument(row: Row): Row {
+  return {
+    message_id: stringField(row, 'message_id'),
+    agent_id: stringField(row, 'agent_id'),
+    role: stringField(row, 'role'),
+    origin: stringField(row, 'origin'),
+    origin_agent_id: nullableField(row, 'origin_agent_id'),
+    body_text: stringField(row, 'body_text'),
+    structured: row.structured_json === null ? null : JSON.parse(stringField(row, 'structured_json')),
+    created_at: stringField(row, 'created_at'),
+    updated_at: stringField(row, 'updated_at'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function contextOverrideDocument(row: Row): Row {
+  return {
+    context_override_id: stringField(row, 'context_override_id'),
+    session_id: stringField(row, 'session_id'),
+    turn_group_id: stringField(row, 'turn_group_id'),
+    target_kind: stringField(row, 'target_kind'),
+    target_key: stringField(row, 'target_key'),
+    mode: stringField(row, 'mode'),
+    body_text: stringField(row, 'body_text'),
+    source_digest: stringField(row, 'source_digest'),
+    created_at: stringField(row, 'created_at'),
+    updated_at: stringField(row, 'updated_at'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function artifactDocument(row: Row): Row {
+  return {
+    artifact_id: stringField(row, 'artifact_id'),
+    producer_call_id: nullableField(row, 'producer_call_id'),
+    sha256: stringField(row, 'sha256'),
+    byte_length: numberField(row, 'byte_length'),
+    media_type: stringField(row, 'media_type'),
+    created_at: stringField(row, 'created_at')
+  }
+}
+
+function assignedCapabilitySummary(row: Row): Row {
+  return {
+    agent_id: stringField(row, 'agent_id'),
+    capability_id: stringField(row, 'capability_id'),
+    definition_version: stringField(row, 'definition_version'),
+    definition_digest: stringField(row, 'definition_digest'),
+    load_mode: stringField(row, 'load_mode'),
+    assigned_by: stringField(row, 'assigned_by'),
+    assigned_at: stringField(row, 'assigned_at')
+  }
+}
+
+function loadedCapabilitySummary(row: Row): Row {
+  return {
+    agent_id: stringField(row, 'agent_id'),
+    capability_id: stringField(row, 'capability_id'),
+    definition_digest: stringField(row, 'definition_digest'),
+    loaded_by: stringField(row, 'loaded_by'),
+    loaded_at: stringField(row, 'loaded_at'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function entity(
+  entity_type: ChangedEntityRef['entity_type'],
+  entity_id: string,
+  owner_id: string | null,
+  read_route: string,
+  revision: number | null,
+  change: ChangedEntityRef['change']
+): ChangedEntityRef {
+  return { entity_type, entity_id, owner_id, read_route, revision, change }
+}
+
+function stringField(row: Row, key: string): string {
+  const value = row[key]
+  if (typeof value !== 'string') throw new TypeError(`Expected ${key} to be a string.`)
+  return value
+}
+
+function nullableField(row: Row, key: string): string | null {
+  const value = row[key]
+  if (value === null) return null
+  return stringField(row, key)
+}
+
+function numberField(row: Row, key: string): number {
+  const value = row[key]
+  if (typeof value !== 'number') throw new TypeError(`Expected ${key} to be a number.`)
+  return value
+}
+
+function nullableNumber(row: Row, key: string): number | null {
+  const value = row[key]
+  if (value === null) return null
+  return numberField(row, key)
+}
+
+function utf8Prefix(value: string, maximumBytes: number): string {
+  let result = ''
+  let bytes = 0
+  for (const character of value) {
+    const characterBytes = Buffer.byteLength(character)
+    if (bytes + characterBytes > maximumBytes) break
+    result += character
+    bytes += characterBytes
+  }
+  return result
+}
+
+function utf8Suffix(value: string, maximumBytes: number): string {
+  const result: string[] = []
+  let bytes = 0
+  const characters = Array.from(value)
+  for (let index = characters.length - 1; index >= 0; index -= 1) {
+    const character = characters[index]
+    if (character === undefined) continue
+    const characterBytes = Buffer.byteLength(character)
+    if (bytes + characterBytes > maximumBytes) break
+    result.unshift(character)
+    bytes += characterBytes
+  }
+  return result.join('')
+}
+
+function compareCodePoint(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
+function parseJsonValue(value: string): unknown {
+  const parsed: unknown = JSON.parse(value)
+  return parsed
+}
+
+function parseOptionalJsonRecord(value: string | null): Readonly<Record<string, unknown>> | null {
+  if (value === null) return null
+  const parsed = parseJsonValue(value)
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Readonly<Record<string, unknown>>
+    : null
+}
+
+function concurrencyConflict(left: ConcurrencyAnalysis, right: ConcurrencyAnalysis): boolean {
+  return left.claims.some((a) => right.claims.some((b) => {
+    if (a.key !== b.key) return false
+    return a.access === 'exclusive' || b.access === 'exclusive' || a.access === 'write' || b.access === 'write'
+  }))
+}

@@ -6,7 +6,7 @@
 
 ## 项目状态
 
-`lens-core` 是 Lens Harness 的后端核心仓库。仓库当前处于架构阶段，没有 `package.json`、应用源码或可运行实现。
+`lens-core` 是 Lens Harness 的后端核心仓库。仓库包含 TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server、Node.js 入口和测试；架构文档仍是行为与验收依据。
 
 v1 把 Windows 11 x64 和 Linux x64 作为首发目标。不得声称仓库已经支持其他平台或 CPU 架构。
 
@@ -73,7 +73,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 6. 使用仓库实际存在的脚本验证。
 7. 检查最终差异、链接、术语和未提交文件。
 
-当前仓库没有可运行脚本。不得编造 `pnpm`、Node.js 或 Bun 命令。实现加入后，必须从 `package.json` 和锁文件读取实际命令及版本。
+必须从 `package.json` 和 `pnpm-lock.yaml` 读取实际命令及版本。当前脚本包括 `pnpm test`、`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run dev` 和 `pnpm start`；不得编造其他命令。
 
 ## 测试与交付
 

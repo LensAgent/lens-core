@@ -3,7 +3,16 @@ node_modules/
 
 # Build artifacts
 build/
+dist/
 *.tsbuildinfo
+
+# Runtime data
+data/
+artifacts/
+config/pair.json
+*.db
+*.db-shm
+*.db-wal
 
 # Logs
 *.log
@@ -29,4 +38,4 @@ Thumbs.db
 # Test coverage
 coverage/
 
-# Note: waste/ 不在此忽略 —— 废弃文件需入库归档并记 waste.log,绝不直接删除
+# Note: waste/ is archived history and remains tracked.

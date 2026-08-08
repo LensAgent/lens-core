@@ -1,0 +1,42 @@
+{
+  "name": "lens-core",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.16.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "tsx apps/lens/src/entry/node.ts",
+    "start": "node dist/apps/lens/src/entry/node.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "4.0.30",
+    "@ai-sdk/openai": "4.0.30",
+    "@ai-sdk/openai-compatible": "3.0.23",
+    "@fastify/type-provider-typebox": "6.1.0",
+    "@sinclair/typebox": "0.34.52",
+    "ai": "7.0.52",
+    "better-sqlite3": "13.0.3",
+    "fastify": "5.11.2",
+    "json-canonicalize": "2.0.0",
+    "jsonc-parser": "3.3.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.2",
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "24.10.1",
+    "eslint": "9.39.2",
+    "fast-check": "4.5.3",
+    "tsx": "4.21.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.53.1",
+    "vitest": "4.1.10"
+  }
+}

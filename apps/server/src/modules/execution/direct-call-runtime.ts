@@ -1,0 +1,312 @@
+import type { AdapterOutput, ConcurrencyAnalysis, LensError } from '../../../../../packages/contracts/src/index.js'
+import { isLensError, lensError } from '../../../../../packages/contracts/src/index.js'
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
+import { createId, digestBytes, digestJson } from '../../shared/codec.js'
+import { Mutex } from '../../shared/mutex.js'
+import type { CapabilityRegistry } from '../capability/registry.js'
+import { analysesConflict, failClosedConcurrency, fileClaim } from '../scheduler/concurrency.js'
+import type { LensStore } from '../store/store.js'
+import { ArtifactCoordinator } from './artifact-coordinator.js'
+
+interface ActiveLease {
+  readonly callId: string
+  readonly adapterId: string
+  readonly stepId: string | null
+  readonly analysis: ConcurrencyAnalysis
+  readonly controller: AbortController
+}
+
+interface CallSummaryLike {
+  readonly call_id: string
+  readonly capability_id: string | null
+  readonly step_id: string | null
+  readonly revision: number
+  readonly state: string
+  readonly concurrency: ConcurrencyAnalysis
+  readonly error_code: string | null
+}
+
+interface CallDetailLike {
+  readonly summary: CallSummaryLike
+  readonly arguments: Readonly<Record<string, unknown>> | null
+  readonly agent_id: string | null
+}
+
+export class DirectCallRuntime {
+  readonly #mutex = new Mutex()
+  readonly #leases = new Map<string, ActiveLease>()
+  readonly artifactCoordinator: ArtifactCoordinator
+  #onAgentReady: ((agentId: string) => void) | undefined
+  #stopping = false
+  #limits: { readonly instanceMax: number; readonly perAdapterMax: number; readonly perStepMax: number }
+
+  constructor(
+    private readonly store: LensStore,
+    private readonly registry: CapabilityRegistry,
+    private readonly workspaceRoot: string,
+    limits: {
+      readonly instanceMax: number
+      readonly perAdapterMax: number
+      readonly perStepMax: number
+    },
+    private readonly artifactRoot: string = resolve(workspaceRoot, 'artifacts'),
+    artifactCoordinator = new ArtifactCoordinator()
+  ) {
+    this.#limits = limits
+    this.artifactCoordinator = artifactCoordinator
+  }
+
+  setAgentReadyHandler(handler: (agentId: string) => void): void {
+    this.#onAgentReady = handler
+  }
+
+  updateLimits(limits: { readonly instanceMax: number; readonly perAdapterMax: number; readonly perStepMax: number }): void {
+    this.#limits = limits
+  }
+
+  async shutdown(graceMs = 5000): Promise<void> {
+    this.#stopping = true
+    for (const lease of this.#leases.values()) lease.controller.abort()
+    const deadline = Date.now() + graceMs
+    while (this.#leases.size > 0 && Date.now() < deadline) {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 10))
+    }
+  }
+
+  unconfirmedCallIds(): readonly string[] {
+    return [...this.#leases.keys()]
+  }
+
+  async create(input: {
+    readonly clientId: string
+    readonly idempotencyKey: string
+    readonly capabilityId: string
+    readonly arguments: Readonly<Record<string, unknown>>
+  }): Promise<Readonly<Record<string, unknown>>> {
+    if (this.#stopping) throw lensError('STORE_UNAVAILABLE', 'The Runtime is shutting down.', 503)
+    const requestDigest = digestJson({
+      version: 'wire-request-v1',
+      client_id: input.clientId,
+      capability_id: input.capabilityId,
+      arguments: input.arguments
+    })
+    const replay = this.store.directCallReplay(input.clientId, input.idempotencyKey, requestDigest)
+    if (replay !== null) return replay
+    const registered = this.registry.resolve(input.capabilityId)
+    const args = this.registry.validateArguments(input.capabilityId, input.arguments)
+    const scope = registered.definition.staticEffectScope ?? 'full'
+    const analysis = analyzeCapabilityConcurrency(registered.definition.concurrencyAnalyzerId, args, this.workspaceRoot)
+    const call = await this.store.createDirectCall({
+      clientId: input.clientId,
+      idempotencyKey: input.idempotencyKey,
+      requestDigest,
+      requestedCapability: input.capabilityId,
+      definition: registered,
+      arguments: args,
+      effectScope: scope,
+      concurrency: analysis
+    })
+    const summary = call as unknown as CallSummaryLike
+    if (summary.state === 'QUEUED') void this.kick(summary.call_id)
+    return call
+  }
+
+  async kick(callId: string): Promise<void> {
+    if (this.#stopping) return
+    const lease = await this.#mutex.runExclusive(async () => {
+      if (this.#leases.has(callId) || this.#leases.size >= this.#limits.instanceMax) return null
+      const detail = this.store.callDetail(callId) as unknown as CallDetailLike
+      if (detail.summary.state !== 'QUEUED') return null
+      const capability = detail.summary.capability_id === null
+        ? null
+        : this.registry.resolve(detail.summary.capability_id)
+      const adapterCount = [...this.#leases.values()].filter(
+        (item) => item.adapterId === (capability?.definition.adapterId ?? 'core.validation-error')
+      ).length
+      if (adapterCount >= this.#limits.perAdapterMax) return null
+      if (detail.summary.step_id !== null) {
+        const stepCount = [...this.#leases.values()].filter(
+          (item) => item.stepId === detail.summary.step_id
+        ).length
+        if (stepCount >= this.#limits.perStepMax) return null
+      }
+      if ([...this.#leases.values()].some((item) => analysesConflict(item.analysis, detail.summary.concurrency))) return null
+      const candidate: ActiveLease = {
+        callId,
+        adapterId: capability?.definition.adapterId ?? 'core.validation-error',
+        stepId: detail.summary.step_id,
+        analysis: detail.summary.concurrency,
+        controller: new AbortController()
+      }
+      this.#leases.set(callId, candidate)
+      try {
+        await this.store.startCall(callId, detail.summary.revision)
+        return candidate
+      } catch {
+        this.#leases.delete(callId)
+        return null
+      }
+    })
+    if (lease === null) return
+    void this.#execute(lease)
+  }
+
+  cancel(callId: string): void {
+    this.#leases.get(callId)?.controller.abort()
+  }
+
+  async #execute(lease: ActiveLease): Promise<void> {
+    try {
+      const detail = this.store.callDetail(lease.callId) as unknown as CallDetailLike
+      if (detail.summary.capability_id === null || detail.arguments === null) {
+        await this.store.completeCall({
+          callId: lease.callId,
+          expectedRevision: detail.summary.revision,
+          outcome: 'failed',
+          text: 'The model produced an invalid Capability call.',
+          structured: { error_code: detail.summary.error_code ?? 'CALL_ARGUMENTS_INVALID' },
+          truncated: false,
+          errorCode: detail.summary.error_code ?? 'CALL_ARGUMENTS_INVALID'
+        })
+        return
+      }
+      const registered = this.registry.resolve(detail.summary.capability_id)
+      const output = await registered.adapter.execute({
+        callId: lease.callId,
+        capability: registered.definition,
+        arguments: detail.arguments,
+        agentId: detail.agent_id,
+        workspaceRoot: this.workspaceRoot
+      }, lease.controller.signal)
+      const normalized = normalizeOutput(output, registered.definition.outputLimitBytes)
+      const artifacts = await persistArtifacts(this.artifactRoot, this.artifactCoordinator, output.artifacts ?? [])
+      try {
+        await this.store.completeCall({
+          callId: lease.callId,
+          expectedRevision: detail.summary.revision,
+          outcome: 'success',
+          text: normalized.text,
+          structured: normalized.structured,
+          truncated: normalized.truncated,
+          errorCode: null,
+          artifacts
+        })
+      } catch (error) {
+        await Promise.all(artifacts.map((artifact) => rm(artifact.filePath, { force: true })))
+        throw error
+      }
+    } catch (error) {
+      const detail = this.store.callDetail(lease.callId) as unknown as CallDetailLike
+      if (detail.summary.state === 'EXECUTING') {
+        const failure = normalizeError(error)
+        await this.store.completeCall({
+          callId: lease.callId,
+          expectedRevision: detail.summary.revision,
+          outcome: lease.controller.signal.aborted ? 'cancelled' : 'failed',
+          text: failure.safeMessage,
+          structured: { error_code: failure.code },
+          truncated: false,
+          errorCode: failure.code,
+          outcomeUnknown: lease.controller.signal.aborted
+        })
+      }
+    } finally {
+      await this.#mutex.runExclusive(() => { this.#leases.delete(lease.callId) })
+      const finished = this.store.callDetail(lease.callId) as unknown as CallDetailLike
+      if (finished.summary.step_id !== null) {
+        const yielded = await this.store.yieldStepIfReady(finished.summary.step_id)
+        if (yielded.yielded && yielded.agentId !== null) this.#onAgentReady?.(yielded.agentId)
+      }
+      if (!this.#stopping) {
+        const queued = this.store.callsPage(undefined, 'QUEUED').items as unknown as readonly CallSummaryLike[]
+        for (const call of queued) void this.kick(call.call_id)
+        for (const agentId of this.store.readyAgentIds()) this.#onAgentReady?.(agentId)
+      }
+    }
+  }
+}
+
+export function analyzeCapabilityConcurrency(
+  analyzerId: string | undefined,
+  args: Readonly<Record<string, unknown>>,
+  workspaceRoot: string
+): ConcurrencyAnalysis {
+  if (analyzerId === 'core.read-only') {
+    return { safe: true, claims: [{ key: 'global:echo', access: 'read' }], reason: 'read-only function' }
+  }
+  if (analyzerId === 'core.file' && typeof args.path === 'string') {
+    return fileClaim(workspaceRoot, args.path, 'content' in args ? 'write' : 'read')
+  }
+  if (analyzerId === 'core.agent-capabilities') {
+    return { safe: false, claims: [{ key: 'global:agent-capabilities', access: 'exclusive' }], reason: 'agent state mutation' }
+  }
+  if (analyzerId === 'core.process') return failClosedConcurrency('arbitrary process')
+  return failClosedConcurrency('missing concurrency analyzer')
+}
+
+function normalizeOutput(
+  output: AdapterOutput,
+  limit: number
+): { readonly text: string | null; readonly structured: Readonly<Record<string, unknown>> | readonly unknown[] | null; readonly truncated: boolean } {
+  const text = output.text ?? null
+  if (text === null || Buffer.byteLength(text) <= limit) {
+    return { text, structured: output.structured ?? null, truncated: false }
+  }
+  const bytes = Buffer.from(text)
+  return { text: bytes.subarray(0, limit).toString('utf8'), structured: output.structured ?? null, truncated: true }
+}
+
+function normalizeError(error: unknown): Pick<LensError, 'code' | 'safeMessage'> {
+  return isLensError(error)
+    ? error
+    : { code: 'INTERNAL_ERROR', safeMessage: 'The Capability execution failed.' }
+}
+
+async function persistArtifacts(
+  root: string,
+  coordinator: ArtifactCoordinator,
+  candidates: NonNullable<AdapterOutput['artifacts']>
+): Promise<readonly {
+  readonly artifactId: string
+  readonly filePath: string
+  readonly sha256: string
+  readonly byteLength: number
+  readonly mediaType: string
+}[]> {
+  if (candidates.length === 0) return []
+  await mkdir(root, { recursive: true })
+  const persisted: Array<{
+    artifactId: string
+    filePath: string
+    sha256: string
+    byteLength: number
+    mediaType: string
+  }> = []
+  try {
+    for (const candidate of candidates) {
+      const artifactId = createId('artifact')
+      const safeName = candidate.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || 'artifact.bin'
+      const filePath = resolve(root, `${artifactId.replace(':', '_')}-${safeName}`)
+      const temporary = `${filePath}.${process.pid}.tmp`
+      await coordinator.register(filePath)
+      try {
+        await writeFile(temporary, candidate.bytes, { flag: 'wx' })
+        await rename(temporary, filePath)
+        persisted.push({
+          artifactId,
+          filePath,
+          sha256: digestBytes(candidate.bytes),
+          byteLength: candidate.bytes.byteLength,
+          mediaType: candidate.mediaType
+        })
+      } finally {
+        await coordinator.unregister(filePath)
+      }
+    }
+    return persisted
+  } catch (error) {
+    await Promise.all(persisted.map((artifact) => rm(artifact.filePath, { force: true })))
+    throw error
+  }
+}
