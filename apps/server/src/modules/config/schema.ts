@@ -2,6 +2,12 @@ import { Type, type Static } from '@sinclair/typebox'
 
 const PositiveInt = Type.Integer({ minimum: 1 })
 const NullableString = Type.Union([Type.String(), Type.Null()])
+const ReasoningEffortSchema = Type.String({
+  minLength: 1,
+  maxLength: 64,
+  pattern: '^[A-Za-z0-9._:-]+$'
+})
+const PolicyPresetNameSchema = Type.String({ minLength: 1, maxLength: 256 })
 const SecretReference = Type.Object(
   {
     env: Type.String({ minLength: 1 }),
@@ -10,12 +16,53 @@ const SecretReference = Type.Object(
   { additionalProperties: false }
 )
 
+export type ModelReference = `${string}/${string}`
+
+const ModelReferenceSchema = Type.String({ minLength: 3, maxLength: 512, pattern: '^[^/]+/.+$' })
+
+const ProviderRoutingSchema = Type.Object({
+  retryMaxAttempts: PositiveInt,
+  fallback: Type.Array(ModelReferenceSchema, { maxItems: 16, uniqueItems: true })
+}, { additionalProperties: false })
+
+const RoleSchema = Type.Object({
+  model: ModelReferenceSchema,
+  modelReasoningEffort: ReasoningEffortSchema,
+  policyPreset: Type.Union([PolicyPresetNameSchema, Type.Null()]),
+  capabilities: Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true }),
+  contextStrategy: NullableString,
+  providerRouting: ProviderRoutingSchema
+}, { additionalProperties: false })
+
+const ContextProjectionSchema = Type.Object({
+  toolResultMaxTokens: Type.Optional(PositiveInt),
+  snip: Type.Optional(Type.Object({
+    triggerTokens: PositiveInt,
+    retainedTokens: PositiveInt
+  }, { additionalProperties: false })),
+  microcompact: Type.Optional(Type.Object({
+    triggerTokens: PositiveInt,
+    projectedTokens: PositiveInt
+  }, { additionalProperties: false })),
+  contextCollapse: Type.Optional(Type.Object({
+    triggerTokens: PositiveInt,
+    projectedTokens: PositiveInt
+  }, { additionalProperties: false })),
+  stageVersion: Type.Optional(Type.String({ minLength: 1 }))
+}, { additionalProperties: false })
+
+const CompactionSchema = Type.Object({
+  preservedSegmentTokens: Type.Optional(PositiveInt),
+  preservedSegmentBytes: Type.Optional(PositiveInt),
+  summaryMaxTokens: Type.Optional(PositiveInt)
+}, { additionalProperties: false })
+
 const ProviderModelSchema = Type.Object(
   {
-    providerModelId: Type.String({ minLength: 1 }),
     contextWindowTokens: Type.Optional(PositiveInt),
     usageReliable: Type.Optional(Type.Boolean()),
-    cacheSupported: Type.Optional(Type.Boolean())
+    cacheSupported: Type.Optional(Type.Boolean()),
+    harnessProfile: Type.Optional(Type.String({ minLength: 1 }))
   },
   { additionalProperties: false }
 )
@@ -56,39 +103,66 @@ export const HarnessConfigSchema = Type.Object(
     ),
     database: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
     artifacts: Type.Object({ directory: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
-    plugins: Type.Optional(
-      Type.Object({ directory: Type.String({ minLength: 1 }) }, { additionalProperties: false })
-    ),
     providers: Type.Record(Type.String({ minLength: 1 }), ProviderSchema),
-    modelRoles: Type.Object(
+    modelHarnessProfiles: Type.Optional(Type.Record(
+      Type.String({ minLength: 1 }),
+      Type.Object({
+        version: PositiveInt,
+        systemPrompt: Type.Object({
+          sourceVersion: Type.String({ minLength: 1 }),
+          content: Type.String({ minLength: 1 }),
+          container: Type.Literal('system')
+        }, { additionalProperties: false }),
+        context: Type.Object({
+          segmentOrder: Type.Array(Type.String({ minLength: 1 }), { minItems: 1, uniqueItems: true }),
+          preserveProviderVisibleOrder: Type.Literal(true),
+          allowExternalTransforms: Type.Literal(false)
+        }, { additionalProperties: false }),
+        semantics: Type.Object({
+          reasoningStateRoundTrip: Type.Union([
+            Type.Literal('required'), Type.Literal('optional'), Type.Literal('forbidden')
+          ]),
+          thinkingContinuation: Type.Union([
+            Type.Literal('required'), Type.Literal('optional'), Type.Literal('forbidden')
+          ]),
+          toolResultOrder: Type.Literal('call_ordinal'),
+          structuredOutput: Type.Union([Type.Literal('supported'), Type.Literal('unsupported')]),
+          toolDescriptionStyle: Type.String({ minLength: 1 }),
+          recoveryConstraints: Type.Object({
+            partialResponseResume: Type.Literal('forbidden'),
+            preserveReasoningState: Type.Boolean()
+          }, { additionalProperties: false })
+        }, { additionalProperties: false }),
+        effort: Type.Object({
+          allowed: Type.Array(ReasoningEffortSchema, { minItems: 1, uniqueItems: true }),
+          default: ReasoningEffortSchema
+        }, { additionalProperties: false }),
+        cache: Type.Object({
+          enabledByDefault: Type.Boolean(),
+          minimumEligiblePrefixTokens: PositiveInt,
+          maximumBreakpoints: Type.Integer({ minimum: 0 }),
+          segmentStability: Type.Record(Type.String({ minLength: 1 }), Type.Union([
+            Type.Literal('stable'), Type.Literal('dynamic'), Type.Literal('unknown')
+          ]))
+        }, { additionalProperties: false })
+      }, { additionalProperties: false })
+    )),
+    roles: Type.Object(
       {
-        default: Type.String({ minLength: 3 }),
-        compactor: Type.Optional(Type.String({ minLength: 3 })),
-        'auto-review': Type.Optional(Type.String({ minLength: 3 }))
-      },
-      { additionalProperties: false }
-    ),
-    providerRouting: Type.Object(
-      {
-        retry: Type.Object({ maxAttempts: PositiveInt }, { additionalProperties: false }),
-        fallback: Type.Array(Type.String({ minLength: 3 }))
+        agent: RoleSchema,
+        subagent: RoleSchema,
+        compactor: RoleSchema,
+        'auto-review': RoleSchema
       },
       { additionalProperties: false }
     ),
     tokenizer: Type.Object({ mode: Type.Literal('unavailable') }, { additionalProperties: false }),
     policyPresets: Type.Record(
-      Type.String({ minLength: 1 }),
+      PolicyPresetNameSchema,
       Type.Object(
         { capabilities: Type.Record(Type.String({ minLength: 1 }), PolicyValueSchema) },
         { additionalProperties: false }
       )
-    ),
-    defaults: Type.Object(
-      {
-        modelReasoningEffort: Type.String({ minLength: 1 }),
-        policyPreset: Type.String({ minLength: 1 })
-      },
-      { additionalProperties: false }
     ),
     concurrency: Type.Object(
       { instanceMax: PositiveInt, perStepMax: PositiveInt, perAdapterMax: PositiveInt },
@@ -110,10 +184,23 @@ export const HarnessConfigSchema = Type.Object(
         { additionalProperties: false }
       )
     ),
-    contextProjection: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-    compaction: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-    autoReview: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-    providerPromptCache: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+    contextProjection: Type.Optional(ContextProjectionSchema),
+    compaction: Type.Optional(CompactionSchema),
+    autoReview: Type.Object({
+      timeoutMs: PositiveInt,
+      goalMaxBytes: PositiveInt
+    }, { additionalProperties: false }),
+    executive: Type.Object({
+      verification: Type.Array(Type.Object({
+        id: Type.String({ minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]*$' }),
+        description: Type.String({ minLength: 1, maxLength: 16384 })
+      }, { additionalProperties: false }), { maxItems: 128 })
+    }, { additionalProperties: false }),
+    providerPromptCache: Type.Optional(Type.Object({
+      enabled: Type.Optional(Type.Boolean()),
+      minimumEligiblePrefixTokens: Type.Optional(PositiveInt),
+      maximumBreakpoints: Type.Optional(Type.Integer({ minimum: 0 }))
+    }, { additionalProperties: false })),
     historyRetention: Type.Object(
       {
         purgeMode: Type.Union([Type.Literal('manual'), Type.Literal('after_days')]),

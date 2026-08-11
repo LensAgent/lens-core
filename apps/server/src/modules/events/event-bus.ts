@@ -11,6 +11,11 @@ export interface RuntimeDigests {
   readonly runtimeContractDigest: string
 }
 
+export interface RuntimeMetadataSnapshot {
+  readonly metadataRevision: string
+  readonly digests: RuntimeDigests
+}
+
 export interface EventSubscription {
   readonly id: string
   next(signal?: AbortSignal): Promise<RuntimeEvent | null>
@@ -79,9 +84,18 @@ export class EventBus {
     this.#stateRevision = revision
   }
 
-  updateMetadata(digests: RuntimeDigests): void {
-    this.#metadataRevision += 1n
-    this.#digests = digests
+  async updateMetadata(digests: RuntimeDigests): Promise<void> {
+    await this.#mutex.runExclusive(() => {
+      this.#metadataRevision += 1n
+      this.#digests = Object.freeze({ ...digests })
+    })
+  }
+
+  async withMetadataSnapshot<T>(reader: (snapshot: RuntimeMetadataSnapshot) => Promise<T> | T): Promise<T> {
+    return this.#mutex.runExclusive(() => reader({
+      metadataRevision: String(this.#metadataRevision),
+      digests: { ...this.#digests }
+    }))
   }
 
   async subscribe(clientId?: string): Promise<EventSubscription> {

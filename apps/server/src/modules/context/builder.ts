@@ -35,6 +35,22 @@ export interface ContextItemSource {
   readonly error_code?: string | null
   readonly outcome_unknown?: boolean
   readonly fact_digest: string
+  readonly source_version: number
+  readonly source_item_ids?: readonly string[]
+}
+
+export interface ContextSourceMapEntry {
+  readonly output_context_item_id: string
+  readonly source_item_ids: readonly string[]
+}
+
+export interface ContextSourceResult {
+  readonly segments: readonly ContextItemSource[]
+  readonly source_map: readonly ContextSourceMapEntry[]
+  readonly source_id: 'core.context-source'
+  readonly source_version: '1'
+  readonly input_digest: string
+  readonly output_digest: string
 }
 
 export interface OverrideInput {
@@ -63,6 +79,7 @@ export interface ProviderNeutralSegment {
   readonly source_item_ids: readonly string[]
   readonly applied_override_ids: readonly string[]
   readonly fact_digest: string
+  readonly source_version: number
 }
 
 export interface ContextBuildSettings {
@@ -95,50 +112,81 @@ export function defaultContextBuildSettings(): ContextBuildSettings {
   }
 }
 
+export function compactionProjectionDigest(segments: unknown): string {
+  return digestJson({
+    version: 'compaction-context-projection-v1',
+    segments
+  })
+}
+
 export function resolveContextBuildSettings(
-  overrides: Readonly<Record<string, unknown>> | undefined,
+  overrides: Readonly<HarnessConfig['contextProjection']> | undefined,
+  compaction: Readonly<HarnessConfig['compaction']> | undefined,
   contextWindowTokens: number | null,
   outputReserveTokens: number,
   safetyMarginTokens: number
 ): ContextBuildSettings {
-  const source = overrides ?? {}
-  const positive = (key: string, fallback: number): number => {
-    const value = source[key]
+  const positive = (value: unknown, fallback: number): number => {
     return Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : fallback
   }
   return {
     limits: {
-      toolResultMaxTokens: positive('toolResultMaxTokens', DEFAULT_PROJECTION_LIMITS.toolResultMaxTokens),
-      snipTriggerTokens: positive('snipTriggerTokens', DEFAULT_PROJECTION_LIMITS.snipTriggerTokens),
-      snipRetainedTokens: positive('snipRetainedTokens', DEFAULT_PROJECTION_LIMITS.snipRetainedTokens),
-      microcompactTriggerTokens: positive('microcompactTriggerTokens', DEFAULT_PROJECTION_LIMITS.microcompactTriggerTokens),
-      microcompactProjectedTokens: positive('microcompactProjectedTokens', DEFAULT_PROJECTION_LIMITS.microcompactProjectedTokens),
-      contextCollapseTriggerTokens: positive('contextCollapseTriggerTokens', DEFAULT_PROJECTION_LIMITS.contextCollapseTriggerTokens),
-      contextCollapseProjectedTokens: positive('contextCollapseProjectedTokens', DEFAULT_PROJECTION_LIMITS.contextCollapseProjectedTokens),
-      preservedSegmentTokens: positive('preservedSegmentTokens', DEFAULT_PROJECTION_LIMITS.preservedSegmentTokens),
-      minimumEligiblePrefixTokens: positive('minimumEligiblePrefixTokens', DEFAULT_PROJECTION_LIMITS.minimumEligiblePrefixTokens)
+      toolResultMaxTokens: positive(overrides?.toolResultMaxTokens, DEFAULT_PROJECTION_LIMITS.toolResultMaxTokens),
+      snipTriggerTokens: positive(overrides?.snip?.triggerTokens, DEFAULT_PROJECTION_LIMITS.snipTriggerTokens),
+      snipRetainedTokens: positive(overrides?.snip?.retainedTokens, DEFAULT_PROJECTION_LIMITS.snipRetainedTokens),
+      microcompactTriggerTokens: positive(overrides?.microcompact?.triggerTokens, DEFAULT_PROJECTION_LIMITS.microcompactTriggerTokens),
+      microcompactProjectedTokens: positive(overrides?.microcompact?.projectedTokens, DEFAULT_PROJECTION_LIMITS.microcompactProjectedTokens),
+      contextCollapseTriggerTokens: positive(overrides?.contextCollapse?.triggerTokens, DEFAULT_PROJECTION_LIMITS.contextCollapseTriggerTokens),
+      contextCollapseProjectedTokens: positive(overrides?.contextCollapse?.projectedTokens, DEFAULT_PROJECTION_LIMITS.contextCollapseProjectedTokens),
+      preservedSegmentTokens: positive(compaction?.preservedSegmentTokens, DEFAULT_PROJECTION_LIMITS.preservedSegmentTokens),
+      minimumEligiblePrefixTokens: DEFAULT_PROJECTION_LIMITS.minimumEligiblePrefixTokens
     },
-    stageVersion: typeof source.stageVersion === 'string' && source.stageVersion.length > 0
-      ? source.stageVersion
+    stageVersion: typeof overrides?.stageVersion === 'string' && overrides.stageVersion.length > 0
+      ? overrides.stageVersion
       : 'projection-v1',
     contextWindowTokens,
-    outputReserveTokens: positive('outputReserveTokens', outputReserveTokens),
-    safetyMarginTokens: positive('safetyMarginTokens', safetyMarginTokens)
+    outputReserveTokens: positive(outputReserveTokens, 16000),
+    safetyMarginTokens: positive(safetyMarginTokens, 4096)
   }
 }
 
-export function contextBuildSettingsFromConfig(config: Readonly<HarnessConfig>): ContextBuildSettings {
-  const reference = config.modelRoles.default
-  const slash = reference.indexOf('/')
-  const provider = slash > 0 ? reference.slice(0, slash) : ''
-  const model = slash > 0 ? reference.slice(slash + 1) : ''
-  const contextWindowTokens = config.providers[provider]?.models[model]?.contextWindowTokens ?? null
+export function contextBuildSettingsFromConfig(
+  config: Readonly<HarnessConfig>,
+  reference = config.roles.agent.model
+): ContextBuildSettings {
+  const contextWindowTokens = Object.values(config.providers)
+    .map((provider) => provider.models[reference])
+    .find((model) => model !== undefined)
+    ?.contextWindowTokens ?? null
   return resolveContextBuildSettings(
     config.contextProjection,
+    config.compaction,
     contextWindowTokens,
     config.contextBudget?.outputReserveTokens ?? 16000,
     config.contextBudget?.safetyMarginTokens ?? 4096
   )
+}
+
+export function buildContextSource(
+  sources: readonly ContextItemSource[],
+  configDigest: string,
+  registryDigest: string
+): ContextSourceResult {
+  const input = { version: 'context-source-input-v1', sources, config_digest: configDigest, registry_digest: registryDigest }
+  const inputDigest = digestJson(input)
+  const segments = structuredClone(sources)
+  const sourceMap = segments.map((segment) => ({
+    output_context_item_id: segment.context_item_id,
+    source_item_ids: segment.source_item_ids ?? [segment.context_item_id]
+  }))
+  return freezeDeep({
+    segments,
+    source_map: sourceMap,
+    source_id: 'core.context-source' as const,
+    source_version: '1' as const,
+    input_digest: inputDigest,
+    output_digest: digestJson({ version: 'context-source-output-v1', segments, source_map: sourceMap })
+  })
 }
 
 interface WorkingUnit {
@@ -156,6 +204,7 @@ interface WorkingUnit {
   readonly outcomeUnknown: boolean
   readonly sourceItemIds: readonly string[]
   readonly factDigest: string
+  readonly sourceVersion: number
   text: string
   appliedOverrideIds: readonly string[]
 }
@@ -217,7 +266,8 @@ export function buildProviderNeutralUnits(
     outcome_unknown: unit.outcomeUnknown,
     source_item_ids: unit.sourceItemIds,
     applied_override_ids: unit.appliedOverrideIds,
-    fact_digest: unit.factDigest
+    fact_digest: unit.factDigest,
+    source_version: unit.sourceVersion
   }))
 }
 
@@ -251,8 +301,9 @@ function makePartUnit(source: ContextItemSource, part: MessagePartSource): Worki
     outcome: null,
     errorCode: null,
     outcomeUnknown: false,
-    sourceItemIds: [source.context_item_id],
+    sourceItemIds: source.source_item_ids ?? [source.context_item_id],
     factDigest,
+    sourceVersion: source.source_version,
     text,
     appliedOverrideIds: []
   }
@@ -272,8 +323,9 @@ function makeItemUnit(source: ContextItemSource): WorkingUnit {
     outcome: source.outcome ?? null,
     errorCode: source.error_code ?? null,
     outcomeUnknown: source.outcome_unknown ?? false,
-    sourceItemIds: [source.context_item_id],
+    sourceItemIds: source.source_item_ids ?? [source.context_item_id],
     factDigest: source.fact_digest,
+    sourceVersion: source.source_version,
     text: source.text,
     appliedOverrideIds: []
   }
@@ -323,6 +375,7 @@ function collapseRegion(matched: readonly WorkingUnit[], override: OverrideInput
     outcomeUnknown: first?.outcomeUnknown ?? false,
     sourceItemIds,
     factDigest,
+    sourceVersion: first?.sourceVersion ?? 0,
     text: override.body_text,
     appliedOverrideIds: applied
   }
@@ -423,4 +476,11 @@ export function projectedSegments(
       projection_decision: projected?.decision ?? null
     }
   })
+}
+
+function freezeDeep<T>(value: T, seen = new WeakSet<object>()): T {
+  if (typeof value !== 'object' || value === null || seen.has(value)) return value
+  seen.add(value)
+  for (const child of Object.values(value as Readonly<Record<string, unknown>>)) freezeDeep(child, seen)
+  return Object.freeze(value)
 }

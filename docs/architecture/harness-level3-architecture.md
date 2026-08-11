@@ -10,7 +10,7 @@
 
 | 改动 | 必读分册 |
 |---|---|
-| 运行时、模块、插件、启动 | [01 技术栈与模块](harness-level3/01-stack-and-module-map.md) |
+| 运行时、模块、Adapter、启动 | [01 技术栈与模块](harness-level3/01-stack-and-module-map.md) |
 | HTTP、设备白名单、TLS、SSE | [02 HTTP 与 Access](harness-level3/02-http-access-contracts.md) |
 | 核心 Route 的请求、响应和分页 | [02A HTTP Route Schema](harness-level3/02a-http-route-schemas.md) |
 | SQLite、表、索引、ModelAttempt、Artifact | [03 SQLite 与数据存储](harness-level3/03-sqlite-schema-and-content-store.md) |
@@ -30,10 +30,16 @@
 - 普通子进程执行进程类 Capability。
 - SQLite WAL 保存业务事实。
 - RuntimeEvent 只发送临时通知。
-- 插件可以替换 Harness 模块并增加 Capability。
+- v1 只加载仓库内的核心 Adapter 和 Capability。插件属于 v2+ 候选能力。
 - Provider 通过 AI SDK 包接入，并使用 `provider/model` 引用消歧。
+- Lens 使用 Kernel、versioned Port、AdapterManifest 和可替换 Strategy。Kernel 不导入具体 Provider、MCP、LSP 或 Worker SDK。
+- 版本化 Model Harness Profile 定义 Provider-neutral 模型行为合同。Profile 不属于 input-only Frozen Sampling Round。
+- Provider Adapter wire 兼容与模型对 Profile 的行为兼容分别声明和验证。
+- Runtime 为每个目标 Profile 生成不可变 Prepared Model Attempt 和 Processed Context。
+- Cache Planner 只生成 metadata-only Prefix Manifest、Provider-visible fingerprint、stability/barrier/divergence 诊断和 breakpoint 计划。当前架构不应用 Provider wire hints。
+- Agent IR、User Intent Ledger、Evidence、Progress Guard、Verification、Capability Virtualization、Worktree/Write Lease 和 AgentOps 必须是带来源的派生视图或现有状态机扩展，不能建立隐藏事实层。
 
-v1 不实现强身份认证、独立 Review 子系统、外部 Tokenizer 程序、强 Sandbox、事务审计、Content Store、SSE 事件回放或进程级单实例互斥。Auto Review 使用普通 Model Gateway 和 `kind=auto_review` ModelAttempt。
+当前架构不实现 Event Sourcing、强身份认证、独立 Review 子系统、外部 Tokenizer 程序、Plugin Runtime、Plugin SDK、`Context Build Hook`、强 Sandbox、事务审计、Content Store、隐藏 Memory、新 Agent 实体、内容类型压缩、正文 `Volatility Detector`、Provider wire cache hint、in-flight exact resume、SSE 事件回放、进程级单实例互斥或 Agent/Harness 集中控制平台。Auto Review 属于 Policy Runtime。它不创建 ModelAttempt，也不保存模型调用记录。
 
 ## 2. 进程与模块
 
@@ -41,9 +47,15 @@ v1 不实现强身份认证、独立 Review 子系统、外部 Tokenizer 程序�
 flowchart LR
     CLIENT["Web / CLI / Extension"] --> ACCESS["Access Server"]
     ACCESS --> TASK["Task and Agent Runtime"]
-    TASK --> CONTEXT["Context Engine"]
-    CONTEXT --> CACHE["Provider Cache Adapter"]
+    TASK --> ROUND["Frozen Sampling Round\ninput only"]
+    ROUND --> PREPARE["Prepared Model Attempt"]
+    PREPARE --> CONTEXT["Processed Context\nStrategy + source map"]
+    PREPARE --> TOOLS["Tool Materialization"]
+    CONTEXT --> COMPILER["Model Compiler"]
+    TOOLS --> COMPILER
+    COMPILER --> CACHE["Cache Planner\nmetadata only"]
     CACHE --> MODEL["Model Gateway"]
+    MODEL --> PROVIDER["Provider Adapter"]
     MODEL --> CALLS["Call Coordinator"]
     CALLS --> POLICY["Policy Engine"]
     CALLS --> PARTITION["Partition Scheduler"]
@@ -57,9 +69,7 @@ flowchart LR
     STORE --> EVENTS["RuntimeEvent Bus"]
 ```
 
-Plugin Runtime 可以替换图中的 Port 实现。插件也可以注册 Route、migration、UI 扩展和 Capability。插件代码与 Server 具有相同权限。
-
-只有 Store 可以访问 SQLite。只有 Execution Runtime 可以启动普通子进程。Config Runtime 和 Plugin Runtime 可以读取各自的配置目录。
+只有 Store 可以访问 SQLite。只有 Execution Runtime 可以启动普通子进程。Config Runtime 只能读取配置目录。
 
 ## 3. 代码组织
 
@@ -77,8 +87,6 @@ apps/
       modules/
         access/
         config/
-        plugins/
-        task/
         agent/
         context/
         model/
@@ -86,23 +94,20 @@ apps/
         policy/
         scheduler/
         execution/
-        result/
         store/
         events/
+        maintenance/
         observability/
   worker-runner/
     src/
       main.ts
 packages/
   contracts/
-  plugin-sdk/
 migrations/
 test/
 ```
 
 `packages/contracts` 保存只读类型、Schema、状态和错误码。它不得执行 I/O。
-
-`packages/plugin-sdk` 保存插件清单、Hook、Port 和 Capability Definition。它不得导入 Server 的内部模块。
 
 `entry/node.ts` 和 `entry/bun.ts` 只处理启动差异。两者必须调用同一个 `launch.ts`。
 
@@ -115,9 +120,12 @@ test/
 3. Agent Runtime 启动或复用当前 Run。
 4. Agent Runtime 检查是否需要 Automatic Compaction。
 5. `BeginStep` 消费 PendingMessage。
-6. Context Builder 应用 Override，构造预算、四层 Projection、Capability Catalog/Schema Manifest 和 Prompt 段。
-7. Store 创建 `PREPARED` ModelAttempt。
-8. Attempt 以 CAS 进入 `STREAMING` 后，Model Gateway 启动流式请求。
+6. Context Builder 固定 Context Source View、Pending 输入、配置和 Attempt Schema Manifest，创建 input-only Frozen Sampling Round。
+7. Profile resolver 选择目标 Model Harness Profile。Runtime 执行 target-specific Projection、Budget 和 Context Strategy，封存 Processed Context，并从固定来源编译 Agent IR。
+8. Runtime 按 Manifest canonical order 执行 Tool Materialization。Model Compiler 从 Agent IR、Processed Context、Tool Materialization、Profile 和 sampling settings 冻结 Provider Request。
+9. Cache Planner 生成 Prefix Manifest、Provider-visible fingerprint、stability/barrier/divergence 和 breakpoint 计划，并记录 `hints_applied=false`。
+10. Store 只保存 source kind/digest、Agent IR digest、Profile ID/version/digest、Projection、Budget、Strategy、Tool order、Request digest、Prefix 和 Cache metadata，并创建 `PREPARED` ModelAttempt。完整 Frozen Sampling Round、Agent IR、Profile、Processed Context、Provider Request 和 Prepared Model Attempt 只保留在当前进程。
+11. Attempt 以 CAS 进入 `STREAMING` 后，Model Gateway 通过独立 Provider Adapter 启动流式请求。
 
 ### 4.2 流式 Call
 
@@ -125,12 +133,12 @@ test/
 2. Call Coordinator 从 Attempt Schema Manifest 解析 Definition、Schema 和目标。
 3. Policy Engine 使用当前 Policy 判定。
 4. Concurrency Analyzer 生成读写资源集合。
-5. Store 使用 Tool choice ordinal 创建 Call 和有序分区。`auto_approve` 在同一事务中创建第一个 Auto Review Attempt。
-6. Auto Review 明确批准后，`WAITING_REVIEW` Call 才进入 `QUEUED`。
+5. Store 使用 Tool choice ordinal 创建 Call 和有序分区。`auto_approve` Call 从 `WAITING_REVIEW` 开始。
+6. Policy Runtime 完成 Auto Review 后，Store 只保存 `auto_review_passed`。明确批准的 Call 才进入 `QUEUED`。
 7. Partition Scheduler 按分区顺序选择 Call。
 8. Instance Claim Coordinator 检查全实例执行冲突。
-9. Result Pipeline 保存一个规范化 Result。
-10. 全部 Call 完成后，Store 按 `call_ordinal` Yield Result，并启动 Tool continuation Step。
+9. Result Pipeline 为成功或普通失败保存一个规范化 Result。单个 Call 失败不终结 Run。
+10. 本 Step 全部 Call 完成后，Store 按 `call_ordinal` 整批 Yield Result，并启动 Tool continuation Step。
 
 ### 4.3 Subagent
 
@@ -145,8 +153,8 @@ test/
 | 动作 | 事务内 | 提交后 |
 |---|---|---|
 | 用户消息 | Message、PendingMessage、顺序号 | 调度 Agent |
-| 准备模型请求 | ModelAttempt、Schema/Prefix metadata、顺序号 | CAS 后派发 Provider |
-| 完整 Tool block | Call、Policy 结果、分区、顺序号；`auto_approve` 还创建 Auto Review Attempt 和固定 input digest | 派发 Auto Review 或尝试派发队首分区 |
+| 准备模型请求 | ModelAttempt、Round/source、Profile、Projection、Budget、Strategy、Tool order、Request、Prefix/Cache metadata、顺序号 | CAS 后派发 Provider |
+| 完整 Tool block | Call、Policy 结果、分区和顺序号 | 派发进程内 Auto Review 或尝试派发队首分区 |
 | 开始 Call | `QUEUED -> EXECUTING` | 调用 Adapter 或 Worker |
 | 完成 Call | Result、`COMPLETED`、outcome | 推进分区 |
 | Yield | Assistant/Result TurnGroup、`YIELDED`、Step 状态 | 启动下一次 Context preparation |
@@ -161,14 +169,14 @@ test/
 
 | 分册 | 固定内容 |
 |---|---|
-| 01 | Port、依赖方向、插件阶段、Node/Bun 和启动顺序 |
+| 01 | Kernel/Port/Adapter/Strategy、AdapterManifest、Agent IR、Model Harness Profile、Provider 兼容边界、v1 扩展边界、Node/Bun 和启动顺序 |
 | 02/02A | pair 文件、标识 Header、HTTP Route、HTTPS、Runtime Snapshot、分页历史和 SSE |
-| 03 | DDL、索引、ModelAttempt、ContextOverride、Capability 状态、Message 复制和 Artifact 文件 |
-| 04 | Task、Agent、PendingMessage、Fork、Context 编辑/Projection、Prompt Cache、Compaction 和模型流 |
+| 03 | DDL、索引、ModelAttempt preparation digest、Profile/Cache metadata、ContextOverride、Capability 状态、Message 复制和 Artifact 文件 |
+| 04 | Task、Agent、PendingMessage、Fork、Context Source View、Processed Context、Strategy、Profile、Cache Planner、Compaction 和模型流 |
 | 05 | Capability 发现/加载、Definition、Policy、资源冲突、分区、Worker 和 Result |
 | 06 | Store Command、提交顺序、Yield、Cancel、shutdown 和 Recovery |
-| 07 | LensError、RuntimeEvent、日志和待定项 |
-| 08 | 合同、属性、集成、shutdown、恢复和双运行时测试 |
+| 07 | LensError、RuntimeEvent、preparation/Evidence/AgentOps 日志和待定项 |
+| 08 | Contract、Conformance、Golden IR/Request、Differential Benchmark、集成、shutdown、恢复和双运行时测试 |
 
 ## 7. Level 2 规则映射
 
@@ -177,15 +185,17 @@ test/
 | I1 Access 白名单 | 02、07、08 |
 | I2-I3 Agent 树 | 03、04、06、08 |
 | I4 Message 复制 | 03、04、06、08 |
-| I5 Context、Override、Projection 与 Compaction | 03、04、06、08 |
+| I5 Context、Override、Processed Context、Strategy 与 Compaction | 03、04、06、08 |
 | I6 Capability Assignment、加载与 Manifest | 01、03、04、05、06、08 |
-| I7 ModelAttempt 与 Tool block | 03、04、05、06、08 |
+| I7 Frozen Sampling Round、Prepared Model Attempt、ModelAttempt 与 Tool block | 01、03、04、05、06、08 |
 | I8 Policy 热加载 | 01、05、06、08 |
 | I9 有序分区 | 03、05、06、08 |
-| I10 Result、Side-Effect Ledger 与单 Run | 03、04、05、06、08 |
-| I11 状态、事件、Projection Decision 与 Cache | 01、02、03、04、07、08 |
+| I10 Result、整批 Yield、Side-Effect Ledger 与单 Run | 03、04、05、06、08 |
+| I11 Canonical State、Agent IR/Evidence、Processed Context、事件与 Cache | 01、02、03、04、06、07、08 |
 | I12 Attempt fencing 与 Recovery | 03、04、06、07、08 |
 
-## 8. 暂定设计
+## 8. 扩展准入
 
-扩展 RuntimeEvent、日志接收器、日志保留、指标、Trace 和诊断正文仍是待定项。RuntimeEvent 基础字段和 Snapshot/SSE 握手已经固定。07 分册定义当前实现基线。插件不得依赖暂定接口保持长期兼容。
+扩展 RuntimeEvent、日志接收器、日志保留、指标、Trace 和诊断正文仍是待定项。RuntimeEvent 基础字段和 Snapshot/SSE 握手已经固定。07 分册定义当前实现基线。
+
+Agent IR、Context Object、User Intent Ledger、Evidence、Progress Guard、Checkpoint、Verification Contract、Completion Gate、Capability Virtualization、Worktree/Write Lease、AgentOps、ACP/A2A/AG-UI Adapter 和 Remote Execution 都使用统一架构，不按发布版本分组。08 分册定义它们的 Conformance Test 和 Differential Benchmark 门槛。扩展不得破坏 I1-I12，也不得建立隐藏 Memory、集中控制平面、新 Agent 实体或第二套状态机。

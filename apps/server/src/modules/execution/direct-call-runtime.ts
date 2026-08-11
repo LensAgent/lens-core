@@ -1,13 +1,21 @@
-import type { AdapterOutput, ConcurrencyAnalysis, LensError } from '../../../../../packages/contracts/src/index.js'
+import type {
+  AdapterOutput,
+  CapabilityDefinition,
+  ConcurrencyAnalysis,
+  LensError
+} from '../../../../../packages/contracts/src/index.js'
 import { isLensError, lensError } from '../../../../../packages/contracts/src/index.js'
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createId, digestBytes, digestJson } from '../../shared/codec.js'
 import { Mutex } from '../../shared/mutex.js'
 import type { CapabilityRegistry } from '../capability/registry.js'
+import { analyzeCapabilityEffect } from '../capability/effects.js'
+import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
 import { analysesConflict, failClosedConcurrency, fileClaim } from '../scheduler/concurrency.js'
 import type { LensStore } from '../store/store.js'
 import { ArtifactCoordinator } from './artifact-coordinator.js'
+import { normalizeAdapterResult } from './result-normalizer.js'
 
 interface ActiveLease {
   readonly callId: string
@@ -23,13 +31,13 @@ interface CallSummaryLike {
   readonly step_id: string | null
   readonly revision: number
   readonly state: string
-  readonly concurrency: ConcurrencyAnalysis
   readonly error_code: string | null
 }
 
 interface CallDetailLike {
   readonly summary: CallSummaryLike
   readonly arguments: Readonly<Record<string, unknown>> | null
+  readonly concurrency: ConcurrencyAnalysis
   readonly agent_id: string | null
 }
 
@@ -51,7 +59,10 @@ export class DirectCallRuntime {
       readonly perStepMax: number
     },
     private readonly artifactRoot: string = resolve(workspaceRoot, 'artifacts'),
-    artifactCoordinator = new ArtifactCoordinator()
+    artifactCoordinator = new ArtifactCoordinator(),
+    private readonly outputLimitFor: (definition: CapabilityDefinition) => number =
+      (definition) => definition.outputLimitBytes,
+    private readonly logs?: StructuredLogRecorder
   ) {
     this.#limits = limits
     this.artifactCoordinator = artifactCoordinator
@@ -95,7 +106,7 @@ export class DirectCallRuntime {
     if (replay !== null) return replay
     const registered = this.registry.resolve(input.capabilityId)
     const args = this.registry.validateArguments(input.capabilityId, input.arguments)
-    const scope = registered.definition.staticEffectScope ?? 'full'
+    const scope = analyzeCapabilityEffect(registered.definition, args)
     const analysis = analyzeCapabilityConcurrency(registered.definition.concurrencyAnalyzerId, args, this.workspaceRoot)
     const call = await this.store.createDirectCall({
       clientId: input.clientId,
@@ -131,12 +142,12 @@ export class DirectCallRuntime {
         ).length
         if (stepCount >= this.#limits.perStepMax) return null
       }
-      if ([...this.#leases.values()].some((item) => analysesConflict(item.analysis, detail.summary.concurrency))) return null
+      if ([...this.#leases.values()].some((item) => analysesConflict(item.analysis, detail.concurrency))) return null
       const candidate: ActiveLease = {
         callId,
         adapterId: capability?.definition.adapterId ?? 'core.validation-error',
         stepId: detail.summary.step_id,
-        analysis: detail.summary.concurrency,
+        analysis: detail.concurrency,
         controller: new AbortController()
       }
       this.#leases.set(callId, candidate)
@@ -159,12 +170,14 @@ export class DirectCallRuntime {
   async #execute(lease: ActiveLease): Promise<void> {
     try {
       const detail = this.store.callDetail(lease.callId) as unknown as CallDetailLike
-      if (detail.summary.capability_id === null || detail.arguments === null) {
+      if (detail.summary.error_code !== null
+        || detail.summary.capability_id === null
+        || detail.arguments === null) {
         await this.store.completeCall({
           callId: lease.callId,
           expectedRevision: detail.summary.revision,
           outcome: 'failed',
-          text: 'The model produced an invalid Capability call.',
+          text: 'The Capability call failed validation before execution.',
           structured: { error_code: detail.summary.error_code ?? 'CALL_ARGUMENTS_INVALID' },
           truncated: false,
           errorCode: detail.summary.error_code ?? 'CALL_ARGUMENTS_INVALID'
@@ -172,24 +185,92 @@ export class DirectCallRuntime {
         return
       }
       const registered = this.registry.resolve(detail.summary.capability_id)
-      const output = await registered.adapter.execute({
+      const adapterArguments = detail.arguments
+      const adapterStartedAt = Date.now()
+      tryWriteLog(this.logs, {
+        level: 'info',
+        class: 'operation',
+        event: 'adapter.execution.started',
+        component: 'execution',
+        callId: lease.callId,
+        capabilityId: registered.definition.id,
+        adapterId: registered.definition.adapterId,
+        ...(detail.agent_id === null ? {} : { agentId: detail.agent_id })
+      })
+      const execution = Promise.resolve().then(() => registered.adapter.execute({
         callId: lease.callId,
         capability: registered.definition,
-        arguments: detail.arguments,
+        arguments: adapterArguments,
         agentId: detail.agent_id,
         workspaceRoot: this.workspaceRoot
-      }, lease.controller.signal)
-      const normalized = normalizeOutput(output, registered.definition.outputLimitBytes)
-      const artifacts = await persistArtifacts(this.artifactRoot, this.artifactCoordinator, output.artifacts ?? [])
+      }, lease.controller.signal)).then(
+        (output) => {
+          tryWriteLog(this.logs, {
+            level: 'info',
+            class: 'operation',
+            event: 'adapter.execution.completed',
+            component: 'execution',
+            callId: lease.callId,
+            capabilityId: registered.definition.id,
+            adapterId: registered.definition.adapterId,
+            ...(detail.agent_id === null ? {} : { agentId: detail.agent_id }),
+            durationMs: Date.now() - adapterStartedAt
+          })
+          return output
+        },
+        (error: unknown) => {
+          tryWriteLog(this.logs, {
+            level: 'error',
+            class: 'operation',
+            event: 'adapter.execution.failed',
+            component: 'execution',
+            callId: lease.callId,
+            capabilityId: registered.definition.id,
+            adapterId: registered.definition.adapterId,
+            ...(detail.agent_id === null ? {} : { agentId: detail.agent_id }),
+            durationMs: Date.now() - adapterStartedAt,
+            ...(isLensError(error) ? { errorCode: error.code } : {})
+          })
+          throw error
+        }
+      )
+      const outcome = registered.definition.adapterId === 'core.command-run'
+        ? await execution.then(
+            (output) => ({ kind: 'output' as const, output }),
+            (error: unknown) => ({ kind: 'error' as const, error })
+          )
+        : await waitForAdapter(execution, registered.definition.timeoutMs)
+      if (outcome.kind === 'timeout') {
+        try {
+          await this.store.completeCall({
+            callId: lease.callId,
+            expectedRevision: detail.summary.revision,
+            outcome: 'failed',
+            text: 'The Capability execution timed out.',
+            structured: { error_code: 'CALL_TIMEOUT' },
+            truncated: false,
+            errorCode: 'CALL_TIMEOUT',
+            outcomeUnknown: true
+          })
+        } finally {
+          lease.controller.abort()
+          await execution.then(() => undefined, () => undefined)
+        }
+        return
+      }
+      if (outcome.kind === 'error') throw outcome.error
+      const output = outcome.output
+      const normalized = normalizeAdapterResult(output, this.outputLimitFor(registered.definition))
+      const artifacts = await persistArtifacts(this.artifactRoot, this.artifactCoordinator, normalized.artifacts)
       try {
         await this.store.completeCall({
           callId: lease.callId,
           expectedRevision: detail.summary.revision,
-          outcome: 'success',
+          outcome: normalized.outcome,
           text: normalized.text,
           structured: normalized.structured,
           truncated: normalized.truncated,
-          errorCode: null,
+          errorCode: normalized.errorCode,
           artifacts
         })
       } catch (error) {
@@ -227,6 +308,31 @@ export class DirectCallRuntime {
   }
 }
 
+async function waitForAdapter(
+  execution: Promise<AdapterOutput>,
+  timeoutMs: number
+): Promise<
+  | { readonly kind: 'output'; readonly output: AdapterOutput }
+  | { readonly kind: 'error'; readonly error: unknown }
+  | { readonly kind: 'timeout' }
+> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<{ readonly kind: 'timeout' }>((resolveTimeout) => {
+    timer = setTimeout(() => resolveTimeout({ kind: 'timeout' }), timeoutMs)
+  })
+  try {
+    return await Promise.race([
+      execution.then(
+        (output) => ({ kind: 'output' as const, output }),
+        (error: unknown) => ({ kind: 'error' as const, error })
+      ),
+      timeout
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 export function analyzeCapabilityConcurrency(
   analyzerId: string | undefined,
   args: Readonly<Record<string, unknown>>,
@@ -243,18 +349,6 @@ export function analyzeCapabilityConcurrency(
   }
   if (analyzerId === 'core.process') return failClosedConcurrency('arbitrary process')
   return failClosedConcurrency('missing concurrency analyzer')
-}
-
-function normalizeOutput(
-  output: AdapterOutput,
-  limit: number
-): { readonly text: string | null; readonly structured: Readonly<Record<string, unknown>> | readonly unknown[] | null; readonly truncated: boolean } {
-  const text = output.text ?? null
-  if (text === null || Buffer.byteLength(text) <= limit) {
-    return { text, structured: output.structured ?? null, truncated: false }
-  }
-  const bytes = Buffer.from(text)
-  return { text: bytes.subarray(0, limit).toString('utf8'), structured: output.structured ?? null, truncated: true }
 }
 
 function normalizeError(error: unknown): Pick<LensError, 'code' | 'safeMessage'> {

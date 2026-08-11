@@ -34,8 +34,7 @@ const DigestSchema = Type.String({
 })
 
 const Rfc3339UtcSchema = Type.String({
-  format: 'date-time',
-  pattern: 'Z$'
+  format: 'rfc3339-utc'
 })
 
 const ShortTextSchema = Type.String({
@@ -78,6 +77,7 @@ const ProviderIdSchema = Type.String({
 const ModelRefSchema = Type.String({
   minLength: 3,
   maxLength: 512,
+  maxUtf8Bytes: 512,
   format: 'lens-model-ref'
 })
 
@@ -138,9 +138,9 @@ const JsonObjectSchema = Type.Record(Type.String({ minLength: 1 }), Type.Unknown
 - Harness 生成的 `*_id`、`target_key` 和 `part_id` 使用 `OpaqueIdSchema`。可空字段使用 `Type.Union([OpaqueIdSchema, Type.Null()])`。外部 Provider 生成的 `provider_call_id` 是明确例外，使用 `ProviderCallIdSchema`；Harness 不得把它解释为自身 ID。
 - `*_digest` 使用 `DigestSchema`。可空字段显式加入 `Type.Null()`。
 - `*_at`、`purge_after` 和 `generated_at` 使用 `Rfc3339UtcSchema`。可空字段显式加入 `Type.Null()`。
-- `title`、`name` 和 `policy_preset` 使用 `ShortTextSchema`。`model_reasoning_effort` 使用 `IdentifierSchema`。
+- `title`、`name` 和 `policy_preset` 使用 `ShortTextSchema`。`model_reasoning_effort` 使用 `IdentifierSchema`。配置中的 Role 和 Model Harness Profile 也必须使用相同的 reasoning effort 字符集和长度上限。
 - 请求中的 `text`、`body_text` 和 `initial_prompt` 使用 `RequestTextSchema`。响应中的 `text` 和 `body_text` 使用允许空字符串的 `ResponseTextSchema`。`ProviderNeutralPart.text`、`MessageDocument.body_text` 和非 null 的 `ResultDocument.text` 都属于响应正文。配置 PUT/validate 请求的 `content` 使用允许空字符串的 `ConfigRequestContentSchema`，使空的无效候选可以进入配置校验并返回 `CONFIG_INVALID`。
-- `model` 使用 `ModelRefSchema`。Ajv 的 `lens-model-ref` format 按第一个 `/` 分隔字符串，使用 `ProviderIdSchema` 校验 Provider ID，并要求其余模型 ID 非空且不含 ASCII control 或 whitespace。Provider 内模型 ID 可以包含后续 `/`。
+- `model` 和 `model_reference` 使用 `ModelRefSchema`。Ajv 的 `lens-model-ref` format 按第一个 `/` 分隔字符串。它使用 `ProviderIdSchema` 校验 Provider ID。其余模型 ID 必须非空，且不得包含 ASCII control 或 whitespace。Provider 内模型 ID 可以包含后续 `/`。Config、Store、Frozen Provider Request 和 Adapter Manifest 必须复用相同校验规则。
 - `state_revision` 和 `metadata_revision` 使用 `DecimalRevisionStringSchema`。`sqlite-int64-decimal` format 把值解析为 `BigInt`，并要求 `0 <= value <= 9223372036854775807`。Wire 使用无前导零的规范十进制；Server 和客户端必须按整数比较，不得按字符串或 JavaScript `Number` 比较。
 - `collection_revision` 使用 `CollectionRevisionSchema`。它是不透明的一致性令牌，可以是规范十进制、归档 Task 组合值或 digest。客户端只能按完整字符串相等比较，不得解析、排序或假定格式。
 - `capability_ids` 和 `turn_group_ids` 使用 `EntityIdArraySchema`。`ordered_turn_group_ids` 必须提交完整集合，因此使用不设 `maxItems` 的 `CompleteEntityOrderSchema`。4 MiB Route 上限仍限制请求总大小。
@@ -234,7 +234,7 @@ export interface RunPageQuery extends PageQuery {
 }
 
 export interface ModelAttemptPageQuery extends PageQuery {
-  readonly kind?: 'agent' | 'compaction' | 'auto_review'
+  readonly kind?: 'agent' | 'compaction'
 }
 
 export interface ModelAttemptGetQuery {
@@ -279,7 +279,7 @@ export interface EventHeaders {
 - 已归档 Task 内的集合使用 `<task revision>:<archived_at>`。受控清理后，Route 返回 `TASK_NOT_FOUND`。
 - ContextOverride 集合使用所属 `AgentSession.context_revision`。
 - 其他 SQLite 活动集合使用 `collection_revisions` 中与 Route 和 owner 对应的 revision。任一返回 item 的 wire 字段、成员、排序或过滤结果变化都递增该值。
-- Config 使用配置摘要。pair 文件使用 pair 文件摘要。Plugin 集合使用 `runtime_contract_digest`。Live Registry Capability 集合使用本册第 6 节定义的 `catalog_digest`。
+- Config 使用配置摘要。pair 文件使用 pair 文件摘要。Live Registry Capability 集合使用本册第 6 节定义的 `catalog_digest`。
 
 整数来源必须序列化为无前导零的规范十进制。归档组合值和 digest 保持上述稳定格式。所有来源都必须满足 `CollectionRevisionSchema`，但客户端只执行完全相等比较。
 
@@ -300,7 +300,7 @@ export interface EventHeaders {
 | 全局 Call | `(created_at, call_id)` |
 | Agent Context | `(ordinal, context_item_id)` |
 | Agent ContextOverride | `(created_at, context_override_id)` |
-| Capability、Plugin 和 Registry | 对应稳定 ID，再使用 definition digest 或 version |
+| Capability 和 Registry | 对应稳定 ID，再使用 definition digest 或 version |
 
 过滤条件是 cursor 绑定摘要的一部分。Server 不得使用 offset pagination，也不得把局部 ordinal 当作跨 Parent 的全局排序键。
 
@@ -327,7 +327,7 @@ export interface AgentSummary extends Revisioned {
   readonly is_subagent: boolean
   readonly subagent_list: readonly string[]
   readonly name: string
-  readonly model: string
+  readonly model_reference: string
   readonly model_reasoning_effort: string
   readonly policy_preset: string
 }
@@ -347,19 +347,18 @@ export interface RunSummary extends Revisioned {
 
 export interface ModelAttemptSummary extends Revisioned {
   readonly attempt_id: string
-  readonly attempt_kind: 'agent' | 'compaction' | 'auto_review'
+  readonly attempt_kind: 'agent' | 'compaction'
   readonly session_id: string
   readonly step_id: string | null
   readonly operation_id: string | null
-  readonly operation_purpose: 'manual' | 'automatic' | 'reactive' | 'fork' | 'auto_review' | null
+  readonly operation_purpose: 'manual' | 'automatic' | 'reactive' | 'fork' | null
   readonly operation_run_id: string | null
   readonly operation_step_id: string | null
-  readonly subject_call_id: string | null
   readonly attempt_ordinal: number
   readonly status: 'PREPARED' | 'STREAMING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED'
   readonly reason: 'initial' | 'provider_retry' | 'fallback' | 'reactive_compaction'
-  readonly provider_id: string
-  readonly model: string
+  readonly model_reference: string
+  readonly model_reasoning_effort: string
   readonly content_started_at: string | null
   readonly provider_input_tokens: number | null
   readonly provider_output_tokens: number | null
@@ -381,7 +380,7 @@ export interface CallSummary extends Revisioned {
   readonly policy_value: 'read_only' | 'workspace_write' | 'external' | 'ask' | 'auto_approve' | null
   readonly effect_scope: 'read_only' | 'workspace_write' | 'external' | 'full' | null
   readonly state: 'WAITING_REVIEW' | 'WAITING_USER' | 'QUEUED' | 'EXECUTING' | 'COMPLETED' | 'YIELDED'
-  readonly review_decision: 'approve' | 'escalate' | null
+  readonly auto_review_passed: boolean | null
   readonly outcome: 'success' | 'failed' | 'cancelled' | 'interrupted' | null
   readonly outcome_unknown: boolean
   readonly error_code: string | null
@@ -436,7 +435,7 @@ export interface PartitionRuntimeSummary {
 
 export interface AttentionItem {
   readonly code: string
-  readonly entity_type: 'task' | 'agent' | 'run' | 'step' | 'model_attempt' | 'call' | 'config' | 'plugin'
+  readonly entity_type: 'task' | 'agent' | 'run' | 'step' | 'model_attempt' | 'call' | 'config'
   readonly entity_id: string
 }
 
@@ -470,15 +469,6 @@ export interface CapabilityCatalogEntry {
   readonly definition_digest: string
 }
 
-export interface PluginSnapshot {
-  readonly plugin_id: string
-  readonly version: string
-  readonly status: 'loaded' | 'incompatible' | 'failed' | 'pending_restart'
-  readonly replaced_ports: readonly string[]
-  readonly compatibility_deviations: readonly string[]
-  readonly error_code: string | null
-}
-
 export interface SchemaIssue {
   readonly path: string
   readonly code: string
@@ -486,8 +476,7 @@ export interface SchemaIssue {
 }
 
 export interface AccessContractSummary {
-  readonly provider: 'core' | 'plugin'
-  readonly plugin_id: string | null
+  readonly provider: 'core'
   readonly mode: string
   readonly compatibility_deviations: readonly string[]
 }
@@ -565,12 +554,11 @@ export interface ReadyResponse {
   readonly pair_digest: string
   readonly runtime_contract_digest: string
   readonly pending_restart: readonly string[]
-  readonly incompatible_plugins: readonly string[]
   readonly access_contract: AccessContractSummary
 }
 ```
 
-返回：就绪时返回 `200 SuccessEnvelope<ReadyResponse>`。health-only 或运行中失去 readiness 时返回 `503 ErrorEnvelope`。稳定 code 为 `PAIR_FILE_INVALID`、`MIGRATION_FAILED`、`PLUGIN_LOAD_FAILED`、`RECOVERY_INCOMPLETE` 或 `STORE_UNAVAILABLE`。Server 必须返回当前首个启动阻断原因，并在 details 中列出其余底层阻断 code。初始配置、TLS 或 listener 在绑定前失败时进程退出，Health Route 不可达；Server 不得为此静默启动另一个 HTTP listener。
+返回：就绪时返回 `200 SuccessEnvelope<ReadyResponse>`。health-only 或运行中失去 readiness 时返回 `503 ErrorEnvelope`。稳定 code 为 `PAIR_FILE_INVALID`、`MIGRATION_FAILED`、`RECOVERY_INCOMPLETE` 或 `STORE_UNAVAILABLE`。Server 必须返回当前首个启动阻断原因，并在 details 中列出其余底层阻断 code。初始配置、TLS 或 listener 在绑定前失败时进程退出，Health Route 不可达；Server 不得为此静默启动另一个 HTTP listener。
 
 ## 5. Runtime Snapshot 与 SSE
 
@@ -609,7 +597,7 @@ export interface RuntimeSnapshot {
 
 Headers 使用 `EventHeaders`。`last-event-id` 长度为 1 至 512，只允许 ASCII visible character，重复值返回 `400 SCHEMA_INVALID`。成功响应为 `text/event-stream`。完整合同见 02 第 8 节和 07 分册。`Last-Event-ID` 不触发回放。
 
-## 6. Config、Plugin 与 Registry
+## 6. Config 与 Registry
 
 ```ts
 export interface ConfigDocument {
@@ -647,16 +635,15 @@ PUT 和 validate 请求的 `content` 最多为 2 MiB。Config Runtime 发现外�
 | GET | `/api/v1/config` | 无 | `ConfigDocument`；secret 只返回环境变量引用，不返回值 |
 | PUT | `/api/v1/config` | `PutConfigRequest` | `ConfigDocument` |
 | POST | `/api/v1/config/validate` | `ValidateConfigRequest` | `ValidateConfigResponse`；校验不写文件 |
-| GET | `/api/v1/plugins` | 无 | `readonly PluginSnapshot[]` |
 | GET | `/api/v1/capabilities` | `CapabilityCatalogPageQuery` | `Page<CapabilityCatalogEntry>` |
 
-`GET /api/v1/capabilities` 读取当前进程的 live Registry Catalog。`kind` 执行精确枚举匹配。`query` 使用 05 分册第 2 节定义的 ASCII 大小写转换、token 匹配和 rank，但不执行加载。存在 `query` 时按 `rank + kind + capability_id + definition_version` 排序，否则按 `kind + capability_id + definition_version` 排序。字符串不使用 locale collation。`catalog_digest` 是对过滤前完整 Catalog Entry wire 数组按无 query 顺序执行 RFC 8785 序列化后计算的 `sha256:` digest。`collection_revision` 使用该 digest。Plugin Runtime 或 Registry 的任一可见 Catalog 字段变化都会生成新 digest，并使旧 cursor 失效。
+`GET /api/v1/capabilities` 读取当前进程的 live Registry Catalog。`kind` 执行精确枚举匹配。`query` 使用 05 分册第 2 节定义的 ASCII 大小写转换、token 匹配和 rank，但不执行加载。存在 `query` 时按 `rank + kind + capability_id + definition_version` 排序，否则按 `kind + capability_id + definition_version` 排序。字符串不使用 locale collation。`catalog_digest` 是对过滤前完整 Catalog Entry wire 数组按无 query 顺序执行 RFC 8785 序列化后计算的 `sha256:` digest。`collection_revision` 使用该 digest。核心 Registry 的任一可见 Catalog 字段变化都会生成新 digest，并使旧 cursor 失效。
 
 `file_digest` 覆盖当前磁盘原文。`active_config_digest` 覆盖当前进程实际使用的 effective config。合法文件中的新 hot 值立即进入 effective config。restart-only 新值只进入 `pending_restart`，直到下次启动成功加载。Runtime Snapshot、SSE 和 ModelAttempt 使用 `active_config_digest`，文中简称 `config_digest`。无效候选文件只改变 `file_digest` 和校验状态，不改变 `active_config_digest`。
 
 `PUT /api/v1/config` 必须先在内存中解析并全量校验 `content`。校验失败时返回 `422 CONFIG_INVALID`，不得写文件，不得改变 `file_digest`、effective config、`active_config_digest`、`pending_restart` 或 `metadata_revision`。合法内容才使用临时文件和原子 rename 写入，再按 01 的 hot/restart 规则更新状态。`POST /api/v1/config/validate` 只验证草稿，始终不写文件。
 
-文件摘要冲突返回 `409 CONFIG_CONFLICT`。无效配置返回 `422 CONFIG_INVALID`。Provider、Model Role 或 `provider/model` 无法解析时也返回 `CONFIG_INVALID`。
+文件摘要冲突返回 `409 CONFIG_CONFLICT`。无效配置返回 `422 CONFIG_INVALID`。Provider、Runtime Role 或 `provider/model` 无法解析时也返回 `CONFIG_INVALID`。
 
 ## 7. Task 与 Agent
 
@@ -667,7 +654,7 @@ export interface CreateTaskRequest {
 
 export interface CreateAgentRequest {
   readonly name: string
-  readonly model?: string
+  readonly model_reference?: string
   readonly model_reasoning_effort?: string
   readonly policy_preset?: string
   readonly initial_prompt?: string
@@ -783,13 +770,22 @@ export interface ModelAttemptDetail {
   readonly summary: ModelAttemptSummary
   readonly context_revision: number
   readonly context_high_water: number
+  readonly preparation_metadata_version: 1 | 2
+  readonly source_digest: string | null
+  readonly profile_id: string | null
+  readonly profile_version: number | null
+  readonly profile_digest: string | null
   readonly input_digest: string
+  readonly provider_request_digest: string | null
+  readonly preparation_digest: string | null
   readonly context_projection_digest: string
   readonly context_budget_plan: Readonly<Record<string, unknown>>
+  readonly preparation_metadata: Readonly<Record<string, unknown>> | null
   readonly schema_manifest_digest: string | null
+  readonly tool_order_digest: string | null
   readonly prompt_prefix_manifest: readonly Readonly<Record<string, unknown>>[]
   readonly provider_cache: Readonly<Record<string, unknown>> | null
-  readonly schema_entries: readonly Readonly<Record<string, unknown>>[] | null
+  readonly schema_entries: readonly Readonly<Record<string, unknown>>[]
   readonly output: Readonly<Record<string, unknown>> | null
 }
 ```
@@ -856,7 +852,7 @@ export interface ForkContextRequest {
   readonly through_turn_group_id: string
   readonly expected_context_revision: number
   readonly name: string
-  readonly model?: string
+  readonly model_reference?: string
   readonly model_reasoning_effort?: string
 }
 
@@ -901,18 +897,48 @@ export interface ContextRevisionResponse {
   readonly context_high_water: number
 }
 
+export interface ContextBudgetPlanDocument {
+  readonly decision: 'proceed' | 'project' | 'compact' | 'reject'
+  readonly budget_verified: boolean
+  readonly context_window_tokens: number | null
+  readonly output_reserve_tokens: number
+  readonly safety_margin_tokens: number
+  readonly available_input_tokens: number | null
+  readonly effective_context_tokens: number | null
+  readonly stage_summary: Readonly<Record<'tool_result_budget' | 'snip' | 'microcompact' | 'context_collapse', number>>
+  readonly diagnostic: string
+}
+
+export interface ContextSourceMetadata {
+  readonly id: string
+  readonly version: string
+  readonly input_digest: string
+  readonly output_digest: string
+}
+
+export interface ContextBuildProfileMetadata {
+  readonly id: string
+  readonly version: number
+  readonly digest: string
+}
+
 export interface ContextBuildPreview {
+  readonly target_model_reference: string
+  readonly profile: ContextBuildProfileMetadata
   readonly session_id: string
   readonly context_revision: number
   readonly context_high_water: number
   readonly pending_seq_high_water: number
   readonly config_digest: string
   readonly registry_digest: string
+  readonly context_source: ContextSourceMetadata
   readonly budget_verified: boolean
   readonly budget_decision: 'proceed' | 'project' | 'compact' | 'reject'
+  readonly budget_plan: ContextBudgetPlanDocument
   readonly provider_neutral_segments: readonly Readonly<Record<string, unknown>>[]
   readonly source_map: readonly Readonly<Record<string, unknown>>[]
   readonly projection_decisions: readonly Readonly<Record<string, unknown>>[]
+  readonly context_source_map: readonly Readonly<Record<string, unknown>>[]
   readonly diagnostics: readonly Readonly<Record<string, unknown>>[]
 }
 
@@ -923,6 +949,8 @@ export interface CompactionResponse {
   readonly context: ContextRevisionResponse
 }
 ```
+
+`budget_plan` 必须来自本次 Preview 实际使用的 Context Budget Plan。Tokenizer 或 Context Window 不可靠时，相关 token 字段为 `null`，且 `budget_verified=false`。Server 不得用 byte 或字符数填充 token 字段。
 
 | Method | Route | Request | Response |
 |---|---|---|---|
@@ -978,11 +1006,8 @@ export interface CallDetail {
     readonly claims: readonly ResourceClaimDocument[]
     readonly reason: string
   }
-  readonly review_attempt_ids: readonly string[]
-  readonly review_input_digest: string | null
-  readonly review_reason: string | null
-  readonly review_error_code: string | null
   readonly result_id: string | null
+  readonly agent_id: string | null
 }
 
 export interface CallDecisionResponse {
@@ -1014,9 +1039,9 @@ export interface ResultDocument {
 | POST | `/api/v1/results/:result_id/include` | `IncludeResultRequest` | `ContextItemSummary`，状态 `201` |
 | GET | `/api/v1/artifacts/:artifact_id` | `ArtifactHeaders` | Artifact bytes、`ETag=sha256`；Range 成功返回 `206` |
 
-approve/reject 只接受 `WAITING_USER`。`WAITING_REVIEW` 必须等待 Auto Review 完成、失败或被取消。Direct Call 请求键冲突返回 `409 DIRECT_REQUEST_KEY_CONFLICT`。
+approve/reject 只接受 `WAITING_USER`。`WAITING_REVIEW` 必须等待 Policy Auto Review 完成或被取消。Direct Call 请求键冲突返回 `409 DIRECT_REQUEST_KEY_CONFLICT`。
 
-v1 不提供 Direct Call、其 Result 或 Artifact 的删除 Route。这些对象永久保留，以保证相同 Idempotency-Key 可以返回原 Call。Task 的受控清理不得删除它们。存储增长限制见 01 和 Level 2。
+当前架构不提供 Direct Call、其 Result 或 Artifact 的删除 Route。这些对象永久保留，以保证相同 Idempotency-Key 可以返回原 Call。Task 的受控清理不得删除它们。存储增长限制见 01 和 Level 2。
 
 除 SSE 外，Artifact 下载是 SuccessEnvelope 的唯一核心例外。完整响应返回 `200`、`Content-Type`、`Content-Length`、`Accept-Ranges: bytes` 和带引号的 SHA-256 `ETag`。合法单区间请求返回 `206` 和 `Content-Range`。无效或多区间请求返回 `416 RANGE_NOT_SATISFIABLE`。错误仍使用 `ErrorEnvelope`。
 
@@ -1033,8 +1058,8 @@ v1 不提供 Direct Call、其 Result 或 Artifact 的删除 Route。这些对�
 | revision、cursor 或请求键冲突 | 409 | 对应稳定错误码 |
 | 请求或 Snapshot 过大 | 413 | `REQUEST_TOO_LARGE`、`SNAPSHOT_TOO_LARGE` |
 | 同步手动 Compaction 失败 | 502 | `COMPACTION_FAILED` |
-| health-only 启动阻断 | 503 | `PAIR_FILE_INVALID`、`MIGRATION_FAILED`、`PLUGIN_LOAD_FAILED`、`STORE_UNAVAILABLE`、`RECOVERY_INCOMPLETE` |
+| health-only 启动阻断 | 503 | `PAIR_FILE_INVALID`、`MIGRATION_FAILED`、`STORE_UNAVAILABLE`、`RECOVERY_INCOMPLETE` |
 
-Agent Provider 和 Auto Review 在异步执行中失败。它们通过对象状态、`review_error_code`、attention 和 RuntimeEvent 暴露，不能回写已经返回的 HTTP 响应。
+Agent Provider 在异步执行中失败。它通过对象状态、attention 和 RuntimeEvent 暴露，不能回写已经返回的 HTTP 响应。Auto Review 的拒绝、无效输出、超时和 Provider 失败都归一为 `auto_review_passed=false`，并把 Call 转为 `WAITING_USER`。API 不暴露 Review 请求、响应或错误详情。
 
 每个 Route 还可以返回 02 定义的 Access 错误和 07 定义的领域错误。实现不得为同一失败条件发明新的字符串。

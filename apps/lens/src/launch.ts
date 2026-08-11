@@ -3,21 +3,36 @@ import { resolve } from 'node:path'
 import type { ServerOptions } from 'node:https'
 import type { FastifyInstance } from 'fastify'
 import {
-  createHealthOnlyServer,
   createReadinessState,
   createServer,
   type ReadinessBlocker
 } from '../../server/src/http/server.js'
+import {
+  CORE_ACCESS_CONTRACT,
+  PORT_CONTRACT_VERSIONS,
+  isLensError,
+  lensError,
+  type AdapterManifest,
+  type AdapterPlatform,
+  type AdapterRuntime
+} from '../../../packages/contracts/src/index.js'
+import { digestJson } from '../../server/src/shared/codec.js'
 import { PairStore } from '../../server/src/modules/access/pair-store.js'
 import { AgentRuntime } from '../../server/src/modules/agent/runtime.js'
+import {
+  adapterManifestSetDigest,
+  assertAdapterManifestSet,
+  coreRuntimeAdapterManifests,
+  type AdapterRuntimeTarget
+} from '../../server/src/modules/adapters/manifests.js'
 import { registerCoreCapabilities } from '../../server/src/modules/capability/core.js'
 import { CapabilityRegistry } from '../../server/src/modules/capability/registry.js'
 import { ConfigRuntime } from '../../server/src/modules/config/runtime.js'
 import { EventBus } from '../../server/src/modules/events/event-bus.js'
 import { DirectCallRuntime } from '../../server/src/modules/execution/direct-call-runtime.js'
 import { ArtifactCoordinator } from '../../server/src/modules/execution/artifact-coordinator.js'
-import { PluginRuntime } from '../../server/src/modules/plugins/runtime.js'
 import { MaintenanceController } from '../../server/src/modules/maintenance/controller.js'
+import { StructuredLogRecorder } from '../../server/src/modules/observability/structured-log.js'
 import { openDatabase } from '../../server/src/modules/store/database.js'
 import { LensStore } from '../../server/src/modules/store/store.js'
 
@@ -25,64 +40,52 @@ export interface LaunchOptions {
   readonly workspaceRoot?: string
   readonly configPath?: string
   readonly pairPath?: string
+  readonly runtime?: AdapterRuntime
+  readonly logs?: StructuredLogRecorder
 }
 
 export async function launch(options: LaunchOptions = {}): Promise<{ close(): Promise<void>; url: string }> {
   const workspaceRoot = resolve(options.workspaceRoot ?? process.cwd())
   const config = new ConfigRuntime(resolve(workspaceRoot, options.configPath ?? 'config/lens.jsonc'))
   await config.loadInitial()
+  const adapterTarget: AdapterRuntimeTarget = {
+    platform: hostPlatform(),
+    runtime: options.runtime ?? 'node'
+  }
+  assertAdapterManifestSet(coreRuntimeAdapterManifests(config.current), adapterTarget)
   const tls = await loadTls(config.current.tls, workspaceRoot)
   const readiness = createReadinessState()
+  const logs = options.logs ?? new StructuredLogRecorder()
   const pair = new PairStore(resolve(workspaceRoot, options.pairPath ?? 'config/pair.json'))
   const events = new EventBus({
     configDigest: config.activeDigest,
     pairDigest: pair.pairDigest,
     runtimeContractDigest: 'sha256:0000000000000000000000000000000000000000000000000000000000000000'
   }, config.current.sse)
-  const built = await buildComponents({
+  const slots: { components: BuiltComponents | null } = { components: null }
+  const server: FastifyInstance = createServer({
     workspaceRoot,
     config,
     pair,
-    pluginsDirectory: resolve(workspaceRoot, config.current.plugins?.directory ?? 'plugins'),
-    events
+    get store() { return requireComponent(slots, 'store') },
+    get registry() { return requireComponent(slots, 'registry') },
+    events,
+    get directCalls() { return requireComponent(slots, 'directCalls') },
+    get agentRuntime() { return requireComponent(slots, 'agentRuntime') },
+    readiness,
+    logs,
+    ...(tls === undefined ? {} : { tls })
   })
-  const components = built.ok ? built.components : null
-  readiness.blocker = built.ok ? null : built.blocker
-  let server: FastifyInstance
-  if (components !== null) {
-    const pluginAccessPort = components.plugins.accessPort()
-    server = createServer({
-      workspaceRoot,
-      config,
-      pair,
-      store: components.store,
-      registry: components.registry,
-      events,
-      directCalls: components.directCalls,
-      agentRuntime: components.agentRuntime,
-      plugins: components.plugins.snapshots,
-      accessContract: components.plugins.accessContract(),
-      readiness,
-      ...(pluginAccessPort === undefined ? {} : { accessPort: pluginAccessPort }),
-      ...(tls === undefined ? {} : { tls })
-    })
-  } else {
-    server = createHealthOnlyServer({ events, readiness, ...(tls === undefined ? {} : { tls }) })
-  }
   events.start()
   await server.listen({ host: config.current.listen.host, port: config.current.listen.port })
+  const built = await buildComponents({ workspaceRoot, config, pair, events, adapterTarget, logs })
+  const components = built.ok ? built.components : null
+  slots.components = components
+  readiness.blocker = built.ok ? null : built.blocker
   let stopConfigWatcher: (() => void) | undefined
   let stopPairWatcher: (() => void) | undefined
-  let stopPluginWatcher: (() => void) | undefined
   let unsubscribeConfig: (() => void) | undefined
   let unsubscribePair: (() => void) | undefined
-  if (components !== null) {
-    try {
-      await components.store.recoverRuntime()
-    } catch {
-      readiness.blocker = { code: 'RECOVERY_INCOMPLETE', message: 'Runtime recovery did not complete.' }
-    }
-  }
   if (components !== null && readiness.blocker === null) {
     components.directCalls.setAgentReadyHandler((agentId) => components.agentRuntime.kick(agentId))
     unsubscribeConfig = config.subscribe((current) => {
@@ -93,18 +96,18 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
       })
     })
     unsubscribePair = pair.subscribe((change) => {
-      events.updateMetadata({
+      void events.updateMetadata({
         configDigest: config.activeDigest,
         pairDigest: change.pairDigest,
-        runtimeContractDigest: components.registry.digest
+        runtimeContractDigest: activeRuntimeContractDigest(config.current, components.registry, adapterTarget)
       })
       for (const clientId of change.revokedClientIds) events.closeClient(clientId)
     })
     stopConfigWatcher = config.startWatching(() => {
-      events.updateMetadata({
+      void events.updateMetadata({
         configDigest: config.activeDigest,
         pairDigest: pair.pairDigest,
-        runtimeContractDigest: components.registry.digest
+        runtimeContractDigest: activeRuntimeContractDigest(config.current, components.registry, adapterTarget)
       })
     }, (error) => {
       events.publish({ kind: 'runtime.notice', code: 'config_reload_failed', occurred_at: new Date().toISOString() })
@@ -112,16 +115,6 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
     })
     stopPairWatcher = pair.startWatching((error) => {
       events.publish({ kind: 'runtime.notice', code: 'pair_reload_failed', occurred_at: new Date().toISOString() })
-      void error
-    })
-    stopPluginWatcher = components.plugins.startWatching(() => {
-      events.updateMetadata({
-        configDigest: config.activeDigest,
-        pairDigest: pair.pairDigest,
-        runtimeContractDigest: components.registry.digest
-      })
-    }, (error) => {
-      events.publish({ kind: 'runtime.notice', code: 'plugin_reload_failed', occurred_at: new Date().toISOString() })
       void error
     })
     for (const agentId of components.store.readyAgentIds()) components.agentRuntime.kick(agentId)
@@ -141,17 +134,19 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
       closing = true
       stopConfigWatcher?.()
       stopPairWatcher?.()
-      stopPluginWatcher?.()
       unsubscribeConfig?.()
       unsubscribePair?.()
       components?.maintenance.stop()
       const serverClosing = server.close()
+      const runtimeClosing = components === null
+        ? Promise.resolve()
+        : Promise.all([
+            components.agentRuntime.shutdown(),
+            components.directCalls.shutdown()
+          ]).then(() => undefined)
       events.stop()
       if (components !== null) {
-        await Promise.all([
-          components.agentRuntime.shutdown(),
-          components.directCalls.shutdown()
-        ])
+        await runtimeClosing
         await components.store.finalizeShutdown({
           unconfirmedAttemptIds: components.agentRuntime.unconfirmedAttemptIds(),
           unconfirmedCallIds: components.directCalls.unconfirmedCallIds()
@@ -164,7 +159,6 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
 }
 
 interface BuiltComponents {
-  readonly plugins: PluginRuntime
   readonly maintenance: MaintenanceController
   readonly store: LensStore
   readonly registry: CapabilityRegistry
@@ -180,8 +174,9 @@ async function buildComponents(input: {
   readonly workspaceRoot: string
   readonly config: ConfigRuntime
   readonly pair: PairStore
-  readonly pluginsDirectory: string
   readonly events: EventBus
+  readonly adapterTarget: AdapterRuntimeTarget
+  readonly logs: StructuredLogRecorder
 }): Promise<BuildResult> {
   let blocker: ReadinessBlocker | null = null
   try {
@@ -190,35 +185,42 @@ async function buildComponents(input: {
     blocker = { code: 'PAIR_FILE_INVALID', message: 'The pair file is invalid.' }
   }
   if (blocker !== null) return { ok: false, blocker }
-  const plugins = new PluginRuntime(input.pluginsDirectory)
-  try {
-    await plugins.discover()
-  } catch {
-    return { ok: false, blocker: { code: 'PLUGIN_LOAD_FAILED', message: 'Plugin discovery failed.' } }
-  }
   let database: ReturnType<typeof openDatabase>
   try {
     database = openDatabase(input.workspaceRoot, input.config.current.database.path)
-  } catch {
+  } catch (error) {
+    if (isLensError(error) && error.code === 'MIGRATION_FAILED') {
+      return { ok: false, blocker: { code: error.code, message: error.safeMessage } }
+    }
     return { ok: false, blocker: { code: 'STORE_UNAVAILABLE', message: 'The SQLite Store could not be opened.' } }
   }
-  try {
-    plugins.applyMigrations(database)
-  } catch {
-    database.close()
-    return { ok: false, blocker: { code: 'MIGRATION_FAILED', message: 'The Store migration did not complete.' } }
-  }
   let store: LensStore | undefined
+  let recoveryStarted = false
+  let recoveryCompleted = false
   try {
-    const registry = new CapabilityRegistry()
     const artifacts = new ArtifactCoordinator()
-    store = new LensStore(database, input.events, artifacts)
+    store = new LensStore(database, input.events, artifacts, input.logs)
+    const registry = new CapabilityRegistry()
     const directCalls = new DirectCallRuntime(store, registry, input.workspaceRoot, {
       instanceMax: input.config.current.concurrency.instanceMax,
       perAdapterMax: input.config.current.concurrency.perAdapterMax,
       perStepMax: input.config.current.concurrency.perStepMax
-    }, resolve(input.workspaceRoot, input.config.current.artifacts.directory), artifacts)
-    const agentRuntime = new AgentRuntime(store, input.config, registry, directCalls, input.events, input.workspaceRoot)
+    }, resolve(input.workspaceRoot, input.config.current.artifacts.directory), artifacts, (definition) =>
+      definition.adapterId === 'core.command-run'
+        ? input.config.current.worker.outputLimitBytes
+        : definition.outputLimitBytes, input.logs)
+    const agentRuntime = new AgentRuntime(
+      store,
+      input.config,
+      registry,
+      directCalls,
+      input.events,
+      input.workspaceRoot,
+      undefined,
+      undefined,
+      undefined,
+      input.logs
+    )
     const maintenance = new MaintenanceController({
       store,
       artifactCoordinator: artifacts,
@@ -230,22 +232,80 @@ async function buildComponents(input: {
     registerCoreCapabilities(registry, {
       store,
       workspaceRoot: input.workspaceRoot,
-      createSubagent: (subagentInput) => agentRuntime.createSubagent(subagentInput)
+      workerSettings: () => input.config.current.worker,
+      capabilityInputSettings: () => ({
+        searchResultMaxTokens: input.config.current.capabilityInput?.searchResultMaxTokens
+          ?? 4000
+      }),
+      createSubagent: (subagentInput) => agentRuntime.createSubagent(subagentInput),
+      logs: input.logs
     })
-    await plugins.activate(registry)
-    input.events.updateMetadata({
+    input.config.registerSemanticValidator((current) => registry.configReferenceIssues(current))
+    assertAdapterManifestSet([
+      ...coreRuntimeAdapterManifests(input.config.current),
+      ...registry.adapterManifests()
+    ], input.adapterTarget)
+    recoveryStarted = true
+    await store.recoverRuntime()
+    recoveryCompleted = true
+    await input.events.updateMetadata({
       configDigest: input.config.activeDigest,
       pairDigest: input.pair.pairDigest,
-      runtimeContractDigest: registry.digest
+      runtimeContractDigest: activeRuntimeContractDigest(input.config.current, registry, input.adapterTarget)
     })
     return {
       ok: true,
-      components: { plugins, maintenance, store, registry, directCalls, agentRuntime }
+      components: { maintenance, store, registry, directCalls, agentRuntime }
     }
-  } catch {
-    store?.close()
-    return { ok: false, blocker: { code: 'PLUGIN_LOAD_FAILED', message: 'The plugin activation failed.' } }
+  } catch (error) {
+    if (store === undefined) database.close()
+    else store.close()
+    if (recoveryStarted && !recoveryCompleted) {
+      return { ok: false, blocker: { code: 'RECOVERY_INCOMPLETE', message: 'Runtime recovery did not complete.' } }
+    }
+    if (isLensError(error) && (error.code === 'ADAPTER_INCOMPATIBLE' || error.code === 'CONFIG_INVALID')) {
+      return { ok: false, blocker: { code: error.code, message: error.safeMessage } }
+    }
+    return { ok: false, blocker: { code: 'INTERNAL_ERROR', message: 'The runtime components could not be initialized.' } }
   }
+}
+
+function requireComponent<Key extends keyof BuiltComponents>(
+  slots: { readonly components: BuiltComponents | null },
+  key: Key
+): BuiltComponents[Key] {
+  const components = slots.components
+  if (components === null) throw new Error('Runtime components are not initialized.')
+  return components[key]
+}
+
+function runtimeContractDigest(registryDigest: string, adapterManifestDigest: string): string {
+  return digestJson({
+    version: 'runtime-contract-v1',
+    access_contract: CORE_ACCESS_CONTRACT,
+    port_contract_versions: PORT_CONTRACT_VERSIONS,
+    registry_digest: registryDigest,
+    adapter_manifest_digest: adapterManifestDigest
+  })
+}
+
+function activeRuntimeContractDigest(
+  config: Readonly<ConfigRuntime['current']>,
+  registry: CapabilityRegistry,
+  target: AdapterRuntimeTarget
+): string {
+  const manifests: readonly AdapterManifest[] = [
+    ...coreRuntimeAdapterManifests(config),
+    ...registry.adapterManifests()
+  ]
+  assertAdapterManifestSet(manifests, target)
+  return runtimeContractDigest(registry.digest, adapterManifestSetDigest(manifests))
+}
+
+function hostPlatform(): AdapterPlatform {
+  if (process.arch === 'x64' && process.platform === 'win32') return 'windows-x64'
+  if (process.arch === 'x64' && process.platform === 'linux') return 'linux-x64'
+  throw lensError('ADAPTER_INCOMPATIBLE', 'The host platform is not supported by v1 Adapter manifests.', 503)
 }
 
 async function loadTls(

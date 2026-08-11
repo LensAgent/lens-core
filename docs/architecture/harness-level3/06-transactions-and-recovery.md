@@ -2,7 +2,7 @@
 
 # 06 事务与恢复
 
-本册定义 Store Command、提交顺序、有序分区、Yield、Cancel 和 Recovery。
+本册定义 Canonical State 的 Store Command、提交顺序、有序分区、Yield、Cancel 和 Recovery。
 
 ## 1. Store Command 执行器
 
@@ -29,7 +29,6 @@ Store Command 不执行：
 - Model Request。
 - Worker 或 Adapter。
 - Compaction。
-- 插件 Hook。
 - 配置文件解析。
 - Artifact 大文件写入。
 - 日志接收器 I/O。
@@ -43,14 +42,14 @@ Command Catalog 不固定数量。核心 Command 分为：
 | Task/Agent | `CreateTask`、`CreateAgent`、`CreateSubagent`、`ForkAgentContext`、`ArchiveTask`、`RestoreTask`、`PurgeArchivedTask`、`RetryFailedRun` |
 | Message/Context | `EnqueueMessage`、`BroadcastMessage`、`EditContext`、`SetContextOverride`、`DeleteContextOverride`、`SetContextVisibility`、`ReorderContext`、`ResetProjectionDecisions`、`CacheProjectionDecisions`、`CommitCompaction`、`CommitReactiveCompaction` |
 | Capability | `RefreshAgentCapabilities`、`LoadAgentCapabilities`、`UnloadAgentCapabilities` |
-| Run/Step/Attempt | `BeginStep`、`PrepareModelAttempt`、`PrepareOperationModelAttempt`、`StartModelAttempt`、`MarkAttemptContentStarted`、`CompleteCompactionAttempt`、`CloseModelStream`、`FailModelStream`、`FailOperationModelAttempt`、`FailStepPreparation`、`FailAutomaticCompactionRun`、`CompleteAutoReview`、`FailAutoReview` |
-| Call | `CreateStreamCall`、`RecordIncompleteToolOrdinal`、`ApproveCall`、`RejectCall`、`StartCallExecution`、`CompleteCall` |
+| Run/Step/Attempt | `BeginStep`、`PrepareModelAttempt`、`PrepareOperationModelAttempt`、`StartModelAttempt`、`MarkAttemptContentStarted`、`CompleteCompactionAttempt`、`CloseModelStream`、`FailModelStream`、`FailOperationModelAttempt`、`FailStepPreparation`、`FailAutomaticCompactionRun` |
+| Call | `CreateStreamCall`、`RecordIncompleteToolOrdinal`、`CompleteAutoReviewPolicy`、`ApproveCall`、`RejectCall`、`StartCallExecution`、`CompleteCall` |
 | Result | `YieldStepResults`、`IncludeResult` |
 | Direct | `LookupDirectCallRequest`、`CreateDirectCall` |
 | Control | `CancelCall`、`CancelRun`、`FinalizeShutdown`、`RecoverRuntime` |
 | Maintenance | migration、Artifact 清理和 Snapshot 维护 |
 
-插件可以替换 Store Port。核心 Store 不在事务内执行任意插件 callback。
+v1 不允许替换 Store Port。核心 Store 不在事务内执行外部 callback。
 
 ## 3. 读取顺序
 
@@ -242,23 +241,27 @@ Registry 在事务前构造完整 Assignment 和 Catalog Entry。Store 比较 Ag
 10. 保存 Context revision 和高水位。
 11. 把 Run 改为 `RUNNING`。
 
-Agent Runtime 必须在调用 `BeginStep` 前取得 Context preparation lock，并在锁内完成可选 Automatic Compaction。提交后，Runtime 在同一把锁内构造 Prompt，并调用 `PrepareModelAttempt`。Attempt 提交后 Runtime 才释放锁。
+Agent Runtime 必须在调用 `BeginStep` 前取得 Context preparation lock，并在锁内完成可选 Automatic Compaction。提交后，Runtime 在同一把锁内固定 Frozen Sampling Round、构造 target-specific Prepared Model Attempt，并调用 `PrepareModelAttempt`。Attempt 提交后 Runtime 才释放锁。
 
 ### 7.1 `PrepareModelAttempt`
 
-Runtime 在事务外完成 Context Budget Plan、Projection、Manifest 选择、Prompt 物化和 digest 计算。Command 输入只包含 Attempt metadata、完整 Attempt Schema 快照和预期 revisions，不包含完整 Prompt 或 Projection Decision candidates。Runtime 在进程内保留本次输入实际使用的 Decision candidate batch，直到 Attempt 提交后的独立缓存步骤结束。
+Runtime 在事务外完成 Context Source View、Frozen Sampling Round、Profile 选择、Projection、Budget、Context Strategy、Processed Context、Manifest canonical order、Tool Materialization、Model compilation、Cache Plan 和 digest 计算。Command 输入只包含 Attempt metadata、完整 Attempt Schema 快照和预期 revisions，不包含完整 Prompt、Processed Context 正文或 Projection Decision candidates。Runtime 在进程内保留 Prepared Model Attempt 和本次实际使用的 Decision candidate batch。
 
-`reason=provider_retry` 时，Command 还必须验证 Context revision、高水位、Projection digest 和 Schema Manifest digest 与上一 Attempt 相同。`reason=fallback` 必须验证 Context revision、高水位和 Schema ID/digest 集合相同，并允许目标模型产生新的预算、Projection 和 Prefix digest。`reason=reactive_compaction` 必须使用 Compaction 提交后的 revision。Store 不读取这期间新到达的 PendingMessage。
+`reason=initial|reactive_compaction` 时，Command 输入必须包含 Frozen Sampling Round 的 `source_digest`、Agent IR digest、Profile ID/version/digest、`input_digest`、`provider_request_digest`、`preparation_digest`、Processed Context/Projection/Budget/Strategy metadata、Schema/Tool order digest、Prefix Manifest 和 `provider_cache_json`。Cache metadata 包含 Provider-visible fingerprint、Context Source metadata、Segment stability、Prefix Barrier、prefix divergence、diagnostics、breakpoint 计划和 `hints_applied=false`。Command 不包含完整 Round、Agent IR、Profile、Processed Context、Provider Request 或 Prepared Model Attempt。
+
+所有新 Attempt 必须写 `preparation_metadata_version=2`。Store 不接受调用方创建 format 1 行。DDL 只为无损读取保留 format 1 表示。当前 `001-core.sql` 不执行旧数据库升级，也不创建 format 1 业务行。
+
+`reason=provider_retry` 时，Command 必须逐字复制上一 Attempt 的全部 preparation 和 Cache metadata。`reason=fallback` 必须固定 `source_digest`、Context revision/high water、Pending 来源、配置快照摘要和 Schema Manifest，同时接受目标 Model Reference/Profile 的 Projection、Budget、Strategy、Tool Materialization、Request、Prefix/Cache metadata 和新 digest。Store 必须拒绝覆盖来源 Attempt 或复用不匹配的 target metadata。`reason=reactive_compaction` 必须使用 Compaction 提交后的 revision、新 Context Source View 和新 Frozen Sampling Round `source_digest`。Store 不读取这期间新到达的 PendingMessage。
 
 Store 必须：
 
 1. 验证 Step 为 `MODEL_STREAMING`，且没有 `PREPARED` 或 `STREAMING` Attempt。
-2. `initial` 和 `reactive_compaction` 验证 Session 当前 Context revision 和 high-water 与输入一致；`provider_retry` 和 `fallback` 改为验证输入与上一 Attempt 的固定来源视图 metadata 一致，不要求当前 Session 仍停留在旧 revision。
+2. `initial` 和 `reactive_compaction` 验证 Session 当前 Context revision/high water 与输入一致；`provider_retry` 验证全部 Prepared Model Attempt metadata 与上一 Attempt 一致；`fallback` 验证 `source_digest`、固定来源 Context/Pending/配置和 Schema Manifest 与上一 Attempt 一致，不要求当前 Session 仍停留在旧 revision。
 3. `initial` 和 `reactive_compaction` 相对于同一事务中读取的集合快照，验证每个 Definition 同时存在于 Assigned 和 Loaded 集合且 digest 匹配；`provider_retry` 和 `fallback` 验证 Definition 集与上一 Attempt 快照一致，不重新读取当前 Loaded 集合。
 4. 验证 `capability_search` 位于 Manifest。
 5. 递增 `attempt_ordinal_high_water`。
-6. 创建 `PREPARED` ModelAttempt 和稳定排序、包含全部实际 model surface 的 `attempt_capability_schemas`；提交后这些行不再依赖当前 Assigned/Loaded 集合。
-`PrepareModelAttempt` 事务不得写 Projection Decision。Provider retry 和 fallback 不生成当前 Session 的 Decision candidate batch，也不用旧来源视图覆盖当前 Decision。
+6. 创建 `PREPARED` ModelAttempt，保存全部 preparation metadata，并按 Manifest canonical order 写入包含实际 model surface 的 `attempt_capability_schemas`；提交后这些行不再依赖当前 Assigned/Loaded 集合。
+`PrepareModelAttempt` 事务不得写 Projection Decision。Provider retry 和 fallback 不生成当前 Session 的 Decision candidate batch，也不用旧来源视图覆盖当前 Decision。Cache Plan metadata 随 Attempt 提交，但它不能驱动 Command admission、Policy、Call、Result 或 Recovery。
 
 ### 7.2 `CacheProjectionDecisions`
 
@@ -268,7 +271,7 @@ Store 在独立短事务中验证 Attempt 已存在、来源 metadata 与 Attemp
 
 ### 7.3 `StartModelAttempt`
 
-Runtime 在派发 Provider 前调用该 Command。Store 根据 Step 或 operation owner 验证 Attempt 是当前活动 Attempt，再以 revision CAS 把 `PREPARED -> STREAMING` 并写 `started_at`。只有赢得 CAS 的调用者可以发送请求。Provider 派发失败时，Agent Attempt 使用 `FailModelStream`。Compaction 和 Auto Review Attempt 使用 `FailOperationModelAttempt`。系统不得删除 Attempt。
+Runtime 在派发 Provider 前调用该 Command。Store 根据 Step 或 operation owner 验证 Attempt 是当前活动 Attempt，再以 revision CAS 把 `PREPARED -> STREAMING` 并写 `started_at`。只有赢得 CAS 的调用者可以发送请求。Provider 派发失败时，Agent Attempt 使用 `FailModelStream`。Compaction Attempt 使用 `FailOperationModelAttempt`。系统不得删除 Attempt。
 
 ### 7.4 `MarkAttemptContentStarted`
 
@@ -280,31 +283,29 @@ Prompt 构造失败、`PrepareModelAttempt` 返回错误，或 retry/fallback/Re
 
 Store 必须在一个事务中验证 Step 为 `MODEL_STREAMING`、没有 `PREPARED` 或 `STREAMING` Attempt，并且该 Step 没有需要形成 Ledger 的 Call，然后以 CAS 把 Step 和所属 Run 设为 `FAILED`。已经由 `BeginStep` 消费并追加的 Message 和已提交 Compaction 保持不变；不得创建空 ModelAttempt 或 Side-Effect Ledger。竞争失败时调用方重新读取状态，不得覆盖终态。
 
-### 7.6 非 Agent ModelAttempt
+### 7.6 Compaction ModelAttempt
 
-`PrepareOperationModelAttempt` 为 Compaction 或 Auto Review 创建后续 Attempt。第一个 Auto Review Attempt 仍由 `CreateStreamCall` 在同一事务中创建。第一个 Compaction Attempt 使用该 Command。
+`PrepareOperationModelAttempt` 为 Compaction 创建第一个或后续 Attempt。
 
-输入必须包含 `attempt_kind=compaction|auto_review`、`operation_id`、`operation_purpose`、owner ID、Model Reference、reason、固定 Provider-neutral 输入摘要、Context revision、高水位、预算和 Prefix metadata。输入不得包含 Capability Schema。
+输入必须包含 `attempt_kind=compaction`、`operation_id`、`operation_purpose`、owner ID、Model Reference、reason、Frozen Compaction Operation Source 的 `source_digest`、Profile ID/version/digest、全部 Request/preparation digest、Context revision/high water、预算、Strategy、Prefix Manifest 和 Cache Plan metadata。输入不得包含 Capability Schema 或 Tool order，也不得包含完整 Frozen Compaction Operation Source、Profile、Processed Context 或 Provider Request。`provider_retry` 逐字复制同一 Prepared Model Attempt metadata；`fallback` 固定 operation 来源和配置快照，但传入目标 Profile sibling preparation 的完整 metadata。
 
 Store 必须：
 
 1. 验证 operation 没有 `PREPARED` 或 `STREAMING` Attempt。
-2. 验证 Session、Run、Step 或 Call owner 与 `operation_purpose` 匹配。
-3. 对 Auto Review 验证 Call 仍为 `WAITING_REVIEW`。
-4. 对 Automatic Compaction 验证 Run 为 `READY`，且存在 PendingMessage 或至少一个 Step pending 标记。
-5. 对 Reactive Compaction 验证 Step 为 `MODEL_STREAMING`，且原 Agent Attempt 尚无内容和 Call。
-6. 为 `provider_retry|fallback` 验证上一 Attempt 是当前 operation 的 `FAILED` Attempt、失败允许 retry、`content_started_at IS NULL`，并验证固定输入 digest、Context revision、高水位和 Review/Compaction metadata 与上一 Attempt 相同。operation 已有 `COMPLETED` Attempt 时拒绝创建。
-7. 分配 operation 内下一个 `attempt_ordinal`，并创建不含 Attempt Schema Manifest 的 `PREPARED` ModelAttempt。
+2. 验证 Session、Run 或 Step owner 与 `operation_purpose` 匹配。
+3. 对 Automatic Compaction 验证 Run 为 `READY`，且存在 PendingMessage 或至少一个 Step pending 标记。
+4. 对 Reactive Compaction 验证 Step 为 `MODEL_STREAMING`，且原 Agent Attempt 尚无内容和 Call。
+5. 首个 operation Attempt 必须使用 `reason=initial`。后续 Attempt 只能使用 `provider_retry|fallback`，并验证上一 Attempt 是当前 operation 的 `FAILED` Attempt、失败允许 retry、`content_started_at IS NULL`。Store 还必须验证固定 operation source、Context、Compaction 输入和配置快照与上一 Attempt 相同。`provider_retry` 无条件复制来源 Prepared Model Attempt metadata，并忽略调用方替代值；`fallback` 要求并保存目标 Model Reference、reasoning effort 和 sibling preparation metadata。operation 已有 `COMPLETED` Attempt 时拒绝创建。
+6. 分配 operation 内下一个 `attempt_ordinal`，并创建不含 Attempt Schema Manifest 的 `PREPARED` ModelAttempt。
 
-`StartModelAttempt` 适用于三种 Attempt kind。它验证对应 Step 或 operation 的当前活动 Attempt，再执行 `PREPARED -> STREAMING` CAS。
+`StartModelAttempt` 适用于 `agent|compaction`。它验证对应 Step 或 operation 的当前活动 Attempt，再执行 `PREPARED -> STREAMING` CAS。
 
-`MarkAttemptContentStarted` 也适用于三种 Attempt kind。Agent Attempt 通过 Step fencing。Compaction 和 Auto Review Attempt 通过 `attempt_kind + operation_id` fencing。旧 Attempt 和终态 Attempt 只能写诊断。
+`MarkAttemptContentStarted` 也适用于 `agent|compaction`。Agent Attempt 通过 Step fencing。Compaction Attempt 通过 `attempt_kind + operation_id` fencing。旧 Attempt 和终态 Attempt 只能写诊断。
 
 `CompleteCompactionAttempt` 只接受当前 `STREAMING` Compaction Attempt。Command 验证非空纯文本。Provider 返回 usage 时，Command 还必须验证 usage 可靠并检查输出上限。usage 缺失不阻止有效摘要完成，但不得记录推测 token 数。Command 随后把 Attempt 设为 `COMPLETED` 并保存输出。该 Command 不修改 Context。`CommitCompaction` 或 `CommitReactiveCompaction` 使用该 Attempt 的已提交输出。
 
-`FailOperationModelAttempt` 输入包含 Attempt revision、错误和 `disposition=retry|final`。Store 只接受当前 operation 的 `PREPARED|STREAMING` Attempt。`retry` 还要求 `content_started_at IS NULL`。它只把当前 Attempt 设为 `FAILED`，并保持 owner 状态不变。Runtime 可以按固定输入创建更高 ordinal 的 Attempt。`final` 还执行以下转换：
+`FailOperationModelAttempt` 输入包含 Attempt revision、错误和 `disposition=retry|final`。Store 只接受当前 Compaction operation 的 `PREPARED|STREAMING` Attempt。`retry` 还要求 `content_started_at IS NULL`。它只把当前 Attempt 设为 `FAILED`，并保持 owner 状态不变。Runtime 可以按固定输入创建更高 ordinal 的 Attempt。`final` 还执行以下转换：
 
-- Auto Review 把 `WAITING_REVIEW` Call 改为 `WAITING_USER`，并写 `review_decision=escalate` 和 `review_error_code=AUTO_REVIEW_FAILED`。
 - Automatic Compaction 把关联 `READY` Run 改为 `FAILED + error_code=COMPACTION_FAILED`，并保留 PendingMessage、Run 目标 Message 和两个 Step pending 标记。
 - Reactive Compaction 按 `FailModelStream(disposition=final)` 终结原 Agent Attempt、Step 和 Run。
 - Manual 或 Fork Compaction 只终结请求，不修改 Run。
@@ -323,7 +324,6 @@ Server shutdown 开始后，Runtime 不得创建 operation retry 或 fallback。
 - Policy 值和 Effect Scope。
 - Concurrency Analysis。
 - 分区决定。
-- `auto_approve` 使用的固定 Auto Review Provider-neutral 输入 metadata 和 digest。
 
 事务必须：
 
@@ -336,11 +336,11 @@ Server shutdown 开始后，Runtime 不得创建 operation retry 或 fallback。
 7. 按决定创建 parallel 或 serial Partition。
 8. 创建 `WAITING_REVIEW`、`WAITING_USER` 或 `QUEUED` Call。Validation error Call 固定为 `QUEUED`。
 9. 写入 `attempt_tool_ordinals(disposition=call)`，再更新 `call_ordinal_high_water`。
-10. Policy 为 `auto_approve` 时，验证 Review input digest 与 Call 一致，并在同一事务中创建第一个 `kind=auto_review`、`status=PREPARED` ModelAttempt。
+10. Policy 为 `auto_approve` 时，把 Call 创建为 `WAITING_REVIEW`，并让 `auto_review_passed` 保持 `NULL`。事务不得创建 Review 实体或 ModelAttempt。
 
 Call 创建后，Policy 热加载不得改变该 Call。
 
-提交后，Scheduler 检查队首 Partition。它不得在事务内调用 Adapter。
+提交后，Scheduler 检查队首 Partition。Call 为 `WAITING_REVIEW` 时，Policy Runtime 构造并冻结 Auto Review 输入和有效 Role，再开始进程内判定。Store Command 不接收该输入、Role 正文或 digest。Runtime 不得在事务内调用 Provider Adapter。
 
 ### 8.1 `RecordIncompleteToolOrdinal`
 
@@ -348,20 +348,19 @@ Call 创建后，Policy 热加载不得改变该 Call。
 
 Store 验证 ordinal 等于 `call_ordinal_high_water + 1`，再写 `attempt_tool_ordinals(disposition=incomplete)` 并推进高水位。Command 不创建 Call、Partition 或 Result。记录缺口后，协调器可以立即提交下一个已经完整的连续 block。
 
-### 8.2 Auto Review
+### 8.2 `CompleteAutoReviewPolicy`
 
-`CompleteAutoReview` 输入包含 Review Attempt revision 和符合 Schema 的 `approve|escalate` 输出。Store 验证 Attempt 为当前 `STREAMING` Auto Review Attempt，并验证 Call 为 `WAITING_REVIEW`。
+Policy Runtime 在事务外完成 Auto Review 归一化。Command 输入只包含 `call_id`、`expected_revision` 和 `passed`。它不得包含 Model Reference、Prompt、响应、reason、错误、usage、Cache、Profile、retry 或 fallback metadata。
 
-- `approve`：Attempt 进入 `COMPLETED`。Call 保存 `review_decision` 和 `review_reason`，再进入 `QUEUED`。
-- `escalate`：Attempt 进入 `COMPLETED`。Call 保存 `review_decision` 和 `review_reason`，再进入 `WAITING_USER`。
+Store 验证 Call 仍为 `WAITING_REVIEW` 且 `auto_review_passed IS NULL`。`passed=true` 时，Store 写 `auto_review_passed=1`，并把 Call 改为 `QUEUED`。`passed=false` 时，Store 写 `auto_review_passed=0`，并把 Call 改为 `WAITING_USER`。Command 不创建 Result。提交后，Scheduler 重新检查所属 Partition。
 
-首内容前的可重试 Provider 错误使用 `FailOperationModelAttempt(disposition=retry)`。`FailAutoReview` 是 `disposition=final` 的专用入口。它处理拒绝性非结构化输出、Schema 错误、超时、Provider 错误或 retry/fallback 耗尽。Store 终结 Attempt，保存 `review_decision=escalate` 和错误，并把 `WAITING_REVIEW` Call 改为 `WAITING_USER`。两个终结 Command 都不得创建 Result。提交后，Scheduler 重新检查所属 Partition。
+Call state 或 revision 不匹配时，Command 返回冲突。Policy Runtime 必须丢弃迟到结果。它不得重放 Review 或覆盖用户、取消、shutdown 或 Recovery 已提交的状态。
 
 ## 9. 模型流结束
 
 ### 9.1 `CloseModelStream`
 
-输入包含 `attempt_id`、最终 Assistant 的 Provider-neutral content parts、Provider Cache usage，以及全部存在或全部缺失的可靠 Provider token usage。
+输入包含 `attempt_id`、最终 Assistant 的 Provider-neutral content parts、可靠 Provider cache usage 或 `unknown`，以及全部存在或全部缺失的可靠 Provider token usage。
 
 顺序协调器必须先等待全部已知 Tool ordinal 写入 `attempt_tool_ordinals`。完整 block 使用 `CreateStreamCall` 写 `call`，不完整 block 使用 `RecordIncompleteToolOrdinal` 写 `incomplete`。它不等待 Call 执行完成。
 
@@ -392,7 +391,7 @@ Store 验证 ordinal 等于 `call_ordinal_high_water + 1`，再写 `attempt_tool
 
 1. 把当前 Attempt 设为 `FAILED`，关闭其开放 Partition。
 2. 保留已 `COMPLETED` 或 `YIELDED` 的 Call 和 Result。
-3. 把 `WAITING_REVIEW` Call 的活动 Auto Review Attempt 设为 `CANCELLED`。
+3. 为 `WAITING_REVIEW` Call 写 `auto_review_passed=0`。Policy Runtime 在提交后取消进程内 Auto Review。
 4. 为 `WAITING_REVIEW`、`WAITING_USER` 和 `QUEUED` Call 创建取消 Result。
 5. 为 `EXECUTING` Call 创建 interrupted Result，并按需设置 `outcome_unknown=true`。
 6. 有部分 text 或 thinking 时，创建带 `incomplete=true` 的不可直接编辑 Assistant Message；没有 Call 时同时创建单项完整 TurnGroup 和 ContextItem。
@@ -405,7 +404,7 @@ Ledger 创建必须分配新的 Context ordinal 并递增 Session Context revisi
 
 ### 10.1 `ApproveCall`
 
-Store 验证 Call 为 `WAITING_USER` 和 revision 匹配。然后把 Call 设为 `QUEUED`。
+Store 验证 Call 为 `WAITING_USER` 和 revision 匹配。然后把 Call 设为 `QUEUED`。Command 不得修改 `auto_review_passed`。Auto Review 未通过后由用户批准的 Call 必须保留 `auto_review_passed=false`。
 
 提交后，Scheduler 检查所属 Partition。
 
@@ -445,6 +444,8 @@ Result normalizer 和 Artifact 文件写入在事务前完成。
 
 Command 输入包含 Call revision、Result、Artifact 元数据、outcome 和 `outcome_unknown`。
 
+Adapter 错误、validation error、非零退出、超时和 Result normalizer 错误都必须先在事务外转换为可安全序列化的规范化错误 Result。它们使用普通 `CompleteCall`，不能直接把 Step 或 Run 设为失败。
+
 事务必须：
 
 1. 验证 Call 为 `EXECUTING`。
@@ -455,13 +456,15 @@ Command 输入包含 Call revision、Result、Artifact 元数据、outcome 和 `
 6. 对 LLM-owned Call，检查所属 Partition 是否已关闭且全部完成。
 7. 对完成的 LLM-owned Partition，设置 `completed_at`。
 
-提交后，Claim Coordinator 释放 `ActiveExecutionLease`，并唤醒 Partition Scheduler 和 Direct Call Coordinator。Runtime 也尝试 Yield。
+提交后，`CompleteCall` 不直接释放 `ActiveExecutionLease`。没有外部执行的内部屏障可以立即完成。其他 Call 只有在 Adapter Promise settled 或 Worker 进程退出后，Claim Coordinator 才释放 Lease，并唤醒 Partition Scheduler 和 Direct Call Coordinator。超时或取消已经提交 Call 终态但底层执行尚未 settled 时，Lease 必须继续占用 Claim 和并发槽。Runtime 可以尝试 Yield，但冲突 Call 在 Lease 释放前不得开始。
+
+`outcome=failed` 只终结该 Call。Scheduler 必须继续同一分区中的其他 Call 和后续分区。Runtime 只有在本 Step 全部 Call 都进入 `COMPLETED` 后才能通过第 13 节整批 Yield。
 
 解析失败等内部屏障仍使用 `StartCallExecution` 和 `CompleteCall`。它不调用外部 Adapter。
 
 ## 13. YieldStepResults
 
-该 Command 是唯一的有序 Result 屏障。
+该 Command 是唯一的整批有序 Result 屏障。
 
 Store 必须验证：
 
@@ -510,7 +513,7 @@ Include 不复制 Result 或 Artifact。重复 Include 会创建新的 ContextIt
 
 ### 15.1 `CancelCall`
 
-Call 为 `WAITING_REVIEW`、`WAITING_USER` 或 `QUEUED` 时，Store 直接创建取消 Result 并设为 `COMPLETED`。`WAITING_REVIEW` Call 的活动 Auto Review Attempt 同时进入 `CANCELLED`；Review 尚未产生结果，因此 `review_decision`、`review_reason` 和 `review_error_code` 保持 `null`。
+Call 为 `WAITING_REVIEW`、`WAITING_USER` 或 `QUEUED` 时，Store 直接创建取消 Result，并设为 `COMPLETED`。`WAITING_REVIEW` Call 同时写 `auto_review_passed=0`。事务提交后，Policy Runtime 取消进程内 Auto Review。
 
 Call 为 `EXECUTING` 时，Store 创建取消 Result，并设为 `COMPLETED + outcome=cancelled`。Capability 可能有副作用时，Store 设置 `outcome_unknown=true`。
 
@@ -522,23 +525,25 @@ Store 把 Run、当前 Step 和当前非终态 ModelAttempt 设为 `CANCELLED`�
 
 Store 关闭当前开放 Partition。
 
-- `WAITING_REVIEW` Call 的活动 Auto Review Attempt 先进入 `CANCELLED`，Call 再形成取消 Result；三个 Review 结果字段保持 `null`。
+- `WAITING_REVIEW` Call 写 `auto_review_passed=0`，再形成取消 Result。事务提交后，Policy Runtime 取消进程内 Auto Review。
 - `WAITING_USER` 和 `QUEUED` Call 形成取消 Result。
 - `EXECUTING` Call 形成取消 Result，并按需设置 `outcome_unknown`。
 - 已 `COMPLETED` 或 `YIELDED` Call 不变。
 - 尚未 Yield 的 `OPEN` TurnGroup 设为 `ABORTED`。存在 Call 时原子追加可见 Failed Attempt Side-Effect Ledger ContextItem，并递增 Context revision。
 
-提交后，Runtime 取消模型和 Worker。Claim Coordinator 保留每个 `ActiveExecutionLease`，直到对应 Adapter Promise settled 或 Worker 进程退出。释放 Lease 后，Coordinator 唤醒 Partition Scheduler 和 Direct Call Coordinator。
+提交后，Runtime 取消模型、Policy Auto Review 和 Worker。Claim Coordinator 保留每个 `ActiveExecutionLease`，直到对应 Adapter Promise settled 或 Worker 进程退出。释放 Lease 后，Coordinator 唤醒 Partition Scheduler 和 Direct Call Coordinator。
 
 ### 15.3 `FinalizeShutdown`
 
-Server shutdown 是普通 Cancel 的例外。关闭协调器先停止 ingress 和新派发，再发送 Provider/Adapter AbortSignal。它在宽限期内收集已确认的完成、错误、abort 和进程退出结果。shutdown 开始后，Runtime 禁止 Provider retry、fallback、Reactive Compaction、Auto Review retry、新 Step 和新 Call 派发。
+Server shutdown 是普通 Cancel 的例外。关闭协调器先停止 ingress 和新派发，再取消 Policy Auto Review，并发送 Model Provider/Adapter AbortSignal。它在宽限期内收集已确认的完成、错误、abort 和进程退出结果。shutdown 开始后，Runtime 禁止 Provider retry、fallback、Reactive Compaction、Auto Review、新 Step 和新 Call 派发。
 
 宽限期结束后，Store 使用 `FinalizeShutdown` 提交可确认终态：
 
-- 已确认完成的 Provider、Auto Review、Call 和 Worker 按正常完成路径提交。
+- 从未派发的 `PREPARED` Agent Attempt 没有 Provider Promise。Store 直接把它设为 `CANCELLED`，关闭所属 Step，并把 Step 与 Run 设为 `CANCELLED`。该路径不得等待 Recovery。
+- 从未派发的 `PREPARED` Compaction Attempt 直接进入 `CANCELLED`。Automatic Compaction 的 owner Run 同时进入 `FAILED + error_code=COMPACTION_FAILED`；Manual/Fork Compaction 只终结请求；Reactive Compaction 按所属 Agent Step 和 Run 的取消规则终结。
+- 已确认完成的 Model Provider、Call 和 Worker 按正常完成路径提交。
 - 已确认 abort 的 Agent Attempt 保存已有部分输出，并进入 `CANCELLED`。Store 同时设置所属 Step 的 `stream_closed=1` 和 `stream_closed_at`，关闭开放 Partition，并把尚未 Yield 的 `OPEN` TurnGroup 设为 `ABORTED`。没有 Call 时，部分 Assistant Message 使用 `incomplete=true` 的可见单项 TurnGroup。存在 Call 时，Store 在全部 Call 可确认终结后创建 Side-Effect Ledger。
-- 已确认 abort 的 Compaction 或 Auto Review Attempt 进入 `CANCELLED`。Automatic Compaction 的 owner Run 同时进入 `FAILED + error_code=COMPACTION_FAILED`，并保留 PendingMessage、Run 目标 Message 和两个 Step pending 标记；Manual/Fork Compaction 只终结请求；Reactive Compaction 跟随所属 Agent Step 和 Run 的取消规则。Auto Review 所属 `WAITING_REVIEW` Call 形成取消 Result，三个 Review 结果字段保持 `null`。
+- 已确认 abort 的 Compaction Attempt 进入 `CANCELLED`。Automatic Compaction 的 owner Run 同时进入 `FAILED + error_code=COMPACTION_FAILED`，并保留 PendingMessage、Run 目标 Message 和两个 Step pending 标记；Manual/Fork Compaction 只终结请求；Reactive Compaction 跟随所属 Agent Step 和 Run 的取消规则。`WAITING_REVIEW` Call 写 `auto_review_passed=0` 并形成取消 Result。
 - `WAITING_USER` 和从未派发的 `QUEUED` Call 形成取消 Result。
 - 已确认退出但未形成成功 Result 的执行中 Call 形成 `COMPLETED + outcome=cancelled`。无法确认副作用时设置 `outcome_unknown=true`。
 - 正常关闭或已确认 abort 的模型流，只要全部 Call 已终结且相关执行 Lease 已释放，Store 就在同一 `FinalizeShutdown` 事务中把 Step 和 Run 设为 `CANCELLED`。该规则也适用于从未创建 Call 的 `MODEL_STREAMING` Step。
@@ -555,7 +560,7 @@ Provider Promise 未 settled、Worker 仍未退出或 Adapter 结果无法确认
 
 Recovery 随后把所有 `PREPARED` 或 `STREAMING` ModelAttempt 设为 `INTERRUPTED`。启动前已终态 Attempt 不修改。恢复扫描后到达的 Provider 事件因 Attempt fencing 只能写诊断。
 
-被中断的 Auto Review Attempt 随所属 Step 终结；仍为 `WAITING_REVIEW` 的 Call 形成取消 Result，三个 Review 结果字段保持 `null`。被中断的 Automatic Compaction Attempt 使对应 `READY` Run 进入 `FAILED + error_code=COMPACTION_FAILED`，并保留 PendingMessage、Run 目标 Message 和两个 Step pending 标记。Manual/Fork Compaction Attempt 只形成失败请求。
+仍为 `WAITING_REVIEW` 的 Call 写 `auto_review_passed=0` 并形成取消 Result。进程中已不存在可恢复的 Auto Review。被中断的 Automatic Compaction Attempt 使对应 `READY` Run 进入 `FAILED + error_code=COMPACTION_FAILED`，并保留 PendingMessage、Run 目标 Message 和两个 Step pending 标记。Manual/Fork Compaction Attempt 只形成失败请求。
 
 ### 16.1 `MODEL_STREAMING` Step
 
@@ -573,7 +578,7 @@ Recovery 不恢复 `WAITING_CALLS` 工作流，不区分扫描开始时是否存
 
 - Step 和 Run 设为 `INTERRUPTED`。
 - 扫描开始时为 `EXECUTING` 的 Call 已按 Recovery 全局规则形成 interrupted Result。
-- `WAITING_REVIEW`、`WAITING_USER` 和 `QUEUED` Call 形成取消 Result；`WAITING_REVIEW` Call 的活动 Auto Review Attempt 进入 `INTERRUPTED`，三个 Review 结果字段保持 `null`。
+- `WAITING_REVIEW`、`WAITING_USER` 和 `QUEUED` Call 形成取消 Result；`WAITING_REVIEW` Call 同时写 `auto_review_passed=0`。
 - 已经 `COMPLETED` 或 `YIELDED` 的 Call 保持不变。Recovery 不执行 `YieldStepResults`。
 - 对应 Model stream 已正常关闭的 Attempt 保持 `COMPLETED`；只把 Step 和 Run 设为 `INTERRUPTED`。存在 Call 时追加以该 Attempt 为键的可见 Failed Attempt Side-Effect Ledger ContextItem。
 - 尚未 Yield 的 `OPEN` TurnGroup 设为 `ABORTED`。
@@ -586,6 +591,8 @@ Recovery 不恢复 `WAITING_CALLS` 工作流，不区分扫描开始时是否存
 ### 16.4 Recovery 结果
 
 Recovery 不自动重试任何 ModelAttempt 或曾进入 `EXECUTING` 的 Call。普通 Agent 重试必须由新用户 Message 创建新 Run 和 Step。Recovery 不提供无 Message retry Route。Direct Call 重试必须使用新的请求键。
+
+Recovery 不恢复 Frozen Sampling Round、Prepared Model Attempt、Processed Context 或 Frozen Provider Request。完整对象只保留在原进程。重启后即使数据库中存在全部 digest 和 metadata，也不得创建 `provider_retry|fallback` Attempt。系统不得从 partial stream 推断 Provider 最终结果或成本。后续合法新 Run 创建的是新 Round，不是旧 Round 的 exact resume。
 
 Recovery 也不恢复 Reactive Compaction 后尚未派发或尚未完成的 ModelAttempt。此类 `MODEL_STREAMING` Step 按 16.1 节进入 `INTERRUPTED`。Reactive retry 是同一进程内创建的新 Attempt，不是可恢复任务。
 

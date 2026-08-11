@@ -159,7 +159,7 @@ export interface TrustedIngress {
 
 业务 Route 只接收 Server 创建的 `TrustedIngress`。请求正文不得提交 `source`、`role`、`authority` 或 `client_id`。
 
-核心 Web UI 必须与 API 同源。核心 Access Server 不发送 `Access-Control-Allow-Origin`，也不为跨源请求提供 `OPTIONS` 预检。需要跨源浏览器访问时，受信任插件必须替换 AccessPort，并声明自己的 CORS 和 Access 合同。
+核心 Web UI 必须与 API 同源。核心 Access Server 不发送 `Access-Control-Allow-Origin`，也不为跨源请求提供 `OPTIONS` 预检。v1 不支持跨源浏览器访问。
 
 ## 5. 通用 HTTP 格式
 
@@ -198,18 +198,18 @@ Direct Call 和用户 Message 入队必须携带 `Idempotency-Key`。02A 定义 
 |---|---|
 | Health | `/health/live`、`/health/ready` |
 | Runtime 状态 | `/api/v1/snapshot`、`/api/v1/events` |
-| 配置和插件 | `/api/v1/config`、`/api/v1/plugins`、`/api/v1/capabilities` |
+| 配置和 Capability | `/api/v1/config`、`/api/v1/capabilities` |
 | Task 和 Agent | `/api/v1/tasks/*`、`/api/v1/agents/*`、`/api/v1/messages/*`、`/api/v1/pending-messages/*` |
 | Context | `/api/v1/agents/:agent_id/context/*`、`/api/v1/context/*`、`/api/v1/context-overrides/*` |
 | Call 和历史 | `/api/v1/calls/*`、`/api/v1/model-attempts/*`、`/api/v1/results/*`、`/api/v1/artifacts/*` |
 
-插件代码和需要重启的字段不能通过 Route 热激活。配置响应必须返回 `pending_restart`。
+需要重启的字段不能通过 Route 热激活。配置响应必须返回 `pending_restart`。
 
 ## 7. Runtime Snapshot
 
 `GET /api/v1/snapshot` 必须在一个 SQLite 只读事务中读取 `state_revision` 和运行状态。它还在 metadata lock 内读取进程级 `metadata_revision`。Snapshot 只包含未归档 Task、Agent 摘要、Session revision 和高水位、PendingMessage、非终态 Run、当前 Step、关联 ModelAttempt、Partition、Call、attention 和 Capability 摘要。
 
-Access Server 必须先按 Config、pair、Plugin Runtime 的固定顺序取得只读 metadata lock，再开始 SQLite 只读事务。Snapshot 在这些锁内读取三个 digest、Access 合同和非 SQLite attention。SQLite 事务结束后，Server 释放 metadata lock。Config、pair 和 Plugin 热加载必须等待该短读取，因此一个 Snapshot 内的 runtime metadata 与摘要一致。
+Access Server 必须先按 Config 和 pair 的固定顺序取得只读 metadata lock，再开始 SQLite 只读事务。Snapshot 在这些锁内读取三个 digest、Access 合同和非 SQLite attention。SQLite 事务结束后，Server 释放 metadata lock。Config 和 pair 热加载必须等待该短读取，因此一个 Snapshot 内的 runtime metadata 与摘要一致。
 
 Runtime Snapshot 不返回全部终态历史，也不内联大正文。客户端通过 02A 定义的分页 Route 读取历史，通过对象 Route 读取 Message、Result 和 Artifact 正文。
 
@@ -236,7 +236,7 @@ data: <single-line compact RuntimeEvent JSON>
 
 每个 SSE `data` 是 07 分册定义的 RuntimeEvent JSON。每个事件携带 `instance_epoch`、`subscription_id`、该订阅内的 `sequence` 和提交时可见的十进制 `state_revision`。SSE `id` 使用 `<instance_epoch>:<subscription_id>:<sequence>`。Server 重启后生成新的 `instance_epoch`。每次连接生成新的 `subscription_id`，并把该连接的 `sequence` 从 1 重新计数。
 
-SQLite 业务事务递增 `state_revision`。Config、pair 文件和 Plugin Runtime 不递增该值。Access Runtime 在每次可见 metadata 状态变化时递增进程级 `metadata_revision`。这包括无效配置候选、未验证 pair 记录、label 和诊断变化。`config_digest` 只覆盖当前进程的 effective config。无效候选文件不改变该摘要。`pair_digest` 只覆盖按 `client_id` 排序的 `isVerified=true` 授权集合，不包含未验证记录、label 或时间。`runtime_contract_digest` 覆盖已加载插件和 Access 合同偏离项。`subscription.ready` 和心跳必须携带 `metadata_revision` 和三个摘要。客户端使用它们检测已应用运行状态变化。
+SQLite 业务事务递增 `state_revision`。Config 和 pair 文件不递增该值。Access Runtime 在每次可见 metadata 状态变化时递增进程级 `metadata_revision`。这包括无效配置候选、未验证 pair 记录、label 和诊断变化。`config_digest` 只覆盖当前进程的 effective config。无效候选文件不改变该摘要。`pair_digest` 只覆盖按 `client_id` 排序的 `isVerified=true` 授权集合，不包含未验证记录、label 或时间。`runtime_contract_digest` 覆盖核心 Access 合同、Port contract version 和核心 Registry digest。`subscription.ready` 和心跳必须携带 `metadata_revision` 和三个摘要。客户端使用它们检测已应用运行状态变化。
 
 ### 8.1 订阅握手
 
@@ -259,7 +259,7 @@ Snapshot revision 小于 ready revision、相同 metadata revision 对应不同�
 
 业务事件先进入 Event Bus publication 队列，再为每个活动订阅者封装独立 wire sequence。`subscription.ready`、`snapshot_required` 和其他单播控制事件只消耗目标订阅的 sequence。它们不得在其他订阅者的序列中制造缺口。
 
-Store 必须在业务事务提交后、发布 RuntimeEvent 前更新 Event Bus 的 `state_revision` mirror。Config、pair 和 Plugin Runtime 修改可见 metadata 时，必须持有对应 metadata write lock。它们先原子替换可见状态，再在释放锁前递增 `metadata_revision`，更新相关摘要 mirror，并把 notice publication 入队。Snapshot 和 subscription admission 使用相同锁顺序读取状态、revision 和摘要。订阅注册前提交的状态由 Snapshot 覆盖。订阅激活后提交的状态由缓冲事件或 Snapshot 覆盖。事件发布失败时，后续 revision gap、metadata revision 变化、摘要变化或心跳必须使客户端重新读取 Snapshot。
+Store 必须在业务事务提交后、发布 RuntimeEvent 前更新 Event Bus 的 `state_revision` mirror。Config 和 pair Runtime 修改可见 metadata 时，必须持有对应 metadata write lock。它们先原子替换可见状态，再在释放锁前递增 `metadata_revision`，更新相关摘要 mirror，并把 notice publication 入队。Snapshot 和 subscription admission 使用相同锁顺序读取状态、revision 和摘要。订阅注册前提交的状态由 Snapshot 覆盖。订阅激活后提交的状态由缓冲事件或 Snapshot 覆盖。事件发布失败时，后续 revision gap、metadata revision 变化、摘要变化或心跳必须使客户端重新读取 Snapshot。
 
 `entity.changed` 是状态提交的通知，不是状态补丁。每个客户端可见业务事务最多发布一个 `entity.changed`。该事件列出本次事务修改的全部实体引用。客户端只有在读取并应用全部引用后，才能把本地已应用 revision 推进到该事件的 `state_revision`。
 
@@ -294,4 +294,4 @@ Server 必须按 `sse.heartbeatIntervalMs` 发送 `runtime.notice/heartbeat`。�
 - Session 空闲期限或绝对期限。
 - 登录 Token 轮换。
 
-以上合同适用于核心 AccessPort。受信任插件可以替换 AccessPort 或核心 Route。替换后，插件必须声明自己的 Access 合同和兼容模式。Snapshot 和 Health 必须显示当前 Access 合同由哪个插件提供。
+以上合同是 v1 唯一 AccessPort 合同。v1 不允许替换 AccessPort 或核心 Route。

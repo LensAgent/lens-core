@@ -1,5 +1,6 @@
 import type { TSchema } from '@sinclair/typebox'
 import type { EffectScope } from './domain.js'
+import type { ErrorCode } from './errors.js'
 
 export type CapabilityKind = 'command' | 'function' | 'tool' | 'mcp' | 'skill' | 'lsp'
 export type ModelSurface = 'callable_schema' | 'prompt_instruction'
@@ -53,6 +54,8 @@ export interface ArtifactCandidate {
 }
 
 export interface AdapterOutput {
+  readonly outcome?: 'success' | 'failed'
+  readonly errorCode?: ErrorCode
   readonly text?: string
   readonly structured?: Readonly<Record<string, unknown>> | readonly unknown[]
   readonly artifacts?: readonly ArtifactCandidate[]

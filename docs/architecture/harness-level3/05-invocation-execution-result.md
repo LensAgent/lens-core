@@ -6,7 +6,7 @@
 
 ## 1. Capability Registry
 
-Registry 合并核心和插件贡献。
+Registry 只包含核心装配代码显式注册的 Capability Definition 和 Adapter。
 
 ```ts
 export type CapabilityKind =
@@ -44,13 +44,13 @@ Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 
 
 `modelSurfaces` 必须非空且不能重复。包含 `callable_schema` 时 `inputSchema` 必须存在；包含 `prompt_instruction` 时 `promptText` 必须存在。只有 `prompt_instruction` 的 Definition 不注册为 Provider Callable。同一 Skill 可以同时提供指令和 Callable surface，但两部分使用同一个版本和 Definition digest。
 
-插件可以注册任何 Capability kind。插件也可以替换 Registry 或 Adapter Port。
+每个核心 Capability Adapter 必须通过 01 分册的 AdapterManifest 声明 Port、平台、运行时、Effect scope、并发、错误、取消和 Recovery 兼容。
 
-核心 Registry 中的 `capability_id` 必须全局唯一。核心与插件、两个插件或同一插件重复注册相同 ID 时，Plugin Runtime 必须以 `PLUGIN_LOAD_FAILED` 拒绝该 Registry 版本。核心不得按加载顺序覆盖 Definition。替换整个 Registry Port 的插件必须声明自己的冲突合同。
+核心 Registry 中的 `capability_id` 必须全局唯一。重复注册相同 ID 时，Registry 必须以 `CAPABILITY_CONFLICT` 拒绝该 Definition。核心不得按注册顺序覆盖 Definition。
 
 ## 2. Assignment、Catalog、Loaded 与 Attempt Manifest
 
-Capability Registry 从 `agent_assigned_capabilities` 生成完整 Catalog。Catalog Entry 只包含 `id`、`version`、`kind`、短描述、搜索提示、加载模式、model surfaces 和 Definition digest。完整 Skill 正文、Callable Schema、MCP 描述和 Command/LSP 说明不得进入 Entry。
+Capability Resolver 从 `agent_assigned_capabilities` 生成完整 Catalog。Catalog Entry 只包含 `id`、`version`、`kind`、短描述、搜索提示、加载模式、model surfaces 和 Definition digest。完整 Skill 正文、Callable Schema、MCP 描述和 Command/LSP 说明不得进入 Entry。Resolver 可以为大型 Definition 提供稳定 Proxy，但 Proxy 只能解析 Assignment 内的版本化 Definition。
 
 Prompt 中的 Catalog View 是完整 Catalog 的稳定预算视图。它只由 Assignment、load mode 和 Definition metadata 决定，不写入当前 Loaded 标记；先列 eager Entry，再按 `kind + capability_id + definition_version` 填入 deferred Entry。这样，加载 deferred Capability 不会使 Catalog 前缀本身变化。超过 Catalog 预算时，末尾必须包含各 kind 的省略数量和使用 `capability_search` 的机器可读提示。省略只影响目录视图，`capability_search` 仍搜索完整 Catalog。
 
@@ -82,7 +82,9 @@ export interface CapabilitySearchInput {
 
 用户可以通过 UI 加载或卸载 deferred Capability。加载状态变化只影响后续 `PrepareModelAttempt(reason=initial|reactive_compaction)`，不改变已创建 Attempt；`provider_retry|fallback` 必须复用原 Manifest。eager Capability 不能卸载。加载和卸载都不能改变 Assignment，也不能绕过 Call 时的 Policy。
 
-`PrepareModelAttempt` 从事务中同一时刻的 Assigned/Loaded 集合快照选择本次输入并生成 Attempt Schema Manifest。默认选择全部 eager 和 Loaded deferred Definition；若预算无法容纳完整有效 Callable Schema 或 instruction 正文，Builder 必须返回可诊断的 `MODEL_CONTEXT_LIMIT`，不得截断 Definition 或静默换成别的 Capability。Manifest 按 `kind + capability_id + definition_version` 稳定排序并把每项实际发送的全部 model surface 复制到 `attempt_capability_schemas`。
+`PrepareModelAttempt` 从事务中同一时刻的 Assigned/Loaded 集合快照选择本次输入并生成 Attempt Schema Manifest。默认选择全部 eager 和 Loaded deferred Definition；若预算无法容纳完整有效 Callable Schema 或 instruction 正文，Builder 必须返回可诊断的 `MODEL_CONTEXT_LIMIT`，不得截断 Definition 或静默换成别的 Capability。Manifest 按 `kind + capability_id + definition_version` 固定 canonical tool order，并按该顺序把每项实际发送的全部 model surface 复制到 `attempt_capability_schemas`。
+
+Tool Materialization 必须保留 Manifest order，并为 `callable_schema` 与 `prompt_instruction` 生成 Provider-neutral 输入。它不得再次排序、按 Provider 偏好重分组或从当前 Registry 补充 Definition。Model Compiler 和 Provider-visible fingerprint 都必须使用同一个 `tool_order_digest`。
 
 Definition 的 `callable_schema` surface 进入 Provider Tool/Function 容器，`prompt_instruction` surface 进入稳定 Capability Prompt 段。两者都属于 Attempt Schema Manifest 和预算。Model Gateway 和 Call Coordinator 只能使用当前 Attempt Manifest 中包含 callable surface 的 Definition。
 
@@ -151,6 +153,22 @@ Call Coordinator 在完整 Tool block 到达时：
 
 Policy Engine 只读取一次当时可见的配置快照。该读取不与配置热加载同步。Policy 热加载只影响之后读取到新值的 Call。现有 `WAITING_REVIEW`、`WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED` 和 `YIELDED` Call 不重新判定。
 
+Auto Review 是 Policy Runtime 的异步判定，不是 Model Runtime operation。Policy Runtime 使用 `roles.auto-review`。该 Role 与其他角色使用相同 Schema，但 Auto Review 只读取 `model`、`modelReasoningEffort` 和 `providerRouting`。它不得读取 `policyPreset`、`capabilities` 或 `contextStrategy`，也不得创建 ModelAttempt。
+
+Policy Runtime 从 Step 的 `goal_message_ids_json` 构造 `CurrentGoalView`。该列表是当前 Run 截至该 Step 已消费的全部 PendingMessage 快照。Tool continuation Step 没有消费新 Message 时沿用上一列表。Runtime 按已保存顺序读取这些 Message，并稳定序列化 Message ID、origin、origin Agent、正文 byte length、正文 SHA-256 和正文。完整序列化超过 `autoReview.goalMaxBytes` 时，Runtime 在 UTF-8 code point 边界保留等量头尾正文，并记录省略 byte 数。奇数字节保留给头部。该视图只存在于当前进程。
+
+Auto Review 输入包含固定 Policy prompt、`CurrentGoalView`、Capability Definition 摘要、规范化参数、解析目标、Effect Scope 和 Resource Claim。Policy Runtime 在进程内冻结输入和有效 Role。Retry 和 fallback 必须复用该输入和 Role。每个目标都使用完整 `provider/model` Model Reference。`autoReview.timeoutMs` 覆盖本次判定的全部 retry 和 fallback。Policy Runtime 不运行 Model Harness Profile、Context、Cache、Tool 或 ModelAttempt 流程。
+
+Auto Review 输出只接受以下结构：
+
+```ts
+export interface AutoReviewPolicyOutput {
+  readonly decision: 'approve' | 'escalate'
+}
+```
+
+只有结构化 `approve` 表示通过。`escalate`、拒绝性文本、无效结构、超时、Provider 错误、取消或 retry/fallback 耗尽都表示未通过。Store 只保存 `auto_review_passed`。Policy Runtime 不保存 Prompt、响应、reason、错误、usage、Cache、Profile 或尝试记录。结构化日志和 RuntimeEvent 只能引用 Call ID 和最终 boolean，不得记录 Review 模型调用详情。
+
 用户批准后，Call 进入 `QUEUED`。用户拒绝后，Call 形成取消 Result 并进入 `COMPLETED`。
 
 ## 5. Tool block
@@ -205,13 +223,13 @@ directory:<canonical path>
 workspace:<workspace id>
 url:<canonical URL or authority>
 process:<logical process id>
-plugin:<plugin id>:<resource>
+adapter:<adapter id>:<resource>
 global:<resource>
 ```
 
 Windows 文件键使用规范化绝对路径和不区分大小写的比较。Linux 文件键使用规范化绝对路径和区分大小写的比较。无法确认 symlink、Windows junction、别名或父子目录重叠时，Analyzer 返回不安全。
 
-插件可以定义自己的资源键，但必须包含插件 ID。
+Adapter 可以定义自己的资源键，但必须包含 Adapter ID。
 
 ### 6.2 冲突
 
@@ -311,7 +329,7 @@ WAITING_USER -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
 
 自动通过的 Call 从 `QUEUED` 开始。
 
-`auto_approve` Call 从 `WAITING_REVIEW` 开始。Call 和第一个 Auto Review ModelAttempt 必须在同一事务中持久化。Auto Review 明确批准后进入 `QUEUED`。其他 Review 结果进入 `WAITING_USER`。
+`auto_approve` Call 从 `WAITING_REVIEW` 开始。Store 只持久化 Call。Auto Review 明确批准后，Store 写 `auto_review_passed=true` 并进入 `QUEUED`。其他结果写 `auto_review_passed=false` 并进入 `WAITING_USER`。
 
 Store 使用状态和 revision CAS。只有成功提交 `QUEUED -> EXECUTING` 的执行者可以调用 Adapter。
 
@@ -360,14 +378,14 @@ export interface CapabilityAdapter {
 }
 ```
 
-核心和插件都可以提供 Adapter。
+v1 只执行核心装配代码注册的 Adapter。
 
 - Function 可以在 Server 进程内执行。
 - MCP 和 LSP 使用对应 Adapter。
 - Skill 可以组合 Prompt、Tool 和 Command。
 - 进程类 Tool 和 Command 使用 Worker。
 
-插件 Adapter 与 Server 具有相同权限。用户负责插件和 Capability 配置。
+Adapter 与 Server 使用相同 OS 用户权限。用户负责 Capability 配置。
 
 ## 12. Worker
 
@@ -397,7 +415,7 @@ Harness 不提供 OS Sandbox。Worker 可以使用当前用户能够访问的文
 ```ts
 export interface NormalizedResult {
   readonly text?: string
-  readonly structured?: Readonly<Record<string, unknown>>
+  readonly structured?: Readonly<Record<string, unknown>> | readonly unknown[]
   readonly artifacts: readonly ArtifactCandidate[]
   readonly truncated: boolean
 }
@@ -405,15 +423,17 @@ export interface NormalizedResult {
 
 Normalizer 必须：
 
-1. 限制总输出。
+1. 使用 UTF-8 text bytes、canonical JSON structured bytes 和 Artifact payload bytes 计算总输出。
 2. 规范化文本编码。
 3. 规范化错误。
-4. 把大内容写入 Artifact。
+4. 把超过 64 KiB inline 限制的大 text 或 structured 内容写入 Artifact。
 5. 生成一个 Result。
+
+Artifact 必须保持声明格式完整。完整 structured canonical JSON 在剩余总量内时可以写为 `application/json` Artifact；无法完整容纳时必须省略该 payload 并设置 `truncated=true`，不得把 JSON byte 前缀标记为完整 JSON。text 截断必须停在 UTF-8 code point 边界。调用方提供的 Artifact 无法完整容纳时同样省略，不得保留与 media type 不一致的部分文件。text、structured 和全部 Artifact 共同占用 `outputLimitBytes`。
 
 系统不得同时保存 Raw Result 和 PreparedResult。
 
-Normalizer 失败时，系统创建 `outcome=failed` 的错误 Result。错误 Result 必须能安全序列化和显示。
+Normalizer 失败时，系统创建 `outcome=failed` 和 `error_code=RESULT_NORMALIZATION_FAILED` 的错误 Result。错误 Result 必须能安全序列化和显示。Adapter 只允许经过一次 normalizer。
 
 ## 14. Artifact
 
@@ -446,9 +466,9 @@ Store 先把 Assistant Message ContextItem 写入该 response 的 `OPEN` TurnGro
 
 ## 16. 超时、取消和迟到输出
 
-每个 Call 有独立超时。超时形成 `COMPLETED + outcome=failed` Result。
+每个 Call 有独立超时。通用 Capability Adapter 超时使用 `CALL_TIMEOUT`。Worker 子进程超时使用 `WORKER_TIMEOUT`。两者都形成 `COMPLETED + outcome=failed` Result。
 
-取消先提交状态，再发送 AbortSignal。Call 已开始且副作用无法确认时，Store 设置 `outcome_unknown=true`。`ActiveExecutionLease` 保留到底层执行 settled。冲突或达到并发上限的 Call 在此之前保持 `QUEUED`。Lease 释放后必须重新唤醒两个调度器。
+取消先提交状态，再发送 AbortSignal。Call 已开始且副作用无法确认时，Store 设置 `outcome_unknown=true`。`ActiveExecutionLease` 保留到底层执行 settled。Worker 终止可以按有界等待从普通终止升级为强制终止，但 `runWorker` 只能在直接子进程发出 `exit` 或 `close` 后 settle；发出 kill 信号或终止辅助进程退出不能作为 Worker 已退出。冲突或达到并发上限的 Call 在此之前保持 `QUEUED`。Lease 释放后必须重新唤醒两个调度器。
 
 Call 进入 `COMPLETED` 后到达的输出是迟到输出。Execution Runtime 丢弃正文并写结构化日志。迟到输出不得：
 

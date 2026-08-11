@@ -21,7 +21,7 @@ describe('EventBus subscriptions', () => {
     const bus = new EventBus({ configDigest: 'c', pairDigest: 'p', runtimeContractDigest: 'r' }, {
       heartbeatIntervalMs: 15000, maxBufferedEvents: 100, maxBufferedBytes: 65536
     })
-    bus.updateMetadata({ configDigest: 'c2', pairDigest: 'p2', runtimeContractDigest: 'r2' })
+    await bus.updateMetadata({ configDigest: 'c2', pairDigest: 'p2', runtimeContractDigest: 'r2' })
     const subscription = await bus.subscribe()
     const ready = await subscription.next()
     expect(ready).toMatchObject({

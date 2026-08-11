@@ -2,7 +2,17 @@ import type { LanguageModel } from 'ai'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createAnthropic } from '@ai-sdk/anthropic'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
-import { isLensError, lensError, type ErrorCode } from '../../../../../packages/contracts/src/index.js'
+import {
+  PORT_CONTRACT_VERSIONS,
+  assertAdapterManifestCompatible,
+  isLensError,
+  lensError,
+  type ErrorCode
+} from '../../../../../packages/contracts/src/index.js'
+import {
+  createProviderAdapterManifest,
+  providerAdapterId
+} from '../adapters/manifests.js'
 import type { HarnessConfig } from '../config/schema.js'
 
 export interface ResolvedModel {
@@ -11,6 +21,8 @@ export interface ResolvedModel {
   readonly modelId: string
   readonly contextWindowTokens: number | null
   readonly usageReliable: boolean
+  readonly cacheSupported: boolean
+  readonly adapter: '@ai-sdk/openai' | '@ai-sdk/openai-compatible' | '@ai-sdk/anthropic'
 }
 
 export interface NormalizedModelFailure {
@@ -18,6 +30,8 @@ export interface NormalizedModelFailure {
   readonly retryable: boolean
   readonly kind: 'context_limit' | 'media_too_large' | 'other'
 }
+
+export type ProviderReasoningOptions = Readonly<Record<string, Readonly<Record<string, string>>>>
 
 export function normalizeModelFailure(error: unknown): NormalizedModelFailure {
   if (isLensError(error)) {
@@ -58,10 +72,16 @@ export function resolveLanguageModel(config: HarnessConfig, reference: string): 
   const providerId = reference.slice(0, slash)
   const modelId = reference.slice(slash + 1)
   const providerConfig = config.providers[providerId]
-  const modelConfig = providerConfig?.models[modelId]
+  const modelConfig = providerConfig?.models[reference]
   if (providerConfig === undefined || modelConfig === undefined) {
     throw lensError('CONFIG_INVALID', 'The model reference does not exist.', 422)
   }
+  assertAdapterManifestCompatible(createProviderAdapterManifest(config, providerId), {
+    adapterId: providerAdapterId(providerId),
+    requiredPortVersions: { model_gateway: PORT_CONTRACT_VERSIONS.model_gateway },
+    modelReference: reference as `${string}/${string}`,
+    effectScope: 'external'
+  })
   const apiKey = resolveApiKey(providerConfig.options.apiKey)
   let provider: (modelId: string) => LanguageModel
   if (providerConfig.adapter === '@ai-sdk/openai') {
@@ -87,11 +107,29 @@ export function resolveLanguageModel(config: HarnessConfig, reference: string): 
     })
   }
   return {
-    model: provider(modelConfig.providerModelId),
+    model: provider(modelId),
     providerId,
     modelId,
     contextWindowTokens: modelConfig.contextWindowTokens ?? null,
-    usageReliable: modelConfig.usageReliable ?? false
+    usageReliable: modelConfig.usageReliable ?? false,
+    cacheSupported: modelConfig.cacheSupported ?? false,
+    adapter: providerConfig.adapter
+  }
+}
+
+export function reasoningProviderOptions(
+  resolved: Pick<ResolvedModel, 'adapter' | 'providerId'>,
+  reasoningEffort: string
+): ProviderReasoningOptions {
+  const providerKey = resolved.adapter === '@ai-sdk/openai'
+    ? 'openai'
+    : resolved.adapter === '@ai-sdk/anthropic'
+      ? 'anthropic'
+      : camelCaseProviderKey(resolved.providerId)
+  return {
+    [providerKey]: resolved.adapter === '@ai-sdk/anthropic'
+      ? { effort: reasoningEffort }
+      : { reasoningEffort }
   }
 }
 
@@ -105,6 +143,10 @@ function resolveApiKey(reference: unknown): string | undefined {
     throw lensError('MODEL_STREAM_FAILED', `Required Provider environment variable is missing: ${env}`, 502)
   }
   return value
+}
+
+function camelCaseProviderKey(providerId: string): string {
+  return providerId.replace(/[._-]+([a-z0-9])/g, (_, character: string) => character.toUpperCase())
 }
 
 function safeJson(value: unknown): string {

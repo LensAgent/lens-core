@@ -4,6 +4,10 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Type } from '@sinclair/typebox'
 import { EventBus } from '../../apps/server/src/modules/events/event-bus.js'
+import {
+  compactionProjectionDigest,
+  defaultContextBuildSettings
+} from '../../apps/server/src/modules/context/builder.js'
 import { ArtifactCoordinator } from '../../apps/server/src/modules/execution/artifact-coordinator.js'
 import { openDatabase } from '../../apps/server/src/modules/store/database.js'
 import { LensStore } from '../../apps/server/src/modules/store/store.js'
@@ -59,6 +63,76 @@ describe('Store transactions', () => {
       is_subagent: false,
       subagent_list: [child.agent_id]
     })
+    const childRun = await store.enqueueMessage({
+      agentId: String(child.agent_id), clientId: 'sha256:client', idempotencyKey: 'child-run-1',
+      requestDigest: 'sha256:child-run-1', text: 'continue'
+    })
+    const barrier = store.contextBuildSource(String(root.agent_id)).executive.subagents[0]
+    expect(barrier).toMatchObject({
+      agentId: child.agent_id,
+      activeRunIds: [childRun.run_id]
+    })
+    expect(barrier?.source.digest).toMatch(/^sha256:[0-9a-f]{64}$/)
+    store.close()
+  })
+
+  it('applies resolved Subagent defaults and never copies capabilities outside the Parent Assignment', async () => {
+    const { store } = await createStore()
+    const task = await store.createTask('Subagent defaults')
+    const root = await store.createAgent({
+      taskId: String(task.task_id), name: 'Root',
+      defaults: { model: 'test/parent', modelReasoningEffort: 'low', policyPreset: 'Parent' },
+      definitions: [capabilitySearchSnapshot]
+    })
+    const created = await store.createSubagent({
+      parentAgentId: String(root.agent_id), name: 'Child', forkContext: 'none', initialMessage: 'start',
+      model: 'test/child', modelReasoningEffort: 'high', policyPreset: 'Child',
+      assignmentCapabilityIds: ['capability_search', 'system_echo']
+    })
+    const child = created.agent as Readonly<Record<string, unknown>>
+    expect(child).toMatchObject({
+      model_reference: 'test/child', model_reasoning_effort: 'high', policy_preset: 'Child'
+    })
+    expect(store.agentCapabilities(String(child.agent_id), 'assigned').items.map((item) => item.capability_id))
+      .toEqual(['capability_search'])
+
+    const idleChild = await store.createAgent({
+      taskId: String(task.task_id), parentAgentId: String(root.agent_id), name: 'Idle Child',
+      defaults: { model: 'test/child', modelReasoningEffort: 'high', policyPreset: 'Child' },
+      definitions: [capabilitySearchSnapshot]
+    })
+    await store.refreshCapabilities(
+      String(idleChild.agent_id), Number(idleChild.revision), [capabilitySearchSnapshot, echoSnapshot]
+    )
+    expect(store.agentCapabilities(String(idleChild.agent_id), 'assigned').items.map((item) => item.capability_id))
+      .toEqual(['capability_search'])
+    store.close()
+  })
+
+  it('accepts only complete model references with a normalized provider ID', async () => {
+    const { store } = await createStore()
+    const task = await store.createTask('Model references')
+    await expect(store.createAgent({
+      taskId: String(task.task_id), name: 'Invalid Root',
+      defaults: { model: 'bare-model', modelReasoningEffort: 'medium', policyPreset: 'Read' },
+      definitions: [capabilitySearchSnapshot]
+    })).rejects.toMatchObject({ code: 'CONFIG_INVALID' })
+    await expect(store.createAgent({
+      taskId: String(task.task_id), name: 'Invalid Provider ID',
+      defaults: { model: 'Test/model', modelReasoningEffort: 'medium', policyPreset: 'Read' },
+      definitions: [capabilitySearchSnapshot]
+    })).rejects.toMatchObject({ code: 'CONFIG_INVALID' })
+
+    const root = await store.createAgent({
+      taskId: String(task.task_id), name: 'Root',
+      defaults: { model: 'test/model', modelReasoningEffort: 'medium', policyPreset: 'Read' },
+      definitions: [capabilitySearchSnapshot]
+    })
+    await expect(store.createSubagent({
+      parentAgentId: String(root.agent_id), name: 'Invalid Child', forkContext: 'none',
+      model: 'bare-model', initialMessage: 'start'
+    })).rejects.toMatchObject({ code: 'CONFIG_INVALID' })
+    expect(store.taskAgents(String(task.task_id)).items).toHaveLength(1)
     store.close()
   })
 
@@ -78,20 +152,35 @@ describe('Store transactions', () => {
     const attempt = await store.prepareAgentAttempt({
       stepId: String(step.step_id), model: 'test/model', modelReasoningEffort: 'medium',
       reason: 'initial', inputDigest: 'sha256:input', projectionDigest: 'sha256:projection',
-      configDigest: 'sha256:config'
+      configDigest: 'sha256:config', providerCache: { status: 'planned' }
     })
     await store.startModelAttempt(String(attempt.attempt_id), Number(attempt.revision))
     const call = await store.createStreamCall({
       attemptId: String(attempt.attempt_id), providerCallId: 'provider-call-1', toolOrdinal: 1,
-      requestedCapability: 'system_echo', capabilityId: 'system_echo',
-      definitionDigest: echoSnapshot.definitionDigest, arguments: { text: 'hello' },
-      policyValue: 'read_only', effectScope: 'read_only',
+      requestedCapability: 'capability_search', capabilityId: 'capability_search',
+      definitionDigest: capabilitySearchSnapshot.definitionDigest,
+      arguments: { query: 'echo', load: ['system_echo'] },
+      policyValue: 'workspace_write', effectScope: 'workspace_write',
       concurrency: { safe: true, claims: [{ key: 'global:echo', access: 'read' }], reason: 'read' },
       initialState: 'QUEUED', errorCode: null
     })
     await store.closeModelStream({
       attemptId: String(attempt.attempt_id), text: '', thinking: '',
-      toolParts: [{ part_id: 'part:1', type: 'tool_use', call_id: call.call_id }]
+      toolParts: [{ part_id: 'part:1', type: 'tool_use', call_id: call.call_id }],
+      usage: {
+        inputTokens: 10, outputTokens: 2, contextWindowTokens: 100,
+        cacheReadTokens: 7, cacheWriteTokens: 3
+      }
+    })
+    expect(store.modelAttemptDetail(String(attempt.attempt_id), true)).toMatchObject({
+      provider_cache: {
+        status: 'planned',
+        usage: {
+          cache_read_input_tokens: 7,
+          cache_write_input_tokens: 3,
+          cache_hit_observed: true
+        }
+      }
     })
     await store.startCall(String(call.call_id), Number(call.revision))
     const result = await store.completeCall({
@@ -106,6 +195,82 @@ describe('Store transactions', () => {
       'message', 'message', 'result'
     ])
     expect((store.readyRunForAgent(String(agent.agent_id)) as Readonly<Record<string, unknown>>).tool_continuation_pending).toBe(true)
+    const executive = store.contextBuildSource(String(agent.agent_id)).executive
+    expect(executive.supplementalEvidence.map((receipt) => receipt.kind))
+      .toEqual(['ModelAttempt', 'WorkspaceReceipt'])
+    expect(executive.supplementalEvidence[1]).toMatchObject({
+      outcomeUnknown: false,
+      source: { ids: [call.call_id, result.result_id] }
+    })
+    store.close()
+  })
+
+  it('returns a failed Tool Result after the full Call batch completes', async () => {
+    const { store } = await createStore()
+    const task = await store.createTask('Failed Tool Result')
+    const agent = await store.createAgent({
+      taskId: String(task.task_id), name: 'Agent',
+      defaults: { model: 'test/model', modelReasoningEffort: 'medium', policyPreset: 'Read' },
+      definitions: [capabilitySearchSnapshot, echoSnapshot]
+    })
+    const enqueued = await store.enqueueMessage({
+      agentId: String(agent.agent_id), clientId: 'sha256:client', idempotencyKey: 'failed-result-1',
+      requestDigest: 'sha256:failed-result-1', text: 'run both tools'
+    })
+    const step = await store.beginStep(String(enqueued.run_id))
+    const attempt = await store.prepareAgentAttempt({
+      stepId: String(step.step_id), model: 'test/model', modelReasoningEffort: 'medium',
+      reason: 'initial', inputDigest: 'sha256:input', projectionDigest: 'sha256:projection',
+      configDigest: 'sha256:config'
+    })
+    await store.startModelAttempt(String(attempt.attempt_id), Number(attempt.revision))
+    const calls = []
+    for (const ordinal of [1, 2]) {
+      calls.push(await store.createStreamCall({
+        attemptId: String(attempt.attempt_id), providerCallId: `provider-call-${ordinal}`,
+        toolOrdinal: ordinal, requestedCapability: 'system_echo', capabilityId: 'system_echo',
+        definitionDigest: echoSnapshot.definitionDigest, arguments: { text: String(ordinal) },
+        policyValue: 'read_only', effectScope: 'read_only',
+        concurrency: { safe: true, claims: [{ key: `global:echo:${ordinal}`, access: 'read' }], reason: 'read' },
+        initialState: 'QUEUED', errorCode: null
+      }))
+    }
+    await store.closeModelStream({
+      attemptId: String(attempt.attempt_id), text: '', thinking: '',
+      toolParts: calls.map((call, index) => ({
+        part_id: `part:${index + 1}`, type: 'tool_use', call_id: call.call_id
+      })),
+      usage: { inputTokens: 10, outputTokens: 2, contextWindowTokens: 100 }
+    })
+    expect(store.modelAttemptDetail(String(attempt.attempt_id), true)).toMatchObject({
+      provider_cache: {
+        usage: {
+          cache_read_input_tokens: null,
+          cache_write_input_tokens: null,
+          cache_hit_observed: null
+        }
+      }
+    })
+    await store.startCall(String(calls[1]?.call_id), Number(calls[1]?.revision))
+    await store.completeCall({
+      callId: String(calls[1]?.call_id), expectedRevision: Number(calls[1]?.revision) + 1,
+      outcome: 'failed', text: 'tool failed', structured: null, truncated: false,
+      errorCode: 'WORKER_FAILED'
+    })
+    expect((await store.yieldStepIfReady(String(step.step_id))).yielded).toBe(false)
+    await store.startCall(String(calls[0]?.call_id), Number(calls[0]?.revision))
+    await store.completeCall({
+      callId: String(calls[0]?.call_id), expectedRevision: Number(calls[0]?.revision) + 1,
+      outcome: 'success', text: 'tool succeeded', structured: null, truncated: false,
+      errorCode: null
+    })
+    expect((await store.yieldStepIfReady(String(step.step_id))).yielded).toBe(true)
+    expect(store.stepCalls(String(step.step_id)).items).toEqual([
+      expect.objectContaining({ call_ordinal: 1, state: 'YIELDED', outcome: 'success' }),
+      expect.objectContaining({ call_ordinal: 2, state: 'YIELDED', outcome: 'failed', error_code: 'WORKER_FAILED' })
+    ])
+    expect((store.readyRunForAgent(String(agent.agent_id)) as Readonly<Record<string, unknown>>))
+      .toMatchObject({ status: 'READY', tool_continuation_pending: true })
     store.close()
   })
 
@@ -179,9 +344,27 @@ describe('Store transactions', () => {
       concurrency: { safe: true, claims: [{ key: 'global:echo', access: 'read' }], reason: 'read' },
       initialState: 'QUEUED', errorCode: null
     })
-    await store.failModelStream(String(attempt.attempt_id), 'MODEL_STREAM_FAILED', 'partial')
+    await store.startCall(String(call.call_id), Number(call.revision))
+    const reviewing = await store.createStreamCall({
+      attemptId: String(attempt.attempt_id), providerCallId: 'provider-review-failed', toolOrdinal: 2,
+      requestedCapability: 'system_echo', capabilityId: 'system_echo',
+      definitionDigest: echoSnapshot.definitionDigest, arguments: { text: 'review' },
+      policyValue: 'auto_approve', effectScope: 'read_only',
+      concurrency: { safe: true, claims: [{ key: 'global:review', access: 'read' }], reason: 'review' },
+      initialState: 'WAITING_REVIEW', errorCode: null
+    })
+    const cancelled = await store.failModelStream(
+      String(attempt.attempt_id), 'MODEL_STREAM_FAILED', 'partial'
+    )
+    expect(cancelled).toEqual({
+      executingCallIds: [call.call_id],
+      autoReviewCallIds: [reviewing.call_id]
+    })
     expect(store.callDetail(String(call.call_id)).summary).toMatchObject({
-      state: 'COMPLETED', outcome: 'cancelled'
+      state: 'COMPLETED', outcome: 'interrupted', outcome_unknown: true
+    })
+    expect(store.callDetail(String(reviewing.call_id)).summary).toMatchObject({
+      state: 'COMPLETED', outcome: 'cancelled', auto_review_passed: false
     })
     const context = store.contextPage(String(agent.agent_id), 'forward').items
     const ledger = context.at(-1) as Readonly<Record<string, unknown>>
@@ -225,24 +408,14 @@ describe('Store transactions', () => {
       initialState: 'QUEUED', errorCode: null
     })
     await store.startCall(String(executing.call_id), Number(executing.revision))
-    const reviewInput = {
-      version: 'auto-review-input-v1',
-      current_goal: { digest: 'sha256:goal', excerpts: ['start work'] },
-      capability: { capability_id: 'system_echo' },
-      arguments: { text: 'review' },
-      effect_scope: 'read_only'
-    }
     const reviewing = await store.createStreamCall({
       attemptId: String(attempt.attempt_id), providerCallId: 'provider-cancel-review', toolOrdinal: 2,
       requestedCapability: 'system_echo', capabilityId: 'system_echo',
       definitionDigest: echoSnapshot.definitionDigest, arguments: { text: 'review' },
       policyValue: 'auto_approve', effectScope: 'read_only',
       concurrency: { safe: true, claims: [{ key: 'global:review', access: 'read' }], reason: 'test' },
-      initialState: 'WAITING_REVIEW', errorCode: null, reviewInput,
-      reviewModel: 'review/model', reviewModelReasoningEffort: 'medium'
+      initialState: 'WAITING_REVIEW', errorCode: null
     })
-    const reviewAttempt = store.pendingAutoReview(String(reviewing.call_id)).attempt as
-      Readonly<Record<string, unknown>>
     const currentRun = store.runsPage(String(agent.agent_id)).items[0] as Readonly<Record<string, unknown>>
 
     const cancelled = await store.cancelRun(
@@ -250,25 +423,20 @@ describe('Store transactions', () => {
     )
 
     expect(cancelled.run).toMatchObject({ status: 'CANCELLED', error_code: 'WORKER_CANCELLED' })
-    expect(cancelled.activeAttemptIds).toHaveLength(2)
-    expect(cancelled.activeAttemptIds).toEqual(expect.arrayContaining([
-      String(attempt.attempt_id), String(reviewAttempt.attempt_id)
-    ]))
+    expect(cancelled.activeAttemptIds).toEqual([attempt.attempt_id])
     expect(cancelled.executingCallIds).toEqual([executing.call_id])
+    expect(cancelled.autoReviewCallIds).toEqual([reviewing.call_id])
     expect(store.modelAttemptDetail(String(attempt.attempt_id), false)).toMatchObject({ status: 'CANCELLED' })
-    expect(store.modelAttemptDetail(String(reviewAttempt.attempt_id), false)).toMatchObject({ status: 'CANCELLED' })
     expect(store.callDetail(String(executing.call_id)).summary).toMatchObject({
       state: 'COMPLETED', outcome: 'cancelled', outcome_unknown: true, error_code: 'OUTCOME_UNKNOWN'
     })
     expect(store.callDetail(String(reviewing.call_id)).summary).toMatchObject({
       state: 'COMPLETED', outcome: 'cancelled', outcome_unknown: false,
-      review_decision: null
+      auto_review_passed: false
     })
     expect(store.database.prepare(`
-      SELECT review_decision, review_reason, review_error_code FROM calls WHERE call_id = ?
-    `).get(reviewing.call_id)).toEqual({
-      review_decision: null, review_reason: null, review_error_code: null
-    })
+      SELECT auto_review_passed FROM calls WHERE call_id = ?
+    `).get(reviewing.call_id)).toEqual({ auto_review_passed: 0 })
     const partitions = store.stepPartitions(String(step.step_id)).items
     expect(partitions.length).toBeGreaterThan(0)
     expect(partitions.every((partition) =>
@@ -310,6 +478,18 @@ describe('Store transactions', () => {
     expect(preview.provider_neutral_segments).toEqual([
       expect.objectContaining({ text: 'replacement text' })
     ])
+    const firstSource = store.contextBuildSource(String(agent.agent_id), {
+      configDigest: 'sha256:config', registryDigest: 'sha256:registry',
+      settings: defaultContextBuildSettings()
+    })
+    const secondSource = store.contextBuildSource(String(agent.agent_id), {
+      configDigest: 'sha256:config', registryDigest: 'sha256:registry',
+      settings: defaultContextBuildSettings()
+    })
+    expect(firstSource.contextSource).toMatchObject({ id: 'core.context-source', version: '1' })
+    expect(firstSource.contextSource.source_map_digest).toMatch(/^sha256:/)
+    expect(secondSource.projectionDigest).toBe(firstSource.projectionDigest)
+    expect(secondSource.sourceViewDigest).toBe(firstSource.sourceViewDigest)
     const changed = await store.updateContextOverride(
       String(override.context_override_id), Number(override.revision), 'append_note', 'note'
     )
@@ -394,7 +574,21 @@ describe('Store transactions', () => {
     const compactionAttempt = await store.prepareManualCompactionAttempt({
       agentId: String(agent.agent_id), operationId, model: 'test/model', modelReasoningEffort: 'medium',
       contextRevision: Number(source.context_revision), contextHighWater: Number(source.context_high_water),
-      inputDigest: String(source.input_digest), configDigest: 'sha256:config'
+      inputDigest: String(source.input_digest),
+      projectionDigest: compactionProjectionDigest(source.segments), configDigest: 'sha256:config',
+      preparation: {
+        sourceDigest: 'sha256:compaction-source',
+        profileId: 'test-profile',
+        profileVersion: 1,
+        profileDigest: 'sha256:profile',
+        providerRequestDigest: 'sha256:provider-request',
+        preparationDigest: 'sha256:preparation',
+        metadata: {
+          config_digest: 'sha256:config',
+          context_source: source.context_source,
+          context_budget_plan_digest: 'sha256:budget-plan'
+        }
+      }
     })
     await store.startModelAttempt(String(compactionAttempt.attempt_id), Number(compactionAttempt.revision))
     await store.completeCompactionAttempt(String(compactionAttempt.attempt_id), 'summary of old context')
@@ -404,6 +598,46 @@ describe('Store transactions', () => {
       sourceContextRevision: Number(source.context_revision), sourceContextHighWater: Number(source.context_high_water)
     })
     expect(committed).toMatchObject({ changed: true, operation_id: operationId })
+    const compactionMessage = store.database.prepare(`
+      SELECT structured_json FROM messages WHERE body_text = 'summary of old context'
+    `).get() as Readonly<Record<string, unknown>>
+    const compactionMetadata = JSON.parse(String(compactionMessage.structured_json)) as Readonly<Record<string, unknown>>
+    expect(compactionMetadata).toMatchObject({
+      kind: 'compaction',
+      format_version: 1,
+      trigger_reason: 'manual',
+      operation_id: operationId,
+      attempt_id: compactionAttempt.attempt_id,
+      source_session_id: source.session_id,
+      source_context_revision: source.context_revision,
+      source_context_high_water: source.context_high_water,
+      pivot_turn_group_id: source.pivot_turn_group_id,
+      summarized_range: { first_ordinal: 1 },
+      preserved_range: { first_ordinal: pivot.ordinal },
+      context_source: source.context_source,
+      context_projection_digest: compactionProjectionDigest(source.segments),
+      context_budget_plan_digest: 'sha256:budget-plan',
+      tokenizer_id: 'unavailable',
+      provider_id: 'test',
+      model_reference: 'test/model',
+      config_digest: 'sha256:config',
+      source_digest: 'sha256:compaction-source',
+      profile_id: 'test-profile',
+      profile_version: 1,
+      profile_digest: 'sha256:profile',
+      provider_request_digest: 'sha256:provider-request',
+      preparation_digest: 'sha256:preparation'
+    })
+    const expectedSummarizedGroups = [...new Set(current.items
+      .filter((item) => Number(item.ordinal) < Number(pivot.ordinal))
+      .map((item) => String(item.turn_group_id)))]
+    const expectedPreservedGroups = [...new Set(current.items
+      .filter((item) => Number(item.ordinal) >= Number(pivot.ordinal))
+      .map((item) => String(item.turn_group_id)))]
+    expect((compactionMetadata.summarized_range as Readonly<Record<string, unknown>>).turn_group_ids)
+      .toEqual(expectedSummarizedGroups)
+    expect((compactionMetadata.preserved_range as Readonly<Record<string, unknown>>).turn_group_ids)
+      .toEqual(expectedPreservedGroups)
     expect(store.contextBuildSource(String(agent.agent_id)).messages.map((message) => message.text)).toEqual([
       'summary of old context', 'new goal\n\n[Context note]\npreserved note', 'answer'
     ])
@@ -616,7 +850,7 @@ describe('Store transactions', () => {
     store.close()
   })
 
-  it('copies a fixed Attempt Schema Manifest for provider retry and fallback', async () => {
+  it('freezes provider retry input and remaps fallback from the same source view', async () => {
     const { store } = await createStore()
     const task = await store.createTask('Fixed retry input')
     const agent = await store.createAgent({
@@ -635,19 +869,54 @@ describe('Store transactions', () => {
     const initial = await store.prepareAgentAttempt({
       stepId: String(step.step_id), model: 'test/model', modelReasoningEffort: 'medium',
       reason: 'initial', inputDigest: 'sha256:input', projectionDigest: 'sha256:projection',
-      configDigest: 'sha256:config'
+      configDigest: 'sha256:config',
+      contextBudgetPlan: { budget_verified: true, decision: 'proceed', available_input_tokens: 100 },
+      promptPrefixManifest: [{ segment_type: 'system', digest: 'sha256:prefix-initial' }],
+      providerCache: { status: 'eligible', provider_visible_fingerprint: 'sha256:cache-initial' }
     })
     const initialDetail = store.modelAttemptDetail(String(initial.attempt_id), true)
     await store.startModelAttempt(String(initial.attempt_id), Number(initial.revision))
     await store.failAgentAttemptForRetry(String(initial.attempt_id), 'MODEL_STREAM_FAILED')
+    const retry = await store.prepareAgentAttempt({
+      stepId: String(step.step_id), model: 'test/model', modelReasoningEffort: 'medium',
+      reason: 'provider_retry', inputDigest: 'sha256:ignored', projectionDigest: 'sha256:ignored',
+      configDigest: 'sha256:ignored', sourceAttemptId: String(initial.attempt_id),
+      contextBudgetPlan: { decision: 'compact' },
+      promptPrefixManifest: [{ segment_type: 'changed' }],
+      providerCache: { status: 'changed' }
+    })
+    const retryDetail = store.modelAttemptDetail(String(retry.attempt_id), true)
+    expect(retryDetail).toMatchObject({
+      input_digest: initialDetail.input_digest,
+      context_projection_digest: initialDetail.context_projection_digest,
+      context_budget_plan: initialDetail.context_budget_plan,
+      prompt_prefix_manifest: initialDetail.prompt_prefix_manifest,
+      provider_cache: initialDetail.provider_cache
+    })
+    await store.startModelAttempt(String(retry.attempt_id), Number(retry.revision))
+    await store.failAgentAttemptForRetry(String(retry.attempt_id), 'MODEL_STREAM_FAILED')
     const currentAgent = store.agentDetail(String(agent.agent_id)).agent as Readonly<Record<string, unknown>>
     await store.setLoadedCapabilities(
       String(agent.agent_id), Number(currentAgent.revision), ['deferred_echo'], false
     )
+    await expect(store.prepareAgentAttempt({
+      stepId: String(step.step_id), model: 'fallback/model', modelReasoningEffort: 'medium',
+      reason: 'fallback', inputDigest: 'sha256:changed', projectionDigest: 'sha256:changed',
+      configDigest: 'sha256:new-config', sourceAttemptId: String(retry.attempt_id),
+      preparation: {
+        sourceDigest: 'sha256:wrong-agent-source', profileId: 'fallback', profileVersion: 1,
+        profileDigest: 'sha256:fallback-profile', providerRequestDigest: 'sha256:fallback-request',
+        preparationDigest: 'sha256:fallback-preparation', metadata: {},
+        toolOrderDigest: String(retryDetail.tool_order_digest)
+      }
+    })).rejects.toMatchObject({ code: 'MODEL_ATTEMPT_CONFLICT' })
     const fallback = await store.prepareAgentAttempt({
       stepId: String(step.step_id), model: 'fallback/model', modelReasoningEffort: 'medium',
       reason: 'fallback', inputDigest: 'sha256:changed', projectionDigest: 'sha256:changed',
-      configDigest: 'sha256:new-config', sourceAttemptId: String(initial.attempt_id)
+      configDigest: 'sha256:new-config', sourceAttemptId: String(retry.attempt_id),
+      contextBudgetPlan: { budget_verified: true, decision: 'proceed', available_input_tokens: 80 },
+      promptPrefixManifest: [{ segment_type: 'system', digest: 'sha256:prefix-fallback' }],
+      providerCache: { status: 'eligible', provider_visible_fingerprint: 'sha256:cache-fallback' }
     })
     expect((fallback.schema_entries as readonly Readonly<Record<string, unknown>>[])
       .map((entry) => entry.id)).toEqual(['deferred_echo', 'capability_search'])
@@ -655,9 +924,12 @@ describe('Store transactions', () => {
     expect(detail).toMatchObject({
       context_revision: initialDetail.context_revision,
       context_high_water: initialDetail.context_high_water,
-      input_digest: 'sha256:input',
-      context_projection_digest: 'sha256:projection',
-      schema_manifest_digest: initialDetail.schema_manifest_digest
+      input_digest: 'sha256:changed',
+      context_projection_digest: 'sha256:changed',
+      schema_manifest_digest: initialDetail.schema_manifest_digest,
+      context_budget_plan: { budget_verified: true, decision: 'proceed', available_input_tokens: 80 },
+      prompt_prefix_manifest: [{ segment_type: 'system', digest: 'sha256:prefix-fallback' }],
+      provider_cache: { status: 'eligible', provider_visible_fingerprint: 'sha256:cache-fallback' }
     })
     store.close()
   })
@@ -693,7 +965,8 @@ describe('Store transactions', () => {
       model: 'test/model', modelReasoningEffort: 'medium',
       contextRevision: Number(source.context_revision),
       contextHighWater: Number(source.context_high_water),
-      inputDigest: String(source.input_digest), configDigest: 'sha256:config',
+      inputDigest: String(source.input_digest),
+      projectionDigest: compactionProjectionDigest(source.segments), configDigest: 'sha256:config',
       promptPrefixManifest: [{ digest: 'sha256:prefix', byte_length: 10 }]
     })
     const currentTask = store.taskDetail(String(task.task_id)).task as Readonly<Record<string, unknown>>
@@ -704,23 +977,60 @@ describe('Store transactions', () => {
     await store.failOperationModelAttempt(
       String(initial.attempt_id), 'MODEL_STREAM_FAILED', 'retry'
     )
-    const fallback = await store.prepareOperationRetryAttempt({
-      sourceAttemptId: String(initial.attempt_id), model: 'fallback/model',
-      modelReasoningEffort: 'medium', reason: 'fallback'
+    const retry = await store.prepareOperationRetryAttempt({
+      sourceAttemptId: String(initial.attempt_id), model: 'malicious/model',
+      modelReasoningEffort: 'ultra', reason: 'provider_retry',
+      inputDigest: 'sha256:must-be-ignored',
+      promptPrefixManifest: [{ digest: 'sha256:must-be-ignored' }],
+      providerCache: { status: 'changed' }
     })
     const initialDetail = store.modelAttemptDetail(String(initial.attempt_id), true)
+    const retryDetail = store.modelAttemptDetail(String(retry.attempt_id), true)
+    expect(retryDetail.summary).toMatchObject({ model_reference: 'test/model', model_reasoning_effort: 'medium' })
+    expect(retryDetail).toMatchObject({
+      input_digest: initialDetail.input_digest,
+      context_projection_digest: initialDetail.context_projection_digest,
+      prompt_prefix_manifest: initialDetail.prompt_prefix_manifest,
+      provider_cache: initialDetail.provider_cache
+    })
+    await store.startModelAttempt(String(retry.attempt_id), Number(retry.revision))
+    await store.failOperationModelAttempt(
+      String(retry.attempt_id), 'MODEL_STREAM_FAILED', 'retry'
+    )
+    await expect(store.prepareOperationRetryAttempt({
+      sourceAttemptId: String(retry.attempt_id), model: 'fallback/model',
+      modelReasoningEffort: 'medium', reason: 'fallback',
+      inputDigest: 'sha256:fallback-request',
+      projectionDigest: String(initialDetail.context_projection_digest),
+      promptPrefixManifest: [{ digest: 'sha256:fallback-prefix', byte_length: 12 }],
+      providerCache: { status: 'unsupported' },
+      preparation: {
+        sourceDigest: 'sha256:wrong-compaction-source', profileId: 'fallback', profileVersion: 1,
+        profileDigest: 'sha256:fallback-profile', providerRequestDigest: 'sha256:fallback-request',
+        preparationDigest: 'sha256:fallback-preparation', metadata: {}
+      }
+    })).rejects.toMatchObject({ code: 'MODEL_ATTEMPT_CONFLICT' })
+    const fallback = await store.prepareOperationRetryAttempt({
+      sourceAttemptId: String(retry.attempt_id), model: 'fallback/model',
+      modelReasoningEffort: 'medium', reason: 'fallback',
+      inputDigest: 'sha256:fallback-request',
+      projectionDigest: String(initialDetail.context_projection_digest),
+      promptPrefixManifest: [{ digest: 'sha256:fallback-prefix', byte_length: 12 }],
+      providerCache: { status: 'unsupported', request_fingerprint: 'sha256:fallback-request' }
+    })
     const fallbackDetail = store.modelAttemptDetail(String(fallback.attempt_id), true)
     expect(fallbackDetail.summary).toMatchObject({
-      attempt_ordinal: 2,
+      attempt_ordinal: 3,
       reason: 'fallback',
-      model: 'fallback/model'
+      model_reference: 'fallback/model'
     })
     expect(fallbackDetail).toMatchObject({
       context_revision: initialDetail.context_revision,
       context_high_water: initialDetail.context_high_water,
-      input_digest: initialDetail.input_digest,
+      input_digest: 'sha256:fallback-request',
       context_projection_digest: initialDetail.context_projection_digest,
-      prompt_prefix_manifest: initialDetail.prompt_prefix_manifest
+      prompt_prefix_manifest: [{ digest: 'sha256:fallback-prefix', byte_length: 12 }],
+      provider_cache: { status: 'unsupported', request_fingerprint: 'sha256:fallback-request' }
     })
     await store.startModelAttempt(String(fallback.attempt_id), Number(fallback.revision))
     await store.markAttemptContentStarted(String(fallback.attempt_id))
@@ -737,7 +1047,7 @@ describe('Store transactions', () => {
     store.close()
   })
 
-  it('reuses fixed Auto Review input across retry and fallback attempts', async () => {
+  it('completes Auto Review by Call CAS without persisting a ModelAttempt', async () => {
     const { store } = await createStore()
     const task = await store.createTask('Auto Review retry')
     const agent = await store.createAgent({
@@ -756,56 +1066,112 @@ describe('Store transactions', () => {
       configDigest: 'sha256:config'
     })
     await store.startModelAttempt(String(attempt.attempt_id), Number(attempt.revision))
-    const reviewInput = {
-      version: 'auto-review-input-v1',
-      current_goal: { digest: 'sha256:goal', excerpts: ['review this call'] },
-      capability: { capability_id: 'system_echo' },
-      arguments: { text: 'hello' },
-      effect_scope: 'read_only'
-    }
+    const attemptCount = store.database.prepare('SELECT count(*) FROM model_attempts').pluck().get() as number
     const call = await store.createStreamCall({
       attemptId: String(attempt.attempt_id), providerCallId: 'provider-review-retry', toolOrdinal: 1,
       requestedCapability: 'system_echo', capabilityId: 'system_echo',
       definitionDigest: echoSnapshot.definitionDigest, arguments: { text: 'hello' },
       policyValue: 'auto_approve', effectScope: 'read_only',
       concurrency: { safe: true, claims: [{ key: 'global:echo', access: 'read' }], reason: 'read' },
-      initialState: 'WAITING_REVIEW', errorCode: null, reviewInput,
-      reviewModel: 'review/model', reviewModelReasoningEffort: 'medium'
+      initialState: 'WAITING_REVIEW', errorCode: null
     })
-    const pending = store.pendingAutoReview(String(call.call_id))
-    const initialReview = pending.attempt as Readonly<Record<string, unknown>>
-    await store.startModelAttempt(String(initialReview.attempt_id), Number(initialReview.revision))
-    await store.failOperationModelAttempt(
-      String(initialReview.attempt_id), 'MODEL_STREAM_FAILED', 'retry'
-    )
-    const fallback = await store.prepareOperationRetryAttempt({
-      sourceAttemptId: String(initialReview.attempt_id), model: 'fallback/reviewer',
-      modelReasoningEffort: 'high', reason: 'fallback'
+    expect(call).toMatchObject({ state: 'WAITING_REVIEW', auto_review_passed: null, revision: 0 })
+    expect(store.database.prepare('SELECT count(*) FROM model_attempts').pluck().get()).toBe(attemptCount)
+    const approved = await store.completeAutoReviewPolicy(String(call.call_id), 0, true)
+    expect(approved).toMatchObject({ state: 'QUEUED', auto_review_passed: true, revision: 1 })
+    await expect(store.completeAutoReviewPolicy(String(call.call_id), 0, false))
+      .rejects.toMatchObject({ code: 'CALL_STATE_CONFLICT' })
+
+    const rejected = await store.createStreamCall({
+      attemptId: String(attempt.attempt_id), providerCallId: 'provider-review-reject', toolOrdinal: 2,
+      requestedCapability: 'system_echo', capabilityId: 'system_echo',
+      definitionDigest: echoSnapshot.definitionDigest, arguments: { text: 'reject' },
+      policyValue: 'auto_approve', effectScope: 'read_only',
+      concurrency: { safe: true, claims: [{ key: 'global:reject', access: 'read' }], reason: 'read' },
+      initialState: 'WAITING_REVIEW', errorCode: null
     })
-    const initialDetail = store.modelAttemptDetail(String(initialReview.attempt_id), true)
-    const fallbackDetail = store.modelAttemptDetail(String(fallback.attempt_id), true)
-    expect(fallbackDetail.summary).toMatchObject({
-      attempt_kind: 'auto_review',
-      attempt_ordinal: 2,
-      subject_call_id: call.call_id,
-      reason: 'fallback',
-      model: 'fallback/reviewer'
+    const escalated = await store.completeAutoReviewPolicy(String(rejected.call_id), 0, false)
+    expect(escalated).toMatchObject({ state: 'WAITING_USER', auto_review_passed: false, revision: 1 })
+    const manuallyApproved = await store.decideCall(String(rejected.call_id), 1, 'approve')
+    expect(manuallyApproved.call).toMatchObject({ state: 'QUEUED', auto_review_passed: false, revision: 2 })
+    store.close()
+  })
+
+  it('enforces format 2 ModelAttempt metadata, reason ownership, and safe integer bounds', async () => {
+    const { store } = await createStore()
+    const task = await store.createTask('Attempt constraints')
+    const agent = await store.createAgent({
+      taskId: String(task.task_id), name: 'Agent',
+      defaults: { model: 'test/model', modelReasoningEffort: 'medium', policyPreset: 'Read' },
+      definitions: [capabilitySearchSnapshot]
     })
-    expect(fallbackDetail).toMatchObject({
-      input_digest: initialDetail.input_digest,
-      context_revision: initialDetail.context_revision,
-      context_high_water: initialDetail.context_high_water,
-      prompt_prefix_manifest: initialDetail.prompt_prefix_manifest
+    const source = store.compactForkSource(String(agent.agent_id), 1024)
+    const attempt = await store.prepareManualCompactionAttempt({
+      agentId: String(agent.agent_id), operationId: 'operation:constraints',
+      model: 'test/model', modelReasoningEffort: 'medium',
+      contextRevision: Number(source.context_revision), contextHighWater: Number(source.context_high_water),
+      inputDigest: String(source.input_digest),
+      projectionDigest: compactionProjectionDigest(source.segments), configDigest: 'sha256:config'
     })
-    await store.startModelAttempt(String(fallback.attempt_id), Number(fallback.revision))
-    await store.completeAutoReview(
-      String(call.call_id), String(fallback.attempt_id), 'approve', 'Matches the fixed goal.',
-      { decision: 'approve', reason: 'Matches the fixed goal.' }
-    )
-    await expect(store.prepareOperationRetryAttempt({
-      sourceAttemptId: String(fallback.attempt_id), model: 'review/model',
-      modelReasoningEffort: 'medium', reason: 'provider_retry'
-    })).rejects.toMatchObject({ code: 'MODEL_ATTEMPT_CONFLICT' })
+    const row = store.database.prepare(`
+      SELECT preparation_metadata_version, source_digest, profile_id, profile_digest,
+        provider_request_digest, preparation_digest, preparation_metadata_json, provider_cache_json
+      FROM model_attempts WHERE attempt_id = ?
+    `).get(attempt.attempt_id) as Readonly<Record<string, unknown>>
+    expect(row).toMatchObject({ preparation_metadata_version: 2, profile_id: 'store-contract-test' })
+    for (const key of ['source_digest', 'profile_digest', 'provider_request_digest',
+      'preparation_digest', 'preparation_metadata_json', 'provider_cache_json']) {
+      expect(row[key]).toEqual(expect.any(String))
+    }
+    expect(() => store.database.prepare(
+      "UPDATE model_attempts SET provider_cache_json = NULL WHERE attempt_id = ?"
+    ).run(attempt.attempt_id)).toThrow()
+    expect(() => store.database.prepare(
+      "UPDATE model_attempts SET reason = 'reactive_compaction' WHERE attempt_id = ?"
+    ).run(attempt.attempt_id)).toThrow()
+    expect(() => store.database.prepare(
+      'UPDATE model_attempts SET operation_purpose = NULL WHERE attempt_id = ?'
+    ).run(attempt.attempt_id)).toThrow()
+    expect(() => store.database.prepare(
+      'UPDATE model_attempts SET revision = 9007199254740992 WHERE attempt_id = ?'
+    ).run(attempt.attempt_id)).toThrow()
+    store.close()
+  })
+
+  it('marks a pending Auto Review false during Recovery', async () => {
+    const { store } = await createStore()
+    const task = await store.createTask('Recover Auto Review')
+    const agent = await store.createAgent({
+      taskId: String(task.task_id), name: 'Agent',
+      defaults: { model: 'test/model', modelReasoningEffort: 'medium', policyPreset: 'Read' },
+      definitions: [capabilitySearchSnapshot, echoSnapshot]
+    })
+    const enqueued = await store.enqueueMessage({
+      agentId: String(agent.agent_id), clientId: 'sha256:client', idempotencyKey: 'recover-review-1',
+      requestDigest: 'sha256:recover-review-1', text: 'review this call'
+    })
+    const step = await store.beginStep(String(enqueued.run_id))
+    const attempt = await store.prepareAgentAttempt({
+      stepId: String(step.step_id), model: 'test/model', modelReasoningEffort: 'medium',
+      reason: 'initial', inputDigest: 'sha256:input', projectionDigest: 'sha256:projection',
+      configDigest: 'sha256:config'
+    })
+    await store.startModelAttempt(String(attempt.attempt_id), Number(attempt.revision))
+    const call = await store.createStreamCall({
+      attemptId: String(attempt.attempt_id), providerCallId: 'provider-recover-review', toolOrdinal: 1,
+      requestedCapability: 'system_echo', capabilityId: 'system_echo',
+      definitionDigest: echoSnapshot.definitionDigest, arguments: { text: 'review' },
+      policyValue: 'auto_approve', effectScope: 'read_only',
+      concurrency: { safe: true, claims: [{ key: 'global:recover-review', access: 'read' }], reason: 'read' },
+      initialState: 'WAITING_REVIEW', errorCode: null
+    })
+
+    await store.recoverRuntime()
+
+    expect(store.callDetail(String(call.call_id)).summary).toMatchObject({
+      state: 'COMPLETED', outcome: 'cancelled', auto_review_passed: false,
+      error_code: 'RECOVERY_INCOMPLETE'
+    })
     store.close()
   })
 
@@ -842,7 +1208,8 @@ describe('Store transactions', () => {
     const compactionAttempt = await store.prepareManualCompactionAttempt({
       agentId: String(agent.agent_id), operationId, model: 'test/model', modelReasoningEffort: 'medium',
       contextRevision: Number(source.context_revision), contextHighWater: Number(source.context_high_water),
-      inputDigest: String(source.input_digest), configDigest: 'sha256:config',
+      inputDigest: String(source.input_digest),
+      projectionDigest: compactionProjectionDigest(source.segments), configDigest: 'sha256:config',
       purpose: 'automatic', runId: String(first.run_id)
     })
     await store.startModelAttempt(String(compactionAttempt.attempt_id), Number(compactionAttempt.revision))
@@ -893,7 +1260,8 @@ describe('Store transactions', () => {
         model: 'test/model', modelReasoningEffort: 'medium',
         contextRevision: Number(source.context_revision),
         contextHighWater: Number(source.context_high_water),
-        inputDigest: String(source.input_digest), configDigest: 'sha256:config',
+        inputDigest: String(source.input_digest),
+        projectionDigest: compactionProjectionDigest(source.segments), configDigest: 'sha256:config',
         purpose: 'automatic', runId: String(first.run_id)
       })
       if (attemptState === 'STREAMING') {
@@ -950,7 +1318,8 @@ describe('Store transactions', () => {
     const compaction = await store.prepareManualCompactionAttempt({
       agentId: String(agent.agent_id), operationId, model: 'test/model', modelReasoningEffort: 'medium',
       contextRevision: Number(source.context_revision), contextHighWater: Number(source.context_high_water),
-      inputDigest: String(source.input_digest), configDigest: 'sha256:config',
+      inputDigest: String(source.input_digest),
+      projectionDigest: compactionProjectionDigest(source.segments), configDigest: 'sha256:config',
       purpose: 'reactive', runId: String(enqueued.run_id), stepId: String(step.step_id)
     })
     await store.startModelAttempt(String(compaction.attempt_id), Number(compaction.revision))
@@ -1026,7 +1395,9 @@ describe('Store transactions', () => {
     const compaction = await store.prepareManualCompactionAttempt({
       agentId: String(parent.agent_id), operationId, model: 'test/model', modelReasoningEffort: 'medium',
       contextRevision: Number(source.context_revision), contextHighWater: Number(source.context_high_water),
-      inputDigest: String(source.input_digest), configDigest: 'sha256:config', purpose: 'fork'
+      inputDigest: String(source.input_digest),
+      projectionDigest: compactionProjectionDigest(source.segments),
+      configDigest: 'sha256:config', purpose: 'fork'
     })
     await store.startModelAttempt(String(compaction.attempt_id), Number(compaction.revision))
     await store.completeCompactionAttempt(String(compaction.attempt_id), 'compact parent summary')
@@ -1073,9 +1444,9 @@ describe('Store transactions', () => {
       attemptId: String(attempt.attempt_id), providerCallId: 'provider-shutdown', toolOrdinal: 1,
       requestedCapability: 'system_echo', capabilityId: 'system_echo',
       definitionDigest: echoSnapshot.definitionDigest, arguments: { text: 'wait' },
-      policyValue: 'read_only', effectScope: 'read_only',
+      policyValue: 'auto_approve', effectScope: 'read_only',
       concurrency: { safe: true, claims: [{ key: 'global:echo', access: 'read' }], reason: 'read' },
-      initialState: 'WAITING_USER', errorCode: null
+      initialState: 'WAITING_REVIEW', errorCode: null
     })
     await store.enqueueMessage({
       agentId: String(agent.agent_id), clientId: 'sha256:client', idempotencyKey: 'finalize-2',
@@ -1093,7 +1464,7 @@ describe('Store transactions', () => {
     const output = JSON.parse(String(attemptDbRow.output_json)) as Readonly<Record<string, unknown>>
     expect(output).toMatchObject({ text: 'partial answer', thinking: 'partial thinking', incomplete: true })
     expect(store.callDetail(String(call.call_id)).summary).toMatchObject({
-      state: 'COMPLETED', outcome: 'cancelled'
+      state: 'COMPLETED', outcome: 'cancelled', auto_review_passed: false
     })
     const resultId = store.callDetail(String(call.call_id)).result_id as string
     expect(store.resultDocument(resultId)).toMatchObject({ outcome: 'cancelled' })
@@ -1199,6 +1570,42 @@ describe('Store transactions', () => {
     store.close()
   })
 
+  it('cancels an unconfirmed PREPARED Agent Attempt and its owners during shutdown', async () => {
+    const { store } = await createStore()
+    const task = await store.createTask('Shutdown prepared agent')
+    const agent = await store.createAgent({
+      taskId: String(task.task_id), name: 'Agent',
+      defaults: { model: 'test/model', modelReasoningEffort: 'medium', policyPreset: 'Read' },
+      definitions: [capabilitySearchSnapshot]
+    })
+    const enqueued = await store.enqueueMessage({
+      agentId: String(agent.agent_id), clientId: 'sha256:client', idempotencyKey: 'prepared-agent-1',
+      requestDigest: 'sha256:prepared-agent-1', text: 'start'
+    })
+    const step = await store.beginStep(String(enqueued.run_id))
+    const attempt = await store.prepareAgentAttempt({
+      stepId: String(step.step_id), model: 'test/model', modelReasoningEffort: 'medium',
+      reason: 'initial', inputDigest: 'sha256:input', projectionDigest: 'sha256:projection',
+      configDigest: 'sha256:config'
+    })
+
+    const finalized = await store.finalizeShutdown({
+      unconfirmedAttemptIds: [String(attempt.attempt_id)]
+    })
+
+    expect(finalized).toMatchObject({
+      cancelledAttempts: 1, cancelledSteps: 1, cancelledRuns: 1,
+      preservedAttempts: 0, preservedSteps: 0, preservedRuns: 0
+    })
+    expect(store.modelAttemptDetail(String(attempt.attempt_id), false)).toMatchObject({
+      status: 'CANCELLED', error_code: 'SHUTDOWN_CANCELLED'
+    })
+    expect(store.runsPage(String(agent.agent_id)).items[0]).toMatchObject({
+      status: 'CANCELLED', error_code: 'SHUTDOWN_CANCELLED'
+    })
+    store.close()
+  })
+
   it('hands preserved unconfirmed objects to Recovery on the next startup', async () => {
     const created = await createStore()
     const task = await created.store.createTask('Shutdown then recover')
@@ -1257,7 +1664,7 @@ describe('Store transactions', () => {
     recovered.close()
   })
 
-  it('cancels an Automatic Compaction attempt and fails its owner Run without a fresh Run', async () => {
+  it('cancels an unconfirmed PREPARED Automatic Compaction and fails its owner Run', async () => {
     const { store } = await createStore()
     const task = await store.createTask('Shutdown compaction')
     const agent = await store.createAgent({
@@ -1278,11 +1685,13 @@ describe('Store transactions', () => {
       agentId: String(agent.agent_id), operationId: 'operation:auto-shutdown',
       model: 'test/model', modelReasoningEffort: 'medium',
       contextRevision: Number(source.context_revision), contextHighWater: Number(source.context_high_water),
-      inputDigest: String(source.input_digest), configDigest: 'sha256:config',
+      inputDigest: String(source.input_digest),
+      projectionDigest: compactionProjectionDigest(source.segments), configDigest: 'sha256:config',
       purpose: 'automatic', runId: String(enqueued.run_id)
     })
-    await store.startModelAttempt(String(compaction.attempt_id), Number(compaction.revision))
-    const finalized = await store.finalizeShutdown({})
+    const finalized = await store.finalizeShutdown({
+      unconfirmedAttemptIds: [String(compaction.attempt_id)]
+    })
     expect(finalized).toMatchObject({
       cancelledAttempts: 1, failedCompactionRuns: 1, preservedRuns: 0
     })
