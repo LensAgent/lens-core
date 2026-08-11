@@ -4,16 +4,16 @@
 
 状态：端到端总览。
 
-Lens 是单用户 Agent Harness。客户端通过 loopback 或 LAN 访问 Lens。Task 组织 Agent。Agent 使用可编辑 Context 调用模型，并通过 Capability 执行 Tool。
+Lens 是单用户、单设备的 Agent 执行系统。Lens Kernel 负责状态、事务、调度、Policy、Recovery 和一致性。外围 Adapter 连接模型、Capability、执行环境、协议、持久化和观测系统。
 
-v1 发布目标是 Windows 11 x64 和 Linux x64。
+发布目标是 Windows 11 x64 和 Linux x64。Lens 不是 Agent/Harness 集合器或集中控制平台。
 
 ## 阅读指南
 
 本文回答六个问题：
 
 1. 客户端如何进入 Lens。
-2. 配置和插件如何改变 Harness。
+2. 配置和核心 Adapter 如何改变 Harness。
 3. Task、Agent 和 Subagent 如何组织。
 4. Context、Fork 和 Compaction 如何工作。
 5. Tool Call 如何实时解析和有序并发。
@@ -39,13 +39,15 @@ Access Server 首次发现标识时，在 pair 文件中创建 `isVerified=false
 
 Lens 不签发登录 Token，也不创建 Cookie Session。MAC、硬件 ID 和浏览器指纹是用户维护的设备白名单标识。
 
-## 2. 配置、插件和 Capability
+## 2. 配置、Adapter 和 Capability
 
 `config/lens.jsonc` 是 Harness 配置来源。用户可以通过 UI 修改配置。Agent 可以按照配置 Skill 直接修改文件。
 
-Provider 通过 AI SDK npm 包接入。核心包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。模型使用 `provider/model` 引用，第一个 `/` 分隔 Provider ID。`default`、`compactor` 和 `auto-review` Model Role 都走相同 Model Gateway。
+Provider 通过 AI SDK npm 包接入。核心包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。所有模型标识都使用 `provider/model`，第一个 `/` 分隔 Provider ID。`roles.agent`、`roles.subagent`、`roles.compactor` 和 `roles.auto-review` 使用同一种完整 Role Schema。Agent、Subagent 和 Compactor 走 Model Gateway。Auto Review 属于 Policy Runtime，不创建 ModelAttempt。
 
-v1 只保留外部 `TokenizerPort` 和配置占位，不启动 tokenizer 程序。Tokenizer 不可用时，Runtime 明确标记 token 预算未验证，并使用确定性 byte 规则选择 Preserved Segment。
+Model Harness Profile 固定 Harness 给模型的 Provider-neutral 行为合同，并作为完整结构进入模型输入快照。Profile resolver 读取 Model Reference 对应的显式 `harnessProfile`；没有显式引用时使用内置版本化 `generic` Profile。Provider Adapter 只处理 wire、流事件和 usage。Profile 选择与 Adapter 解析是两个独立步骤。
+
+当前架构只保留外部 `TokenizerPort` 和配置占位，不启动 tokenizer 程序。Tokenizer 不可用时，Runtime 明确标记 token 预算未验证，并使用确定性 byte 规则选择 Preserved Segment。
 
 ```mermaid
 flowchart LR
@@ -55,15 +57,17 @@ flowchart LR
     CONFIG --> POLICY["Policy"]
     CONFIG --> MODEL["Model defaults"]
     CONFIG --> ASSIGN["Capability assignment"]
-    PLUGIN["Harness Plugin"] --> HARNESS["Harness Ports"]
-    PLUGIN --> REGISTRY["Capability Registry"]
+    CORE["Core Adapter"] --> HARNESS["Harness Ports"]
+    CORE --> REGISTRY["Capability Registry"]
 ```
+
+Kernel 只调用版本化 Port。Adapter 实现 Port，并声明 Adapter ID/version、Port 版本、平台、Effect scope、并发、错误、取消、Recovery 和 Conformance Test。Strategy 是 Kernel 内的可替换纯计算接口，不是 Port 或 Adapter 替换点。Context Strategy 不得调用模型、网络或 Worker。
 
 Config Runtime 只应用完整且合法的文件。非法变化不会替换最后一次有效配置。
 
-Policy、模型默认值和分配规则可以热加载。监听地址、TLS、数据库路径和插件代码需要重启。
+Policy、模型默认值和分配规则可以热加载。监听地址、TLS 和数据库路径需要重启。
 
-插件可以修改 Harness 模块、Route、UI、migration 和 Capability。插件注册的 Capability 可以自动分配给新 Agent。
+v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 migration 或 `Context Build Hook`。插件属于 v2+ 候选能力。
 
 既有 Agent 的 Tool、MCP、Function、Skill、LSP 和 Command Assignment 不自动变化。用户必须在 Agent 空闲时手动刷新。
 
@@ -82,6 +86,10 @@ flowchart TD
 ```
 
 Root Agent 和 Subagent 使用相同的 Agent、Session、Run、Step 和 Call 实现。系统只通过 `parent_agent_id` 和生成的 `is_subagent` 判断关系。
+
+Kernel 可以把 Canonical State 投影为进程内 Agent IR。Agent IR 表达 Intent、Constraint、Decision、Observation、Artifact、Tool、Mutation、Verification、Checkpoint、Failure 和 Agent 协作语义。不同 Model Harness Profile 可以把同一 Agent IR 编译为不同 Provider-neutral Request。Agent IR 不替代 SQLite，也不建立新的 Agent 实体。
+
+Executive Runtime 从用户 Message、显式配置、已提交 Result、Artifact、ModelAttempt 和 Workspace Receipt 派生 User Intent Ledger、Evidence、Progress Guard、Checkpoint 和 Verification 诊断。User Intent Ledger 只来自用户 Message；v1 Verification Contract 只来自 `executive.verification` 配置。Result、Artifact、ModelAttempt 和 Workspace Receipt 只能补充 Evidence、Progress、Checkpoint 或诊断。当前 Completion Gate 只记录诊断且不阻止完成。所有派生项必须有来源和 digest。系统不得依赖隐藏 Memory 或旁路状态机。
 
 `subagent_list` 是查询结果。数据库不重复保存该列表。
 
@@ -125,7 +133,7 @@ older history
     [Message]     <- 从最新项开始向上扫描
 ```
 
-Context Builder 先应用 ContextOverride，再依次应用 Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。这四层只生成临时模型输入。它们不修改 Message、Result、Artifact、ContextItem 或 Call。用户可以重置用于稳定投影的 Projection Decision。
+Context Builder 物化 Context Source View 后应用 ContextOverride，再依次应用 Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。这四层只生成临时模型输入。它们不修改 Message、Result、Artifact、ContextItem 或 Call。用户可以重置用于稳定投影的 Projection Decision。
 
 同一 Assistant response 的 text、thinking、全部 Tool Call 和 Result 是不可拆分的 TurnGroup。完整 Compaction 只总结较旧前缀，并保留近期完整 TurnGroup。摘要作为普通 ContextItem 和 Message 正文保存。Lens 不维护独立 Compaction 状态机。用户可以在合法 TurnGroup 边界执行 `compact_before(pivot)`。
 
@@ -133,7 +141,7 @@ Context Builder 先应用 ContextOverride，再依次应用 Tool Result Budget�
 
 上一模型请求的可靠 usage 达到上下文窗口 90% 时，Lens 在下一次 `BeginStep` 前判断 Automatic Compaction。Tokenizer 可用时，Lens 先生成四层投影，并只在投影后仍达到 90% 时执行完整 Compaction。Tokenizer 不可用时，Lens 根据可靠 Provider usage 直接执行完整 Compaction。usage 缺失时，Lens 不猜测。
 
-Automatic Compaction 失败时，当前 `READY` Run 进入 `FAILED + COMPACTION_FAILED`。PendingMessage、Run 目标 Message 和 Step pending 标记保持不变。用户修改 Compactor 或 Provider 配置后，显式创建新 Run 重试。系统不自动重试。
+Automatic Compaction 为每次 operation 固定 Frozen Compaction Operation Source，其中包含待总结前缀、Context revision/high water、Preserved Segment 选择和 `roles.compactor` 配置。`provider_retry` 复用同一 preparation；fallback 仅从该 source 创建目标 Profile sibling preparation。Automatic Compaction 失败时，当前 `READY` Run 进入 `FAILED + COMPACTION_FAILED`。PendingMessage、Run 目标 Message 和 Step pending 标记保持不变。用户修改 Compactor 或 Provider 配置后，显式创建新 Run 重试。系统不自动重试。
 
 Provider 可以在输出任何内容前拒绝过长 Prompt。此时 Lens 可以为该 Step 执行一次 Reactive Compaction，并创建新的 ModelAttempt 重试模型请求。Lens 不重试 Call。媒体大小错误直接终结 Step。
 
@@ -141,7 +149,11 @@ Provider 可以在输出任何内容前拒绝过长 Prompt。此时 Lens 可以�
 
 Fork 复制 Message、ContextItem 和适用的 ContextOverride。Result 和 Artifact 继续引用原记录或原文件。
 
-Prompt 按稳定核心、项目/Agent 指令、Catalog、已加载 Capability、动态环境、有效 Context 和本轮输入分段并稳定序列化。Provider Cache 只为这些已构造段添加缓存提示；它不保存业务事实，也不限制用户编辑 Context。
+Agent Context preparation 从 Context Source View 创建 input-only Frozen Sampling Round。Runtime 为目标 Model Reference/Profile 执行 target-specific Projection、Budget 和 Context Strategy，并封存不可变 Processed Context。Agent IR Compiler 从固定来源生成带来源 ID/version/digest 的 Agent IR。Attempt Schema Manifest 固定 canonical tool order。Tool Materialization 只保序。Model Compiler 再把 Agent IR、Processed Context、Tool Materialization、Profile 和 sampling settings 编译为 Frozen Provider Request。
+
+每个 Provider-visible Segment 使用显式 `stability=stable|dynamic|unknown`。Lens 不扫描正文检测 UUID、时间戳、JWT、Hash 或随机 ID。纯 Prefix Cache 把第一个 `dynamic|unknown|ineligible` Segment 作为 Prefix Barrier。Cache Planner 只输出 metadata-only Prompt Prefix Manifest、Provider-visible fingerprint、Barrier/divergence/cache usage 诊断和 breakpoint 计划。当前架构不把 breakpoint 映射到 Provider wire，固定记录 `hints_applied=false`。
+
+Processed Context 完成后不可变。Cache miss、usage、Provider Adapter、RuntimeEvent、新消息、配置变化和后续 Call 都不能修改它。用户编辑会创建新 Context revision。Fallback 可以从同一 Frozen Sampling Round 创建目标 Profile 专属 sibling Prepared Model Attempt，但不能修改来源对象。
 
 ## 6. 消息与 Step
 
@@ -151,13 +163,14 @@ Prompt 按稳定核心、项目/Agent 指令、Catalog、已加载 Capability、
 flowchart LR
     INPUT["User or Agent Message"] --> PENDING["PendingMessage"]
     PENDING --> BEGIN["BeginStep"]
-    BEGIN --> CONTEXT["Effective Context"]
-    CONTEXT --> PROJECTION["Override + budget + projection"]
-    PROJECTION --> ATTEMPT["ModelAttempt"]
+    BEGIN --> SOURCE["Context Source View"]
+    SOURCE --> ROUND["Frozen Sampling Round"]
+    ROUND --> PREPARED["Target Profile + Processed Context\nTool Materialization + Frozen Request"]
+    PREPARED --> ATTEMPT["ModelAttempt"]
     ATTEMPT --> MODEL["Model stream"]
 ```
 
-`BeginStep` 只消费事务开始时已经存在的 PendingMessage。模型流开始后到达的新消息进入下一 Step。Step 是逻辑轮次；retry、fallback 或 Reactive Compaction retry 各自创建新的不可变 ModelAttempt。
+`BeginStep` 只消费事务开始时已经存在的 PendingMessage。模型流开始后到达的新消息进入下一 Step。Step 是逻辑轮次。Frozen Sampling Round 只固定 Context 来源、高水位、Pending 输入、Attempt Schema Manifest、配置和 Routing Plan。它不包含 Profile、Projection、Budget、Processed Context 或 Request。
 
 因此，新消息不会改变已经发送的模型输入。
 
@@ -173,7 +186,7 @@ flowchart LR
     POLICY --> CLAIMS["Resource claims"]
     CLAIMS --> PARTITION["Ordered partition"]
     PARTITION -->|allowed| EXECUTE["Adapter / Worker"]
-    PARTITION -->|auto_approve| REVIEW["WAITING_REVIEW + Auto Review"]
+    PARTITION -->|auto_approve| REVIEW["WAITING_REVIEW + Policy Auto Review"]
     PARTITION -->|ask| WAIT_USER["WAITING_USER"]
     REVIEW -->|approve| EXECUTE
     REVIEW -->|escalate or fail| WAIT_USER
@@ -182,7 +195,11 @@ flowchart LR
 
 Provider Adapter 按 LLM Tool choice 逻辑顺序分配稳定 ordinal。较晚 block 先完成时只缓冲该 block。前序 ordinal 已提交或记为不完整后，后续完整 block 立即进入 Policy 和 Scheduler。它不等待整个模型响应结束。
 
-Provider 只有在尚未返回任何模型内容且没有 Call 时才能按配置 retry 或 fallback。收到 text、thinking 或 Tool part 后不得透明重试。失败 Attempt 已经创建 Call 时，Lens 会在这些 Call 终结后追加 Failed Attempt Side-Effect Ledger，使后续 Context 明确看到成功、失败和 `outcome_unknown` 副作用。
+Provider 只有在尚未返回任何模型内容且没有 Call 时才能按配置 retry 或 fallback。`provider_retry` 创建新 ModelAttempt，并复用同一个 Prepared Model Attempt 和 Frozen Provider Request。`fallback` 从同一 Frozen Sampling Round 为目标模型创建 sibling Prepared Model Attempt，并重新执行目标 Profile 的 Projection、Budget、Context Strategy、Request 和 Cache Plan。它不得吸收新 Context、PendingMessage、Capability 或配置。收到 text、thinking 或 Tool part 后不得透明重试。
+
+Authorization、临时凭据、request/trace ID、deadline、连接头和 AbortSignal 属于 per-dispatch Transport Envelope。Retry 可以重建 Envelope，但不能改变 Frozen Provider Request。
+
+完整 Tool block 继续在线持久化和调度，不等待模型流结束。失败 Attempt 已经创建 Call 时，Lens 会在这些 Call 终结后追加 Failed Attempt Side-Effect Ledger，使后续 Context 明确看到部分输出、成功、失败和 `outcome_unknown` 副作用。
 
 Policy 使用一个互斥值：
 
@@ -194,7 +211,7 @@ Policy 使用一个互斥值：
 
 无法判断 Effect Scope 时，系统使用 `full`。已经判定的 Call 不受后续 Policy 热加载影响。
 
-`auto_approve` 不直接通过 Call。Store 先创建 `WAITING_REVIEW` Call 和 Auto Review ModelAttempt。Auto Review 只有明确返回 `approve` 才把 Call 改为 `QUEUED`。其他结果进入 `WAITING_USER`。
+`auto_approve` 不直接通过 Call。Store 先创建 `WAITING_REVIEW` Call。Policy Runtime 在进程内执行 Auto Review。它不创建 ModelAttempt，也不保存模型请求或响应。只有结构化 `approve` 把 `auto_review_passed` 设为 `true`，并把 Call 改为 `QUEUED`。其他结果把该字段设为 `false`，并让 Call 进入 `WAITING_USER`。
 
 配置界面把五个 Policy 显示为互斥选项。每个 Capability 只保存一个 `policy` 值。预设名称只标识一组映射，不隐含权限。
 
@@ -222,7 +239,7 @@ WAITING_REVIEW -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
 WAITING_USER -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
 ```
 
-Result 可以乱序完成，但必须按 `call_ordinal` 回传模型。
+Result 可以乱序完成，但必须按 `call_ordinal` 回传模型。普通 Call 失败、超时、validation error、非零退出或规范化错误都形成规范化 Result。单个 Call 失败不终结 Run，也不阻止其他 Call 或后续分区。
 
 ## 9. Result 与 Artifact
 
@@ -237,11 +254,11 @@ flowchart LR
     ARTIFACT --> CONTEXT
 ```
 
-大内容写入 Artifact。Result 和 Artifact 可以被多个 Agent 引用。Message 不能跨 Agent 共享。
+大内容写入 Artifact。Result 和 Artifact 可以被多个 Agent 引用。Message 不能跨 Agent 共享。模型流关闭后，Lens 等待本 Step 的全部 Call 进入 `COMPLETED`，再在一个事务中按 `call_ordinal` 整批 Yield 成功和失败 Result。
 
 ## 10. 状态、事件与恢复
 
-SQLite 已提交状态是业务事实。RuntimeEvent 只用于实时通知。
+SQLite 已提交 Canonical State 是唯一业务事实。Lens 拒绝 Event Sourcing。RuntimeEvent 只用于实时通知，Cache Plan、Provider-visible fingerprint 和 Provider cache usage 只用于诊断与优化。
 
 ```mermaid
 flowchart LR
@@ -275,7 +292,8 @@ flowchart LR
     ACCESS --> TASK["Task / Agent"]
     TASK --> PENDING["PendingMessage"]
     PENDING --> CONTEXT["Override + Context Build"]
-    CONTEXT --> ATTEMPT["Budget + schemas + ModelAttempt"]
+    CONTEXT --> ROUND["Frozen Sampling Round"]
+    ROUND --> ATTEMPT["ModelAttempt"]
     ATTEMPT --> MODEL["Model stream"]
     MODEL --> CALL["Complete Tool block"]
     CALL --> POLICY["Policy"]

@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest'
 import {
   assembleContextProjection,
   buildProviderNeutralUnits,
+  contextBuildSettingsFromConfig,
   defaultContextBuildSettings,
   type ContextItemSource,
   type OverrideInput
 } from '../../apps/server/src/modules/context/builder.js'
+import type { HarnessConfig } from '../../apps/server/src/modules/config/schema.js'
 import type { TokenizerPort } from '../../apps/server/src/modules/context/projection.js'
 
 const charTokenizer: TokenizerPort = {
@@ -25,6 +27,7 @@ const charTokenizer: TokenizerPort = {
 function source(overrides: Partial<ContextItemSource> & Pick<ContextItemSource, 'context_item_id' | 'turn_group_id' | 'kind' | 'role' | 'text'>): ContextItemSource {
   return {
     fact_digest: `sha256:${overrides.context_item_id}`,
+    source_version: 1,
     ...overrides
   }
 }
@@ -171,6 +174,15 @@ describe('Context Builder override application', () => {
 
 describe('Context Projection layers', () => {
   const settings = defaultContextBuildSettings()
+
+  it('resolves context window by the complete provider/model reference', () => {
+    const config = {
+      roles: { agent: { model: 'openai/gpt-5' } },
+      providers: { openai: { models: { 'openai/gpt-5': { contextWindowTokens: 123456 } } } },
+      contextBudget: { outputReserveTokens: 100, safetyMarginTokens: 20 }
+    } as unknown as HarnessConfig
+    expect(contextBuildSettingsFromConfig(config).contextWindowTokens).toBe(123456)
+  })
 
   it('skips token-threshold layers and reports an unverified budget when the tokenizer is unavailable', () => {
     const segments = buildProviderNeutralUnits([

@@ -1,6 +1,6 @@
 import { launch } from '../launch.js'
 
-const runtime = await launch()
+const runtime = await launch({ runtime: 'node' })
 process.stdout.write(`lens-core listening at ${runtime.url}\n`)
 
 let closing = false

@@ -28,14 +28,26 @@ export function openDatabase(workspaceRoot: string, databasePath: string): Sqlit
 }
 
 function migrate(database: SqliteDatabase, migrationPath: string): void {
-  const table = database.prepare(
-    "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
-  ).get() as { readonly present: number } | undefined
-  if (table !== undefined) {
-    const applied = database.prepare(
-      "SELECT 1 AS present FROM schema_migrations WHERE owner_id = 'core' AND version = 1"
+  applySqlMigrationAtomically(database, 'core', 1, readFileSync(migrationPath, 'utf8'))
+}
+
+export function applySqlMigrationAtomically(
+  database: SqliteDatabase,
+  ownerId: string,
+  version: number,
+  migrationSql: string
+): boolean {
+  return database.transaction(() => {
+    const table = database.prepare(
+      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
     ).get() as { readonly present: number } | undefined
-    if (applied !== undefined) return
-  }
-  database.exec(readFileSync(migrationPath, 'utf8'))
+    if (table !== undefined) {
+      const applied = database.prepare(
+        'SELECT 1 AS present FROM schema_migrations WHERE owner_id = ? AND version = ?'
+      ).get(ownerId, version) as { readonly present: number } | undefined
+      if (applied !== undefined) return false
+    }
+    database.exec(migrationSql)
+    return true
+  })()
 }

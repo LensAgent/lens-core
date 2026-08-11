@@ -1,5 +1,16 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { lensError } from '../../../../../packages/contracts/src/index.js'
+import { existsSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { isLensError, lensError } from '../../../../../packages/contracts/src/index.js'
+import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
+import {
+  encodeWorkerFrame,
+  parseWorkerResponse,
+  WorkerFrameDecoder,
+  WORKER_PROTOCOL_VERSION,
+  type WorkerProtocolArtifact,
+  type WorkerProtocolResponse
+} from './worker-protocol.js'
 
 export interface WorkerRequest {
   readonly callId: string
@@ -8,6 +19,8 @@ export interface WorkerRequest {
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
   readonly timeoutMs: number
+  readonly stdoutLimitBytes?: number
+  readonly stderrLimitBytes?: number
   readonly outputLimitBytes: number
 }
 
@@ -17,30 +30,63 @@ export interface WorkerResponse {
   readonly stdout: string
   readonly stderr: string
   readonly durationMs: number
+  readonly artifacts: readonly WorkerProtocolArtifact[]
+  readonly stdoutTruncated: boolean
+  readonly stderrTruncated: boolean
   readonly truncated: boolean
 }
 
-export async function runWorker(request: WorkerRequest, signal: AbortSignal): Promise<WorkerResponse> {
+export async function runWorker(
+  request: WorkerRequest,
+  signal: AbortSignal,
+  logs?: StructuredLogRecorder
+): Promise<WorkerResponse> {
   if (signal.aborted) {
     throw lensError('WORKER_CANCELLED', 'The Worker was cancelled before it started.', 409)
   }
-  return new Promise<WorkerResponse>((resolve, reject) => {
-    const started = performance.now()
-    let stdout: Buffer = Buffer.alloc(0)
-    let stderr: Buffer = Buffer.alloc(0)
-    let truncated = false
+  const stdoutLimitBytes = request.stdoutLimitBytes ?? request.outputLimitBytes
+  const stderrLimitBytes = request.stderrLimitBytes ?? request.outputLimitBytes
+  for (const [name, value] of Object.entries({
+    timeoutMs: request.timeoutMs,
+    stdoutLimitBytes,
+    stderrLimitBytes,
+    outputLimitBytes: request.outputLimitBytes
+  })) {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw lensError('WORKER_START_FAILED', `The Worker ${name} value is invalid.`, 503)
+    }
+  }
+  const startedAt = Date.now()
+  tryWriteLog(logs, {
+    level: 'info',
+    class: 'operation',
+    event: 'worker.execution.started',
+    component: 'worker',
+    callId: request.callId
+  })
+  try {
+    const result = await new Promise<WorkerResponse>((resolve, reject) => {
     let settled = false
     let timedOut = false
     let termination: Promise<void> | null = null
-    const child = spawn(request.command, [...request.args], {
+    let protocolError: unknown
+    let response: WorkerProtocolResponse | null = null
+    const decoder = new WorkerFrameDecoder()
+    const child = spawn(process.execPath, [workerRunnerPath()], {
       cwd: request.cwd,
-      env: request.env,
+      env: process.env,
       windowsHide: true,
       shell: false,
       detached: process.platform !== 'win32'
     })
+    const processClosed = new Promise<void>((resolveClosed) => {
+      child.once('close', () => resolveClosed())
+      child.once('error', () => {
+        if (child.pid === undefined) resolveClosed()
+      })
+    })
     const finishTermination = (): void => {
-      termination ??= terminateProcessTree(child)
+      termination ??= terminateProcessTree(child, processClosed)
       void termination.then(() => {
         if (settled) return
         settled = true
@@ -62,14 +108,23 @@ export async function runWorker(request: WorkerRequest, signal: AbortSignal): Pr
     }
     signal.addEventListener('abort', abort, { once: true })
     if (signal.aborted) abort()
-    const collect = (current: Buffer, chunk: Buffer): Buffer => {
-      const remaining = request.outputLimitBytes - stdout.byteLength - stderr.byteLength
-      if (remaining <= 0) { truncated = true; return current }
-      if (chunk.byteLength > remaining) truncated = true
-      return Buffer.concat([current, chunk.subarray(0, Math.max(0, remaining))])
-    }
-    child.stdout.on('data', (chunk: Buffer) => { stdout = collect(stdout, chunk) })
-    child.stderr.on('data', (chunk: Buffer) => { stderr = collect(stderr, chunk) })
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (protocolError !== undefined) return
+      try {
+        for (const value of decoder.push(chunk)) {
+          if (response !== null) throw new TypeError('The Worker returned more than one response.')
+          response = parseWorkerResponse(value, request.callId)
+        }
+      } catch (error) {
+        protocolError = error
+        finishTermination()
+      }
+    })
+    let runnerStderr = Buffer.alloc(0)
+    child.stderr.on('data', (chunk: Buffer) => {
+      const remaining = Math.max(0, 65536 - runnerStderr.byteLength)
+      runnerStderr = Buffer.concat([runnerStderr, chunk.subarray(0, remaining)])
+    })
     child.once('error', (cause) => {
       if (settled) return
       settled = true
@@ -88,36 +143,98 @@ export async function runWorker(request: WorkerRequest, signal: AbortSignal): Pr
         reject(lensError('WORKER_CANCELLED', 'The Worker was cancelled.', 409))
         return
       }
-      const durationMs = performance.now() - started
       if (timedOut) {
         reject(lensError('WORKER_TIMEOUT', 'The Worker timed out.', 504))
         return
       }
+      try {
+        decoder.finish()
+      } catch (error) {
+        protocolError = error
+      }
+      if (protocolError !== undefined || response === null) {
+        reject(lensError('WORKER_START_FAILED', 'The Worker protocol failed.', 503, {
+          cause: protocolError,
+          details: { runner_stderr: runnerStderr.toString('utf8').slice(0, 1024) }
+        }))
+        return
+      }
+      if (!response.ok) {
+        reject(lensError('WORKER_START_FAILED', response.error?.message ?? 'The Worker could not start.', 503))
+        return
+      }
       resolve({
-        exitCode,
-        signal: closeSignal,
-        stdout: stdout.toString('utf8'),
-        stderr: stderr.toString('utf8'),
-        durationMs,
-        truncated
+        exitCode: response.exitCode ?? exitCode,
+        signal: response.signal ?? closeSignal,
+        stdout: response.stdout,
+        stderr: response.stderr,
+        durationMs: response.durationMs,
+        artifacts: response.artifacts,
+        stdoutTruncated: response.stdoutTruncated,
+        stderrTruncated: response.stderrTruncated,
+        truncated: response.stdoutTruncated || response.stderrTruncated || response.totalTruncated
       })
       })().catch(reject)
     })
-  })
+    child.stdin.on('error', () => undefined)
+    child.stdin.end(encodeWorkerFrame({
+      protocolVersion: WORKER_PROTOCOL_VERSION,
+      callId: request.callId,
+      command: request.command,
+      args: request.args,
+      cwd: request.cwd,
+      env: request.env,
+      stdoutLimitBytes,
+      stderrLimitBytes,
+      outputLimitBytes: request.outputLimitBytes
+    }))
+    })
+    tryWriteLog(logs, {
+      level: 'info',
+      class: 'operation',
+      event: 'worker.execution.completed',
+      component: 'worker',
+      callId: request.callId,
+      outcome: result.exitCode === 0 && result.signal === null ? 'success' : 'failed',
+      durationMs: Date.now() - startedAt,
+      outputBytes: Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr)
+    })
+    return result
+  } catch (error) {
+    tryWriteLog(logs, {
+      level: 'error',
+      class: 'operation',
+      event: 'worker.execution.failed',
+      component: 'worker',
+      callId: request.callId,
+      durationMs: Date.now() - startedAt,
+      ...(isLensError(error) ? { errorCode: error.code } : {})
+    })
+    throw error
+  }
 }
 
-async function terminateProcessTree(child: ChildProcess): Promise<void> {
-  if (child.pid === undefined) return
+function workerRunnerPath(): string {
+  const source = fileURLToPath(new URL('../../../../worker-runner/src/main.ts', import.meta.url))
+  if (existsSync(source)) return source
+  return fileURLToPath(new URL('../../../../worker-runner/src/main.js', import.meta.url))
+}
+
+async function terminateProcessTree(child: ChildProcess, processClosed: Promise<void>): Promise<void> {
+  if (child.pid === undefined) {
+    await processClosed
+    return
+  }
   if (process.platform === 'win32') {
     // `taskkill /T` snapshots the tree, so a descendant spawned in the same
     // instant can escape. Retry while the direct child is still alive, then
     // fall back to a direct kill so the call is best-effort bounded.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       await killWindowsTree(child)
-      if (child.exitCode !== null) return
-      await new Promise((resolveWait) => setTimeout(resolveWait, 75))
+      if (await waitForProcessClose(processClosed, 75)) return
     }
     child.kill()
+    await processClosed
     return
   }
   try {
@@ -130,6 +247,21 @@ async function terminateProcessTree(child: ChildProcess): Promise<void> {
     process.kill(-child.pid, 'SIGKILL')
   } catch {
     // The process group already exited.
+  }
+  await processClosed
+}
+
+async function waitForProcessClose(processClosed: Promise<void>, timeoutMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      processClosed.then(() => true),
+      new Promise<false>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout(false), timeoutMs)
+      })
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 

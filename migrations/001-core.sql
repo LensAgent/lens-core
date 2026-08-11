@@ -15,12 +15,12 @@ CREATE TABLE collection_revisions (
 CREATE TABLE tasks (
   task_id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
-  agent_seq_high_water INTEGER NOT NULL DEFAULT 0,
+  agent_seq_high_water INTEGER NOT NULL DEFAULT 0 CHECK (agent_seq_high_water BETWEEN 0 AND 9007199254740991),
   archived_at TEXT,
   purge_after TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991)
 ) STRICT;
 
 CREATE TABLE agents (
@@ -34,19 +34,19 @@ CREATE TABLE agents (
   model TEXT NOT NULL,
   model_reasoning_effort TEXT NOT NULL,
   policy_preset TEXT NOT NULL,
-  created_seq INTEGER NOT NULL,
+  created_seq INTEGER NOT NULL CHECK (created_seq BETWEEN 1 AND 9007199254740991),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
   CHECK (is_subagent IN (0, 1))
 ) STRICT;
 
 CREATE TABLE agent_sessions (
   session_id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL UNIQUE REFERENCES agents(agent_id) ON DELETE CASCADE,
-  pending_seq_high_water INTEGER NOT NULL DEFAULT 0,
-  context_ordinal_high_water INTEGER NOT NULL DEFAULT 0,
-  context_revision INTEGER NOT NULL DEFAULT 0,
+  pending_seq_high_water INTEGER NOT NULL DEFAULT 0 CHECK (pending_seq_high_water BETWEEN 0 AND 9007199254740991),
+  context_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (context_ordinal_high_water BETWEEN 0 AND 9007199254740991),
+  context_revision INTEGER NOT NULL DEFAULT 0 CHECK (context_revision BETWEEN 0 AND 9007199254740991),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 ) STRICT;
@@ -64,7 +64,7 @@ CREATE TABLE messages (
   client_request_digest TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
   CHECK (
     (client_id IS NULL AND client_request_id IS NULL AND client_request_digest IS NULL)
     OR (origin = 'user' AND client_id IS NOT NULL
@@ -76,7 +76,7 @@ CREATE TABLE pending_messages (
   pending_message_id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
   message_id TEXT NOT NULL UNIQUE REFERENCES messages(message_id) ON DELETE CASCADE,
-  pending_seq INTEGER NOT NULL,
+  pending_seq INTEGER NOT NULL CHECK (pending_seq BETWEEN 1 AND 9007199254740991),
   created_at TEXT NOT NULL,
   UNIQUE (session_id, pending_seq)
 ) STRICT;
@@ -95,13 +95,13 @@ CREATE TABLE runs (
   started_at TEXT,
   ended_at TEXT,
   error_code TEXT,
-  revision INTEGER NOT NULL DEFAULT 0
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991)
 ) STRICT;
 
 CREATE TABLE steps (
   step_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-  step_ordinal INTEGER NOT NULL CHECK (step_ordinal > 0),
+  step_ordinal INTEGER NOT NULL CHECK (step_ordinal BETWEEN 1 AND 9007199254740991),
   status TEXT NOT NULL CHECK (status IN (
     'MODEL_STREAMING', 'WAITING_CALLS', 'COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED'
   )),
@@ -109,17 +109,17 @@ CREATE TABLE steps (
   model_reasoning_effort TEXT NOT NULL,
   input_message_ids_json TEXT NOT NULL,
   goal_message_ids_json TEXT NOT NULL,
-  context_revision_at_start INTEGER NOT NULL,
-  context_high_water INTEGER NOT NULL,
+  context_revision_at_start INTEGER NOT NULL CHECK (context_revision_at_start BETWEEN 0 AND 9007199254740991),
+  context_high_water INTEGER NOT NULL CHECK (context_high_water BETWEEN 0 AND 9007199254740991),
   assistant_message_id TEXT REFERENCES messages(message_id) ON DELETE SET NULL,
   reactive_compaction_attempted INTEGER NOT NULL DEFAULT 0 CHECK (reactive_compaction_attempted IN (0, 1)),
-  attempt_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (attempt_ordinal_high_water >= 0),
+  attempt_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (attempt_ordinal_high_water BETWEEN 0 AND 9007199254740991),
   stream_closed INTEGER NOT NULL DEFAULT 0 CHECK (stream_closed IN (0, 1)),
   created_at TEXT NOT NULL,
   stream_closed_at TEXT,
   ended_at TEXT,
   error_code TEXT,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
   UNIQUE (run_id, step_ordinal)
 ) STRICT;
 
@@ -129,7 +129,7 @@ CREATE TABLE message_ingress_requests (
   request_digest TEXT NOT NULL,
   message_id TEXT NOT NULL UNIQUE REFERENCES messages(message_id) ON DELETE CASCADE,
   session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
-  pending_seq INTEGER NOT NULL,
+  pending_seq INTEGER NOT NULL CHECK (pending_seq BETWEEN 1 AND 9007199254740991),
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
   created_at TEXT NOT NULL,
   PRIMARY KEY (client_id, client_request_id),
@@ -138,32 +138,39 @@ CREATE TABLE message_ingress_requests (
 
 CREATE TABLE model_attempts (
   attempt_id TEXT PRIMARY KEY,
-  attempt_kind TEXT NOT NULL CHECK (attempt_kind IN ('agent', 'compaction', 'auto_review')),
+  attempt_kind TEXT NOT NULL CHECK (attempt_kind IN ('agent', 'compaction')),
   session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
   step_id TEXT REFERENCES steps(step_id) ON DELETE CASCADE,
   operation_id TEXT,
   operation_purpose TEXT CHECK (operation_purpose IS NULL OR operation_purpose IN (
-    'manual', 'automatic', 'reactive', 'fork', 'auto_review'
+    'manual', 'automatic', 'reactive', 'fork'
   )),
   operation_run_id TEXT REFERENCES runs(run_id) ON DELETE CASCADE,
   operation_step_id TEXT REFERENCES steps(step_id) ON DELETE CASCADE,
-  subject_call_id TEXT REFERENCES calls(call_id) ON DELETE CASCADE,
-  attempt_ordinal INTEGER NOT NULL CHECK (attempt_ordinal > 0),
+  attempt_ordinal INTEGER NOT NULL CHECK (attempt_ordinal BETWEEN 1 AND 9007199254740991),
   status TEXT NOT NULL CHECK (status IN (
     'PREPARED', 'STREAMING', 'COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED'
   )),
   reason TEXT NOT NULL CHECK (reason IN (
     'initial', 'provider_retry', 'fallback', 'reactive_compaction'
   )),
-  provider_id TEXT NOT NULL,
-  model TEXT NOT NULL,
+  model_reference TEXT NOT NULL,
   model_reasoning_effort TEXT NOT NULL,
-  context_revision INTEGER NOT NULL,
-  context_high_water INTEGER NOT NULL,
+  context_revision INTEGER NOT NULL CHECK (context_revision BETWEEN 0 AND 9007199254740991),
+  context_high_water INTEGER NOT NULL CHECK (context_high_water BETWEEN 0 AND 9007199254740991),
+  preparation_metadata_version INTEGER NOT NULL DEFAULT 2 CHECK (preparation_metadata_version IN (1, 2)),
+  source_digest TEXT,
+  profile_id TEXT,
+  profile_version INTEGER CHECK (profile_version IS NULL OR profile_version > 0),
+  profile_digest TEXT,
   input_digest TEXT NOT NULL,
+  provider_request_digest TEXT,
+  preparation_digest TEXT,
   context_projection_digest TEXT NOT NULL,
   context_budget_plan_json TEXT NOT NULL,
+  preparation_metadata_json TEXT,
   schema_manifest_digest TEXT,
+  tool_order_digest TEXT,
   prompt_prefix_manifest_json TEXT NOT NULL,
   provider_cache_json TEXT,
   output_json TEXT,
@@ -173,32 +180,46 @@ CREATE TABLE model_attempts (
     provider_context_window_tokens IS NULL OR provider_context_window_tokens > 0
   ),
   content_started_at TEXT,
-  call_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (call_ordinal_high_water >= 0),
-  partition_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (partition_ordinal_high_water >= 0),
+  call_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (call_ordinal_high_water BETWEEN 0 AND 9007199254740991),
+  partition_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (partition_ordinal_high_water BETWEEN 0 AND 9007199254740991),
   created_at TEXT NOT NULL,
   started_at TEXT,
   ended_at TEXT,
   error_code TEXT,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
   UNIQUE (step_id, attempt_ordinal),
   UNIQUE (attempt_kind, operation_id, attempt_ordinal),
   CHECK (
     (attempt_kind = 'agent' AND step_id IS NOT NULL AND operation_id IS NULL
       AND operation_purpose IS NULL AND operation_run_id IS NULL
-      AND operation_step_id IS NULL AND subject_call_id IS NULL
-      AND schema_manifest_digest IS NOT NULL)
+      AND operation_step_id IS NULL
+      AND schema_manifest_digest IS NOT NULL
+      AND reason IN ('initial', 'provider_retry', 'fallback', 'reactive_compaction')
+      AND ((preparation_metadata_version = 1 AND tool_order_digest IS NULL)
+        OR (preparation_metadata_version = 2 AND tool_order_digest IS NOT NULL)))
     OR
     (attempt_kind = 'compaction' AND step_id IS NULL AND operation_id IS NOT NULL
+      AND operation_purpose IS NOT NULL
       AND operation_purpose IN ('manual', 'automatic', 'reactive', 'fork')
+      AND reason IN ('initial', 'provider_retry', 'fallback')
+      AND ((attempt_ordinal = 1 AND reason = 'initial')
+        OR (attempt_ordinal > 1 AND reason IN ('provider_retry', 'fallback')))
       AND ((operation_purpose = 'automatic' AND operation_run_id IS NOT NULL AND operation_step_id IS NULL)
         OR (operation_purpose = 'reactive' AND operation_run_id IS NOT NULL AND operation_step_id IS NOT NULL)
         OR (operation_purpose IN ('manual', 'fork') AND operation_run_id IS NULL AND operation_step_id IS NULL))
-      AND subject_call_id IS NULL AND schema_manifest_digest IS NULL)
+      AND schema_manifest_digest IS NULL AND tool_order_digest IS NULL)
+  ),
+  CHECK (
+    (preparation_metadata_version = 1
+      AND source_digest IS NULL AND profile_id IS NULL AND profile_version IS NULL
+      AND profile_digest IS NULL AND provider_request_digest IS NULL
+      AND preparation_digest IS NULL AND preparation_metadata_json IS NULL)
     OR
-    (attempt_kind = 'auto_review' AND step_id IS NULL AND operation_id IS NOT NULL
-      AND operation_purpose = 'auto_review' AND operation_run_id IS NULL
-      AND operation_step_id IS NULL AND subject_call_id IS NOT NULL
-      AND schema_manifest_digest IS NULL)
+    (preparation_metadata_version = 2
+      AND source_digest IS NOT NULL AND profile_id IS NOT NULL AND profile_version IS NOT NULL
+      AND profile_digest IS NOT NULL AND provider_request_digest IS NOT NULL
+      AND preparation_digest IS NOT NULL AND preparation_metadata_json IS NOT NULL
+      AND provider_cache_json IS NOT NULL)
   ),
   CHECK (
     (provider_input_tokens IS NULL AND provider_output_tokens IS NULL
@@ -210,7 +231,7 @@ CREATE TABLE model_attempts (
 
 CREATE TABLE attempt_capability_schemas (
   attempt_id TEXT NOT NULL REFERENCES model_attempts(attempt_id) ON DELETE CASCADE,
-  schema_ordinal INTEGER NOT NULL,
+  schema_ordinal INTEGER NOT NULL CHECK (schema_ordinal BETWEEN 1 AND 9007199254740991),
   capability_id TEXT NOT NULL,
   definition_digest TEXT NOT NULL,
   definition_json TEXT NOT NULL,
@@ -222,7 +243,7 @@ CREATE TABLE call_partitions (
   partition_id TEXT PRIMARY KEY,
   step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE,
   attempt_id TEXT NOT NULL REFERENCES model_attempts(attempt_id) ON DELETE CASCADE,
-  partition_ordinal INTEGER NOT NULL CHECK (partition_ordinal > 0),
+  partition_ordinal INTEGER NOT NULL CHECK (partition_ordinal BETWEEN 1 AND 9007199254740991),
   kind TEXT NOT NULL CHECK (kind IN ('parallel', 'serial')),
   is_closed INTEGER NOT NULL DEFAULT 0 CHECK (is_closed IN (0, 1)),
   started_at TEXT,
@@ -236,7 +257,7 @@ CREATE TABLE calls (
   step_id TEXT REFERENCES steps(step_id) ON DELETE CASCADE,
   attempt_id TEXT REFERENCES model_attempts(attempt_id) ON DELETE CASCADE,
   partition_id TEXT REFERENCES call_partitions(partition_id) ON DELETE CASCADE,
-  call_ordinal INTEGER,
+  call_ordinal INTEGER CHECK (call_ordinal IS NULL OR call_ordinal BETWEEN 1 AND 9007199254740991),
   provider_call_id TEXT,
   source TEXT NOT NULL CHECK (source IN ('user', 'llm')),
   requested_capability TEXT NOT NULL,
@@ -253,10 +274,7 @@ CREATE TABLE calls (
   state TEXT NOT NULL CHECK (state IN (
     'WAITING_REVIEW', 'WAITING_USER', 'QUEUED', 'EXECUTING', 'COMPLETED', 'YIELDED'
   )),
-  review_decision TEXT CHECK (review_decision IS NULL OR review_decision IN ('approve', 'escalate')),
-  review_input_digest TEXT,
-  review_reason TEXT,
-  review_error_code TEXT,
+  auto_review_passed INTEGER CHECK (auto_review_passed IS NULL OR auto_review_passed IN (0, 1)),
   outcome TEXT CHECK (outcome IS NULL OR outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
   outcome_unknown INTEGER NOT NULL DEFAULT 0 CHECK (outcome_unknown IN (0, 1)),
   error_code TEXT,
@@ -267,9 +285,8 @@ CREATE TABLE calls (
   started_at TEXT,
   completed_at TEXT,
   yielded_at TEXT,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
   UNIQUE (attempt_id, call_ordinal, provider_call_id, call_id),
-  CHECK (call_ordinal IS NULL OR call_ordinal > 0),
   CHECK (
     (state IN ('WAITING_REVIEW', 'WAITING_USER', 'QUEUED', 'EXECUTING') AND outcome IS NULL)
     OR (state IN ('COMPLETED', 'YIELDED') AND outcome IS NOT NULL)
@@ -289,22 +306,20 @@ CREATE TABLE calls (
     OR (source = 'llm' AND error_code IS NOT NULL)
   ),
   CHECK (
-    (policy_value = 'auto_approve' AND source = 'llm' AND review_input_digest IS NOT NULL
-      AND ((state = 'WAITING_REVIEW' AND review_decision IS NULL AND review_reason IS NULL AND review_error_code IS NULL)
-        OR (state <> 'WAITING_REVIEW' AND review_decision IS NOT NULL
-          AND (review_decision <> 'approve' OR review_error_code IS NULL))
-        OR (state IN ('COMPLETED', 'YIELDED') AND outcome = 'cancelled'
-          AND review_decision IS NULL AND review_reason IS NULL AND review_error_code IS NULL)))
+    (policy_value = 'auto_approve' AND source = 'llm'
+      AND ((state = 'WAITING_REVIEW' AND auto_review_passed IS NULL)
+        OR (state <> 'WAITING_REVIEW' AND auto_review_passed IS NOT NULL)))
     OR ((policy_value IS NULL OR policy_value <> 'auto_approve') AND state <> 'WAITING_REVIEW'
-      AND review_input_digest IS NULL AND review_decision IS NULL
-      AND review_reason IS NULL AND review_error_code IS NULL)
+      AND auto_review_passed IS NULL)
   ),
+  CHECK (auto_review_passed IS NULL OR auto_review_passed = 0
+    OR state IN ('QUEUED', 'EXECUTING', 'COMPLETED', 'YIELDED')),
   CHECK (source = 'llm' OR state <> 'YIELDED')
 ) STRICT;
 
 CREATE TABLE attempt_tool_ordinals (
   attempt_id TEXT NOT NULL REFERENCES model_attempts(attempt_id) ON DELETE CASCADE,
-  tool_ordinal INTEGER NOT NULL CHECK (tool_ordinal > 0),
+  tool_ordinal INTEGER NOT NULL CHECK (tool_ordinal BETWEEN 1 AND 9007199254740991),
   provider_call_id TEXT NOT NULL,
   disposition TEXT NOT NULL CHECK (disposition IN ('call', 'incomplete')),
   call_id TEXT,
@@ -340,7 +355,7 @@ CREATE TABLE artifacts (
 CREATE TABLE result_artifacts (
   result_id TEXT NOT NULL REFERENCES results(result_id) ON DELETE CASCADE,
   artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE RESTRICT,
-  ordinal INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL CHECK (ordinal BETWEEN 1 AND 9007199254740991),
   PRIMARY KEY (result_id, artifact_id),
   UNIQUE (result_id, ordinal)
 ) STRICT;
@@ -352,22 +367,22 @@ CREATE TABLE context_turn_groups (
   state TEXT NOT NULL CHECK (state IN ('OPEN', 'COMPLETE', 'ABORTED')),
   created_at TEXT NOT NULL,
   completed_at TEXT,
-  revision INTEGER NOT NULL DEFAULT 0
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991)
 ) STRICT;
 
 CREATE TABLE context_items (
   context_item_id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
   turn_group_id TEXT NOT NULL REFERENCES context_turn_groups(turn_group_id) ON DELETE CASCADE,
-  turn_group_ordinal INTEGER NOT NULL,
-  ordinal INTEGER NOT NULL,
+  turn_group_ordinal INTEGER NOT NULL CHECK (turn_group_ordinal BETWEEN 1 AND 9007199254740991),
+  ordinal INTEGER NOT NULL CHECK (ordinal BETWEEN 1 AND 9007199254740991),
   kind TEXT NOT NULL CHECK (kind IN ('message', 'result', 'artifact', 'compaction')),
   message_id TEXT REFERENCES messages(message_id) ON DELETE RESTRICT,
   result_id TEXT REFERENCES results(result_id) ON DELETE RESTRICT,
   artifact_id TEXT REFERENCES artifacts(artifact_id) ON DELETE RESTRICT,
   visible INTEGER NOT NULL DEFAULT 1 CHECK (visible IN (0, 1)),
   created_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
   UNIQUE (session_id, ordinal),
   UNIQUE (turn_group_id, turn_group_ordinal),
   CHECK (kind <> 'compaction' OR visible = 1),
@@ -388,7 +403,7 @@ CREATE TABLE context_overrides (
   source_digest TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
   UNIQUE (turn_group_id, target_kind, target_key)
 ) STRICT;
 
@@ -436,7 +451,7 @@ CREATE TABLE agent_loaded_capabilities (
   definition_digest TEXT NOT NULL,
   loaded_by TEXT NOT NULL CHECK (loaded_by IN ('eager', 'capability_search', 'user', 'parent_copy')),
   loaded_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
   PRIMARY KEY (agent_id, capability_id),
   FOREIGN KEY (agent_id, capability_id, definition_digest)
     REFERENCES agent_assigned_capabilities(agent_id, capability_id, definition_digest) ON DELETE CASCADE

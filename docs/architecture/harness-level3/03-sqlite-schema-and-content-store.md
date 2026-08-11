@@ -2,7 +2,7 @@
 
 # 03 SQLite 与数据存储
 
-本册定义 SQLite 所有权、核心 DDL、索引、Message 复制、Result 引用和 Artifact 文件。
+本册定义 SQLite Canonical State 所有权、核心 DDL、索引、Message 复制、Result 引用和 Artifact 文件。
 
 ## 1. 数据库所有权
 
@@ -11,9 +11,11 @@ Store Actor 持有唯一写连接。业务模块只能提交 Store Command。业
 - 导入 SQLite Driver。
 - 执行任意 SQL。
 - 持有 transaction callback。
-- 在事务内调用模型、Worker、插件、配置解析器或 Compaction。
+- 在事务内调用模型、Worker、配置解析器或 Compaction。
 
 Snapshot 使用独立只读连接。Snapshot 必须在一个只读事务中完成。
+
+SQLite 已提交 Canonical State 是唯一业务事实源。数据库不保存 Event Store，也不从 RuntimeEvent、日志、Cache Plan、Provider-visible fingerprint 或 Provider cache usage 重建业务状态。
 
 ## 2. PRAGMA
 
@@ -47,12 +49,16 @@ CREATE TABLE collection_revisions (
 CREATE TABLE tasks (
   task_id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
-  agent_seq_high_water INTEGER NOT NULL DEFAULT 0,
+  agent_seq_high_water INTEGER NOT NULL DEFAULT 0 CHECK (
+    agent_seq_high_water BETWEEN 0 AND 9007199254740991
+  ),
   archived_at TEXT,
   purge_after TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  )
 ) STRICT;
 
 CREATE TABLE agents (
@@ -66,19 +72,29 @@ CREATE TABLE agents (
   model TEXT NOT NULL,
   model_reasoning_effort TEXT NOT NULL,
   policy_preset TEXT NOT NULL,
-  created_seq INTEGER NOT NULL,
+  created_seq INTEGER NOT NULL CHECK (
+    created_seq BETWEEN 1 AND 9007199254740991
+  ),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
   CHECK (is_subagent IN (0, 1))
 ) STRICT;
 
 CREATE TABLE agent_sessions (
   session_id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL UNIQUE REFERENCES agents(agent_id) ON DELETE CASCADE,
-  pending_seq_high_water INTEGER NOT NULL DEFAULT 0,
-  context_ordinal_high_water INTEGER NOT NULL DEFAULT 0,
-  context_revision INTEGER NOT NULL DEFAULT 0,
+  pending_seq_high_water INTEGER NOT NULL DEFAULT 0 CHECK (
+    pending_seq_high_water BETWEEN 0 AND 9007199254740991
+  ),
+  context_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (
+    context_ordinal_high_water BETWEEN 0 AND 9007199254740991
+  ),
+  context_revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    context_revision BETWEEN 0 AND 9007199254740991
+  ),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 ) STRICT;
@@ -108,7 +124,9 @@ CREATE TABLE messages (
   client_request_digest TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
   CHECK (
     (client_id IS NULL AND client_request_id IS NULL AND client_request_digest IS NULL)
     OR
@@ -122,7 +140,9 @@ CREATE TABLE pending_messages (
   pending_message_id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
   message_id TEXT NOT NULL UNIQUE REFERENCES messages(message_id) ON DELETE CASCADE,
-  pending_seq INTEGER NOT NULL,
+  pending_seq INTEGER NOT NULL CHECK (
+    pending_seq BETWEEN 1 AND 9007199254740991
+  ),
   created_at TEXT NOT NULL,
   UNIQUE (session_id, pending_seq)
 ) STRICT;
@@ -156,13 +176,17 @@ CREATE TABLE runs (
   started_at TEXT,
   ended_at TEXT,
   error_code TEXT,
-  revision INTEGER NOT NULL DEFAULT 0
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  )
 ) STRICT;
 
 CREATE TABLE steps (
   step_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-  step_ordinal INTEGER NOT NULL CHECK (step_ordinal > 0),
+  step_ordinal INTEGER NOT NULL CHECK (
+    step_ordinal BETWEEN 1 AND 9007199254740991
+  ),
   status TEXT NOT NULL CHECK (
     status IN ('MODEL_STREAMING', 'WAITING_CALLS',
                'COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED')
@@ -171,21 +195,27 @@ CREATE TABLE steps (
   model_reasoning_effort TEXT NOT NULL,
   input_message_ids_json TEXT NOT NULL,
   goal_message_ids_json TEXT NOT NULL,
-  context_revision_at_start INTEGER NOT NULL,
-  context_high_water INTEGER NOT NULL,
+  context_revision_at_start INTEGER NOT NULL CHECK (
+    context_revision_at_start BETWEEN 0 AND 9007199254740991
+  ),
+  context_high_water INTEGER NOT NULL CHECK (
+    context_high_water BETWEEN 0 AND 9007199254740991
+  ),
   assistant_message_id TEXT REFERENCES messages(message_id) ON DELETE SET NULL,
   reactive_compaction_attempted INTEGER NOT NULL DEFAULT 0 CHECK (
     reactive_compaction_attempted IN (0, 1)
   ),
   attempt_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (
-    attempt_ordinal_high_water >= 0
+    attempt_ordinal_high_water BETWEEN 0 AND 9007199254740991
   ),
   stream_closed INTEGER NOT NULL DEFAULT 0 CHECK (stream_closed IN (0, 1)),
   created_at TEXT NOT NULL,
   stream_closed_at TEXT,
   ended_at TEXT,
   error_code TEXT,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
   UNIQUE (run_id, step_ordinal)
 ) STRICT;
 
@@ -195,7 +225,9 @@ CREATE TABLE message_ingress_requests (
   request_digest TEXT NOT NULL,
   message_id TEXT NOT NULL UNIQUE REFERENCES messages(message_id) ON DELETE CASCADE,
   session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
-  pending_seq INTEGER NOT NULL,
+  pending_seq INTEGER NOT NULL CHECK (
+    pending_seq BETWEEN 1 AND 9007199254740991
+  ),
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
   created_at TEXT NOT NULL,
   PRIMARY KEY (client_id, client_request_id),
@@ -205,20 +237,21 @@ CREATE TABLE message_ingress_requests (
 CREATE TABLE model_attempts (
   attempt_id TEXT PRIMARY KEY,
   attempt_kind TEXT NOT NULL CHECK (
-    attempt_kind IN ('agent', 'compaction', 'auto_review')
+    attempt_kind IN ('agent', 'compaction')
   ),
   session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
   step_id TEXT REFERENCES steps(step_id) ON DELETE CASCADE,
   operation_id TEXT,
   operation_purpose TEXT CHECK (
     operation_purpose IS NULL OR operation_purpose IN (
-      'manual', 'automatic', 'reactive', 'fork', 'auto_review'
+      'manual', 'automatic', 'reactive', 'fork'
     )
   ),
   operation_run_id TEXT REFERENCES runs(run_id) ON DELETE CASCADE,
   operation_step_id TEXT REFERENCES steps(step_id) ON DELETE CASCADE,
-  subject_call_id TEXT REFERENCES calls(call_id) ON DELETE CASCADE,
-  attempt_ordinal INTEGER NOT NULL CHECK (attempt_ordinal > 0),
+  attempt_ordinal INTEGER NOT NULL CHECK (
+    attempt_ordinal BETWEEN 1 AND 9007199254740991
+  ),
   status TEXT NOT NULL CHECK (
     status IN ('PREPARED', 'STREAMING', 'COMPLETED',
                'FAILED', 'CANCELLED', 'INTERRUPTED')
@@ -226,15 +259,29 @@ CREATE TABLE model_attempts (
   reason TEXT NOT NULL CHECK (
     reason IN ('initial', 'provider_retry', 'fallback', 'reactive_compaction')
   ),
-  provider_id TEXT NOT NULL,
-  model TEXT NOT NULL,
+  model_reference TEXT NOT NULL,
   model_reasoning_effort TEXT NOT NULL,
-  context_revision INTEGER NOT NULL,
-  context_high_water INTEGER NOT NULL,
+  context_revision INTEGER NOT NULL CHECK (
+    context_revision BETWEEN 0 AND 9007199254740991
+  ),
+  context_high_water INTEGER NOT NULL CHECK (
+    context_high_water BETWEEN 0 AND 9007199254740991
+  ),
+  preparation_metadata_version INTEGER NOT NULL DEFAULT 2 CHECK (
+    preparation_metadata_version IN (1, 2)
+  ),
+  source_digest TEXT,
+  profile_id TEXT,
+  profile_version INTEGER CHECK (profile_version IS NULL OR profile_version > 0),
+  profile_digest TEXT,
   input_digest TEXT NOT NULL,
+  provider_request_digest TEXT,
+  preparation_digest TEXT,
   context_projection_digest TEXT NOT NULL,
   context_budget_plan_json TEXT NOT NULL,
+  preparation_metadata_json TEXT,
   schema_manifest_digest TEXT,
+  tool_order_digest TEXT,
   prompt_prefix_manifest_json TEXT NOT NULL,
   provider_cache_json TEXT,
   output_json TEXT,
@@ -250,16 +297,18 @@ CREATE TABLE model_attempts (
   ),
   content_started_at TEXT,
   call_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (
-    call_ordinal_high_water >= 0
+    call_ordinal_high_water BETWEEN 0 AND 9007199254740991
   ),
   partition_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (
-    partition_ordinal_high_water >= 0
+    partition_ordinal_high_water BETWEEN 0 AND 9007199254740991
   ),
   created_at TEXT NOT NULL,
   started_at TEXT,
   ended_at TEXT,
   error_code TEXT,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
   UNIQUE (step_id, attempt_ordinal),
   UNIQUE (attempt_kind, operation_id, attempt_ordinal),
   CHECK (
@@ -269,14 +318,25 @@ CREATE TABLE model_attempts (
       AND operation_purpose IS NULL
       AND operation_run_id IS NULL
       AND operation_step_id IS NULL
-      AND subject_call_id IS NULL
-      AND schema_manifest_digest IS NOT NULL)
+      AND schema_manifest_digest IS NOT NULL
+      AND reason IN ('initial', 'provider_retry', 'fallback', 'reactive_compaction')
+      AND (
+        (preparation_metadata_version = 1 AND tool_order_digest IS NULL)
+        OR
+        (preparation_metadata_version = 2 AND tool_order_digest IS NOT NULL)
+      ))
     OR
     (attempt_kind = 'compaction'
       AND step_id IS NULL
       AND operation_id IS NOT NULL
       AND operation_purpose IS NOT NULL
       AND operation_purpose IN ('manual', 'automatic', 'reactive', 'fork')
+      AND reason IN ('initial', 'provider_retry', 'fallback')
+      AND (
+        (attempt_ordinal = 1 AND reason = 'initial')
+        OR
+        (attempt_ordinal > 1 AND reason IN ('provider_retry', 'fallback'))
+      )
       AND (
         (operation_purpose = 'automatic'
           AND operation_run_id IS NOT NULL
@@ -290,18 +350,28 @@ CREATE TABLE model_attempts (
           AND operation_run_id IS NULL
           AND operation_step_id IS NULL)
       )
-      AND subject_call_id IS NULL
-      AND schema_manifest_digest IS NULL)
+      AND schema_manifest_digest IS NULL
+      AND tool_order_digest IS NULL)
+  ),
+  CHECK (
+    (preparation_metadata_version = 1
+      AND source_digest IS NULL
+      AND profile_id IS NULL
+      AND profile_version IS NULL
+      AND profile_digest IS NULL
+      AND provider_request_digest IS NULL
+      AND preparation_digest IS NULL
+      AND preparation_metadata_json IS NULL)
     OR
-    (attempt_kind = 'auto_review'
-      AND step_id IS NULL
-      AND operation_id IS NOT NULL
-      AND operation_purpose IS NOT NULL
-      AND operation_purpose = 'auto_review'
-      AND operation_run_id IS NULL
-      AND operation_step_id IS NULL
-      AND subject_call_id IS NOT NULL
-      AND schema_manifest_digest IS NULL)
+    (preparation_metadata_version = 2
+      AND source_digest IS NOT NULL
+      AND profile_id IS NOT NULL
+      AND profile_version IS NOT NULL
+      AND profile_digest IS NOT NULL
+      AND provider_request_digest IS NOT NULL
+      AND preparation_digest IS NOT NULL
+      AND preparation_metadata_json IS NOT NULL
+      AND provider_cache_json IS NOT NULL)
   ),
   CHECK (
     (provider_input_tokens IS NULL
@@ -316,7 +386,9 @@ CREATE TABLE model_attempts (
 
 CREATE TABLE attempt_capability_schemas (
   attempt_id TEXT NOT NULL REFERENCES model_attempts(attempt_id) ON DELETE CASCADE,
-  schema_ordinal INTEGER NOT NULL,
+  schema_ordinal INTEGER NOT NULL CHECK (
+    schema_ordinal BETWEEN 1 AND 9007199254740991
+  ),
   capability_id TEXT NOT NULL,
   definition_digest TEXT NOT NULL,
   definition_json TEXT NOT NULL,
@@ -329,11 +401,27 @@ CREATE TABLE attempt_capability_schemas (
 
 `message_ingress_requests` 必须与同一事务创建或复用的 Message、Pending sequence 和 Run 一致。Store 处理重放时只读取该表，不依赖 `pending_messages` 行仍然存在。
 
-Step 保存逻辑轮次开始时的 Context revision、ordinal 高水位和本次消费的有序 Message ID。Reactive Compaction 不覆盖这些字段。每次 Provider 请求创建新的 ModelAttempt。`kind=agent` Attempt 绑定 Step。`kind=compaction` Attempt 通过 `operation_id` 绑定一次 Compaction，并用 `operation_purpose` 区分触发路径。Automatic 和 Reactive Compaction 通过 `operation_run_id` 绑定 Run。Reactive Compaction 还通过 `operation_step_id` 绑定原 Step。`kind=auto_review` Attempt 通过 `subject_call_id` 绑定一个 Call。Store 必须验证所有 owner 属于同一 AgentSession，并验证 `subject_call_id` 指向 LLM-owned Call。
+`agents.model`、`steps.model` 和 `model_attempts.model_reference` 必须保存完整 `provider/model`。所有写入这些列的 Store Command 必须先复用 `lens-model-ref` 校验。Store 不得把 Provider ID 和裸模型名拆成两个权威字段。Provider Adapter 可以在派发时按第一个 `/` 拆分该值，但拆分结果不得回写为模型标识。
 
-`prompt_prefix_manifest_json` 只保存有序段 metadata、digest 和缓存资格，不保存完整 Prompt。只有 `kind=agent` Attempt 可以拥有 `attempt_capability_schemas`。Compaction 和 Auto Review 不取得 Capability Definition，也不解析 Tool block。Provider Adapter 只在确认 usage 可靠时写入 ModelAttempt 的三个 `provider_*_tokens` 字段。三个字段必须同时为空或同时有值。
+Step 保存逻辑轮次开始时的 Context revision、ordinal 高水位和本次消费的有序 Message ID。Reactive Compaction 不覆盖这些字段。每次 Agent 或 Compaction Provider 请求创建新的 ModelAttempt。`kind=agent` Attempt 绑定 Step，并允许 `initial|provider_retry|fallback|reactive_compaction` reason。`kind=compaction` Attempt 通过 `operation_id` 绑定一次 Compaction，只允许 `initial|provider_retry|fallback` reason，并用 `operation_purpose=manual|automatic|reactive|fork` 区分触发路径。首个 operation Attempt 必须使用 `reason=initial`；后续 Attempt 只能使用 `provider_retry|fallback`。Automatic 和 Reactive Compaction 通过 `operation_run_id` 绑定 Run。Reactive Compaction 还通过 `operation_step_id` 绑定原 Step。Store 必须验证所有 owner 属于同一 AgentSession。Auto Review 不创建 ModelAttempt。
 
-Step 不保存可变 `current_attempt_id` 指针。当前活动 Agent Attempt 是该 Step 唯一的 `PREPARED` 或 `STREAMING` 行。每个 Compaction 或 Auto Review operation 也最多有一个活动 Attempt。没有非终态 Attempt 时，最高 `attempt_ordinal` 只用于历史和下一 ordinal 计算，不能被当作仍在执行。
+Frozen Sampling Round 和 Frozen Compaction Operation Source 都是进程内 input-only 快照。数据库不为两者建立表、ID、状态机或当前指针。`attempt_kind=agent` 时，`source_digest` 摘要覆盖 Frozen Sampling Round 来源。`attempt_kind=compaction` 时，`source_digest` 摘要覆盖 Frozen Compaction Operation Source。数据库 metadata 不足以重建任一完整来源对象。
+
+`context_projection_digest` 覆盖 Processed Context 的有序 Provider-neutral Segment 和来源映射。`input_digest` 保存完整 Frozen Provider Request 的 `request_fingerprint`。`profile_digest` 覆盖完整 Model Harness Profile。`provider_request_digest` 覆盖模型实际接收的语义输入。`preparation_digest` 覆盖 `source_digest`、Profile、Compiler、适用的 Schema Manifest 和 Tool order、Projection、Budget、Strategy、Provider Request 和 `request_fingerprint`。所有摘要字段必须使用带算法版本的 canonical serialization。
+
+`preparation_metadata_json` 只保存 metadata。它包含 Compiler ID/version、Context Processing Strategy ID/version、Processed Context 来源 ID/version/digest、Projection/预算摘要、降级诊断和 Transport Envelope excluded 标记。它不得保存 Processed Context 正文、Profile 正文、完整 Prompt、Secret 或 Transport Envelope。
+
+`preparation_metadata_version=2` 是当前唯一写入格式。所有新 ModelAttempt 必须使用该值，并写入必需的 preparation metadata 和 digest。DDL 保留 `version=1` 的只读表示，但当前 `001-core.sql` 不创建这类业务行，也不把旧数据库升级为该格式。Store 不得创建 format 1 行，也不得为 format 1 伪造来源、Profile、Provider Request 或 preparation digest。
+
+`provider_retry` 必须复制来源 Attempt 的全部 Prepared Model Attempt metadata 和 digest。`fallback` 固定 `source_digest`、Context revision/high water 和适用的 Schema Manifest，但接受目标 Profile 的 Projection、Budget、Strategy、Request、Prefix/Cache metadata 和新 preparation digest。Sibling preparation 必须拥有独立 metadata，不能覆盖来源 Attempt。Store 不保存完整 Round、Frozen Compaction Operation Source、Profile、Processed Context、Provider Request 或 Prepared Model Attempt。
+
+`prompt_prefix_manifest_json` 只保存有序段 metadata，不保存正文。每项包含 fingerprint version、segment ordinal、Provider-visible container、类型、来源版本、byte/token 数、段/prefix digest、`stability=stable|dynamic|unknown`、缓存资格、`prefix_reachable`、breakpoint 和原因。
+
+`provider_cache_json` 保存 Cache Plan 与 postflight usage 诊断。它至少包含 `status`、`provider_visible_fingerprint_version`、`provider_visible_fingerprint`、breakpoint ordinals、Segment stability、Prefix Barrier、prefix divergence、diagnostics 和 `hints_applied=false`。Planner 抛错时使用 `status=indeterminate`、`cache_planner_failed`、当前版本和原段 fingerprint；Manifest 与 breakpoint 为空。Compaction 使用 `status=unsupported`。流结束后可以加入可靠 `cache_read_input_tokens`、`cache_write_input_tokens` 和 `cache_hit_observed`；缺失值必须保持 unknown。Postflight 写入不得改变 preflight Plan。该 JSON 不保存 Prompt 或 Profile 正文，不得驱动 Policy、Call、Result、Recovery 或业务状态。
+
+只有 `kind=agent` Attempt 可以拥有 `attempt_capability_schemas`。Compaction 不取得 Capability Definition，也不解析 Tool block。Provider Adapter 只在确认 usage 可靠时写入 ModelAttempt 的三个 `provider_*_tokens` 字段。三个字段必须同时为空或同时有值。
+
+Step 不保存可变 `current_attempt_id` 指针。当前活动 Agent Attempt 是该 Step 唯一的 `PREPARED` 或 `STREAMING` 行。每个 Compaction operation 也最多有一个活动 Attempt。没有非终态 Attempt 时，最高 `attempt_ordinal` 只用于历史和下一 ordinal 计算，不能被当作仍在执行。
 
 ## 6. Call 分区
 
@@ -342,7 +430,9 @@ CREATE TABLE call_partitions (
   partition_id TEXT PRIMARY KEY,
   step_id TEXT NOT NULL REFERENCES steps(step_id) ON DELETE CASCADE,
   attempt_id TEXT NOT NULL REFERENCES model_attempts(attempt_id) ON DELETE CASCADE,
-  partition_ordinal INTEGER NOT NULL CHECK (partition_ordinal > 0),
+  partition_ordinal INTEGER NOT NULL CHECK (
+    partition_ordinal BETWEEN 1 AND 9007199254740991
+  ),
   kind TEXT NOT NULL CHECK (kind IN ('parallel', 'serial')),
   is_closed INTEGER NOT NULL DEFAULT 0 CHECK (is_closed IN (0, 1)),
   started_at TEXT,
@@ -356,7 +446,10 @@ CREATE TABLE calls (
   step_id TEXT REFERENCES steps(step_id) ON DELETE CASCADE,
   attempt_id TEXT REFERENCES model_attempts(attempt_id) ON DELETE CASCADE,
   partition_id TEXT REFERENCES call_partitions(partition_id) ON DELETE CASCADE,
-  call_ordinal INTEGER,
+  call_ordinal INTEGER CHECK (
+    call_ordinal IS NULL
+    OR call_ordinal BETWEEN 1 AND 9007199254740991
+  ),
   provider_call_id TEXT,
   source TEXT NOT NULL CHECK (source IN ('user', 'llm')),
   requested_capability TEXT NOT NULL,
@@ -378,12 +471,9 @@ CREATE TABLE calls (
     state IN ('WAITING_REVIEW', 'WAITING_USER', 'QUEUED',
               'EXECUTING', 'COMPLETED', 'YIELDED')
   ),
-  review_decision TEXT CHECK (
-    review_decision IS NULL OR review_decision IN ('approve', 'escalate')
+  auto_review_passed INTEGER CHECK (
+    auto_review_passed IS NULL OR auto_review_passed IN (0, 1)
   ),
-  review_input_digest TEXT,
-  review_reason TEXT,
-  review_error_code TEXT,
   outcome TEXT CHECK (
     outcome IS NULL OR outcome IN (
       'success', 'failed', 'cancelled', 'interrupted'
@@ -398,9 +488,10 @@ CREATE TABLE calls (
   started_at TEXT,
   completed_at TEXT,
   yielded_at TEXT,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
   UNIQUE (attempt_id, call_ordinal, provider_call_id, call_id),
-  CHECK (call_ordinal IS NULL OR call_ordinal > 0),
   CHECK (
     (state IN ('WAITING_REVIEW', 'WAITING_USER', 'QUEUED', 'EXECUTING')
       AND outcome IS NULL)
@@ -435,37 +526,31 @@ CREATE TABLE calls (
   CHECK (
     (policy_value = 'auto_approve'
       AND source = 'llm'
-      AND review_input_digest IS NOT NULL
       AND (
         (state = 'WAITING_REVIEW'
-          AND review_decision IS NULL
-          AND review_reason IS NULL
-          AND review_error_code IS NULL)
+          AND auto_review_passed IS NULL)
         OR
         (state <> 'WAITING_REVIEW'
-          AND review_decision IS NOT NULL
-          AND (review_decision <> 'approve' OR review_error_code IS NULL))
-        OR
-        (state IN ('COMPLETED', 'YIELDED')
-          AND outcome = 'cancelled'
-          AND review_decision IS NULL
-          AND review_reason IS NULL
-          AND review_error_code IS NULL)
+          AND auto_review_passed IS NOT NULL)
       ))
     OR
     ((policy_value IS NULL OR policy_value <> 'auto_approve')
       AND state <> 'WAITING_REVIEW'
-      AND review_input_digest IS NULL
-      AND review_decision IS NULL
-      AND review_reason IS NULL
-      AND review_error_code IS NULL)
+      AND auto_review_passed IS NULL)
+  ),
+  CHECK (
+    auto_review_passed IS NULL
+    OR auto_review_passed = 0
+    OR state IN ('QUEUED', 'EXECUTING', 'COMPLETED', 'YIELDED')
   ),
   CHECK (source = 'llm' OR state <> 'YIELDED')
 ) STRICT;
 
 CREATE TABLE attempt_tool_ordinals (
   attempt_id TEXT NOT NULL REFERENCES model_attempts(attempt_id) ON DELETE CASCADE,
-  tool_ordinal INTEGER NOT NULL CHECK (tool_ordinal > 0),
+  tool_ordinal INTEGER NOT NULL CHECK (
+    tool_ordinal BETWEEN 1 AND 9007199254740991
+  ),
   provider_call_id TEXT NOT NULL,
   disposition TEXT NOT NULL CHECK (disposition IN ('call', 'incomplete')),
   call_id TEXT,
@@ -492,7 +577,7 @@ Store 在插入 LLM-owned Call 和 Tool ordinal 账本前必须重新验证 `pro
 
 `attempt_tool_ordinals` 保存 Provider Tool choice 顺序账本。完整 block 和 Call 在同一事务中写 `disposition=call`。复合外键保证账本的 Attempt、ordinal、Provider Call ID 和 Harness Call ID 指向同一 Call。流结束时确认不完整的 block 写 `disposition=incomplete`，但不创建 Call。复合外键因 `call_id=NULL` 不检查该行。两种 disposition 都连续推进 `call_ordinal_high_water`。后续完整 block 只有在所有更小 ordinal 已写入账本后才能提交。
 
-`policy_value=auto_approve` 的有效 LLM-owned Call 初始状态必须为 `WAITING_REVIEW`，并保存 `review_input_digest`。同一创建事务必须插入第一个 `kind=auto_review` ModelAttempt。Auto Review 明确批准时，Store 写 `review_decision=approve` 并把 Call 改为 `QUEUED`。其他 Review 终结写 `review_decision=escalate` 和可选 `review_error_code`，再把 Call 改为 `WAITING_USER`。如果 Call、Run、shutdown 或 Recovery 在 Review 产生结果前取消 Call，三个 Review 结果字段保持 `null`；`outcome=cancelled` 已表达外部终结原因。
+`policy_value=auto_approve` 的有效 LLM-owned Call 初始状态必须为 `WAITING_REVIEW`，且 `auto_review_passed IS NULL`。CreateStreamCall 不创建 Review 实体或 ModelAttempt。明确批准时，Store 写 `auto_review_passed=1`，并把 Call 改为 `QUEUED`。其他结果写 `auto_review_passed=0`，并把 Call 改为 `WAITING_USER`。用户随后手动批准时，该字段保持 0。Call、Run、shutdown 或 Recovery 在 Review 完成前取消 Call 时，Store 也写 0。数据库不得保存 Auto Review Prompt、响应、reason、错误、usage、Cache、Profile 或尝试记录。
 
 Direct Call 的 `client_request_digest` 使用版本化 wire 规范化规则覆盖 Capability selector 和原始 JSON arguments。它不依赖当前 Registry、Definition 或参数 Schema。Store 使用它在解析 Capability 前判断同一请求键是否绑定相同内容。
 
@@ -528,13 +613,17 @@ CREATE TABLE artifacts (
 CREATE TABLE result_artifacts (
   result_id TEXT NOT NULL REFERENCES results(result_id) ON DELETE CASCADE,
   artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id) ON DELETE RESTRICT,
-  ordinal INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL CHECK (
+    ordinal BETWEEN 1 AND 9007199254740991
+  ),
   PRIMARY KEY (result_id, artifact_id),
   UNIQUE (result_id, ordinal)
 ) STRICT;
 ```
 
 每个 Call 最多有一个 Result。Result 形成后不再编辑。大内容必须写入 Artifact 文件。
+
+普通 validation error、Adapter 错误、非零退出、超时或 Result normalizer 错误也必须创建唯一规范化 Result，并把 Call 设为 `COMPLETED`。`outcome=failed` 不会自动终结所属 Step 或 Run。全部 LLM-owned Call 进入 `COMPLETED` 后，`YieldStepResults` 按 `call_ordinal` 整批处理成功和失败 Result。
 
 Artifact 文件采用应用管理的稳定路径。数据库保存 SHA-256 和字节长度。读取时可以验证文件。
 
@@ -552,15 +641,21 @@ CREATE TABLE context_turn_groups (
   state TEXT NOT NULL CHECK (state IN ('OPEN', 'COMPLETE', 'ABORTED')),
   created_at TEXT NOT NULL,
   completed_at TEXT,
-  revision INTEGER NOT NULL DEFAULT 0
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  )
 ) STRICT;
 
 CREATE TABLE context_items (
   context_item_id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
   turn_group_id TEXT NOT NULL REFERENCES context_turn_groups(turn_group_id) ON DELETE CASCADE,
-  turn_group_ordinal INTEGER NOT NULL,
-  ordinal INTEGER NOT NULL,
+  turn_group_ordinal INTEGER NOT NULL CHECK (
+    turn_group_ordinal BETWEEN 1 AND 9007199254740991
+  ),
+  ordinal INTEGER NOT NULL CHECK (
+    ordinal BETWEEN 1 AND 9007199254740991
+  ),
   kind TEXT NOT NULL CHECK (
     kind IN ('message', 'result', 'artifact', 'compaction')
   ),
@@ -569,7 +664,9 @@ CREATE TABLE context_items (
   artifact_id TEXT REFERENCES artifacts(artifact_id) ON DELETE RESTRICT,
   visible INTEGER NOT NULL DEFAULT 1 CHECK (visible IN (0, 1)),
   created_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
   UNIQUE (session_id, ordinal),
   UNIQUE (turn_group_id, turn_group_ordinal),
   CHECK (kind <> 'compaction' OR visible = 1),
@@ -603,7 +700,9 @@ CREATE TABLE context_overrides (
   source_digest TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
   UNIQUE (turn_group_id, target_kind, target_key)
 ) STRICT;
 
@@ -658,7 +757,7 @@ Compaction Message 的 `structured_json` 至少保存：
 - 触发原因 `manual|automatic|reactive|fork`。
 - 源 Session、Context revision 和高水位。
 - 被总结前缀与 Preserved Segment 的源 ordinal 范围和 TurnGroup ID。
-- 已应用 ContextOverride、Projection、Provider tokenizer 和 Builder Hook 输出摘要。
+- 已应用 ContextOverride、Context Source、Projection 和 tokenizer 摘要。
 - Compaction Provider、模型和配置摘要。
 
 该元数据用于诊断和 CAS。手动 `compact_before(pivot)` 还保存 pivot TurnGroup ID。它不建立独立 Compaction 状态机，也不允许 Context Builder 跳过最近 Compaction 边界。
@@ -690,7 +789,9 @@ CREATE TABLE agent_loaded_capabilities (
     loaded_by IN ('eager', 'capability_search', 'user', 'parent_copy')
   ),
   loaded_at TEXT NOT NULL,
-  revision INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
   PRIMARY KEY (agent_id, capability_id),
   FOREIGN KEY (agent_id, capability_id, definition_digest)
     REFERENCES agent_assigned_capabilities(
@@ -839,7 +940,7 @@ Result normalizer 必须在写稳定路径前，持有 Artifact Coordinator 锁�
 步骤 7 必须使用以下顺序。实现不得依赖 `DELETE FROM tasks` 自动级联：
 
 1. 删除 Task Session 下的 Projection Decision、Side-Effect Ledger、ContextOverride、ContextItem 和 TurnGroup。先删除 ContextItem，才能释放它对 Message、Result 和 Artifact 的 `RESTRICT` 引用。
-2. 删除 Task Step 下的 Tool ordinal 账本和 Call。Call 删除会删除 Result，并级联删除其 Auto Review Attempt。外部 Task ContextItem 已在事务内重新检查，因此不能被该级联静默删除。
+2. 删除 Task Step 下的 Tool ordinal 账本和 Call。Call 删除会删除 Result。外部 Task ContextItem 已在事务内重新检查，因此不能被该级联静默删除。
 3. 删除剩余 Partition、ModelAttempt 和 Step。
 4. 按 `retry_of_run_id` 从叶到根删除 Run。
 5. 删除 Message ingress 账本、PendingMessage 和 Message。
@@ -863,8 +964,10 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 ```
 
-`owner_id=core` 表示核心 migration。插件使用稳定插件 ID。
+v1 只执行 `owner_id=core, version=1` 的 `001-core.sql` 空库基线。其他 `owner_id` 不属于当前合同。v1 不提供已部署旧数据库的增量升级路径。
 
-Migration 必须按 owner 和 version 的确定顺序执行。任一 migration 失败时，业务启动失败，系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`；Scheduler 和业务 ingress 不得启动。
+`001-core.sql` 的全部 DDL/DML 与对应 `schema_migrations` 行必须在同一个 SQLite 事务中提交。任一步失败时，事务必须回滚到 migration 开始前的 schema 和数据状态。下次启动必须可以重试 version 1。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+
+DDL 中的 format 1 只用于无损读取兼容。当前 Runtime 没有导入或升级 format 1 的入口。Route 遇到 format 1 的可空字段时必须返回 `null`，不能把缺失摘要显示为已验证值。Format 2 Cache Plan 只写显式 Segment stability、Prefix Barrier 和 `prefix_reachable`。Cache Planner 不得读取旧 `volatile` 或 Dynamic Tail 字段作为 stability 输入。
 
 核心 API 只允许通过 `PurgeArchivedTask` 执行物理删除。其他 Task、Agent、Message、Result 或 Artifact 删除请求必须拒绝。现有 `RESTRICT` 关系用于阻止删除仍被引用的对象。

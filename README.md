@@ -28,8 +28,8 @@ pnpm run dev
 - ContextOverride 先改变后续模型视图，四层临时投影再缩减输入；两者都不改写原事实。Compaction 保留近期完整 TurnGroup，最近一次 Compaction 之前的范围在原 Session 中锁定。
 - Capability 使用 Assigned、Loaded 和 Attempt Schema Manifest 三层集合；Manifest 同时容纳 Callable Schema 和 Skill instruction 等 model surface。轻量 Catalog 与 `capability_search` 支持按需加载。
 - 每次 Provider 请求使用独立 ModelAttempt。没有前序 ordinal 缺口时，当前 Attempt 的完整 Tool block 会立即创建 Call。Scheduler 按资源冲突构造有序并行分区。
-- Provider 使用 AI SDK 包接入。模型用 `provider/model` 消歧。Compactor 和 Auto Review 使用普通 Model Gateway。
-- `auto_approve` 先进入 Auto Review。只有明确批准的 Call 才进入执行队列。
+- Provider 使用 AI SDK 包接入。模型用 `provider/model` 消歧。Compactor 使用普通 Model Gateway。
+- Auto Review 属于 Policy。`auto_approve` 只保存 Call 是否通过，不保存模型调用记录。只有明确批准的 Call 才进入执行队列。
 - Prompt 使用稳定分段和 metadata-only Prefix Manifest。Provider Cache 只优化命中，不限制 Context 编辑或改变业务状态。
 - 每个 Capability 只保存一个 Policy 值。Policy 热加载不重新检查已经完成判定的 Call。
 - 每个 Call 只保存一个规范化 Result。Context 可以引用 Result 和 Artifact。
@@ -43,7 +43,7 @@ flowchart LR
     CLIENT["Web UI / CLI / Extension"] --> ACCESS["Access Server"]
     ACCESS --> TASK["Task / Agent Runtime"]
     TASK --> CONTEXT["Context Engine"]
-    CONTEXT --> CACHE["Provider Cache Adapter"]
+    CONTEXT --> CACHE["Cache Planner"]
     CACHE --> MODEL["ModelAttempt / Model Gateway"]
     MODEL --> STREAM["Tool block parser"]
     STREAM --> POLICY["Policy Engine"]
@@ -78,7 +78,7 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | Task、多 Root Agent 和 Subagent | 多机调度和分布式事务 |
 | 可编辑 Context、Override、分级投影、Compaction 和 Fork | 旧 Prompt 的逐字重建保证 |
 | Skill、LSP、Tool、Function、MCP、Command 和按需加载 | 配置变化后自动刷新既有 Agent 的 Assignment |
-| 可替换 Harness 行为的插件 | 插件或 Worker 的 OS 权限隔离 |
+| 版本化 Kernel Port 和核心 Adapter | Plugin Runtime、Plugin SDK、`Context Build Hook` 和 Worker OS 权限隔离 |
 | 有序并行 Call 和资源冲突检测 | 中断 Call 的自动重试 |
 | 单一规范化 Result、Artifact、有界 Runtime Snapshot 和分页历史 | 可回放的完整事件历史 |
 
@@ -91,12 +91,12 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | 首发平台 | Windows 11 x64 和 Linux x64 |
 | HTTP | Fastify、TypeBox、Ajv |
 | 状态存储 | SQLite WAL、单连接 Store Actor |
-| Provider | AI SDK Provider 包、`provider/model` 和 Model Role |
+| Provider | AI SDK Provider 包、`provider/model` 和统一 Runtime Role |
 | Tokenizer | 只保留外部 `TokenizerPort`；v1 不启动实现 |
 | Worker | 普通 OS 子进程、超时、取消和输出限制 |
-| 插件 | 启动时加载，可提供或替换 Harness Port |
+| 扩展 | v1 只包含核心 Adapter；插件是 v2+ 候选能力 |
 | 模型输入 | ModelAttempt、稳定 Prompt 分段、可选 Provider Cache 提示 |
-| 通知 | RuntimeEvent、`state_revision`、SSE 握手和结构化日志 |
+| 通知 | RuntimeEvent、`state_revision`、SSE 握手和有界进程内 AgentOps 诊断；外部日志接收器待定 |
 
 具体库是 v1 默认实现。替代实现必须遵守公开 Port 和 Level 2 不变量。
 
@@ -109,6 +109,7 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | 查看 TypeScript、HTTP、数据库、事务和测试设计 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
 | 查看完整核心 HTTP Route 合同 | [02A HTTP Route Schema](./docs/architecture/harness-level3/02a-http-route-schemas.md) |
 | 按实现领域读取 Level 3 | [Level 3 分册目录](./docs/architecture/harness-level3/) |
+| 判断当前规范、日期快照和历史资料的优先级 | [文档生命周期](./docs/DOCUMENT-LIFECYCLE.md) |
 | 查询统一术语 | [CONTEXT.md](./CONTEXT.md) |
 | 查看编码 Agent 规则 | [AGENTS.md](./AGENTS.md) |
 | 查看 Claude Code 入口 | [CLAUDE.md](./CLAUDE.md) |

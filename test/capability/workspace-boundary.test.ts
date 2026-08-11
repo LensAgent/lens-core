@@ -49,6 +49,41 @@ describe('Workspace capability boundary', () => {
       store.close()
     }
   })
+
+  it('reads Worker timeout and output limits from the current hot settings', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'lens-worker-settings-'))
+    temporary.push(root)
+    const events = new EventBus({ configDigest: 'c', pairDigest: 'p', runtimeContractDigest: 'r' }, {
+      heartbeatIntervalMs: 15000, maxBufferedEvents: 100, maxBufferedBytes: 65536
+    })
+    const store = new LensStore(openDatabase(resolve('.'), join(root, 'lens.db')), events)
+    const registry = new CapabilityRegistry()
+    let settings = { timeoutMs: 5000, outputLimitBytes: 16 }
+    registerCoreCapabilities(registry, {
+      store,
+      workspaceRoot: root,
+      workerSettings: () => settings
+    })
+    const command = registry.resolve('command_run')
+    try {
+      const first = await command.adapter.execute(adapterInput(command.definition, root, {
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("x".repeat(100))']
+      }), new AbortController().signal)
+      settings = { timeoutMs: 5000, outputLimitBytes: 32 }
+      const second = await command.adapter.execute(adapterInput(command.definition, root, {
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write("x".repeat(100))']
+      }), new AbortController().signal)
+
+      expect(Buffer.byteLength(first.text ?? '')).toBe(16)
+      expect(Buffer.byteLength(second.text ?? '')).toBe(32)
+      expect(first.structured).toMatchObject({ stdout_truncated: true })
+      expect(second.structured).toMatchObject({ stdout_truncated: true })
+    } finally {
+      store.close()
+    }
+  })
 })
 
 function adapterInput(

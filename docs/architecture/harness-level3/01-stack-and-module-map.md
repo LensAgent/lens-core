@@ -2,11 +2,11 @@
 
 # 01 技术栈与模块
 
-本册定义运行时、模块、Port、插件、配置和启动顺序。
+本册定义运行时、模块、Port、Adapter、配置和启动顺序。
 
 ## 1. 技术基线
 
-| 领域 | v1 基线 |
+| 领域 | 架构基线 |
 |---|---|
 | 语言 | TypeScript、ESM、`strict` |
 | 运行时 | Node.js 优先，Bun 兼容 |
@@ -14,7 +14,7 @@
 | HTTP | Fastify |
 | Schema | TypeBox 和 Ajv |
 | 数据库 | SQLite WAL、单连接 Store Actor |
-| 模型 | AI SDK Provider Adapter；`provider/model` 引用 |
+| 模型 | AI SDK Provider Adapter；`provider/model` 引用；版本化 Model Harness Profile |
 | Worker | 普通 OS 子进程 |
 | 日志 | 结构化日志，接收器暂定 |
 
@@ -26,11 +26,11 @@
 
 - 导入 `bun:*`。
 - 读取 `process.versions.bun` 后改变业务行为。
-- 为 SQLite、Policy、Context、分区或插件建立运行时专用分支。
+- 为 SQLite、Policy、Context 或分区建立运行时专用分支。
 
 入口可以处理运行时和平台专用的信号、打包和启动参数。Port Adapter 可以处理 API 差异，但必须通过同一合同测试。
 
-Node.js 是默认开发、CI 和发布入口。Bun 兼容测试验证相同的 HTTP、数据库、插件和 Worker 合同。
+Node.js 是默认开发、CI 和发布入口。Bun 兼容测试验证相同的 HTTP、数据库和 Worker 合同。
 
 ## 3. TypeScript 规则
 
@@ -50,21 +50,59 @@ Node.js 是默认开发、CI 和发布入口。Bun 兼容测试验证相同的 H
 
 合同类型使用只读字段。模块不得通过共享可变对象传递业务状态。
 
-## 4. 模块 Port
+### 3.1 Kernel、Port、Adapter 与 Strategy
+
+Kernel 负责 Canonical State、状态机、事务、调度、Policy、Recovery 和一致性。Kernel 只依赖 `packages/contracts` 与 Port interface。它不得导入 AI SDK、MCP SDK、LSP SDK、Fastify 内部对象或具体 Worker 实现。
+
+Port 是 Kernel 使用的版本化合同。`PORT_CONTRACT_VERSIONS` 必须声明每个 Adapter Port 的版本。Adapter 必须在 `AdapterManifest.portVersions` 中声明它实现的版本。跨进程 wire Schema 必须声明协议版本。Port 合同必须固定输入、输出、错误、取消、超时、Effect scope、并发安全、平台兼容、retry 资格和 `outcomeUnknown` 语义。Port 不得返回数据库句柄、SDK 对象或内部可变状态。
+
+Adapter 实现一个或多个 Port。每个 Adapter 必须提供 `AdapterManifest`：
+
+```ts
+export type ModelReference = `${string}/${string}`
+
+export interface AdapterManifest {
+  readonly id: string
+  readonly version: string
+  readonly portVersions: Readonly<Record<string, string>>
+  readonly capabilities: readonly string[]
+  readonly modelReferences: readonly ModelReference[]
+  readonly platforms: readonly ('windows-x64' | 'linux-x64')[]
+  readonly runtimes: readonly ('node' | 'bun')[]
+  readonly effectScopes: readonly ('read_only' | 'workspace_write' | 'external' | 'full')[]
+  readonly concurrencyContractVersion: string
+  readonly errorContractVersion: string
+  readonly cancellationContractVersion: string
+  readonly timeoutContractVersion: string
+  readonly recoveryContractVersion: string
+  readonly configSchemaDigest: string
+  readonly conformanceTestVersion: string
+}
+```
+
+v1 使用 `assertAdapterManifestCompatible` 在 Capability 注册、Provider 解析和启动装配时执行 fail-closed 校验。校验覆盖 Adapter ID、已知 Port 版本、Capability 或 Model Reference、当前 `windows-x64|linux-x64` 平台、入口声明的 `node|bun` 运行时、Effect scope 和六类合同版本。`runtime_contract_digest` 纳入排序后的完整 manifest 集合摘要。缺失、重复或不兼容的 manifest 返回 `ADAPTER_INCOMPATIBLE`，不得继续加载该 Adapter。
+
+Adapter 可以执行 I/O，但只能返回 Port 定义的结构化结果。Adapter 不得创建 Call、修改 Run、直接写 SQLite、绕过 Policy 或修改 Kernel 已固定的 Processed Context、Tool order 和 Frozen Provider Request。
+
+Strategy 是 Kernel 内部的可替换算法接口，不是 Port 或 Adapter 替换点。Strategy 不拥有 Canonical State。Context Strategy 必须是同步、本地、确定性的纯函数。Runtime 必须在调用前物化 Result、Artifact 和其他对象。需要模型、网络、Worker 或其他 I/O 的能力必须使用独立 Port 和显式 Runtime operation。
+
+## 4. 模块边界
+
+下表定义逻辑模块边界。它不声称每一行都对应一个同名 TypeScript interface。`packages/contracts/src/ports.ts` 保存跨模块共享的 TypeScript Port。其余边界由只读输入、命令方法、`AdapterManifest` 和对应测试共同约束。
 
 | Port | 主要方法 |
 |---|---|
 | `AccessPort` | `identifyClient`、`authorizeRequest` |
 | `ConfigPort` | `getCurrent`、`subscribe`、`validate` |
-| `PluginPort` | `discover`、`load`、`activate` |
 | `TaskPort` | `createTask`、`createAgent`、`forkAgent` |
 | `AgentPort` | `enqueue`、`startRun`、`cancelRun` |
 | `ContextPort` | `build`、`edit`、`setOverride`、`reorder`、`resetProjection`、`compactBefore`、`fork` |
-| `ModelPort` | `prepareAttempt`、`stream`、`abort`；支持 `agent|compaction|auto_review` |
-| `TokenizerPort` | `count`；v1 只提供接口和 unavailable 实现 |
-| `ProviderCachePort` | `annotateEligibleSegments`、`readCacheUsage` |
+| `ModelPort` | `prepareAttempt`、`stream`、`abort`；支持 `agent|compaction` |
+| `TokenizerPort` | `count`；当前架构只提供接口和 unavailable 实现 |
+| `CachePlannerPort` | `plan`；只输出 metadata |
+| `ProviderCachePort` | `readCacheUsage`；不修改 Request |
 | `CapabilityPort` | `resolve`、`buildCatalog`、`loadForAgent`、`buildAttemptManifest`、`refreshAgent` |
-| `PolicyPort` | `decide` |
+| `PolicyPort` | `decide`、`autoReview`、`cancelAutoReview`；Review 不创建 ModelAttempt |
 | `ConcurrencyPort` | `analyze`、`isConcurrencySafe` |
 | `ExecutionPort` | `execute`、`cancel` |
 | `ResultPort` | `normalize`、`storeArtifact` |
@@ -72,7 +110,7 @@ Node.js 是默认开发、CI 和发布入口。Bun 兼容测试验证相同的 H
 | `EventPort` | `publish`、`subscribe` |
 | `LogPort` | `write` |
 
-Port 返回数据，不返回数据库句柄、Fastify 对象或运行时 SDK 对象。
+Port 返回只读数据，不返回数据库句柄、Fastify 对象或运行时 SDK 对象。Store Fake 只用于 Contract Test。它不授权替换 SQLite authoritative backend。
 
 ## 5. 依赖方向
 
@@ -80,19 +118,23 @@ Port 返回数据，不返回数据库句柄、Fastify 对象或运行时 SDK �
 - Access 只依赖合同和业务入口 Port。
 - Agent Runtime 可以依赖 Context、Model、Capability、Policy 和 Store Port。
 - Context 不得启动 Worker。
-- Context 只能通过 `TokenizerPort` 请求 token 计数。v1 核心不得启动外部 tokenizer。
-- Provider Cache Adapter 不得修改 Context Builder 生成的正文或 Schema。
+- Context 只能通过 `TokenizerPort` 请求 token 计数。当前架构不得启动外部 tokenizer。
+- Model Harness Profile 只能通过受约束 Schema 定义稳定模型指令和 Provider-neutral 协议假设。它不得携带 Policy、Capability 权限、Provider 路由或执行权限。
+- Cache Planner 可以在进程内读取已经固定的 Provider-visible 段、Provider 缓存能力和历史 Prefix Manifest/cache usage。它只能输出 metadata，不能修改段正文或 Schema。
+- Provider Cache Adapter 是读取可靠 usage 的兼容边界。当前架构不应用 wire hints。它不得修改 Context Builder 生成的正文或 Schema。
+- Provider Adapter 只负责 wire 映射。它不得把 Adapter 可用当作模型与 Model Harness Profile 行为兼容。
 - Policy 不得修改 Call。
 - Scheduler 不得直接执行 Adapter。
 - Execution 不得访问 SQLite。
-- Store 不得调用模型、Worker、插件 Hook 或文件解析器。
+- Store 不得调用模型、Worker 或文件解析器。
 - Observability 不得驱动业务状态。
+- Store Port 隔离 Kernel 与 SQLite 实现细节，但不授权替换事实来源。PostgreSQL、远程 Store 或其他 authoritative backend 必须先修改 Level 2 的一致性、事务和 Recovery 合同。
 
-插件只能通过 Plugin SDK 和公开 Port 连接 Harness。插件不得导入 Server 私有路径。
+v1 不加载仓库外运行时代码。所有 Adapter 和 Capability 必须由核心装配代码显式注册。
 
 ## 6. Config Runtime
 
-v1 使用两个本地文件：
+当前架构使用两个本地文件：
 
 - `config/lens.jsonc`：Harness 配置。
 - `config/pair.json`：客户端白名单。
@@ -135,7 +177,7 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 以下字段可以热加载：
 
 - Policy 预设。
-- Provider、fallback、Model Role 和 `model_reasoning_effort` 默认值。
+- Provider 和完整 Role 模板。
 - Worker 超时和输出限制。
 - 每 Step 和实例全局并发上限。
 - Tool Result Budget、`snip`、`microcompact` 和 Context Collapse 的预算。
@@ -143,6 +185,7 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - Capability Catalog View 和 Capability 搜索结果预算。
 - Preserved Segment token/byte 软预算、Compaction 模型和 Compaction 配置。
 - Auto Review goal byte 预算。
+- Executive Runtime 的显式 `executive.verification` 合同。
 - 新 Agent 的 Capability 自动分配规则。
 - 日志级别和暂定事件选项。
 - Task 归档保留期、受控清理模式和 Runtime Snapshot 上限。
@@ -153,12 +196,11 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - TLS 开关、证书和私钥。
 - SQLite 路径。
 - Artifact 目录。
-- 插件目录和插件代码。
-- 核心或插件 migration。
+- 核心 migration。
 
 Config Runtime 必须报告 `applied_hot` 和 `pending_restart`。它不得假装已应用需要重启的字段。
 
-Context Projection、Prompt 分段和 Compaction 在取得 Context preparation lock 后固定一次配置快照。热加载只影响之后开始的 Context preparation。已创建 ModelAttempt 的预算、Schema Manifest、Prefix Manifest 和缓存提示不得变化。Automatic Compaction 的阈值固定为上下文窗口的 90%，不是热加载字段。
+Agent Runtime 在创建 Agent Frozen Sampling Round 时固定 Context source、Pending 输入、Manifest、配置和 Routing/Fallback Plan。Profile、Projection、Budget、Strategy 和 Request 属于每个 target-specific Prepared Model Attempt。手动、Automatic、Reactive 和 Compact Fork Compaction 在创建初始 Frozen Compaction Operation Source 前固定 operation purpose、Context revision/high-water、Context Source/Projection/Prefix digest、Preserved Segment selection、有效 `roles.compactor`、配置与 Routing/Fallback Plan。热加载只影响之后创建的 Agent Round 或 Compaction operation source。既有 Prepared Model Attempt 不得改读新配置。Policy Runtime 在派发 Auto Review 前固定进程内输入和有效配置。该快照不写入 Store。
 
 ### 6.2 Context 预算默认值
 
@@ -195,24 +237,81 @@ Context Projection、Prompt 分段和 Compaction 在取得 Context preparation l
     "summaryMaxTokens": 8000
   },
   "autoReview": {
+    "timeoutMs": 30000,
     "goalMaxBytes": 32768
+  },
+  "executive": {
+    "verification": []
   },
   "providerPromptCache": {
     "enabled": true,
-    "minimumEligiblePrefixTokens": 1024
+    "minimumEligiblePrefixTokens": 1024,
+    "maximumBreakpoints": 4
   }
 }
 ```
 
-token 配置值是固定 token 数，不按模型窗口缩放，也不使用模型档案。`preservedSegmentBytes` 是 UTF-8 byte 数，默认值为 131072。`autoReview.goalMaxBytes` 也是 UTF-8 byte 数，默认值为 32768。所有预算值必须是正整数。`retainedTokens` 和两个 `projectedTokens` 不得大于对应 `triggerTokens`。Catalog 或搜索结果超过软预算时保留完整 Entry 边界、明确省略计数和继续搜索提示，不截断单个 Entry。`outputReserveTokens + safetyMarginTokens` 不小于模型窗口时，本次 Context Build 返回 `MODEL_CONTEXT_LIMIT`，不得静默缩小用户配置。无效覆盖使整个新配置失效。
+token 配置值是固定 token 数，不按模型窗口缩放，也不使用模型档案。当前 `TokenizerPort` 固定返回 `unavailable`。因此 Capability Catalog View 和 `capability_search` 把 `configured_tokens * 4` 作为确定性的 UTF-8 byte 软上限，并返回 `budget_verified=false`。该 byte 上限不是 token 估算。两条路径都必须保留完整 Entry 边界、明确省略计数和继续搜索提示，不得截断单个 Entry。`preservedSegmentBytes` 是 UTF-8 byte 数，默认值为 131072。`autoReview.goalMaxBytes` 是 UTF-8 byte 数，默认值为 32768。`autoReview.timeoutMs` 默认值为 30000。该超时覆盖一次 Auto Review 判定的全部 retry 和 fallback。预算值和超时必须是正整数。`maximumBreakpoints` 可以为 0，用于禁用 breakpoint 计划。`retainedTokens` 和两个 `projectedTokens` 不得大于对应 `triggerTokens`。`outputReserveTokens + safetyMarginTokens` 不小于模型窗口时，本次 Context Build 返回 `MODEL_CONTEXT_LIMIT`，不得静默缩小用户配置。无效覆盖使整个新配置失效。
+
+`executive.verification` 是 v1 唯一的 Verification Contract 配置来源。每项包含唯一 `id` 和非空 `description`，最多 128 项。Runtime 为每项生成 `config:executive.verification:<id>` 来源 ID、固定 source version 和内容 digest。普通用户 Message 只形成 UserIntent；v1 不从自由文本、Result、Artifact 或模型输出猜测 Verification。该配置可以热加载，但只影响之后创建的 Prepared Model Attempt 诊断。
 
 Context Budget Plan 使用 Provider 声明的窗口、对应 tokenizer 和这两个预留值计算最终输入硬上限。Provider 缺少可靠窗口或 tokenizer 时，Plan 必须标记预算不精确；系统可以继续发送未被确认超限的请求，但不得宣称已完成硬上限证明。Automatic Compaction 仍只使用 Level 2 规定的可靠 usage 90% admission。
 
-`providerPromptCache.enabled=false` 时，Provider Cache Adapter 原样透传输入。`minimumEligiblePrefixTokens` 只控制是否增加缓存提示，不得改变段正文、段顺序或 ModelAttempt 的业务语义。
+`providerPromptCache.enabled=false` 时，Cache Planner 生成 `status=disabled` 的 metadata。`minimumEligiblePrefixTokens` 和 `maximumBreakpoints` 只控制 breakpoint 计划，不得改变段正文、段顺序或 ModelAttempt 的业务语义。当前架构不把计划映射到 Provider wire，并在 Agent Attempt 中固定记录 `hints_applied=false`。
 
-省略 `modelRoles.compactor` 时，手动、Automatic 和 Reactive Compaction 使用 `modelRoles.default`。Compact Fork 优先使用请求中的 Child Model Reference。请求未指定 Child Model Reference 时，它使用 Parent 当前模型。
+Cache Planner 必须使用版本化 JCS 规则读取固定 Provider-visible 段和显式 `stable|dynamic|unknown` 声明，并生成 metadata-only Prompt Prefix Manifest。计划结果至少包含 `status=unsupported|disabled|indeterminate|ineligible|planned`、`fingerprintVersion`、`providerVisibleFingerprint`、breakpoint ordinals、Segment stability、Prefix Barrier、`prefixReachable`、首个 Prefix divergence 和诊断。Planner 不得扫描正文猜测稳定性，也不得把无可靠 usage 记为命中或节省。Planner 失败时，Runtime 生成 `status=indeterminate`、`cache_planner_failed`、当前 fingerprint version、原段 fingerprint 和空 Manifest，原样发送未加 cache hint 的 Frozen Provider Request。
 
-### 6.3 Provider 与 Model Role
+手动、Automatic、Reactive 和 Compact Fork Compaction 都使用 Frozen Compaction Operation Source 中固定的 `roles.compactor`。Child Model Reference 和 reasoning effort 只控制新 Child Agent，不控制 Compact Fork 的 Compactor。
+
+### 6.3 Provider 与 Runtime Role
+
+Model Harness Profile 使用受约束只读结构：
+
+Profile 组合 System Prompt Policy、Context 段顺序、Reasoning Codec、Tool Dialect、Model Effort Policy、Context Policy、Cache Policy 和 Model-visible Semantic Policy。以下结构固定这些概念的 Provider-neutral 表达。Provider Adapter 只负责 wire 映射。
+
+```ts
+export interface ModelHarnessProfile {
+  readonly id: string
+  readonly version: number
+  readonly systemPrompt: {
+    readonly sourceVersion: string
+    readonly content: string
+    readonly container: 'system'
+  }
+  readonly context: {
+    readonly segmentOrder: readonly string[]
+    readonly preserveProviderVisibleOrder: true
+    readonly allowExternalTransforms: false
+  }
+  readonly semantics: {
+    readonly reasoningStateRoundTrip: 'required' | 'optional' | 'forbidden'
+    readonly thinkingContinuation: 'required' | 'optional' | 'forbidden'
+    readonly toolResultOrder: 'call_ordinal'
+    readonly structuredOutput: 'supported' | 'unsupported'
+    readonly toolDescriptionStyle: string
+    readonly recoveryConstraints: {
+      readonly partialResponseResume: 'forbidden'
+      readonly preserveReasoningState: boolean
+    }
+  }
+  readonly effort: {
+    readonly allowed: readonly string[]
+    readonly default: string
+  }
+  readonly cache: {
+    readonly enabledByDefault: boolean
+    readonly minimumEligiblePrefixTokens: number
+    readonly maximumBreakpoints: number
+    readonly segmentStability: Readonly<Record<string, 'stable' | 'dynamic' | 'unknown'>>
+  }
+}
+```
+
+核心提供版本化 `generic` Profile。Profile resolver 读取目标 Provider 模型的显式 `harnessProfile` 引用；没有引用时使用 `generic`。返回值必须深复制并冻结。Profile 及其 digest 进入 Frozen Provider Request 和 ModelAttempt preparation metadata。Profile 不允许增加 Secret、Policy、Capability Assignment、Effect Scope、执行权限或 retry/fallback 规则。Agent retry/fallback 由 Provider Routing 与 Frozen Sampling Round 控制；Compaction retry/fallback 由 Provider Routing 与 Frozen Compaction Operation Source 控制。
+
+Profile 的 Model-visible Semantic Policy 可以定义 reasoning state round-trip、Tool Result 顺序、thinking continuation、Prompt 结构、Tool description style、effort 约束和恢复限制。它只能说明必须保留的语义。它不得固定 `reasoning_content`、`cache_control` 或 Provider block 等 wire 字段名，也不得决定 retry 次数或 fallback 顺序。
+
+Kernel 使用进程内 Agent IR 连接 Canonical State、Context Compiler 和 Model Compiler。IR 单元至少支持 UserIntent、TaskConstraint、Decision、Observation、ArtifactReference、ToolInvocation、ToolReceipt、Mutation、Verification、Checkpoint、Failure、AgentSpawn、AgentMessage 和 AgentResult。每个单元携带来源 ID/version/digest。不同 Profile 可以把同一 IR 编译为不同 Provider-neutral Request。Agent IR 不持久化为第二套事实模型。
 
 核心使用 AI SDK Provider 包。首发包包括：
 
@@ -220,12 +319,79 @@ Context Budget Plan 使用 Provider 声明的窗口、对应 tokenizer 和这两
 - `@ai-sdk/openai`
 - `@ai-sdk/anthropic`
 
-插件可以注册其他 Provider Adapter。每个 Adapter 必须声明 package、factory、配置 Schema、缓存提示能力、usage 可靠性和错误映射。核心不得假定第三方包使用相同 factory export。
+每个核心 Provider Adapter 必须声明 package、factory、配置 Schema、Provider-neutral 容器与 sampling 参数的 wire 映射、Tool/stream 能力、缓存提示能力、usage 可靠性和错误映射。核心不得假定不同 AI SDK 包使用相同 factory export。
+
+Adapter 声明只证明 wire 兼容。Profile resolver 为同一 Model Reference 独立选择模型行为合同。核心不得因为 Adapter 可用而跳过 Profile 解析，也不得让 Profile 选择改变 Provider factory 或 Secret。
+
+Runtime 必须把冻结的 `model_reasoning_effort` 传给 Provider Adapter。Adapter 再映射到 AI SDK `providerOptions`：OpenAI 使用 `openai.reasoningEffort`，Anthropic 使用 `anthropic.effort`，OpenAI-compatible 使用 Provider ID 的 camelCase key 和 `reasoningEffort`。该映射结果属于 Frozen Provider Request 的 sampling settings，并进入 `request_fingerprint`。配置值不能只写入 ModelAttempt metadata。
+
+`providers.<provider>.models[<provider/model>].harnessProfile` 可以省略。省略时使用核心内置、版本化的 `generic` Profile。显式引用时，目标必须存在于 `modelHarnessProfiles`，否则整个配置无效。Model map key 必须是完整 Model Reference，且其 Provider ID 必须与外层 Provider key 相同。
+
+所有运行角色使用同一个完整 Role Schema：
+
+```ts
+export interface RuntimeRoleDefinition {
+  readonly model: ModelReference
+  readonly modelReasoningEffort: string
+  readonly policyPreset: string | null
+  readonly capabilities: readonly string[]
+  readonly contextStrategy: string | null
+  readonly providerRouting: {
+    readonly retryMaxAttempts: number
+    readonly fallback: readonly ModelReference[]
+  }
+}
+```
+
+`roles.agent`、`roles.subagent`、`roles.compactor` 和 `roles.auto-review` 都必须存在并使用该结构。Agent 和 Subagent 可以使用全部字段。它们的 `policyPreset` 必须引用现有预设。Agent、Subagent 和 Compactor 在 v1 必须使用 `contextStrategy=default`。Compactor 必须使用 `policyPreset=null` 和 `capabilities=[]`。Auto Review 必须使用 `policyPreset=null`、`capabilities=[]` 和 `contextStrategy=null`。这些空值表达字段不适用。它们不得授予 Capability、Policy 或执行权限。每个 Role 的 reasoning effort 必须同时被主模型和所有 fallback 模型的有效 Profile 允许。
 
 配置使用以下结构。该结构参考 OpenCode 的 Provider 分组方式，但字段和语义由 Lens 定义。
 
 ```json
 {
+  "modelHarnessProfiles": {
+    "coding": {
+      "version": 1,
+      "systemPrompt": {
+        "sourceVersion": "coding-system-v1",
+        "content": "You are an agent running in the Lens Harness. Use only the capabilities exposed in this request.",
+        "container": "system"
+      },
+      "context": {
+        "segmentOrder": ["system", "project", "catalog", "tools", "context", "input"],
+        "preserveProviderVisibleOrder": true,
+        "allowExternalTransforms": false
+      },
+      "semantics": {
+        "reasoningStateRoundTrip": "optional",
+        "thinkingContinuation": "optional",
+        "toolResultOrder": "call_ordinal",
+        "structuredOutput": "supported",
+        "toolDescriptionStyle": "concise",
+        "recoveryConstraints": {
+          "partialResponseResume": "forbidden",
+          "preserveReasoningState": false
+        }
+      },
+      "effort": {
+        "allowed": ["low", "medium", "high"],
+        "default": "medium"
+      },
+      "cache": {
+        "enabledByDefault": true,
+        "minimumEligiblePrefixTokens": 1024,
+        "maximumBreakpoints": 4,
+        "segmentStability": {
+          "system": "stable",
+          "project": "stable",
+          "catalog": "dynamic",
+          "tools": "dynamic",
+          "context": "dynamic",
+          "input": "dynamic"
+        }
+      }
+    }
+  },
   "providers": {
     "openai": {
       "adapter": "@ai-sdk/openai",
@@ -233,9 +399,9 @@ Context Budget Plan 使用 Provider 声明的窗口、对应 tokenizer 和这两
         "apiKey": { "env": "OPENAI_API_KEY" }
       },
       "models": {
-        "gpt-5": {
-          "providerModelId": "gpt-5",
-          "contextWindowTokens": 400000
+        "openai/gpt-5": {
+          "contextWindowTokens": 400000,
+          "harnessProfile": "coding"
         }
       }
     },
@@ -246,18 +412,55 @@ Context Budget Plan 使用 Provider 声明的窗口、对应 tokenizer 和这两
         "apiKey": { "env": "LOCAL_MODEL_API_KEY", "optional": true }
       },
       "models": {
-        "gpt-5": { "providerModelId": "gpt-5" }
+        "local/gpt-5": { "harnessProfile": "coding" }
       }
     }
   },
-  "modelRoles": {
-    "default": "openai/gpt-5",
-    "compactor": "openai/gpt-5",
-    "auto-review": "openai/gpt-5"
-  },
-  "providerRouting": {
-    "retry": { "maxAttempts": 2 },
-    "fallback": ["local/gpt-5"]
+  "roles": {
+    "agent": {
+      "model": "openai/gpt-5",
+      "modelReasoningEffort": "medium",
+      "policyPreset": "Read",
+      "capabilities": [],
+      "contextStrategy": "default",
+      "providerRouting": {
+        "retryMaxAttempts": 2,
+        "fallback": ["local/gpt-5"]
+      }
+    },
+    "subagent": {
+      "model": "openai/gpt-5",
+      "modelReasoningEffort": "medium",
+      "policyPreset": "Read",
+      "capabilities": [],
+      "contextStrategy": "default",
+      "providerRouting": {
+        "retryMaxAttempts": 2,
+        "fallback": ["local/gpt-5"]
+      }
+    },
+    "compactor": {
+      "model": "openai/gpt-5",
+      "modelReasoningEffort": "medium",
+      "policyPreset": null,
+      "capabilities": [],
+      "contextStrategy": "default",
+      "providerRouting": {
+        "retryMaxAttempts": 2,
+        "fallback": ["local/gpt-5"]
+      }
+    },
+    "auto-review": {
+      "model": "openai/gpt-5",
+      "modelReasoningEffort": "medium",
+      "policyPreset": null,
+      "capabilities": [],
+      "contextStrategy": null,
+      "providerRouting": {
+        "retryMaxAttempts": 2,
+        "fallback": ["local/gpt-5"]
+      }
+    }
   },
   "tokenizer": {
     "mode": "unavailable"
@@ -265,13 +468,25 @@ Context Budget Plan 使用 Provider 声明的窗口、对应 tokenizer 和这两
 }
 ```
 
-Provider ID 长度为 1 至 128，必须匹配 `[a-z0-9][a-z0-9._-]*`，并且不得包含 `/`。Model Reference 总长度不超过 512，使用第一个 `/` 分隔 Provider ID 和 Provider 内模型 ID。Provider 内模型 ID 非空，不得包含 ASCII control 或 whitespace，但可以包含 `/`。`openai/gpt-5` 与 `local/gpt-5` 是不同模型。
+每个 Role 的 `providerRouting.fallback` 最多包含 16 个唯一 Model Reference。Agent、Subagent 和 Compactor 按配置顺序逐个 preparation。Runtime 每次只构造一个 sibling Prepared Model Attempt。前一个 Attempt 已按可重试失败终结且不再需要发送后，Runtime 才构造下一个 sibling。该顺序把 CPU 工作限制为 fallback 列表长度，并避免同时保留多个大型 Processed Context。每个 sibling 仍受目标 Context Window、Context Budget Plan、Server request size 和 preparation failure 合同约束。Auto Review 可以在进程内按同一顺序尝试目标，但不得保存尝试记录。
+
+`modelReasoningEffort`、Model Harness Profile 的 `effort.allowed` 和 `effort.default` 长度必须为 1 至 64 个字符。值必须匹配 `[A-Za-z0-9._:-]+`。Role 的值必须同时存在于主模型和全部 fallback 模型的有效 Profile 中。
+
+Provider ID 长度为 1 至 128，必须匹配 `[a-z0-9][a-z0-9._-]*`，并且不得包含 `/`。Model Reference 不得超过 512 个字符或 512 个 UTF-8 byte。它使用第一个 `/` 分隔 Provider ID 和 Provider 内模型 ID。Provider 内模型 ID必须非空。它不得包含 ASCII control 或 whitespace，但可以包含 `/`。`openai/gpt-5` 与 `local/gpt-5` 是不同模型。
+
+配置中的 Model map key、Role `model`、fallback 和 `AdapterManifest.modelReferences` 必须通过与 HTTP `ModelRefSchema` 相同的 `lens-model-ref` 校验。Config Runtime、Model Gateway 和 Policy Runtime 把完整 Model Reference 作为不可拆分的路由键。Provider Adapter 是唯一可以按第一个 `/` 拆分该值的模块。Adapter 把剩余部分作为 Provider wire model ID。该 wire ID 不得写回配置、Store、HTTP、RuntimeEvent、日志、指标或诊断。
 
 `apiKey.env` 只保存环境变量名称。Config Runtime 在调用 Adapter 前读取环境变量。Snapshot、HTTP 响应和日志不得返回 secret 值。Adapter Schema 可以把其他字段标记为 secret。
 
-`modelRoles.default` 必须存在。`compactor` 和 `auto-review` 省略时使用 `default`。三个 Model Role 都通过相同 `ModelPort`、Provider Adapter、retry/fallback 和错误归一化路径执行。Compactor 和 Auto Review 不加载 Capability Schema，也不解析 Tool block。
+Agent、Subagent 和 Compactor 通过相同 `ModelPort`、Provider Adapter、retry/fallback 和错误归一化路径执行。Root Agent 创建时默认读取 `roles.agent`。Root Agent HTTP 请求可以覆盖 model、reasoning effort 和 Policy preset。Subagent 创建时默认读取 `roles.subagent`。`subagent_create` 只允许覆盖 model 和 reasoning effort，不允许调用 Agent 覆盖 Policy 或 Capability 选择。所有模型覆盖必须引用已配置模型，reasoning effort 必须被目标 Profile 允许。Store 必须把最终有效值写入 Agent 和 Assignment。Compactor 不加载 Capability Schema，也不解析 Tool block。
 
-`TokenizerPort` 预留外部程序输入和输出合同。输入包含 Model Reference、Provider-neutral 内容和稳定序列化版本。输出包含 token 数、tokenizer ID 和可靠性。v1 核心固定返回 `unavailable`，且不得启动外部程序。配置中除 `mode=unavailable` 外的值必须返回 `CONFIG_INVALID`。
+`roles.agent.capabilities` 和 `roles.subagent.capabilities` 只能列出 Registry 中 `defaultAssignment=configured` 的 Capability ID。未知 ID、`all_new_agents` ID 或 `none` ID 都使配置无效。Root Agent Assignment 是全部 `all_new_agents` Definition 与 `roles.agent.capabilities` 选择的并集。Subagent Assignment 是全部 `all_new_agents` Definition 与 `roles.subagent.capabilities` 选择的并集，再与 Parent 当前 Assignment 取交集。Subagent Loaded 集合也必须与该结果取交集。Capability 刷新使用同一规则。v1 不提供把 `defaultAssignment=none` Definition 加入 Agent Assignment 的 Route。
+
+Policy Runtime 读取 `roles.auto-review`，并通过 PolicyPort 的模型判定实现调用 Provider Adapter。所有尝试必须复用同一 Auto Review 输入和有效 Role。Policy Runtime 不调用 `PrepareModelAttempt`，不运行 Profile、Context、Cache 或 Tool 流程，也不保存模型调用记录。
+
+Role 选择运行参数。Profile resolver 再对 Role 的 Model Reference 选择 Model Harness Profile。不同 Provider 的同名模型可以匹配不同 Profile rule；同一 Adapter 下的不同模型也可以匹配不同 rule。Auto Review 不运行 Profile resolver。
+
+`TokenizerPort` 预留外部程序输入和输出合同。输入包含 Model Reference、Provider-neutral 内容和稳定序列化版本。输出包含 token 数、tokenizer ID 和可靠性。当前架构固定返回 `unavailable`，且不得启动外部程序。配置中除 `mode=unavailable` 外的值必须返回 `CONFIG_INVALID`。
 
 ### 6.4 历史保留
 
@@ -296,67 +511,65 @@ Provider ID 长度为 1 至 128，必须匹配 `[a-z0-9][a-z0-9._-]*`，并且�
 
 `purgeMode` 为 `manual|after_days`。`after_days` 要求 `purgeArchivedAfterDays` 为正整数。受控清理仍必须通过 Store 引用检查。达到 Runtime Snapshot 上限时，Access 返回 `SNAPSHOT_TOO_LARGE` 和归档建议，不得静默截断。
 
-`historyRetention` 只清理已归档 Task 图。v1 永久保留全局 Direct Call 及其 Result 和 Artifact，以维持幂等重放与审计。实现必须把该行为视为存储增长限制，不能把 Direct Call 误纳入 Task 清理。
+`historyRetention` 只清理已归档 Task 图。当前架构永久保留全局 Direct Call 及其 Result 和 Artifact，以维持幂等重放与审计。实现必须把该行为视为存储增长限制，不能把 Direct Call 误纳入 Task 清理。
 
 `heartbeatIntervalMs` 范围为 1000 至 60000。`maxBufferedEvents` 范围为 16 至 10000。`maxBufferedBytes` 范围为 65536 至 16777216。Event Bus 对每个订阅者分别应用两个缓冲上限。
 
-## 7. Plugin Runtime
+## 7. v1 扩展边界
 
-Harness 插件是受信任扩展。一个插件由清单、ESM 入口和可选资源组成。
+v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 migration 或 `Context Build Hook`。运行时只加载仓库内注册的核心 Adapter、Model Harness Profile、Cache Planner、Capability Definition、并发分析器和 Result normalizer。配置中的未知扩展字段必须使配置无效。
 
-```ts
-export interface LensPluginManifest {
-  readonly id: string
-  readonly version: string
-  readonly engines: {
-    readonly node: string
-    readonly bun?: string
-  }
-  readonly entry: string
-  readonly capabilities?: readonly CapabilityContribution[]
-  readonly migrations?: readonly PluginMigrationDescriptor[]
-}
-```
+新增插件能力属于 v2+ 架构变更。维护者必须先定义加载权限、兼容、失败隔离、状态摘要、migration 所有权和 Conformance Test，再修改 Level 2。
 
-插件可以注册：
+既有 Agent 不自动取得新增或变化的 Assigned Capability。用户必须调用 `RefreshAgentCapabilities`。刷新只允许在 Agent 没有非终态 Run 时执行，并使用当时的核心 Registry。`LoadAgentCapabilities` 只能把 Assigned 集合中的 Definition 加入 Loaded 集合，并从下一次 eligible `initial|reactive_compaction` Frozen Sampling Round 生效；`provider_retry|fallback` 继续使用固定 Manifest。加载不要求 Agent 空闲，也不能重建 Assignment。
 
-- Harness Port 实现或装饰器。
-- Fastify Route。
-- UI 扩展清单。
-- 配置 Schema。
-- SQLite migration。
-- Model 和 Execution Adapter。
-- Context Builder Hook。
-- Provider Cache Adapter。
-- Capability Definition。
-- 并发分析器和 Result normalizer。
+### 7.1 Capability Virtualization 与外围协议
 
-插件可以修改整个软件行为。用户负责插件来源和兼容性。Harness 不隔离插件代码。
+Capability Resolver 可以为大型 Capability Definition 提供稳定 Proxy、Catalog 搜索和按需 Schema 加载。Proxy 只能解析到 Agent Assigned Capabilities。加载只影响下一次 eligible Frozen Sampling Round，不能修改当前 Manifest、绕过 Policy 或直接执行 Adapter。
 
-### 7.1 Capability 自动分配
+MCP、LSP、Skill、Browser、Computer、Shell、Git、Filesystem 和 Remote Service 都是 Capability Adapter。ACP、A2A、AG-UI 和 Remote Execution 都是 Protocol 或 Execution Adapter。它们不得成为 Kernel，也不得引入 Workspace Federation、Dashboard 控制平面或第三方 Harness 生命周期统一接口。
 
-插件可以为其 Capability 声明自动分配规则。Plugin Runtime 在创建新 Agent 时合并：
+Worktree 和 Write Lease 必须映射为版本化 Resource Claim。Instance Claim Coordinator 必须在同一临界区完成 Claim admission、并发槽保留和 `QUEUED -> EXECUTING` CAS。Lease 不得建立第二套持久锁或绕过 `outcome_unknown`。
 
-1. 核心默认分配。
-2. 插件自动分配。
-3. 用户配置覆盖。
+v1 使用 `capability_search` 作为稳定 Proxy。它只解析 Agent 的 Assigned Capability。非空 `load` 只能修改 Loaded 集合。`workspace_file_read` 和 `workspace_file_write` 使用规范绝对路径 Resource Claim。任意进程执行使用保守的全局独占 Claim。v1 不持久化独立 Worktree 或 Write Lease 实体。执行期间的进程内 Resource Claim 就是 Write Lease。Runtime 只能在同一 Instance Claim Coordinator 临界区取得和释放该 Lease。
 
-既有 Agent 不自动取得新增或变化的 Assigned Capability。用户必须调用 `RefreshAgentCapabilities`。刷新只允许在 Agent 没有非终态 Run 时执行，并使用当时已加载的 Registry。`LoadAgentCapabilities` 只能把 Assigned 集合中的 Definition 加入 Loaded 集合，并从下一次 eligible `initial|reactive_compaction` ModelAttempt 生效；`provider_retry|fallback` 继续使用固定 Manifest。加载不要求 Agent 空闲，也不能重建 Assignment。
+### 7.2 Executive Runtime 与 AgentOps
 
-### 7.2 Plugin Hook 规则
+Executive Runtime 从用户 Message 构造 User Intent Ledger，并从显式 `executive.verification` 配置构造 Verification Contract。Result、Artifact、ModelAttempt 与 Workspace Receipt 只能构造 Evidence Receipt、Evidence Gain、Zero-Gain Streak、Progress Guard、Working Checkpoint、Checkpoint、Completion Gate、Subagent Barrier 和诊断；它们不得生成或改写 Intent/Verification。所有派生对象携带来源 ID/version/digest，且不得成为 Canonical State 的替代来源。
 
-- Hook 必须声明执行阶段。
-- 事务前 Hook 可以解析和校验，但不能写数据库。
-- Store 事务内不执行 Plugin Hook。
-- 提交后 Hook 失败只写日志和 RuntimeEvent。
-- 插件 migration 必须有稳定的插件 ID 和单调版本。
-- 一个插件不能覆盖另一个插件的 migration 记录。
-- 核心四层 Context Projection 不调用 Plugin Hook。声明兼容核心 Context 合同的 Builder Hook 只能根据声明输入执行本地确定性转换，不得调用模型、网络、Worker 或其他外部服务。它可以在投影前提供临时输入，也可以在最终映射后读取诊断，但不得插入到四层之间或改变固定顺序。不满足该规则的插件必须声明偏离 Level 2 Preview/Projection 不变量。
-- Plugin Compactor 或 Memory 扩展不得建立隐藏 Prompt 输入。持久内容必须物化为 Message、Artifact 或 Capability Definition；临时 Hook 输出必须成为带插件 ID 的命名 Prompt 段，并进入本次 Prefix Manifest 和 Context Build 预览。
+v1 把终态 ModelAttempt 记录为 ModelAttempt Evidence。`INTERRUPTED` ModelAttempt 的 `outcomeUnknown` 为 `true`。v1 把 `effect_scope=workspace_write|full` 的终态 Call 及其 Result 和 Artifact 记录为 Workspace Receipt。Working Checkpoint 汇总当前 Evidence Receipt 的来源和 digest。Progress Guard 比较当前 Frozen Sampling Round 与该 Round 之前最近一次 Executive Snapshot 的 Evidence Set digest。digest 不变时，`evidenceGain=0`，并递增 `zeroGainStreak`。digest 变化时，`evidenceGain=1`，并把 `zeroGainStreak` 重置为 `0`。首次派生的 `evidenceGain` 等于当前 Evidence Receipt 数量。同一 Frozen Sampling Round 的 `provider_retry|fallback` 必须复用固定的 Executive 来源和 Progress Guard，不得重读 live 状态。
+
+v1 Subagent Barrier 读取当前 Agent 的直接 Child Agent 和这些 Child 的非终态 Run。存在 `READY|RUNNING|WAITING` Child Run 时，状态为 `waiting`。否则状态为 `clear`。该 Barrier 只记录来源、digest 和诊断，`blocking=false`。它不得阻止 Parent Agent 完成，也不得创建新的持久状态。
+
+Runtime 必须先只记录 Intent、Evidence 与 Progress Guard 诊断。向模型提供 Intent、Checkpoint 或 Verification 时，内容必须作为显式、可预览的 Context 输入。Completion Gate 只能检查用户已声明的验收条件。任何派生失败都不得静默改写 Task、Run、Step、Call 或 Result。
+
+v1 的 `AgentOpsRecorder` 只实现进程内有界诊断：默认最多保留 1024 条不可变记录，使用单调 sequence、ISO 时间、事件名、递归脱敏 attributes 和记录 digest。当前 Agent Runtime 只记录 preparation 派生诊断。Recorder 不调用 Store、不发布 RuntimeEvent、不驱动业务状态，也没有 stdout、文件、Metric、Trace、Replay 或外部 exporter。后续 Observability Adapter 可以导出这些数据，但必须先固定 07 分册待定的接收器合同；失败不得回滚业务事务。Replay 只能用于诊断和评测，不能用事件重建 Canonical State。
+
+### 7.3 类操作系统职责映射
+
+该映射只用于划分职责，不承诺真正的 OS Sandbox、分布式内核或 Event Sourcing。
+
+| Lens 对象 | 类操作系统职责 |
+|---|---|
+| Task / Run | Job / Process Group |
+| Agent | Process |
+| Step | Scheduling Quantum |
+| Context Compiler | Virtual Memory Manager |
+| Context Object | Addressable Page or Object |
+| Capability / Tool | System Call |
+| Policy | Capability Security |
+| Model Provider | Remote Reasoning Device |
+| Model Harness Profile | Model ABI / Compiler Target |
+| Provider Adapter | Device Driver |
+| Partition Scheduler | CPU / I/O Scheduler |
+| Resource Claim / Write Lease | Lock / Lease |
+| Result / Artifact | I/O Completion / File |
+| Recovery | Crash Recovery |
+| Evidence Receipt | Execution Receipt / Provenance |
 
 ## 8. Worker
 
-Execution Runtime 为进程类 Capability 启动普通子进程。Worker 使用长度前缀 JSON 或等价的结构化协议。
+Execution Runtime 为进程类 Capability 启动普通子进程。Worker 使用 4-byte big-endian 长度前缀 JSON 协议。每个请求和响应必须包含 `protocolVersion` 和 `callId`。
 
 ```ts
 export interface WorkerRequest {
@@ -366,6 +579,8 @@ export interface WorkerRequest {
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
   readonly timeoutMs: number
+  readonly stdoutLimitBytes: number
+  readonly stderrLimitBytes: number
   readonly outputLimitBytes: number
 }
 ```
@@ -380,16 +595,14 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 2. 读取并校验 `config/lens.jsonc`。
 3. 按已校验的 listener 和 TLS 配置绑定 HTTP 或 HTTPS，并进入 health-only 模式。启用 TLS 时不得回退到 HTTP。绑定失败使进程退出。
 4. 读取并校验 `pair.json`。
-5. 发现插件并读取清单。
-6. 加载插件声明和 migration。
-7. 打开 SQLite。
-8. 执行核心和插件 migration。
-9. 构造模块和 Plugin Hook。
-10. 建立 Capability Registry。
-11. 执行 Recovery。
-12. 启动 Scheduler，并把已绑定 listener 原子切换到 full-ingress 模式。
+5. 打开 SQLite。
+6. 执行核心 migration。
+7. 构造核心模块。
+8. 建立 Capability Registry。
+9. 执行 Recovery。
+10. 启动 Scheduler，并把已绑定 listener 原子切换到 full-ingress 模式。
 
-health-only 模式只处理 `/health/live` 和 `/health/ready`。其他请求在 Access、Schema 或 Handler 之前返回当前 readiness 的 `503 ErrorEnvelope`，不得创建 `TrustedIngress`。步骤 4-11 失败时，不启动 Scheduler，也不开放业务 ingress；进程保留 health-only listener，让 `/health/ready` 暴露稳定阻断 code。配置在 listener 绑定前无效、TLS 初始化失败或端口绑定失败时，进程直接退出，此时不能承诺 Health Route 可达。
+health-only 模式只处理 `/health/live` 和 `/health/ready`。其他请求在 Access、Schema 或 Handler 之前返回当前 readiness 的 `503 ErrorEnvelope`，不得创建 `TrustedIngress`。步骤 4-9 失败时，不启动 Scheduler，也不开放业务 ingress；进程保留 health-only listener，让 `/health/ready` 暴露稳定阻断 code。配置在 listener 绑定前无效、TLS 初始化失败或端口绑定失败时，进程直接退出，此时不能承诺 Health Route 可达。
 
 ## 10. 关闭顺序
 
@@ -402,6 +615,6 @@ health-only 模式只处理 `/health/live` 和 `/health/ready`。其他请求在
 7. 关闭 Store。
 8. 关闭日志接收器。
 
-shutdown 开始后，Runtime 禁止 retry、fallback、Reactive Compaction、Auto Review retry、新 Step 和新 Call 派发。宽限期内已经确认完成的操作仍按正常完成路径提交。无法确认结果的执行中 Call 和 Provider 请求保持非终态，并在下次启动时由 Recovery 处理。
+shutdown 开始后，Runtime 禁止 retry、fallback、Reactive Compaction、Auto Review、新 Step 和新 Call 派发。Policy Runtime 必须取消进程内 Auto Review。宽限期内已经确认完成的操作仍按正常完成路径提交。无法确认结果的执行中 Call 和 Model Runtime Provider 请求保持非终态，并在下次启动时由 Recovery 处理。
 
 该顺序是普通 Cancel 规则的 Server shutdown 特例。Server 在发送取消后等待宽限期，并在宽限期后提交可以确认的终态。普通用户 Cancel 仍先提交终态，再发送取消信号。

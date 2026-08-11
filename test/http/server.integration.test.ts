@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { FastifyInstance } from 'fastify'
 import { Type } from '@sinclair/typebox'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createHealthOnlyServer,
   createReadinessState,
@@ -12,15 +12,15 @@ import {
 import { identifyClient } from '../../apps/server/src/modules/access/client-identity.js'
 import { PairStore } from '../../apps/server/src/modules/access/pair-store.js'
 import { AgentRuntime } from '../../apps/server/src/modules/agent/runtime.js'
+import { createCapabilityAdapterManifest } from '../../apps/server/src/modules/adapters/manifests.js'
 import { registerCoreCapabilities } from '../../apps/server/src/modules/capability/core.js'
 import { CapabilityRegistry } from '../../apps/server/src/modules/capability/registry.js'
 import { ConfigRuntime } from '../../apps/server/src/modules/config/runtime.js'
 import { EventBus } from '../../apps/server/src/modules/events/event-bus.js'
 import { DirectCallRuntime } from '../../apps/server/src/modules/execution/direct-call-runtime.js'
+import { StructuredLogRecorder } from '../../apps/server/src/modules/observability/structured-log.js'
 import { openDatabase } from '../../apps/server/src/modules/store/database.js'
 import { LensStore } from '../../apps/server/src/modules/store/store.js'
-import type { AccessContractSummary, PluginSnapshot } from '../../apps/server/src/modules/plugins/runtime.js'
-import type { AccessPort } from '../../packages/contracts/src/index.js'
 
 const temporary: string[] = []
 const browserHeaders = {
@@ -98,32 +98,144 @@ describe('HTTP contracts', () => {
     await fixture.close()
   })
 
-  it('exposes plugin incompatibility and access contract through Health, Snapshot, and the plugins Route', async () => {
-    const fixture = await createFixture(false, {
-      plugins: [{
-        plugin_id: 'plugin-cors',
-        version: '1.0.0',
-        status: 'incompatible',
-        replaced_ports: ['access'],
-        compatibility_deviations: ['The plugin allows cross-origin browser access.'],
-        error_code: null
-      }],
-      accessContract: {
-        provider: 'plugin',
-        plugin_id: 'plugin-cors',
-        mode: 'plugin_allowlist',
-        compatibility_deviations: ['The plugin allows cross-origin browser access.']
-      }
+  it('records HTTP completion, failure, and successful mutation audit events without request bodies', async () => {
+    const fixture = await createFixture()
+    const created = await fixture.app.inject({
+      method: 'POST',
+      url: '/api/v1/tasks',
+      headers: browserHeaders,
+      payload: { title: 'sensitive task title' }
     })
+    const failed = await fixture.app.inject({ method: 'GET', url: '/api/v1/unknown', headers: browserHeaders })
+
+    expect(created.statusCode).toBe(201)
+    expect(failed.statusCode).toBe(404)
+    expect(fixture.logs.records()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        event: 'http.request.completed', method: 'POST', route: '/api/v1/tasks', httpStatus: 201
+      }),
+      expect.objectContaining({
+        event: 'http.mutation.committed', class: 'audit', method: 'POST', route: '/api/v1/tasks'
+      }),
+      expect.objectContaining({
+        event: 'http.request.failed', method: 'GET', httpStatus: 404
+      })
+    ]))
+    expect(JSON.stringify(fixture.logs.records())).not.toContain('sensitive task title')
+    await fixture.close()
+  })
+
+  it('normalizes an unknown Context build failure without replacing an existing LensError', async () => {
+    const fixture = await createFixture()
+    const task = await fixture.store.createTask('Context error')
+    const agent = await fixture.store.createAgent({
+      taskId: String(task.task_id),
+      name: 'Agent',
+      defaults: {
+        model: fixture.config.current.roles.agent.model,
+        modelReasoningEffort: fixture.config.current.roles.agent.modelReasoningEffort,
+        policyPreset: fixture.config.current.roles.agent.policyPreset ?? 'Read'
+      },
+      definitions: fixture.registry.snapshotsForNewAgent()
+    })
+    vi.spyOn(fixture.store, 'contextPreview').mockImplementation(() => {
+      throw new Error('Sensitive internal Context failure.')
+    })
+
+    try {
+      fixture.agentRuntime.previewContextBuild(String(agent.agent_id), 0)
+      throw new Error('Expected Context build failure.')
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'CONTEXT_BUILD_FAILED', httpStatus: 500 })
+      expect(error).not.toMatchObject({ safeMessage: 'Sensitive internal Context failure.' })
+    }
+    await fixture.close()
+  })
+
+  it('enforces wire formats, UTF-8 byte limits, Idempotency-Key precedence, and body limits', async () => {
+    const fixture = await createFixture()
+    const missingKey = await fixture.app.inject({
+      method: 'POST', url: '/api/v1/calls', headers: browserHeaders, payload: {}
+    })
+    expect(missingKey.statusCode).toBe(428)
+    expect(errorCode(missingKey.json())).toBe('DIRECT_REQUEST_KEY_REQUIRED')
+
+    const oversizedUtf8 = await fixture.app.inject({
+      method: 'POST', url: '/api/v1/config/validate', headers: browserHeaders,
+      payload: { content: '😀'.repeat(600_000) }
+    })
+    expect(oversizedUtf8.statusCode).toBe(400)
+    expect(errorCode(oversizedUtf8.json())).toBe('SCHEMA_INVALID')
+
+    const bodyLimit = await fixture.app.inject({
+      method: 'POST', url: '/api/v1/config/validate', headers: browserHeaders,
+      payload: { content: '😀'.repeat(1_100_000) }
+    })
+    expect(bodyLimit.statusCode).toBe(413)
+    expect(errorCode(bodyLimit.json())).toBe('REQUEST_TOO_LARGE')
+
+    const taskResponse = await fixture.app.inject({
+      method: 'POST', url: '/api/v1/tasks', headers: browserHeaders, payload: { title: 'Schema task' }
+    })
+    const task = dataOf(taskResponse.json())
+    const invalidModel = await fixture.app.inject({
+      method: 'POST', url: `/api/v1/tasks/${stringField(task, 'task_id')}/agents`, headers: browserHeaders,
+      payload: { name: 'Agent', model_reference: 'openai/model with space' }
+    })
+    expect(invalidModel.statusCode).toBe(400)
+    expect(errorCode(invalidModel.json())).toBe('SCHEMA_INVALID')
+
+    const invalidEffort = await fixture.app.inject({
+      method: 'POST', url: `/api/v1/tasks/${stringField(task, 'task_id')}/agents`, headers: browserHeaders,
+      payload: { name: 'Agent', model_reasoning_effort: 'high effort' }
+    })
+    expect(invalidEffort.statusCode).toBe(400)
+    expect(errorCode(invalidEffort.json())).toBe('SCHEMA_INVALID')
+
+    const invalidUtc = await fixture.app.inject({
+      method: 'POST', url: `/api/v1/tasks/${stringField(task, 'task_id')}/archive`, headers: browserHeaders,
+      payload: { expected_revision: numberField(task, 'revision'), purge_after: '2026-08-11T12:00:00+08:00' }
+    })
+    expect(invalidUtc.statusCode).toBe(400)
+    expect(errorCode(invalidUtc.json())).toBe('SCHEMA_INVALID')
+    await fixture.close()
+  })
+
+  it('returns ErrorEnvelope for unknown Routes, unsupported methods, and invalid SSE input', async () => {
+    const fixture = await createFixture()
+    const missing = await fixture.app.inject({ method: 'GET', url: '/api/v1/unknown', headers: browserHeaders })
+    expect(missing.statusCode).toBe(404)
+    expect(errorCode(missing.json())).toBe('ROUTE_NOT_FOUND')
+
+    const method = await fixture.app.inject({ method: 'PUT', url: '/health/live' })
+    expect(method.statusCode).toBe(405)
+    expect(errorCode(method.json())).toBe('METHOD_NOT_ALLOWED')
+    expect(method.headers.allow).toContain('GET')
+
+    const query = await fixture.app.inject({
+      method: 'GET', url: '/api/v1/events?unexpected=true', headers: browserHeaders
+    })
+    expect(query.statusCode).toBe(400)
+    expect(errorCode(query.json())).toBe('SCHEMA_INVALID')
+
+    const invalidEventId = await fixture.app.inject({
+      method: 'GET', url: '/api/v1/events',
+      headers: { ...browserHeaders, 'last-event-id': 'contains whitespace' }
+    })
+    expect(invalidEventId.statusCode).toBe(400)
+    expect(errorCode(invalidEventId.json())).toBe('SCHEMA_INVALID')
+    await fixture.close()
+  })
+
+  it('exposes the fixed core Access contract through Health and Snapshot', async () => {
+    const fixture = await createFixture()
     const ready = await fixture.app.inject({ method: 'GET', url: '/health/ready' })
     expect(ready.statusCode).toBe(200)
     expect(dataOf(ready.json())).toMatchObject({
-      incompatible_plugins: ['plugin-cors'],
       access_contract: {
-        provider: 'plugin',
-        plugin_id: 'plugin-cors',
-        mode: 'plugin_allowlist',
-        compatibility_deviations: ['The plugin allows cross-origin browser access.']
+        provider: 'core',
+        mode: 'device_allowlist',
+        compatibility_deviations: []
       }
     })
     const snapshot = await fixture.app.inject({
@@ -133,56 +245,7 @@ describe('HTTP contracts', () => {
     })
     expect(snapshot.statusCode).toBe(200)
     expect(dataOf(snapshot.json())).toMatchObject({
-      access_contract: { provider: 'plugin', plugin_id: 'plugin-cors' }
-    })
-    const plugins = await fixture.app.inject({
-      method: 'GET',
-      url: '/api/v1/plugins',
-      headers: browserHeaders
-    })
-    expect(plugins.statusCode).toBe(200)
-    expect(arrayField(recordOf(plugins.json()), 'data')).toEqual([{
-      plugin_id: 'plugin-cors',
-      version: '1.0.0',
-      status: 'incompatible',
-      replaced_ports: ['access'],
-      compatibility_deviations: ['The plugin allows cross-origin browser access.'],
-      error_code: null
-    }])
-    await fixture.close()
-  })
-
-  it('routes client identification through a plugin AccessPort replacement', async () => {
-    const fixture = await createFixture(false, {
-      plugins: [{
-        plugin_id: 'plugin-access',
-        version: '1.0.0',
-        status: 'loaded',
-        replaced_ports: ['access'],
-        compatibility_deviations: [],
-        error_code: null
-      }],
-      accessContract: {
-        provider: 'plugin',
-        plugin_id: 'plugin-access',
-        mode: 'device_allowlist',
-        compatibility_deviations: []
-      },
-      accessPort: {
-        identifyClient: () => ({ clientId: 'plugin:client', clientKind: 'browser' }),
-        authorizeRequest: async () => {}
-      }
-    })
-    const response = await fixture.app.inject({
-      method: 'GET',
-      url: '/api/v1/tasks',
-      headers: { 'x-unknown-header': 'ignored' }
-    })
-    expect(response.statusCode).toBe(200)
-    const ready = await fixture.app.inject({ method: 'GET', url: '/health/ready' })
-    expect(dataOf(ready.json())).toMatchObject({
-      incompatible_plugins: [],
-      access_contract: { provider: 'plugin', plugin_id: 'plugin-access' }
+      access_contract: { provider: 'core' }
     })
     await fixture.close()
   })
@@ -276,6 +339,17 @@ describe('HTTP contracts', () => {
       })).json()), 'collection_revision') }
     })).json())
     expect(JSON.stringify(preview)).toContain('Replacement context.')
+    expect(preview.target_model_reference).toBe(fixture.config.current.roles.agent.model)
+    expect(recordOf(preview.profile)).toMatchObject({ id: 'generic', version: 1 })
+    expect(String(recordOf(preview.profile).digest)).toMatch(/^sha256:/)
+    expect(recordOf(preview.context_source)).toMatchObject({ id: 'core.context-source', version: '1' })
+    expect(String(recordOf(preview.context_source).input_digest)).toMatch(/^sha256:/)
+    expect(String(recordOf(preview.context_source).output_digest)).toMatch(/^sha256:/)
+    expect(arrayField(preview, 'context_source_map')).toHaveLength(1)
+    expect(recordOf(preview.budget_plan)).toMatchObject({
+      budget_verified: false,
+      decision: 'proceed'
+    })
 
     const direct = await fixture.app.inject({
       method: 'POST', url: '/api/v1/calls',
@@ -283,12 +357,17 @@ describe('HTTP contracts', () => {
       payload: { capability_id: 'system_echo', arguments: { text: 'hello over HTTP' } }
     })
     expect(direct.statusCode).toBe(202)
-    const directId = stringField(dataOf(direct.json()), 'call_id')
+    const directSummary = dataOf(direct.json())
+    expect(directSummary).not.toHaveProperty('concurrency')
+    const directId = stringField(directSummary, 'call_id')
     const completed = await waitFor(async () => {
       const response = await fixture.app.inject({ method: 'GET', url: `/api/v1/calls/${directId}`, headers: browserHeaders })
       const detail = dataOf(response.json())
       return recordOf(detail.summary).state === 'COMPLETED' ? detail : null
     })
+    expect(completed).toMatchObject({ agent_id: null })
+    expect(completed).toHaveProperty('concurrency')
+    expect(recordOf(completed.summary)).not.toHaveProperty('concurrency')
     const resultId = stringField(completed, 'result_id')
     const result = dataOf((await fixture.app.inject({
       method: 'GET', url: `/api/v1/results/${resultId}`, headers: browserHeaders
@@ -343,9 +422,9 @@ describe('HTTP contracts', () => {
     const agent = await fixture.store.createAgent({
       taskId: String(task.task_id), name: 'Agent',
       defaults: {
-        model: fixture.config.current.modelRoles.default,
-        modelReasoningEffort: fixture.config.current.defaults.modelReasoningEffort,
-        policyPreset: fixture.config.current.defaults.policyPreset
+        model: fixture.config.current.roles.agent.model,
+        modelReasoningEffort: fixture.config.current.roles.agent.modelReasoningEffort,
+        policyPreset: fixture.config.current.roles.agent.policyPreset ?? 'Read'
       },
       definitions: fixture.registry.allSnapshots()
     })
@@ -357,8 +436,8 @@ describe('HTTP contracts', () => {
     })
     const step = await fixture.store.beginStep(String(enqueued.run_id))
     const attempt = await fixture.store.prepareAgentAttempt({
-      stepId: String(step.step_id), model: fixture.config.current.modelRoles.default,
-      modelReasoningEffort: fixture.config.current.defaults.modelReasoningEffort,
+      stepId: String(step.step_id), model: fixture.config.current.roles.agent.model,
+      modelReasoningEffort: fixture.config.current.roles.agent.modelReasoningEffort,
       reason: 'initial', inputDigest: 'sha256:worker-cancel-input',
       projectionDigest: 'sha256:worker-cancel-projection', configDigest: fixture.config.activeDigest
     })
@@ -448,11 +527,7 @@ describe('HTTP contracts', () => {
   })
 })
 
-async function createFixture(withArtifactCapability = false, pluginInput?: {
-  readonly plugins?: readonly PluginSnapshot[]
-  readonly accessContract?: AccessContractSummary
-  readonly accessPort?: AccessPort
-}): Promise<{
+async function createFixture(withArtifactCapability = false): Promise<{
   readonly app: FastifyInstance
   readonly config: ConfigRuntime
   readonly pairPath: string
@@ -462,6 +537,7 @@ async function createFixture(withArtifactCapability = false, pluginInput?: {
   readonly registry: CapabilityRegistry
   readonly directCalls: DirectCallRuntime
   readonly agentRuntime: AgentRuntime
+  readonly logs: StructuredLogRecorder
   readonly readiness: ReturnType<typeof createReadinessState>
   close(): Promise<void>
 }> {
@@ -495,35 +571,46 @@ async function createFixture(withArtifactCapability = false, pluginInput?: {
     pairDigest: pair.pairDigest,
     runtimeContractDigest: 'sha256:test'
   }, config.current.sse)
-  const store = new LensStore(openDatabase(resolve('.'), resolve(root, config.current.database.path)), events)
+  const logs = new StructuredLogRecorder()
+  const store = new LensStore(openDatabase(resolve('.'), resolve(root, config.current.database.path)), events, undefined, logs)
   const registry = new CapabilityRegistry()
   registerCoreCapabilities(registry, { store, workspaceRoot: root })
   if (withArtifactCapability) {
-    registry.register({
+    const artifactDefinition = {
       id: 'artifact_test', version: '1', name: 'Artifact test', kind: 'function',
       shortDescription: 'Create an artifact.', searchHints: [], loadMode: 'eager',
       modelSurfaces: ['callable_schema'], inputSchema: Type.Object({}),
       adapterId: 'test.artifact', staticEffectScope: 'read_only',
       defaultAssignment: 'none', timeoutMs: 1000, outputLimitBytes: 1000
-    }, {
+    } as const
+    registry.register(artifactDefinition, {
       execute() {
         return Promise.resolve({
           text: 'created',
           artifacts: [{ name: 'report.txt', mediaType: 'text/plain', bytes: Buffer.from('artifact body') }]
         })
       }
-    })
+    }, createCapabilityAdapterManifest(artifactDefinition))
   }
-  events.updateMetadata({
+  await events.updateMetadata({
     configDigest: config.activeDigest,
     pairDigest: pair.pairDigest,
     runtimeContractDigest: registry.digest
   })
-  const directCalls = new DirectCallRuntime(store, registry, root, config.current.concurrency, resolve(root, 'artifacts'))
-  const agentRuntime = new AgentRuntime(store, config, registry, directCalls, events, root)
+  const directCalls = new DirectCallRuntime(
+    store,
+    registry,
+    root,
+    config.current.concurrency,
+    resolve(root, 'artifacts'),
+    undefined,
+    undefined,
+    logs
+  )
+  const agentRuntime = new AgentRuntime(store, config, registry, directCalls, events, root, undefined, undefined, undefined, logs)
   directCalls.setAgentReadyHandler((agentId) => agentRuntime.kick(agentId))
   const unsubscribePair = pair.subscribe((change) => {
-    events.updateMetadata({
+    void events.updateMetadata({
       configDigest: config.activeDigest,
       pairDigest: change.pairDigest,
       runtimeContractDigest: registry.digest
@@ -542,9 +629,7 @@ async function createFixture(withArtifactCapability = false, pluginInput?: {
     directCalls,
     agentRuntime,
     readiness,
-    ...(pluginInput?.plugins === undefined ? {} : { plugins: pluginInput.plugins }),
-    ...(pluginInput?.accessContract === undefined ? {} : { accessContract: pluginInput.accessContract }),
-    ...(pluginInput?.accessPort === undefined ? {} : { accessPort: pluginInput.accessPort })
+    logs
   })
   let closed = false
   return {
@@ -558,6 +643,7 @@ async function createFixture(withArtifactCapability = false, pluginInput?: {
     registry,
     directCalls,
     agentRuntime,
+    logs,
     close: async () => {
       if (closed) return
       closed = true
@@ -620,7 +706,8 @@ function numberField(value: Readonly<Record<string, unknown>>, key: string): num
 }
 
 async function waitFor<T>(read: () => T | null | Promise<T | null>): Promise<T> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline) {
     const value = await read()
     if (value !== null) return value
     await new Promise((resolveWait) => setTimeout(resolveWait, 5))

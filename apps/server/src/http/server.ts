@@ -6,12 +6,14 @@ import Fastify, {
   type FastifyReply,
   type FastifyRequest
 } from 'fastify'
+import type AjvCompiler from '@fastify/ajv-compiler'
 import { Type } from '@sinclair/typebox'
 import type { TypeBoxTypeProvider } from '@fastify/type-provider-typebox'
 import {
   isLensError,
+  isModelReference,
   lensError,
-  type AccessPort,
+  CORE_ACCESS_CONTRACT,
   type ErrorCode,
   type Page,
   type TrustedIngress
@@ -22,11 +24,16 @@ import type { PairStore } from '../modules/access/pair-store.js'
 import type { AgentRuntime } from '../modules/agent/runtime.js'
 import type { CapabilityRegistry } from '../modules/capability/registry.js'
 import type { ConfigRuntime } from '../modules/config/runtime.js'
+import type { HarnessConfig } from '../modules/config/schema.js'
 import type { DirectCallRuntime } from '../modules/execution/direct-call-runtime.js'
 import type { EventBus } from '../modules/events/event-bus.js'
-import type { LensStore } from '../modules/store/store.js'
-import type { AccessContractSummary, PluginSnapshot } from '../modules/plugins/runtime.js'
-import { contextBuildSettingsFromConfig } from '../modules/context/builder.js'
+import { tryWriteLog, type StructuredLogRecorder } from '../modules/observability/structured-log.js'
+import { resolveConfiguredModelHarnessProfile } from '../modules/model/model-profile.js'
+import type {
+  LensStore,
+  StorePageWindow,
+  StoreWindowedPage
+} from '../modules/store/store.js'
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -35,10 +42,17 @@ declare module 'fastify' {
   }
 }
 
-const Id = Type.String({ minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' })
-const Text = Type.String({ minLength: 1, maxLength: 1048576 })
+const Id = Type.String({ minLength: 1, maxLength: 128, maxUtf8Bytes: 128, pattern: '^[A-Za-z0-9._:-]+$' })
+const Text = Type.String({ minLength: 1, maxLength: 1048576, maxUtf8Bytes: 1048576 })
+const ModelRef = Type.String({ minLength: 3, maxLength: 512, maxUtf8Bytes: 512, format: 'lens-model-ref' })
+const Identifier = Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:-]+$' })
+const ShortText = Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 })
+const Rfc3339Utc = Type.String({ format: 'rfc3339-utc' })
 const Revision = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })
 const Empty = Type.Object({}, { additionalProperties: false })
+const EventHeaders = Type.Object({
+  'last-event-id': Type.Optional(Type.String({ minLength: 1, maxLength: 512, pattern: '^[\\x21-\\x7E]+$' }))
+}, { additionalProperties: true })
 const PageQueryProperties = {
   limit: Type.Optional(Type.String({ pattern: '^[0-9]+$', maxLength: 3 })),
   cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, pattern: '^[A-Za-z0-9_-]+={0,2}$' }))
@@ -48,12 +62,51 @@ function IdParams<const Name extends string>(name: Name) {
   return Type.Object({ [name]: Id } as { [Key in Name]: typeof Id }, { additionalProperties: false })
 }
 
-const TaskBody = Type.Object({ title: Type.String({ minLength: 1, maxLength: 256 }) }, { additionalProperties: false })
+function registerWireAjv(ajv: AjvCompiler.Ajv): AjvCompiler.Ajv {
+  ajv.addKeyword({
+    keyword: 'maxUtf8Bytes',
+    type: 'string',
+    schemaType: 'number',
+    errors: false,
+    validate: (maximum: number, value: string): boolean => Buffer.byteLength(value, 'utf8') <= maximum
+  })
+  ajv.addFormat('lens-model-ref', {
+    type: 'string',
+    validate: (value: string): boolean => isModelReference(value)
+  })
+  ajv.addFormat('sqlite-int64-decimal', {
+    type: 'string',
+    validate: (value: string): boolean => decimalInRange(value, 9223372036854775807n)
+  })
+  ajv.addFormat('uint64-decimal', {
+    type: 'string',
+    validate: (value: string): boolean => decimalInRange(value, 18446744073709551615n)
+  })
+  ajv.addFormat('rfc3339-utc', {
+    type: 'string',
+    validate: (value: string): boolean => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u.test(value)
+      && Number.isFinite(Date.parse(value))
+  })
+  return ajv
+}
+
+function decimalInRange(value: string, maximum: bigint): boolean {
+  if (!/^(0|[1-9][0-9]*)$/u.test(value)) return false
+  try {
+    return BigInt(value) <= maximum
+  } catch {
+    return false
+  }
+}
+
+const TaskBody = Type.Object({
+  title: Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 })
+}, { additionalProperties: false })
 const AgentBody = Type.Object({
-  name: Type.String({ minLength: 1, maxLength: 256 }),
-  model: Type.Optional(Type.String({ minLength: 3, maxLength: 512 })),
-  model_reasoning_effort: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
-  policy_preset: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  name: ShortText,
+  model_reference: Type.Optional(ModelRef),
+  model_reasoning_effort: Type.Optional(Identifier),
+  policy_preset: Type.Optional(ShortText),
   initial_prompt: Type.Optional(Text)
 }, { additionalProperties: false })
 const MessageBody = Type.Object({ text: Text }, { additionalProperties: false })
@@ -81,10 +134,8 @@ export interface ServerDependencies {
   readonly directCalls: DirectCallRuntime
   readonly agentRuntime: AgentRuntime
   readonly readiness: ReadinessState
+  readonly logs?: StructuredLogRecorder
   readonly tls?: ServerOptions
-  readonly plugins?: readonly PluginSnapshot[]
-  readonly accessContract?: AccessContractSummary
-  readonly accessPort?: AccessPort
 }
 
 export interface ReadinessBlocker {
@@ -106,10 +157,14 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     logger: false,
     bodyLimit: 4 * 1024 * 1024,
     ...(dependencies.tls === undefined ? {} : { https: dependencies.tls }),
-    ajv: { customOptions: { allErrors: true, coerceTypes: false, removeAdditional: false } }
+    ajv: {
+      customOptions: { allErrors: true, coerceTypes: false, removeAdditional: false },
+      plugins: [registerWireAjv]
+    }
   }).withTypeProvider<TypeBoxTypeProvider>()
 
   app.decorateRequest('correlationId', '')
+  registerHttpLogging(app, dependencies.logs)
   app.addHook('onRequest', async (request) => {
     request.correlationId = request.id
     if (dependencies.readiness.mode === 'health_only') {
@@ -125,16 +180,8 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       }
     }
     if (!request.url.startsWith('/api/v1/')) return
-    const accessPort = dependencies.accessPort
-    let identity: { readonly clientId: string; readonly clientKind: 'native' | 'browser' }
-    if (accessPort === undefined) {
-      const coreIdentity = identifyClient(request.headers)
-      await dependencies.pair.authorize(coreIdentity)
-      identity = coreIdentity
-    } else {
-      identity = await accessPort.identifyClient(request.headers)
-      await accessPort.authorizeRequest(identity.clientId)
-    }
+    const identity = identifyClient(request.headers)
+    await dependencies.pair.authorize(identity)
     request.trustedIngress = {
       source: 'user',
       clientId: identity.clientId,
@@ -147,6 +194,15 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
 
   app.addHook('preValidation', async (request) => {
     if (!request.url.startsWith('/api/v1/')) return
+    const route = request.routeOptions.url
+    if (request.method === 'POST' && route === '/api/v1/agents/:agent_id/messages') {
+      idempotencyKey(request, 'MESSAGE_REQUEST_KEY_REQUIRED')
+    } else if (request.method === 'POST' && route === '/api/v1/calls') {
+      idempotencyKey(request, 'DIRECT_REQUEST_KEY_REQUIRED')
+    }
+    if (route === '/api/v1/events' && duplicateHeader(request, 'last-event-id')) {
+      throw lensError('SCHEMA_INVALID', 'Last-Event-ID must appear at most once.', 400)
+    }
     if (typeof request.body !== 'object' || request.body === null || Array.isArray(request.body)) return
     const keys = Object.keys(request.body)
     const reserved = keys.find((key) => ['source', 'role', 'authority', 'client_id'].includes(key))
@@ -172,34 +228,35 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
         { details: { readiness: 'health_only' } }
       )
     }
-    return success({
+    return dependencies.events.withMetadataSnapshot((metadata) => success({
       status: 'ready',
       state_revision: dependencies.store.stateRevision,
-      metadata_revision: dependencies.events.metadataRevision,
-      config_digest: dependencies.config.activeDigest,
-      pair_digest: dependencies.pair.pairDigest,
-      runtime_contract_digest: dependencies.registry.digest,
+      metadata_revision: metadata.metadataRevision,
+      config_digest: metadata.digests.configDigest,
+      pair_digest: metadata.digests.pairDigest,
+      runtime_contract_digest: metadata.digests.runtimeContractDigest,
       pending_restart: dependencies.config.pendingRestart,
-      incompatible_plugins: incompatiblePlugins(dependencies.plugins ?? []),
-      access_contract: dependencies.accessContract ?? coreAccessContract
-    }, request.id)
+      access_contract: CORE_ACCESS_CONTRACT
+    }, request.id))
   })
 
-  app.get('/api/v1/snapshot', { schema: { querystring: Empty } }, async (request) => {
-    const snapshot = dependencies.store.snapshot(dependencies.config.current.snapshot.maxRuntimeEntities)
-    return success({
-      instance_epoch: dependencies.events.instanceEpoch,
-      ...snapshot,
-      metadata_revision: dependencies.events.metadataRevision,
-      config_digest: dependencies.config.activeDigest,
-      pair_digest: dependencies.pair.pairDigest,
-      runtime_contract_digest: dependencies.registry.digest,
-      generated_at: now(),
-      access_contract: dependencies.accessContract ?? coreAccessContract
-    }, request.id)
-  })
+  app.get('/api/v1/snapshot', { schema: { querystring: Empty } }, async (request) =>
+    dependencies.events.withMetadataSnapshot((metadata) => {
+      const snapshot = dependencies.store.snapshot(dependencies.config.current.snapshot.maxRuntimeEntities)
+      return success({
+        instance_epoch: dependencies.events.instanceEpoch,
+        ...snapshot,
+        metadata_revision: metadata.metadataRevision,
+        config_digest: metadata.digests.configDigest,
+        pair_digest: metadata.digests.pairDigest,
+        runtime_contract_digest: metadata.digests.runtimeContractDigest,
+        generated_at: now(),
+        access_contract: CORE_ACCESS_CONTRACT
+      }, request.id)
+    })
+  )
 
-  app.get('/api/v1/events', async (request, reply) => streamEvents(
+  app.get('/api/v1/events', { schema: { querystring: Empty, headers: EventHeaders } }, async (request, reply) => streamEvents(
     request,
     reply,
     dependencies.events,
@@ -208,22 +265,23 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
 
   app.get('/api/v1/config', { schema: { querystring: Empty } }, async (request) => success(dependencies.config.document, request.id))
   app.post('/api/v1/config/validate', {
-    schema: { body: Type.Object({ content: Type.String({ maxLength: 2097152 }) }, { additionalProperties: false }) }
+    schema: { body: Type.Object({
+      content: Type.String({ maxLength: 2097152, maxUtf8Bytes: 2097152 })
+    }, { additionalProperties: false }) }
   }, async (request) => {
     const result = dependencies.config.validate(request.body.content)
     return success({ valid: result.valid, normalized_digest: result.normalizedDigest, errors: result.errors }, request.id)
   })
   app.put('/api/v1/config', {
     schema: { body: Type.Object({
-      content: Type.String({ maxLength: 2097152 }),
+      content: Type.String({ maxLength: 2097152, maxUtf8Bytes: 2097152 }),
       expected_file_digest: Type.String({ pattern: '^sha256:[0-9a-f]{64}$' })
     }, { additionalProperties: false }) }
   }, async (request) => {
     const document = await dependencies.config.replace(request.body.content, request.body.expected_file_digest)
-    dependencies.events.updateMetadata(runtimeDigests(dependencies))
+    await dependencies.events.updateMetadata(runtimeDigests(dependencies))
     return success(document, request.id)
   })
-  app.get('/api/v1/plugins', { schema: { querystring: Empty } }, async (request) => success(dependencies.plugins ?? [], request.id))
   app.get('/api/v1/capabilities', { schema: { querystring: Type.Object({
     ...PageQueryProperties,
     kind: Type.Optional(Type.Union([
@@ -242,8 +300,8 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     ...PageQueryProperties,
     archive: Type.Optional(Type.Union([Type.Literal('active'), Type.Literal('archived'), Type.Literal('all')]))
   }, { additionalProperties: false }) } }, async (request) => success(
-    paginatePage(
-      dependencies.store.taskPage(request.query.archive ?? 'active'),
+    paginateStorePage(
+      (window) => dependencies.store.taskPage(request.query.archive ?? 'active', window),
       '/api/v1/tasks', { archive: request.query.archive ?? 'active' }, request.query, dependencies,
       (item) => [String(item.created_at), String(item.task_id)]
     ), request.id
@@ -259,8 +317,8 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     params: IdParams('task_id'),
     querystring: Type.Object({ ...PageQueryProperties, parent_agent_id: Type.Optional(Id) }, { additionalProperties: false })
   } }, async (request) => success(
-    paginatePage(
-      dependencies.store.taskAgents(request.params.task_id, request.query.parent_agent_id),
+    paginateStorePage(
+      (window) => dependencies.store.taskAgents(request.params.task_id, request.query.parent_agent_id, window),
       `/api/v1/tasks/${request.params.task_id}/agents`,
       { parent_agent_id: request.query.parent_agent_id ?? null }, request.query, dependencies,
       (item) => dependencies.store.taskAgentCursorKey(String(item.agent_id))
@@ -268,22 +326,30 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   ))
   app.post('/api/v1/tasks/:task_id/agents', { schema: { params: IdParams('task_id'), body: AgentBody } }, async (request, reply) => {
     const current = dependencies.config.current
+    const role = current.roles.agent
+    const model = request.body.model_reference ?? role.model
+    const modelReasoningEffort = request.body.model_reasoning_effort ?? role.modelReasoningEffort
+    const policyPreset = request.body.policy_preset ?? role.policyPreset
+    if (policyPreset === null || current.policyPresets[policyPreset] === undefined) {
+      throw lensError('POLICY_PRESET_MISSING', 'The selected Policy preset does not exist.', 409)
+    }
+    assertModelSelection(current, model, modelReasoningEffort, role.providerRouting.fallback)
     const agent = await dependencies.store.createAgent({
       taskId: request.params.task_id,
       name: request.body.name,
       defaults: {
-        model: request.body.model ?? current.modelRoles.default,
-        modelReasoningEffort: request.body.model_reasoning_effort ?? current.defaults.modelReasoningEffort,
-        policyPreset: request.body.policy_preset ?? current.defaults.policyPreset
+        model,
+        modelReasoningEffort,
+        policyPreset
       },
       ...(request.body.initial_prompt === undefined ? {} : { initialPrompt: request.body.initial_prompt }),
-      definitions: dependencies.registry.snapshotsForNewAgent()
+      definitions: dependencies.registry.snapshotsForNewAgent(role.capabilities, 'agent')
     })
     return reply.status(201).send(success(agent, request.id))
   })
   app.post('/api/v1/tasks/:task_id/archive', { schema: { params: IdParams('task_id'), body: Type.Object({
     expected_revision: Revision,
-    purge_after: Type.Optional(Type.Union([Type.String({ format: 'date-time' }), Type.Null()]))
+    purge_after: Type.Optional(Type.Union([Rfc3339Utc, Type.Null()]))
   }, { additionalProperties: false }) } }, async (request) => success(
     await dependencies.store.archiveTask(request.params.task_id, request.body.expected_revision, request.body.purge_after), request.id
   ))
@@ -334,6 +400,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       request.body.expected_revision
     )
     dependencies.agentRuntime.abortAttempts(cancelled.activeAttemptIds)
+    dependencies.agentRuntime.abortAutoReviews(cancelled.autoReviewCallIds)
     for (const callId of cancelled.executingCallIds) dependencies.directCalls.cancel(callId)
     return success(cancelled.run, request.id)
   })
@@ -361,8 +428,10 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       Type.Literal('assigned'), Type.Literal('loaded'), Type.Literal('catalog')
     ])) }, { additionalProperties: false })
   } }, async (request) => success(
-    paginatePage(
-      dependencies.store.agentCapabilities(request.params.agent_id, request.query.view ?? 'assigned'),
+    paginateStorePage(
+      (window) => dependencies.store.agentCapabilities(
+        request.params.agent_id, request.query.view ?? 'assigned', window
+      ),
       `/api/v1/agents/${request.params.agent_id}/capabilities`,
       { view: request.query.view ?? 'assigned' }, request.query, dependencies,
       (item) => [String(item.capability_id), String(item.definition_digest ?? item.definition_version)]
@@ -370,11 +439,17 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   ))
   app.post('/api/v1/agents/:agent_id/capabilities/refresh', { schema: {
     params: IdParams('agent_id'), body: Type.Object({ expected_agent_revision: Revision }, { additionalProperties: false })
-  } }, async (request) => success(
-    await dependencies.store.refreshCapabilities(
-      request.params.agent_id, request.body.expected_agent_revision, dependencies.registry.snapshotsForNewAgent()
-    ), request.id
-  ))
+  } }, async (request) => {
+    const detail = dependencies.store.agentDetail(request.params.agent_id)
+    const agent = detail.agent as Readonly<Record<string, unknown>>
+    const roleName = agent.is_subagent === true ? 'subagent' : 'agent'
+    const role = dependencies.config.current.roles[roleName]
+    return success(await dependencies.store.refreshCapabilities(
+      request.params.agent_id,
+      request.body.expected_agent_revision,
+      dependencies.registry.snapshotsForNewAgent(role.capabilities, roleName)
+    ), request.id)
+  })
   const capabilitySelection = Type.Object({
     capability_ids: Type.Array(Id, { minItems: 1, maxItems: 1000, uniqueItems: true }),
     expected_agent_revision: Revision
@@ -399,49 +474,50 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       ]))
     }, { additionalProperties: false })
   } }, async (request) => success(
-    paginatePage(
-      filterPage(dependencies.store.runsPage(request.params.agent_id), (item) =>
-        request.query.status === undefined || item.status === request.query.status),
+    paginateStorePage(
+      (window) => dependencies.store.runsPage(request.params.agent_id, request.query.status, window),
       `/api/v1/agents/${request.params.agent_id}/runs`, { status: request.query.status ?? null },
       request.query, dependencies, (item) => [String(item.created_at), String(item.run_id)]
     ), request.id
   ))
   app.get('/api/v1/runs/:run_id/steps', { schema: { params: IdParams('run_id'), querystring: PageQuery } }, async (request) => success(
-    paginatePage(
-      dependencies.store.stepsPage(request.params.run_id), `/api/v1/runs/${request.params.run_id}/steps`, {},
+    paginateStorePage(
+      (window) => dependencies.store.stepsPage(request.params.run_id, window),
+      `/api/v1/runs/${request.params.run_id}/steps`, {},
       request.query, dependencies, (item) => [Number(item.step_ordinal), String(item.step_id)]
     ), request.id
   ))
   app.get('/api/v1/agents/:agent_id/model-attempts', { schema: {
     params: IdParams('agent_id'), querystring: Type.Object({
       ...PageQueryProperties,
-      kind: Type.Optional(Type.Union([Type.Literal('agent'), Type.Literal('compaction'), Type.Literal('auto_review')]))
+      kind: Type.Optional(Type.Union([Type.Literal('agent'), Type.Literal('compaction')]))
     }, { additionalProperties: false })
   } }, async (request) => success(
-    paginatePage(
-      filterPage(dependencies.store.modelAttemptsForAgent(request.params.agent_id), (item) =>
-        request.query.kind === undefined || item.attempt_kind === request.query.kind),
+    paginateStorePage(
+      (window) => dependencies.store.modelAttemptsForAgent(
+        request.params.agent_id, request.query.kind, window
+      ),
       `/api/v1/agents/${request.params.agent_id}/model-attempts`, { kind: request.query.kind ?? null },
       request.query, dependencies, (item) => dependencies.store.modelAttemptCursorKey(String(item.attempt_id))
     ), request.id
   ))
   app.get('/api/v1/steps/:step_id/model-attempts', { schema: { params: IdParams('step_id'), querystring: PageQuery } }, async (request) => success(
-    paginatePage(
-      dependencies.store.stepAttempts(request.params.step_id),
+    paginateStorePage(
+      (window) => dependencies.store.stepAttempts(request.params.step_id, window),
       `/api/v1/steps/${request.params.step_id}/model-attempts`, {}, request.query, dependencies,
       (item) => [Number(item.attempt_ordinal), String(item.attempt_id)]
     ), request.id
   ))
   app.get('/api/v1/steps/:step_id/partitions', { schema: { params: IdParams('step_id'), querystring: PageQuery } }, async (request) => success(
-    paginatePage(
-      dependencies.store.stepPartitions(request.params.step_id),
+    paginateStorePage(
+      (window) => dependencies.store.stepPartitions(request.params.step_id, window),
       `/api/v1/steps/${request.params.step_id}/partitions`, {}, request.query, dependencies,
       (item) => [Number(item.partition_ordinal), String(item.partition_id)]
     ), request.id
   ))
   app.get('/api/v1/steps/:step_id/calls', { schema: { params: IdParams('step_id'), querystring: PageQuery } }, async (request) => success(
-    paginatePage(
-      dependencies.store.stepCalls(request.params.step_id),
+    paginateStorePage(
+      (window) => dependencies.store.stepCalls(request.params.step_id, window),
       `/api/v1/steps/${request.params.step_id}/calls`, {}, request.query, dependencies,
       (item) => [Number(item.call_ordinal), String(item.call_id)]
     ), request.id
@@ -460,8 +536,10 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       direction: Type.Optional(Type.Union([Type.Literal('forward'), Type.Literal('backward')]))
     }, { additionalProperties: false })
   } }, async (request) => success(
-    paginatePage(
-      dependencies.store.contextPage(request.params.agent_id, request.query.direction ?? 'backward'),
+    paginateStorePage(
+      (window) => dependencies.store.contextPage(
+        request.params.agent_id, request.query.direction ?? 'backward', window
+      ),
       `/api/v1/agents/${request.params.agent_id}/context`, { direction: request.query.direction ?? 'backward' },
       request.query, dependencies, (item) => [Number(item.ordinal), String(item.context_item_id)]
     ), request.id
@@ -493,8 +571,8 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   app.get('/api/v1/agents/:agent_id/context-overrides', { schema: {
     params: IdParams('agent_id'), querystring: PageQuery
   } }, async (request) => success(
-    paginatePage(
-      dependencies.store.contextOverrides(request.params.agent_id),
+    paginateStorePage(
+      (window) => dependencies.store.contextOverrides(request.params.agent_id, window),
       `/api/v1/agents/${request.params.agent_id}/context-overrides`, {}, request.query, dependencies,
       (item) => [String(item.created_at), String(item.context_override_id)]
     ), request.id
@@ -563,12 +641,9 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   ), request.id))
   app.post('/api/v1/agents/:agent_id/context/preview', { schema: {
     params: IdParams('agent_id'), body: Type.Object({ expected_context_revision: Revision }, { additionalProperties: false })
-  } }, async (request) => success(dependencies.store.contextPreview(
+  } }, async (request) => success(dependencies.agentRuntime.previewContextBuild(
     request.params.agent_id,
-    request.body.expected_context_revision,
-    dependencies.config.activeDigest,
-    dependencies.registry.digest,
-    contextBuildSettingsFromConfig(dependencies.config.current)
+    request.body.expected_context_revision
   ), request.id))
   app.post('/api/v1/agents/:agent_id/context/compact', { schema: {
     params: IdParams('agent_id'), body: Type.Object({
@@ -584,20 +659,31 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     params: IdParams('agent_id'), body: Type.Object({
       through_turn_group_id: Id,
       expected_context_revision: Revision,
-      name: Type.String({ minLength: 1, maxLength: 256 }),
-      model: Type.Optional(Type.String({ minLength: 3, maxLength: 512 })),
-      model_reasoning_effort: Type.Optional(Type.String({ minLength: 1, maxLength: 64 }))
+      name: ShortText,
+      model_reference: Type.Optional(ModelRef),
+      model_reasoning_effort: Type.Optional(Identifier)
     }, { additionalProperties: false })
-  } }, async (request, reply) => reply.status(201).send(success(await dependencies.store.forkContext({
-    agentId: request.params.agent_id,
-    throughTurnGroupId: request.body.through_turn_group_id,
-    expectedContextRevision: request.body.expected_context_revision,
-    name: request.body.name,
-    ...(request.body.model === undefined ? {} : { model: request.body.model }),
-    ...(request.body.model_reasoning_effort === undefined
-      ? {}
-      : { modelReasoningEffort: request.body.model_reasoning_effort })
-  }), request.id)))
+  } }, async (request, reply) => {
+    const source = dependencies.store.agentDetail(request.params.agent_id).agent as Readonly<Record<string, unknown>>
+    const roleName = source.is_subagent === true ? 'subagent' : 'agent'
+    const role = dependencies.config.current.roles[roleName]
+    const model = request.body.model_reference ?? String(source.model_reference)
+    const modelReasoningEffort = request.body.model_reasoning_effort ?? String(source.model_reasoning_effort)
+    assertModelSelection(
+      dependencies.config.current,
+      model,
+      modelReasoningEffort,
+      role.providerRouting.fallback
+    )
+    return reply.status(201).send(success(await dependencies.store.forkContext({
+      agentId: request.params.agent_id,
+      throughTurnGroupId: request.body.through_turn_group_id,
+      expectedContextRevision: request.body.expected_context_revision,
+      name: request.body.name,
+      model,
+      modelReasoningEffort
+    }), request.id))
+  })
 
   app.get('/api/v1/calls', { schema: { querystring: Type.Object({
     ...PageQueryProperties,
@@ -607,8 +693,8 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       Type.Literal('EXECUTING'), Type.Literal('COMPLETED'), Type.Literal('YIELDED')
     ]))
   }, { additionalProperties: false }) } }, async (request) => success(
-    paginatePage(
-      dependencies.store.callsPage(request.query.source, request.query.state),
+    paginateStorePage(
+      (window) => dependencies.store.callsPage(request.query.source, request.query.state, window),
       '/api/v1/calls', { source: request.query.source ?? null, state: request.query.state ?? null },
       request.query, dependencies, (item) => dependencies.store.callCursorKey(String(item.call_id))
     ), request.id
@@ -631,9 +717,10 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     app.post(`/api/v1/calls/:call_id/${decision}`, { schema: {
       params: IdParams('call_id'), body: ExpectedRevisionBody
     } }, async (request) => {
-    const response = await dependencies.store.decideCall(
+      const response = await dependencies.store.decideCall(
         request.params.call_id, request.body.expected_revision, decision
       )
+      if (decision !== 'approve') dependencies.agentRuntime.abortAutoReviews([request.params.call_id])
       if (decision === 'approve') void dependencies.directCalls.kick(request.params.call_id)
       if (decision === 'cancel') dependencies.directCalls.cancel(request.params.call_id)
       const call = response.call as Readonly<Record<string, unknown>>
@@ -681,20 +768,26 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     return reply.send(createReadStream(artifact.path, { start: range.start, end: range.end }))
   })
 
+  registerNotFoundHandler(app)
   return app
 }
 
 export function createHealthOnlyServer(dependencies: {
   readonly events: EventBus
   readonly readiness: ReadinessState
+  readonly logs?: StructuredLogRecorder
   readonly tls?: ServerOptions
 }): FastifyInstance {
   const app = Fastify({
     logger: false,
     ...(dependencies.tls === undefined ? {} : { https: dependencies.tls }),
-    ajv: { customOptions: { allErrors: true, coerceTypes: false, removeAdditional: false } }
+    ajv: {
+      customOptions: { allErrors: true, coerceTypes: false, removeAdditional: false },
+      plugins: [registerWireAjv]
+    }
   }).withTypeProvider<TypeBoxTypeProvider>()
   app.decorateRequest('correlationId', '')
+  registerHttpLogging(app, dependencies.logs)
   app.addHook('onRequest', async (request) => {
     request.correlationId = request.id
     const pathname = request.url.split('?')[0] ?? ''
@@ -722,7 +815,31 @@ export function createHealthOnlyServer(dependencies: {
       { details: { readiness: 'health_only' } }
     )
   })
+  registerNotFoundHandler(app)
   return app
+}
+
+function assertModelSelection(
+  config: Readonly<HarnessConfig>,
+  model: string,
+  reasoningEffort: string,
+  fallback: readonly string[]
+): void {
+  for (const reference of [model, ...fallback]) {
+    let profile
+    try {
+      profile = resolveConfiguredModelHarnessProfile(config, reference)
+    } catch (error) {
+      throw lensError('SCHEMA_INVALID', 'The selected model is not configured.', 400, { cause: error })
+    }
+    if (!profile.effort.allowed.includes(reasoningEffort)) {
+      throw lensError(
+        'SCHEMA_INVALID',
+        'The selected reasoning effort is not allowed for the model routing plan.',
+        400
+      )
+    }
+  }
 }
 
 function registerErrorHandler(app: FastifyInstance): void {
@@ -739,19 +856,73 @@ function registerErrorHandler(app: FastifyInstance): void {
       }, request.id))
       return
     }
+    if (typeof error === 'object' && error !== null
+      && 'code' in error && error.code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
+      void reply.status(413).send(errorEnvelope(
+        'REQUEST_TOO_LARGE', 'The request body exceeds the configured limit.', false, {}, request.id
+      ))
+      return
+    }
     void reply.status(500).send(errorEnvelope('INTERNAL_ERROR', 'An internal error occurred.', false, {}, request.id))
   })
 }
 
-const coreAccessContract = Object.freeze({
-  provider: 'core',
-  plugin_id: null,
-  mode: 'device_allowlist',
-  compatibility_deviations: []
-})
+function registerNotFoundHandler(app: FastifyInstance): void {
+  app.setNotFoundHandler((request, reply) => {
+    const pathname = request.url.split('?')[0] ?? request.url
+    const allowed = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
+      .filter((method) => app.hasRoute({ method, url: pathname }))
+    if (allowed.length > 0) {
+      reply.header('Allow', allowed.join(', '))
+      void reply.status(405).send(errorEnvelope(
+        'METHOD_NOT_ALLOWED', 'The HTTP method is not allowed for this Route.', false,
+        { allowed_methods: allowed.join(',') }, request.id
+      ))
+      return
+    }
+    void reply.status(404).send(errorEnvelope(
+      'ROUTE_NOT_FOUND', 'The requested Route does not exist.', false, {}, request.id
+    ))
+  })
+}
 
-function incompatiblePlugins(plugins: readonly PluginSnapshot[]): readonly string[] {
-  return plugins.filter((plugin) => plugin.status === 'incompatible').map((plugin) => plugin.plugin_id)
+function registerHttpLogging(app: FastifyInstance, logs: StructuredLogRecorder | undefined): void {
+  const startedAt = new WeakMap<object, number>()
+  app.addHook('onRequest', async (request) => {
+    startedAt.set(request, Date.now())
+  })
+  app.addHook('onResponse', async (request, reply) => {
+    const durationMs = Date.now() - (startedAt.get(request) ?? Date.now())
+    const failed = reply.statusCode >= 400
+    const clientId = request.trustedIngress?.clientId
+    const route: string = request.routeOptions.url ?? '<unmatched>'
+    tryWriteLog(logs, {
+      level: failed ? 'warn' : 'info',
+      class: 'operation',
+      event: failed ? 'http.request.failed' : 'http.request.completed',
+      component: 'http',
+      method: request.method,
+      route,
+      httpStatus: reply.statusCode,
+      correlationId: request.correlationId || request.id,
+      ...(clientId === undefined ? {} : { clientId }),
+      durationMs
+    })
+    if (!failed && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
+      tryWriteLog(logs, {
+        level: 'info',
+        class: 'audit',
+        event: 'http.mutation.committed',
+        component: 'http',
+        method: request.method,
+        route,
+        httpStatus: reply.statusCode,
+        correlationId: request.correlationId || request.id,
+        ...(clientId === undefined ? {} : { clientId }),
+        durationMs
+      })
+    }
+  })
 }
 
 function success<T>(data: T, correlationId: string): { readonly data: T; readonly correlation_id: string } {
@@ -766,10 +937,6 @@ interface CursorPayload {
   readonly filter_digest: string
   readonly collection_revision: string
   readonly last_key: CursorKey
-}
-
-function filterPage<T>(page: Page<T>, predicate: (item: T) => boolean): Page<T> {
-  return { ...page, items: page.items.filter(predicate) }
 }
 
 function paginatePage<T>(
@@ -816,6 +983,50 @@ function paginatePage<T>(
           filter_digest: filterDigest,
           collection_revision: page.collection_revision,
           last_key: keyOf(last, start + items.length - 1)
+        })
+      : null,
+    collection_revision: page.collection_revision
+  }
+}
+
+function paginateStorePage<T>(
+  fetch: (window: StorePageWindow) => StoreWindowedPage<T>,
+  route: string,
+  filters: Readonly<Record<string, unknown>>,
+  query: { readonly limit?: string; readonly cursor?: string },
+  dependencies: ServerDependencies,
+  keyOf: (item: T) => CursorKey
+): Page<T> {
+  const configuredMaximum = Math.min(500, dependencies.config.current.snapshot.pageSizeMax)
+  const maximum = Math.max(1, configuredMaximum)
+  const configuredDefault = dependencies.config.current.snapshot.pageSizeDefault
+  const defaultLimit = Math.max(1, Math.min(configuredDefault, maximum))
+  const limit = query.limit === undefined ? defaultLimit : Number(query.limit)
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > maximum) {
+    throw lensError('SCHEMA_INVALID', `limit must be an integer between 1 and ${maximum}.`, 400)
+  }
+  const filterDigest = digestJson(filters)
+  const cursor = query.cursor === undefined ? null : parseCursor(query.cursor)
+  if (cursor !== null && (cursor.route !== route || cursor.filter_digest !== filterDigest)) {
+    throw lensError('PAGE_CURSOR_INVALID', 'The page cursor does not match this request.', 400)
+  }
+  const page = fetch({
+    limit,
+    ...(cursor === null ? {} : {
+      after: cursor.last_key,
+      expectedCollectionRevision: cursor.collection_revision
+    })
+  })
+  const last = page.items.at(-1)
+  return {
+    items: page.items,
+    next_cursor: page.has_more && last !== undefined
+      ? createCursor({
+          version: 1,
+          route,
+          filter_digest: filterDigest,
+          collection_revision: page.collection_revision,
+          last_key: keyOf(last)
         })
       : null,
     collection_revision: page.collection_revision
@@ -895,6 +1106,14 @@ function idempotencyKey(
   return raw
 }
 
+function duplicateHeader(request: FastifyRequest, name: string): boolean {
+  let count = 0
+  for (let index = 0; index < request.raw.rawHeaders.length; index += 2) {
+    if (request.raw.rawHeaders[index]?.toLowerCase() === name) count += 1
+  }
+  return count > 1
+}
+
 async function streamEvents(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -932,7 +1151,7 @@ function runtimeDigests(dependencies: ServerDependencies): {
   return {
     configDigest: dependencies.config.activeDigest,
     pairDigest: dependencies.pair.pairDigest,
-    runtimeContractDigest: dependencies.registry.digest
+    runtimeContractDigest: dependencies.events.digests.runtimeContractDigest
   }
 }
 

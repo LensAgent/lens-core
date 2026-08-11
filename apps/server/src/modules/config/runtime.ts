@@ -1,10 +1,11 @@
+import { createReadStream, watch, type FSWatcher } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { readFile, rename, stat, writeFile } from 'node:fs/promises'
-import { watch, type FSWatcher } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { parse, printParseErrorCode, type ParseError } from 'jsonc-parser'
 import { Value } from '@sinclair/typebox/value'
-import { lensError } from '../../../../../packages/contracts/src/index.js'
-import { containsAsciiControl, digestBytes, digestJson } from '../../shared/codec.js'
+import { isModelReference, lensError } from '../../../../../packages/contracts/src/index.js'
+import { digestBytes, digestJson } from '../../shared/codec.js'
 import { HarnessConfigSchema, type HarnessConfig } from './schema.js'
 
 export interface SchemaIssue {
@@ -25,8 +26,10 @@ export interface ConfigDocument {
   readonly pending_restart: readonly string[]
 }
 
+export type ConfigSemanticValidator = (config: Readonly<HarnessConfig>) => readonly SchemaIssue[]
+
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024
-const RESTART_FIELDS = ['listen', 'tls', 'database', 'artifacts', 'plugins'] as const
+const RESTART_FIELDS = ['listen', 'tls', 'database', 'artifacts'] as const
 
 export class ConfigRuntime {
   readonly #path: string
@@ -40,6 +43,7 @@ export class ConfigRuntime {
   #fileValid = false
   #fileSize = 0
   #listeners = new Set<(config: Readonly<HarnessConfig>) => void>()
+  #semanticValidators = new Set<ConfigSemanticValidator>()
   #watcher: FSWatcher | undefined
   #watchTimer: NodeJS.Timeout | undefined
 
@@ -48,6 +52,18 @@ export class ConfigRuntime {
   }
 
   async loadInitial(): Promise<void> {
+    const file = await stat(this.#path)
+    if (file.size > MAX_CONFIG_BYTES) {
+      const measured = await measureFile(this.#path)
+      this.#content = ''
+      this.#fileSize = measured.byteLength
+      this.#fileDigest = measured.digest
+      this.#fileValid = false
+      this.#issues = [{ path: '', code: 'config_file_too_large', message: 'Config exceeds 2 MiB.' }]
+      throw lensError('CONFIG_INVALID', 'The Lens configuration is invalid.', 422, {
+        details: { issue_count: 1 }
+      })
+    }
     const content = await readFile(this.#path, 'utf8')
     const result = this.validate(content)
     if (!result.valid || result.config === null) {
@@ -97,6 +113,17 @@ export class ConfigRuntime {
   subscribe(listener: (config: Readonly<HarnessConfig>) => void): () => void {
     this.#listeners.add(listener)
     return () => this.#listeners.delete(listener)
+  }
+
+  registerSemanticValidator(validator: ConfigSemanticValidator): () => void {
+    const issues = validator(this.#effective)
+    if (issues.length > 0) {
+      throw lensError('CONFIG_INVALID', 'The Lens configuration is invalid.', 422, {
+        details: { issue_count: issues.length }
+      })
+    }
+    this.#semanticValidators.add(validator)
+    return () => this.#semanticValidators.delete(validator)
   }
 
   startWatching(onReload: (valid: boolean) => void, onError: (error: unknown) => void): () => void {
@@ -151,7 +178,10 @@ export class ConfigRuntime {
       message: error.message
     }))
     const semanticErrors = Value.Check(HarnessConfigSchema, value)
-      ? validateSemantics(value)
+      ? [
+          ...validateSemantics(value),
+          ...[...this.#semanticValidators].flatMap((validator) => validator(value))
+        ]
       : []
     const errors = [...schemaErrors, ...semanticErrors]
     if (errors.length > 0) return { valid: false, config: null, normalizedDigest: null, errors }
@@ -179,10 +209,10 @@ export class ConfigRuntime {
   async reloadFromDisk(): Promise<boolean> {
     const file = await stat(this.#path)
     if (file.size > MAX_CONFIG_BYTES) {
-      const content = await readFile(this.#path)
+      const measured = await measureFile(this.#path)
       this.#content = ''
-      this.#fileSize = content.byteLength
-      this.#fileDigest = digestBytes(content)
+      this.#fileSize = measured.byteLength
+      this.#fileDigest = measured.digest
       this.#fileValid = false
       this.#issues = [{ path: '', code: 'config_file_too_large', message: 'Config exceeds 2 MiB.' }]
       return false
@@ -231,21 +261,98 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
       issues.push({ path: `/providers/${providerId}`, code: 'provider_id', message: 'Invalid provider ID.' })
     }
   }
-  const refs = [
-    config.modelRoles.default,
-    config.modelRoles.compactor ?? config.modelRoles.default,
-    config.modelRoles['auto-review'] ?? config.modelRoles.default,
-    ...config.providerRouting.fallback
-  ]
-  for (const ref of refs) {
-    const slash = ref.indexOf('/')
-    const provider = slash > 0 ? ref.slice(0, slash) : ''
-    const model = slash > 0 ? ref.slice(slash + 1) : ''
-    if (ref.length > 512 || !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(provider)
-      || !model || containsAsciiControl(model, true)) {
-      issues.push({ path: '/modelRoles', code: 'model_ref', message: `Invalid model reference: ${ref}` })
-    } else if (config.providers[provider]?.models[model] === undefined) {
-      issues.push({ path: '/modelRoles', code: 'model_not_found', message: `Unknown model reference: ${ref}` })
+  const profileIds = new Set(Object.keys(config.modelHarnessProfiles ?? {}))
+  for (const profileId of profileIds) {
+    if (!/^[a-z0-9][a-z0-9._-]{0,127}$/.test(profileId)) {
+      issues.push({
+        path: `/modelHarnessProfiles/${profileId}`,
+        code: 'model_harness_profile_id',
+        message: 'Invalid Model Harness Profile ID.'
+      })
+    }
+  }
+  for (const [providerId, provider] of Object.entries(config.providers)) {
+    for (const [modelReference, model] of Object.entries(provider.models)) {
+      if (!isModelReference(modelReference) || !modelReference.startsWith(`${providerId}/`)) {
+        issues.push({
+          path: `/providers/${providerId}/models/${modelReference}`,
+          code: 'model_map_ref',
+          message: 'Model map key must be a complete provider/model reference.'
+        })
+      }
+      if (model.harnessProfile !== undefined && !profileIds.has(model.harnessProfile)) {
+        issues.push({
+          path: `/providers/${providerId}/models/${modelReference}/harnessProfile`,
+          code: 'model_harness_profile_not_found',
+          message: `Unknown Model Harness Profile: ${model.harnessProfile}`
+        })
+      }
+    }
+  }
+  for (const [profileId, profile] of Object.entries(config.modelHarnessProfiles ?? {})) {
+    if (!profile.effort.allowed.includes(profile.effort.default)) {
+      issues.push({
+        path: `/modelHarnessProfiles/${profileId}/effort/default`,
+        code: 'model_harness_profile_effort',
+        message: 'The default effort must be present in the allowed effort list.'
+      })
+    }
+  }
+  for (const [roleName, role] of Object.entries(config.roles)) {
+    const isAgentRole = roleName === 'agent' || roleName === 'subagent'
+    if (isAgentRole && (role.policyPreset === null || config.policyPresets[role.policyPreset] === undefined)) {
+      issues.push({
+        path: `/roles/${roleName}/policyPreset`,
+        code: 'role_policy_preset_not_found',
+        message: 'Agent and Subagent roles must reference an existing Policy preset.'
+      })
+    }
+    if ((roleName === 'agent' || roleName === 'subagent' || roleName === 'compactor')
+      && role.contextStrategy !== 'default') {
+      issues.push({
+        path: `/roles/${roleName}/contextStrategy`,
+        code: 'role_context_strategy',
+        message: 'The v1 Context Strategy must be default.'
+      })
+    }
+    if (roleName === 'compactor' && (role.policyPreset !== null || role.capabilities.length > 0)) {
+      issues.push({
+        path: `/roles/${roleName}`,
+        code: 'role_fields_not_empty',
+        message: 'Compactor policyPreset must be null and capabilities must be empty.'
+      })
+    }
+    if (roleName === 'auto-review' && (role.policyPreset !== null
+      || role.capabilities.length > 0 || role.contextStrategy !== null)) {
+      issues.push({
+        path: `/roles/${roleName}`,
+        code: 'role_fields_not_empty',
+        message: 'Auto Review policyPreset/capabilities/contextStrategy must be empty.'
+      })
+    }
+    const refs: readonly (readonly [string, string])[] = [
+      ['model', role.model],
+      ...role.providerRouting.fallback.map((ref, index) => [`providerRouting/fallback/${index}`, ref] as const)
+    ]
+    if (new Set(role.providerRouting.fallback).size !== role.providerRouting.fallback.length) {
+      issues.push({
+        path: `/roles/${roleName}/providerRouting/fallback`,
+        code: 'fallback_duplicate',
+        message: 'Fallback model references must be unique.'
+      })
+    }
+    for (const [field, ref] of refs) {
+      if (!isModelReference(ref)) {
+        issues.push({ path: `/roles/${roleName}/${field}`, code: 'model_ref', message: `Invalid model reference: ${ref}` })
+      } else if (!Object.values(config.providers).some((provider) => provider.models[ref] !== undefined)) {
+        issues.push({ path: `/roles/${roleName}/${field}`, code: 'model_not_found', message: `Unknown model reference: ${ref}` })
+      } else if (!allowedEffortsForModel(config, ref).includes(role.modelReasoningEffort)) {
+        issues.push({
+          path: `/roles/${roleName}/modelReasoningEffort`,
+          code: 'role_reasoning_effort',
+          message: `The reasoning effort is not allowed for ${ref}.`
+        })
+      }
     }
   }
   if (config.tls.enabled && (config.tls.certFile === null || config.tls.keyFile === null)) {
@@ -253,6 +360,23 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
   }
   if (config.historyRetention.purgeMode === 'after_days' && config.historyRetention.purgeArchivedAfterDays === null) {
     issues.push({ path: '/historyRetention', code: 'purge_days', message: 'after_days requires a positive day count.' })
+  }
+  for (const presetName of Object.keys(config.policyPresets)) {
+    if (Buffer.byteLength(presetName, 'utf8') > 1024) {
+      issues.push({
+        path: `/policyPresets/${presetName}`,
+        code: 'policy_preset_name',
+        message: 'Policy preset names cannot exceed 1024 UTF-8 bytes.'
+      })
+    }
+  }
+  const verificationIds = config.executive.verification.map((item) => item.id)
+  if (new Set(verificationIds).size !== verificationIds.length) {
+    issues.push({
+      path: '/executive/verification',
+      code: 'verification_id_duplicate',
+      message: 'Verification IDs must be unique.'
+    })
   }
   if (config.snapshot.pageSizeMax > 500) {
     issues.push({ path: '/snapshot/pageSizeMax', code: 'page_size_max', message: 'pageSizeMax cannot exceed 500.' })
@@ -263,7 +387,47 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
       message: 'pageSizeDefault cannot exceed pageSizeMax.'
     })
   }
+  const projection = config.contextProjection
+  if (projection?.snip !== undefined && projection.snip.retainedTokens > projection.snip.triggerTokens) {
+    issues.push({
+      path: '/contextProjection/snip/retainedTokens', code: 'projection_budget_order',
+      message: 'snip.retainedTokens cannot exceed snip.triggerTokens.'
+    })
+  }
+  if (projection?.microcompact !== undefined
+    && projection.microcompact.projectedTokens > projection.microcompact.triggerTokens) {
+    issues.push({
+      path: '/contextProjection/microcompact/projectedTokens', code: 'projection_budget_order',
+      message: 'microcompact.projectedTokens cannot exceed microcompact.triggerTokens.'
+    })
+  }
+  if (projection?.contextCollapse !== undefined
+    && projection.contextCollapse.projectedTokens > projection.contextCollapse.triggerTokens) {
+    issues.push({
+      path: '/contextProjection/contextCollapse/projectedTokens', code: 'projection_budget_order',
+      message: 'contextCollapse.projectedTokens cannot exceed contextCollapse.triggerTokens.'
+    })
+  }
   return issues
+}
+
+function allowedEffortsForModel(config: HarnessConfig, reference: string): readonly string[] {
+  const model = Object.values(config.providers)
+    .map((provider) => provider.models[reference])
+    .find((candidate) => candidate !== undefined)
+  if (model?.harnessProfile === undefined) return ['low', 'medium', 'high']
+  return config.modelHarnessProfiles?.[model.harnessProfile]?.effort.allowed ?? []
+}
+
+async function measureFile(path: string): Promise<{ readonly byteLength: number; readonly digest: string }> {
+  const hash = createHash('sha256')
+  let byteLength = 0
+  for await (const chunk of createReadStream(path)) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    byteLength += bytes.byteLength
+    hash.update(bytes)
+  }
+  return { byteLength, digest: `sha256:${hash.digest('hex')}` }
 }
 
 export function resolveConfigPath(workspaceRoot: string, configPath: string): string {

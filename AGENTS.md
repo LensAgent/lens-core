@@ -24,7 +24,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 
 | 改动范围 | 必须读取 |
 |---|---|
-| 技术栈、模块、配置、插件、Worker、启动 | [01 技术栈与模块](./docs/architecture/harness-level3/01-stack-and-module-map.md) |
+| 技术栈、模块、配置、Worker、启动 | [01 技术栈与模块](./docs/architecture/harness-level3/01-stack-and-module-map.md) |
 | HTTP、HTTPS、客户端标识、pair 文件、SSE | [02 HTTP 与 Access](./docs/architecture/harness-level3/02-http-access-contracts.md) |
 | 核心 HTTP Route、请求、响应、分页、状态码 | [02A HTTP Route Schema](./docs/architecture/harness-level3/02a-http-route-schemas.md) |
 | SQLite、DDL、索引、ModelAttempt、Message、Result、Artifact | [03 SQLite 与数据存储](./docs/architecture/harness-level3/03-sqlite-schema-and-content-store.md) |
@@ -44,11 +44,11 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - Context 必须支持追加、编辑、Override、TurnGroup 原子重排、Compaction 和 Fork。最近 Compaction 之前的范围在原 Session 中锁定。
 - ContextOverride 必须在 Tool Result Budget、`snip`、`microcompact`、Context Collapse 之前应用。四层是本地确定性转换，不得修改持久化事实或调用外部服务。
 - Automatic Compaction 使用可靠 Provider usage 的 90% 阈值。Reactive Compaction 每 Step 最多一次，且只重试模型请求。
-- Provider 使用 AI SDK 包。Model Reference 使用 `provider/model`。Compactor 和 Auto Review 都通过普通 Model Gateway。v1 不启动外部 Tokenizer。
+- Provider 使用 AI SDK 包。Model Reference 使用 `provider/model`。Compactor 通过普通 Model Gateway。Auto Review 属于 Policy，不创建 ModelAttempt 或保存模型调用记录。v1 不启动外部 Tokenizer。
 - Automatic Compaction 失败必须终结当前 `READY` Run，并保留 PendingMessage、Run 目标 Message 和 Step pending 标记。用户只能显式创建新 Run 重试。
 - 创建 ModelAttempt 时，`AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities` 必须相对于同一集合快照成立；历史 Manifest 不随当前集合变化。Assignment 只能由用户在 Agent 空闲时刷新；加载只影响下一次 eligible `initial|reactive_compaction` ModelAttempt，`provider_retry|fallback` 继续使用固定 Manifest。
 - 每次 Provider 请求必须创建独立 ModelAttempt。完整结构化 Tool block 才能创建 Call。`call_ordinal` 使用 LLM Tool choice 逻辑顺序。不完整 block 必须保留 ordinal 账本，但不能创建 Call。普通模型文本不得触发执行，旧 Attempt 事件不得改变状态。
-- `auto_approve` 必须创建 `WAITING_REVIEW` Call 和 Auto Review ModelAttempt。只有明确 `approve` 才能进入 `QUEUED`。
+- `auto_approve` 必须创建 `WAITING_REVIEW` Call。Store 只保存 `auto_review_passed`。只有明确 `approve` 才能进入 `QUEUED`。
 - Policy 和并发安全是两个独立判断。无法确定 Effect scope 时使用 `full`。无法确定并发安全时使用串行分区。
 - Call 必须先持久化再派发。分区必须按生成顺序执行。Result 必须按 `call_ordinal` Yield。
 - Instance Claim Coordinator 必须阻止不同 Agent、Step 和 Direct Call 的执行中资源冲突。
@@ -58,7 +58,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - Task 只能在运行对象全部终态后归档。物理删除只能通过受控清理，并必须检查跨 Task Result/Artifact 引用。
 - Recovery 必须终结执行中的 ModelAttempt 和 Call。系统不得自动重试中断对象；存在 Call 时必须保留副作用账本。
 - Node.js 是默认运行时。Bun 必须运行同一份业务代码。
-- 插件可以替换 Harness Port。插件必须声明兼容情况，Harness 不隔离插件代码。
+- v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 migration 或 `Context Build Hook`。插件属于 v2+ 候选能力。
 - Worker 使用普通 OS 子进程。实现不得声称它提供 OS Sandbox。
 - Server shutdown 先停止 ingress 和新派发，再发送取消并等待宽限期，最后提交可确认终态。无法确认的对象留给 Recovery。v1 不实现进程级单实例互斥。
 - Level 2 的 I1-I12 和 A1-A12 是实现与验收边界。
@@ -83,8 +83,8 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 
 - 客户端标识、pair 文件、HTTP、HTTPS 或 TLS。
 - HTTP Route Schema、分页、Runtime Snapshot、SSE 握手、归档或受控清理。
-- Policy、Effect scope、Capability Assignment/加载、Prompt Cache 或插件替换。
-- Provider、Model Role、Auto Review 或 Tokenizer 占位。
+- Policy、Effect scope、Capability Assignment/加载、Prompt Cache 或 Adapter 合同。
+- Provider、Runtime Role、Policy Auto Review 或 Tokenizer 占位。
 - Store 事务、CAS、Context revision 或 Recovery。
 - Context 编辑、Override、TurnGroup、Projection、Compaction、Fork 或跨 Agent Message 复制。
 - ModelAttempt、Tool block 解析、资源 Claim、Partition、Yield 或全局并发限制。
@@ -107,14 +107,14 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 ## 代码规则
 
 - TypeScript 必须开启 `strict`、`noUncheckedIndexedAccess` 和 `exactOptionalPropertyTypes`。
-- Server、Worker 和插件必须使用 ESM。
+- Server 和 Worker 必须使用 ESM。
 - 模块必须通过只读合同和 Port 通信。
 - `contracts` 不得执行 I/O。
 - Store 是唯一 SQLite Adapter。
 - Execution 是唯一普通子进程 Adapter。
 - Access 是唯一 `TrustedIngress` 创建点。
 - 共享业务模块不得导入 `bun:*` 或根据 `process.versions.bun` 改变行为。
-- Store 事务内不得执行网络、Worker、Plugin Hook、正文解析、Compaction 或大文件 I/O。
+- Store 事务内不得执行网络、Worker、正文解析、Compaction 或大文件 I/O。
 - 完成 Tool block 的解析、Call 持久化和顺序分区必须保留原始 `call_ordinal`。
 - Claim admission 与 `QUEUED -> EXECUTING` CAS 必须位于同一个进程内临界区。
 

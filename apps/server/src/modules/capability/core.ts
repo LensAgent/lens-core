@@ -10,7 +10,10 @@ import type {
 import { lensError } from '../../../../../packages/contracts/src/index.js'
 import type { LensStore } from '../store/store.js'
 import { runWorker } from '../execution/worker.js'
-import type { CapabilityRegistry } from './registry.js'
+import { createCapabilityAdapterManifest } from '../adapters/manifests.js'
+import { HarnessConfigSchema } from '../config/schema.js'
+import type { StructuredLogRecorder } from '../observability/structured-log.js'
+import { budgetCapabilityEntries, type CapabilityRegistry } from './registry.js'
 
 export interface CoreSubagentCreateInput {
   readonly parentAgentId: string
@@ -27,20 +30,47 @@ export function registerCoreCapabilities(
   dependencies: {
     readonly store: LensStore
     readonly workspaceRoot: string
+    readonly workerSettings?: () => { readonly timeoutMs: number; readonly outputLimitBytes: number }
+    readonly capabilityInputSettings?: () => { readonly searchResultMaxTokens: number }
     readonly createSubagent?: (input: CoreSubagentCreateInput) => Promise<Readonly<Record<string, unknown>>>
+    readonly logs?: StructuredLogRecorder
   }
 ): void {
-  registry.register(capabilitySearchDefinition, new CapabilitySearchAdapter(registry, dependencies.store))
-  registry.register(echoDefinition, new EchoAdapter())
-  registry.register(fileReadDefinition, new FileReadAdapter(dependencies.workspaceRoot))
-  registry.register(fileWriteDefinition, new FileWriteAdapter(dependencies.workspaceRoot))
-  registry.register(commandRunDefinition, new CommandRunAdapter(dependencies.workspaceRoot))
+  registry.register(
+    capabilitySearchDefinition,
+    new CapabilitySearchAdapter(registry, dependencies.store, dependencies.capabilityInputSettings),
+    createCapabilityAdapterManifest(capabilitySearchDefinition, HarnessConfigSchema.properties.capabilityInput)
+  )
+  registry.register(echoDefinition, new EchoAdapter(), createCapabilityAdapterManifest(echoDefinition))
+  registry.register(
+    fileReadDefinition,
+    new FileReadAdapter(dependencies.workspaceRoot),
+    createCapabilityAdapterManifest(fileReadDefinition)
+  )
+  registry.register(
+    fileWriteDefinition,
+    new FileWriteAdapter(dependencies.workspaceRoot),
+    createCapabilityAdapterManifest(fileWriteDefinition)
+  )
+  registry.register(
+    commandRunDefinition,
+    new CommandRunAdapter(dependencies.workspaceRoot, dependencies.workerSettings, dependencies.logs),
+    createCapabilityAdapterManifest(commandRunDefinition, HarnessConfigSchema.properties.worker)
+  )
   registry.register(subagentCreateDefinition, new SubagentCreateAdapter(
     dependencies.store,
     dependencies.createSubagent
-  ))
-  registry.register(subagentMessageDefinition, new SubagentMessageAdapter(dependencies.store))
-  registry.register(subagentBroadcastDefinition, new SubagentBroadcastAdapter(dependencies.store))
+  ), createCapabilityAdapterManifest(subagentCreateDefinition))
+  registry.register(
+    subagentMessageDefinition,
+    new SubagentMessageAdapter(dependencies.store),
+    createCapabilityAdapterManifest(subagentMessageDefinition)
+  )
+  registry.register(
+    subagentBroadcastDefinition,
+    new SubagentBroadcastAdapter(dependencies.store),
+    createCapabilityAdapterManifest(subagentBroadcastDefinition)
+  )
 }
 
 const capabilitySearchDefinition: CapabilityDefinition = {
@@ -65,7 +95,7 @@ const capabilitySearchDefinition: CapabilityDefinition = {
     { additionalProperties: false }
   ),
   adapterId: 'core.capability-search',
-  staticEffectScope: 'workspace_write',
+  effectAnalyzerId: 'core.capability-search',
   concurrencyAnalyzerId: 'core.agent-capabilities',
   defaultAssignment: 'all_new_agents',
   timeoutMs: 5000,
@@ -203,33 +233,49 @@ const subagentBroadcastDefinition: CapabilityDefinition = {
 class CapabilitySearchAdapter implements CapabilityAdapter {
   constructor(
     private readonly registry: CapabilityRegistry,
-    private readonly store: LensStore
+    private readonly store: LensStore,
+    private readonly settings: (() => { readonly searchResultMaxTokens: number }) | undefined
   ) {}
 
   async execute(input: AdapterInput): Promise<AdapterOutput> {
-    if (input.agentId === null) {
-      return { structured: { matches: this.registry.catalog(undefined, String(input.arguments.query)), loaded: [] } }
-    }
     const query = String(input.arguments.query)
     const kinds = Array.isArray(input.arguments.kinds) ? input.arguments.kinds as string[] : undefined
     const limit = typeof input.arguments.limit === 'number' ? input.arguments.limit : 20
-    const catalog = this.store.agentCapabilities(input.agentId, 'catalog').items as readonly CapabilityCatalogEntryLike[]
+    const catalog = input.agentId === null
+      ? this.registry.catalog()
+      : this.store.assignedCapabilityCatalog(input.agentId)
     const matches = this.registry.catalog(undefined, query)
       .filter((entry) => catalog.some((assigned) => assigned.capability_id === entry.capability_id))
       .filter((entry) => kinds === undefined || kinds.includes(entry.kind))
       .slice(0, limit)
-    const requested = Array.isArray(input.arguments.load) ? input.arguments.load.map(String) : []
-    const loaded = await this.store.loadCapabilitiesFromSearch(
-      input.agentId,
-      requested,
-      matches.map((entry) => entry.capability_id)
+    const budgeted = budgetCapabilityEntries(
+      matches,
+      this.settings?.().searchResultMaxTokens ?? 4000
     )
-    return { structured: { matches, loaded, effective_from: 'next_eligible_model_attempt' } }
+    const requested = Array.isArray(input.arguments.load) ? input.arguments.load.map(String) : []
+    const loaded = input.agentId === null
+      ? []
+      : await this.store.loadCapabilitiesFromSearch(
+          input.agentId,
+          requested,
+          budgeted.entries.map((entry) => entry.capability_id)
+        )
+    const omittedCount = Object.values(budgeted.omittedByKind).reduce((sum, count) => sum + count, 0)
+    return {
+      structured: {
+        matches: budgeted.entries,
+        loaded,
+        effective_from: 'next_eligible_model_attempt',
+        omitted_by_kind: budgeted.omittedByKind,
+        continuation: omittedCount === 0 ? null : { capability_id: 'capability_search' },
+        budget: {
+          configured_tokens: budgeted.configuredTokenBudget,
+          max_utf8_bytes: budgeted.maxUtf8Bytes,
+          budget_verified: budgeted.budgetVerified
+        }
+      }
+    }
   }
-}
-
-interface CapabilityCatalogEntryLike {
-  readonly capability_id?: string
 }
 
 class EchoAdapter implements CapabilityAdapter {
@@ -264,11 +310,19 @@ class FileWriteAdapter implements CapabilityAdapter {
 }
 
 class CommandRunAdapter implements CapabilityAdapter {
-  constructor(private readonly root: string) {}
+  constructor(
+    private readonly root: string,
+    private readonly settings: (() => { readonly timeoutMs: number; readonly outputLimitBytes: number }) | undefined,
+    private readonly logs: StructuredLogRecorder | undefined
+  ) {}
 
   async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const cwdValue = typeof input.arguments.cwd === 'string' ? input.arguments.cwd : '.'
     const cwd = await withinWorkspace(this.root, cwdValue, false)
+    const settings = this.settings?.() ?? {
+      timeoutMs: input.capability.timeoutMs,
+      outputLimitBytes: input.capability.outputLimitBytes
+    }
     const output = await runWorker({
       callId: input.callId,
       command: String(input.arguments.command),
@@ -277,16 +331,23 @@ class CommandRunAdapter implements CapabilityAdapter {
       env: typeof input.arguments.env === 'object' && input.arguments.env !== null
         ? input.arguments.env as Readonly<Record<string, string>>
         : {},
-      timeoutMs: input.capability.timeoutMs,
-      outputLimitBytes: input.capability.outputLimitBytes
-    }, signal)
+      timeoutMs: settings.timeoutMs,
+      stdoutLimitBytes: settings.outputLimitBytes,
+      stderrLimitBytes: settings.outputLimitBytes,
+      outputLimitBytes: settings.outputLimitBytes
+    }, signal, this.logs)
     return {
+      outcome: output.exitCode === 0 && output.signal === null ? 'success' : 'failed',
+      ...(output.exitCode === 0 && output.signal === null ? {} : { errorCode: 'WORKER_EXIT_NONZERO' as const }),
       text: output.stdout,
       structured: {
         exit_code: output.exitCode,
         signal: output.signal,
         stderr: output.stderr,
-        duration_ms: output.durationMs
+        duration_ms: output.durationMs,
+        artifacts: output.artifacts,
+        stdout_truncated: output.stdoutTruncated,
+        stderr_truncated: output.stderrTruncated
       }
     }
   }

@@ -1,6 +1,9 @@
 import { Value } from '@sinclair/typebox/value'
 import {
+  PORT_CONTRACT_VERSIONS,
+  assertAdapterManifestCompatible,
   lensError,
+  type AdapterManifest,
   type CapabilityAdapter,
   type CapabilityCatalogEntry,
   type CapabilityDefinition,
@@ -8,19 +11,35 @@ import {
   type ExecutionRegistryPort
 } from '../../../../../packages/contracts/src/index.js'
 import { canonicalJson, digestJson } from '../../shared/codec.js'
+import type { SchemaIssue } from '../config/runtime.js'
+import type { HarnessConfig } from '../config/schema.js'
 import type { DefinitionSnapshot } from '../store/store.js'
+import { capabilityManifestEffectScopes } from './effects.js'
 
 interface RegisteredCapability extends DefinitionSnapshot {
   readonly adapter: CapabilityAdapter
+  readonly manifest: AdapterManifest
 }
 
 export class CapabilityRegistry implements ExecutionRegistryPort {
   readonly #definitions = new Map<string, RegisteredCapability>()
 
-  register(definition: CapabilityDefinition, adapter: CapabilityAdapter): void {
+  register(
+    definition: CapabilityDefinition,
+    adapter: CapabilityAdapter,
+    manifest: AdapterManifest
+  ): void {
     validateDefinition(definition)
+    for (const effectScope of capabilityManifestEffectScopes(definition)) {
+      assertAdapterManifestCompatible(manifest, {
+        adapterId: definition.adapterId,
+        requiredPortVersions: { capability_adapter: PORT_CONTRACT_VERSIONS.capability_adapter },
+        capabilityId: definition.id,
+        effectScope
+      })
+    }
     if (this.#definitions.has(definition.id)) {
-      throw lensError('PLUGIN_LOAD_FAILED', `Duplicate Capability ID: ${definition.id}`, 503)
+      throw lensError('CAPABILITY_CONFLICT', `Duplicate Capability ID: ${definition.id}`, 503)
     }
     const definitionJson = canonicalJson(definition)
     const definitionDigest = digestJson(definition)
@@ -40,12 +59,17 @@ export class CapabilityRegistry implements ExecutionRegistryPort {
       definitionJson,
       definitionDigest,
       catalogEntry,
-      adapter
+      adapter,
+      manifest: structuredClone(manifest)
     })
   }
 
-  registerDefinition(definition: CapabilityDefinition, adapter: CapabilityAdapter): void {
-    this.register(definition, adapter)
+  registerDefinition(
+    definition: CapabilityDefinition,
+    adapter: CapabilityAdapter,
+    manifest: AdapterManifest
+  ): void {
+    this.register(definition, adapter, manifest)
   }
 
   resolve(capabilityId: string): RegisteredCapability {
@@ -67,10 +91,40 @@ export class CapabilityRegistry implements ExecutionRegistryPort {
     return input as Readonly<Record<string, unknown>>
   }
 
-  snapshotsForNewAgent(): readonly DefinitionSnapshot[] {
+  snapshotsForNewAgent(
+    configuredCapabilityIds: readonly string[] = [],
+    roleName: 'agent' | 'subagent' = 'agent'
+  ): readonly DefinitionSnapshot[] {
+    const issues = this.#roleSelectionIssues(roleName, configuredCapabilityIds)
+    if (issues.length > 0) {
+      throw lensError('CONFIG_INVALID', 'The Runtime Role Capability selection is invalid.', 422, {
+        details: { issue_count: issues.length }
+      })
+    }
+    const configured = new Set(configuredCapabilityIds)
     return this.sorted()
-      .filter((item) => item.definition.defaultAssignment === 'all_new_agents')
+      .filter((item) => item.definition.defaultAssignment === 'all_new_agents'
+        || (item.definition.defaultAssignment === 'configured' && configured.has(item.definition.id)))
       .map(snapshotOnly)
+  }
+
+  configReferenceIssues(config: Readonly<HarnessConfig>): readonly SchemaIssue[] {
+    const issues = [
+      ...this.#roleSelectionIssues('agent', config.roles.agent.capabilities),
+      ...this.#roleSelectionIssues('subagent', config.roles.subagent.capabilities)
+    ]
+    for (const [presetName, preset] of Object.entries(config.policyPresets)) {
+      for (const capabilityId of Object.keys(preset.capabilities)) {
+        if (!this.#definitions.has(capabilityId)) {
+          issues.push({
+            path: `/policyPresets/${presetName}/capabilities/${capabilityId}`,
+            code: 'policy_capability_not_found',
+            message: `Unknown Capability ID: ${capabilityId}`
+          })
+        }
+      }
+    }
+    return issues
   }
 
   allSnapshots(): readonly DefinitionSnapshot[] {
@@ -86,7 +140,14 @@ export class CapabilityRegistry implements ExecutionRegistryPort {
   }
 
   get digest(): string {
-    return digestJson(this.sorted().map((item) => item.catalogEntry))
+    return digestJson(this.sorted().map((item) => ({
+      catalog_entry: item.catalogEntry,
+      adapter_manifest: item.manifest
+    })))
+  }
+
+  adapterManifests(): readonly AdapterManifest[] {
+    return this.sorted().map((item) => structuredClone(item.manifest))
   }
 
   private sorted(): readonly RegisteredCapability[] {
@@ -96,6 +157,27 @@ export class CapabilityRegistry implements ExecutionRegistryPort {
         `${right.definition.kind}\u0000${right.definition.id}\u0000${right.definition.version}`
       )
     )
+  }
+
+  #roleSelectionIssues(roleName: 'agent' | 'subagent', capabilityIds: readonly string[]): SchemaIssue[] {
+    const issues: SchemaIssue[] = []
+    for (const capabilityId of capabilityIds) {
+      const registered = this.#definitions.get(capabilityId)
+      if (registered === undefined) {
+        issues.push({
+          path: `/roles/${roleName}/capabilities`,
+          code: 'role_capability_not_found',
+          message: `Unknown Capability ID: ${capabilityId}`
+        })
+      } else if (registered.definition.defaultAssignment !== 'configured') {
+        issues.push({
+          path: `/roles/${roleName}/capabilities`,
+          code: 'role_capability_assignment_mode',
+          message: `Capability ${capabilityId} is not configurable through a Runtime Role.`
+        })
+      }
+    }
+    return issues
   }
 }
 
@@ -130,6 +212,83 @@ export function searchCatalog(
   )
 }
 
+export interface BudgetedCapabilityEntries {
+  readonly entries: readonly CapabilityCatalogEntry[]
+  readonly omittedByKind: Readonly<Record<CapabilityKind, number>>
+  readonly configuredTokenBudget: number
+  readonly maxUtf8Bytes: number
+  readonly budgetVerified: false
+}
+
+export function budgetCapabilityEntries(
+  entries: readonly CapabilityCatalogEntry[],
+  configuredTokenBudget: number
+): BudgetedCapabilityEntries {
+  if (!Number.isSafeInteger(configuredTokenBudget) || configuredTokenBudget <= 0) {
+    throw lensError('CONFIG_INVALID', 'The Capability input budget is invalid.', 422)
+  }
+  const maxUtf8Bytes = Math.min(
+    configuredTokenBudget,
+    Math.floor(Number.MAX_SAFE_INTEGER / 4)
+  ) * 4
+  const included: CapabilityCatalogEntry[] = []
+  const omittedByKind: Record<CapabilityKind, number> = {
+    command: 0,
+    function: 0,
+    tool: 0,
+    mcp: 0,
+    skill: 0,
+    lsp: 0
+  }
+  let used = Buffer.byteLength(canonicalJson({ version: 'capability-entry-budget-v1', entries: [] }), 'utf8')
+  let exhausted = false
+  for (const entry of entries) {
+    const bytes = Buffer.byteLength(canonicalJson(entry), 'utf8') + 1
+    if (!exhausted && used + bytes <= maxUtf8Bytes) {
+      included.push(structuredClone(entry))
+      used += bytes
+    } else {
+      exhausted = true
+      omittedByKind[entry.kind] += 1
+    }
+  }
+  return Object.freeze({
+    entries: Object.freeze(included),
+    omittedByKind: Object.freeze(omittedByKind),
+    configuredTokenBudget,
+    maxUtf8Bytes,
+    budgetVerified: false as const
+  })
+}
+
+export function buildCapabilityCatalogView(
+  entries: readonly CapabilityCatalogEntry[],
+  configuredTokenBudget: number
+): Readonly<Record<string, unknown>> {
+  const ordered = [...entries].sort((left, right) =>
+    loadOrder(left.load_mode) - loadOrder(right.load_mode)
+    || compareCodePoint(left.kind, right.kind)
+    || compareCodePoint(left.capability_id, right.capability_id)
+    || compareCodePoint(left.definition_version, right.definition_version)
+  )
+  const budgeted = budgetCapabilityEntries(ordered, configuredTokenBudget)
+  const omittedCount = Object.values(budgeted.omittedByKind).reduce((sum, count) => sum + count, 0)
+  return Object.freeze({
+    version: 'capability-catalog-view-v1',
+    entries: budgeted.entries,
+    omitted_by_kind: budgeted.omittedByKind,
+    continuation: omittedCount === 0 ? null : Object.freeze({
+      capability_id: 'capability_search',
+      instruction: 'Search the complete assigned Capability Catalog.'
+    }),
+    budget: Object.freeze({
+      configured_tokens: budgeted.configuredTokenBudget,
+      max_utf8_bytes: budgeted.maxUtf8Bytes,
+      budget_verified: budgeted.budgetVerified
+    })
+  })
+}
+
 function snapshotOnly(item: RegisteredCapability): DefinitionSnapshot {
   return {
     definition: item.definition,
@@ -141,16 +300,16 @@ function snapshotOnly(item: RegisteredCapability): DefinitionSnapshot {
 
 function validateDefinition(definition: CapabilityDefinition): void {
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(definition.id)) {
-    throw lensError('PLUGIN_LOAD_FAILED', 'A Capability ID is invalid.', 503)
+    throw lensError('CAPABILITY_DEFINITION_INVALID', 'A Capability ID is invalid.', 503)
   }
   if (definition.modelSurfaces.length === 0 || new Set(definition.modelSurfaces).size !== definition.modelSurfaces.length) {
-    throw lensError('PLUGIN_LOAD_FAILED', 'Capability model surfaces are invalid.', 503)
+    throw lensError('CAPABILITY_DEFINITION_INVALID', 'Capability model surfaces are invalid.', 503)
   }
   if (definition.modelSurfaces.includes('callable_schema') && definition.inputSchema === undefined) {
-    throw lensError('PLUGIN_LOAD_FAILED', 'A callable Capability requires an input schema.', 503)
+    throw lensError('CAPABILITY_DEFINITION_INVALID', 'A callable Capability requires an input schema.', 503)
   }
   if (definition.modelSurfaces.includes('prompt_instruction') && definition.promptText === undefined) {
-    throw lensError('PLUGIN_LOAD_FAILED', 'An instructional Capability requires prompt text.', 503)
+    throw lensError('CAPABILITY_DEFINITION_INVALID', 'An instructional Capability requires prompt text.', 503)
   }
 }
 
@@ -160,4 +319,8 @@ function asciiLower(value: string): string {
 
 function compareCodePoint(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0
+}
+
+function loadOrder(value: CapabilityCatalogEntry['load_mode']): number {
+  return value === 'eager' ? 0 : 1
 }
