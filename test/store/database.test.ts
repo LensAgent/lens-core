@@ -1,6 +1,9 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import { describe, expect, it } from 'vitest'
-import { applySqlMigrationAtomically } from '../../apps/server/src/modules/store/database.js'
+import { applySqlMigrationAtomically, openDatabase } from '../../apps/server/src/modules/store/database.js'
 
 describe('SQLite migration application', () => {
   it('rolls back DDL, DML, and the version row together and can retry the same version', () => {
@@ -49,6 +52,35 @@ describe('SQLite migration application', () => {
       expect(tableExists(database, 'added')).toBe(true)
     } finally {
       database.close()
+    }
+  })
+
+  it('upgrades an existing version 1 database to the frontend API ledger exactly once', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'lens-migration-'))
+    const databasePath = join(directory, 'lens.db')
+    try {
+      const versionOne = new Database(databasePath)
+      versionOne.exec(await readFile(resolve('migrations/001-core.sql'), 'utf8'))
+      versionOne.prepare('INSERT INTO tasks(task_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)')
+        .run('task:preserved', 'Preserved', '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z')
+      versionOne.close()
+
+      const upgraded = openDatabase(resolve('.'), databasePath)
+      expect(tableExists(upgraded, 'frontend_ingress_requests')).toBe(true)
+      expect(upgraded.prepare('SELECT title FROM tasks WHERE task_id = ?').pluck().get('task:preserved'))
+        .toBe('Preserved')
+      expect(upgraded.prepare(
+        "SELECT count(*) FROM schema_migrations WHERE owner_id = 'core' AND version = 2"
+      ).pluck().get()).toBe(1)
+      upgraded.close()
+
+      const reopened = openDatabase(resolve('.'), databasePath)
+      expect(reopened.prepare(
+        "SELECT count(*) FROM schema_migrations WHERE owner_id = 'core' AND version = 2"
+      ).pluck().get()).toBe(1)
+      reopened.close()
+    } finally {
+      await rm(directory, { recursive: true, force: true })
     }
   })
 })

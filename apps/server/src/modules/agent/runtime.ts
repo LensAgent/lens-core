@@ -394,14 +394,35 @@ export class AgentRuntime {
     const assignmentCapabilityIds = this.registry
       .snapshotsForNewAgent(role.capabilities, 'subagent')
       .map((snapshot) => snapshot.definition.id)
+    const sourceContextRevision = input.forkContext === 'none'
+      ? null
+      : Number((this.store.agentDetail(input.parentAgentId).session as Readonly<Record<string, unknown>>).context_revision)
     const resolvedInput = {
       ...input,
       model,
       modelReasoningEffort,
       policyPreset: role.policyPreset,
-      assignmentCapabilityIds
+      assignmentCapabilityIds,
+      requestedForkContext: input.forkContext,
+      sourceContextRevision
     }
-    if (input.forkContext !== 'compact') return this.store.createSubagent(resolvedInput)
+    const decorate = (
+      created: Readonly<Record<string, unknown>>,
+      effectiveForkContext: 'full' | 'compact' | 'none',
+      sourceRevision: number | null
+    ): Readonly<Record<string, unknown>> => ({
+      ...created,
+      requested_fork_context: input.forkContext,
+      effective_fork_context: effectiveForkContext,
+      source_context_revision: sourceRevision
+    })
+    if (input.forkContext !== 'compact') {
+      return decorate(
+        await this.store.createSubagent(resolvedInput),
+        input.forkContext,
+        sourceContextRevision
+      )
+    }
     const configDigest = digestJson(configSnapshot)
     const compactorModel = configSnapshot.roles.compactor.model
     const source = this.store.compactForkSource(
@@ -413,7 +434,11 @@ export class AgentRuntime {
       this.#contextBuildOptions(configSnapshot, configDigest, compactorModel)
     )
     if (source.changed !== true) {
-      return this.store.createSubagent({ ...resolvedInput, forkContext: 'full' })
+      return decorate(
+        await this.store.createSubagent({ ...resolvedInput, forkContext: 'full' }),
+        'full',
+        Number(source.context_revision)
+      )
     }
     const key = digestJson({
       parent_agent_id: input.parentAgentId,
@@ -429,10 +454,14 @@ export class AgentRuntime {
       this.#compactForks.set(key, compacted)
       void compacted.catch(() => this.#compactForks.delete(key))
     }
-    return this.store.createSubagent({
-      ...resolvedInput,
-      compactFork: await compacted
-    })
+    return decorate(
+      await this.store.createSubagent({
+        ...resolvedInput,
+        compactFork: await compacted
+      }),
+      'compact',
+      Number(source.context_revision)
+    )
   }
 
   async #buildCompactFork(

@@ -8,7 +8,7 @@ import type {
   CapabilityDefinition
 } from '../../../../../packages/contracts/src/index.js'
 import { lensError } from '../../../../../packages/contracts/src/index.js'
-import type { LensStore } from '../store/store.js'
+import type { FrontendIngress, LensStore } from '../store/store.js'
 import { runWorker } from '../execution/worker.js'
 import { createCapabilityAdapterManifest } from '../adapters/manifests.js'
 import { HarnessConfigSchema } from '../config/schema.js'
@@ -23,6 +23,7 @@ export interface CoreSubagentCreateInput {
   readonly modelReasoningEffort?: string
   readonly initialPrompt?: string
   readonly initialMessage?: string
+  readonly frontendReplay?: FrontendIngress
 }
 
 export function registerCoreCapabilities(

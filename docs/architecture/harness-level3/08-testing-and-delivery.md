@@ -469,7 +469,7 @@ SQLite 集成测试必须执行完整 DDL，并启用 `PRAGMA foreign_keys=ON`�
 
 Preparation metadata 测试必须证明 Store 不能新增 format 1 行。新 Attempt 必须使用 format 2，并写齐全部必需字段，包括非 null `provider_cache_json`。DDL 中 format 1 的可空摘要必须保持可读，Route 必须返回 `null`。当前测试不得声称 `001-core.sql` 会把旧数据库转换为 format 1。
 
-`001-core.sql` 的 DDL/DML 和 `schema_migrations` 行必须原子提交。故障注入必须覆盖 DDL、DML 和写版本行失败。失败后 schema 与数据保持 migration 前状态，重新启动可以重试 version 1。
+`001-core.sql` 和 `002-frontend-api.sql` 必须分别把 DDL/DML 和对应 `schema_migrations` 行原子提交。故障注入必须覆盖 DDL、DML 和写版本行失败。空库必须依次到达 version 2。已有 version 1 数据库必须保留原数据并原子升级到 version 2。version 2 失败时，version 1 schema 和数据保持不变，重新启动可以重试 version 2。每个版本只能记录一次。
 
 Cache Planner 不得把旧 `volatile` 或 Dynamic Tail metadata 转换或读取为 Segment stability。Format 2 Attempt 只能写显式 `stable|dynamic|unknown` 和 Prefix Barrier。
 
@@ -513,6 +513,8 @@ Runtime Snapshot 测试必须覆盖未归档 Task、Agent、AgentSession、Pendi
 历史 Route 必须覆盖 02A 第 2 节定义的 keyset、opaque cursor、过滤摘要、`collection_revision`、`PAGE_CURSOR_INVALID` 和 `PAGE_REVISION_CONFLICT`。无关集合的事务不得使 cursor 失效。同一集合任一 item 的返回字段变化必须使 cursor 失效。Message、ModelAttempt、Call、Result、Artifact 和 ContextOverride 必须能从摘要追踪到对象 Route；Partition 等 owner-scoped 摘要可以追踪到明确的分页 Route。归档 Task 的历史页在清理前保持稳定。
 
 HTTP Contract test 必须为 02A 的每个核心 Route 验证 TypeBox Params、Query、Headers、Body、success、error、保留字段、状态码和 Content-Type。测试必须覆盖默认值、未知或重复 query、严格 integer/boolean 转换、共享 ID/digest/RFC 3339/UTF-8 文本/Model Reference Schema、Provider ID 小写与首字符规则、数组唯一性和上限、超过 1000 个 Group 的完整 Context 重排、Projection stage 枚举、缺失或重复 Idempotency-Key 和稳定 wire digest。空的响应正文和空配置候选必须可编码，普通 Message/Context 请求空正文必须拒绝。外部配置文件超过 2 MiB 时，Config GET 必须返回完整文件摘要、`content=null`、`content_omitted=true` 和规范 uint64 十进制 byte 大小，不返回超限正文。外部 `provider_call_id` 可以包含 Opaque ID 禁止但 Provider Schema 允许的 Unicode 或空格，ASCII control 和超过 byte 上限的值必须在 Provider ingress 和 Store 两层拒绝，并按 `MODEL_TOOL_BLOCK_INVALID` 终结流。Message 和 Direct Call 缺少 Header 必须分别在通用 Schema 错误前返回 `428 MESSAGE_REQUEST_KEY_REQUIRED` 和 `428 DIRECT_REQUEST_KEY_REQUIRED`。Artifact 下载必须单独覆盖 `200`、单 Range `206`、`ETag`、`Content-Range` 和 `416`。
+
+CORE-01 至 CORE-21 的 Contract test 还必须覆盖：detail 关联引用和敏感字段排除；四条 Batch Route 的 1 至 1,000 个唯一 ID、请求顺序、`missing_ids` 和同一 `state_revision`；CORE-09 的 Step/Call 独立 cursor 及 `(step_ordinal, call_ordinal, call_id)` 跨 Step 顺序；CORE-10 至 CORE-12 的持久化 replay、摘要冲突、目标校验和广播拓扑；TurnGroup 的真实多页和 Context revision 冲突；Projection Decision 的真实多页和独立 collection revision 冲突；Projection 写入和 reset 不改变 Context revision 或 `state_revision`；Step Output 的 `none|partial_attempt|assistant_message`；Capability assignment；Goal 截断与 source digest；Config options 和 Runtime diagnostics/storage 的敏感字段边界。CORE-10 至 CORE-12 缺少、重复或非法 `Idempotency-Key` 必须返回 `400 IDEMPOTENCY_KEY_INVALID`。
 
 Revision wire 测试必须覆盖 `0`、JavaScript safe integer 边界以上的合法值、SQLite int64 最大值、前导零、负数、20 位溢出和非数字。`state_revision` 和 `metadata_revision` 必须使用精确整数比较；测试必须包含字符串字典序与数值顺序相反的值。`collection_revision` 必须分别覆盖规范十进制、`<task revision>:<archived_at>` 和 digest，并且只能执行完整字符串相等比较。
 
@@ -689,7 +691,7 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 
 发布前必须满足：
 
-- `001-core.sql` 从空库原子创建 version 1 基线。v1 不声明旧数据库增量升级支持。
+- 空库按顺序原子应用 `001-core.sql` version 1 和 `002-frontend-api.sql` version 2。已有 version 1 数据库原子升级到 version 2，并保留原数据。
 - Access 白名单合同通过。
 - 完整 HTTP Route Schema、Runtime Snapshot、历史分页和 SSE 握手合同通过。
 - Config 和 Adapter 合同通过。

@@ -1,4 +1,4 @@
-import { readdir, rm } from 'node:fs/promises'
+import { readdir, rm, stat } from 'node:fs/promises'
 import { relative, resolve, sep } from 'node:path'
 import { Mutex } from '../../shared/mutex.js'
 
@@ -16,6 +16,25 @@ export class ArtifactCoordinator {
 
   pendingPaths(): readonly string[] {
     return [...this.#pending]
+  }
+
+  async stats(root: string): Promise<{
+    readonly fileCount: number
+    readonly pendingCount: number
+    readonly bytes: number
+  }> {
+    return this.#mutex.runExclusive(async () => {
+      const files = await listFiles(resolve(root))
+      let bytes = 0
+      for (const file of files) {
+        bytes += (await stat(file)).size
+      }
+      return {
+        fileCount: files.length,
+        pendingCount: this.#pending.size,
+        bytes
+      }
+    })
   }
 
   async register(path: string): Promise<void> {

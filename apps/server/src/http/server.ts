@@ -30,6 +30,7 @@ import type { EventBus } from '../modules/events/event-bus.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../modules/observability/structured-log.js'
 import { resolveConfiguredModelHarnessProfile } from '../modules/model/model-profile.js'
 import type {
+  FrontendIngress,
   LensStore,
   StorePageWindow,
   StoreWindowedPage
@@ -123,6 +124,32 @@ const OverrideTargetKind = Type.Union([
   Type.Literal('message_part'), Type.Literal('call')
 ])
 const OverrideMode = Type.Union([Type.Literal('replace'), Type.Literal('append_note')])
+const ForkContext = Type.Union([Type.Literal('full'), Type.Literal('compact'), Type.Literal('none')])
+const BatchIds = Type.Array(Id, { minItems: 1, maxItems: 1000, uniqueItems: true })
+const SubagentBody = Type.Object({
+  name: ShortText,
+  fork_context: ForkContext,
+  model_reference: Type.Optional(ModelRef),
+  model_reasoning_effort: Type.Optional(Identifier),
+  initial_prompt: Type.Optional(Text),
+  initial_message: Type.Optional(Text)
+}, { additionalProperties: false })
+const SubagentMessageBody = Type.Object({
+  target_agent_id: Id,
+  message: Text
+}, { additionalProperties: false })
+const SubagentBroadcastBody = Type.Object({ message: Text }, { additionalProperties: false })
+const TimelineQuery = Type.Object({
+  step_limit: Type.Optional(Type.String({ pattern: '^[0-9]+$', maxLength: 3 })),
+  step_cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, pattern: '^[A-Za-z0-9_-]+={0,2}$' })),
+  call_limit: Type.Optional(Type.String({ pattern: '^[0-9]+$', maxLength: 3 })),
+  call_cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, pattern: '^[A-Za-z0-9_-]+={0,2}$' })),
+  include_calls: Type.Optional(Type.Union([Type.Literal('true'), Type.Literal('false')]))
+}, { additionalProperties: false })
+const TurnGroupQuery = Type.Object({
+  ...PageQueryProperties,
+  direction: Type.Optional(Type.Union([Type.Literal('forward'), Type.Literal('backward')]))
+}, { additionalProperties: false })
 
 export interface ServerDependencies {
   readonly workspaceRoot: string
@@ -194,11 +221,17 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
 
   app.addHook('preValidation', async (request) => {
     if (!request.url.startsWith('/api/v1/')) return
-    const route = request.routeOptions.url
+    const route = request.routeOptions.url ?? ''
     if (request.method === 'POST' && route === '/api/v1/agents/:agent_id/messages') {
       idempotencyKey(request, 'MESSAGE_REQUEST_KEY_REQUIRED')
     } else if (request.method === 'POST' && route === '/api/v1/calls') {
       idempotencyKey(request, 'DIRECT_REQUEST_KEY_REQUIRED')
+    } else if (request.method === 'POST' && [
+      '/api/v1/agents/:agent_id/subagents',
+      '/api/v1/agents/:agent_id/subagent-messages',
+      '/api/v1/agents/:agent_id/subagent-broadcasts'
+    ].includes(route)) {
+      idempotencyKey(request, 'IDEMPOTENCY_KEY_INVALID')
     }
     if (route === '/api/v1/events' && duplicateHeader(request, 'last-event-id')) {
       throw lensError('SCHEMA_INVALID', 'Last-Event-ID must appear at most once.', 400)
@@ -768,6 +801,307 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     return reply.send(createReadStream(artifact.path, { start: range.start, end: range.end }))
   })
 
+  app.get('/api/v1/context/:context_item_id', { schema: {
+    params: IdParams('context_item_id'), querystring: Empty
+  } }, async (request) => success(
+    dependencies.store.contextItemDetail(request.params.context_item_id), request.id
+  ))
+  app.get('/api/v1/runs/:run_id', { schema: {
+    params: IdParams('run_id'), querystring: Empty
+  } }, async (request) => success(
+    dependencies.store.runDetail(request.params.run_id), request.id
+  ))
+  app.get('/api/v1/steps/:step_id', { schema: {
+    params: IdParams('step_id'), querystring: Empty
+  } }, async (request) => success(
+    dependencies.store.stepDetail(request.params.step_id), request.id
+  ))
+  app.get('/api/v1/steps/:step_id/output', { schema: {
+    params: IdParams('step_id'), querystring: Empty
+  } }, async (request) => success(
+    dependencies.store.stepOutput(request.params.step_id), request.id
+  ))
+
+  app.post('/api/v1/context-items/batch', { schema: {
+    body: Type.Object({ context_item_ids: BatchIds }, { additionalProperties: false })
+  } }, async (request) => success(
+    dependencies.store.contextItemsBatch(request.body.context_item_ids), request.id
+  ))
+  app.post('/api/v1/messages/batch', { schema: {
+    body: Type.Object({ message_ids: BatchIds }, { additionalProperties: false })
+  } }, async (request) => success(
+    dependencies.store.messagesBatch(request.body.message_ids), request.id
+  ))
+  app.post('/api/v1/results/batch', { schema: {
+    body: Type.Object({ result_ids: BatchIds }, { additionalProperties: false })
+  } }, async (request) => success(
+    dependencies.store.resultsBatch(request.body.result_ids), request.id
+  ))
+  app.post('/api/v1/calls/batch', { schema: {
+    body: Type.Object({ call_ids: BatchIds }, { additionalProperties: false })
+  } }, async (request) => success(
+    dependencies.store.callsBatch(request.body.call_ids), request.id
+  ))
+
+  app.get('/api/v1/runs/:run_id/timeline', { schema: {
+    params: IdParams('run_id'), querystring: TimelineQuery
+  } }, async (request) => {
+    const route = `/api/v1/runs/${request.params.run_id}/timeline`
+    const stepRoute = `${route}:steps`
+    const callRoute = `${route}:calls`
+    const includeCalls = request.query.include_calls !== 'false'
+    const stepFilters = { run_id: request.params.run_id }
+    const stepWindow = timelineStoreWindow(
+      request.query.step_limit,
+      request.query.step_cursor,
+      stepRoute,
+      stepFilters,
+      dependencies
+    )
+    const callFilters = { run_id: request.params.run_id }
+    const callWindow = includeCalls
+      ? timelineStoreWindow(
+          request.query.call_limit,
+          request.query.call_cursor,
+          callRoute,
+          callFilters,
+          dependencies
+        )
+      : undefined
+    const timeline = dependencies.store.runTimeline(
+      request.params.run_id,
+      stepWindow,
+      callWindow,
+      includeCalls
+    ) as unknown as Readonly<Record<string, unknown>>
+    const steps = timeline.steps as StoreWindowedPage<Readonly<Record<string, unknown>>>
+    const calls = timeline.calls === null || timeline.calls === undefined
+      ? null
+      : timeline.calls as StoreWindowedPage<Readonly<Record<string, unknown>>>
+    return success({
+      ...timeline,
+      steps: timelinePage(steps, stepRoute, stepFilters, (item) => {
+        const step = item.step as Readonly<Record<string, unknown>>
+        return [Number(step.step_ordinal), String(step.step_id)]
+      }),
+      calls: calls === null
+        ? null
+        : timelinePage(calls, callRoute, callFilters, (item) => [
+            Number(item.step_ordinal),
+            Number(item.call_ordinal),
+            String(item.call_id)
+          ])
+    }, request.id)
+  })
+
+  app.post('/api/v1/agents/:agent_id/subagents', { schema: {
+    params: IdParams('agent_id'), body: SubagentBody
+  } }, async (request, reply) => {
+    const key = idempotencyKey(request, 'IDEMPOTENCY_KEY_INVALID')
+    const ingress = frontendIngress(request, key, {
+      agent_id: request.params.agent_id,
+      ...request.body
+    })
+    const result = await dependencies.store.withFrontendIngressLock(
+      `${ingress.clientId}:${ingress.route}:${ingress.requestId}`,
+      async () => {
+        const replay = dependencies.store.frontendReplay(ingress)
+        if (replay !== null) return replay as Readonly<Record<string, unknown>>
+        return dependencies.agentRuntime.createSubagent({
+          parentAgentId: request.params.agent_id,
+          name: request.body.name,
+          forkContext: request.body.fork_context,
+          ...(request.body.model_reference === undefined ? {} : { model: request.body.model_reference }),
+          ...(request.body.model_reasoning_effort === undefined
+            ? {} : { modelReasoningEffort: request.body.model_reasoning_effort }),
+          ...(request.body.initial_prompt === undefined ? {} : { initialPrompt: request.body.initial_prompt }),
+          ...(request.body.initial_message === undefined ? {} : { initialMessage: request.body.initial_message }),
+          frontendReplay: ingress
+        })
+      }
+    )
+    const agent = result.agent as Readonly<Record<string, unknown>>
+    dependencies.agentRuntime.kick(String(agent.agent_id))
+    return reply.status(201).send(success(result, request.id))
+  })
+  app.post('/api/v1/agents/:agent_id/subagent-messages', { schema: {
+    params: IdParams('agent_id'), body: SubagentMessageBody
+  } }, async (request, reply) => {
+    const key = idempotencyKey(request, 'IDEMPOTENCY_KEY_INVALID')
+    const ingress = frontendIngress(request, key, {
+      agent_id: request.params.agent_id,
+      ...request.body
+    })
+    const result = await dependencies.store.withFrontendIngressLock(
+      `${ingress.clientId}:${ingress.route}:${ingress.requestId}`,
+      async () => {
+        const replay = dependencies.store.frontendReplay(ingress)
+        if (replay !== null) return replay as Readonly<Record<string, unknown>>
+        return dependencies.store.sendSubagentMessage(
+          request.params.agent_id,
+          request.body.target_agent_id,
+          request.body.message,
+          ingress
+        )
+      }
+    )
+    dependencies.agentRuntime.kick(request.body.target_agent_id)
+    return reply.status(202).send(success(result, request.id))
+  })
+  app.post('/api/v1/agents/:agent_id/subagent-broadcasts', { schema: {
+    params: IdParams('agent_id'), body: SubagentBroadcastBody
+  } }, async (request, reply) => {
+    const key = idempotencyKey(request, 'IDEMPOTENCY_KEY_INVALID')
+    const ingress = frontendIngress(request, key, {
+      agent_id: request.params.agent_id,
+      ...request.body
+    })
+    const result = await dependencies.store.withFrontendIngressLock(
+      `${ingress.clientId}:${ingress.route}:${ingress.requestId}`,
+      async () => {
+        const replay = dependencies.store.frontendReplay(ingress)
+        if (replay !== null) return replay as Readonly<Record<string, unknown>>
+        return dependencies.store.broadcastSubagentMessage(
+          request.params.agent_id,
+          request.body.message,
+          ingress
+        )
+      }
+    ) as Readonly<Record<string, unknown>>
+    for (const target of arrayRecords(result.targets)) {
+      const targetAgentId = target.agent_id
+      if (typeof targetAgentId === 'string') dependencies.agentRuntime.kick(targetAgentId)
+    }
+    return reply.status(202).send(success(result, request.id))
+  })
+
+  app.get('/api/v1/capabilities/:capability_id', { schema: {
+    params: IdParams('capability_id'), querystring: Empty
+  } }, async (request) => success(
+    dependencies.registry.detail(request.params.capability_id), request.id
+  ))
+  app.get('/api/v1/agents/:agent_id/capabilities/:capability_id', { schema: {
+    params: Type.Object({ agent_id: Id, capability_id: Id }, { additionalProperties: false }),
+    querystring: Empty
+  } }, async (request) => {
+    dependencies.store.agentDetail(request.params.agent_id)
+    const detail = dependencies.registry.detail(request.params.capability_id)
+    const assignment = dependencies.store.agentCapabilityDetail(
+      request.params.agent_id,
+      request.params.capability_id
+    )
+    if (assignment.assignment === null) {
+      throw lensError('CAPABILITY_NOT_ASSIGNED', 'The Capability is not assigned to this Agent.', 422)
+    }
+    return success({
+      ...detail,
+      assignment: assignment.assignment,
+      loaded: assignment.loaded
+    }, request.id)
+  })
+  app.get('/api/v1/config/options', { schema: { querystring: Empty } }, async (request) => success(
+    buildConfigOptions(dependencies), request.id
+  ))
+
+  app.get('/api/v1/agents/:agent_id/context/turn-groups', { schema: {
+    params: IdParams('agent_id'), querystring: TurnGroupQuery
+  } }, async (request) => success(
+    paginateStorePage(
+      (window) => dependencies.store.turnGroups(
+        request.params.agent_id,
+        request.query.direction ?? 'backward',
+        window
+      ),
+      `/api/v1/agents/${request.params.agent_id}/context/turn-groups`,
+      { direction: request.query.direction ?? 'backward' },
+      request.query,
+      dependencies,
+      (item) => [Number(item.ordinal), String(item.turn_group_id)]
+    ), request.id
+  ))
+  app.get('/api/v1/agents/:agent_id/context/projection/decisions', { schema: {
+    params: IdParams('agent_id'), querystring: PageQuery
+  } }, async (request) => success(
+    paginateStorePage(
+      (window) => dependencies.store.projectionDecisionsPage(request.params.agent_id, window),
+      `/api/v1/agents/${request.params.agent_id}/context/projection/decisions`,
+      {},
+      request.query,
+      dependencies,
+      (item) => [
+        String(item.created_at),
+        String(item.anchor_context_item_id),
+        String(item.stage),
+        String(item.decision_key)
+      ]
+    ), request.id
+  ))
+  app.get('/api/v1/steps/:step_id/goal', { schema: {
+    params: IdParams('step_id'), querystring: Empty
+  } }, async (request) => {
+    const goal = dependencies.store.currentGoalView(
+      request.params.step_id,
+      dependencies.config.current.autoReview.goalMaxBytes
+    )
+    return success({
+      step_id: goal.step_id,
+      source_digest: goal.source_digest,
+      source_byte_length: goal.source_byte_length,
+      truncated: goal.truncated,
+      messages: goal.messages
+    }, request.id)
+  })
+
+  app.get('/api/v1/runtime/diagnostics', { schema: { querystring: Empty } }, async (request) =>
+    dependencies.events.withMetadataSnapshot((metadata) => success({
+      instance_epoch: dependencies.events.instanceEpoch,
+      state_revision: dependencies.store.stateRevision,
+      metadata_revision: metadata.metadataRevision,
+      config_digest: metadata.digests.configDigest,
+      pair_digest: metadata.digests.pairDigest,
+      runtime_contract_digest: metadata.digests.runtimeContractDigest,
+      readiness: {
+        status: dependencies.readiness.mode === 'full' && dependencies.readiness.blocker === null ? 'ready' : 'blocked',
+        blocker_code: dependencies.readiness.blocker?.code ?? null
+      },
+      pending_restart: [...dependencies.config.pendingRestart],
+      access_contract: CORE_ACCESS_CONTRACT
+    }, request.id))
+  )
+  app.get('/api/v1/runtime/operations', { schema: { querystring: Empty } }, async (request) => {
+    const summary = dependencies.store.runtimeOperationSummary()
+    return success({
+      scheduler: { status: 'running' },
+      recovery: { status: 'managed_by_runtime' },
+      active_attempt_ids: summary.active_attempt_ids,
+      active_call_ids: summary.active_call_ids,
+      unconfirmed_attempt_ids: dependencies.agentRuntime.unconfirmedAttemptIds(),
+      unconfirmed_call_ids: dependencies.directCalls.unconfirmedCallIds(),
+      maintenance: { status: 'background' }
+    }, request.id)
+  })
+  app.get('/api/v1/runtime/storage', { schema: { querystring: Empty } }, async (request) => {
+    const raw = await dependencies.store.storageStats(
+      resolve(dependencies.workspaceRoot, dependencies.config.current.artifacts.directory)
+    )
+    return success({
+      database: {
+        size_bytes: raw.database_size_bytes,
+        entity_counts: raw.database_entity_counts
+      },
+      artifacts: {
+        file_count: raw.artifact_file_count,
+        referenced_count: raw.artifact_referenced_count,
+        pending_count: raw.artifact_pending_count,
+        bytes: raw.artifact_bytes
+      },
+      retention: {
+        purge_mode: dependencies.config.current.historyRetention.purgeMode,
+        purge_archived_after_days: dependencies.config.current.historyRetention.purgeArchivedAfterDays
+      }
+    }, request.id)
+  })
+
   registerNotFoundHandler(app)
   return app
 }
@@ -1033,6 +1367,55 @@ function paginateStorePage<T>(
   }
 }
 
+function timelineStoreWindow(
+  limitValue: string | undefined,
+  cursorValue: string | undefined,
+  route: string,
+  filters: Readonly<Record<string, unknown>>,
+  dependencies: ServerDependencies
+): StorePageWindow {
+  const configuredMaximum = Math.min(500, dependencies.config.current.snapshot.pageSizeMax)
+  const maximum = Math.max(1, configuredMaximum)
+  const configuredDefault = dependencies.config.current.snapshot.pageSizeDefault
+  const defaultLimit = Math.max(1, Math.min(configuredDefault, maximum))
+  const limit = limitValue === undefined ? defaultLimit : Number(limitValue)
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > maximum) {
+    throw lensError('SCHEMA_INVALID', `limit must be an integer between 1 and ${maximum}.`, 400)
+  }
+  if (cursorValue === undefined) return { limit }
+  const cursor = parseCursor(cursorValue)
+  if (cursor.route !== route || cursor.filter_digest !== digestJson(filters)) {
+    throw lensError('PAGE_CURSOR_INVALID', 'The page cursor does not match this request.', 400)
+  }
+  return {
+    limit,
+    after: cursor.last_key,
+    expectedCollectionRevision: cursor.collection_revision
+  }
+}
+
+function timelinePage<T>(
+  page: StoreWindowedPage<T>,
+  route: string,
+  filters: Readonly<Record<string, unknown>>,
+  keyOf: (item: T) => CursorKey
+): Page<T> {
+  const last = page.items.at(-1)
+  return {
+    items: page.items,
+    next_cursor: page.has_more && last !== undefined
+      ? createCursor({
+          version: 1,
+          route,
+          filter_digest: digestJson(filters),
+          collection_revision: page.collection_revision,
+          last_key: keyOf(last)
+        })
+      : null,
+    collection_revision: page.collection_revision
+  }
+}
+
 function createCursor(payload: CursorPayload): string {
   return encodeCursor({ ...payload, checksum: digestJson(payload) })
 }
@@ -1096,14 +1479,140 @@ function requireIngress(request: FastifyRequest): TrustedIngress {
 
 function idempotencyKey(
   request: FastifyRequest,
-  missingCode: 'MESSAGE_REQUEST_KEY_REQUIRED' | 'DIRECT_REQUEST_KEY_REQUIRED'
+  missingCode: 'MESSAGE_REQUEST_KEY_REQUIRED' | 'DIRECT_REQUEST_KEY_REQUIRED' | 'IDEMPOTENCY_KEY_INVALID'
 ): string {
   const raw = request.headers['idempotency-key']
-  if (raw === undefined) throw lensError(missingCode, 'Idempotency-Key is required.', 428)
+  if (raw === undefined) {
+    if (missingCode === 'IDEMPOTENCY_KEY_INVALID') {
+      throw lensError('IDEMPOTENCY_KEY_INVALID', 'Idempotency-Key is required.', 400)
+    }
+    throw lensError(missingCode, 'Idempotency-Key is required.', 428)
+  }
   if (Array.isArray(raw) || !/^[A-Za-z0-9._:-]{1,128}$/.test(raw)) {
     throw lensError('IDEMPOTENCY_KEY_INVALID', 'Idempotency-Key is invalid.', 400)
   }
   return raw
+}
+
+function frontendIngress(
+  request: FastifyRequest,
+  idempotencyKeyValue: string,
+  body: Readonly<Record<string, unknown>>
+): FrontendIngress {
+  const ingress = requireIngress(request)
+  const route = request.routeOptions.url ?? request.url.split('?')[0] ?? request.url
+  return {
+    clientId: ingress.clientId,
+    route,
+    requestId: idempotencyKeyValue,
+    requestDigest: digestJson({
+      version: 'wire-request-v1',
+      client_id: ingress.clientId,
+      route,
+      body
+    })
+  }
+}
+
+function arrayRecords(value: unknown): readonly Readonly<Record<string, unknown>>[] {
+  if (!Array.isArray(value)) return []
+  return value.filter(isRecord)
+}
+
+function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<string, unknown>> {
+  const config = dependencies.config.current
+  const models = Object.values(config.providers).flatMap((provider) =>
+    Object.entries(provider.models).map(([modelReference, model]) => {
+      const profile = resolveConfiguredModelHarnessProfile(config, modelReference)
+      return {
+        model_reference: modelReference,
+        allowed_reasoning_efforts: [...profile.effort.allowed],
+        default_reasoning_effort: profile.effort.default,
+        harness_profile_id: model.harnessProfile ?? profile.id,
+        harness_profile_version: profile.version,
+        context_window_tokens: model.contextWindowTokens ?? null,
+        usage_reliable: model.usageReliable ?? null,
+        cache_supported: model.cacheSupported ?? null
+      }
+    })
+  )
+  const profiles = new Map<string, Readonly<Record<string, unknown>>>()
+  for (const model of models) {
+    const profile = resolveConfiguredModelHarnessProfile(config, model.model_reference)
+    profiles.set(`${profile.id}:${profile.version}`, modelProfileOption(profile))
+  }
+  for (const [profileId, profile] of Object.entries(config.modelHarnessProfiles ?? {})) {
+    profiles.set(`${profileId}:${profile.version}`, modelProfileOption({
+      id: profileId,
+      version: profile.version,
+      systemPrompt: profile.systemPrompt,
+      context: profile.context,
+      semantics: profile.semantics,
+      effort: profile.effort,
+      cache: profile.cache
+    }))
+  }
+  const roles = (['agent', 'subagent', 'compactor', 'auto-review'] as const).map((roleName) => {
+    const role = config.roles[roleName]
+    return {
+      role: roleName,
+      default_model_reference: role.model,
+      default_reasoning_effort: role.modelReasoningEffort,
+      fallback_model_references: [...role.providerRouting.fallback],
+      policy_preset: role.policyPreset
+    }
+  })
+  const valueDescriptions = {
+    read_only: 'Allow only capabilities whose effect scope is read_only.',
+    workspace_write: 'Allow read_only and workspace_write capabilities.',
+    external: 'Allow read_only, workspace_write and external capabilities.',
+    ask: 'Require explicit user approval before execution.',
+    auto_approve: 'Run policy auto-review before execution; approval is still persisted.'
+  }
+  const effectScopeDescriptions = {
+    read_only: 'Read-only access with no workspace or external side effects.',
+    workspace_write: 'May create or modify files and other local workspace state.',
+    external: 'May communicate with or mutate external services or systems.',
+    full: 'Effect scope is not safely classified and is handled as a serial full-scope operation.'
+  }
+  return {
+    config_digest: dependencies.config.activeDigest,
+    catalog_revision: dependencies.registry.digest,
+    models,
+    model_profiles: [...profiles.values()],
+    roles,
+    policy_presets: Object.entries(config.policyPresets).map(([name, preset]) => ({
+      name,
+      values: { ...preset.capabilities },
+      value_descriptions: valueDescriptions
+    })),
+    effect_scope_descriptions: effectScopeDescriptions
+  }
+}
+
+function modelProfileOption(profile: {
+  readonly id: string
+  readonly version: number
+  readonly systemPrompt?: unknown
+  readonly context?: unknown
+  readonly effort: { readonly allowed: readonly string[]; readonly default: string }
+  readonly semantics: {
+    readonly reasoningStateRoundTrip: string
+    readonly thinkingContinuation: string
+    readonly structuredOutput: string
+  }
+  readonly cache: { readonly enabledByDefault: boolean }
+}): Readonly<Record<string, unknown>> {
+  return {
+    id: profile.id,
+    version: profile.version,
+    allowed_reasoning_efforts: [...profile.effort.allowed],
+    default_reasoning_effort: profile.effort.default,
+    reasoning_state_round_trip: profile.semantics.reasoningStateRoundTrip,
+    thinking_continuation: profile.semantics.thinkingContinuation,
+    structured_output: profile.semantics.structuredOutput,
+    cache_enabled_by_default: profile.cache.enabledByDefault
+  }
 }
 
 function duplicateHeader(request: FastifyRequest, name: string): boolean {

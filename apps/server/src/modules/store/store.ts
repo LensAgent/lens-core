@@ -128,9 +128,23 @@ export interface FailModelStreamResult {
   readonly autoReviewCallIds: readonly string[]
 }
 
+export interface FrontendIngress {
+  readonly clientId: string
+  readonly route: string
+  readonly requestId: string
+  readonly requestDigest: string
+}
+
+export interface RunTimelineWindow {
+  readonly steps: StorePageWindow
+  readonly calls?: StorePageWindow
+  readonly includeCalls: boolean
+}
+
 export class LensStore {
   readonly #writeMutex = new Mutex()
   readonly #contextLocks = new Map<string, Mutex>()
+  readonly #frontendIngressLocks = new Map<string, Mutex>()
   readonly #artifacts: ArtifactCoordinator
   readonly #logs: StructuredLogRecorder | undefined
 
@@ -154,6 +168,393 @@ export class LensStore {
 
   get stateRevision(): string {
     return String(this.#stateRevision())
+  }
+
+  contextItemDetail(contextItemId: string): Row {
+    const item = this.database.prepare(
+      'SELECT * FROM context_items WHERE context_item_id = ?'
+    ).get(contextItemId) as Row | undefined
+    if (item === undefined) throw lensError('CONTEXT_ITEM_NOT_FOUND', 'Context Item not found.', 404)
+    return this.#contextItemDetail(item)
+  }
+
+  contextItemsBatch(contextItemIds: readonly string[]): Row {
+    return this.database.transaction(() => {
+      const items = contextItemIds.map((id) => this.database.prepare(
+        'SELECT * FROM context_items WHERE context_item_id = ?'
+      ).get(id) as Row | undefined)
+      const itemMap = new Map(items.flatMap((item) => item === undefined ? [] : [[
+        stringField(item, 'context_item_id'), this.#contextItemDetail(item)
+      ] as const]))
+      return batchReadResponse(
+        contextItemIds,
+        (id) => itemMap.get(id) ?? null,
+        this.#stateRevision()
+      )
+    })()
+  }
+
+  messagesBatch(messageIds: readonly string[]): Row {
+    return this.database.transaction(() => {
+      const messageMap = new Map(messageIds.flatMap((id) => {
+        const row = this.database.prepare('SELECT * FROM messages WHERE message_id = ?').get(id) as Row | undefined
+        return row === undefined ? [] : [[id, messageDocument(row)] as const]
+      }))
+      return batchReadResponse(messageIds, (id) => messageMap.get(id) ?? null, this.#stateRevision())
+    })()
+  }
+
+  resultsBatch(resultIds: readonly string[]): Row {
+    return this.database.transaction(() => {
+      const resultMap = new Map(resultIds.flatMap((id) => {
+        const row = this.database.prepare('SELECT * FROM results WHERE result_id = ?').get(id) as Row | undefined
+        return row === undefined ? [] : [[id, this.resultDocument(id)] as const]
+      }))
+      return batchReadResponse(resultIds, (id) => resultMap.get(id) ?? null, this.#stateRevision())
+    })()
+  }
+
+  callsBatch(callIds: readonly string[]): Row {
+    return this.database.transaction(() => {
+      const callMap = new Map(callIds.flatMap((id) => {
+        const row = this.database.prepare('SELECT call_id FROM calls WHERE call_id = ?').get(id) as Row | undefined
+        return row === undefined ? [] : [[id, this.callDetail(id)] as const]
+      }))
+      return batchReadResponse(callIds, (id) => callMap.get(id) ?? null, this.#stateRevision())
+    })()
+  }
+
+  runDetail(runId: string): Row {
+    const transaction = this.database.transaction(() => this.#runDetailRead(runId))
+    return transaction()
+  }
+
+  stepDetail(stepId: string): Row {
+    const transaction = this.database.transaction(() => this.#stepDetailRead(stepId))
+    return transaction()
+  }
+
+  stepOutput(stepId: string): Row {
+    const transaction = this.database.transaction(() => {
+      const step = this.#requireStep(stepId)
+      const attempts = this.database.prepare(`
+        SELECT * FROM model_attempts WHERE step_id = ? ORDER BY attempt_ordinal DESC, attempt_id DESC
+      `).all(stepId) as Row[]
+      const assistantMessageId = nullableField(step, 'assistant_message_id')
+      const assistant = assistantMessageId === null ? null : this.database.prepare(
+        'SELECT * FROM messages WHERE message_id = ?'
+      ).get(assistantMessageId) as Row | undefined ?? null
+      const assistantAttemptId = assistant === null || assistant.structured_json === null
+        ? null
+        : attemptIdFromStructured(JSON.parse(stringField(assistant, 'structured_json')))
+      const attempt = (assistantAttemptId === null ? undefined : attempts.find((row) =>
+        stringField(row, 'attempt_id') === assistantAttemptId)) ?? attempts[0]
+      if (assistant !== null) {
+        const structured = assistant.structured_json === null
+          ? null
+          : parseJsonValue(stringField(assistant, 'structured_json'))
+        const incomplete = isRecordValue(structured) && structured.incomplete === true
+        return {
+          step_id: stepId,
+          attempt_id: attempt === undefined ? assistantAttemptId : stringField(attempt, 'attempt_id'),
+          assistant_message_id: assistantMessageId,
+          text: stringField(assistant, 'body_text'),
+          thinking: thinkingFromStructured(structured),
+          incomplete,
+          stream_closed: numberField(step, 'stream_closed') === 1,
+          last_persisted_stream_sequence: null,
+          attempt_revision: attempt === undefined ? 0 : numberField(attempt, 'revision'),
+          step_revision: numberField(step, 'revision'),
+          source: incomplete ? 'partial_attempt' : 'assistant_message'
+        }
+      }
+      if (attempt !== undefined) {
+        const output = parseOptionalJsonRecord(nullableField(attempt, 'output_json'))
+        if (output !== null && (typeof output.text === 'string' || typeof output.thinking === 'string')) {
+          return {
+            step_id: stepId,
+            attempt_id: stringField(attempt, 'attempt_id'),
+            assistant_message_id: null,
+            text: typeof output.text === 'string' ? output.text : '',
+            thinking: typeof output.thinking === 'string' ? output.thinking : '',
+            incomplete: output.incomplete !== false,
+            stream_closed: numberField(step, 'stream_closed') === 1,
+            last_persisted_stream_sequence: null,
+            attempt_revision: numberField(attempt, 'revision'),
+            step_revision: numberField(step, 'revision'),
+            source: 'partial_attempt'
+          }
+        }
+      }
+      return {
+        step_id: stepId,
+        attempt_id: attempt === undefined ? null : stringField(attempt, 'attempt_id'),
+        assistant_message_id: null,
+        text: '',
+        thinking: '',
+        incomplete: false,
+        stream_closed: numberField(step, 'stream_closed') === 1,
+        last_persisted_stream_sequence: null,
+        attempt_revision: attempt === undefined ? 0 : numberField(attempt, 'revision'),
+        step_revision: numberField(step, 'revision'),
+        source: 'none'
+      }
+    })
+    return transaction()
+  }
+
+  runTimeline(
+    runId: string,
+    stepsWindow: StorePageWindow,
+    callsWindow: StorePageWindow | undefined,
+    includeCalls: boolean
+  ): Row {
+    const transaction = this.database.transaction(() => {
+      const steps = this.#stepsPageRead(runId, stepsWindow)
+      const details = steps.items.map((item) => this.#stepDetailRead(String(item.step_id)))
+      const attempts = this.database.prepare(`
+        SELECT m.* FROM model_attempts m
+        JOIN steps s ON s.step_id = m.step_id
+        WHERE s.run_id = ? AND m.status IN ('PREPARED', 'STREAMING')
+        ORDER BY m.attempt_ordinal, m.attempt_id
+      `).all(runId) as Row[]
+      const calls = includeCalls
+        ? this.#runCallsPageRead(runId, callsWindow)
+        : null
+      return {
+        run: this.#runDetailRead(runId),
+        steps: { ...steps, items: details },
+        current_attempts: attempts.map(attemptSummary),
+        calls,
+        state_revision: String(this.#stateRevision())
+      }
+    })
+    return transaction()
+  }
+
+  #runDetailRead(runId: string): Row {
+    const run = this.#requireRun(runId)
+    const session = this.#requireSession(stringField(run, 'session_id'))
+    const agentId = stringField(session, 'agent_id')
+    const active = this.database.prepare(`
+      SELECT step_id FROM steps
+      WHERE run_id = ? AND status IN ('MODEL_STREAMING', 'WAITING_CALLS')
+      ORDER BY step_ordinal DESC, step_id DESC LIMIT 1
+    `).pluck().get(runId) as string | undefined
+    return {
+      run: runSummary(run),
+      agent_id: agentId,
+      session: sessionSummary(session),
+      active_step_id: active ?? null,
+      error: errorDocument(nullableField(run, 'error_code'), 'Run'),
+      state_revision: String(this.#stateRevision())
+    }
+  }
+
+  #stepDetailRead(stepId: string): Row {
+    const step = this.#requireStep(stepId)
+    const run = this.#requireRun(stringField(step, 'run_id'))
+    const attempts = this.database.prepare(`
+      SELECT * FROM model_attempts WHERE step_id = ? ORDER BY attempt_ordinal, attempt_id
+    `).all(stepId) as Row[]
+    const partitions = this.database.prepare(`
+      SELECT * FROM call_partitions WHERE step_id = ? ORDER BY partition_ordinal, partition_id
+    `).all(stepId) as Row[]
+    const calls = this.database.prepare(`
+      SELECT c.*, p.partition_ordinal, p.kind AS partition_kind
+      FROM calls c LEFT JOIN call_partitions p ON p.partition_id = c.partition_id
+      WHERE c.step_id = ? ORDER BY c.call_ordinal, c.call_id
+    `).all(stepId) as Row[]
+    return {
+      step: stepHistorySummary(step),
+      run: runSummary(run),
+      attempts: attempts.map(attemptSummary),
+      partitions: partitions.map(partitionSummary),
+      calls: calls.map(callSummary),
+      goal_message_ids: parseStringArray(stringField(step, 'goal_message_ids_json')),
+      assistant_message_id: nullableField(step, 'assistant_message_id'),
+      stream_closed: numberField(step, 'stream_closed') === 1,
+      error: errorDocument(nullableField(step, 'error_code'), 'Step'),
+      state_revision: String(this.#stateRevision())
+    }
+  }
+
+  #stepsPageRead(runId: string, window?: StorePageWindow): StoreWindowedPage<Row> {
+    this.#requireRun(runId)
+    const parameters: Array<string | number> = [runId]
+    const after = pairCursor(window?.after, 'number', 'string')
+    const keyset = after === null ? '' : 'AND (step_ordinal > ? OR (step_ordinal = ? AND step_id > ?))'
+    if (after !== null) parameters.push(after[0], after[0], after[1])
+    const revision = this.#collectionRevision(`run:${runId}:steps`)
+    assertPageRevision(revision, window)
+    const rows = this.database.prepare(`
+      SELECT * FROM steps WHERE run_id = ? ${keyset} ORDER BY step_ordinal, step_id LIMIT ?
+    `).all(...parameters, sqlPageLimit(window)) as Row[]
+    return finishWindowedPage(rows, revision, window, stepHistorySummary)
+  }
+
+  #runCallsPageRead(runId: string, window?: StorePageWindow): StoreWindowedPage<Row> {
+    this.#requireRun(runId)
+    const after = runCallCursor(window?.after)
+    const keyset = after === null ? '' : `AND (
+      s.step_ordinal > ?
+      OR (s.step_ordinal = ? AND c.call_ordinal > ?)
+      OR (s.step_ordinal = ? AND c.call_ordinal = ? AND c.call_id > ?)
+    )`
+    const parameters: Array<string | number> = [runId]
+    if (after !== null) {
+      parameters.push(after[0], after[0], after[1], after[0], after[1], after[2])
+    }
+    const revision = this.#collectionRevision(`run:${runId}:calls`)
+    assertPageRevision(revision, window)
+    const rows = this.database.prepare(`
+      SELECT c.*, s.step_ordinal, p.partition_ordinal, p.kind AS partition_kind
+      FROM calls c
+      JOIN steps s ON s.step_id = c.step_id
+      LEFT JOIN call_partitions p ON p.partition_id = c.partition_id
+      WHERE s.run_id = ? ${keyset}
+      ORDER BY s.step_ordinal, c.call_ordinal, c.call_id LIMIT ?
+    `).all(...parameters, sqlPageLimit(window)) as Row[]
+    return finishWindowedPage(rows, revision, window, callSummary)
+  }
+
+  frontendReplay(input: FrontendIngress): unknown {
+    const row = this.database.prepare(`
+      SELECT request_digest, response_json
+      FROM frontend_ingress_requests
+      WHERE client_id = ? AND route = ? AND request_id = ?
+    `).get(input.clientId, input.route, input.requestId) as Row | undefined
+    if (row === undefined) return null
+    if (stringField(row, 'request_digest') !== input.requestDigest) {
+      throw lensError('MESSAGE_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+    }
+    return parseJsonValue(stringField(row, 'response_json'))
+  }
+
+  async saveFrontendReplay(input: FrontendIngress, response: unknown, taskId?: string): Promise<void> {
+    await this.#writeMutex.runExclusive(() => {
+      const existing = this.database.prepare(`
+        SELECT request_digest FROM frontend_ingress_requests
+        WHERE client_id = ? AND route = ? AND request_id = ?
+      `).get(input.clientId, input.route, input.requestId) as Row | undefined
+      if (existing !== undefined) {
+        if (stringField(existing, 'request_digest') !== input.requestDigest) {
+          throw lensError('MESSAGE_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+        }
+        return
+      }
+      this.database.prepare(`
+        INSERT INTO frontend_ingress_requests(
+          client_id, route, request_id, request_digest, task_id, response_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        input.clientId,
+        input.route,
+        input.requestId,
+        input.requestDigest,
+        taskId ?? null,
+        canonicalJson(response),
+        now()
+      )
+    })
+  }
+
+  async withFrontendIngressLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const lock = this.#frontendIngressLocks.get(key) ?? new Mutex()
+    this.#frontendIngressLocks.set(key, lock)
+    return lock.runExclusive(work)
+  }
+
+  #frontendReplayValue(input: FrontendIngress): unknown {
+    const row = this.database.prepare(`
+      SELECT request_digest, response_json
+      FROM frontend_ingress_requests
+      WHERE client_id = ? AND route = ? AND request_id = ?
+    `).get(input.clientId, input.route, input.requestId) as Row | undefined
+    if (row === undefined) return null
+    if (stringField(row, 'request_digest') !== input.requestDigest) {
+      throw lensError('MESSAGE_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+    }
+    return parseJsonValue(stringField(row, 'response_json'))
+  }
+
+  #insertFrontendReplay(input: FrontendIngress, response: unknown, taskId?: string): void {
+    this.database.prepare(`
+      INSERT INTO frontend_ingress_requests(
+        client_id, route, request_id, request_digest, task_id, response_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.clientId,
+      input.route,
+      input.requestId,
+      input.requestDigest,
+      taskId ?? null,
+      canonicalJson(response),
+      now()
+    )
+  }
+
+  runtimeOperationSummary(): Row {
+    const activeAttempts = this.database.prepare(`
+      SELECT attempt_id FROM model_attempts
+      WHERE status IN ('PREPARED', 'STREAMING') ORDER BY created_at, attempt_id
+    `).pluck().all() as string[]
+    const activeCalls = this.database.prepare(`
+      SELECT call_id FROM calls
+      WHERE state IN ('WAITING_REVIEW', 'WAITING_USER', 'QUEUED', 'EXECUTING')
+      ORDER BY created_at, call_id
+    `).pluck().all() as string[]
+    return {
+      active_attempt_ids: activeAttempts,
+      active_call_ids: activeCalls
+    }
+  }
+
+  storageEntityCounts(): Readonly<Record<string, string>> {
+    const tables = [
+      'tasks', 'agents', 'agent_sessions', 'messages', 'pending_messages', 'runs', 'steps',
+      'model_attempts', 'call_partitions', 'calls', 'results', 'artifacts', 'context_turn_groups',
+      'context_items', 'context_overrides', 'projection_decisions', 'agent_assigned_capabilities',
+      'agent_loaded_capabilities', 'frontend_ingress_requests'
+    ] as const
+    const counts: Record<string, string> = {}
+    for (const table of tables) {
+      const count = this.database.prepare(`SELECT count(*) FROM ${table}`).pluck().get() as number
+      counts[table] = String(count)
+    }
+    return counts
+  }
+
+  artifactStorageSummary(): Readonly<{ readonly referencedCount: string }> {
+    const count = this.database.prepare('SELECT count(*) FROM artifacts').pluck().get() as number
+    return { referencedCount: String(count) }
+  }
+
+  async storageStats(artifactRoot?: string): Promise<Row> {
+    const pageCount = Number(this.database.pragma('page_count', { simple: true }))
+    const pageSize = Number(this.database.pragma('page_size', { simple: true }))
+    const artifact = this.database.prepare(`
+      SELECT count(*) AS file_count, coalesce(sum(byte_length), 0) AS bytes
+      FROM artifacts
+    `).get() as Row
+    const referenced = this.database.prepare(
+      'SELECT count(DISTINCT artifact_id) AS referenced_count FROM result_artifacts'
+    ).get() as Row
+    const files = artifactRoot === undefined
+      ? {
+          fileCount: numberField(artifact, 'file_count'),
+          pendingCount: this.#artifacts.pendingPaths().length,
+          bytes: numberField(artifact, 'bytes')
+        }
+      : await this.#artifacts.stats(artifactRoot)
+    return {
+      database_size_bytes: String(Math.max(0, pageCount * pageSize)),
+      database_entity_counts: this.storageEntityCounts(),
+      artifact_file_count: String(files.fileCount),
+      artifact_referenced_count: String(numberField(referenced, 'referenced_count')),
+      artifact_pending_count: String(files.pendingCount),
+      artifact_bytes: String(files.bytes)
+    }
   }
 
   async createTask(title: string): Promise<Row> {
@@ -392,6 +793,10 @@ export class LensStore {
     readonly assignmentCapabilityIds?: readonly string[]
     readonly initialPrompt?: string
     readonly initialMessage?: string
+    readonly frontendReplay?: FrontendIngress
+    readonly requestedForkContext?: 'full' | 'compact' | 'none'
+    readonly effectiveForkContext?: 'full' | 'compact' | 'none'
+    readonly sourceContextRevision?: number | null
     readonly compactFork?: {
       readonly attemptId: string
       readonly operationId: string
@@ -401,6 +806,10 @@ export class LensStore {
     }
   }): Promise<Row> {
     return this.#write(() => {
+      const replay = input.frontendReplay === undefined
+        ? null
+        : this.#frontendReplayValue(input.frontendReplay)
+      if (replay !== null) return { value: replay as Row, changes: [] }
       if (input.forkContext === 'none'
         && (input.initialPrompt === undefined || input.initialPrompt.length === 0)
         && (input.initialMessage === undefined || input.initialMessage.length === 0)) {
@@ -537,8 +946,21 @@ export class LensStore {
         `).run(stringField(run, 'run_id'))
         run = this.#requireRun(stringField(run, 'run_id'))
       }
+      const value = {
+        agent: this.#agentSummary(created.agentId),
+        session: sessionSummary(this.#requireSession(created.sessionId)),
+        run: runSummary(run),
+        ...(input.requestedForkContext === undefined ? {} : {
+          requested_fork_context: input.requestedForkContext,
+          effective_fork_context: input.effectiveForkContext ?? input.forkContext,
+          source_context_revision: input.sourceContextRevision ?? null
+        })
+      }
+      if (input.frontendReplay !== undefined) {
+        this.#insertFrontendReplay(input.frontendReplay, value, taskId)
+      }
       return {
-        value: { agent: this.#agentSummary(created.agentId), run: runSummary(run) },
+        value,
         changes: [
           entity('agent', created.agentId, taskId, `/api/v1/agents/${created.agentId}`, 0, 'created'),
           entity('run', stringField(run, 'run_id'), created.sessionId, `/api/v1/agents/${created.agentId}/runs`, numberField(run, 'revision'), 'created')
@@ -548,8 +970,15 @@ export class LensStore {
     })
   }
 
-  async sendSubagentMessage(sourceAgentId: string, targetAgentId: string, message: string): Promise<Row> {
+  async sendSubagentMessage(
+    sourceAgentId: string,
+    targetAgentId: string,
+    message: string,
+    frontendReplay?: FrontendIngress
+  ): Promise<Row> {
     return this.#write(() => {
+      const replay = frontendReplay === undefined ? null : this.#frontendReplayValue(frontendReplay)
+      if (replay !== null) return { value: replay as Row, changes: [] }
       const source = this.#requireAgent(sourceAgentId)
       const target = this.#requireAgent(targetAgentId)
       if (stringField(source, 'task_id') !== stringField(target, 'task_id')
@@ -558,8 +987,20 @@ export class LensStore {
       }
       this.#ensureTaskActive(this.#requireTask(stringField(source, 'task_id')))
       const created = this.#enqueueAgentMessage(sourceAgentId, targetAgentId, message, now())
+      const value = {
+        message: messageDocument(this.database.prepare(
+          'SELECT * FROM messages WHERE message_id = ?'
+        ).get(stringField(created, 'message_id')) as Row),
+        pending_message: pendingSummary(this.database.prepare(
+          'SELECT * FROM pending_messages WHERE pending_message_id = ?'
+        ).get(stringField(created, 'pending_message_id')) as Row),
+        run: runSummary(this.#requireRun(stringField(created, 'run_id')))
+      }
+      if (frontendReplay !== undefined) {
+        this.#insertFrontendReplay(frontendReplay, value, stringField(source, 'task_id'))
+      }
       return {
-        value: created,
+        value,
         changes: [
           entity('message', stringField(created, 'message_id'), targetAgentId, `/api/v1/messages/${stringField(created, 'message_id')}`, 0, 'created'),
           entity('pending_message', stringField(created, 'pending_message_id'), stringField(created, 'session_id'), `/api/v1/pending-messages/${stringField(created, 'pending_message_id')}`, null, 'created')
@@ -569,8 +1010,23 @@ export class LensStore {
     })
   }
 
-  async broadcastSubagentMessage(sourceAgentId: string, message: string): Promise<readonly Row[]> {
+  async broadcastSubagentMessage(
+    sourceAgentId: string,
+    message: string
+  ): Promise<readonly Row[]>
+  async broadcastSubagentMessage(
+    sourceAgentId: string,
+    message: string,
+    frontendReplay: FrontendIngress
+  ): Promise<Row>
+  async broadcastSubagentMessage(
+    sourceAgentId: string,
+    message: string,
+    frontendReplay?: FrontendIngress
+  ): Promise<readonly Row[] | Row> {
     return this.#write(() => {
+      const replay = frontendReplay === undefined ? null : this.#frontendReplayValue(frontendReplay)
+      if (replay !== null) return { value: replay as Row, changes: [] }
       const source = this.#requireAgent(sourceAgentId)
       const taskId = stringField(source, 'task_id')
       this.#ensureTaskActive(this.#requireTask(taskId))
@@ -588,15 +1044,24 @@ export class LensStore {
           ]
       const timestamp = now()
       const created = targetIds.map((targetId) => this.#enqueueAgentMessage(sourceAgentId, targetId, message, timestamp))
+      const deliveries = created.map((item) => ({
+        agent_id: stringField(item, 'agent_id'),
+        message_id: stringField(item, 'message_id'),
+        pending_message_id: stringField(item, 'pending_message_id')
+      }))
+      const value: readonly Row[] | Row = frontendReplay === undefined
+        ? deliveries
+        : { delivered: deliveries.length, targets: deliveries }
+      if (frontendReplay !== undefined) this.#insertFrontendReplay(frontendReplay, value, taskId)
       return {
-        value: created,
+        value,
         changes: created.flatMap((item) => [
           entity('message', stringField(item, 'message_id'), stringField(item, 'agent_id'), `/api/v1/messages/${stringField(item, 'message_id')}`, 0, 'created'),
           entity('pending_message', stringField(item, 'pending_message_id'), stringField(item, 'session_id'), `/api/v1/pending-messages/${stringField(item, 'pending_message_id')}`, null, 'created')
         ]),
         collectionKeys: targetIds.map((targetId) => `agent:${targetId}:runs`)
       }
-    }, true)
+    })
   }
 
   async beginStep(runId: string): Promise<Row> {
@@ -1415,6 +1880,7 @@ export class LensStore {
     const maximum = Number.isSafeInteger(goalMaxBytes) && goalMaxBytes > 0 ? goalMaxBytes : 32768
     if (sourceByteLength <= maximum) {
       return {
+        step_id: stepId,
         source_digest: sourceDigest,
         source_byte_length: sourceByteLength,
         truncated: false,
@@ -1428,17 +1894,30 @@ export class LensStore {
     const head = utf8Prefix(body, headBudget)
     const tail = utf8Suffix(body, tailBudget)
     const keptBytes = Buffer.byteLength(head) + Buffer.byteLength(tail)
+    let bodyOffset = 0
+    const clippedMessages = messages.map((message, index) => {
+      const original = stringField(message, 'body_text')
+      const originalBytes = Buffer.byteLength(original)
+      const prefixBytes = Math.max(0, Math.min(originalBytes, headBudget - bodyOffset))
+      const suffixStart = bodyBytes - tailBudget
+      const suffixBytes = Math.max(
+        0,
+        Math.min(originalBytes, bodyOffset + originalBytes - suffixStart)
+      )
+      const prefix = utf8Prefix(original, prefixBytes)
+      const suffix = utf8Suffix(original, suffixBytes)
+      bodyOffset += originalBytes + (index + 1 < messages.length ? 1 : 0)
+      return {
+        ...message,
+        body_text: `${prefix}${suffix}`
+      }
+    })
     return {
+      step_id: stepId,
       source_digest: sourceDigest,
       source_byte_length: sourceByteLength,
       truncated: true,
-      messages: messages.map((message) => ({
-        message_id: stringField(message, 'message_id'),
-        origin: stringField(message, 'origin'),
-        origin_agent_id: nullableField(message, 'origin_agent_id'),
-        body_byte_length: numberField(message, 'body_byte_length'),
-        body_sha256: stringField(message, 'body_sha256')
-      })),
+      messages: clippedMessages,
       excerpt: {
         head,
         tail,
@@ -2024,6 +2503,15 @@ export class LensStore {
         JOIN agent_sessions s ON s.session_id = r.session_id
         JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
       `).pluck().all(taskId) as string[]
+      const stepRunIds = new Map(this.database.prepare(`
+        SELECT st.step_id, st.run_id FROM steps st
+        JOIN runs r ON r.run_id = st.run_id
+        JOIN agent_sessions s ON s.session_id = r.session_id
+        JOIN agents a ON a.agent_id = s.agent_id WHERE a.task_id = ?
+      `).all(taskId).map((row) => {
+        const item = row as Row
+        return [stringField(item, 'step_id'), stringField(item, 'run_id')] as const
+      }))
       // 1. Session context graph: Side-Effect Ledger (before ContextItem), Projection
       //    Decision, ContextOverride, ContextItem (releases RESTRICT on Message,
       //    Result and Artifact) and TurnGroup.
@@ -2202,6 +2690,8 @@ export class LensStore {
       }
       for (const runId of runIds) ownerCollectionKeys.add(`run:${runId}:steps`)
       for (const stepId of stepIds) {
+        const runId = stepRunIds.get(stepId)
+        if (runId !== undefined) ownerCollectionKeys.add(`run:${runId}:calls`)
         ownerCollectionKeys.add(`step:${stepId}:attempts`)
         ownerCollectionKeys.add(`step:${stepId}:partitions`)
         ownerCollectionKeys.add(`step:${stepId}:calls`)
@@ -3950,31 +4440,33 @@ export class LensStore {
     expectedContextRevision: number,
     stages?: readonly string[]
   ): Promise<Row> {
-    return this.withContextPreparationLock(agentId, () => this.#write(() => {
-      const session = this.#requireSessionByAgent(agentId)
-      if (numberField(session, 'context_revision') !== expectedContextRevision) {
-        throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
-      }
-      const sessionId = stringField(session, 'session_id')
-      if (stages === undefined) {
-        this.database.prepare(`
-          DELETE FROM projection_decisions WHERE anchor_context_item_id IN (
-            SELECT context_item_id FROM context_items WHERE session_id = ?
-          )
-        `).run(sessionId)
-      } else {
-        const placeholders = stages.map(() => '?').join(',')
-        this.database.prepare(`
-          DELETE FROM projection_decisions WHERE anchor_context_item_id IN (
-            SELECT context_item_id FROM context_items WHERE session_id = ?
-          ) AND stage IN (${placeholders})
-        `).run(sessionId, ...stages)
-      }
-      this.#incrementContextRevision(sessionId, now())
-      return {
-        value: this.#contextRevisionResponse(sessionId),
-        changes: [entity('session', sessionId, agentId, `/api/v1/agents/${agentId}`, null, 'updated')]
-      }
+    return this.withContextPreparationLock(agentId, () => this.#writeMutex.runExclusive(() => {
+      const transaction = this.database.transaction(() => {
+        const session = this.#requireSessionByAgent(agentId)
+        if (numberField(session, 'context_revision') !== expectedContextRevision) {
+          throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
+        }
+        const sessionId = stringField(session, 'session_id')
+        const deleted = stages === undefined
+          ? this.database.prepare(`
+              DELETE FROM projection_decisions WHERE anchor_context_item_id IN (
+                SELECT context_item_id FROM context_items WHERE session_id = ?
+              )
+            `).run(sessionId)
+          : (() => {
+              const placeholders = stages.map(() => '?').join(',')
+              return this.database.prepare(`
+                DELETE FROM projection_decisions WHERE anchor_context_item_id IN (
+                  SELECT context_item_id FROM context_items WHERE session_id = ?
+                ) AND stage IN (${placeholders})
+              `).run(sessionId, ...stages)
+            })()
+        if (deleted.changes > 0) {
+          this.#bumpCollectionRevision(`agent:${agentId}:projection-decisions`, now())
+        }
+        return this.#contextRevisionResponse(sessionId)
+      })
+      return transaction()
     }))
   }
 
@@ -4026,6 +4518,9 @@ export class LensStore {
           )
           cached += 1
         }
+        if (cached > 0) {
+          this.#bumpCollectionRevision(`agent:${agentId}:projection-decisions`, timestamp)
+        }
         return { cached, rejected }
       })
       return transaction()
@@ -4054,8 +4549,123 @@ export class LensStore {
         created_at: stringField(row, 'created_at')
       })),
       next_cursor: null,
-      collection_revision: String(numberField(session, 'context_revision'))
+      collection_revision: this.#collectionRevision(`agent:${agentId}:projection-decisions`)
     }
+  }
+
+  projectionDecisionsPage(agentId: string, window?: StorePageWindow): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      const session = this.#requireSessionByAgent(agentId)
+      const sessionId = stringField(session, 'session_id')
+      const revision = this.#collectionRevision(`agent:${agentId}:projection-decisions`)
+      assertPageRevision(revision, window)
+      const after = projectionDecisionCursor(window?.after)
+      const keyset = after === null ? '' : `AND (
+        (d.created_at > ?)
+        OR (d.created_at = ? AND d.anchor_context_item_id > ?)
+        OR (d.created_at = ? AND d.anchor_context_item_id = ? AND d.stage > ?)
+        OR (d.created_at = ? AND d.anchor_context_item_id = ? AND d.stage = ? AND d.decision_key > ?)
+      )`
+      const parameters: Array<string | number> = [sessionId]
+      if (after !== null) {
+        parameters.push(
+          after[0],
+          after[0], after[1],
+          after[0], after[1], after[2],
+          after[0], after[1], after[2], after[3]
+        )
+      }
+      const rows = this.database.prepare(`
+        SELECT d.* FROM projection_decisions d
+        JOIN context_items i ON i.context_item_id = d.anchor_context_item_id
+        WHERE i.session_id = ? ${keyset}
+        ORDER BY d.created_at, d.anchor_context_item_id, d.stage, d.decision_key
+        LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(rows, revision, window, projectionDecisionDocument)
+    })
+    return transaction()
+  }
+
+  turnGroups(
+    agentId: string,
+    direction: 'forward' | 'backward' = 'backward',
+    window?: StorePageWindow
+  ): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      const session = this.#requireSessionByAgent(agentId)
+      const sessionId = stringField(session, 'session_id')
+      const revision = String(numberField(session, 'context_revision'))
+      assertPageRevision(revision, window)
+      const boundary = this.#compactionBoundary(sessionId)
+      const order = direction === 'forward' ? 'ASC' : 'DESC'
+      const comparator = direction === 'forward' ? '>' : '<'
+      const after = pairCursor(window?.after, 'number', 'string')
+      const parameters: Array<string | number> = [sessionId]
+      if (after !== null) parameters.push(after[0], after[0], after[1])
+      const rows = this.database.prepare(`
+        SELECT g.turn_group_id, g.session_id, g.kind, g.state, g.created_at, g.completed_at, g.revision,
+          coalesce(min(i.ordinal), 0) AS group_ordinal,
+          count(i.context_item_id) AS item_count,
+          coalesce(min(i.ordinal), 0) AS first_item_ordinal,
+          coalesce(max(i.ordinal), 0) AS last_item_ordinal,
+          coalesce(min(i.visible), 0) AS all_visible
+        FROM context_turn_groups g
+        LEFT JOIN context_items i ON i.turn_group_id = g.turn_group_id
+        WHERE g.session_id = ?
+        GROUP BY g.turn_group_id
+        ${after === null ? '' : `HAVING (
+          (coalesce(min(i.ordinal), 0) ${comparator} ?)
+          OR (coalesce(min(i.ordinal), 0) = ? AND g.turn_group_id ${comparator} ?)
+        )`}
+        ORDER BY group_ordinal ${order}, g.turn_group_id ${order}
+        LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(rows, revision, window, (row) => turnGroupSummary(row, boundary))
+    })
+    return transaction()
+  }
+
+  agentCapabilityDetail(agentId: string, capabilityId: string): Row {
+    this.#requireAgent(agentId)
+    const assignment = this.database.prepare(`
+      SELECT * FROM agent_assigned_capabilities WHERE agent_id = ? AND capability_id = ?
+    `).get(agentId, capabilityId) as Row | undefined
+    const loaded = this.database.prepare(`
+      SELECT * FROM agent_loaded_capabilities WHERE agent_id = ? AND capability_id = ?
+    `).get(agentId, capabilityId) as Row | undefined
+    return {
+      assignment: assignment === undefined ? null : assignedCapabilitySummary(assignment),
+      loaded: loaded === undefined ? null : loadedCapabilitySummary(loaded)
+    }
+  }
+
+  runCallsPage(runId: string, window?: StorePageWindow): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      this.#requireRun(runId)
+      const after = runCallCursor(window?.after)
+      const keyset = after === null ? '' : `AND (
+        s.step_ordinal > ?
+        OR (s.step_ordinal = ? AND c.call_ordinal > ?)
+        OR (s.step_ordinal = ? AND c.call_ordinal = ? AND c.call_id > ?)
+      )`
+      const parameters: Array<string | number> = [runId]
+      if (after !== null) {
+        parameters.push(after[0], after[0], after[1], after[0], after[1], after[2])
+      }
+      const revision = this.#collectionRevision(`run:${runId}:calls`)
+      assertPageRevision(revision, window)
+      const rows = this.database.prepare(`
+        SELECT c.*, s.step_ordinal, p.partition_ordinal, p.kind AS partition_kind
+        FROM calls c
+        JOIN steps s ON s.step_id = c.step_id
+        LEFT JOIN call_partitions p ON p.partition_id = c.partition_id
+        WHERE s.run_id = ? ${keyset}
+        ORDER BY s.step_ordinal, c.call_ordinal, c.call_id LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(rows, revision, window, callSummary)
+    })
+    return transaction()
   }
 
   async refreshCapabilities(
@@ -4859,14 +5469,28 @@ export class LensStore {
 
   async persistPartialModelOutput(attemptId: string, text: string, thinking: string): Promise<void> {
     if (text.length === 0 && thinking.length === 0) return
-    await this.#writeMutex.runExclusive(() => {
+    await this.#write(() => {
       const attempt = this.database.prepare(
-        'SELECT output_json FROM model_attempts WHERE attempt_id = ?'
-      ).get(attemptId) as { readonly output_json: string | null } | undefined
-      if (attempt === undefined || attempt.output_json !== null) return
+        'SELECT * FROM model_attempts WHERE attempt_id = ?'
+      ).get(attemptId) as Row | undefined
+      if (attempt === undefined || attempt.output_json !== null) {
+        return { value: undefined, changes: [] }
+      }
+      const revision = numberField(attempt, 'revision') + 1
       this.database.prepare(`
-        UPDATE model_attempts SET output_json = ? WHERE attempt_id = ?
+        UPDATE model_attempts SET output_json = ?, revision = revision + 1 WHERE attempt_id = ?
       `).run(canonicalJson({ text, thinking, incomplete: true }), attemptId)
+      return {
+        value: undefined,
+        changes: [entity(
+          'model_attempt',
+          attemptId,
+          nullableField(attempt, 'step_id'),
+          `/api/v1/model-attempts/${attemptId}`,
+          revision,
+          'updated'
+        )]
+      }
     })
   }
 
@@ -5626,6 +6250,20 @@ export class LensStore {
     return row
   }
 
+  #contextItemDetail(row: Row): Row {
+    const messageId = nullableField(row, 'message_id')
+    const message = messageId === null
+      ? undefined
+      : this.database.prepare(
+          'SELECT role, structured_json FROM messages WHERE message_id = ?'
+        ).get(messageId) as Row | undefined
+    return contextItemDetail(
+      row,
+      this.#compactionBoundary(stringField(row, 'session_id')),
+      message
+    )
+  }
+
   #requireCompleteGroup(groupId: string, sessionId: string): Row {
     const row = this.database.prepare(`
       SELECT * FROM context_turn_groups WHERE turn_group_id = ? AND session_id = ?
@@ -5762,6 +6400,13 @@ export class LensStore {
       'SELECT revision FROM collection_revisions WHERE collection_key = ?'
     ).pluck().get(key) as number | undefined
     return String(revision ?? 0)
+  }
+
+  #bumpCollectionRevision(key: string, timestamp: string): void {
+    this.database.prepare(`
+      INSERT INTO collection_revisions(collection_key, revision, updated_at) VALUES (?, 1, ?)
+      ON CONFLICT(collection_key) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at
+    `).run(key, timestamp)
   }
 
   async #write<T>(work: () => WriteResult<T>, allowEmpty = false): Promise<T> {
@@ -5921,9 +6566,15 @@ export class LensStore {
         keys.add(`step:${change.owner_id}:partitions`)
       } else if (change.entity_type === 'call') {
         keys.add('calls')
-        const call = this.database.prepare('SELECT step_id FROM calls WHERE call_id = ?').get(change.entity_id) as Row | undefined
+        const call = this.database.prepare(`
+          SELECT c.step_id, s.run_id
+          FROM calls c LEFT JOIN steps s ON s.step_id = c.step_id
+          WHERE c.call_id = ?
+        `).get(change.entity_id) as Row | undefined
         const stepId = call === undefined ? null : nullableField(call, 'step_id')
         if (stepId !== null) keys.add(`step:${stepId}:calls`)
+        const runId = call === undefined ? null : nullableField(call, 'run_id')
+        if (runId !== null) keys.add(`run:${runId}:calls`)
       }
     }
     return [...keys]
@@ -6064,6 +6715,7 @@ export function callSummary(row: Row): Row {
     call_id: stringField(row, 'call_id'),
     source: stringField(row, 'source'),
     step_id: nullableField(row, 'step_id'),
+    ...(row.step_ordinal === undefined ? {} : { step_ordinal: numberField(row, 'step_ordinal') }),
     attempt_id: nullableField(row, 'attempt_id'),
     partition_id: nullableField(row, 'partition_id'),
     partition_ordinal: row.partition_ordinal === undefined ? null : nullableNumber(row, 'partition_ordinal'),
@@ -6099,6 +6751,109 @@ function contextItemSummary(row: Row): Row {
     created_at: stringField(row, 'created_at'),
     revision: numberField(row, 'revision')
   }
+}
+
+function contextItemDetail(row: Row, boundary: number, message?: Row): Row {
+  const summary = contextItemSummary(row)
+  const kind = stringField(row, 'kind')
+  const sourceId = String(summary.source_id)
+  const sourceRoute = kind === 'result'
+    ? `/api/v1/results/${sourceId}`
+    : kind === 'artifact'
+      ? `/api/v1/artifacts/${sourceId}`
+      : `/api/v1/messages/${sourceId}`
+  const locked = numberField(row, 'ordinal') < boundary
+  return {
+    ...summary,
+    source_route: sourceRoute,
+    source_kind: kind,
+    editable: kind === 'message' && !locked && isEditableMessage(message),
+    locked
+  }
+}
+
+function isEditableMessage(message: Row | undefined): boolean {
+  return message !== undefined
+    && message.structured_json === null
+    && message.role !== 'assistant'
+}
+
+function projectionDecisionDocument(row: Row): Row {
+  return {
+    anchor_context_item_id: stringField(row, 'anchor_context_item_id'),
+    stage: stringField(row, 'stage'),
+    decision_key: stringField(row, 'decision_key'),
+    source_set_digest: stringField(row, 'source_set_digest'),
+    override_set_digest: nullableField(row, 'override_set_digest'),
+    tokenizer_id: stringField(row, 'tokenizer_id'),
+    stage_version: stringField(row, 'stage_version'),
+    config_digest: stringField(row, 'config_digest'),
+    decision: parseJsonValue(stringField(row, 'decision_json')),
+    created_at: stringField(row, 'created_at')
+  }
+}
+
+function turnGroupSummary(row: Row, boundary: number): Row {
+  const first = numberField(row, 'first_item_ordinal')
+  return {
+    turn_group_id: stringField(row, 'turn_group_id'),
+    session_id: stringField(row, 'session_id'),
+    ordinal: numberField(row, 'group_ordinal'),
+    kind: stringField(row, 'kind'),
+    state: stringField(row, 'state'),
+    locked: first > 0 && first < boundary,
+    visible: numberField(row, 'all_visible') === 1,
+    item_count: numberField(row, 'item_count'),
+    first_item_ordinal: first,
+    last_item_ordinal: numberField(row, 'last_item_ordinal'),
+    created_at: stringField(row, 'created_at'),
+    completed_at: nullableField(row, 'completed_at'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function batchReadResponse(
+  requestedIds: readonly string[],
+  find: (id: string) => unknown,
+  stateRevision: number
+): Row {
+  const items: unknown[] = []
+  const missingIds: string[] = []
+  for (const id of requestedIds) {
+    const item = find(id)
+    if (item === null) missingIds.push(id)
+    else items.push(item)
+  }
+  return {
+    items,
+    missing_ids: missingIds,
+    state_revision: String(stateRevision),
+    generated_at: now()
+  }
+}
+
+function errorDocument(code: string | null, subject: string): Row | null {
+  return code === null ? null : {
+    code,
+    message: `${subject} failed with error code ${code}.`
+  }
+}
+
+function attemptIdFromStructured(value: unknown): string | null {
+  if (!isRecordValue(value)) return null
+  return typeof value.attempt_id === 'string' ? value.attempt_id : null
+}
+
+function thinkingFromStructured(value: unknown): string {
+  if (!isRecordValue(value) || value.kind !== 'provider_neutral' || !Array.isArray(value.parts)) return ''
+  return value.parts
+    .filter((part): part is Readonly<Record<string, unknown>> => isRecordValue(part) && part.type === 'thinking')
+    .map((part) => typeof part.text === 'string' ? part.text : '')
+    .join('')
+}
+
+function isRecordValue(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function pendingSummary(row: Row): Row {
@@ -6236,6 +6991,27 @@ function pairCursor(
     throw lensError('PAGE_CURSOR_INVALID', 'The page cursor key is invalid.', 400)
   }
   return [value[0], value[1]] as readonly [string | number, string | number]
+}
+
+function projectionDecisionCursor(
+  value: StoreCursorKey | undefined
+): readonly [string, string, string, string] | null {
+  if (value === undefined) return null
+  if (value.length !== 4 || !value.every((part) => typeof part === 'string')) {
+    throw lensError('PAGE_CURSOR_INVALID', 'The page cursor key is invalid.', 400)
+  }
+  return [value[0] as string, value[1] as string, value[2] as string, value[3] as string]
+}
+
+function runCallCursor(
+  value: StoreCursorKey | undefined
+): readonly [number, number, string] | null {
+  if (value === undefined) return null
+  if (value.length !== 3 || typeof value[0] !== 'number'
+    || typeof value[1] !== 'number' || typeof value[2] !== 'string') {
+    throw lensError('PAGE_CURSOR_INVALID', 'The page cursor key is invalid.', 400)
+  }
+  return [value[0], value[1], value[2]]
 }
 
 function finishWindowedPage<T>(

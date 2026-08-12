@@ -232,6 +232,8 @@ export interface EntityChangedEvent extends RuntimeEventBase {
 
 每个客户端可见 SQLite 事务发布一个 `entity.changed`。`changes` 必须列出该事务修改的全部客户端可见实体。删除项保留已删除 ID，并使用 `change=deleted`。事件只告诉客户端重新读取对象或使本地缓存失效。它不携带状态补丁。
 
+Projection Decision cache 的写入和重置不是业务提交。它们只推进独立 Projection collection revision，不推进 `state_revision`，也不发布 `entity.changed`。客户端在 CORE-17 cursor 冲突后从第一页重读。
+
 `entity_id` 是实体自己的主 ID。Capability Assignment 和 Loaded Capability 使用 `capability_id`，并把 `agent_id` 放入 `owner_id`。Session 使用 `session_id`，并把 `agent_id` 放入 `owner_id`。PendingMessage 使用 `pending_message_id`，并把 `session_id` 放入 `owner_id`。Partition 使用 `partition_id`，并把 `step_id` 放入 `owner_id`。ContextItem 和 ContextOverride 使用自己的 ID，并把 `agent_id` 放入 `owner_id`。其他实体的 `owner_id` 可以为空。
 
 `read_route` 是已替换 path 参数的相对核心 Route。Session 指向 Agent detail。PendingMessage 指向 `/api/v1/pending-messages/:pending_message_id` 对象 Route，且 `revision=null`；对象已经被消费时返回 `404 PENDING_MESSAGE_NOT_FOUND`。Partition 指向 Step partition page，且 `revision=null`。Capability 指向 Agent capability page。ContextItem 指向 Agent Context page。ContextOverride 指向其对象 Route。删除事件的 Route 可以返回 `404`，客户端仍须使本地项失效。
@@ -459,6 +461,8 @@ HTTP 必须在响应完成后记录成功或失败。成功的 `POST|PUT|PATCH|D
 Trace 默认关闭。启用时，它只记录模块、状态、耗时和错误码。
 
 ## 9. Health
+
+CORE-19 `/api/v1/runtime/diagnostics`、CORE-20 `/api/v1/runtime/operations` 和 CORE-21 `/api/v1/runtime/storage` 是只读安全摘要。diagnostics 可以返回 readiness、revision、digest、pending restart 和 Access contract。operations 可以返回活动或未确认对象 ID 与组件状态。storage 可以返回实体计数和十进制 byte 数。三条 Route 都不得返回日志正文、Prompt、Provider 请求、Secret、Pair 文件内容、数据库路径、Artifact 根路径或维护写操作。
 
 | Route | 条件 |
 |---|---|
