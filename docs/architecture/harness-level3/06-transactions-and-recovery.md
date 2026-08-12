@@ -24,6 +24,8 @@ Store Actor 使用一个 FIFO 队列和一个 SQLite 写连接。
 
 步骤 9 的事件入队或步骤 11 失败时，Store 不回滚已提交事务。入队失败必须记录诊断。Store Actor 仍须先完成步骤 9，再处理下一个 Command。因此，成功入队的 `entity.changed` 顺序与 `state_revision` 提交顺序一致。
 
+`CacheProjectionDecisions` 和 `ResetProjectionDecisions` 是步骤 7 和步骤 9 的例外。它们只递增独立 Projection collection revision，不递增 `state_revision`，也不发布业务 `entity.changed`。Store 仍在同一写队列中串行提交这些 Command。
+
 Store Command 不执行：
 
 - Model Request。
@@ -46,6 +48,7 @@ Command Catalog 不固定数量。核心 Command 分为：
 | Call | `CreateStreamCall`、`RecordIncompleteToolOrdinal`、`CompleteAutoReviewPolicy`、`ApproveCall`、`RejectCall`、`StartCallExecution`、`CompleteCall` |
 | Result | `YieldStepResults`、`IncludeResult` |
 | Direct | `LookupDirectCallRequest`、`CreateDirectCall` |
+| Frontend ingress | `LookupFrontendRequest`、CORE-10 至 CORE-12 的业务 Command 和 response replay 写入 |
 | Control | `CancelCall`、`CancelRun`、`FinalizeShutdown`、`RecoverRuntime` |
 | Maintenance | migration、Artifact 清理和 Snapshot 维护 |
 
@@ -112,6 +115,8 @@ Compaction 或 Context 复制计划必须在事务前准备。输入包含 Paren
 11. 创建 `READY` Run，并设置 `initial_step_pending=true`。
 
 Compact Fork 的缓存输出只作为输入。Store 不写 Parent Compaction。
+
+CORE-10 的 HTTP 入口在同一事务中先查询 `frontend_ingress_requests`。相同摘要直接返回 `response_json`。首次请求执行以上创建步骤，并在提交前写入完整响应。摘要冲突必须回滚。CORE-11 和 CORE-12 使用相同事务边界。重放不得再次改变 Agent 拓扑、Message、PendingMessage 或 Run。
 
 AgentSession 不保存 `current_run_id`。创建 Run 前，Store 必须依赖 `idx_one_live_run_per_session` 查询并约束唯一非终态 Run；创建 `READY` Run 的事务返回其 `run_id`。
 
@@ -180,7 +185,7 @@ Store 只能直接更新普通 Message 正文。结构化 Tool part、Compaction
 
 Store 验证完整 TurnGroup ID 集、Group 内部顺序和最近 Compaction 边界。它使用临时 ordinal 处理唯一约束，再按 Group 写最终顺序。
 
-`ResetProjectionDecisions` 删除指定未锁定 ContextItem 或整个 Session 的 Projection Decision，并递增 Context revision。它不得修改 ContextItem、ContextOverride 或 Compaction。
+`ResetProjectionDecisions` 删除指定未锁定 ContextItem 或整个 Session 的 Projection Decision，并递增 `agent:<agent_id>:projection-decisions` collection revision。它不得修改 ContextItem、ContextOverride 或 Compaction，也不得递增 Context revision 或 `state_revision`。
 
 ### 5.5 `CommitCompaction`
 
@@ -267,7 +272,7 @@ Store 必须：
 
 `PrepareModelAttempt(reason=initial|reactive_compaction)` 成功提交后，Runtime 可以在释放 Context preparation lock 前调用该 best-effort Command。输入包含 `attempt_id`、Attempt 的 Context revision/high-water/Builder 与 Projection digest，以及本次输入实际使用的 candidates。每个 candidate 包含 `anchor_context_item_id`、stage、`decision_key`、`source_set_digest`、`override_set_digest`、tokenizer ID、stage version、config digest 和 `decision_json`。
 
-Store 在独立短事务中验证 Attempt 已存在、来源 metadata 与 Attempt 一致、每个 anchor 属于该 Session 并位于 Attempt high-water 内、键在批内唯一，然后按 `anchor_context_item_id + stage + decision_key` upsert。任一 candidate 无效、约束冲突、Store busy 或写入失败时，Store 回滚整批缓存并返回诊断；它不得修改 Attempt、Step、Run、Context revision 或输入摘要。Runtime 继续执行 `StartModelAttempt`。禁用 Decision 缓存时跳过该 Command。
+Store 在独立短事务中验证 Attempt 已存在、来源 metadata 与 Attempt 一致、每个 anchor 属于该 Session 并位于 Attempt high-water 内、键在批内唯一，然后按 `anchor_context_item_id + stage + decision_key` upsert。成功事务只递增 `agent:<agent_id>:projection-decisions` collection revision。任一 candidate 无效、约束冲突、Store busy 或写入失败时，Store 回滚整批缓存并返回诊断；它不得修改 Attempt、Step、Run、Context revision、`state_revision` 或输入摘要，也不得发布业务 `entity.changed`。Runtime 继续执行 `StartModelAttempt`。禁用 Decision 缓存时跳过该 Command。
 
 ### 7.3 `StartModelAttempt`
 

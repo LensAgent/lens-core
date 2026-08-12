@@ -188,7 +188,9 @@ export interface TrustedIngress {
 
 更新或删除已有可变对象的请求使用 `expected_revision`。发生冲突时，Server 返回 `409 REVISION_CONFLICT`。带 Idempotency-Key 的创建入口不使用对象 revision。客户端必须重新读取发生冲突的对象或集合 Route。只有 Runtime 视图、`state_revision` 或关联对象集合失配时才重新读取 Snapshot。
 
-Direct Call 和用户 Message 入队必须携带 `Idempotency-Key`。02A 定义 Header 字符集、长度、重复 Header 和请求摘要规则。该 Header 只防止响应丢失后的请求重放。它不是登录 Token。
+Direct Call、用户 Message 入队和 CORE-10 至 CORE-12 的 HTTP Subagent mutation 必须携带 `Idempotency-Key`。02A 定义 Header 字符集、长度、重复 Header 和请求摘要规则。该 Header 只防止响应丢失后的请求重放。它不是登录 Token。Subagent mutation 缺少、重复或非法 Header 时统一返回 `400 IDEMPOTENCY_KEY_INVALID`。
+
+完整前端读取面包含 CORE-01 至 CORE-09 和 CORE-13 至 CORE-21。Batch、Timeline、TurnGroup 和 Projection Decision Route 使用有界分页或请求上限。Runtime diagnostics、operations 和 storage 只返回安全摘要。它们不得返回日志正文、Prompt、Secret、Pair 文件内容、Provider 请求、本地路径或维护写操作。
 
 ## 6. Route
 

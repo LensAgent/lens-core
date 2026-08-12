@@ -16,7 +16,7 @@
 - 更新或删除已有可变对象的请求必须携带 `expected_revision` 或配置摘要。带 Idempotency-Key 的创建入口不使用对象 revision。revision 冲突返回 `409 REVISION_CONFLICT`。
 - `provider/model` 使用第一个 `/` 分隔 Provider ID 与 Provider 内模型 ID。
 
-`Idempotency-Key` Header 必须且只能出现一次。值区分大小写，不执行 trim，长度为 1 至 128 个 ASCII 字符，并且只允许 `[A-Za-z0-9._:-]`。无效值返回 `400 IDEMPOTENCY_KEY_INVALID`。Message 创建 Route 缺少该 Header 时返回 `428 MESSAGE_REQUEST_KEY_REQUIRED`；Direct Call Route 缺少时返回 `428 DIRECT_REQUEST_KEY_REQUIRED`。这两个 Route 特例必须在 TypeBox 通用缺失字段映射前执行，不能降级为 `SCHEMA_INVALID`。请求摘要使用 `wire-request-v1` 域分隔符和 RFC 8785 JSON Canonicalization Scheme。Message 摘要覆盖 `client_id`、目标 Agent ID 和正文。Direct Call 摘要覆盖 `client_id`、Capability selector 和原始 arguments。Header 名仍按 HTTP 规则不区分大小写。
+`Idempotency-Key` Header 必须且只能出现一次。值区分大小写，不执行 trim，长度为 1 至 128 个 ASCII 字符，并且只允许 `[A-Za-z0-9._:-]`。无效值返回 `400 IDEMPOTENCY_KEY_INVALID`。Message 创建 Route 缺少该 Header 时返回 `428 MESSAGE_REQUEST_KEY_REQUIRED`；Direct Call Route 缺少时返回 `428 DIRECT_REQUEST_KEY_REQUIRED`。CORE-10 至 CORE-12 缺少 Header 时返回 `400 IDEMPOTENCY_KEY_INVALID`。这些 Route 特例必须在 TypeBox 通用缺失字段映射前执行，不能降级为 `SCHEMA_INVALID`。请求摘要使用 `wire-request-v1` 域分隔符和 RFC 8785 JSON Canonicalization Scheme。Message 摘要覆盖 `client_id`、目标 Agent ID 和正文。Direct Call 摘要覆盖 `client_id`、Capability selector 和原始 arguments。CORE-10 至 CORE-12 的摘要覆盖 `client_id`、Route template、目标 Agent ID 和完整 body。Header 名仍按 HTTP 规则不区分大小写。
 
 ### 1.1 共享 TypeBox Schema
 
@@ -1045,13 +1045,321 @@ approve/reject 只接受 `WAITING_USER`。`WAITING_REVIEW` 必须等待 Policy A
 
 除 SSE 外，Artifact 下载是 SuccessEnvelope 的唯一核心例外。完整响应返回 `200`、`Content-Type`、`Content-Length`、`Accept-Ranges: bytes` 和带引号的 SHA-256 `ETag`。合法单区间请求返回 `206` 和 `Content-Range`。无效或多区间请求返回 `416 RANGE_NOT_SATISFIABLE`。错误仍使用 `ErrorEnvelope`。
 
-## 12. 状态码与错误
+## 12. 完整前端 HTTP Route
+
+本节定义 CORE-01 至 CORE-21。所有响应使用 `SuccessEnvelope<T>`。所有读取 Route 都是只读操作。它们不得创建业务对象、推进 `state_revision` 或发布 `entity.changed`。
+
+```ts
+export interface ContextItemDetail extends ContextItemSummary {
+  readonly source_route: string
+  readonly source_kind: 'message' | 'result' | 'artifact' | 'compaction'
+  readonly editable: boolean
+  readonly locked: boolean
+}
+
+export interface DomainErrorSummary {
+  readonly code: string
+  readonly message: string
+}
+
+export interface RunDetail {
+  readonly run: RunSummary
+  readonly agent_id: string
+  readonly session: AgentSessionRuntimeSummary
+  readonly active_step_id: string | null
+  readonly error: DomainErrorSummary | null
+  readonly state_revision: string
+}
+
+export interface StepDetail {
+  readonly step: StepHistorySummary
+  readonly run: RunSummary
+  readonly attempts: readonly ModelAttemptSummary[]
+  readonly partitions: readonly PartitionRuntimeSummary[]
+  readonly calls: readonly CallSummary[]
+  readonly goal_message_ids: readonly string[]
+  readonly assistant_message_id: string | null
+  readonly stream_closed: boolean
+  readonly error: DomainErrorSummary | null
+  readonly state_revision: string
+}
+
+export interface StepOutputSnapshot {
+  readonly step_id: string
+  readonly attempt_id: string | null
+  readonly assistant_message_id: string | null
+  readonly text: string
+  readonly thinking: string
+  readonly incomplete: boolean
+  readonly stream_closed: boolean
+  readonly last_persisted_stream_sequence: number | null
+  readonly attempt_revision: number
+  readonly step_revision: number
+  readonly source: 'none' | 'partial_attempt' | 'assistant_message'
+}
+
+export interface BatchReadResponse<T> {
+  readonly items: readonly T[]
+  readonly missing_ids: readonly string[]
+  readonly state_revision: string
+  readonly generated_at: string
+}
+
+export interface RunTimelineQuery {
+  readonly step_limit?: number
+  readonly step_cursor?: string
+  readonly call_limit?: number
+  readonly call_cursor?: string
+  readonly include_calls?: boolean
+}
+
+export interface TimelineCallSummary extends CallSummary {
+  readonly step_ordinal: number
+}
+
+export interface RunTimeline {
+  readonly run: RunDetail
+  readonly steps: Page<StepDetail>
+  readonly current_attempts: readonly ModelAttemptSummary[]
+  readonly calls: Page<TimelineCallSummary> | null
+  readonly state_revision: string
+}
+
+export interface SubagentCreateRequest {
+  readonly name: string
+  readonly fork_context: 'full' | 'compact' | 'none'
+  readonly model_reference?: string
+  readonly model_reasoning_effort?: string
+  readonly initial_prompt?: string
+  readonly initial_message?: string
+}
+
+export interface SubagentCreateResponse {
+  readonly agent: AgentSummary
+  readonly session: AgentSessionRuntimeSummary
+  readonly run: RunSummary
+  readonly requested_fork_context?: 'full' | 'compact' | 'none'
+  readonly effective_fork_context?: 'full' | 'compact' | 'none'
+  readonly source_context_revision?: number | null
+}
+
+export interface SubagentMessageRequest {
+  readonly target_agent_id: string
+  readonly message: string
+}
+
+export interface SubagentMessageResponse {
+  readonly message: MessageDocument
+  readonly pending_message: PendingMessageSummary
+  readonly run: RunSummary
+}
+
+export interface SubagentBroadcastRequest {
+  readonly message: string
+}
+
+export interface SubagentBroadcastTarget {
+  readonly agent_id: string
+  readonly message_id: string
+  readonly pending_message_id: string
+}
+
+export interface SubagentBroadcastResponse {
+  readonly delivered: number
+  readonly targets: readonly SubagentBroadcastTarget[]
+}
+
+export interface CapabilityAdapterDetail {
+  readonly adapter_id: string
+  readonly adapter_version: string
+  readonly platforms: readonly string[]
+  readonly runtimes: readonly string[]
+  readonly effect_scopes: readonly ('read_only' | 'workspace_write' | 'external' | 'full')[]
+  readonly contract_versions: Readonly<Record<string, string>>
+}
+
+export interface CapabilityDetail extends CapabilityCatalogEntry {
+  readonly input_schema: Readonly<Record<string, unknown>> | null
+  readonly output_schema: Readonly<Record<string, unknown>> | null
+  readonly static_effect_scope: 'read_only' | 'workspace_write' | 'external' | 'full' | null
+  readonly timeout_ms: number
+  readonly output_limit_bytes: number
+  readonly adapter: CapabilityAdapterDetail
+}
+
+export interface AgentCapabilityDetail extends CapabilityDetail {
+  readonly assignment: CapabilityAssignmentSummary
+  readonly loaded: LoadedCapabilitySummary | null
+}
+
+export interface ConfigModelOption {
+  readonly model_reference: string
+  readonly allowed_reasoning_efforts: readonly string[]
+  readonly default_reasoning_effort: string
+  readonly harness_profile_id: string
+  readonly harness_profile_version: number
+  readonly context_window_tokens: number | null
+  readonly usage_reliable: boolean | null
+  readonly cache_supported: boolean | null
+}
+
+export interface ConfigRoleOption {
+  readonly role: 'agent' | 'subagent' | 'compactor' | 'auto-review'
+  readonly default_model_reference: string
+  readonly default_reasoning_effort: string
+  readonly fallback_model_references: readonly string[]
+  readonly policy_preset: string | null
+}
+
+export interface ConfigOptions {
+  readonly config_digest: string
+  readonly catalog_revision: string
+  readonly models: readonly ConfigModelOption[]
+  readonly model_profiles: readonly Readonly<Record<string, unknown>>[]
+  readonly roles: readonly ConfigRoleOption[]
+  readonly policy_presets: readonly Readonly<Record<string, unknown>>[]
+  readonly effect_scope_descriptions: Readonly<Record<string, string>>
+}
+
+export interface TurnGroupPageQuery extends PageQuery {
+  readonly direction?: 'forward' | 'backward'
+}
+
+export interface TurnGroupSummary extends Revisioned {
+  readonly turn_group_id: string
+  readonly session_id: string
+  readonly ordinal: number
+  readonly kind: string
+  readonly state: string
+  readonly locked: boolean
+  readonly visible: boolean
+  readonly item_count: number
+  readonly first_item_ordinal: number
+  readonly last_item_ordinal: number
+  readonly created_at: string
+  readonly completed_at: string | null
+}
+
+export interface ProjectionDecisionDocument {
+  readonly anchor_context_item_id: string
+  readonly stage: 'tool_result_budget' | 'snip' | 'microcompact' | 'context_collapse'
+  readonly decision_key: string
+  readonly source_set_digest: string
+  readonly override_set_digest: string | null
+  readonly tokenizer_id: string
+  readonly stage_version: string
+  readonly config_digest: string
+  readonly decision: unknown
+  readonly created_at: string
+}
+
+export interface GoalMessageDocument {
+  readonly message_id: string
+  readonly origin: string
+  readonly origin_agent_id: string | null
+  readonly body_byte_length: number
+  readonly body_sha256: string
+  readonly body_text: string
+}
+
+export interface GoalDocument {
+  readonly step_id: string
+  readonly source_digest: string
+  readonly source_byte_length: number
+  readonly truncated: boolean
+  readonly messages: readonly GoalMessageDocument[]
+  readonly excerpt?: {
+    readonly head: string
+    readonly tail: string
+    readonly omitted_body_bytes: number
+  }
+}
+
+export interface RuntimeDiagnostics {
+  readonly instance_epoch: string
+  readonly state_revision: string
+  readonly metadata_revision: string
+  readonly config_digest: string
+  readonly pair_digest: string
+  readonly runtime_contract_digest: string
+  readonly readiness: {
+    readonly status: 'ready' | 'blocked'
+    readonly blocker_code: string | null
+  }
+  readonly pending_restart: readonly string[]
+  readonly access_contract: AccessContractSummary
+}
+
+export interface RuntimeOperations {
+  readonly scheduler: Readonly<Record<string, unknown>>
+  readonly recovery: Readonly<Record<string, unknown>>
+  readonly active_attempt_ids: readonly string[]
+  readonly active_call_ids: readonly string[]
+  readonly unconfirmed_attempt_ids: readonly string[]
+  readonly unconfirmed_call_ids: readonly string[]
+  readonly maintenance: Readonly<Record<string, unknown>>
+}
+
+export interface RuntimeStorageStats {
+  readonly database: {
+    readonly size_bytes: string
+    readonly entity_counts: Readonly<Record<string, string>>
+  }
+  readonly artifacts: {
+    readonly file_count: string
+    readonly referenced_count: string
+    readonly pending_count: string
+    readonly bytes: string
+  }
+  readonly retention: {
+    readonly purge_mode: string
+    readonly purge_archived_after_days: number | null
+  }
+}
+```
+
+| ID | Method | Route | Request | Response |
+|---|---|---|---|---|
+| CORE-01 | GET | `/api/v1/context/:context_item_id` | 无 | `ContextItemDetail` |
+| CORE-02 | GET | `/api/v1/runs/:run_id` | 无 | `RunDetail` |
+| CORE-03 | GET | `/api/v1/steps/:step_id` | 无 | `StepDetail` |
+| CORE-04 | GET | `/api/v1/steps/:step_id/output` | 无 | `StepOutputSnapshot` |
+| CORE-05 | POST | `/api/v1/context-items/batch` | `{ context_item_ids: string[] }` | `BatchReadResponse<ContextItemDetail>` |
+| CORE-06 | POST | `/api/v1/messages/batch` | `{ message_ids: string[] }` | `BatchReadResponse<MessageDocument>` |
+| CORE-07 | POST | `/api/v1/results/batch` | `{ result_ids: string[] }` | `BatchReadResponse<ResultDocument>` |
+| CORE-08 | POST | `/api/v1/calls/batch` | `{ call_ids: string[] }` | `BatchReadResponse<CallDetail>` |
+| CORE-09 | GET | `/api/v1/runs/:run_id/timeline` | `RunTimelineQuery` | `RunTimeline` |
+| CORE-10 | POST | `/api/v1/agents/:agent_id/subagents` | `SubagentCreateRequest + IdempotencyHeaders` | `SubagentCreateResponse`，状态 `201` |
+| CORE-11 | POST | `/api/v1/agents/:agent_id/subagent-messages` | `SubagentMessageRequest + IdempotencyHeaders` | `SubagentMessageResponse`，状态 `202` |
+| CORE-12 | POST | `/api/v1/agents/:agent_id/subagent-broadcasts` | `SubagentBroadcastRequest + IdempotencyHeaders` | `SubagentBroadcastResponse`，状态 `202` |
+| CORE-13 | GET | `/api/v1/capabilities/:capability_id` | 无 | `CapabilityDetail` |
+| CORE-14 | GET | `/api/v1/agents/:agent_id/capabilities/:capability_id` | 无 | `AgentCapabilityDetail` |
+| CORE-15 | GET | `/api/v1/config/options` | 无 | `ConfigOptions` |
+| CORE-16 | GET | `/api/v1/agents/:agent_id/context/turn-groups` | `TurnGroupPageQuery` | `Page<TurnGroupSummary>` |
+| CORE-17 | GET | `/api/v1/agents/:agent_id/context/projection/decisions` | `PageQuery` | `Page<ProjectionDecisionDocument>` |
+| CORE-18 | GET | `/api/v1/steps/:step_id/goal` | 无 | `GoalDocument` |
+| CORE-19 | GET | `/api/v1/runtime/diagnostics` | 无 | `RuntimeDiagnostics` |
+| CORE-20 | GET | `/api/v1/runtime/operations` | 无 | `RuntimeOperations` |
+| CORE-21 | GET | `/api/v1/runtime/storage` | 无 | `RuntimeStorageStats` |
+
+CORE-05 至 CORE-08 的 ID 数组必须包含 1 至 1,000 个唯一值。Store 在一个 SQLite 只读事务中读取全部对象和 `state_revision`。`items` 按请求 ID 顺序返回。不存在的 ID 按请求顺序进入 `missing_ids`。
+
+CORE-09 的 Step 和 Call 使用独立 cursor。Step 排序键是 `(step_ordinal, step_id)`。Run 中不同 Step 可以有相同 `call_ordinal`，因此 Call 排序键必须是 `(step_ordinal, call_ordinal, call_id)`。`include_calls=false` 时 `calls=null`。
+
+CORE-10 至 CORE-12 使用 `frontend_ingress_requests` 持久化 replay。账本键是 `(client_id, route, request_id)`。相同请求摘要返回原 JSON 响应。摘要冲突返回 `409 MESSAGE_REQUEST_KEY_CONFLICT`。缺少、重复或非法 `Idempotency-Key` 返回 `400 IDEMPOTENCY_KEY_INVALID`。
+
+CORE-16 的 `collection_revision` 使用 Session `context_revision`。CORE-17 使用独立 `agent:<agent_id>:projection-decisions` collection revision。Projection Decision 写入或重置不得改变 Context revision 或实例 `state_revision`，也不得发布业务 `entity.changed`。
+
+CORE-19 至 CORE-21 只返回安全摘要。响应不得包含日志正文、Prompt、Provider 请求、Secret、Pair 文件内容、SQLite 路径、Artifact 根路径或维护写操作。
+
+## 13. 状态码与错误
 
 | 情况 | HTTP | code |
 |---|---:|---|
 | 创建成功 | 201 | 不适用 |
 | 异步接受 | 202 | 不适用 |
 | Schema 或保留字段错误 | 400 | `SCHEMA_INVALID`、`RESERVED_FIELD_FORBIDDEN` |
+| CORE-10 至 CORE-12 缺少或非法 Idempotency-Key | 400 | `IDEMPOTENCY_KEY_INVALID` |
 | Message 或 Direct Call 缺少 Idempotency-Key | 428 | `MESSAGE_REQUEST_KEY_REQUIRED`、`DIRECT_REQUEST_KEY_REQUIRED` |
 | 客户端未验证 | 403 | `CLIENT_UNVERIFIED` |
 | 对象不存在 | 404 | 对应领域的 `*_NOT_FOUND` |

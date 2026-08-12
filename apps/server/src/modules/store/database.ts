@@ -29,6 +29,12 @@ export function openDatabase(workspaceRoot: string, databasePath: string): Sqlit
 
 function migrate(database: SqliteDatabase, migrationPath: string): void {
   applySqlMigrationAtomically(database, 'core', 1, readFileSync(migrationPath, 'utf8'))
+  applySqlMigrationAtomically(
+    database,
+    'core',
+    2,
+    readFileSync(resolve(dirname(migrationPath), '002-frontend-api.sql'), 'utf8')
+  )
 }
 
 export function applySqlMigrationAtomically(

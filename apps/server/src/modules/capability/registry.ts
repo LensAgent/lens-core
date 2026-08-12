@@ -139,6 +139,42 @@ export class CapabilityRegistry implements ExecutionRegistryPort {
     return searchCatalog(candidates, query).map((result) => result.entry)
   }
 
+  detail(capabilityId: string): Readonly<Record<string, unknown>> {
+    const registered = this.resolve(capabilityId)
+    const { definition, manifest } = registered
+    return {
+      capability_id: definition.id,
+      kind: definition.kind,
+      name: definition.name,
+      short_description: definition.shortDescription,
+      search_hints: [...definition.searchHints],
+      load_mode: definition.loadMode,
+      model_surfaces: [...definition.modelSurfaces],
+      definition_version: definition.version,
+      definition_digest: registered.definitionDigest,
+      input_schema: definition.inputSchema ?? null,
+      output_schema: definition.outputSchema ?? null,
+      static_effect_scope: definition.staticEffectScope ?? null,
+      timeout_ms: definition.timeoutMs,
+      output_limit_bytes: definition.outputLimitBytes,
+      adapter: {
+        adapter_id: manifest.id,
+        adapter_version: manifest.version,
+        platforms: [...manifest.platforms],
+        runtimes: [...manifest.runtimes],
+        effect_scopes: [...manifest.effectScopes],
+        contract_versions: {
+          concurrency: manifest.concurrencyContractVersion,
+          error: manifest.errorContractVersion,
+          cancellation: manifest.cancellationContractVersion,
+          timeout: manifest.timeoutContractVersion,
+          recovery: manifest.recoveryContractVersion,
+          conformance: manifest.conformanceTestVersion
+        }
+      }
+    }
+  }
+
   get digest(): string {
     return digestJson(this.sorted().map((item) => ({
       catalog_entry: item.catalogEntry,

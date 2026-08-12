@@ -100,7 +100,7 @@ CREATE TABLE agent_sessions (
 ) STRICT;
 ```
 
-Migration 必须插入唯一 `singleton_id=1` 行。每个客户端可见业务事务必须递增 `instance_state.state_revision`。事务只要改变某个 `Page<T>.items` 的任一 wire 字段、成员、排序或过滤结果，就必须在同一事务中递增对应 `collection_revisions` 行。`collection_key` 使用规范化 Route 集合和 owner ID，例如 `tasks`、`task:<id>:agents`、`agent:<id>:runs`、`agent:<id>:model-attempts`、`run:<id>:steps`、`step:<id>:attempts`、`step:<id>:partitions`、`step:<id>:calls`、`calls` 和 `agent:<id>:context-overrides`。无关集合不得递增。Projection Decision、Provider Cache 诊断、日志和纯读取不得递增这些值。
+Migration 必须插入唯一 `singleton_id=1` 行。每个客户端可见业务事务必须递增 `instance_state.state_revision`。事务只要改变某个 `Page<T>.items` 的任一 wire 字段、成员、排序或过滤结果，就必须在同一事务中递增对应 `collection_revisions` 行。`collection_key` 使用规范化 Route 集合和 owner ID，例如 `tasks`、`task:<id>:agents`、`agent:<id>:runs`、`agent:<id>:model-attempts`、`run:<id>:steps`、`step:<id>:attempts`、`step:<id>:partitions`、`step:<id>:calls`、`calls`、`agent:<id>:context-overrides` 和 `agent:<id>:projection-decisions`。无关集合不得递增。Projection Decision 只递增独立 Projection collection revision。它不得递增业务集合 revision、Context revision 或 `state_revision`。Provider Cache 诊断、日志和纯读取不得递增任何集合 revision。
 
 Store 必须验证 Parent 与 Child 属于同一 Task。Store 必须拒绝 Parent 环。
 
@@ -153,6 +153,26 @@ Store 不能使用 `MAX(pending_seq)+1`。它必须递增 `agent_sessions.pendin
 Store 必须验证 Message 的 `agent_id` 与目标 Session 的 Agent 相同。跨 Agent send 和 broadcast 必须先为每个目标创建独立 Message。
 
 客户端创建的用户 Message 保存 `client_id`、Idempotency-Key 和请求摘要。`message_ingress_requests` 是响应重放账本。它在 PendingMessage 被消费和删除后仍保存原 `message_id`、`pending_seq` 和 `run_id`。同一客户端和请求键只能绑定同一目标 Agent 与正文。重放相同请求读取该表并返回原结果，不创建第二条 Message。
+
+CORE-10 至 CORE-12 使用独立的完整响应 replay 账本：
+
+```sql
+CREATE TABLE frontend_ingress_requests (
+  client_id TEXT NOT NULL,
+  route TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  task_id TEXT REFERENCES tasks(task_id) ON DELETE CASCADE,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (client_id, route, request_id)
+) STRICT;
+
+CREATE INDEX idx_frontend_ingress_task
+ON frontend_ingress_requests(task_id);
+```
+
+`route` 使用稳定的 CORE Route template，不包含 path 参数值。`request_digest` 覆盖客户端标识、目标 Agent 和完整 wire body。Store 必须在同一个事务中查询 replay、写业务对象和写 `response_json`。相同摘要返回已保存响应。摘要冲突返回 `MESSAGE_REQUEST_KEY_CONFLICT`。Task purge 可以通过 `task_id` 删除所属 replay 行。
 
 ## 5. Run 与 Step
 
@@ -747,7 +767,7 @@ Override 不能替换来源外键或修改原 Message、Result、Artifact、Call
 
 `attempt_side_effect_ledgers.attempt_id` 是幂等键。Store 必须验证 `step_id` 是该 Attempt 的所属 Step，且 `context_item_id` 把 Ledger Message 作为可见单项 ContextItem 放入该 Session。失败、取消或 Recovery 重复请求创建 Ledger 时返回已有记录，不得追加第二个 Ledger Message、TurnGroup 或 ContextItem。
 
-`projection_decisions` 是可删除的性能与稳定性记录，不是 ContextItem 或业务状态。`anchor_context_item_id` 只用于归属和删除；`decision_key` 是同一 anchor 和 stage 内由 Builder 稳定生成的投影单元键，例如 `part:<part_id>`、`call:<call_id>` 或折叠范围键。`source_set_digest` 与 `override_set_digest` 必须覆盖该 Decision 的全部有序依赖项。只有键、所有摘要和版本字段匹配时才能复用。`ResetProjectionDecisions` 删除目标范围内的行并递增 Context revision，使下一次 ModelAttempt 重新物化投影。
+`projection_decisions` 是可删除的性能与稳定性记录，不是 ContextItem 或业务状态。`anchor_context_item_id` 只用于归属和删除；`decision_key` 是同一 anchor 和 stage 内由 Builder 稳定生成的投影单元键，例如 `part:<part_id>`、`call:<call_id>` 或折叠范围键。`source_set_digest` 与 `override_set_digest` 必须覆盖该 Decision 的全部有序依赖项。只有键、所有摘要和版本字段匹配时才能复用。`CacheProjectionDecisions` 和 `ResetProjectionDecisions` 只递增所属 Agent 的 `agent:<agent_id>:projection-decisions` collection revision。它们不递增 Context revision 或 `state_revision`。下一次 ModelAttempt 根据当前 Decision 行重新物化投影。
 
 `kind=compaction` 使用 Message 保存压缩正文。数据库不保存独立 Compaction 表或当前 Compaction 指针。
 
@@ -943,7 +963,7 @@ Result normalizer 必须在写稳定路径前，持有 Artifact Coordinator 锁�
 2. 删除 Task Step 下的 Tool ordinal 账本和 Call。Call 删除会删除 Result。外部 Task ContextItem 已在事务内重新检查，因此不能被该级联静默删除。
 3. 删除剩余 Partition、ModelAttempt 和 Step。
 4. 按 `retry_of_run_id` 从叶到根删除 Run。
-5. 删除 Message ingress 账本、PendingMessage 和 Message。
+5. 删除 Message ingress 账本、Frontend ingress 账本、PendingMessage 和 Message。
 6. 删除 Agent 的 Loaded、Assigned 和 Session 行。
 7. 按 `parent_agent_id` 从叶到根删除 Agent。
 8. 删除不再被 ContextItem 引用的候选 Artifact metadata。
@@ -964,9 +984,9 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 ```
 
-v1 只执行 `owner_id=core, version=1` 的 `001-core.sql` 空库基线。其他 `owner_id` 不属于当前合同。v1 不提供已部署旧数据库的增量升级路径。
+v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库先执行 `001-core.sql` version 1，再执行 `002-frontend-api.sql` version 2。已存在 version 1 的数据库必须原子升级到 version 2。其他 `owner_id` 和任意未知历史版本不属于当前合同。
 
-`001-core.sql` 的全部 DDL/DML 与对应 `schema_migrations` 行必须在同一个 SQLite 事务中提交。任一步失败时，事务必须回滚到 migration 开始前的 schema 和数据状态。下次启动必须可以重试 version 1。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 失败时，version 1 的既有数据保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
 
 DDL 中的 format 1 只用于无损读取兼容。当前 Runtime 没有导入或升级 format 1 的入口。Route 遇到 format 1 的可空字段时必须返回 `null`，不能把缺失摘要显示为已验证值。Format 2 Cache Plan 只写显式 Segment stability、Prefix Barrier 和 `prefix_reachable`。Cache Planner 不得读取旧 `volatile` 或 Dynamic Tail 字段作为 stability 输入。
 

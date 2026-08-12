@@ -596,7 +596,7 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 3. 按已校验的 listener 和 TLS 配置绑定 HTTP 或 HTTPS，并进入 health-only 模式。启用 TLS 时不得回退到 HTTP。绑定失败使进程退出。
 4. 读取并校验 `pair.json`。
 5. 打开 SQLite。
-6. 执行核心 migration。
+6. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1，再执行 `002-frontend-api.sql` version 2。
 7. 构造核心模块。
 8. 建立 Capability Registry。
 9. 执行 Recovery。

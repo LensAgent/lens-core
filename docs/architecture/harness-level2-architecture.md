@@ -96,6 +96,8 @@ Context Object、Evidence、Intent、Checkpoint、Verification Contract、Comple
 
 v1 只装配仓库内的核心 Adapter 和 Capability。运行时不得发现或加载外部插件。
 
+Access Server 还负责完整的前端 HTTP 读取面。该读取面包括对象 detail、批量读取、Run Timeline、TurnGroup、Projection Decision、Step Goal、Capability detail、Config options 和 Runtime 安全摘要。Snapshot 只包含未归档 Task 和当前运行对象。终态历史必须通过这些有界 Route 读取。诊断 Route 不得返回日志正文、Prompt、Secret、Pair 文件内容或本地路径。
+
 ### 2.1 Kernel、Port、Adapter 与 Strategy
 
 Kernel 是 Canonical State 的唯一解释者。它负责 Task、AgentSession、Run、Step、ModelAttempt、Call、Result、Context revision、事务、Policy、资源 Claim、调度、取消、关闭和 Recovery。Kernel 不得依赖具体 AI SDK、MCP SDK、LSP 实现、HTTP 框架或 Worker 实现。
@@ -321,7 +323,7 @@ Auto Review 只接受结构化 `approve|escalate`。只有 `approve` 表示通�
 
 用户通过 UI 发起的 Direct Call 不经过 Agent Policy，但仍必须通过 Definition、Schema 和 Adapter 可用性检查。Direct Call 也必须生成 Claim，并遵守实例全局和 Adapter 并发上限。
 
-Direct Call 和用户 Message 入口必须使用持久化 Idempotency-Key 账本。重放检查必须先于当前 Registry、Definition 或 PendingMessage 查询。已经消费的 PendingMessage、已经卸载的 Definition 或已经升级的 Schema 不得阻止内容一致的重放返回原对象。请求摘要必须覆盖稳定 wire 输入，不得依赖当前 Definition 的规范化结果。
+Direct Call、用户 Message 和 HTTP Subagent 三个入口必须使用持久化 Idempotency-Key 账本。重放检查必须先于当前 Registry、Definition、Agent 拓扑或 PendingMessage 查询。已经消费的 PendingMessage、已经卸载的 Definition、已经变化的 Agent 拓扑或已经升级的 Schema 不得阻止内容一致的重放返回原对象。请求摘要必须覆盖稳定 wire 输入，不得依赖当前 Definition 的规范化结果。HTTP Subagent replay 的查询、业务写入和响应账本必须位于同一个事务边界。
 
 Harness 不定义 Direct Call 与 Agent Call 的公平调度。用户在 Agent 非静态期间发起 Direct Call 时，接受两类 Call 竞争实例和 Adapter 并发槽。
 
@@ -383,6 +385,8 @@ Child 真正创建前，Context Engine 必须：
 跨 Agent 发送消息时，每个目标必须取得独立 Message 正文。系统不得让多个 Agent 的 ContextItem 或 PendingMessage 引用同一个 Message。Broadcast 必须在一个事务中创建全部目标 Message 和 PendingMessage。
 
 所有 PendingMessage 生产路径必须复用同一入队规则。目标 Agent 没有非终态 Run 时，Store 必须同时创建 `READY` Run。
+
+HTTP 的 Subagent 创建、单目标消息和广播必须复用本节的 Runtime 和 Store Command。HTTP 不得建立第二套拓扑、复制或 Run 创建规则。三条 Route 使用持久化 replay 账本。内容一致的重放不得再次创建 Agent、Message、PendingMessage 或 Run。
 
 除 `COMPACTION_FAILED` 外，任何事务把 Agent 的唯一非终态 Run 改为终态时，如果该 Session 在事务内仍有 PendingMessage，Store 必须在同一事务中创建一个新的 `READY` Run。新 Run 的目标 Message 列表为空，两个 Step pending 标记为 false；它只承接尚未消费的 PendingMessage，不复制或恢复旧 Run、Step、Attempt 或 Call。shutdown 已停止 Scheduler，因此该 Run 只能在下次启动后执行。Automatic Compaction 失败必须保留原有显式 retry 语义，不得使用该规则绕过 `RetryFailedRun`。
 
@@ -457,6 +461,8 @@ Tool Result Budget 和 `snip` 不得改变已持久化 Result。`microcompact` �
 系统可以持久化 Projection Decision，以稳定后续 Prompt 和提高缓存命中。跨多个 ContextItem 的 `microcompact` 或 Context Collapse Decision 必须把全部依赖项按稳定顺序计算为聚合来源摘要和聚合 ContextOverride 摘要，不能只校验锚点。Decision 只有在来源摘要、ContextOverride 摘要、Provider tokenizer、阶段版本和相关配置摘要全部相同时才能复用。任何不匹配都必须重新计算。用户可以重置 Decision。Decision 不是 Compaction boundary、commit、snapshot 或业务事实，不得锁定 Context。
 
 Projection Decision 必须在业务 `PREPARED` ModelAttempt 提交后通过独立 best-effort 缓存事务写入。candidate 无效、约束冲突、Store busy、禁用缓存或写入失败时，系统丢弃该批缓存并记录诊断；不得回滚 Attempt、终结 Step/Run、改变模型输入或阻止 Provider 派发。
+
+Projection Decision 写入和重置必须递增 `agent:<agent_id>:projection-decisions` 的独立集合 revision。它们不得递增 Context revision、`state_revision` 或其他业务集合 revision，也不得发布业务 `entity.changed`。分页 cursor 必须绑定该独立 revision。
 
 Processed Context 是目标模型特定的不可变派生对象。它必须包含目标 Model Reference、Profile digest、有序 Provider-neutral Segment、来源 ID/version、来源映射、Projection Decision、Budget Plan、Strategy ID/version 和 `context_projection_digest`。Processed Context 不包含 Tool Schema、完整 Profile 或 Transport Envelope。
 
@@ -753,6 +759,10 @@ Worker 与 Harness 具有同一用户权限。本架构不承诺文件、网络�
 
 Runtime Snapshot 不枚举全部终态 Run、Step、ModelAttempt、Call、Message、Result、Artifact 或完整 Context 历史。客户端必须通过带 opaque cursor 的历史 Route 分页读取这些对象。分页使用稳定键顺序。读取可变集合时，cursor 必须绑定该集合自己的 revision。该集合任一返回 item 的 wire 表示、成员、排序或过滤结果变化都必须使 cursor 失效。无关业务事务不得使 cursor 失效。revision 变化时，Server 返回 `PAGE_REVISION_CONFLICT`，客户端从第一页重新读取。
 
+Batch Route 必须在一个 SQLite 只读事务中读取请求对象和实例 `state_revision`。请求包含 1 至 1,000 个唯一 ID。响应按请求 ID 顺序返回存在的对象，并按相同顺序返回 `missing_ids`。单个对象不存在时，不得使整批请求失败。
+
+Run Timeline 必须在一个 SQLite 只读事务中聚合 Run、Step detail、当前 Attempt 和可选 Call 页面。Step 使用 `(step_ordinal, step_id)` 排序。Call 的 `call_ordinal` 只在 Step 内有序，因此 Run 级 Call 页面必须使用 `(step_ordinal, call_ordinal, call_id)` 排序和 cursor。
+
 Task 只有在全部 Run、Step、ModelAttempt 和 Call 终态后才能归档。归档后的 Task 不接受新 Message、Run、Call、Context 修改或 Capability 刷新。用户可以恢复尚未清理的 Task。
 
 受控清理只处理已归档 Task。请求必须携带 Task `expected_revision`。Store 必须拒绝存在非终态对象、跨 Task Result/Artifact 引用或未完成 Artifact 写入的清理。数据库删除在一个事务中完成。Artifact 文件在提交后由清理任务删除。失败的文件删除必须可重试。默认保留策略为 `manual`。用户可以显式配置按归档天数清理。
@@ -819,6 +829,7 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | I10 | 每个 Call 只保存一个规范化 Result。普通 Call 失败不自动终结 Run；模型流关闭后，全部 Call 必须先 `COMPLETED`，再按 `call_ordinal` 整批 Yield。Attempt 或所属 Step 非正常终结时，已创建 Call 必须形成可见副作用账本。每个 AgentSession 最多一个非终态 Run |
 | I11 | RuntimeEvent、日志、Agent IR、Evidence、Projection Decision、Processed Context、Prepared Model Attempt、Cache Plan、Provider-visible fingerprint 和 Provider Cache 不代表业务事实。SQLite 已提交 Canonical State 是唯一业务事实源，系统不得使用 Event Sourcing。业务提交递增 `state_revision`，可见运行 metadata 变化递增 `metadata_revision`。禁用 Strategy、Cache Planner 或缓存不得改变 Canonical State、Policy、Call、Result、Recovery 或输出顺序 |
 | I12 | 执行中对象在启动时转为 `INTERRUPTED`，不得自动重试。迟到 Attempt 事件不得改变终态 |
+| I13 | 完整前端 HTTP 面必须复用 Canonical State、Runtime 和 Store 边界。Batch 与 Timeline 使用单一只读事务。HTTP Subagent mutation 使用持久化 replay。Projection Decision 只推进独立集合 revision。只读诊断不得泄露 Prompt、Secret、Pair 内容、日志正文或本地路径 |
 
 ## 12. 验收条件
 
@@ -836,3 +847,4 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | A10 Recovery | 覆盖 ModelAttempt、Worker 和 Server 中断、迟到事件、失败副作用账本、`outcome_unknown`、无自动重试和新对象重试 |
 | A11 Events | 覆盖 `state_revision`、`metadata_revision`、每订阅 sequence、双订阅单播隔离、先订阅后 Snapshot、缓冲事件、`subscription.ready`、心跳发现遗漏、epoch 变化、RuntimeEvent 可丢失、集合级历史分页和暂定事件合同 |
 | A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Tokenizer 占位、重启字段和 UI/Agent 并发修改提示 |
+| A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-21、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、HTTP Subagent replay、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail，以及 Runtime 诊断敏感字段边界 |

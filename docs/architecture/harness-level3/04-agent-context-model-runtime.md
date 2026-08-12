@@ -10,6 +10,8 @@ Task 是 Agent 树的容器。一个 Task 可以有多个 Root Agent。
 
 Root Agent 和 Subagent 使用同一个 `AgentRuntime`。实现不得根据 `is_subagent` 选择另一套状态机。
 
+三个 HTTP Subagent Route 必须调用本分册定义的同一 Runtime 和 Store 路径。HTTP 与模型 Tool 使用相同的 fork、Assignment、Context 复制、消息复制、广播拓扑和 `READY` Run 语义。HTTP 的持久化 replay 只阻止重复 mutation。它不得改变拓扑或复制规则。
+
 ```ts
 export interface AgentRecord {
   readonly agentId: string
@@ -291,7 +293,7 @@ Context Builder 先从应用 Override 后的有效 Context 末尾按完整 TurnG
 
 每个替换片段必须携带临时元数据：层名称、来源对象 ID、替换原因、省略范围和 Artifact 引用。Tool Result Budget 的省略标记必须提供完整 Result 的读取标识。`microcompact` 和 Context Collapse 必须保留 Call outcome、错误、`outcome_unknown` 和 Artifact 引用。
 
-每个投影单元的 Projection Decision 可以写入 `projection_decisions`。Builder 为同一 anchor 和 stage 内的每个单元生成稳定 `decision_key`，因此一个 Message 中多个可裁剪 part 不会互相覆盖。单来源 Decision 使用该来源摘要；跨多个 ContextItem 的 Decision 必须对全部有序依赖项计算 `source_set_digest` 和 `override_set_digest`，`anchor_context_item_id` 只用于归属，不能代替依赖校验。复用前必须逐项匹配键、来源集合摘要、Override 集合摘要、tokenizer ID、阶段版本和配置摘要。不匹配时重新计算。用户重置时删除所选 Decision；它不删除 ContextItem，也不移动 Compaction 边界。
+每个投影单元的 Projection Decision 可以写入 `projection_decisions`。Builder 为同一 anchor 和 stage 内的每个单元生成稳定 `decision_key`，因此一个 Message 中多个可裁剪 part 不会互相覆盖。单来源 Decision 使用该来源摘要；跨多个 ContextItem 的 Decision 必须对全部有序依赖项计算 `source_set_digest` 和 `override_set_digest`，`anchor_context_item_id` 只用于归属，不能代替依赖校验。复用前必须逐项匹配键、来源集合摘要、Override 集合摘要、tokenizer ID、阶段版本和配置摘要。不匹配时重新计算。用户重置时删除所选 Decision；它不删除 ContextItem，也不移动 Compaction 边界。写入和重置只递增独立 Projection collection revision。它们不得递增 Context revision 或 `state_revision`。
 
 某一层失败时，Context Builder 使用该层之前的投影继续，并记录 `runtime.notice/context_projection_degraded` 诊断。该诊断不是 `LensError`，不得终止 Context Build 或阻止 Provider 请求。Builder 不得输出失败层的部分结果。Provider 或模型没有可靠 tokenizer 时，Runtime 不得用字符数判断是否触发 Automatic Compaction，也不得把估算值标记为已验证硬上限。
 

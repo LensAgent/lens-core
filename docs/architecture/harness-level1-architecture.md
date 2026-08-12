@@ -39,6 +39,8 @@ Access Server 首次发现标识时，在 pair 文件中创建 `isVerified=false
 
 Lens 不签发登录 Token，也不创建 Cookie Session。MAC、硬件 ID 和浏览器指纹是用户维护的设备白名单标识。
 
+验证通过后，HTTP API 必须向 WebUI、GUI 和 TUI 提供完整的用户交互面。该读取面包括对象 detail、批量读取、Run Timeline、TurnGroup、Projection Decision、Step Goal、Capability detail、Config options 和 Runtime 安全摘要。批量读取和聚合查询从同一 SQLite 只读事务生成一致视图。Snapshot 只保留当前运行对象，终态历史仍通过有界 detail、batch 和分页 Route 读取。
+
 ## 2. 配置、Adapter 和 Capability
 
 `config/lens.jsonc` 是 Harness 配置来源。用户可以通过 UI 修改配置。Agent 可以按照配置 Skill 直接修改文件。
@@ -103,6 +105,8 @@ Agent 使用三个结构化 Tool：
 - `subagent_message`
 - `subagent_broadcast`
 
+HTTP 的三条 Subagent Route 与这些 Tool 共用 `AgentRuntime` 和 Store Command。HTTP 不创建第二套 Agent 实体、关系规则或执行状态机。HTTP 创建和消息入口使用持久化 `Idempotency-Key` 账本，重放相同请求时返回原响应。
+
 `subagent_message` 为目标 Agent 创建新的 Message 和 PendingMessage。
 
 `subagent_broadcast` 为每个目标复制 Message 正文。不同 Agent 不共享 Message。
@@ -133,7 +137,7 @@ older history
     [Message]     <- 从最新项开始向上扫描
 ```
 
-Context Builder 物化 Context Source View 后应用 ContextOverride，再依次应用 Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。这四层只生成临时模型输入。它们不修改 Message、Result、Artifact、ContextItem 或 Call。用户可以重置用于稳定投影的 Projection Decision。
+Context Builder 物化 Context Source View 后应用 ContextOverride，再依次应用 Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。这四层只生成临时模型输入。它们不修改 Message、Result、Artifact、ContextItem 或 Call。用户可以读取或重置用于稳定投影的 Projection Decision。Decision 写入和重置只推进独立 Projection 集合 revision，不推进 Context revision 或实例 `state_revision`。
 
 同一 Assistant response 的 text、thinking、全部 Tool Call 和 Result 是不可拆分的 TurnGroup。完整 Compaction 只总结较旧前缀，并保留近期完整 TurnGroup。摘要作为普通 ContextItem 和 Message 正文保存。Lens 不维护独立 Compaction 状态机。用户可以在合法 TurnGroup 边界执行 `compact_before(pivot)`。
 
