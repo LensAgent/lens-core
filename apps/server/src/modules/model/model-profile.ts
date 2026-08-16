@@ -1,6 +1,6 @@
 import { isModelReference } from '../../../../../packages/contracts/src/index.js'
 import { digestJson } from '../../shared/codec.js'
-import type { HarnessConfig } from '../config/schema.js'
+import { configuredModelForReference, type HarnessConfig } from '../config/schema.js'
 
 export type ProviderRequestValue =
   | null
@@ -161,9 +161,7 @@ export function resolveConfiguredModelHarnessProfile(
   reference: string
 ): ModelHarnessProfile {
   assertModelReference(reference)
-  const modelConfig = Object.values(config.providers)
-    .map((provider) => provider.models[reference])
-    .find((candidate) => candidate !== undefined)
+  const modelConfig = configuredModelForReference(config, reference)
   if (modelConfig === undefined) throw new TypeError(`Unknown Model Reference: ${reference}`)
   const profileId = modelConfig.harnessProfile
   if (profileId === undefined) return resolveModelHarnessProfile(reference)

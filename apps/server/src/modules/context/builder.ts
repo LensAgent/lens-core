@@ -1,5 +1,5 @@
 import { digestJson } from '../../shared/codec.js'
-import type { HarnessConfig } from '../config/schema.js'
+import { configuredModelForReference, type HarnessConfig } from '../config/schema.js'
 import {
   buildContextBudgetPlan,
   projectContext,
@@ -154,10 +154,7 @@ export function contextBuildSettingsFromConfig(
   config: Readonly<HarnessConfig>,
   reference = config.roles.agent.model
 ): ContextBuildSettings {
-  const contextWindowTokens = Object.values(config.providers)
-    .map((provider) => provider.models[reference])
-    .find((model) => model !== undefined)
-    ?.contextWindowTokens ?? null
+  const contextWindowTokens = configuredModelForReference(config, reference)?.contextWindowTokens ?? null
   return resolveContextBuildSettings(
     config.contextProjection,
     config.compaction,

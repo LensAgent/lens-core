@@ -8,6 +8,37 @@ const temporary: string[] = []
 afterEach(async () => Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true }))))
 
 describe('Config Runtime', () => {
+  it('accepts OpenCode-style inline Provider keys and keeps them out of ConfigDocument', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'lens-config-inline-secret-'))
+    temporary.push(root)
+    const path = join(root, 'lens.jsonc')
+    const content = JSON.parse(await readFile(resolve('config/lens.jsonc'), 'utf8')) as Record<string, unknown>
+    const providers = content.providers as Record<string, unknown>
+    providers['custom-provider-test'] = {
+      adapter: '@ai-sdk/openai',
+      options: { apiKey: 'test-inline-key', baseURL: 'https://example.test/v1' },
+      models: { 'test-model': { contextWindowTokens: 100000 } }
+    }
+    const roles = content.roles as Record<string, Record<string, unknown>>
+    const agent = roles.agent
+    if (agent === undefined) throw new Error('Missing Agent Role fixture.')
+    agent.model = 'custom-provider-test/test-model'
+    agent.modelReasoningEffort = 'high'
+    await writeFile(path, JSON.stringify(content), 'utf8')
+
+    const runtime = new ConfigRuntime(path)
+    await runtime.loadInitial()
+    expect(runtime.current.providers['custom-provider-test']?.options.apiKey).toBe('test-inline-key')
+    const documentContent = runtime.document.content
+    expect(documentContent).not.toContain('test-inline-key')
+    expect(documentContent).toContain('<redacted>')
+
+    const replaced = await runtime.replace(documentContent ?? '', runtime.fileDigest)
+    expect(replaced.content).not.toContain('test-inline-key')
+    expect(await readFile(path, 'utf8')).toContain('test-inline-key')
+    expect(runtime.current.providers['custom-provider-test']?.options.apiKey).toBe('test-inline-key')
+  })
+
   it('applies hot fields, preserves the last valid config, and defers restart-only fields', async () => {
     const root = await mkdtemp(join(tmpdir(), 'lens-config-'))
     temporary.push(root)
@@ -66,8 +97,9 @@ describe('Config Runtime', () => {
     const utf8Providers = oversizedUtf8.providers as Record<string, Record<string, unknown>>
     const utf8Openai = utf8Providers.openai
     if (utf8Openai === undefined) throw new Error('Missing Provider fixture.')
-    const utf8Reference = `openai/${'\u6a21'.repeat(200)}`
-    ;(utf8Openai.models as Record<string, unknown>)[utf8Reference] = {}
+    const utf8ModelId = '\u6a21'.repeat(200)
+    const utf8Reference = `openai/${utf8ModelId}`
+    ;(utf8Openai.models as Record<string, unknown>)[utf8ModelId] = {}
     const utf8Roles = oversizedUtf8.roles as Record<string, Record<string, unknown>>
     const utf8Agent = utf8Roles.agent
     if (utf8Agent === undefined) throw new Error('Missing Agent Role fixture.')
@@ -75,14 +107,14 @@ describe('Config Runtime', () => {
     const utf8Result = runtime.validate(JSON.stringify(oversizedUtf8))
     expect(utf8Result.errors.map((error) => error.code)).toContain('model_map_ref')
 
-    const mismatched = JSON.parse(await readFile(resolve('config/lens.jsonc'), 'utf8')) as Record<string, unknown>
-    const mismatchedProviders = mismatched.providers as Record<string, Record<string, unknown>>
-    const openai = mismatchedProviders.openai
+    const invalidModelId = JSON.parse(await readFile(resolve('config/lens.jsonc'), 'utf8')) as Record<string, unknown>
+    const invalidProviders = invalidModelId.providers as Record<string, Record<string, unknown>>
+    const openai = invalidProviders.openai
     if (openai === undefined) throw new Error('Missing Provider fixture.')
     const models = openai.models as Record<string, unknown>
-    models['anthropic/claude'] = {}
-    const mismatchResult = runtime.validate(JSON.stringify(mismatched))
-    expect(mismatchResult.errors.map((error) => error.code)).toContain('model_map_ref')
+    models['claude model'] = {}
+    const invalidResult = runtime.validate(JSON.stringify(invalidModelId))
+    expect(invalidResult.errors.map((error) => error.code)).toContain('model_map_ref')
   })
 
   it('validates Model Harness Profile assignments', async () => {
@@ -91,7 +123,7 @@ describe('Config Runtime', () => {
     const openai = providers.openai
     if (openai === undefined) throw new Error('Missing Provider fixture.')
     const models = openai.models as Record<string, Record<string, unknown>>
-    const model = models['openai/gpt-5']
+    const model = models['gpt-5']
     if (model === undefined) throw new Error('Missing model fixture.')
     model.harnessProfile = 'coding'
     const runtime = new ConfigRuntime('unused.jsonc')

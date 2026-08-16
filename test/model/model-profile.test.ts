@@ -49,7 +49,7 @@ describe('ModelHarnessProfile', () => {
     const config = {
       providers: {
         gateway: {
-          models: { 'gateway/coder': { harnessProfile: 'coding' } }
+          models: { coder: { harnessProfile: 'coding' } }
         }
       },
       modelHarnessProfiles: {

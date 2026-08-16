@@ -61,15 +61,15 @@
 - 每个 Port version、AdapterManifest、平台/runtime、Effect scope、并发、取消、超时、Recovery 和 Conformance Test version 必须匹配。缺失或不兼容声明必须 fail-closed。
 - Adapter 不得创建 Call、修改 Run、写 SQLite、绕过 Policy 或改变 Processed Context、Tool order 和 Frozen Provider Request。
 - Context Strategy 只能接收深冻结只读输入，不能执行 I/O。Mutation test 必须证明输入和已完成输出不能被 Strategy 或 Adapter 修改。
-- `provider/model` 按第一个 `/` 分隔。Provider ID 的长度、首字符、小写和字符集不合法时拒绝。Provider 内模型 ID 的后续 `/` 保持不变。不同 Provider 的同名模型不会互相覆盖。
+- `provider/model` 按第一个 `/` 分隔。Provider model map key 使用内部模型 ID；外层 Provider ID 与该 key 组合后必须通过完整 Model Reference 校验。Provider ID 的长度、首字符、小写和字符集不合法时拒绝。Provider 内模型 ID 的后续 `/` 保持不变。不同 Provider 的同名模型不会互相覆盖。
 - `roles.agent`、`roles.subagent`、`roles.compactor` 和 `roles.auto-review` 都必须存在，并通过同一个完整 `RuntimeRoleDefinition` Schema。
 - Agent 和 Subagent 可以使用全部 Role 字段。Compactor 必须使用 `policyPreset=null` 和 `capabilities=[]`。Auto Review 必须使用 `policyPreset=null`、`capabilities=[]` 和 `contextStrategy=null`。空字段不得授予 Policy、Capability 或执行权限。
 - 每个 Role 的 `model` 和 `providerRouting.fallback` 项都必须是完整 `provider/model`。裸模型名或独立 `provider + model` 字段使整个配置无效。
-- 配置、Store、HTTP、RuntimeEvent、结构化日志、指标和诊断必须逐字保留同一完整 Model Reference。除 Provider Adapter 的进程内 wire 映射外，任何边界不得拆分或改名该标识。
+- Role 配置、Store、HTTP、RuntimeEvent、结构化日志、指标和诊断必须逐字保留同一完整 Model Reference。Provider `models` map 的 Provider-local key 是唯一例外；除 Provider Adapter 的进程内 wire 映射外，任何边界不得拆分或改名该公共标识。
 - Model Harness Profile 必须通过受约束 Schema，具有稳定 ID、版本、规范化正文和 digest。Profile 中出现 Provider、Secret、Policy、Capability Assignment、Effect Scope、执行权限或 retry/fallback 字段时，配置整体无效。
 - Model Reference 可以省略显式 Profile 并回退到内置版本化 `generic` Profile；显式 `harnessProfile` 必须引用存在的配置项。Provider Adapter wire 兼容和模型 Profile 行为兼容必须分别校验；Adapter 可用不能替代行为兼容声明。
 - Profile 热加载只影响之后创建的 target-specific Prepared Model Attempt。已创建 Round 的来源快照和既有 preparation 的 Profile ID/version/digest 保持不变。
-- Secret 只从环境变量引用读取，不通过 Config Route 或日志返回值。
+- Secret 可以是直接 Provider 值或环境变量引用；Config Route 只返回 `<redacted>` 或引用，日志不得返回 secret 值。
 - 当前 `TokenizerPort` 为 `unavailable` 时不启动外部程序，也不把 byte 或字符数记录为 token 数。`tokenizer.mode` 使用其他值时返回 `CONFIG_INVALID`。
 - 需要重启的字段返回 `pending_restart`。
 - UI 摘要冲突。

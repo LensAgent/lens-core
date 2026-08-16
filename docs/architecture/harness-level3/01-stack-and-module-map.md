@@ -325,7 +325,7 @@ Adapter 声明只证明 wire 兼容。Profile resolver 为同一 Model Reference
 
 Runtime 必须把冻结的 `model_reasoning_effort` 传给 Provider Adapter。Adapter 再映射到 AI SDK `providerOptions`：OpenAI 使用 `openai.reasoningEffort`，Anthropic 使用 `anthropic.effort`，OpenAI-compatible 使用 Provider ID 的 camelCase key 和 `reasoningEffort`。该映射结果属于 Frozen Provider Request 的 sampling settings，并进入 `request_fingerprint`。配置值不能只写入 ModelAttempt metadata。
 
-`providers.<provider>.models[<provider/model>].harnessProfile` 可以省略。省略时使用核心内置、版本化的 `generic` Profile。显式引用时，目标必须存在于 `modelHarnessProfiles`，否则整个配置无效。Model map key 必须是完整 Model Reference，且其 Provider ID 必须与外层 Provider key 相同。
+`providers.<provider>.models[<model-id>].harnessProfile` 可以省略。省略时使用核心内置、版本化的 `generic` Profile。显式引用时，目标必须存在于 `modelHarnessProfiles`，否则整个配置无效。Model map key 是 Provider 内部模型 ID；外层 Provider key 与它组合后必须形成有效的完整 Model Reference。
 
 所有运行角色使用同一个完整 Role Schema：
 
@@ -399,7 +399,7 @@ export interface RuntimeRoleDefinition {
         "apiKey": { "env": "OPENAI_API_KEY" }
       },
       "models": {
-        "openai/gpt-5": {
+        "gpt-5": {
           "contextWindowTokens": 400000,
           "harnessProfile": "coding"
         }
@@ -412,7 +412,7 @@ export interface RuntimeRoleDefinition {
         "apiKey": { "env": "LOCAL_MODEL_API_KEY", "optional": true }
       },
       "models": {
-        "local/gpt-5": { "harnessProfile": "coding" }
+        "gpt-5": { "harnessProfile": "coding" }
       }
     }
   },
@@ -468,15 +468,17 @@ export interface RuntimeRoleDefinition {
 }
 ```
 
+Provider ID 可以使用 `custom-provider-1`、`custom-provider-2` 等不含 `/` 的自定义标识。Provider 的 `options` 兼容 OpenCode 风格：`apiKey` 可以是直接字符串，也可以是 `{ "env": "ENV_NAME", "optional": true }`；`baseURL` 用于指定服务地址。直接字符串只在服务端解析和调用时使用，Config HTTP 响应必须返回 `<redacted>` 占位符，并在用户提交未修改的占位符时保留原值。
+
 每个 Role 的 `providerRouting.fallback` 最多包含 16 个唯一 Model Reference。Agent、Subagent 和 Compactor 按配置顺序逐个 preparation。Runtime 每次只构造一个 sibling Prepared Model Attempt。前一个 Attempt 已按可重试失败终结且不再需要发送后，Runtime 才构造下一个 sibling。该顺序把 CPU 工作限制为 fallback 列表长度，并避免同时保留多个大型 Processed Context。每个 sibling 仍受目标 Context Window、Context Budget Plan、Server request size 和 preparation failure 合同约束。Auto Review 可以在进程内按同一顺序尝试目标，但不得保存尝试记录。
 
 `modelReasoningEffort`、Model Harness Profile 的 `effort.allowed` 和 `effort.default` 长度必须为 1 至 64 个字符。值必须匹配 `[A-Za-z0-9._:-]+`。Role 的值必须同时存在于主模型和全部 fallback 模型的有效 Profile 中。
 
-Provider ID 长度为 1 至 128，必须匹配 `[a-z0-9][a-z0-9._-]*`，并且不得包含 `/`。Model Reference 不得超过 512 个字符或 512 个 UTF-8 byte。它使用第一个 `/` 分隔 Provider ID 和 Provider 内模型 ID。Provider 内模型 ID必须非空。它不得包含 ASCII control 或 whitespace，但可以包含 `/`。`openai/gpt-5` 与 `local/gpt-5` 是不同模型。
+Provider ID 长度为 1 至 128，必须匹配 `[a-z0-9][a-z0-9._-]*`，并且不得包含 `/`。Model Reference 不得超过 512 个字符或 512 个 UTF-8 byte。它使用第一个 `/` 分隔 Provider ID 和 Provider 内模型 ID。Provider 内模型 ID 必须非空。它不得包含 ASCII control 或 whitespace，但可以包含 `/`。`openai/gpt-5` 与 `local/gpt-5` 是不同模型。
 
-配置中的 Model map key、Role `model`、fallback 和 `AdapterManifest.modelReferences` 必须通过与 HTTP `ModelRefSchema` 相同的 `lens-model-ref` 校验。Config Runtime、Model Gateway 和 Policy Runtime 把完整 Model Reference 作为不可拆分的路由键。Provider Adapter 是唯一可以按第一个 `/` 拆分该值的模块。Adapter 把剩余部分作为 Provider wire model ID。该 wire ID 不得写回配置、Store、HTTP、RuntimeEvent、日志、指标或诊断。
+Role `model`、fallback 和 `AdapterManifest.modelReferences` 必须通过与 HTTP `ModelRefSchema` 相同的 `lens-model-ref` 校验。Provider model map key 必须是能与外层 Provider ID 组合成有效 Model Reference 的内部模型 ID。Config Runtime、Model Gateway、Profile 和 Context Runtime 按完整引用的第一个 `/` 定位 Provider 和内部模型 ID；完整引用仍是不可拆分的公共路由键。Provider Adapter 把已解析的内部模型 ID 映射为 Provider wire model ID。该 wire ID 不得写回配置、Store、HTTP、RuntimeEvent、日志、指标或诊断。
 
-`apiKey.env` 只保存环境变量名称。Config Runtime 在调用 Adapter 前读取环境变量。Snapshot、HTTP 响应和日志不得返回 secret 值。Adapter Schema 可以把其他字段标记为 secret。
+`apiKey` 可以保存 OpenCode 风格的直接字符串，或只保存环境变量名称的 `{ "env": "ENV_NAME", "optional": true }` 引用。Config Runtime 在调用 Adapter 前读取对应值。Snapshot、HTTP 响应和日志不得返回 secret 值；Config HTTP 文档中的内联值必须使用 `<redacted>` 占位符。Adapter Schema 可以把其他字段标记为 secret。
 
 Agent、Subagent 和 Compactor 通过相同 `ModelPort`、Provider Adapter、retry/fallback 和错误归一化路径执行。Root Agent 创建时默认读取 `roles.agent`。Root Agent HTTP 请求可以覆盖 model、reasoning effort 和 Policy preset。Subagent 创建时默认读取 `roles.subagent`。`subagent_create` 只允许覆盖 model 和 reasoning effort，不允许调用 Agent 覆盖 Policy 或 Capability 选择。所有模型覆盖必须引用已配置模型，reasoning effort 必须被目标 Profile 允许。Store 必须把最终有效值写入 Agent 和 Assignment。Compactor 不加载 Capability Schema，也不解析 Tool block。
 

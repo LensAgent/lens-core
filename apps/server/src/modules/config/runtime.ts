@@ -2,11 +2,16 @@ import { createReadStream, watch, type FSWatcher } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
-import { parse, printParseErrorCode, type ParseError } from 'jsonc-parser'
+import { applyEdits, modify, parse, printParseErrorCode, type ParseError } from 'jsonc-parser'
 import { Value } from '@sinclair/typebox/value'
 import { isModelReference, lensError } from '../../../../../packages/contracts/src/index.js'
 import { digestBytes, digestJson } from '../../shared/codec.js'
-import { HarnessConfigSchema, type HarnessConfig } from './schema.js'
+import {
+  configuredModelForReference,
+  HarnessConfigSchema,
+  modelReferenceForProviderModel,
+  type HarnessConfig
+} from './schema.js'
 
 export interface SchemaIssue {
   readonly path: string
@@ -30,6 +35,8 @@ export type ConfigSemanticValidator = (config: Readonly<HarnessConfig>) => reado
 
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024
 const RESTART_FIELDS = ['listen', 'tls', 'database', 'artifacts'] as const
+const REDACTED_SECRET = '<redacted>'
+const CONFIG_FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' } as const
 
 export class ConfigRuntime {
   readonly #path: string
@@ -98,7 +105,7 @@ export class ConfigRuntime {
 
   get document(): ConfigDocument {
     return {
-      content: this.#fileSize > MAX_CONFIG_BYTES ? null : this.#content,
+      content: this.#fileSize > MAX_CONFIG_BYTES ? null : redactConfigSecrets(this.#content),
       content_omitted: this.#fileSize > MAX_CONFIG_BYTES,
       file_size_bytes: String(this.#fileSize),
       file_digest: this.#fileDigest,
@@ -193,16 +200,17 @@ export class ConfigRuntime {
     if (expectedFileDigest !== this.#fileDigest) {
       throw lensError('CONFIG_CONFLICT', 'The configuration file changed.', 409)
     }
-    const result = this.validate(content)
+    const persistedContent = restoreRedactedSecrets(content, this.#effective)
+    const result = this.validate(persistedContent)
     if (!result.valid || result.config === null) {
       throw lensError('CONFIG_INVALID', 'The Lens configuration is invalid.', 422, {
         details: { issue_count: result.errors.length }
       })
     }
     const temporary = `${this.#path}.${process.pid}.tmp`
-    await writeFile(temporary, content, 'utf8')
+    await writeFile(temporary, persistedContent, 'utf8')
     await rename(temporary, this.#path)
-    this.#applyCandidate(content, result.config)
+    this.#applyCandidate(persistedContent, result.config)
     return this.document
   }
 
@@ -254,6 +262,50 @@ export class ConfigRuntime {
   }
 }
 
+function redactConfigSecrets(content: string): string {
+  const value: unknown = parse(content)
+  const providers = recordValue(recordValue(value)?.providers)
+  if (providers === null) return content
+  let redacted = content
+  for (const [providerId, providerValue] of Object.entries(providers)) {
+    const options = recordValue(recordValue(providerValue)?.options)
+    if (typeof options?.apiKey !== 'string') continue
+    redacted = applyEdits(redacted, modify(
+      redacted,
+      ['providers', providerId, 'options', 'apiKey'],
+      REDACTED_SECRET,
+      { formattingOptions: CONFIG_FORMATTING }
+    ))
+  }
+  return redacted
+}
+
+function restoreRedactedSecrets(content: string, current: Readonly<HarnessConfig>): string {
+  const value: unknown = parse(content)
+  const providers = recordValue(recordValue(value)?.providers)
+  if (providers === null) return content
+  let restored = content
+  for (const [providerId, providerValue] of Object.entries(providers)) {
+    const options = recordValue(recordValue(providerValue)?.options)
+    if (options?.apiKey !== REDACTED_SECRET) continue
+    const existing = current.providers[providerId]?.options.apiKey
+    if (typeof existing !== 'string') continue
+    restored = applyEdits(restored, modify(
+      restored,
+      ['providers', providerId, 'options', 'apiKey'],
+      existing,
+      { formattingOptions: CONFIG_FORMATTING }
+    ))
+  }
+  return restored
+}
+
+function recordValue(value: unknown): Readonly<Record<string, unknown>> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Readonly<Record<string, unknown>>
+    : null
+}
+
 function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
   const issues: SchemaIssue[] = []
   for (const providerId of Object.keys(config.providers)) {
@@ -272,17 +324,18 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
     }
   }
   for (const [providerId, provider] of Object.entries(config.providers)) {
-    for (const [modelReference, model] of Object.entries(provider.models)) {
-      if (!isModelReference(modelReference) || !modelReference.startsWith(`${providerId}/`)) {
+    for (const [modelId, model] of Object.entries(provider.models)) {
+      const modelReference = modelReferenceForProviderModel(providerId, modelId)
+      if (!isModelReference(modelReference)) {
         issues.push({
-          path: `/providers/${providerId}/models/${modelReference}`,
+          path: `/providers/${providerId}/models/${modelId}`,
           code: 'model_map_ref',
-          message: 'Model map key must be a complete provider/model reference.'
+          message: 'Provider model key must form a valid provider/model reference.'
         })
       }
       if (model.harnessProfile !== undefined && !profileIds.has(model.harnessProfile)) {
         issues.push({
-          path: `/providers/${providerId}/models/${modelReference}/harnessProfile`,
+          path: `/providers/${providerId}/models/${modelId}/harnessProfile`,
           code: 'model_harness_profile_not_found',
           message: `Unknown Model Harness Profile: ${model.harnessProfile}`
         })
@@ -344,7 +397,7 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
     for (const [field, ref] of refs) {
       if (!isModelReference(ref)) {
         issues.push({ path: `/roles/${roleName}/${field}`, code: 'model_ref', message: `Invalid model reference: ${ref}` })
-      } else if (!Object.values(config.providers).some((provider) => provider.models[ref] !== undefined)) {
+      } else if (configuredModelForReference(config, ref) === undefined) {
         issues.push({ path: `/roles/${roleName}/${field}`, code: 'model_not_found', message: `Unknown model reference: ${ref}` })
       } else if (!allowedEffortsForModel(config, ref).includes(role.modelReasoningEffort)) {
         issues.push({
@@ -412,9 +465,7 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
 }
 
 function allowedEffortsForModel(config: HarnessConfig, reference: string): readonly string[] {
-  const model = Object.values(config.providers)
-    .map((provider) => provider.models[reference])
-    .find((candidate) => candidate !== undefined)
+  const model = configuredModelForReference(config, reference)
   if (model?.harnessProfile === undefined) return ['low', 'medium', 'high']
   return config.modelHarnessProfiles?.[model.harnessProfile]?.effort.allowed ?? []
 }
