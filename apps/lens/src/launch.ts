@@ -305,6 +305,10 @@ function activeRuntimeContractDigest(
 function hostPlatform(): AdapterPlatform {
   if (process.arch === 'x64' && process.platform === 'win32') return 'windows-x64'
   if (process.arch === 'x64' && process.platform === 'linux') return 'linux-x64'
+  if (process.platform === 'darwin') {
+    if (process.arch === 'x64') return 'darwin-x64'
+    if (process.arch === 'arm64') return 'darwin-arm64'
+  }
   throw lensError('ADAPTER_INCOMPATIBLE', 'The host platform is not supported by v1 Adapter manifests.', 503)
 }
 
