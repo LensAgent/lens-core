@@ -18,7 +18,7 @@ export interface AdapterRuntimeTarget {
   readonly runtime: AdapterRuntime
 }
 
-const CORE_PLATFORMS = Object.freeze(['windows-x64', 'linux-x64'] as const)
+const CORE_PLATFORMS = Object.freeze(['windows-x64', 'linux-x64', 'darwin-x64', 'darwin-arm64'] as const)
 const CORE_RUNTIMES = Object.freeze(['node', 'bun'] as const)
 
 export function createCapabilityAdapterManifest(
