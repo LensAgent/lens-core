@@ -178,7 +178,7 @@ describe('Context Projection layers', () => {
   it('resolves context window by the complete provider/model reference', () => {
     const config = {
       roles: { agent: { model: 'openai/gpt-5' } },
-      providers: { openai: { models: { 'openai/gpt-5': { contextWindowTokens: 123456 } } } },
+      providers: { openai: { models: { 'gpt-5': { contextWindowTokens: 123456 } } } },
       contextBudget: { outputReserveTokens: 100, safetyMarginTokens: 20 }
     } as unknown as HarnessConfig
     expect(contextBuildSettingsFromConfig(config).contextWindowTokens).toBe(123456)

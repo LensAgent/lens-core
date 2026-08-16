@@ -24,7 +24,10 @@ import type { PairStore } from '../modules/access/pair-store.js'
 import type { AgentRuntime } from '../modules/agent/runtime.js'
 import type { CapabilityRegistry } from '../modules/capability/registry.js'
 import type { ConfigRuntime } from '../modules/config/runtime.js'
-import type { HarnessConfig } from '../modules/config/schema.js'
+import {
+  modelReferenceForProviderModel,
+  type HarnessConfig
+} from '../modules/config/schema.js'
 import type { DirectCallRuntime } from '../modules/execution/direct-call-runtime.js'
 import type { EventBus } from '../modules/events/event-bus.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../modules/observability/structured-log.js'
@@ -967,7 +970,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
           ingress
         )
       }
-    ) as Readonly<Record<string, unknown>>
+    )
     for (const target of arrayRecords(result.targets)) {
       const targetAgentId = target.agent_id
       if (typeof targetAgentId === 'string') dependencies.agentRuntime.kick(targetAgentId)
@@ -1521,8 +1524,9 @@ function arrayRecords(value: unknown): readonly Readonly<Record<string, unknown>
 
 function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<string, unknown>> {
   const config = dependencies.config.current
-  const models = Object.values(config.providers).flatMap((provider) =>
-    Object.entries(provider.models).map(([modelReference, model]) => {
+  const models = Object.entries(config.providers).flatMap(([providerId, provider]) =>
+    Object.entries(provider.models).map(([modelId, model]) => {
+      const modelReference = modelReferenceForProviderModel(providerId, modelId)
       const profile = resolveConfiguredModelHarnessProfile(config, modelReference)
       return {
         model_reference: modelReference,

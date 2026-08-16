@@ -227,7 +227,7 @@ Policy、模型参数、限额和 Capability 分配规则可以热加载。监�
 
 核心 Model Gateway 使用 AI SDK Provider 包。v1 适配器包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。配置结构使用 Lens 自己的 Schema。
 
-模型引用使用 `provider/model`。第一个 `/` 分隔 Provider ID 和 Provider 内模型 ID。Provider ID 不得包含 `/`。模型 ID 可以包含后续 `/`。不同 Provider 可以声明相同模型名称，Runtime 不得只按模型名称解析。配置、Store、HTTP、RuntimeEvent、结构化日志、指标和诊断必须使用完整 Model Reference。它们不得使用裸模型名，也不得使用独立 `provider_id + model` 作为模型标识。只有 Provider Adapter 可以在进程内拆分该值。
+模型引用使用 `provider/model`。第一个 `/` 分隔 Provider ID 和 Provider 内模型 ID。Provider ID 不得包含 `/`。模型 ID 可以包含后续 `/`。Provider 配置的 `models` map 使用 Provider 内部模型 ID 作为 key；核心根据完整引用的 Provider ID 和剩余模型 ID 定位该配置。不同 Provider 可以声明相同模型名称，Runtime 不得只按模型名称解析。除该 Provider-local map key 外，Role 配置、Store、HTTP、RuntimeEvent、结构化日志、指标和诊断必须使用完整 Model Reference。它们不得使用裸模型名，也不得使用独立 `provider_id + model` 作为公共模型标识。Provider Adapter 再把已解析的 Provider 模型 ID 映射为 wire model ID。
 
 Model Harness Profile 是版本化的 Provider-neutral 模型行为合同。Profile 必须有稳定 ID、整数版本、`systemPrompt`、Context 段顺序、Cache Policy 和 digest。它不得包含 Secret、Policy、Capability Assignment、Effect Scope、执行权限、retry/fallback 规则或运行时业务状态。Agent retry/fallback 只由核心 Provider Routing、Model Gateway 和 Frozen Sampling Round 控制；Compaction retry/fallback 使用 Frozen Compaction Operation Source，不能由 Profile 改写。
 
@@ -238,7 +238,7 @@ Model–Harness ABI 必须覆盖 reasoning/thinking 保存与回填、Tool Call/
 配置至少定义：
 
 - Provider ID、Adapter 包和 Adapter 选项。
-- Secret 的环境变量引用。
+- Secret 的环境变量引用或 OpenCode 风格的 Provider 内联值。内联值只在服务端调用 Adapter 时使用；Config HTTP 响应必须脱敏，不能返回值。
 - `agent`、`subagent`、`compactor` 和 `auto-review` 的完整 Runtime Role。
 - 每个 Role 的 Model Reference、reasoning effort、Policy preset、Capability、Context Strategy 和 Provider Routing。
 - Auto Review Policy 的超时和输入 byte 预算。

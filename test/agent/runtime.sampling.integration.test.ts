@@ -17,6 +17,22 @@ import { digestJson } from '../../apps/server/src/shared/codec.js'
 
 const temporary: string[] = []
 
+function configuredRoleModel(content: Record<string, unknown>, roleName = 'agent'): Record<string, unknown> {
+  const roles = content.roles as Record<string, Record<string, unknown>>
+  const reference = roles[roleName]?.model
+  if (typeof reference !== 'string') throw new Error(`Missing ${roleName} model fixture.`)
+  const slash = reference.indexOf('/')
+  const providers = content.providers as Record<string, Record<string, unknown>>
+  const provider = providers[reference.slice(0, slash)]
+  if (provider === undefined) throw new Error(`Missing ${roleName} Provider fixture.`)
+  const models = provider.models as Record<string, unknown>
+  const model = models[reference.slice(slash + 1)]
+  if (typeof model !== 'object' || model === null || Array.isArray(model)) {
+    throw new Error(`Missing ${roleName} model configuration fixture.`)
+  }
+  return model as Record<string, unknown>
+}
+
 afterEach(async () => {
   await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true })))
 })
@@ -121,7 +137,9 @@ describe('Agent Runtime sampling', () => {
       expect(requests[1]?.system).toBe(requests[0]?.system)
       expect(requests[1]?.prompt).toBe(requests[0]?.prompt)
       expect(requests[1]?.providerOptions).toEqual(requests[0]?.providerOptions)
-      expect(requests[0]?.providerOptions).toEqual({ openai: { reasoningEffort: 'medium' } })
+      expect(requests[0]?.providerOptions).toEqual({
+        openai: { reasoningEffort: config.current.roles.agent.modelReasoningEffort }
+      })
       expect(requests[0]?.prompt).toContain('SYSTEM: [Capability Catalog]')
       expect(requests[0]?.prompt).toContain('"capability_id":"capability_search"')
       const attempts = store.modelAttemptsForAgent(String(agent.agent_id)).items
@@ -273,10 +291,7 @@ describe('Agent Runtime sampling', () => {
     await mkdir(join(root, 'config'), { recursive: true })
     const configPath = join(root, 'config', 'lens.jsonc')
     const content = JSON.parse(await readFile(resolve('config/lens.jsonc'), 'utf8')) as Record<string, unknown>
-    const providers = content.providers as Record<string, Record<string, unknown>>
-    const openai = providers.openai as Record<string, unknown>
-    const models = openai.models as Record<string, Record<string, unknown>>
-    models['openai/gpt-5'] = { ...models['openai/gpt-5'], usageReliable: true }
+    configuredRoleModel(content).usageReliable = true
     content.compaction = { preservedSegmentBytes: 1, summaryMaxTokens: 8000 }
     await writeFile(configPath, JSON.stringify(content), 'utf8')
     const config = new ConfigRuntime(configPath)
@@ -454,7 +469,7 @@ describe('Agent Runtime sampling', () => {
       adapter: '@ai-sdk/openai',
       options: { apiKey: { env: 'OPENAI_API_KEY' } },
       models: {
-        'fallback/model': {
+        model: {
           contextWindowTokens: 200000,
           harnessProfile: 'fallback-profile'
         }
@@ -528,7 +543,9 @@ describe('Agent Runtime sampling', () => {
       expect(requests[0]?.system).not.toBe(requests[1]?.system)
       expect(requests[1]?.system).toBe('Fallback profile system prompt.')
       expect(requests[1]?.prompt).toBe(requests[0]?.prompt)
-      expect(requests[1]?.providerOptions).toEqual({ openai: { reasoningEffort: 'medium' } })
+      expect(requests[1]?.providerOptions).toEqual({
+        openai: { reasoningEffort: config.current.roles.agent.modelReasoningEffort }
+      })
       const attempts = store.modelAttemptsForAgent(String(agent.agent_id)).items
       const details = attempts.map((attempt) => store.modelAttemptDetail(String(attempt.attempt_id), true))
       expect(attempts.map((attempt) => attempt.reason)).toEqual(['initial', 'fallback'])
@@ -583,10 +600,8 @@ describe('Agent Runtime sampling', () => {
                 if (emitted) return { done: true, value: undefined }
                 emitted = true
                 const updated = structuredClone(content)
-                const providers = updated.providers as Record<string, Record<string, unknown>>
-                const openai = providers.openai as Record<string, unknown>
-                const models = openai.models as Record<string, Record<string, unknown>>
-                models['openai/gpt-5'] = { ...models['openai/gpt-5'], harnessProfile: 'hot-profile' }
+                configuredRoleModel(updated).harnessProfile = 'hot-profile'
+                configuredRoleModel(updated, 'compactor').harnessProfile = 'hot-profile'
                 updated.modelHarnessProfiles = {
                   'hot-profile': testProfile(2, 'hot-system-v2', 'Hot-loaded profile system prompt.')
                 }
@@ -828,7 +843,7 @@ describe('Agent Runtime sampling', () => {
     providers.broken = {
       adapter: '@ai-sdk/openai',
       options: { apiKey: { env: 'MISSING_AUTO_REVIEW_API_KEY' } },
-      models: { 'broken/reviewer': { contextWindowTokens: 100000 } }
+      models: { reviewer: { contextWindowTokens: 100000 } }
     }
     const roles = content.roles as { agent: Record<string, unknown>; 'auto-review': Record<string, unknown> }
     roles.agent.policyPreset = 'ReviewInitFailure'
@@ -997,7 +1012,7 @@ describe('Agent Runtime sampling', () => {
     const providers = content.providers as Record<string, Record<string, unknown>>
     const openai = providers.openai
     if (openai === undefined) throw new Error('Missing Provider fixture.')
-    ;(openai.models as Record<string, unknown>)['openai/subagent'] = { contextWindowTokens: 100000 }
+    ;(openai.models as Record<string, unknown>).subagent = { contextWindowTokens: 100000 }
     const roles = content.roles as { subagent: Record<string, unknown> }
     roles.subagent.model = 'openai/subagent'
     roles.subagent.modelReasoningEffort = 'high'

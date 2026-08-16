@@ -41,7 +41,7 @@ describe('Model Gateway reasoning options', () => {
 })
 
 describe('Model Gateway model references', () => {
-  it('resolves full model-map references and rejects legacy bare keys', async () => {
+  it('resolves full references from Provider-internal model IDs', async () => {
     const config = new ConfigRuntime('config/lens.jsonc')
     await config.loadInitial()
     const previousKey = process.env.OPENAI_API_KEY
@@ -50,6 +50,10 @@ describe('Model Gateway model references', () => {
       const resolved = resolveLanguageModel(config.current, 'openai/gpt-5')
       expect(resolved.providerId).toBe('openai')
       expect(resolved.modelId).toBe('gpt-5')
+      const custom = resolveLanguageModel(config.current, 'custom-provider-1/gpt-5.6-luna')
+      expect(custom.providerId).toBe('custom-provider-1')
+      expect(custom.modelId).toBe('gpt-5.6-luna')
+      expect(custom.adapter).toBe('@ai-sdk/openai')
       expect(() => resolveLanguageModel(config.current, 'openai/gpt-4')).toThrow()
     } finally {
       if (previousKey === undefined) delete process.env.OPENAI_API_KEY

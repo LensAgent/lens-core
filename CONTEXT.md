@@ -62,7 +62,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Provider**：通过 AI SDK Provider 包连接模型服务的配置实例。v1 核心适配器包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。
 
-**Model Reference**：模型的稳定引用，格式为 `provider/model`。第一个 `/` 分隔 Provider ID 与 Provider 内模型 ID。不同 Provider 可以使用相同模型名称。配置、Store、HTTP、RuntimeEvent、日志和诊断中的模型标识都必须使用完整 Model Reference。只有 Provider Adapter 可以在进程内拆分该值。
+**Model Reference**：模型的稳定引用，格式为 `provider/model`。第一个 `/` 分隔 Provider ID 与 Provider 内模型 ID。Provider 配置的 `models` map 使用 Provider 内部模型 ID；核心通过完整引用定位 Provider 和该 key。不同 Provider 可以使用相同模型名称。除该 Provider-local map key 外，配置 Role、Store、HTTP、RuntimeEvent、日志和诊断中的模型标识都必须使用完整 Model Reference。Provider Adapter 再把已解析的内部模型 ID 映射为 wire model ID。
 
 **Runtime Role**：配置中的完整角色模板。`roles.agent`、`roles.subagent`、`roles.compactor` 和 `roles.auto-review` 使用同一 Schema。模板包含 Model Reference、reasoning effort、Policy preset、Capability、Context Strategy 和 Provider Routing。Root Agent 从 `roles.agent` 取得创建默认值。Subagent 从 `roles.subagent` 取得创建默认值。v1 的 Agent、Subagent 和 Compactor 只接受 `contextStrategy=default`。Compactor 和 Auto Review 必须把不适用字段设为 `null` 或空数组。空字段不得授予权限。Auto Review 仍属于 Policy，不创建 Agent、Session、Run、Step 或 ModelAttempt。
 

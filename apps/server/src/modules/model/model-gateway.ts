@@ -72,7 +72,7 @@ export function resolveLanguageModel(config: HarnessConfig, reference: string): 
   const providerId = reference.slice(0, slash)
   const modelId = reference.slice(slash + 1)
   const providerConfig = config.providers[providerId]
-  const modelConfig = providerConfig?.models[reference]
+  const modelConfig = providerConfig?.models[modelId]
   if (providerConfig === undefined || modelConfig === undefined) {
     throw lensError('CONFIG_INVALID', 'The model reference does not exist.', 422)
   }
@@ -134,6 +134,7 @@ export function reasoningProviderOptions(
 }
 
 function resolveApiKey(reference: unknown): string | undefined {
+  if (typeof reference === 'string') return reference
   if (typeof reference !== 'object' || reference === null || Array.isArray(reference)) return undefined
   const env = (reference as Readonly<Record<string, unknown>>).env
   const optional = (reference as Readonly<Record<string, unknown>>).optional === true

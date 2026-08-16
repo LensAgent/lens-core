@@ -8,13 +8,16 @@ const ReasoningEffortSchema = Type.String({
   pattern: '^[A-Za-z0-9._:-]+$'
 })
 const PolicyPresetNameSchema = Type.String({ minLength: 1, maxLength: 256 })
-const SecretReference = Type.Object(
-  {
-    env: Type.String({ minLength: 1 }),
-    optional: Type.Optional(Type.Boolean())
-  },
-  { additionalProperties: false }
-)
+const SecretReference = Type.Union([
+  Type.String({ minLength: 1 }),
+  Type.Object(
+    {
+      env: Type.String({ minLength: 1 }),
+      optional: Type.Optional(Type.Boolean())
+    },
+    { additionalProperties: false }
+  )
+])
 
 export type ModelReference = `${string}/${string}`
 
@@ -66,6 +69,8 @@ const ProviderModelSchema = Type.Object(
   },
   { additionalProperties: false }
 )
+
+export type ProviderModelConfig = Static<typeof ProviderModelSchema>
 
 const ProviderSchema = Type.Object(
   {
@@ -225,6 +230,21 @@ export const HarnessConfigSchema = Type.Object(
 )
 
 export type HarnessConfig = Static<typeof HarnessConfigSchema>
+
+export function modelReferenceForProviderModel(providerId: string, modelId: string): ModelReference {
+  return `${providerId}/${modelId}`
+}
+
+export function configuredModelForReference(
+  config: Readonly<HarnessConfig>,
+  reference: string
+): ProviderModelConfig | undefined {
+  const separator = reference.indexOf('/')
+  if (separator <= 0) return undefined
+  const providerId = reference.slice(0, separator)
+  const modelId = reference.slice(separator + 1)
+  return config.providers[providerId]?.models[modelId]
+}
 
 export const DEFAULT_CONTEXT_BUDGET = Object.freeze({
   outputReserveTokens: 16000,

@@ -632,7 +632,7 @@ PUT 和 validate 请求的 `content` 最多为 2 MiB。Config Runtime 发现外�
 
 | Method | Route | Request | Response |
 |---|---|---|---|
-| GET | `/api/v1/config` | 无 | `ConfigDocument`；secret 只返回环境变量引用，不返回值 |
+| GET | `/api/v1/config` | 无 | `ConfigDocument`；环境变量只返回引用，内联 secret 返回 `<redacted>` 占位符 |
 | PUT | `/api/v1/config` | `PutConfigRequest` | `ConfigDocument` |
 | POST | `/api/v1/config/validate` | `ValidateConfigRequest` | `ValidateConfigResponse`；校验不写文件 |
 | GET | `/api/v1/capabilities` | `CapabilityCatalogPageQuery` | `Page<CapabilityCatalogEntry>` |

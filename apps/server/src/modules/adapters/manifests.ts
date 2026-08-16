@@ -10,7 +10,11 @@ import {
   type EffectScope
 } from '../../../../../packages/contracts/src/index.js'
 import { digestJson } from '../../shared/codec.js'
-import { HarnessConfigSchema, type HarnessConfig } from '../config/schema.js'
+import {
+  HarnessConfigSchema,
+  modelReferenceForProviderModel,
+  type HarnessConfig
+} from '../config/schema.js'
 import { capabilityManifestEffectScopes } from '../capability/effects.js'
 
 export interface AdapterRuntimeTarget {
@@ -54,7 +58,9 @@ export function createProviderAdapterManifest(
     id: providerAdapterId(providerId),
     version: '1.0.0',
     portVersions: { model_gateway: PORT_CONTRACT_VERSIONS.model_gateway },
-    modelReferences: Object.keys(provider.models).sort(compareCodePoint) as `${string}/${string}`[],
+    modelReferences: Object.keys(provider.models)
+      .map((modelId) => modelReferenceForProviderModel(providerId, modelId))
+      .sort(compareCodePoint),
     effectScopes: ['external'],
     configSchemaDigest: digestJson({
       version: 'provider-adapter-config-schema-v1',
