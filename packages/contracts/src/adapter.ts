@@ -2,7 +2,7 @@ import type { EffectScope } from './domain.js'
 import { lensError } from './errors.js'
 
 export type ModelReference = `${string}/${string}`
-export type AdapterPlatform = 'windows-x64' | 'linux-x64'
+export type AdapterPlatform = 'windows-x64' | 'linux-x64' | 'darwin-x64' | 'darwin-arm64'
 export type AdapterRuntime = 'node' | 'bun'
 
 export const ADAPTER_CONTRACT_VERSIONS = Object.freeze({
@@ -68,7 +68,7 @@ export function adapterManifestIssues(
   if (portVersions !== null && Object.keys(portVersions).length === 0) issues.push('port_versions_empty')
   const capabilities = stringArray(value.capabilities, 'capabilities', issues)
   const modelReferences = stringArray(value.modelReferences, 'model_references', issues)
-  const platforms = enumArray(value.platforms, 'platforms', ['windows-x64', 'linux-x64'], issues)
+  const platforms = enumArray(value.platforms, 'platforms', ['windows-x64', 'linux-x64', 'darwin-x64', 'darwin-arm64'], issues)
   const runtimes = enumArray(value.runtimes, 'runtimes', ['node', 'bun'], issues)
   const effectScopes = enumArray(
     value.effectScopes,
