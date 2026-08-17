@@ -116,6 +116,9 @@ export interface LensError {
 | `MODEL_MEDIA_TOO_LARGE` | 413 | 模型输入中的媒体超过 Provider 限制 |
 | `MODEL_TOOL_BLOCK_INVALID` | 422 | Provider Tool block 或 Provider Call ID 无效；正常流结束时确认的不完整 block 只写 ordinal 账本，不使用该错误 |
 | `COMPACTION_FAILED` | 502 | 完整 Compaction 请求或提交失败 |
+| `MCP_SERVER_UNAVAILABLE` | 502/503 | MCP Server 不可达、拒绝请求或必需环境变量缺失 |
+| `MCP_PROTOCOL_ERROR` | 502 | MCP JSON-RPC、Streamable HTTP、JSON Schema、MRTR 或内容块无效 |
+| `MCP_TOOL_EXECUTION_FAILED` | 502 | MCP Server 返回 `isError=true` 的工具结果 |
 | `CALL_TIMEOUT` | 504 | 非 Worker Capability Adapter 的 Call 超时 |
 | `WORKER_START_FAILED` | 503 | 子进程不能启动 |
 | `WORKER_EXIT_NONZERO` | 422 | Worker 以非零退出码或 signal 结束 |
@@ -497,7 +500,7 @@ CORE-19 `/api/v1/runtime/diagnostics`、CORE-20 `/api/v1/runtime/operations` 和
 | `GET /health/live` | JavaScript 事件循环可以响应 |
 | `GET /health/ready` | 配置、pair 文件、migration、Store 和 Recovery 已就绪 |
 
-Provider、MCP、LSP 或单个 Capability 故障不自动使整个 Server 未就绪。
+Provider、MCP、LSP 或单个 Capability 故障不自动使整个 Server 未就绪。MCP discovery、单个 Server 的网络/协议失败和单个工具拒绝只写 `mcp.server.discovery_failed` 或 `mcp.tool.rejected` 诊断；已注册的 MCP Call 仍按普通 Call 的 Result、错误码和 `outcome_unknown` 合同处理。
 
 ## 10. 待定项
 

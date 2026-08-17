@@ -17,6 +17,7 @@ import {
   now,
   parseStringArray
 } from '../../shared/codec.js'
+import { compileJsonSchema } from '../../shared/json-schema.js'
 import { Mutex } from '../../shared/mutex.js'
 import type { EventBus } from '../events/event-bus.js'
 import { ArtifactCoordinator } from '../execution/artifact-coordinator.js'
@@ -3071,12 +3072,44 @@ export class LensStore {
     })
   }
 
+  async pauseCallForUser(input: {
+    readonly callId: string
+    readonly expectedRevision: number
+    readonly prompt: Readonly<Record<string, unknown>>
+    readonly continuation?: Readonly<Record<string, unknown>>
+  }): Promise<Row> {
+    return this.#write<Row>(() => {
+      const call = this.#requireCall(input.callId)
+      this.#expectRevision(call, input.expectedRevision)
+      if (stringField(call, 'state') !== 'EXECUTING') {
+        throw lensError('CALL_STATE_CONFLICT', 'The Call is not executing.', 409)
+      }
+      const promptJson = canonicalJson(input.prompt)
+      const continuationJson = input.continuation === undefined
+        ? null
+        : canonicalJson(input.continuation)
+      this.database.prepare(`
+        UPDATE calls SET state = 'WAITING_USER', outcome = NULL, error_code = NULL,
+          user_prompt_json = ?, adapter_state_json = ?, revision = revision + 1
+        WHERE call_id = ?
+      `).run(promptJson, continuationJson, input.callId)
+      return {
+        value: { call: callSummary(this.#requireCall(input.callId)), result: null },
+        changes: [entity(
+          'call', input.callId, nullableField(call, 'step_id'), `/api/v1/calls/${input.callId}`,
+          input.expectedRevision + 1, 'updated'
+        )],
+        collectionKeys: ['calls']
+      }
+    })
+  }
+
   async completeCall(input: {
     readonly callId: string
     readonly expectedRevision: number
     readonly outcome: 'success' | 'failed' | 'cancelled' | 'interrupted'
     readonly text: string | null
-    readonly structured: Readonly<Record<string, unknown>> | readonly unknown[] | null
+    readonly structured: unknown
     readonly truncated: boolean
     readonly errorCode: string | null
     readonly outcomeUnknown?: boolean
@@ -3116,7 +3149,8 @@ export class LensStore {
       }
       this.database.prepare(`
         UPDATE calls SET state = 'COMPLETED', outcome = ?, outcome_unknown = ?,
-          error_code = ?, completed_at = ?, revision = revision + 1 WHERE call_id = ?
+          error_code = ?, user_prompt_json = NULL, adapter_state_json = NULL,
+          completed_at = ?, revision = revision + 1 WHERE call_id = ?
       `).run(
         input.outcome,
         input.outcomeUnknown === true ? 1 : 0,
@@ -3163,6 +3197,12 @@ export class LensStore {
         if (nullableField(call, 'capability_id') === 'ask_user') {
           throw lensError('CALL_STATE_CONFLICT', 'Ask User Calls require an answer payload.', 409)
         }
+        const prompt = nullableField(call, 'user_prompt_json') === null
+          ? null
+          : asRecord(parseJsonValue(stringField(call, 'user_prompt_json')))
+        if (prompt?.kind === 'mcp_input_required') {
+          throw lensError('CALL_STATE_CONFLICT', 'MCP input-required Calls require an answer payload.', 409)
+        }
         this.database.prepare(`UPDATE calls SET state = 'QUEUED', revision = revision + 1 WHERE call_id = ?`).run(callId)
         return {
           value: { call: callSummary(this.#requireCall(callId)), result: null },
@@ -3195,6 +3235,20 @@ export class LensStore {
   }
 
   async answerCall(callId: string, expectedRevision: number, answer: unknown): Promise<Row> {
+    const initialCall = this.#requireCall(callId)
+    this.#expectRevision(initialCall, expectedRevision)
+    const initialState = stringField(initialCall, 'state')
+    const initialPrompt = nullableField(initialCall, 'user_prompt_json') === null
+      ? null
+      : parseJsonValue(stringField(initialCall, 'user_prompt_json'))
+    const initialPromptRecord = asRecord(initialPrompt)
+    const mcpResponses = initialState === 'WAITING_USER' && initialPromptRecord?.kind === 'mcp_input_required'
+      ? prepareMcpAnswer(
+          initialPromptRecord,
+          parseOptionalJsonRecord(nullableField(initialCall, 'adapter_state_json')),
+          answer
+        )
+      : null
     return this.#write<Row>(() => {
       const call = this.#requireCall(callId)
       this.#expectRevision(call, expectedRevision)
@@ -3234,6 +3288,32 @@ export class LensStore {
         }
       }
       validateUserAnswer(promptRecord, answer)
+      if (promptRecord?.kind === 'mcp_input_required') {
+        const continuation = parseOptionalJsonRecord(nullableField(call, 'adapter_state_json'))
+        if (continuation === null || continuation.version !== 'mcp-input-state-v1') {
+          throw lensError('CALL_STATE_CONFLICT', 'The MCP continuation state is missing.', 409)
+        }
+        const responses = mcpResponses
+        if (responses === null) {
+          throw lensError('USER_INPUT_INVALID', 'MCP input responses could not be validated.', 422)
+        }
+        const nextContinuation = {
+          ...continuation,
+          inputResponses: responses
+        }
+        this.database.prepare(`
+          UPDATE calls SET state = 'QUEUED', user_prompt_json = NULL,
+            adapter_state_json = ?, revision = revision + 1 WHERE call_id = ?
+        `).run(canonicalJson(nextContinuation), callId)
+        return {
+          value: { call: callSummary(this.#requireCall(callId)), result: null },
+          changes: [entity(
+            'call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`,
+            expectedRevision + 1, 'updated'
+          )],
+          collectionKeys: ['calls']
+        }
+      }
       const timestamp = now()
       const resultId = this.#insertResult(
         call,
@@ -3244,6 +3324,7 @@ export class LensStore {
       )
       this.database.prepare(`
         UPDATE calls SET state = 'COMPLETED', outcome = 'success', error_code = NULL,
+          user_prompt_json = NULL, adapter_state_json = NULL,
           completed_at = ?, revision = revision + 1 WHERE call_id = ?
       `).run(timestamp, callId)
       return {
@@ -3280,6 +3361,16 @@ export class LensStore {
         : parseJsonValue(stringField(call, 'user_prompt_json')),
       result_id: resultId ?? null,
       agent_id: nullableField(call, 'owner_agent_id')
+    }
+  }
+
+  callExecutionDetail(callId: string): Row {
+    const detail = this.callDetail(callId)
+    const call = this.#requireCall(callId)
+    const adapterState = nullableField(call, 'adapter_state_json')
+    return {
+      ...detail,
+      continuation: adapterState === null ? undefined : parseJsonValue(adapterState)
     }
   }
 
@@ -5573,6 +5664,7 @@ export class LensStore {
         UPDATE calls SET state = 'COMPLETED',
           auto_review_passed = CASE WHEN state = 'WAITING_REVIEW' THEN 0 ELSE auto_review_passed END,
           outcome = 'cancelled', error_code = 'RECOVERY_INCOMPLETE',
+          user_prompt_json = NULL, adapter_state_json = NULL,
           completed_at = ?, revision = revision + 1
         WHERE state IN ('WAITING_REVIEW','WAITING_USER','QUEUED')
           AND step_id IN (SELECT step_id FROM steps WHERE status IN ('MODEL_STREAMING','WAITING_CALLS'))
@@ -6558,7 +6650,8 @@ export class LensStore {
     this.database.prepare(`
       UPDATE calls SET state = 'COMPLETED',
         auto_review_passed = CASE WHEN state = 'WAITING_REVIEW' THEN 0 ELSE auto_review_passed END,
-        outcome = ?, outcome_unknown = ?, error_code = ?, completed_at = ?, revision = revision + 1
+        outcome = ?, outcome_unknown = ?, error_code = ?, user_prompt_json = NULL,
+        adapter_state_json = NULL, completed_at = ?, revision = revision + 1
       WHERE call_id = ?
     `).run(outcome, unknown ? 1 : 0, errorCode, timestamp, callId)
     this.#insertResult(call, timestamp, null, null, false)
@@ -7611,6 +7704,90 @@ function validateUserAnswer(prompt: Readonly<Record<string, unknown>> | null, an
   )) {
     throw lensError('USER_INPUT_INVALID', 'The user answer is not one of the available options.', 422)
   }
+}
+
+function mcpInputResponses(
+  prompt: Readonly<Record<string, unknown>>,
+  continuation: Readonly<Record<string, unknown>>,
+  answer: unknown
+): Readonly<Record<string, unknown>> {
+  const answerRecord = asRecord(answer)
+  const wrapped = answerRecord?.input_responses ?? answerRecord?.inputResponses
+  const responses = asRecord(wrapped ?? answer)
+  if (responses === null) {
+    throw lensError('USER_INPUT_INVALID', 'MCP input responses must be an object.', 422)
+  }
+  const previous = asRecord(continuation.inputResponses) ?? {}
+  const requests = asRecord(prompt.input_requests)
+  const requestKeys = requests === null ? [] : Object.keys(requests)
+  const currentKeys = new Set(requestKeys)
+  const merged: Record<string, unknown> = { ...previous }
+  for (const key of Object.keys(responses)) {
+    if (!currentKeys.has(key)) continue
+    merged[key] = responses[key]
+  }
+  for (const key of requestKeys) {
+    if (!Object.prototype.hasOwnProperty.call(merged, key)) {
+      throw lensError('USER_INPUT_INVALID', 'A response is missing for an MCP input request.', 422)
+    }
+    validateMcpInputResponse(requests?.[key], merged[key])
+  }
+  return merged
+}
+
+function prepareMcpAnswer(
+  prompt: Readonly<Record<string, unknown>>,
+  continuation: Readonly<Record<string, unknown>> | null,
+  answer: unknown
+): Readonly<Record<string, unknown>> {
+  if (continuation === null || continuation.version !== 'mcp-input-state-v1') {
+    throw lensError('CALL_STATE_CONFLICT', 'The MCP continuation state is missing.', 409)
+  }
+  return mcpInputResponses(prompt, continuation, answer)
+}
+
+function validateMcpInputResponse(request: unknown, value: unknown): void {
+  const requestRecord = asRecord(request)
+  const params = requestRecord === null ? null : asRecord(requestRecord.params)
+  const response = asRecord(value)
+  const action = response?.action
+  if (response === null || (action !== 'accept' && action !== 'decline' && action !== 'cancel')) {
+    throw lensError('USER_INPUT_INVALID', 'An MCP input response action is invalid.', 422)
+  }
+  if (params?.mode === 'url' && Object.prototype.hasOwnProperty.call(response, 'content')) {
+    throw lensError('USER_INPUT_INVALID', 'URL elicitation responses must not include content.', 422)
+  }
+  if (params?.mode !== 'url') {
+    const hasContent = Object.prototype.hasOwnProperty.call(response, 'content')
+    if (action === 'accept' && !hasContent) {
+      throw lensError('USER_INPUT_INVALID', 'An accepted MCP form response must include content.', 422)
+    }
+    if (hasContent && !isMcpContent(response.content)) {
+      throw lensError('USER_INPUT_INVALID', 'An MCP elicitation response content value is invalid.', 422)
+    }
+    if (hasContent) {
+      const requestedSchema = params?.requestedSchema
+      try {
+        const validate = compileJsonSchema(requestedSchema)
+        if (!validate(response.content)) {
+          throw lensError('USER_INPUT_INVALID', 'MCP form response content does not match the requested schema.', 422)
+        }
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'USER_INPUT_INVALID') throw error
+        throw lensError('USER_INPUT_INVALID', 'The MCP form response schema is invalid.', 422, { cause: error })
+      }
+    }
+  }
+}
+
+function isMcpContent(value: unknown): value is Readonly<Record<string, unknown>> {
+  const record = asRecord(value)
+  if (record === null) return false
+  return Object.values(record).every((item) => {
+    if (typeof item === 'string' || typeof item === 'boolean') return true
+    if (typeof item === 'number') return Number.isFinite(item)
+    return Array.isArray(item) && item.every((entry) => typeof entry === 'string')
+  })
 }
 
 function agentPlanDocument(row: Row): Row {

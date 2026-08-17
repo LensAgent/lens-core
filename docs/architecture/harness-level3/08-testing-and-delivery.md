@@ -4,7 +4,7 @@
 
 本册定义测试层次、关键属性、Node/Bun 兼容、恢复验证和发布条件。
 
-当前仓库使用 `pnpm@11.16.0`，锁文件格式为 `9.0`。实际验证命令以 `package.json` 和 `pnpm-lock.yaml` 为准，包括 `pnpm test`、`pnpm run typecheck`、`pnpm run lint` 和 `pnpm run build`。文档改动还必须执行术语、链接、围栏和 `git diff --check` 检查。
+当前仓库使用 `pnpm@11.16.0`，锁文件格式为 `9.0`。实际验证命令以 `package.json` 和 `pnpm-lock.yaml` 为准，包括 `pnpm run typecheck`、`pnpm run lint` 和 `pnpm run build`。文档改动还必须执行术语、链接、围栏和 `git diff --check` 检查。
 
 ## 1. 测试层次
 
@@ -72,6 +72,11 @@
 - Secret 可以是直接 Provider 值或环境变量引用；Config Route 只返回 `<redacted>` 或引用，日志不得返回 secret 值。
 - 当前 `TokenizerPort` 为 `unavailable` 时不启动外部程序，也不把 byte 或字符数记录为 token 数。`tokenizer.mode` 使用其他值时返回 `CONFIG_INVALID`。
 - 需要重启的字段返回 `pending_restart`。
+- `mcpServers` 的 endpoint、静态 Header、环境变量 SecretReference、timeout 和 output limit 作为完整 restart-only 集合处理；配置响应只返回脱敏 Header，MCP transport headers 不可被配置覆盖。
+- MCP discovery 使用 `tools/list` 分页、opaque cursor、`ttlMs`/`cacheScope`，有效工具注册为 `kind=mcp`；单 Server/Tool 的网络、协议、重复名称或 Schema 错误只记录诊断，不阻断其他 Server 或 readiness。
+- MCP Streamable HTTP 请求固定发送 `MCP-Protocol-Version`、`Mcp-Method`、必要的 `Mcp-Name`/`Mcp-Param-*` 和 `params._meta`；不发送 initialize 或 Session ID，并正确支持 JSON 与 request-scoped SSE response。
+- MCP `tools/call` 的 `structuredContent` 按任意 JSON 值保存并按 output Schema 校验；image/audio/resource blob 形成 Artifact，`isError=true` 形成 `MCP_TOOL_EXECUTION_FAILED`。
+- MCP `input_required` 只接受声明的 `elicitation.form|url`；Form response 的 primitive content 必须符合 `requestedSchema`，URL response 不带 content；`WAITING_USER`、`adapter_state_json`、revision CAS 和新的 JSON-RPC request ID 必须贯通 MRTR。
 - UI 摘要冲突。
 - Agent 修改文件后的热加载。
 - 配置包含未知插件字段时必须 fail-closed。
@@ -474,7 +479,7 @@ SQLite 集成测试必须执行完整 DDL，并启用 `PRAGMA foreign_keys=ON`�
 
 Preparation metadata 测试必须证明 Store 不能新增 format 1 行。新 Attempt 必须使用 format 2，并写齐全部必需字段，包括非 null `provider_cache_json`。DDL 中 format 1 的可空摘要必须保持可读，Route 必须返回 `null`。当前测试不得声称 `001-core.sql` 会把旧数据库转换为 format 1。
 
-`001-core.sql` 和 `002-frontend-api.sql` 必须分别把 DDL/DML 和对应 `schema_migrations` 行原子提交。故障注入必须覆盖 DDL、DML 和写版本行失败。空库必须依次到达 version 2。已有 version 1 数据库必须保留原数据并原子升级到 version 2。version 2 失败时，version 1 schema 和数据保持不变，重新启动可以重试 version 2。每个版本只能记录一次。
+`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql` 和 `005-mcp-mrtr.sql` 必须分别把 DDL/DML 和对应 `schema_migrations` 行原子提交。故障注入必须覆盖 DDL、DML 和写版本行失败。空库必须依次到达 version 5。已有 version 4 数据库必须保留原数据并原子升级到 version 5；version 5 失败时，version 4 schema 和数据保持不变，重新启动可以重试 version 5。每个版本只能记录一次。
 
 Cache Planner 不得把旧 `volatile` 或 Dynamic Tail metadata 转换或读取为 Segment stability。Format 2 Attempt 只能写显式 `stable|dynamic|unknown` 和 Prefix Barrier。
 
@@ -696,7 +701,7 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 
 发布前必须满足：
 
-- 空库按顺序原子应用 `001-core.sql` version 1 和 `002-frontend-api.sql` version 2。已有 version 1 数据库原子升级到 version 2，并保留原数据。
+- 空库按顺序原子应用 `001-core.sql` version 1 至 `005-mcp-mrtr.sql` version 5。已有 version 4 数据库原子升级到 version 5，并保留原数据与已有 `calls.user_prompt_json`。
 - Access 白名单合同通过。
 - 完整 HTTP Route Schema、Runtime Snapshot、历史分页和 SSE 握手合同通过。
 - Config 和 Adapter 合同通过。
@@ -708,6 +713,7 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 - 有序分区属性通过。
 - Task Archive 和 Controlled Purge 测试通过。
 - Worker、普通 Call 失败隔离、整批 Yield 和 Result 测试通过。
+- MCP Client Port、Streamable HTTP、tools/list 分页/缓存提示、tools/call Header 镜像、JSON Schema、MRTR elicitation、`adapter_state_json` 和 Server 级失败隔离测试通过。
 - shutdown 和 Recovery 故障注入通过。
 - 07 分册定义的结构化日志管线和关键 ModelAttempt/Call 记录合同通过；接收器、轮转和保留策略可以继续待定。
 - Windows 11 x64 和 Linux x64 的 Node.js 测试通过。

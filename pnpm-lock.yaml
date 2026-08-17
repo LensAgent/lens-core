@@ -26,6 +26,9 @@ importers:
       ai:
         specifier: 7.0.52
         version: 7.0.52(zod@4.4.3)
+      ajv:
+        specifier: 8.20.0
+        version: 8.20.0
       better-sqlite3:
         specifier: 13.0.3
         version: 13.0.3

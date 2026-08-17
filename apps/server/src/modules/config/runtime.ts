@@ -34,7 +34,7 @@ export interface ConfigDocument {
 export type ConfigSemanticValidator = (config: Readonly<HarnessConfig>) => readonly SchemaIssue[]
 
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024
-const RESTART_FIELDS = ['listen', 'tls', 'database', 'artifacts'] as const
+const RESTART_FIELDS = ['listen', 'tls', 'database', 'artifacts', 'mcpServers'] as const
 const REDACTED_SECRET = '<redacted>'
 const CONFIG_FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' } as const
 
@@ -265,17 +265,34 @@ export class ConfigRuntime {
 function redactConfigSecrets(content: string): string {
   const value: unknown = parse(content)
   const providers = recordValue(recordValue(value)?.providers)
-  if (providers === null) return content
   let redacted = content
-  for (const [providerId, providerValue] of Object.entries(providers)) {
-    const options = recordValue(recordValue(providerValue)?.options)
-    if (typeof options?.apiKey !== 'string') continue
-    redacted = applyEdits(redacted, modify(
-      redacted,
-      ['providers', providerId, 'options', 'apiKey'],
-      REDACTED_SECRET,
-      { formattingOptions: CONFIG_FORMATTING }
-    ))
+  if (providers !== null) {
+    for (const [providerId, providerValue] of Object.entries(providers)) {
+      const options = recordValue(recordValue(providerValue)?.options)
+      if (typeof options?.apiKey !== 'string') continue
+      redacted = applyEdits(redacted, modify(
+        redacted,
+        ['providers', providerId, 'options', 'apiKey'],
+        REDACTED_SECRET,
+        { formattingOptions: CONFIG_FORMATTING }
+      ))
+    }
+  }
+  const mcpServers = recordValue(recordValue(value)?.mcpServers)
+  if (mcpServers !== null) {
+    for (const [serverId, serverValue] of Object.entries(mcpServers)) {
+      const headers = recordValue(recordValue(serverValue)?.headers)
+      if (headers === null) continue
+      for (const [headerName, headerValue] of Object.entries(headers)) {
+        if (typeof headerValue !== 'string') continue
+        redacted = applyEdits(redacted, modify(
+          redacted,
+          ['mcpServers', serverId, 'headers', headerName],
+          REDACTED_SECRET,
+          { formattingOptions: CONFIG_FORMATTING }
+        ))
+      }
+    }
   }
   return redacted
 }
@@ -283,19 +300,39 @@ function redactConfigSecrets(content: string): string {
 function restoreRedactedSecrets(content: string, current: Readonly<HarnessConfig>): string {
   const value: unknown = parse(content)
   const providers = recordValue(recordValue(value)?.providers)
-  if (providers === null) return content
   let restored = content
-  for (const [providerId, providerValue] of Object.entries(providers)) {
-    const options = recordValue(recordValue(providerValue)?.options)
-    if (options?.apiKey !== REDACTED_SECRET) continue
-    const existing = current.providers[providerId]?.options.apiKey
-    if (typeof existing !== 'string') continue
-    restored = applyEdits(restored, modify(
-      restored,
-      ['providers', providerId, 'options', 'apiKey'],
-      existing,
-      { formattingOptions: CONFIG_FORMATTING }
-    ))
+  if (providers !== null) {
+    for (const [providerId, providerValue] of Object.entries(providers)) {
+      const options = recordValue(recordValue(providerValue)?.options)
+      if (options?.apiKey !== REDACTED_SECRET) continue
+      const existing = current.providers[providerId]?.options.apiKey
+      if (typeof existing !== 'string') continue
+      restored = applyEdits(restored, modify(
+        restored,
+        ['providers', providerId, 'options', 'apiKey'],
+        existing,
+        { formattingOptions: CONFIG_FORMATTING }
+      ))
+    }
+  }
+  const mcpServers = recordValue(recordValue(value)?.mcpServers)
+  if (mcpServers !== null) {
+    for (const [serverId, serverValue] of Object.entries(mcpServers)) {
+      const headers = recordValue(recordValue(serverValue)?.headers)
+      const currentHeaders = current.mcpServers?.[serverId]?.headers
+      if (headers === null || currentHeaders === undefined) continue
+      for (const [headerName, headerValue] of Object.entries(headers)) {
+        if (headerValue !== REDACTED_SECRET) continue
+        const existing = currentHeaders[headerName]
+        if (typeof existing !== 'string') continue
+        restored = applyEdits(restored, modify(
+          restored,
+          ['mcpServers', serverId, 'headers', headerName],
+          existing,
+          { formattingOptions: CONFIG_FORMATTING }
+        ))
+      }
+    }
   }
   return restored
 }
@@ -308,6 +345,50 @@ function recordValue(value: unknown): Readonly<Record<string, unknown>> | null {
 
 function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
   const issues: SchemaIssue[] = []
+  for (const [serverId, server] of Object.entries(config.mcpServers ?? {})) {
+    let endpoint: URL | null = null
+    try {
+      endpoint = new URL(server.endpoint)
+    } catch {
+      issues.push({
+        path: `/mcpServers/${serverId}/endpoint`,
+        code: 'mcp_endpoint_url',
+        message: 'MCP endpoint must be an absolute HTTP or HTTPS URL.'
+      })
+    }
+    if (endpoint !== null && !['http:', 'https:'].includes(endpoint.protocol)) {
+      issues.push({
+        path: `/mcpServers/${serverId}/endpoint`,
+        code: 'mcp_endpoint_protocol',
+        message: 'MCP endpoint must use HTTP or HTTPS.'
+      })
+    }
+    if (endpoint !== null && (endpoint.username.length > 0 || endpoint.password.length > 0)) {
+      issues.push({
+        path: `/mcpServers/${serverId}/endpoint`,
+        code: 'mcp_endpoint_credentials',
+        message: 'MCP endpoint must not contain URL credentials.'
+      })
+    }
+    for (const [headerName, headerValue] of Object.entries(server.headers ?? {})) {
+      const lower = headerName.toLowerCase()
+      if (lower === 'content-type' || lower === 'accept' || lower === 'mcp-protocol-version'
+        || lower === 'mcp-method' || lower === 'mcp-name' || lower.startsWith('mcp-param-')) {
+        issues.push({
+          path: `/mcpServers/${serverId}/headers/${headerName}`,
+          code: 'mcp_reserved_header',
+          message: 'MCP transport headers are reserved.'
+        })
+      }
+      if (typeof headerValue === 'string' && hasAsciiControlCharacter(headerValue)) {
+        issues.push({
+          path: `/mcpServers/${serverId}/headers/${headerName}`,
+          code: 'mcp_header_value',
+          message: 'MCP header values must not contain ASCII control characters.'
+        })
+      }
+    }
+  }
   for (const providerId of Object.keys(config.providers)) {
     if (!/^[a-z0-9][a-z0-9._-]{0,127}$/.test(providerId)) {
       issues.push({ path: `/providers/${providerId}`, code: 'provider_id', message: 'Invalid provider ID.' })
@@ -462,6 +543,14 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
     })
   }
   return issues
+}
+
+function hasAsciiControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
 }
 
 function allowedEffortsForModel(config: HarnessConfig, reference: string): readonly string[] {

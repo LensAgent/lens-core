@@ -19,6 +19,23 @@ const SecretReference = Type.Union([
   )
 ])
 
+const McpServerIdSchema = Type.String({
+  minLength: 1,
+  maxLength: 64,
+  pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+})
+const McpHeaderNameSchema = Type.String({
+  minLength: 1,
+  maxLength: 128,
+  pattern: "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$"
+})
+const McpServerSchema = Type.Object({
+  endpoint: Type.String({ minLength: 1, maxLength: 2048 }),
+  headers: Type.Optional(Type.Record(McpHeaderNameSchema, SecretReference)),
+  timeoutMs: Type.Optional(PositiveInt),
+  outputLimitBytes: Type.Optional(PositiveInt)
+}, { additionalProperties: false })
+
 export type ModelReference = `${string}/${string}`
 
 const ModelReferenceSchema = Type.String({ minLength: 3, maxLength: 512, pattern: '^[^/]+/.+$' })
@@ -71,6 +88,7 @@ const ProviderModelSchema = Type.Object(
 )
 
 export type ProviderModelConfig = Static<typeof ProviderModelSchema>
+export type McpServerConfig = Static<typeof McpServerSchema>
 
 const ProviderSchema = Type.Object(
   {
@@ -108,6 +126,7 @@ export const HarnessConfigSchema = Type.Object(
     ),
     database: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
     artifacts: Type.Object({ directory: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+    mcpServers: Type.Optional(Type.Record(McpServerIdSchema, McpServerSchema)),
     providers: Type.Record(Type.String({ minLength: 1 }), ProviderSchema),
     modelHarnessProfiles: Type.Optional(Type.Record(
       Type.String({ minLength: 1 }),

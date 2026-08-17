@@ -512,6 +512,7 @@ CREATE TABLE calls (
   client_request_digest TEXT,
   created_at TEXT NOT NULL,
   user_prompt_json TEXT,
+  adapter_state_json TEXT,
   started_at TEXT,
   completed_at TEXT,
   yielded_at TEXT,
@@ -605,6 +606,8 @@ Store 在插入 LLM-owned Call 和 Tool ordinal 账本前必须重新验证 `pro
 `attempt_tool_ordinals` 保存 Provider Tool choice 顺序账本。完整 block 和 Call 在同一事务中写 `disposition=call`。复合外键保证账本的 Attempt、ordinal、Provider Call ID 和 Harness Call ID 指向同一 Call。流结束时确认不完整的 block 写 `disposition=incomplete`，但不创建 Call。复合外键因 `call_id=NULL` 不检查该行。两种 disposition 都连续推进 `call_ordinal_high_water`。后续完整 block 只有在所有更小 ordinal 已写入账本后才能提交。
 
 `policy_value=auto_approve` 的有效 LLM-owned Call 初始状态必须为 `WAITING_REVIEW`，且 `auto_review_passed IS NULL`。CreateStreamCall 不创建 Review 实体或 ModelAttempt。明确批准时，Store 写 `auto_review_passed=1`，并把 Call 改为 `QUEUED`。其他结果写 `auto_review_passed=0`，并把 Call 改为 `WAITING_USER`。用户随后手动批准时，该字段保持 0。Call、Run、shutdown 或 Recovery 在 Review 完成前取消 Call 时，Store 也写 0。数据库不得保存 Auto Review Prompt、响应、reason、错误、usage、Cache、Profile 或尝试记录。
+
+`user_prompt_json` 保存用户可见的 `user-question-v1` 或 `mcp-input-required-v1` 请求。MCP `WAITING_USER` Call 另外把 `adapter_state_json` 保存为版本化 continuation：只包含 MCP Client 下一次 `tools/call` 所需的 opaque `requestState` 和已接受的 `inputResponses`。用户通过 `AnswerCall` 提交时，Store 使用 Call revision CAS 合并当前请求的 response，清除 `user_prompt_json` 并把 Call 重新置为 `QUEUED`；MCP Adapter 读取 continuation 后发出新的 JSON-RPC request。Call 完成、取消、Recovery 或 shutdown 时两个字段都必须清除。`adapter_state_json` 不得被当作执行事实，也不得在 Store 事务中解析外部 MCP 内容。
 
 Direct Call 的 `client_request_digest` 使用版本化 wire 规范化规则覆盖 Capability selector 和原始 JSON arguments。它不依赖当前 Registry、Definition 或参数 Schema。Store 使用它在解析 Capability 前判断同一请求键是否绑定相同内容。
 
@@ -779,6 +782,8 @@ CREATE TABLE projection_decisions (
   PRIMARY KEY (anchor_context_item_id, stage, decision_key)
 ) STRICT;
 ```
+
+`structured_json` 保存任意 JSON 值的结构化结果。一个 Call 只能有一个 Result；`normalized_text` 和 `structured_json` 都可以为 `NULL`，Artifact 可以为零或多个。MCP `structuredContent` 必须在保存前通过工具的 `outputSchema` 校验。
 
 Store 使用 `context_ordinal_high_water` 分配追加 ordinal。每次追加、编辑、Override、可见性修改、重排或 Compaction 都必须递增 `context_revision`。重排可以重新编号未锁定范围。重排必须在一个事务中先移动到临时 ordinal，再写最终 ordinal。
 
@@ -1023,9 +1028,9 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 ```
 
-v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库先执行 `001-core.sql` version 1，再执行 `002-frontend-api.sql` version 2、`003-context-streams.sql` version 3 和 `004-capability-interactions.sql` version 4。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`。其他 `owner_id` 和任意未知历史版本不属于当前合同。
+v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库先执行 `001-core.sql` version 1，再执行 `002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4 和 `005-mcp-mrtr.sql` version 5。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`。其他 `owner_id` 和任意未知历史版本不属于当前合同。
 
-每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2、3 或 4 失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2、3、4 或 5 失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
 
 DDL 中的 format 1 只用于无损读取兼容。当前 Runtime 没有导入或升级 format 1 的入口。Route 遇到 format 1 的可空字段时必须返回 `null`，不能把缺失摘要显示为已验证值。Format 2 Cache Plan 只写显式 Segment stability、Prefix Barrier 和 `prefix_reachable`。Cache Planner 不得读取旧 `volatile` 或 Dynamic Tail 字段作为 stability 输入。
 

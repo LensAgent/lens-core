@@ -28,6 +28,7 @@ export interface CapabilityDefinition {
   readonly modelSurfaces: readonly ('callable_schema' | 'prompt_instruction')[]
   readonly inputSchema?: TSchema
   readonly outputSchema?: TSchema
+  readonly inputSchemaDialect?: 'typebox' | 'json_schema'
   readonly promptText?: string
   readonly adapterId: string
   readonly staticEffectScope?: EffectScope
@@ -98,6 +99,18 @@ export interface CapabilitySearchInput {
 `limit` 的核心范围为 1-20。`load` 中的 ID 必须来自本次查询结果并仍位于 Assignment；成功后写入 Loaded 集合。Result 返回匹配 Entry、已加载 ID 和 `effective_from=next_eligible_model_attempt`。该值表示下一次 `reason=initial|reactive_compaction` preparation；`provider_retry|fallback` 继续使用固定 Manifest。搜索不得调用外部模型或把 Definition 加入当前流。
 
 `capability_search` 只查询时 Effect Scope 为 `read_only`；携带非空 `load` 时按 Harness 内部状态写入处理，核心默认 Scope 为 `workspace_write`。这两个范围都必须经过 Agent 当前 Policy。Assignment 表示可加载上限，不等于自动批准加载 Call。
+
+### 2.1 MCP Capability Adapter
+
+MCP Tool 的 `CapabilityDefinition` 使用 `kind=mcp`、`modelSurfaces=['callable_schema']`、`inputSchemaDialect='json_schema'`、`staticEffectScope='full'`、`concurrencyAnalyzerId='mcp.http'` 和 `defaultAssignment='configured'`。每个 MCP Server 的工具使用 `mcp.<server-id>.<tool-name>` 命名；超出 ID 长度或字符集时使用包含 Server/Tool digest 的稳定 ID。Registry 不把 MCP 工具当作核心 `tool` 或 `command` 覆盖。
+
+`McpClientPort` 只暴露 `listTools` 和 `callTool`。`McpHttpClient` 实现 MCP `2026-07-28` Stateless Streamable HTTP：每个 request 都是独立 `POST`，同时接受 JSON 和 request-scoped SSE response；它发送 `MCP-Protocol-Version`、`Mcp-Method`、`tools/call` 的 `Mcp-Name`、必要的 `Mcp-Param-*` 和 `params._meta`。它不执行 `initialize`、不使用 Session ID、stdio、旧 HTTP+SSE、Resources、Prompts、Tasks 或 OAuth。
+
+`tools/list` 使用 opaque cursor 继续分页；每页的 `ttlMs` 和 `cacheScope` 仅作为缓存提示。MCP discovery 失败或单个工具的 JSON Schema、工具名或 `x-mcp-header` 无效时，Registry 跳过该 Server/Tool 并记录诊断，不阻断其他 Capability。`x-mcp-header` 只能来自静态可达的 string、integer 或 boolean property，值按 MCP Base64 sentinel 规则编码后写入 `Mcp-Param-*`。
+
+`tools/call` 的完整结果交给 Result normalizer：text 进入文本，image/audio/embedded blob 进入 Artifact，resource link 和 `structuredContent` 进入 structured JSON；`structuredContent` 存在时必须通过 `outputSchema`。MCP `isError=true` 形成 `MCP_TOOL_EXECUTION_FAILED`，协议、Schema、网络和 Server 错误分别形成 `MCP_PROTOCOL_ERROR` 或 `MCP_SERVER_UNAVAILABLE`。
+
+MCP 只接受 MRTR 的 `input_required`，且当前只处理 `elicitation/create` 的 form/url 请求。Form 的顶层 `content` 必须是 MCP 允许的 primitive map 并符合 `requestedSchema`；URL response 必须省略 content。Adapter 返回 `waitForUser` 后，Execution Runtime 使用 `PauseCallForUser` 把请求写入 `user_prompt_json`，把 `requestState`/`inputResponses` 写入 `adapter_state_json`，并释放执行 Lease。用户通过 `AnswerCall` 的 revision CAS 提交 response 后，Call 回到 `QUEUED`，Adapter 以新的 JSON-RPC request ID 重试；`requestState` 只原样回显，不解析或修改。
 
 核心 `capability_search` Adapter 不直接访问 SQLite。它在执行阶段通过 Capability Port 计算匹配，在需要加载时提交 `LoadAgentCapabilities` Store Command，提交成功后才生成规范化 Result。模型流随后失败时不回滚已提交加载；Side-Effect Ledger 会记录该 Call，且新 Definition 仍只对下一次 eligible fresh/reactive ModelAttempt 可见。
 
@@ -438,7 +451,7 @@ Harness 不提供 OS Sandbox。Worker 可以使用当前用户能够访问的文
 ```ts
 export interface NormalizedResult {
   readonly text?: string
-  readonly structured?: Readonly<Record<string, unknown>> | readonly unknown[]
+  readonly structured?: unknown
   readonly artifacts: readonly ArtifactCandidate[]
   readonly truncated: boolean
 }

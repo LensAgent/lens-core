@@ -40,6 +40,7 @@ interface CallDetailLike {
   readonly arguments: Readonly<Record<string, unknown>> | null
   readonly concurrency: ConcurrencyAnalysis
   readonly agent_id: string | null
+  readonly continuation?: Readonly<Record<string, unknown>>
 }
 
 export class DirectCallRuntime {
@@ -175,7 +176,7 @@ export class DirectCallRuntime {
 
   async #execute(lease: ActiveLease): Promise<void> {
     try {
-      const detail = this.store.callDetail(lease.callId) as unknown as CallDetailLike
+      const detail = this.store.callExecutionDetail(lease.callId) as unknown as CallDetailLike
       if (detail.summary.error_code !== null
         || detail.summary.capability_id === null
         || detail.arguments === null) {
@@ -208,7 +209,8 @@ export class DirectCallRuntime {
         capability: registered.definition,
         arguments: adapterArguments,
         agentId: detail.agent_id,
-        workspaceRoot: this.workspaceRoot
+        workspaceRoot: this.workspaceRoot,
+        ...(detail.continuation === undefined ? {} : { continuation: detail.continuation })
       }, lease.controller.signal)).then(
         (output) => {
           tryWriteLog(this.logs, {
@@ -266,6 +268,16 @@ export class DirectCallRuntime {
       }
       if (outcome.kind === 'error') throw outcome.error
       const output = outcome.output
+      if (output.waitForUser !== undefined) {
+        await this.store.pauseCallForUser({
+          callId: lease.callId,
+          expectedRevision: detail.summary.revision,
+          prompt: output.waitForUser.prompt,
+          ...(output.waitForUser.continuation === undefined
+            ? {} : { continuation: output.waitForUser.continuation })
+        })
+        return
+      }
       const normalized = normalizeAdapterResult(output, this.outputLimitFor(registered.definition))
       const artifacts = await persistArtifacts(this.artifactRoot, this.artifactCoordinator, normalized.artifacts)
       try {
