@@ -115,8 +115,8 @@ HTTP 的三条 Subagent Route 与这些 Tool 共用 `AgentRuntime` 和 Store Com
 
 | 值 | 初始 Context |
 |---|---|
-| `full` | 复制 Parent 当前有效 Context |
-| `compact` | 生成分级投影，压缩较旧前缀，再复制摘要和近期完整片段 |
+| `full` | 复制 Parent 选定的 Full Context 范围 |
+| `compact` | 从 Parent Full Context 派生 Work Context，超阈值时本地处理并压缩较旧前缀，再复制摘要和近期完整片段 |
 | `none` | 只使用 Child 配置和初始消息 |
 
 连续的 compact 创建可以复用同一次压缩输出。每个 Child 仍保存自己的摘要和近期 Message 副本。Result 和 Artifact 保留引用。
@@ -125,27 +125,27 @@ HTTP 的三条 Subagent Route 与这些 Tool 共用 `AgentRuntime` 和 Store Com
 
 Context 支持追加、编辑、Override、重排、Compaction 和 Fork。未锁定 Message 可以直接编辑；Result、Artifact 和 Tool 事实保持原样，用户可以通过稳定 selector 对完整 TurnGroup、单个 ContextItem、Assistant part 或 Call 设置 ContextOverride，改变后续模型看到的内容。每次成功修改递增 `context_revision`，不影响已经派发的 ModelAttempt。
 
-Context Builder 从最新项向上扫描。遇到最近一个 Compaction ContextItem 时停止。没有 Compaction 时，它扫描到第一项。
+Lens 同时维护 Full Context 和 Work Context。Full Context 保留 Session 的全部上下文事实和来源关系，包括 `system`、`user`、`tool_list`、`tool_choice`、`tool_result`、Artifact 和 Compaction；Work Context 是用于下一次模型请求的可替换派生快照。
 
 ```text
 older history
     [Message]
     [Message]
-    [Compaction]  <- Context Build 在这里停止
+    [Compaction]  <- Work Context 的默认历史边界
     [Message]
     [Result]
-    [Message]     <- 从最新项开始向上扫描
+    [Message]     <- Full Context 继续保留全部事实
 ```
 
-Context Builder 物化 Context Source View 后应用 ContextOverride，再依次应用 Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。这四层只生成临时模型输入。它们不修改 Message、Result、Artifact、ContextItem 或 Call。用户可以读取或重置用于稳定投影的 Projection Decision。Decision 写入和重置只推进独立 Projection 集合 revision，不推进 Context revision 或实例 `state_revision`。
+Context Builder 先读取 Full Context，构造包含 `system`、消息、`tool_list`、`tool_choice`、`tool_result` 和 Pending 输入的 RequestContextFrame，并取得可复用的 Work Context Snapshot。每次请求前先计算 token estimate；只有超过输入阈值时，才在 Work Context 上依次尝试 Tool Result Budget、`snip`、`microcompact` 和可选 Context Collapse。处理后再次 estimate。所有本地转换都直接替换 Work Context，不修改 Full Context、ContextItem、Message、Result、Artifact、Call 或 `context_revision`。Projection Decision 只服务 Work Context 重建和诊断。
 
 同一 Assistant response 的 text、thinking、全部 Tool Call 和 Result 是不可拆分的 TurnGroup。完整 Compaction 只总结较旧前缀，并保留近期完整 TurnGroup。摘要作为普通 ContextItem 和 Message 正文保存。Lens 不维护独立 Compaction 状态机。用户可以在合法 TurnGroup 边界执行 `compact_before(pivot)`。
 
-每次 Context Build 都生成 Context Budget Plan，为输出和安全余量预留窗口，再决定继续、投影、压缩或拒绝。该计划负责硬上限，不替代 Automatic Compaction 的 90% 触发合同。
+每次模型请求都生成 Context Budget Plan，记录 token estimate、估算可信度、输入阈值、Work Context 本地处理结果和最终决定。它不以历史 Provider usage 代替本次 preflight estimate。
 
-上一模型请求的可靠 usage 达到上下文窗口 90% 时，Lens 在下一次 `BeginStep` 前判断 Automatic Compaction。Tokenizer 可用时，Lens 先生成四层投影，并只在投影后仍达到 90% 时执行完整 Compaction。Tokenizer 不可用时，Lens 根据可靠 Provider usage 直接执行完整 Compaction。usage 缺失时，Lens 不猜测。
+如果 Work Context 在本地转换后仍超过输入阈值，Lens 在 Provider 请求前执行 LLM Compaction。Compaction 将摘要和 Preserved Segment 追加到 Full Context，递增 Full Context revision，并从新的 Full Context 重建 Work Context。可靠 Provider usage 只作为 postflight 诊断和估算器校准。
 
-Automatic Compaction 为每次 operation 固定 Frozen Compaction Operation Source，其中包含待总结前缀、Context revision/high water、Preserved Segment 选择和 `roles.compactor` 配置。`provider_retry` 复用同一 preparation；fallback 仅从该 source 创建目标 Profile sibling preparation。Automatic Compaction 失败时，当前 `READY` Run 进入 `FAILED + COMPACTION_FAILED`。PendingMessage、Run 目标 Message 和 Step pending 标记保持不变。用户修改 Compactor 或 Provider 配置后，显式创建新 Run 重试。系统不自动重试。
+每次 LLM Compaction 固定 Frozen Compaction Operation Source，其中包含 Full Context revision/high water、Work Context digest、待总结前缀、Preserved Segment 选择和 `roles.compactor` 配置。`provider_retry` 复用冻结的 Compaction preparation；fallback 只从该 source 创建目标 Profile sibling preparation。Automatic Compaction 失败时，当前 `READY` Run 进入 `FAILED + COMPACTION_FAILED`。PendingMessage、Run 目标 Message 和 Step pending 标记保持不变。用户修改 Compactor 或 Provider 配置后，显式创建新 Run 重试。系统不自动重试。
 
 Provider 可以在输出任何内容前拒绝过长 Prompt。此时 Lens 可以为该 Step 执行一次 Reactive Compaction，并创建新的 ModelAttempt 重试模型请求。Lens 不重试 Call。媒体大小错误直接终结 Step。
 
@@ -157,7 +157,7 @@ Agent Context preparation 从 Context Source View 创建 input-only Frozen Sampl
 
 每个 Provider-visible Segment 使用显式 `stability=stable|dynamic|unknown`。Lens 不扫描正文检测 UUID、时间戳、JWT、Hash 或随机 ID。纯 Prefix Cache 把第一个 `dynamic|unknown|ineligible` Segment 作为 Prefix Barrier。Cache Planner 只输出 metadata-only Prompt Prefix Manifest、Provider-visible fingerprint、Barrier/divergence/cache usage 诊断和 breakpoint 计划。当前架构不把 breakpoint 映射到 Provider wire，固定记录 `hints_applied=false`。
 
-Processed Context 完成后不可变。Cache miss、usage、Provider Adapter、RuntimeEvent、新消息、配置变化和后续 Call 都不能修改它。用户编辑会创建新 Context revision。Fallback 可以从同一 Frozen Sampling Round 创建目标 Profile 专属 sibling Prepared Model Attempt，但不能修改来源对象。
+Processed Context 和 Frozen Provider Request 完成后不可变。Cache miss、usage、Provider Adapter、RuntimeEvent、新消息、配置变化和后续 Call 都不能修改它。用户编辑或 LLM Compaction 会创建新的 Full Context revision；本地 snip/microcompact 只替换活动 Work Context。Fallback 可以从同一 Frozen Sampling Round 创建目标 Profile 专属 sibling Prepared Model Attempt，但不能修改来源对象。
 
 ## 6. 消息与 Step
 
@@ -167,14 +167,18 @@ Processed Context 完成后不可变。Cache miss、usage、Provider Adapter、R
 flowchart LR
     INPUT["User or Agent Message"] --> PENDING["PendingMessage"]
     PENDING --> BEGIN["BeginStep"]
-    BEGIN --> SOURCE["Context Source View"]
-    SOURCE --> ROUND["Frozen Sampling Round"]
+    BEGIN --> FULL["Full Context\nCanonical State"]
+    FULL --> WORK["Work Context Snapshot"]
+    WORK --> PREFLIGHT["Token estimate\nlocal Work transforms if over threshold"]
+    PREFLIGHT -->|within threshold| ROUND["Frozen Sampling Round"]
+    PREFLIGHT -->|still over threshold| COMPACT["LLM Compaction\nappend Full Context"]
+    COMPACT --> FULL
     ROUND --> PREPARED["Target Profile + Processed Context\nTool Materialization + Frozen Request"]
     PREPARED --> ATTEMPT["ModelAttempt"]
     ATTEMPT --> MODEL["Model stream"]
 ```
 
-`BeginStep` 只消费事务开始时已经存在的 PendingMessage。模型流开始后到达的新消息进入下一 Step。Step 是逻辑轮次。Frozen Sampling Round 只固定 Context 来源、高水位、Pending 输入、Attempt Schema Manifest、配置和 Routing Plan。它不包含 Profile、Projection、Budget、Processed Context 或 Request。
+`BeginStep` 只消费事务开始时已经存在的 PendingMessage。模型流开始后到达的新消息进入下一 Step。Step 是逻辑轮次。Frozen Sampling Round 只固定 Full Context 来源、高水位、Pending 输入、Attempt Schema Manifest、配置和 Routing Plan。它不包含 Profile、Work Context Snapshot、Projection、Budget、Processed Context 或 Request。
 
 因此，新消息不会改变已经发送的模型输入。
 

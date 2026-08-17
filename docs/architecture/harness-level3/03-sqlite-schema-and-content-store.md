@@ -287,6 +287,12 @@ CREATE TABLE model_attempts (
   context_high_water INTEGER NOT NULL CHECK (
     context_high_water BETWEEN 0 AND 9007199254740991
   ),
+  work_context_revision INTEGER NOT NULL CHECK (
+    work_context_revision BETWEEN 0 AND 9007199254740991
+  ),
+  work_context_digest TEXT NOT NULL,
+  request_context_frame_digest TEXT NOT NULL,
+  token_estimate_json TEXT NOT NULL,
   preparation_metadata_version INTEGER NOT NULL DEFAULT 2 CHECK (
     preparation_metadata_version IN (1, 2)
   ),
@@ -423,17 +429,17 @@ CREATE TABLE attempt_capability_schemas (
 
 `agents.model`、`steps.model` 和 `model_attempts.model_reference` 必须保存完整 `provider/model`。所有写入这些列的 Store Command 必须先复用 `lens-model-ref` 校验。Store 不得把 Provider ID 和裸模型名拆成两个权威字段。Provider Adapter 可以在派发时按第一个 `/` 拆分该值，但拆分结果不得回写为模型标识。
 
-Step 保存逻辑轮次开始时的 Context revision、ordinal 高水位和本次消费的有序 Message ID。Reactive Compaction 不覆盖这些字段。每次 Agent 或 Compaction Provider 请求创建新的 ModelAttempt。`kind=agent` Attempt 绑定 Step，并允许 `initial|provider_retry|fallback|reactive_compaction` reason。`kind=compaction` Attempt 通过 `operation_id` 绑定一次 Compaction，只允许 `initial|provider_retry|fallback` reason，并用 `operation_purpose=manual|automatic|reactive|fork` 区分触发路径。首个 operation Attempt 必须使用 `reason=initial`；后续 Attempt 只能使用 `provider_retry|fallback`。Automatic 和 Reactive Compaction 通过 `operation_run_id` 绑定 Run。Reactive Compaction 还通过 `operation_step_id` 绑定原 Step。Store 必须验证所有 owner 属于同一 AgentSession。Auto Review 不创建 ModelAttempt。
+Step 保存逻辑轮次开始时的 Full Context revision、Full Context ordinal 高水位和本次消费的有序 Message ID。Reactive Compaction 不覆盖这些字段。每次 Agent 或 Compaction Provider 请求创建新的 ModelAttempt。`kind=agent` Attempt 绑定 Step，并允许 `initial|provider_retry|fallback|reactive_compaction` reason。`kind=compaction` Attempt 通过 `operation_id` 绑定一次 Compaction，只允许 `initial|provider_retry|fallback` reason，并用 `operation_purpose=manual|automatic|reactive|fork` 区分触发路径。首个 operation Attempt 必须使用 `reason=initial`；后续 Attempt 只能使用 `provider_retry|fallback`。Automatic 和 Reactive Compaction 通过 `operation_run_id` 绑定 Run。Reactive Compaction 还通过 `operation_step_id` 绑定原 Step。Store 必须验证所有 owner 属于同一 AgentSession。Auto Review 不创建 ModelAttempt。
 
 Frozen Sampling Round 和 Frozen Compaction Operation Source 都是进程内 input-only 快照。数据库不为两者建立表、ID、状态机或当前指针。`attempt_kind=agent` 时，`source_digest` 摘要覆盖 Frozen Sampling Round 来源。`attempt_kind=compaction` 时，`source_digest` 摘要覆盖 Frozen Compaction Operation Source。数据库 metadata 不足以重建任一完整来源对象。
 
-`context_projection_digest` 覆盖 Processed Context 的有序 Provider-neutral Segment 和来源映射。`input_digest` 保存完整 Frozen Provider Request 的 `request_fingerprint`。`profile_digest` 覆盖完整 Model Harness Profile。`provider_request_digest` 覆盖模型实际接收的语义输入。`preparation_digest` 覆盖 `source_digest`、Profile、Compiler、适用的 Schema Manifest 和 Tool order、Projection、Budget、Strategy、Provider Request 和 `request_fingerprint`。所有摘要字段必须使用带算法版本的 canonical serialization。
+`context_projection_digest` 覆盖 Processed Context 的有序 Provider-neutral Segment 和 Full Context source map。`work_context_digest` 覆盖 Work Context source revision、local transform digest、来源映射和工作正文。`request_context_frame_digest` 覆盖 `system`、`messages`、`tool_list`、`tool_choice`、`tool_result`、Pending 输入和预算字段。`token_estimate_json` 保存本次请求前的 estimate、`verified|estimated|unknown`、estimator ID/version、输入 digest 和阈值。`input_digest` 保存完整 Frozen Provider Request 的 `request_fingerprint`。`profile_digest` 覆盖完整 Model Harness Profile。`provider_request_digest` 覆盖模型实际接收的语义输入。`preparation_digest` 覆盖 `source_digest`、Full/Work Context、RequestContextFrame、Profile、Compiler、适用的 Schema Manifest 和 Tool order、Projection、Budget、Strategy、Provider Request 和 `request_fingerprint`。所有摘要字段必须使用带算法版本的 canonical serialization。
 
-`preparation_metadata_json` 只保存 metadata。它包含 Compiler ID/version、Context Processing Strategy ID/version、Processed Context 来源 ID/version/digest、Projection/预算摘要、降级诊断和 Transport Envelope excluded 标记。它不得保存 Processed Context 正文、Profile 正文、完整 Prompt、Secret 或 Transport Envelope。
+`preparation_metadata_json` 只保存 metadata。它包含 Compiler ID/version、Context Processing Strategy ID/version、Full/Work Context 来源 ID/version/digest、RequestContextFrame digest、Projection/预算/token estimate 摘要、降级诊断和 Transport Envelope excluded 标记。它不得保存 Work Context 正文、Processed Context 正文、Profile 正文、完整 Prompt、Secret 或 Transport Envelope。
 
 `preparation_metadata_version=2` 是当前唯一写入格式。所有新 ModelAttempt 必须使用该值，并写入必需的 preparation metadata 和 digest。DDL 保留 `version=1` 的只读表示，但当前 `001-core.sql` 不创建这类业务行，也不把旧数据库升级为该格式。Store 不得创建 format 1 行，也不得为 format 1 伪造来源、Profile、Provider Request 或 preparation digest。
 
-`provider_retry` 必须复制来源 Attempt 的全部 Prepared Model Attempt metadata 和 digest。`fallback` 固定 `source_digest`、Context revision/high water 和适用的 Schema Manifest，但接受目标 Profile 的 Projection、Budget、Strategy、Request、Prefix/Cache metadata 和新 preparation digest。Sibling preparation 必须拥有独立 metadata，不能覆盖来源 Attempt。Store 不保存完整 Round、Frozen Compaction Operation Source、Profile、Processed Context、Provider Request 或 Prepared Model Attempt。
+`provider_retry` 必须复制来源 Attempt 的全部 Prepared Model Attempt metadata 和 digest。`fallback` 固定 `source_digest`、Full Context revision/high water 和适用的 Schema Manifest，但接受目标 Profile 的 Work Context 派生、Projection、Budget、Strategy、Request、Prefix/Cache metadata 和新 preparation digest。Sibling preparation 必须拥有独立 metadata，不能覆盖来源 Attempt。Store 不保存完整 Round、Frozen Compaction Operation Source、Profile、Work Context、Processed Context、Provider Request 或 Prepared Model Attempt。
 
 `prompt_prefix_manifest_json` 只保存有序段 metadata，不保存正文。每项包含 fingerprint version、segment ordinal、Provider-visible container、类型、来源版本、byte/token 数、段/prefix digest、`stability=stable|dynamic|unknown`、缓存资格、`prefix_reachable`、breakpoint 和原因。
 
@@ -649,7 +655,15 @@ Artifact 文件采用应用管理的稳定路径。数据库保存 SHA-256 和�
 
 本架构不使用 Content Store，也不按正文摘要合并 Message 或 Result。
 
-## 8. ContextItem
+## 8. ContextItem、Full Context 与 Work Context
+
+Full Context 是 AgentSession 的逻辑 Canonical Context，不等同于单一 `context_items` 表。`context_items` 保存可见的 Message、Result、Artifact 和 Compaction 顺序；Message、Result、Artifact、ContextOverride、`attempt_capability_schemas`、`attempt_tool_ordinals`、Model Harness Profile 快照和 Tool Result 关系共同提供 Full Context 中的 `system`、`user`、`tool_list`、`tool_choice` 和 `tool_result` 来源。Runtime 必须能按 Full Context revision/high water 重建全部类别和原始顺序，不能只保存一次 Provider Request 的临时正文。
+
+Work Context 是从 Full Context 派生的运行时快照，不是 `ContextItem`，也不创建新的 Message、Result、Artifact、Call 或 Compaction。它可以保存于进程内；数据库只需保存 `work_context_revision`、`work_context_digest`、`request_context_frame_digest`、token estimate、source digest 和 Projection Decision metadata，使新 preparation 能验证缓存并在进程重启后从 Full Context 重建。`snip`、`microcompact`、Tool Result Budget 和 Context Collapse 只替换 Work Context，不递增 Session `context_revision` 或 `state_revision`。
+
+LLM Compaction 是唯一把缩减结果写入 Full Context 的上下文处理。Store 在一个事务中追加 Compaction 和 Preserved Segment，递增 `context_revision`，然后使所有旧 Work Context Snapshot 失效。Runtime 必须从新 Full Context 重建 Work Context；不得把旧 Work Context 的裁剪正文写回 `context_items`。
+
+### 8.1 ContextItem
 
 ```sql
 CREATE TABLE context_turn_groups (
@@ -744,9 +758,19 @@ CREATE TABLE projection_decisions (
     stage IN ('tool_result_budget', 'snip', 'microcompact', 'context_collapse')
   ),
   decision_key TEXT NOT NULL,
+  full_context_revision INTEGER NOT NULL CHECK (
+    full_context_revision BETWEEN 0 AND 9007199254740991
+  ),
+  full_context_high_water INTEGER NOT NULL CHECK (
+    full_context_high_water BETWEEN 0 AND 9007199254740991
+  ),
   source_set_digest TEXT NOT NULL,
+  work_context_source_digest TEXT NOT NULL,
+  request_context_frame_digest TEXT NOT NULL,
   override_set_digest TEXT,
   tokenizer_id TEXT NOT NULL,
+  estimator_id TEXT NOT NULL,
+  estimator_version TEXT NOT NULL,
   stage_version TEXT NOT NULL,
   config_digest TEXT NOT NULL,
   decision_json TEXT NOT NULL,
@@ -767,9 +791,9 @@ Override 不能替换来源外键或修改原 Message、Result、Artifact、Call
 
 `attempt_side_effect_ledgers.attempt_id` 是幂等键。Store 必须验证 `step_id` 是该 Attempt 的所属 Step，且 `context_item_id` 把 Ledger Message 作为可见单项 ContextItem 放入该 Session。失败、取消或 Recovery 重复请求创建 Ledger 时返回已有记录，不得追加第二个 Ledger Message、TurnGroup 或 ContextItem。
 
-`projection_decisions` 是可删除的性能与稳定性记录，不是 ContextItem 或业务状态。`anchor_context_item_id` 只用于归属和删除；`decision_key` 是同一 anchor 和 stage 内由 Builder 稳定生成的投影单元键，例如 `part:<part_id>`、`call:<call_id>` 或折叠范围键。`source_set_digest` 与 `override_set_digest` 必须覆盖该 Decision 的全部有序依赖项。只有键、所有摘要和版本字段匹配时才能复用。`CacheProjectionDecisions` 和 `ResetProjectionDecisions` 只递增所属 Agent 的 `agent:<agent_id>:projection-decisions` collection revision。它们不递增 Context revision 或 `state_revision`。下一次 ModelAttempt 根据当前 Decision 行重新物化投影。
+`projection_decisions` 是可删除的 Work Context 性能与稳定性记录，不是 ContextItem 或业务状态。`anchor_context_item_id` 只用于归属和删除；`decision_key` 是同一 anchor 和 stage 内由 Builder 稳定生成的投影单元键，例如 `part:<part_id>`、`call:<call_id>` 或折叠范围键。`source_set_digest`、`work_context_source_digest`、`request_context_frame_digest` 与 `override_set_digest` 必须覆盖该 Decision 的全部有序依赖项。只有键、Full Context revision/high water、Work source、RequestContextFrame、所有摘要和版本字段匹配时才能复用。`CacheProjectionDecisions` 和 `ResetProjectionDecisions` 只递增所属 Agent 的 `agent:<agent_id>:projection-decisions` collection revision。它们不递增 Full Context `context_revision` 或 `state_revision`。下一次 ModelAttempt 根据当前 Full Context 和有效 Work Context Decision 重新物化投影。
 
-`kind=compaction` 使用 Message 保存压缩正文。数据库不保存独立 Compaction 表或当前 Compaction 指针。
+`kind=compaction` 使用 Message 保存写入 Full Context 的压缩正文。数据库不保存独立 Compaction 表或当前 Compaction 指针；Work Context 只通过 revision/digest metadata 失效和重建。
 
 Compaction Message 的 `structured_json` 至少保存：
 
@@ -782,7 +806,7 @@ Compaction Message 的 `structured_json` 至少保存：
 
 该元数据用于诊断和 CAS。手动 `compact_before(pivot)` 还保存 pivot TurnGroup ID。它不建立独立 Compaction 状态机，也不允许 Context Builder 跳过最近 Compaction 边界。
 
-Store 从全部 ContextItem 中查询 ordinal 最大的 `kind=compaction`，不能先按 `visible` 过滤。该 Compaction 必须保持可见。它之前的范围在当前 Session 中锁定。Context Builder 只在确定边界后过滤范围内的不可见项。
+Store 从全部 Full Context item 中查询 ordinal 最大的 `kind=compaction`，不能先按 `visible` 过滤。该 Compaction 必须保持可见。它之前的范围在当前 Session 中锁定。Context Builder 只在确定边界后，为 Work Context 派生范围过滤可见项；Full Context 仍保留全部事实。
 
 ## 9. Agent Capability 分配与加载
 

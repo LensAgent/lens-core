@@ -258,19 +258,37 @@ export interface AttentionRequiredEvent extends RuntimeEventBase {
 用于启动、Recovery、配置热加载和 SSE 控制提示。
 
 ```ts
+export interface ContextRuntimeNoticeDetails {
+  readonly full_context_revision?: number
+  readonly full_context_high_water?: number
+  readonly work_context_revision?: number
+  readonly work_context_digest?: string
+  readonly request_context_frame_digest?: string
+  readonly token_estimate?: number | null
+  readonly token_estimate_confidence?: 'verified' | 'estimated' | 'unknown'
+  readonly token_estimator_id?: string
+  readonly token_estimator_version?: string
+  readonly token_estimate_input_digest?: string
+  readonly input_threshold_tokens?: number | null
+  readonly budget_decision?: 'reuse' | 'local_project' | 'compact' | 'reject'
+  readonly projection_stages?: readonly ('tool_result_budget' | 'snip' | 'microcompact' | 'context_collapse')[]
+  readonly compaction_operation_id?: string
+}
+
 export interface RuntimeNoticeEvent extends RuntimeEventBase {
   readonly kind: 'runtime.notice'
   readonly code: string
   readonly config_digest?: string
   readonly pair_digest?: string
   readonly runtime_contract_digest?: string
+  readonly context?: Readonly<ContextRuntimeNoticeDetails>
   readonly details?: Readonly<Record<string, string | number | boolean | null>>
 }
 ```
 
 `subscription.ready` 和 `heartbeat` 必须同时包含 `metadata_revision` 和三个 digest。其他 notice 可以省略。Config 和 pair Runtime 的每次可见状态变化都递增进程级 `metadata_revision`，但不递增 `state_revision`。
 
-Context Projection 层降级使用 `runtime.notice`，固定诊断 code 为 `context_projection_degraded`。该 code 不是 `LensError`，没有 HTTP status，也不得使 Context Build 或 Provider 请求失败。Automatic Compaction 跳过、完整 Compaction 提交和 Reactive Compaction 结果也可以使用 `runtime.notice`。事件只携带对象 ID、计数、触发原因和诊断 code。它不得携带被裁剪正文或 Compaction 摘要。
+Context Projection 层降级使用 `runtime.notice`，固定诊断 code 为 `context_projection_degraded`。该 code 不是 `LensError`，没有 HTTP status，也不得使 Context Build 或 Provider 请求失败。Automatic Compaction 跳过、完整 Compaction 提交和 Reactive Compaction 结果也可以使用 `runtime.notice`。Context notice 可以携带 Full/Work revision、Work digest、RequestContextFrame digest、estimate、阈值、预算决定、阶段列表和 operation ID。事件不得携带被裁剪正文、完整 Work Context 或 Compaction 摘要。`context` 字段只描述本次诊断，不是 Canonical State。
 
 Cache Planner、Context Strategy 或 fallback sibling preparation 降级可以使用 `runtime.notice`。notice 只携带 Attempt ID、目标 Model Reference、Profile/Strategy ID/version 和枚举诊断，不得携带 Prompt、Profile 正文、Schema、Secret 或 breakpoint 计划。诊断不改变 Canonical State。当前架构不应用 Provider wire hints，因此没有 hint-rejection retry notice。
 
@@ -338,10 +356,19 @@ export interface LogFields {
   readonly configDigest?: string
   readonly contextRevision?: number
   readonly contextHighWater?: number
+  readonly workContextRevision?: number
+  readonly workContextDigest?: string
+  readonly requestContextFrameDigest?: string
+  readonly tokenEstimate?: number
+  readonly postProjectionTokenEstimate?: number
+  readonly tokenEstimateConfidence?: 'verified' | 'estimated' | 'unknown'
+  readonly tokenEstimatorId?: string
+  readonly tokenEstimatorVersion?: string
+  readonly inputThresholdTokens?: number
   readonly contextWindowTokens?: number
   readonly outputReserveTokens?: number
   readonly safetyMarginTokens?: number
-  readonly contextBudgetDecision?: 'proceed' | 'project' | 'compact' | 'reject'
+  readonly contextBudgetDecision?: 'reuse' | 'local_project' | 'compact' | 'reject'
   readonly capabilityCatalogDigest?: string
   readonly schemaManifestDigest?: string
   readonly schemaCount?: number
@@ -374,7 +401,6 @@ export interface LogFields {
   readonly providerInputTokens?: number
   readonly providerOutputTokens?: number
   readonly providerContextWindowTokens?: number
-  readonly projectedInputTokens?: number
   readonly projectionStagesApplied?: string
   readonly projectionTokensRemoved?: number
   readonly compactionTrigger?: 'manual' | 'automatic' | 'reactive' | 'fork'
@@ -387,11 +413,11 @@ export interface LogFields {
 
 Auto Review 日志只能引用 Call ID 和已提交的 `auto_review_passed`。它不得包含 Review 的 Model Reference、Prompt、响应、reason、错误、usage、retry 或 fallback 信息。
 
-Context Projection 和 Compaction 日志必须区分“层未启用”“低于阈值”“执行成功”“降级继续”和“请求失败”。usage 缺失时不得记录推测值。省略范围只记录长度和来源 ID，不记录正文。
+Context Projection 和 Compaction 日志必须区分“层未启用”“低于阈值”“执行成功”“降级继续”和“请求失败”。每次 preparation 必须记录本次 preflight estimate、估算可信度、estimator ID/version、输入阈值、Work revision/digest 和 RequestContextFrame digest；执行本地转换后必须记录 post-projection estimate。可靠 Provider usage 只用于 postflight 诊断和 estimator 校准，不决定本次 preflight admission。省略范围只记录长度和来源 ID，不记录正文。
 
 每个 ModelAttempt 必须按实际到达的生命周期阶段记录 `model_attempt.prepared`、`model_attempt.dispatch_committed`、`model_attempt.provider_dispatch_started`、`model_attempt.first_content` 和 `model_attempt.terminal`。未到达的阶段不得补写。`dispatch_committed` 表示 `PREPARED -> STREAMING` 已提交。`provider_dispatch_started` 表示 Model Runtime 开始调用 Provider Adapter。
 
-`prepared` 和 Store 状态日志必须记录当前可用的 Attempt kind/ordinal/reason、Context revision/high water、`source_digest`、Profile ID/version/digest、Projection/Schema/Tool order/Provider Request/preparation digest、预算决定、Provider/cache usage 和错误码。其他阶段可以只记录关联 ID、Model Reference、state 和该阶段新增的可靠字段。缺失值必须省略，不得推测。日志不得保存完整 Frozen Sampling Round、Frozen Compaction Operation Source、Profile、Processed Context 或 Provider Request。Planner 抛错记录 `cache_planner_failed`，但不得记录成 Step preparation 或模型流失败。
+`prepared` 和 Store 状态日志必须记录当前可用的 Attempt kind/ordinal/reason、Full Context revision/high water、Work Context revision/digest、RequestContextFrame digest、`source_digest`、Profile ID/version/digest、Projection/Schema/Tool order/Provider Request/preparation digest、preflight/post-projection estimate、预算决定、Provider/cache usage 和错误码。其他阶段可以只记录关联 ID、Model Reference、state 和该阶段新增的可靠字段。缺失值必须省略，不得推测。日志不得保存完整 Frozen Sampling Round、Frozen Compaction Operation Source、Profile、Processed Context 或 Provider Request。Planner 抛错记录 `cache_planner_failed`，但不得记录成 Step preparation 或模型流失败。
 
 `provider_retry` 日志必须证明 Prepared Model Attempt metadata 相同，并区分重新构造的 Transport Envelope。`fallback` 必须记录固定 `source_digest` 和目标 sibling 的 Profile、Projection、Budget、Strategy、Request 与 Cache metadata。Provider Adapter 解析与 Profile resolver 结果必须分开记录。迟到事件记录原 `attempt_id`、sequence、当前 Attempt ID 和丢弃原因。日志不得用缓存命中推断业务成功。
 
@@ -438,13 +464,13 @@ HTTP 必须在响应完成后记录成功或失败。成功的 `POST|PUT|PATCH|D
 - Model stream 耗时。
 - Provider input、output 和 context window token。
 - Context Projection 各层的执行数、失败数和 token 减少量。
-- Context Budget 的 `proceed|project|compact|reject` 数量和预留不足次数。
+- Context Budget 的 `reuse|local_project|compact|reject` 数量、preflight/post-projection estimate 和预留不足次数。
 - Capability Catalog、Loaded 集合和 Attempt Schema token 数。
 - Cache Planner 的 Request/Provider-visible fingerprint、Segment stability、Prefix Barrier、首个 divergence、breakpoint 计划和降级。
 - Provider Prompt Cache 的命中、写入、未命中和节省 token；未提供可靠 usage 时记为 unknown。
 - Model Harness Profile 选择、Adapter wire 兼容、模型行为兼容和 fallback 目标跳过。
 - ModelAttempt retry、fallback、Reactive retry、迟到事件和 fencing 拒绝。
-- Automatic Compaction 的触发、投影后跳过、成功和失败。
+- Automatic Compaction 的 preflight 触发、本地转换后跳过、成功和失败。
 - Reactive Compaction 的尝试、成功、第二次大小错误和失败。
 - Partition 等待和并发数。
 - Worker 耗时、超时和取消。

@@ -31,10 +31,13 @@ export interface LogFields {
   readonly configDigest?: string
   readonly contextRevision?: number
   readonly contextHighWater?: number
+  readonly workContextRevision?: number
+  readonly workContextDigest?: string
+  readonly requestContextFrameDigest?: string
   readonly contextWindowTokens?: number
   readonly outputReserveTokens?: number
   readonly safetyMarginTokens?: number
-  readonly contextBudgetDecision?: 'proceed' | 'project' | 'compact' | 'reject'
+  readonly contextBudgetDecision?: 'reuse' | 'local_project' | 'proceed' | 'project' | 'compact' | 'reject'
   readonly capabilityCatalogDigest?: string
   readonly schemaManifestDigest?: string
   readonly schemaCount?: number
@@ -68,6 +71,8 @@ export interface LogFields {
   readonly providerOutputTokens?: number
   readonly providerContextWindowTokens?: number
   readonly projectedInputTokens?: number
+  readonly preflightTokenEstimate?: number | null
+  readonly preflightTokenEstimateConfidence?: 'verified' | 'estimated' | 'unknown'
   readonly projectionStagesApplied?: string
   readonly projectionTokensRemoved?: number
   readonly compactionTrigger?: 'manual' | 'automatic' | 'reactive' | 'fork'
@@ -144,6 +149,7 @@ const LOG_INPUT_KEYS = [
   'durationMs', 'errorCode', 'stateRevision', 'configDigest', 'contextRevision',
   'contextHighWater', 'contextWindowTokens', 'outputReserveTokens',
   'safetyMarginTokens', 'contextBudgetDecision', 'capabilityCatalogDigest',
+  'workContextRevision', 'workContextDigest', 'requestContextFrameDigest',
   'schemaManifestDigest', 'schemaCount', 'modelHarnessProfileId',
   'modelHarnessProfileVersion', 'modelHarnessProfileDigest', 'sourceDigest',
   'contextProjectionDigest', 'providerRequestDigest', 'preparationDigest',
@@ -154,7 +160,8 @@ const LOG_INPUT_KEYS = [
   'cachePrefixBarrierOrdinal', 'promptSegmentTokenCounts', 'providerCacheStatus',
   'providerCacheReadTokens', 'providerCacheWriteTokens', 'inputBytes',
   'outputBytes', 'changeCount', 'providerInputTokens', 'providerOutputTokens',
-  'providerContextWindowTokens', 'projectedInputTokens', 'projectionStagesApplied',
+  'providerContextWindowTokens', 'projectedInputTokens', 'preflightTokenEstimate',
+  'preflightTokenEstimateConfidence', 'projectionStagesApplied',
   'projectionTokensRemoved', 'compactionTrigger', 'preservedItemCount',
   'reactiveCompactionAttempted'
 ] as const satisfies readonly (keyof Omit<LogFields, 'timestamp'>)[]

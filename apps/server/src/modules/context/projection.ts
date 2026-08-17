@@ -9,6 +9,7 @@ export type ProjectionStage =
 export interface TokenizerPort {
   readonly id: string
   readonly available: boolean
+  readonly reliable?: boolean
   countTokens(text: string): number | null
   slice(text: string, maxTokens: number): { readonly text: string; readonly tokenCount: number } | null
   sliceTail(text: string, maxTokens: number): { readonly text: string; readonly tokenCount: number } | null
@@ -65,6 +66,12 @@ export interface ProjectionDecision {
   readonly tokenizer_id: string
   readonly stage_version: string
   readonly config_digest: string
+  readonly full_context_revision?: number
+  readonly full_context_high_water?: number
+  readonly work_context_source_digest?: string
+  readonly request_context_frame_digest?: string
+  readonly estimator_id?: string
+  readonly estimator_version?: string
   readonly decision_json: Readonly<Record<string, unknown>>
 }
 
@@ -409,7 +416,8 @@ function applyMicrocompact(
         input,
         metadata,
         sourceIds[0] ?? collapsedUnit.unitId,
-        group.flatMap((item) => input.overridesByUnit.get(item.unit.unitId) ?? [])
+        group.flatMap((item) => input.overridesByUnit.get(item.unit.unitId) ?? []),
+        group.map((item) => ({ unit: item.unit, text: item.text }))
       )
     })
   }
@@ -484,7 +492,8 @@ function applyContextCollapse(
           input,
           metadata,
           sourceIds[0] ?? collapsedUnit.unitId,
-          fragment.flatMap((item) => input.overridesByUnit.get(item.unit.unitId) ?? [])
+          fragment.flatMap((item) => input.overridesByUnit.get(item.unit.unitId) ?? []),
+          fragment.map((item) => ({ unit: item.unit, text: item.text }))
         )
       })
     } else {
@@ -571,22 +580,24 @@ function makeDecision(
   },
   metadata: Readonly<Record<string, unknown>>,
   anchorItemId: string,
-  overrides?: readonly AppliedOverride[]
+  overrides?: readonly AppliedOverride[],
+  sourceUnits?: readonly { readonly unit: ContextUnit; readonly text: string }[]
 ): ProjectionDecision {
-  const source = {
-    unit_id: entry.unit.unitId,
-    turn_group_id: entry.unit.turnGroupId,
-    kind: entry.unit.kind,
-    role: entry.unit.role,
-    source_item_ids: entry.unit.sourceItemIds,
-    part_id: entry.unit.partId,
-    call_id: entry.unit.callId,
-    capability_id: entry.unit.capabilityId,
-    artifact_ids: entry.unit.artifactIds,
-    outcome: entry.unit.outcome,
-    error_code: entry.unit.errorCode,
-    outcome_unknown: entry.unit.outcomeUnknown
-  }
+  const source = (sourceUnits ?? [{ unit: entry.unit, text: entry.text }]).map(({ unit, text }) => ({
+    unit_id: unit.unitId,
+    turn_group_id: unit.turnGroupId,
+    kind: unit.kind,
+    role: unit.role,
+    text,
+    source_item_ids: unit.sourceItemIds,
+    part_id: unit.partId,
+    call_id: unit.callId,
+    capability_id: unit.capabilityId,
+    artifact_ids: unit.artifactIds,
+    outcome: unit.outcome,
+    error_code: unit.errorCode,
+    outcome_unknown: unit.outcomeUnknown
+  }))
   const applied = overrides ?? input.overridesByUnit.get(entry.unit.unitId) ?? []
   return {
     anchor_context_item_id: anchorItemId,

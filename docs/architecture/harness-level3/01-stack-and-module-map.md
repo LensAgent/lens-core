@@ -96,7 +96,7 @@ Strategy 是 Kernel 内部的可替换算法接口，不是 Port 或 Adapter 替
 | `ConfigPort` | `getCurrent`、`subscribe`、`validate` |
 | `TaskPort` | `createTask`、`createAgent`、`forkAgent` |
 | `AgentPort` | `enqueue`、`startRun`、`cancelRun` |
-| `ContextPort` | `build`、`edit`、`setOverride`、`reorder`、`resetProjection`、`compactBefore`、`fork` |
+| `ContextPort` | `readFull`、`getWorkSnapshot`、`build`、`edit`、`setOverride`、`reorder`、`resetProjection`、`compactBefore`、`fork` |
 | `ModelPort` | `prepareAttempt`、`stream`、`abort`；支持 `agent|compaction` |
 | `TokenizerPort` | `count`；当前架构只提供接口和 unavailable 实现 |
 | `CachePlannerPort` | `plan`；只输出 metadata |
@@ -118,7 +118,7 @@ Port 返回只读数据，不返回数据库句柄、Fastify 对象或运行时 
 - Access 只依赖合同和业务入口 Port。
 - Agent Runtime 可以依赖 Context、Model、Capability、Policy 和 Store Port。
 - Context 不得启动 Worker。
-- Context 只能通过 `TokenizerPort` 请求 token 计数。当前架构不得启动外部 tokenizer。
+- Context 只能通过版本化 token estimator/`TokenizerPort` 请求 token estimate。当前架构不得启动外部 tokenizer；estimate 必须标明 `verified|estimated|unknown`，不能把 byte 或字符数伪装成可靠 token。
 - Model Harness Profile 只能通过受约束 Schema 定义稳定模型指令和 Provider-neutral 协议假设。它不得携带 Policy、Capability 权限、Provider 路由或执行权限。
 - Cache Planner 可以在进程内读取已经固定的 Provider-visible 段、Provider 缓存能力和历史 Prefix Manifest/cache usage。它只能输出 metadata，不能修改段正文或 Schema。
 - Provider Cache Adapter 是读取可靠 usage 的兼容边界。当前架构不应用 wire hints。它不得修改 Context Builder 生成的正文或 Schema。
@@ -180,7 +180,7 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - Provider 和完整 Role 模板。
 - Worker 超时和输出限制。
 - 每 Step 和实例全局并发上限。
-- Tool Result Budget、`snip`、`microcompact` 和 Context Collapse 的预算。
+- Full Context/Work Context 的本地处理预算：Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。
 - Context 输出预留、安全余量和 Provider Prompt Cache 提示。
 - Capability Catalog View 和 Capability 搜索结果预算。
 - Preserved Segment token/byte 软预算、Compaction 模型和 Compaction 配置。
@@ -200,7 +200,7 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 
 Config Runtime 必须报告 `applied_hot` 和 `pending_restart`。它不得假装已应用需要重启的字段。
 
-Agent Runtime 在创建 Agent Frozen Sampling Round 时固定 Context source、Pending 输入、Manifest、配置和 Routing/Fallback Plan。Profile、Projection、Budget、Strategy 和 Request 属于每个 target-specific Prepared Model Attempt。手动、Automatic、Reactive 和 Compact Fork Compaction 在创建初始 Frozen Compaction Operation Source 前固定 operation purpose、Context revision/high-water、Context Source/Projection/Prefix digest、Preserved Segment selection、有效 `roles.compactor`、配置与 Routing/Fallback Plan。热加载只影响之后创建的 Agent Round 或 Compaction operation source。既有 Prepared Model Attempt 不得改读新配置。Policy Runtime 在派发 Auto Review 前固定进程内输入和有效配置。该快照不写入 Store。
+Agent Runtime 在创建 Agent Frozen Sampling Round 时固定 Full Context source、Pending 输入、Manifest、token estimator、配置和 Routing/Fallback Plan。Work Context Snapshot、Profile、Projection、Budget、Strategy 和 Request 属于每个 target-specific Prepared Model Attempt。手动、Automatic、Reactive 和 Compact Fork Compaction 在创建初始 Frozen Compaction Operation Source 前固定 operation purpose、Full Context revision/high-water、Full/Work source digest、RequestContextFrame/Projection/Prefix digest、Preserved Segment selection、有效 `roles.compactor`、配置与 Routing/Fallback Plan。热加载只影响之后创建的 Agent Round 或 Compaction operation source。既有 Prepared Model Attempt 不得改读新配置。Policy Runtime 在派发 Auto Review 前固定进程内输入和有效配置。该快照不写入 Store。
 
 ### 6.2 Context 预算默认值
 
@@ -211,6 +211,10 @@ Agent Runtime 在创建 Agent Frozen Sampling Round 时固定 Context source、P
   "contextBudget": {
     "outputReserveTokens": 16000,
     "safetyMarginTokens": 4096
+  },
+  "tokenEstimator": {
+    "mode": "core_estimate",
+    "version": 1
   },
   "capabilityInput": {
     "catalogMaxTokens": 8000,
@@ -255,7 +259,7 @@ token 配置值是固定 token 数，不按模型窗口缩放，也不使用模�
 
 `executive.verification` 是 v1 唯一的 Verification Contract 配置来源。每项包含唯一 `id` 和非空 `description`，最多 128 项。Runtime 为每项生成 `config:executive.verification:<id>` 来源 ID、固定 source version 和内容 digest。普通用户 Message 只形成 UserIntent；v1 不从自由文本、Result、Artifact 或模型输出猜测 Verification。该配置可以热加载，但只影响之后创建的 Prepared Model Attempt 诊断。
 
-Context Budget Plan 使用 Provider 声明的窗口、对应 tokenizer 和这两个预留值计算最终输入硬上限。Provider 缺少可靠窗口或 tokenizer 时，Plan 必须标记预算不精确；系统可以继续发送未被确认超限的请求，但不得宣称已完成硬上限证明。Automatic Compaction 仍只使用 Level 2 规定的可靠 usage 90% admission。
+Context Budget Plan 使用 Provider 声明的窗口、token estimator/Tokenizer 和这两个预留值计算本次 `input_threshold`。每次请求必须先生成 token estimate；Provider 缺少可靠 tokenizer 时，Plan 标记 `estimated|unknown` 和 `budget_verified=false`，但仍可用版本化 estimator 决定是否执行 Work Context 本地转换。系统不得宣称估算值等于 Provider 可靠 usage。Automatic Compaction 使用本次 preflight estimate，可靠 usage 只用于 postflight 诊断和 estimator 校准。
 
 `providerPromptCache.enabled=false` 时，Cache Planner 生成 `status=disabled` 的 metadata。`minimumEligiblePrefixTokens` 和 `maximumBreakpoints` 只控制 breakpoint 计划，不得改变段正文、段顺序或 ModelAttempt 的业务语义。当前架构不把计划映射到 Provider wire，并在 Agent Attempt 中固定记录 `hints_applied=false`。
 

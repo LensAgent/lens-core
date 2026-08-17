@@ -162,6 +162,10 @@ export const HarnessConfigSchema = Type.Object(
       { additionalProperties: false }
     ),
     tokenizer: Type.Object({ mode: Type.Literal('unavailable') }, { additionalProperties: false }),
+    tokenEstimator: Type.Optional(Type.Object({
+      mode: Type.Literal('core_estimate'),
+      version: PositiveInt
+    }, { additionalProperties: false })),
     policyPresets: Type.Record(
       PolicyPresetNameSchema,
       Type.Object(

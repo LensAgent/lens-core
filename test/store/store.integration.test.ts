@@ -498,6 +498,85 @@ describe('Store transactions', () => {
     store.close()
   })
 
+  it('projects an oversized Work Context without changing Full Context facts or revision', async () => {
+    const { store } = await createStore()
+    const task = await store.createTask('Work Context projection')
+    const original = 'x'.repeat(400)
+    const agent = await store.createAgent({
+      taskId: String(task.task_id), name: 'Agent', initialPrompt: original,
+      defaults: { model: 'test/model', modelReasoningEffort: 'medium', policyPreset: 'Read' },
+      definitions: [capabilitySearchSnapshot]
+    })
+    const before = store.contextPage(String(agent.agent_id), 'forward')
+    const preview = store.contextPreview(
+      String(agent.agent_id),
+      Number(before.collection_revision),
+      'sha256:config',
+      'sha256:registry',
+      {
+        ...defaultContextBuildSettings(),
+        contextWindowTokens: 100,
+        inputThresholdTokens: 70,
+        outputReserveTokens: 1,
+        safetyMarginTokens: 1,
+        limits: {
+          ...defaultContextBuildSettings().limits,
+          snipTriggerTokens: 10,
+          snipRetainedTokens: 6
+        }
+      }
+    )
+    expect(preview.budget_decision).toBe('local_project')
+    const projectedSegment = (preview.provider_neutral_segments as readonly Readonly<Record<string, unknown>>[])[0]
+    expect(typeof projectedSegment?.text).toBe('string')
+    expect(String(projectedSegment?.text)).not.toContain(original)
+    expect(store.contextPage(String(agent.agent_id), 'forward')).toEqual(before)
+    expect(store.database.prepare('SELECT COUNT(*) FROM projection_decisions').pluck().get()).toBe(0)
+    store.close()
+  })
+
+  it('extends the active Work Context after BeginStep without re-snipping prior text', async () => {
+    const { store } = await createStore()
+    const task = await store.createTask('Incremental Work Context')
+    const original = 'x'.repeat(400)
+    const agent = await store.createAgent({
+      taskId: String(task.task_id), name: 'Agent', initialPrompt: original,
+      defaults: { model: 'test/model', modelReasoningEffort: 'medium', policyPreset: 'Read' },
+      definitions: [capabilitySearchSnapshot]
+    })
+    const settings = {
+      ...defaultContextBuildSettings(),
+      contextWindowTokens: 100,
+      inputThresholdTokens: 70,
+      outputReserveTokens: 1,
+      safetyMarginTokens: 1,
+      limits: {
+        ...defaultContextBuildSettings().limits,
+        snipTriggerTokens: 10,
+        snipRetainedTokens: 6
+      }
+    }
+    const options = {
+      configDigest: 'sha256:config',
+      registryDigest: 'sha256:registry',
+      settings
+    }
+    const first = store.contextBuildSource(String(agent.agent_id), options)
+    expect(first.budgetPlan.decision).toBe('local_project')
+    expect(first.projectionDecisions.map((decision) => decision.stage)).toContain('snip')
+
+    const enqueued = await store.enqueueMessage({
+      agentId: String(agent.agent_id), clientId: 'sha256:client', idempotencyKey: 'incremental-1',
+      requestDigest: 'sha256:incremental-1', text: 'new message'
+    })
+    await store.beginStep(String(enqueued.run_id))
+    const second = store.contextBuildSource(String(agent.agent_id), options)
+    expect(second.budgetPlan.decision).toBe('reuse')
+    expect(second.projectionDecisions.map((decision) => decision.stage)).not.toContain('snip')
+    expect(second.providerNeutralSegments[0]?.text).toBe(first.providerNeutralSegments[0]?.text)
+    store.close()
+  })
+
   it('forks Context into an independent Agent and copies cross-Agent message bodies per target', async () => {
     const { store } = await createStore()
     const task = await store.createTask('Agent family')
@@ -641,6 +720,11 @@ describe('Store transactions', () => {
     expect(store.contextBuildSource(String(agent.agent_id)).messages.map((message) => message.text)).toEqual([
       'summary of old context', 'new goal\n\n[Context note]\npreserved note', 'answer'
     ])
+    const rebuilt = store.contextBuildSource(String(agent.agent_id))
+    expect(rebuilt.contextRevision).toBe(Number(source.context_revision) + 1)
+    expect(rebuilt.contextRevision).toBeGreaterThan(Number(source.context_revision))
+    expect(rebuilt.workContextRevision).toBeGreaterThan(Number(source.work_context_revision))
+    expect(rebuilt.workContextDigest).not.toBe(String(source.work_context_digest))
     const copiedOverrides = store.contextOverrides(String(agent.agent_id)).items
       .filter((item) => item.body_text === 'preserved note')
     expect(copiedOverrides).toHaveLength(2)
@@ -1175,7 +1259,7 @@ describe('Store transactions', () => {
     store.close()
   })
 
-  it('admits Automatic Compaction only from reliable 90 percent usage and preserves retry work on failure', async () => {
+  it('admits Automatic Compaction from the current preflight estimate and preserves retry work on failure', async () => {
     const { store } = await createStore()
     const task = await store.createTask('Automatic Compaction')
     const agent = await store.createAgent({
@@ -1202,8 +1286,23 @@ describe('Store transactions', () => {
       attemptId: String(attempt.attempt_id), text: 'answer', thinking: '', toolParts: [],
       usage: { inputTokens: 90, outputTokens: 5, contextWindowTokens: 100 }
     })
-    const source = store.automaticCompactionSource(String(agent.agent_id), String(first.run_id), 1)
-    expect(source).toMatchObject({ eligible: true, changed: true, usage_ratio: 0.95 })
+    const source = store.automaticCompactionSource(
+      String(agent.agent_id),
+      String(first.run_id),
+      1,
+      {
+        configDigest: 'sha256:config',
+        registryDigest: 'sha256:registry',
+        settings: {
+          ...defaultContextBuildSettings(),
+          contextWindowTokens: 100,
+          inputThresholdTokens: 1,
+          outputReserveTokens: 1,
+          safetyMarginTokens: 1
+        }
+      }
+    )
+    expect(source).toMatchObject({ eligible: true, changed: true, budget_decision: 'compact' })
     const operationId = 'operation:automatic-test'
     const compactionAttempt = await store.prepareManualCompactionAttempt({
       agentId: String(agent.agent_id), operationId, model: 'test/model', modelReasoningEffort: 'medium',

@@ -42,8 +42,8 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - `is_subagent` 必须从 `parent_agent_id` 生成。`subagent_list` 必须查询生成。
 - 跨 Agent Message 必须复制正文。Result 和 Artifact 可以保留引用。
 - Context 必须支持追加、编辑、Override、TurnGroup 原子重排、Compaction 和 Fork。最近 Compaction 之前的范围在原 Session 中锁定。
-- ContextOverride 必须在 Tool Result Budget、`snip`、`microcompact`、Context Collapse 之前应用。四层是本地确定性转换，不得修改持久化事实或调用外部服务。
-- Automatic Compaction 使用可靠 Provider usage 的 90% 阈值。Reactive Compaction 每 Step 最多一次，且只重试模型请求。
+- ContextOverride 必须在 Work Context 的 Tool Result Budget、`snip`、`microcompact`、Context Collapse 之前应用。四层是按顺序执行的本地确定性转换，只在本次 preflight token estimate 超过输入阈值时运行，不得修改持久化事实或调用外部服务。
+- 每次 Provider 请求前必须计算 token estimate。只有 Work Context 本地转换后仍超过输入阈值，才允许执行 Automatic Compaction。可靠 Provider usage 只用于 postflight 诊断和估算器校准。Reactive Compaction 每 Step 最多一次，且只重试模型请求。
 - Provider 使用 AI SDK 包。Model Reference 使用 `provider/model`。Compactor 通过普通 Model Gateway。Auto Review 属于 Policy，不创建 ModelAttempt 或保存模型调用记录。v1 不启动外部 Tokenizer。
 - Automatic Compaction 失败必须终结当前 `READY` Run，并保留 PendingMessage、Run 目标 Message 和 Step pending 标记。用户只能显式创建新 Run 重试。
 - 创建 ModelAttempt 时，`AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities` 必须相对于同一集合快照成立；历史 Manifest 不随当前集合变化。Assignment 只能由用户在 Agent 空闲时刷新；加载只影响下一次 eligible `initial|reactive_compaction` ModelAttempt，`provider_retry|fallback` 继续使用固定 Manifest。
