@@ -166,7 +166,7 @@ Call 使用独立的 `outcome=null|success|failed|cancelled|interrupted` 保存�
 - Agent 状态：`update_plan`、`update_todo`、`subagent_wait`。
 - 用户交互：`ask_user`、`slash_command_list`、`slash_command_run`。
 
-`update_plan` 和 `update_todo` 使用同一份 Agent Plan 数据，只有名称和 Adapter ID 不同。`ask_user` 无论来自模型 Tool 还是 Direct Call 都创建 `WAITING_USER` Call，并把结构化 `user-question-v1` 写入 Call。Policy `ask`、超出 Policy 范围和 Auto Review 未通过也使用同一用户问题协议；用户答案必须通过 Store 的 revision CAS 提交。`slash_command_run` 只能解析已经注册的 Command，例如内置 `/compact` 或工作区 `.lens/commands/*.md` 文件；普通模型文本不能直接执行 slash command。`subagent_wait` 只等待同 Task 的 Subagent，目标活动 Run 终结或目标向当前 Agent 写入 PendingMessage 时返回，超时和取消不改变目标状态。
+`update_plan` 和 `update_todo` 使用同一份 Agent Plan 数据，只有名称和 Adapter ID 不同。`ask_user` 无论来自模型 Tool 还是 Direct Call 都创建 `WAITING_USER` Call，并把结构化 `user-question-v1` 写入 Call。Policy `ask`、超出 Policy 范围和 Auto Review 未通过也使用同一用户问题协议；用户答案必须通过 Store 的 revision CAS 提交。`slash_command_run` 只能解析 Capability Registry 中已经注册的 Command，例如核心内置 `/compact`；未来的 Plugin Command 也必须先由 Plugin Runtime 注册。普通模型文本不能直接执行 slash command。`subagent_wait` 只等待同 Task 的 Subagent，目标活动 Run 终结或目标向当前 Agent 写入 PendingMessage 时返回，超时和取消不改变目标状态。
 
 ModelAttempt 的 `kind` 为 `agent` 或 `compaction`。每次 Agent 或 Compaction Provider 请求必须创建新 ModelAttempt。`kind=agent` Attempt 属于 Step。`kind=compaction` Attempt 属于一次 Compaction operation。Auto Review 是 Policy 判定，不是 ModelAttempt。Provider retry、fallback 和 Reactive Compaction retry 不得覆盖旧 Attempt。每个 AgentSession 同时最多有一个非终态 Run。一个 Step 可以有多个并行 Call。
 

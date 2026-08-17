@@ -1,5 +1,4 @@
 import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
-import { readdirSync, readFileSync, type Dirent } from 'node:fs'
 import { dirname, relative, resolve, sep } from 'node:path'
 import { Type } from '@sinclair/typebox'
 import type {
@@ -143,7 +142,6 @@ export function registerCoreCapabilities(
     new CompactCommandAdapter(dependencies.compactContext),
     createCapabilityAdapterManifest(compactCommandDefinition)
   )
-  registerWorkspaceSlashCommands(registry, dependencies.workspaceRoot)
 }
 
 const capabilitySearchDefinition: CapabilityDefinition = {
@@ -401,7 +399,7 @@ const slashCommandListDefinition: CapabilityDefinition = {
   version: '1.0.0',
   name: 'Slash Command List',
   kind: 'tool',
-  shortDescription: 'List the available user slash commands and their input schemas.',
+  shortDescription: 'List registered slash commands and their input schemas.',
   searchHints: ['slash', 'command', 'list', 'discover'],
   loadMode: 'eager',
   modelSurfaces: ['callable_schema'],
@@ -419,7 +417,7 @@ const slashCommandRunDefinition: CapabilityDefinition = {
   version: '1.0.0',
   name: 'Slash Command Run',
   kind: 'tool',
-  shortDescription: 'Invoke a user slash command such as /compact.',
+  shortDescription: 'Invoke a registered slash command such as /compact.',
   searchHints: ['slash', 'command', 'run', 'invoke'],
   loadMode: 'eager',
   modelSurfaces: ['callable_schema'],
@@ -818,14 +816,6 @@ class CompactCommandAdapter implements CapabilityAdapter {
   }
 }
 
-class WorkspaceSlashCommandAdapter implements CapabilityAdapter {
-  constructor(private readonly filePath: string) {}
-
-  async execute(): Promise<AdapterOutput> {
-    return { text: await readFile(this.filePath, 'utf8'), structured: { command_file: true } }
-  }
-}
-
 class SubagentCreateAdapter implements CapabilityAdapter {
   constructor(
     private readonly store: LensStore,
@@ -890,48 +880,6 @@ class SubagentWaitAdapter implements CapabilityAdapter {
         signal
       )
     }
-  }
-}
-
-function registerWorkspaceSlashCommands(registry: CapabilityRegistry, workspaceRoot: string): void {
-  const commandRoot = resolve(workspaceRoot, '.lens', 'commands')
-  let entries: readonly Dirent[]
-  try {
-    entries = readdirSync(commandRoot, { withFileTypes: true })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-    throw error
-  }
-  const registered = new Set(registry.catalog('command').map((entry) => entry.capability_id))
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue
-    const id = entry.name.slice(0, -3)
-    if (!/^[A-Za-z0-9._:-]{1,128}$/u.test(id)) continue
-    if (registered.has(id)) {
-      throw lensError('CAPABILITY_CONFLICT', `Duplicate Capability ID: ${id}`, 503)
-    }
-    const filePath = resolve(commandRoot, entry.name)
-    const firstLine = readFileSync(filePath, 'utf8').split(/\r?\n/u).find((line) => line.trim().length > 0)
-    const description = firstLine?.replace(/^#+\s*/u, '').trim() || `User slash command /${id}.`
-    const definition: CapabilityDefinition = {
-      id,
-      version: '1.0.0',
-      name: `/${id}`,
-      kind: 'command',
-      shortDescription: description,
-      searchHints: ['slash', 'command', id],
-      loadMode: 'deferred',
-      modelSurfaces: ['prompt_instruction'],
-      promptText: `The user command /${id} is available through slash_command_run.`,
-      adapterId: `core.user-command-${id}`,
-      staticEffectScope: 'full',
-      concurrencyAnalyzerId: 'core.agent-capabilities',
-      defaultAssignment: 'all_new_agents',
-      timeoutMs: 120000,
-      outputLimitBytes: 1048576
-    }
-    registry.register(definition, new WorkspaceSlashCommandAdapter(filePath), createCapabilityAdapterManifest(definition))
-    registered.add(id)
   }
 }
 
