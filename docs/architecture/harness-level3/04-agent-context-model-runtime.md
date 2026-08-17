@@ -284,7 +284,7 @@ Runtime 先为目标 Model Reference 选择 Model Harness Profile，再从 Full 
 5. 本地处理完成后再次计算 token estimate。仍超过阈值时，结束本次本地路径并转入 LLM Compaction。
 6. estimate 通过后，调用已启用的 Context Processing Strategy，输出完整 Provider-neutral Segment、Full Context source map 和 Work Context digest。
 
-本地转换使用 `TokenizerPort`、版本化 estimator、结构规则和已读取的持久化数据。它们不得调用模型、网络、Worker 或其他外部服务。相同 Full Context source、Work Context source、RequestContextFrame、估算器和配置必须产生相同结果。Tokenizer 不可用时，estimate 可以是 `estimated|unknown`，但 Plan 必须标记 `budgetVerified=false`，不得把 byte 或字符数记为可靠 token。
+本地转换使用 `TokenizerPort`、版本化 estimator、结构规则和已读取的持久化数据。它们不得调用模型、网络、Worker 或其他外部服务。相同 Full Context source、Work Context source、RequestContextFrame、估算器和配置必须产生相同结果。Universal TEL 同时提供 `expectedValue` 和 `safeValue`；`value` 等于用于预算的 `safeValue`。Universal TEL 不是 Provider exact tokenizer，estimate 必须为 `estimated`，Plan 必须标记 `budgetVerified=false`，不得把 TEL、byte 或字符数记为可靠 token。
 
 Work Context 默认从最近 Compaction 到最新 Full Context item 的范围派生；Full Context 更早历史不被删除。边界不得拆分 TurnGroup。`microcompact` 和 Context Collapse 只处理符合规则的较旧完整 Tool turn；Tool Result Budget 和 `snip` 可以处理 Work Context 中的单个过大内容。所有本地转换直接替换 Work Context，不递增 Full Context `context_revision`。
 
@@ -301,7 +301,7 @@ Work Context 默认从最近 Compaction 到最新 Full Context item 的范围派
 
 每个 Work Context 投影单元的 Projection Decision 可以写入 `projection_decisions`。Builder 为同一 anchor 和 stage 内的每个单元生成稳定 `decision_key`，因此一个 Message 中多个可裁剪 part 不会互相覆盖。Decision 必须同时绑定 Full Context source digest、Work Context source digest、RequestContextFrame digest、Override digest、estimator ID/version、阶段版本和配置摘要；`anchor_context_item_id` 只用于归属，不能代替依赖校验。不匹配时重新计算。Runtime 可以在进程内保留有界 Work Context Projection 缓存，以同一组 source/config/settings 复用已经生成的本地投影；如果新 Full Context 能验证为旧 Work source 的追加，则只扩展活动 Work Context，不能把 Full Context 原文重新作为投影输入。进程重启或缓存淘汰后从 Full Context 重建。HTTP Preview 不得填充或修改该活动缓存。用户重置时删除所选 Decision 并清除进程内投影缓存；它不删除 Full Context item，也不移动 Compaction boundary。写入和重置只递增独立 Projection collection revision。它们不得递增 Context revision 或 `state_revision`。
 
-某一层失败时，Context Builder 使用该层之前的 Work Context 继续，并记录 `runtime.notice/context_projection_degraded` 诊断。该诊断不是 `LensError`，不得终止 Context Build 或阻止 Provider 请求。Builder 不得输出失败层的部分结果。Provider 或模型没有可靠 tokenizer 时，Runtime 不得把估算值标记为已验证硬上限；如果最终无法证明输入可发送，必须返回 `MODEL_CONTEXT_LIMIT` 或进入 Reactive Compaction。
+某一层失败时，Context Builder 使用该层之前的 Work Context 继续，并记录 `runtime.notice/context_projection_degraded` 诊断。该诊断不是 `LensError`，不得终止 Context Build 或阻止 Provider 请求。Builder 不得输出失败层的部分结果。Provider 或模型没有可靠 exact tokenizer 时，Runtime 不得把 Universal TEL 估算值标记为已验证硬上限；如果最终无法证明输入可发送，必须返回 `MODEL_CONTEXT_LIMIT` 或进入 Reactive Compaction。
 
 Context Processing Strategy 输入必须是只读、已物化的 Full Context Source View、Work Context Snapshot、RequestContextFrame、Budget Plan、目标 Model Reference/Profile Context Policy、Tokenizer/Estimator 状态、Strategy 配置、Projection Decision 和对象 ID/version/digest。Strategy 不得读取 SQLite、文件、Object Store 或其他 Port，也不得调用模型、网络、Worker 或外部服务。
 
@@ -322,6 +322,8 @@ export interface TokenizerAvailability {
 
 export interface TokenEstimate {
   readonly value: number | null
+  readonly expectedValue: number | null
+  readonly safeValue: number | null
   readonly confidence: 'verified' | 'estimated' | 'unknown'
   readonly estimatorId: string
   readonly estimatorVersion: string
@@ -539,7 +541,7 @@ Store 创建同一 Task 中的新 Agent 和 Session。新 Agent 复制源 Agent 
 8. Store 在 Compaction 之后复制 Preserved Segment。
 9. Store 递增 Full Context `context_revision`，并使旧 Work Context Snapshot 失效。
 
-Context Engine 按完整 TurnGroup 从末尾向前选择 Preserved Segment。Tokenizer 可用时，它使用 `preservedSegmentTokens` 软预算。Tokenizer 不可用时，它稳定序列化每个候选 TurnGroup，并使用 UTF-8 `preservedSegmentBytes` 软预算。byte 计数不得记录为 token 计数。一个完整 TurnGroup 可以超过软预算。边界不得拆开 TurnGroup。
+Context Engine 按完整 TurnGroup 从末尾向前选择 Preserved Segment。Universal TEL 的 `safe` 值用于 `preservedSegmentTokens` 软预算；`preservedSegmentBytes` 只作为明确的 UTF-8 byte 边界规则保留。byte 或 TEL 计数不得记录为 Provider exact token usage。一个完整 TurnGroup 可以超过软预算。边界不得拆开 TurnGroup。
 
 Preserved Segment 已覆盖全部默认 Work Context 历史时，Context Engine 不调用 Compactor，也不创建空 Compaction。手动和 Automatic Compaction 返回无变化成功并保留当前 Work Context。Compact Fork 只复制 Preserved Segment。最终 RequestContextFrame 已知超过模型限制时，Context Build 返回 `MODEL_CONTEXT_LIMIT`。
 
@@ -587,6 +589,7 @@ export type ModelStreamPayload =
   | { readonly kind: 'tool_start'; readonly providerCallId: string; readonly toolOrdinal: number }
   | { readonly kind: 'tool_delta'; readonly providerCallId: string; readonly toolOrdinal: number; readonly bytes: string }
   | { readonly kind: 'tool_end'; readonly providerCallId: string; readonly toolOrdinal: number }
+  | { readonly kind: 'tool_call'; readonly providerCallId: string; readonly toolOrdinal: number; readonly toolName: string; readonly input: unknown }
   | { readonly kind: 'stream_end'; readonly usage?: ProviderUsage }
   | { readonly kind: 'stream_error'; readonly error: LensError }
 
@@ -623,7 +626,7 @@ Fallback 按适用 Frozen Sampling Round 或 Frozen Compaction Operation Source 
 
 普通文本只产生 `stream.delta`。它不得触发 Capability。
 
-Model Gateway 在 `tool_end` 后把完整 block 和 Attempt Schema Manifest 交给 Call Coordinator。Call Coordinator 不等待 `stream_end`，也不读取此后变化的 Loaded Capabilities。
+Model Gateway 在 `tool_end` 后通过紧随其后的 `tool_call` 交付完整 block 和 Attempt Schema Manifest。Provider 没有单独发送 input-end 时，Adapter 必须在完整 `tool_call` 前生成等价的 `tool_end`。Call Coordinator 只有在两个事件都已到达后才创建 Call，不等待 `stream_end`，也不读取此后变化的 Loaded Capabilities。
 
 ### 13.1 Compaction
 

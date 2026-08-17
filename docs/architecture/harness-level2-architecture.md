@@ -25,7 +25,7 @@ Lens 是在单台设备上为一个用户运行的可编辑 Agent 执行系统�
 - 一个 Lens 实例只服务一个用户。
 - 客户端可以通过 loopback 或 LAN 访问实例。
 - loopback 和 LAN 都可以使用 HTTP 或 HTTPS。是否启用 TLS 由用户配置。
-- 发布目标是 Windows 11 x64 和 Linux x64。
+- v1 声明支持 Windows、Linux 和 macOS。当前验收架构是 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
 - Node.js 是优先运行时。Bun 必须运行同一份业务代码。
 - Task、Agent、Context 编辑、Compaction、Capability、并行 Call 和恢复属于核心架构。
 - 多用户隔离、多机调度、分布式事务和执行中 Call 的自动重试不属于当前架构。
@@ -233,7 +233,7 @@ Policy、模型参数、限额和 Capability 分配规则可以热加载。监�
 
 ### 5.2 Provider、模型和 Tokenizer
 
-核心 Model Gateway 使用 AI SDK Provider 包。v1 适配器包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。配置结构使用 Lens 自己的 Schema。
+Model Gateway 的 Provider Adapter 使用 AI SDK Provider 包。v1 适配器包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`；Kernel 不导入 AI SDK，只依赖 SDK 无关的 Model Gateway Port。配置结构使用 Lens 自己的 Schema。
 
 模型引用使用 `provider/model`。第一个 `/` 分隔 Provider ID 和 Provider 内模型 ID。Provider ID 不得包含 `/`。模型 ID 可以包含后续 `/`。Provider 配置的 `models` map 使用 Provider 内部模型 ID 作为 key；核心根据完整引用的 Provider ID 和剩余模型 ID 定位该配置。不同 Provider 可以声明相同模型名称，Runtime 不得只按模型名称解析。除该 Provider-local map key 外，Role 配置、Store、HTTP、RuntimeEvent、结构化日志、指标和诊断必须使用完整 Model Reference。它们不得使用裸模型名，也不得使用独立 `provider_id + model` 作为公共模型标识。Provider Adapter 再把已解析的 Provider 模型 ID 映射为 wire model ID。
 
@@ -256,7 +256,7 @@ Model–Harness ABI 必须覆盖 reasoning/thinking 保存与回填、Tool Call/
 
 四个 Runtime Role 必须使用同一种完整 Schema。Agent 和 Subagent 的 `policyPreset` 必须引用现有预设。Agent、Subagent 和 Compactor 在 v1 必须使用 `contextStrategy=default`。Config Runtime 必须拒绝未知 Context Strategy、Role 模型不支持的 reasoning effort、未知 Policy 预设和不合法的 Capability 选择，并保留最后一次有效配置。Compactor 和 Auto Review 必须把不适用的 Policy、Capability 或 Context 字段设为 `null` 或空数组。Kernel 不得从这些字段授予权限。Compactor 必须通过普通 Model Gateway 和 Provider Adapter 发起 `provider/model` 请求。Auto Review 由 Policy Runtime 调用配置的 Provider Adapter。它只接收固定 Policy 输入，只接受结构化 `approve|escalate`，不得取得 Capability Schema，也不得从输出创建 Call。
 
-Harness 保留 `TokenizerPort` 和外部程序配置结构。当前架构不启动外部 tokenizer。每次请求前仍必须计算带可信度标记的 token estimate；没有可靠 tokenizer 时，estimate 必须标记为 `estimated|unknown`，本地预算和硬上限标记为未验证。系统不得用字符数伪装精确 token 数。Automatic Compaction 由本次 preflight estimate 触发，Provider usage 只用于 postflight 诊断和校准。Provider 拒绝过长输入时，系统仍可以进入 Reactive Compaction。
+Harness 使用永久本地 Universal TEL `TokenizerPort`。它是零依赖、Unicode-aware、按 run 分类的模型无关近似估算器，同时提供 `expected` 和 `safe`；`expected` 只用于 UI/诊断，`safe` 用于 context budget、chunking、truncation 和 Compaction。每次请求前仍必须计算带可信度标记的 token estimate；Universal TEL 不是 Provider exact tokenizer，estimate 必须标记为 `estimated`，本地预算必须保持 `budget_verified=false`。不得把字符数、byte 数或 TEL 估算声称为 billing accuracy。Automatic Compaction 由本次 preflight estimate 触发，Provider usage 只用于 postflight 诊断和校准。Provider 拒绝过长输入时，系统仍可以进入 Reactive Compaction。
 
 ### 5.3 v1 扩展边界
 
@@ -470,7 +470,7 @@ Work Context Snapshot 至少绑定 Full Context revision/high water、最近 Com
 6. 本地转换完成后重新计算 token estimate。估算值不超过阈值时，使用该 Work Context 继续编译 Processed Context；仍超过阈值时，转入完整 LLM Compaction。
 7. 完整 Compaction 成功提交后，重新读取新的 Full Context，创建新的 Work Context Snapshot，并从第 3 步重新执行 preflight。单次逻辑请求不得在同一 Compaction operation 上无限循环。
 
-Context Budget Plan 必须描述目标 Profile、上下文窗口、期望输出预留、安全余量、RequestContextFrame、Work Context、token estimate、估算可信度、输入阈值、本地转换结果和最终决定。它至少使用 `reuse|local_project|compact|reject` 诊断。Tokenizer 不可用时，估算器可以返回 `estimated` 或 `unknown`，但必须标记 `budget_verified=false`，不得把 byte 或字符数伪装成精确 token 数。`compact` 只表示本地 Work Context 转换后仍超阈值，不代表已经修改 Full Context。
+Context Budget Plan 必须描述目标 Profile、上下文窗口、期望输出预留、安全余量、RequestContextFrame、Work Context、token estimate、估算可信度、输入阈值、本地转换结果和最终决定。它至少使用 `reuse|local_project|compact|reject` 诊断。Universal TEL 的 `safe` 值用于阈值和本地转换，`expected` 值保留在诊断中；两者都不是 Provider exact usage，必须标记 `estimated` 和 `budget_verified=false`。`compact` 只表示本地 Work Context 转换后仍超阈值，不代表已经修改 Full Context。
 
 本地 Work Context 转换只在 preflight estimate 超过输入阈值后运行。它们直接替换当前 Work Context Snapshot，而不是创建只供一次请求使用的临时副本。每个替换片段必须保留 Full Context 来源对象 ID、替换原因、省略范围和可用的 Artifact 引用；这些转换不得修改或新建 Message、Result、Artifact、ContextItem 或 Call。
 
@@ -498,7 +498,7 @@ Strategy 失败时，Kernel 只能降级到 Strategy 之前的完整 Work Contex
 
 ### 8.4 完整 Compaction
 
-完整 Compaction 只总结 Full Context 中 Preserved Segment 之前的前缀。Compactor 可以读取当前 Work Context 的本地视图作为输入准备，但 Compaction source 必须同时绑定 Full Context revision/high water、完整来源摘要、当前 Work Context digest、Override 摘要和 Preserved Segment 选择。System、Capability Catalog、Capability Definition 和模型配置不作为可被摘要替换的历史事实；新的 `system` 和 `tool_list` 仍由新的 RequestContextFrame 生成。Preserved Segment 从 Full Context 末尾选择。Tokenizer 可用时使用 `preservedSegmentTokens` 软预算；不可用时使用 UTF-8 `preservedSegmentBytes` 软预算。字节预算是边界规则，不代表 token 估算。选择边界不得拆开 TurnGroup。单个完整 TurnGroup 可以超过该软预算。
+完整 Compaction 只总结 Full Context 中 Preserved Segment 之前的前缀。Compactor 可以读取当前 Work Context 的本地视图作为输入准备，但 Compaction source 必须同时绑定 Full Context revision/high water、完整来源摘要、当前 Work Context digest、Override 摘要和 Preserved Segment 选择。System、Capability Catalog、Capability Definition 和模型配置不作为可被摘要替换的历史事实；新的 `system` 和 `tool_list` 仍由新的 RequestContextFrame 生成。Preserved Segment 从 Full Context 末尾选择。Universal TEL 的 `safe` 值用于 `preservedSegmentTokens` 软预算；`preservedSegmentBytes` 只作为明确的 byte 边界规则保留，任何 byte 或 TEL 数值都不代表 Provider exact usage。选择边界不得拆开 TurnGroup。单个完整 TurnGroup 可以超过该软预算。
 
 Preserved Segment 已覆盖全部默认 Work Context 历史时，系统不得创建空 Compaction。手动和 Automatic Compaction 是无变化成功，并保留当前 Work Context。Compact Fork 只复制 Preserved Segment。最终 RequestContextFrame 仍超过模型限制时，Context Build 返回 `MODEL_CONTEXT_LIMIT`。
 
@@ -625,7 +625,7 @@ Authorization、临时凭据、request/trace ID、deadline、连接头和 AbortS
 
 Model Gateway 只能从 Provider 的结构化 Tool、Function 或等价内容块创建 Call。普通文本、Markdown 代码块或看似 JSON 的文本不得触发执行。
 
-Provider Adapter 必须按 LLM 返回的 Tool choice 逻辑顺序分配 `tool_ordinal`。同一 Tool block 的 start、delta 和 end 使用同一个 ordinal。Provider 并行交错输出多个 Tool block 时，Adapter 可以缓冲较晚完成的 block，但必须按 `tool_ordinal` 顺序向 Call Coordinator 提交完整 block。`call_ordinal` 等于该稳定 `tool_ordinal`，不得按 `tool_end` 到达时间重新编号。外部 Provider Call ID 必须非空、UTF-8 不超过 4096 byte，且不含 ASCII control。Adapter 必须在创建统一流事件前验证；无效值使当前流进入 `MODEL_TOOL_BLOCK_INVALID` 最终失败路径，不得写入 Tool ordinal 账本、Call、Message 或 SSE。
+Provider Adapter 必须按 LLM 返回的 Tool choice 逻辑顺序分配 `tool_ordinal`。同一 Tool block 的 start、delta 和 end 使用同一个 ordinal；完整结构化输入通过紧随 `tool_end` 的 `tool_call` 事件交付。Provider 并行交错输出多个 Tool block 时，Adapter 可以缓冲较晚完成的 block，但必须按 `tool_ordinal` 顺序向 Call Coordinator 提交完整 block。`call_ordinal` 等于该稳定 `tool_ordinal`，不得按 `tool_end` 到达时间重新编号。外部 Provider Call ID 必须非空、UTF-8 不超过 4096 byte，且不含 ASCII control。Adapter 必须在创建统一流事件前验证；无效值使当前流进入 `MODEL_TOOL_BLOCK_INVALID` 最终失败路径，不得写入 Tool ordinal 账本、Call、Message 或 SSE。
 
 正常 Call 可以创建的条件：
 
@@ -864,5 +864,5 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | A9 Result | 覆盖单一规范化 Result、普通失败不终结 Run、全部 Call 终态后的整批 Yield、截断、Artifact、跨 Agent Result 引用和终态后输出丢弃 |
 | A10 Recovery | 覆盖 ModelAttempt、Worker 和 Server 中断、迟到事件、失败副作用账本、`outcome_unknown`、无自动重试和新对象重试 |
 | A11 Events | 覆盖 `state_revision`、`metadata_revision`、每订阅 sequence、双订阅单播隔离、先订阅后 Snapshot、缓冲事件、`subscription.ready`、心跳发现遗漏、epoch 变化、RuntimeEvent 可丢失、集合级历史分页和暂定事件合同 |
-| A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Tokenizer 占位、MCP `mcpServers` 的 restart-only 配置与脱敏、重启字段和 UI/Agent 并发修改提示 |
+| A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Universal TEL 配置、MCP `mcpServers` 的 restart-only 配置与脱敏、重启字段和 UI/Agent 并发修改提示 |
 | A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-22、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、HTTP Subagent replay、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail，以及 Runtime 诊断敏感字段边界 |

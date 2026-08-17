@@ -118,7 +118,7 @@ export function coreRuntimeAdapterManifests(config: Readonly<HarnessConfig>): re
       configSchemaDigest: digestJson({ version: 'result-normalizer-config-v1', inline_limit_bytes: 65536 })
     }),
     manifest({
-      id: 'core.tokenizer.unavailable',
+      id: 'core.tokenizer.universal-tel',
       portVersions: { tokenizer: PORT_CONTRACT_VERSIONS.tokenizer },
       effectScopes: ['read_only'],
       configSchemaDigest: digestJson(properties.tokenizer)

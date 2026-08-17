@@ -56,7 +56,7 @@
       "providerRouting": { "retryMaxAttempts": 2, "fallback": [] }
     }
   },
-  "tokenizer": { "mode": "unavailable" },
+  "tokenizer": { "mode": "universal_tel", "version": 1 },
   "policyPresets": {
     "Read": { "capabilities": {
       "capability_search": "read_only",

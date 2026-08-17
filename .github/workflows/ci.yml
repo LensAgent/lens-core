@@ -26,8 +26,20 @@ jobs:
         include:
           - os: ubuntu-latest
             label: Linux x64
+            node_platform: linux
+            node_arch: x64
           - os: windows-latest
             label: Windows hosted x64
+            node_platform: win32
+            node_arch: x64
+          - os: macos-13
+            label: macOS darwin-x64
+            node_platform: darwin
+            node_arch: x64
+          - os: macos-14
+            label: macOS darwin-arm64
+            node_platform: darwin
+            node_arch: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
 
@@ -43,6 +55,19 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+
+      - name: Verify runner target
+        env:
+          EXPECTED_NODE_PLATFORM: ${{ matrix.node_platform }}
+          EXPECTED_NODE_ARCH: ${{ matrix.node_arch }}
+        run: >-
+          node -e "if (process.platform !== process.env.EXPECTED_NODE_PLATFORM || process.arch !== process.env.EXPECTED_NODE_ARCH) {
+          console.error('Unexpected runner: ' + process.platform + '/' + process.arch);
+          process.exit(1);
+          }"
+
+      - name: Secret scan
+        run: pnpm run secret-scan
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

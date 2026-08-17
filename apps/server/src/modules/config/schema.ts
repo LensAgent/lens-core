@@ -77,6 +77,15 @@ const CompactionSchema = Type.Object({
   summaryMaxTokens: Type.Optional(PositiveInt)
 }, { additionalProperties: false })
 
+const UniversalTokenizerSchema = Type.Object({
+  mode: Type.Literal('universal_tel'),
+  version: Type.Literal(1)
+}, { additionalProperties: false })
+
+const LegacyTokenizerSchema = Type.Object({
+  mode: Type.Literal('unavailable')
+}, { additionalProperties: false })
+
 const ProviderModelSchema = Type.Object(
   {
     contextWindowTokens: Type.Optional(PositiveInt),
@@ -180,11 +189,7 @@ export const HarnessConfigSchema = Type.Object(
       },
       { additionalProperties: false }
     ),
-    tokenizer: Type.Object({ mode: Type.Literal('unavailable') }, { additionalProperties: false }),
-    tokenEstimator: Type.Optional(Type.Object({
-      mode: Type.Literal('core_estimate'),
-      version: PositiveInt
-    }, { additionalProperties: false })),
+    tokenizer: Type.Union([UniversalTokenizerSchema, LegacyTokenizerSchema]),
     policyPresets: Type.Record(
       PolicyPresetNameSchema,
       Type.Object(

@@ -6,18 +6,32 @@ export type ProjectionStage =
   | 'microcompact'
   | 'context_collapse'
 
+export type TokenizerMode = 'expected' | 'safe'
+
+export interface TokenizerEstimate {
+  readonly expected: number
+  readonly safe: number
+  readonly characters: number
+  readonly expectedTokensPerChar: number
+  readonly safeTokensPerChar: number
+}
+
 export interface TokenizerPort {
   readonly id: string
+  readonly version: string
   readonly available: boolean
   readonly reliable?: boolean
-  countTokens(text: string): number | null
-  slice(text: string, maxTokens: number): { readonly text: string; readonly tokenCount: number } | null
-  sliceTail(text: string, maxTokens: number): { readonly text: string; readonly tokenCount: number } | null
+  estimateTokens(text: string): TokenizerEstimate | null
+  countTokens(text: string, mode?: TokenizerMode): number | null
+  slice(text: string, maxTokens: number, mode?: TokenizerMode): { readonly text: string; readonly tokenCount: number } | null
+  sliceTail(text: string, maxTokens: number, mode?: TokenizerMode): { readonly text: string; readonly tokenCount: number } | null
 }
 
 export const unavailableTokenizer: TokenizerPort = Object.freeze({
   id: 'v1-unavailable',
+  version: '0',
   available: false,
+  estimateTokens: () => null,
   countTokens: () => null,
   slice: () => null,
   sliceTail: () => null
@@ -105,6 +119,8 @@ export interface ContextBudgetPlan {
   readonly diagnostic: string
 }
 
+type EstimateConfidence = 'verified' | 'estimated' | 'unknown'
+
 interface LayerResult {
   readonly units: readonly ProjectedUnit[]
   readonly decisions: readonly ProjectionDecision[]
@@ -116,6 +132,7 @@ export function buildContextBudgetPlan(input: {
   readonly outputReserveTokens: number
   readonly safetyMarginTokens: number
   readonly effectiveContextTokens: number | null
+  readonly estimateConfidence: EstimateConfidence
   readonly stageCounts: Readonly<Record<ProjectionStage, number>>
 }): ContextBudgetPlan {
   const contextWindow = input.contextWindowTokens
@@ -129,13 +146,18 @@ export function buildContextBudgetPlan(input: {
       available_input_tokens: null,
       effective_context_tokens: null,
       stage_summary: input.stageCounts,
-      diagnostic: 'tokenizer_unavailable'
+      diagnostic: contextWindow === null
+        ? 'context_window_unavailable'
+        : input.estimateConfidence === 'unknown'
+          ? 'token_estimate_unavailable'
+          : 'token_estimate_not_available'
     }
   }
   const available = Math.max(0, contextWindow - input.outputReserveTokens - input.safetyMarginTokens)
   const decision = input.effectiveContextTokens <= available ? 'proceed' : 'compact'
+  const budgetVerified = input.estimateConfidence === 'verified'
   return {
-    budget_verified: true,
+    budget_verified: budgetVerified,
     decision,
     context_window_tokens: contextWindow,
     output_reserve_tokens: input.outputReserveTokens,
@@ -143,7 +165,9 @@ export function buildContextBudgetPlan(input: {
     available_input_tokens: available,
     effective_context_tokens: input.effectiveContextTokens,
     stage_summary: input.stageCounts,
-    diagnostic: decision === 'proceed' ? 'within_budget' : 'requires_compaction'
+    diagnostic: decision === 'proceed'
+      ? budgetVerified ? 'within_budget' : 'within_budget_estimated'
+      : 'requires_compaction'
   }
 }
 
@@ -232,7 +256,7 @@ function applyToolResultBudget(
   const decisions: ProjectionDecision[] = []
   const projected = units.map((entry) => {
     if (entry.unit.kind !== 'result') return entry
-    const tokens = input.tokenizer.countTokens(entry.text)
+    const tokens = input.tokenizer.countTokens(entry.text, 'safe')
     if (tokens === null || tokens <= input.limits.toolResultMaxTokens) return entry
     const projectedText = projectHeadTail(
       entry.text,
@@ -283,7 +307,7 @@ function applySnip(
   const decisions: ProjectionDecision[] = []
   const projected = units.map((entry) => {
     if (entry.unit.kind !== 'message') return entry
-    const tokens = input.tokenizer.countTokens(entry.text)
+    const tokens = input.tokenizer.countTokens(entry.text, 'safe')
     if (tokens === null || tokens <= input.limits.snipTriggerTokens) return entry
     const projectedText = projectHeadTail(
       entry.text,
@@ -362,7 +386,8 @@ function applyMicrocompact(
       continue
     }
     const groupTokens = input.tokenizer.countTokens(
-      group.map((item) => item.text).join('\n')
+      group.map((item) => item.text).join('\n'),
+      'safe'
     )
     if (groupTokens === null || groupTokens <= input.limits.microcompactTriggerTokens) {
       projected.push(...group)
@@ -459,7 +484,7 @@ function applyContextCollapse(
       item.unit.kind === 'message' && item.unit.role === 'assistant' && item.unit.callId === null
     )
     const text = fragment.map((item) => item.text).join('\n')
-    const tokens = input.tokenizer.countTokens(text)
+    const tokens = input.tokenizer.countTokens(text, 'safe')
     if (eligible && tokens !== null && tokens > input.limits.contextCollapseTriggerTokens) {
       const sourceIds = fragment.flatMap((item) => item.unit.sourceItemIds)
       const headTail = projectHeadTail(
@@ -522,13 +547,13 @@ function projectHeadTail(
   tokenizer: TokenizerPort,
   prefix: string
 ): string | null {
-  const prefixTokens = tokenizer.countTokens(prefix)
+  const prefixTokens = tokenizer.countTokens(prefix, 'safe')
   if (prefixTokens === null) return null
   const remaining = Math.max(1, budget - prefixTokens)
   const headBudget = Math.ceil(remaining / 2)
   const tailBudget = Math.floor(remaining / 2)
-  const head = tokenizer.slice(text, headBudget)
-  const tail = tokenizer.sliceTail(text, tailBudget)
+  const head = tokenizer.slice(text, headBudget, 'safe')
+  const tail = tokenizer.sliceTail(text, tailBudget, 'safe')
   if (head === null || tail === null || head.text.length + tail.text.length >= text.length) return null
   return `${prefix}\n${head.text}\n...[omitted]...\n${tail.text}`
 }
@@ -548,7 +573,7 @@ function selectRecentGroups(
     const groupId = ordered[index]
     if (groupId === undefined) continue
     const group = units.filter((entry) => entry.unit.turnGroupId === groupId)
-    const groupTokens = tokenizer.countTokens(group.map((item) => item.text).join('\n'))
+    const groupTokens = tokenizer.countTokens(group.map((item) => item.text).join('\n'), 'safe')
     if (groupTokens === null) continue
     if (tokens > 0 && tokens + groupTokens > preservedSegmentTokens) break
     recent.add(groupId)
@@ -566,7 +591,7 @@ function olderPrefixTokens(
     .filter((entry) => !recent.has(entry.unit.turnGroupId))
     .map((entry) => entry.text)
     .join('\n')
-  return older.length === 0 ? 0 : tokenizer.countTokens(older)
+  return older.length === 0 ? 0 : tokenizer.countTokens(older, 'safe')
 }
 
 function makeDecision(

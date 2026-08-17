@@ -347,6 +347,8 @@ export interface RunSummary extends Revisioned {
 
 export interface TokenEstimateDocument {
   readonly value: number | null
+  readonly expected_value: number | null
+  readonly safe_value: number | null
   readonly confidence: 'verified' | 'estimated' | 'unknown'
   readonly estimator_id: string
   readonly estimator_version: string

@@ -1,5 +1,6 @@
 import type { CapabilityDefinition } from '../../../../../packages/contracts/src/index.js'
 import { canonicalJson, digestJson } from '../../shared/codec.js'
+import type { ModelToolDefinition } from '../../../../../packages/contracts/src/index.js'
 import type { AgentIr } from '../agent/ir.js'
 import {
   freezeProviderRequest,
@@ -14,7 +15,7 @@ export const MODEL_COMPILER_VERSION = 1
 export interface CompiledAgentModelRequest {
   readonly frozen: FrozenProviderRequest
   readonly prompt: string
-  readonly tools: readonly { readonly [key: string]: ProviderRequestValue }[]
+  readonly tools: readonly ModelToolDefinition[]
   readonly instructionText: string | null
   readonly schemaManifestDigest: string
   readonly toolOrderDigest: string
@@ -89,7 +90,7 @@ export function buildCapabilityInstructionText(definitions: readonly CapabilityD
 
 export function buildToolDescriptors(
   definitions: readonly CapabilityDefinition[]
-): readonly { readonly [key: string]: ProviderRequestValue }[] {
+): readonly ModelToolDefinition[] {
   return definitions.flatMap((definition) => {
     if (!definition.modelSurfaces.includes('callable_schema') || definition.inputSchema === undefined) return []
     return [{
