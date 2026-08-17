@@ -50,7 +50,7 @@ Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 
 
 ### 1.1 核心交互 Capability
 
-当前 v1 核心装配必须注册以下 Capability。`kind=command` 的用户命令通过 `slash_command_run` 间接调用，不作为 Provider Callable Tool 直接执行。
+当前 v1 核心装配必须注册以下 Capability。Capability Registry 中的 `kind=command` 只能通过 `slash_command_run` 间接调用，不作为 Provider Callable Tool 直接执行。
 
 | ID | kind | model surface | load mode | 静态 Effect Scope | 默认 Assignment |
 |---|---|---|---|---|---|
@@ -67,7 +67,7 @@ Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 
 | `slash_command_run` | `tool` | `callable_schema` | `eager` | `full` | `all_new_agents` |
 | `subagent_wait` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
 
-内置 `/compact` 和工作区 `.lens/commands/*.md` 文件注册为 `kind=command`。它们使用 `prompt_instruction` surface，由 `slash_command_run` 解析 `/` 前缀、校验参数并调用已注册 Adapter。命令文件只允许工作区相对的单层文件名；未注册命令返回 `SLASH_COMMAND_NOT_FOUND`。
+核心内置 `/compact` 和未来由 Plugin Runtime 注册的 Command 使用 `kind=command`。它们使用 `prompt_instruction` surface，由 `slash_command_run` 解析 `/` 前缀、校验参数并调用已注册 Adapter。Command 只能来自核心程序或 Plugin 注册，不读取工作区文件；未注册命令返回 `SLASH_COMMAND_NOT_FOUND`。
 
 ## 2. Assignment、Catalog、Loaded 与 Attempt Manifest
 

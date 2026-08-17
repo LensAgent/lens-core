@@ -92,7 +92,7 @@
 - 核心 Capability 注册包含 `read_file`、`write_file`、`terminal_command_run`、`edit_file`、`glob`、`grep`、`update_plan`、`update_todo`、`ask_user`、`slash_command_list`、`slash_command_run` 和 `subagent_wait`；旧 ID 不得出现在当前 Registry 或配置中。
 - `update_plan` 与 `update_todo` 写入同一 Agent Plan，首次和后续 revision、Agent revision、Snapshot/detail 和 `entity.changed` 一致。
 - `ask_user`、Policy `ask` 和 Auto Review escalation 都产生 `WAITING_USER + user-question-v1`；错误 revision、错误选项、自由文本限制和 multi-select 限制返回 `USER_INPUT_INVALID`，成功回答只产生一个规范化 Result。
-- `.lens/commands/*.md` 和 `/compact` 通过 `slash_command_list` / `slash_command_run` 暴露；未知命令、越界文件和重复 Registry ID 必须 fail-closed。
+- `/compact` 和未来由 Plugin Runtime 注册的 Command 通过 `slash_command_list` / `slash_command_run` 暴露；未知命令、未注册命令和重复 Registry ID 必须 fail-closed。Command 不得从工作区 Markdown 文件加载。
 - `subagent_wait` 在目标 Run 终态或目标消息进入当前 Agent PendingMessage 后返回，超时/取消不改变目标状态，也不丢失 PendingMessage。
 - Attempt Schema Manifest 按 `kind + capability_id + definition_version` 固定 canonical tool order。Tool Materialization 必须保序，并保存 `schema_manifest_digest` 与 `tool_order_digest`。
 - 纯 `callable_schema`、纯 `prompt_instruction` 和双 surface Definition 都保存完整 Manifest 并映射到正确 Provider 容器；instruction-only Definition 被伪造为 Tool selector 时只能形成 validation error，不能执行 Adapter。
