@@ -4,7 +4,7 @@
 
 本册定义测试层次、关键属性、Node/Bun 兼容、恢复验证和发布条件。
 
-当前仓库使用 `pnpm@11.16.0`，锁文件格式为 `9.0`。实际验证命令以 `package.json` 和 `pnpm-lock.yaml` 为准，包括 `pnpm run typecheck`、`pnpm run lint` 和 `pnpm run build`。文档改动还必须执行术语、链接、围栏和 `git diff --check` 检查。
+当前仓库使用 `pnpm@11.16.0`，锁文件格式为 `9.0`。实际验证命令以 `package.json` 和 `pnpm-lock.yaml` 为准，包括 `pnpm run typecheck`、`pnpm run lint`、`pnpm run build` 和 `pnpm run secret-scan`。文档改动还必须执行术语、链接、围栏和 `git diff --check` 检查。
 
 ## 1. 测试层次
 
@@ -70,7 +70,7 @@
 - Model Reference 可以省略显式 Profile 并回退到内置版本化 `generic` Profile；显式 `harnessProfile` 必须引用存在的配置项。Provider Adapter wire 兼容和模型 Profile 行为兼容必须分别校验；Adapter 可用不能替代行为兼容声明。
 - Profile 热加载只影响之后创建的 target-specific Prepared Model Attempt。已创建 Round 的来源快照和既有 preparation 的 Profile ID/version/digest 保持不变。
 - Secret 可以是直接 Provider 值或环境变量引用；Config Route 只返回 `<redacted>` 或引用，日志不得返回 secret 值。
-- 当前 `TokenizerPort` 为 `unavailable` 时不启动外部程序，也不把 byte 或字符数记录为 token 数。`tokenizer.mode` 使用其他值时返回 `CONFIG_INVALID`。
+- Universal TEL `TokenizerPort` 必须在零依赖、Unicode-aware、O(n) 的约束下返回稳定的 `expected`/`safe` 估算；`expected` 用于 UI/诊断，`safe` 用于预算、裁剪、chunking 和 Compaction。两者都必须标记为 `estimated`，不得声称 exact tokenizer 或 billing accuracy。规范配置为 `tokenizer.mode=universal_tel`、`version=1`；旧的 `mode=unavailable` 只允许作为兼容输入读取。
 - 需要重启的字段返回 `pending_restart`。
 - `mcpServers` 的 endpoint、静态 Header、环境变量 SecretReference、timeout 和 output limit 作为完整 restart-only 集合处理；配置响应只返回脱敏 Header，MCP transport headers 不可被配置覆盖。
 - MCP discovery 使用 `tools/list` 分页、opaque cursor、`ttlMs`/`cacheScope`，有效工具注册为 `kind=mcp`；单 Server/Tool 的网络、协议、重复名称或 Schema 错误只记录诊断，不阻断其他 Server 或 readiness。
@@ -218,7 +218,7 @@ Fork、关系修改和并发创建后必须重新检查这些属性。
 - Manual、Automatic、Reactive 和 Compact Fork Compaction 必须使用有效 `roles.compactor` 配置、Registry 摘要和同一个 Full/Work Context Build 管线。Frozen Compaction Operation Source 保存 Full Context source、Work Context、RequestContextFrame/Projection/Prefix digest。Automatic 失败必须提交 `COMPACTION_FAILED` Run。Reactive 失败必须终结当前 Step 和 Run。
 - 完整 Compaction 只总结 Preserved Segment 之前的前缀。
 - Preserved Segment 从末尾按完整 turn 选择，且允许单个 turn 超过软预算。
-- Tokenizer 可用时，Preserved Segment 使用 token 软预算。Tokenizer 不可用时，它使用稳定 UTF-8 byte 软预算，并且不把 byte 数记为 token。
+- Preserved Segment 使用 Universal TEL 的 `safe` token 软预算；明确的 UTF-8 byte 规则仍不得记录为 token 数。测试必须证明 `expected` 只用于 UI/诊断、`safe` 才用于预算和裁剪。
 - Preserved Segment 覆盖全部有效 Context 时不创建空 Compaction。
 - 没有可压缩前缀时，手动和 Automatic Compaction 无变化成功，Reactive Compaction 保留原 Provider 错误。
 - Compactor 请求不暴露 Capability 或 Tool，Tool 外形输出不能创建 Call。
@@ -365,7 +365,7 @@ yielded_call_ordinals = sorted(original_call_ordinals)
 - Thinking delta。
 - 带旧 `attempt_id` 的迟到、重复和乱序事件。
 
-Call 只能在 Tool end 后创建。普通文本和 Markdown JSON 不得创建 Call。
+Call 只能在 Tool end 后创建；Adapter 交付完整结构化输入时使用 `tool_call`，Runtime 必须等待这两个事件。普通文本和 Markdown JSON 不得创建 Call。
 
 Provider Tool choice ordinal 必须从 1 连续分配，并在 start/delta/end 中保持不变。较晚 block 先完成时必须缓冲。前序 ordinal 成为 `call` 或 `incomplete` 账本项后，后续完整 block 必须立即创建并争取执行，不等待 `stream_end`。`call_ordinal` 必须等于 Tool ordinal。
 
@@ -530,7 +530,7 @@ Revision wire 测试必须覆盖 `0`、JavaScript safe integer 边界以上的�
 
 Health 测试必须证明 `/health/live` 和 `/health/ready` 不要求客户端 Header，也不创建 `TrustedIngress`。health-only listener 绑定后，pair 文件无效、migration 失败、Store 不可用或 Recovery 未完成时，ready 必须返回对应 503；其他路径必须在 Access 前返回同一 readiness 错误。响应不得泄露路径、Secret 或原始异常。初始配置、TLS 或端口绑定失败时进程退出，且不得回退到另一个 listener。
 
-Context Preview 测试必须证明新增 PendingMessage 只改变 `pending_seq_high_water` 时，旧 Preview 也会被判为过期。响应必须同时返回 Context 两项水位、PendingMessage 高水位、配置摘要、Registry 摘要和完整 `budget_plan`。Budget Plan 测试覆盖可靠 token、tokenizer unavailable、未知 Context Window、输出预留、安全余量、最大输入、超限数量和 `budget_verified=false`。未知 token 值必须为 `null`，不得使用 byte 或字符数代替。
+Context Preview 测试必须证明新增 PendingMessage 只改变 `pending_seq_high_water` 时，旧 Preview 也会被判为过期。响应必须同时返回 Context 两项水位、PendingMessage 高水位、配置摘要、Registry 摘要和完整 `budget_plan`。Budget Plan 测试覆盖 Universal TEL 的 expected/safe 双值、legacy `unavailable` 兼容配置、未知 Context Window、输出预留、安全余量、最大输入、超限数量和 `budget_verified=false`。未知 token 值必须为 `null`，不得使用 byte 或字符数代替。
 
 Capability Catalog HTTP 测试必须覆盖 kind 枚举、ASCII 大小写折叠、非 ASCII 精确匹配、token AND 语义、四级 rank、无 locale 排序、live Registry `catalog_digest` cursor 和任一 Entry wire 字段变化后的失效。Registry 必须拒绝重复 `capability_id`。ContextOverride target Route 必须返回合法 selector、原事实读取引用、不透明 `source_digest`、覆盖冲突状态和 Session `context_revision`。客户端回传当前 digest 时创建成功，来源变化或回传旧 digest 时返回 `CONTEXT_OVERRIDE_CONFLICT`。
 
@@ -614,7 +614,7 @@ SSE Integration test 必须覆盖：
 
 ## 14. Node.js 与 Bun
 
-相同共享测试套件必须在 Windows 11 x64 和 Linux x64 上运行。Node.js 是两个平台的必测运行时。声明 Bun 兼容时，Bun 必须在声明支持的两个平台上运行同一套测试：
+相同共享测试套件必须在 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64` 上运行。Node.js 是这些平台的必测运行时。声明 Bun 兼容时，Bun 必须在已声明支持的平台上运行同一套测试：
 
 - Contracts。
 - HTTP。
@@ -630,12 +630,12 @@ SSE Integration test 必须覆盖：
 
 - Windows 路径不区分大小写，Linux 路径区分大小写。
 - symlink、Windows junction、别名和父子目录的保守冲突判断。
-- Windows 进程树和 Linux 进程组的超时与取消。
+- Windows 进程树、Linux 进程组和 macOS 子进程树的超时与取消。
 - SQLite、Artifact 原子写入、Config rename 和 Worker 输出限制。
 
 默认发布先验证 Node.js。Bun 兼容失败时，发布状态必须明确，不得把未通过版本声明为兼容。
 
-CI 使用 `ubuntu-latest` 和 `windows-latest` x64 hosted runner 运行 Node 24 全量脚本，并使用固定 Bun 1.2.21 在相同 runner 上运行共享 Vitest 套件。GitHub 的 Windows hosted runner 不是 Windows 11 产品环境证明；正式发布仍必须在 Windows 11 x64 目标机执行本节平台测试。CI 结果不得替代该发布门槛。
+CI 使用 `ubuntu-latest`、`windows-latest`、`macos-13` 和 `macos-14` hosted runner 运行 Node 24 全量脚本，分别校验 Linux x64、Windows x64、macOS `darwin-x64` 和 `darwin-arm64`；CI 还运行 `pnpm run secret-scan`。声明 Bun 兼容时，固定 Bun 1.2.21 必须在相同平台矩阵上运行共享 Vitest 套件。GitHub 的 Windows hosted runner 不是 Windows 11 产品环境证明；正式发布仍必须在 Windows 11 x64、Linux x64 和已声明的 macOS 架构目标机执行本节平台测试。CI 结果不得替代该发布门槛。
 
 ### 14.1 Agent IR、Executive Runtime 与 AgentOps
 
@@ -715,9 +715,10 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 - Worker、普通 Call 失败隔离、整批 Yield 和 Result 测试通过。
 - MCP Client Port、Streamable HTTP、tools/list 分页/缓存提示、tools/call Header 镜像、JSON Schema、MRTR elicitation、`adapter_state_json` 和 Server 级失败隔离测试通过。
 - shutdown 和 Recovery 故障注入通过。
+- `pnpm run secret-scan` 通过；扫描覆盖工作树、暂存区和最近提交，并确认运行态数据库、日志、Artifact、构建物和测试输出路径不会被提交。
 - 07 分册定义的结构化日志管线和关键 ModelAttempt/Call 记录合同通过；接收器、轮转和保留策略可以继续待定。
-- Windows 11 x64 和 Linux x64 的 Node.js 测试通过。
-- 声明支持 Bun 时，对应 Windows 11 x64 和 Linux x64 测试通过。
+- Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64` 的 Node.js 测试通过。
+- 声明支持 Bun 时，已声明平台和架构上的 Bun 测试通过。
 - 文档链接、术语、DDL 和状态值一致。
 
 扩展 RuntimeEvent、默认日志接收器、轮转、保留、指标和 Trace 的待定项不阻止实现原型。Fastify 的 `logger: false` 不得关闭 07 分册定义的独立 `StructuredLogRecorder`。发布说明必须列出尚未固定的接收器合同。Snapshot/SSE 握手和进程内结构化日志管线不属于待定项。未通过 Differential Benchmark、Conformance Test 和显式 Level 2 决策的扩展不得作为默认或已支持机制发布。

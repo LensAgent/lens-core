@@ -10,7 +10,7 @@
 |---|---|
 | 语言 | TypeScript、ESM、`strict` |
 | 运行时 | Node.js 优先，Bun 兼容 |
-| 平台 | Windows 11 x64 和 Linux x64 |
+| 平台 | Windows、Linux、macOS；当前验收为 Windows 11 x64、Linux x64、`darwin-x64`、`darwin-arm64` |
 | HTTP | Fastify |
 | Schema | TypeBox 和 Ajv |
 | 数据库 | SQLite WAL、单连接 Store Actor |
@@ -68,7 +68,7 @@ export interface AdapterManifest {
   readonly portVersions: Readonly<Record<string, string>>
   readonly capabilities: readonly string[]
   readonly modelReferences: readonly ModelReference[]
-  readonly platforms: readonly ('windows-x64' | 'linux-x64')[]
+  readonly platforms: readonly ('windows-x64' | 'linux-x64' | 'darwin-x64' | 'darwin-arm64')[]
   readonly runtimes: readonly ('node' | 'bun')[]
   readonly effectScopes: readonly ('read_only' | 'workspace_write' | 'external' | 'full')[]
   readonly concurrencyContractVersion: string
@@ -81,7 +81,7 @@ export interface AdapterManifest {
 }
 ```
 
-v1 使用 `assertAdapterManifestCompatible` 在 Capability 注册、Provider 解析和启动装配时执行 fail-closed 校验。校验覆盖 Adapter ID、已知 Port 版本、Capability 或 Model Reference、当前 `windows-x64|linux-x64` 平台、入口声明的 `node|bun` 运行时、Effect scope 和六类合同版本。`runtime_contract_digest` 纳入排序后的完整 manifest 集合摘要。缺失、重复或不兼容的 manifest 返回 `ADAPTER_INCOMPATIBLE`，不得继续加载该 Adapter。
+v1 使用 `assertAdapterManifestCompatible` 在 Capability 注册、Provider 解析和启动装配时执行 fail-closed 校验。校验覆盖 Adapter ID、已知 Port 版本、Capability 或 Model Reference、当前 `windows-x64|linux-x64|darwin-x64|darwin-arm64` 平台、入口声明的 `node|bun` 运行时、Effect scope 和六类合同版本。`runtime_contract_digest` 纳入排序后的完整 manifest 集合摘要。缺失、重复或不兼容的 manifest 返回 `ADAPTER_INCOMPATIBLE`，不得继续加载该 Adapter。
 
 Adapter 可以执行 I/O，但只能返回 Port 定义的结构化结果。Adapter 不得创建 Call、修改 Run、直接写 SQLite、绕过 Policy 或修改 Kernel 已固定的 Processed Context、Tool order 和 Frozen Provider Request。
 
@@ -99,7 +99,7 @@ Strategy 是 Kernel 内部的可替换算法接口，不是 Port 或 Adapter 替
 | `AgentPort` | `enqueue`、`startRun`、`cancelRun` |
 | `ContextPort` | `readFull`、`getWorkSnapshot`、`build`、`edit`、`setOverride`、`reorder`、`resetProjection`、`compactBefore`、`fork` |
 | `ModelPort` | `prepareAttempt`、`stream`、`abort`；支持 `agent|compaction` |
-| `TokenizerPort` | `count`；当前架构只提供接口和 unavailable 实现 |
+| `TokenizerPort` | `estimateTokens`、`countTokens`、`slice`、`sliceTail`；默认实现为 Universal TEL |
 | `CachePlannerPort` | `plan`；只输出 metadata |
 | `ProviderCachePort` | `readCacheUsage`；不修改 Request |
 | `CapabilityPort` | `resolve`、`buildCatalog`、`loadForAgent`、`buildAttemptManifest`、`refreshAgent` |
@@ -119,7 +119,7 @@ Port 返回只读数据，不返回数据库句柄、Fastify 对象或运行时 
 - Access 只依赖合同和业务入口 Port。
 - Agent Runtime 可以依赖 Context、Model、Capability、Policy 和 Store Port。
 - Context 不得启动 Worker。
-- Context 只能通过版本化 token estimator/`TokenizerPort` 请求 token estimate。当前架构不得启动外部 tokenizer；estimate 必须标明 `verified|estimated|unknown`，不能把 byte 或字符数伪装成可靠 token。
+- Context 只能通过版本化 token estimator/`TokenizerPort` 请求 token estimate。v1 默认使用零依赖、Unicode-aware 的 Universal TEL，不启动外部 tokenizer；`expected` 用于 UI/诊断，`safe` 用于预算、裁剪、chunking 和 Compaction。estimate 必须标明 `verified|estimated|unknown`，不能把 TEL 近似声称为 Provider exact tokenizer 或 billing accuracy。
 - Model Harness Profile 只能通过受约束 Schema 定义稳定模型指令和 Provider-neutral 协议假设。它不得携带 Policy、Capability 权限、Provider 路由或执行权限。
 - Cache Planner 可以在进程内读取已经固定的 Provider-visible 段、Provider 缓存能力和历史 Prefix Manifest/cache usage。它只能输出 metadata，不能修改段正文或 Schema。
 - Provider Cache Adapter 是读取可靠 usage 的兼容边界。当前架构不应用 wire hints。它不得修改 Context Builder 生成的正文或 Schema。
@@ -214,8 +214,8 @@ Agent Runtime 在创建 Agent Frozen Sampling Round 时固定 Full Context sourc
     "outputReserveTokens": 16000,
     "safetyMarginTokens": 4096
   },
-  "tokenEstimator": {
-    "mode": "core_estimate",
+  "tokenizer": {
+    "mode": "universal_tel",
     "version": 1
   },
   "capabilityInput": {
@@ -257,11 +257,11 @@ Agent Runtime 在创建 Agent Frozen Sampling Round 时固定 Full Context sourc
 }
 ```
 
-token 配置值是固定 token 数，不按模型窗口缩放，也不使用模型档案。当前 `TokenizerPort` 固定返回 `unavailable`。因此 Capability Catalog View 和 `capability_search` 把 `configured_tokens * 4` 作为确定性的 UTF-8 byte 软上限，并返回 `budget_verified=false`。该 byte 上限不是 token 估算。两条路径都必须保留完整 Entry 边界、明确省略计数和继续搜索提示，不得截断单个 Entry。`preservedSegmentBytes` 是 UTF-8 byte 数，默认值为 131072。`autoReview.goalMaxBytes` 是 UTF-8 byte 数，默认值为 32768。`autoReview.timeoutMs` 默认值为 30000。该超时覆盖一次 Auto Review 判定的全部 retry 和 fallback。预算值和超时必须是正整数。`maximumBreakpoints` 可以为 0，用于禁用 breakpoint 计划。`retainedTokens` 和两个 `projectedTokens` 不得大于对应 `triggerTokens`。`outputReserveTokens + safetyMarginTokens` 不小于模型窗口时，本次 Context Build 返回 `MODEL_CONTEXT_LIMIT`，不得静默缩小用户配置。无效覆盖使整个新配置失效。
+token 配置值是固定 token 数，不按模型窗口缩放，也不使用模型档案。Universal TEL 的 `expected` 只用于 UI/诊断，`safe` 用于 Context Budget、裁剪、chunking 和 Compaction；两者都不是 Provider exact tokenizer 或 billing 计数。Capability Catalog View 和 `capability_search` 仍使用固定 byte 软上限时，必须明确标记该上限不是 token 估算。两条路径都必须保留完整 Entry 边界、明确省略计数和继续搜索提示，不得截断单个 Entry。`preservedSegmentBytes` 是 UTF-8 byte 数，默认值为 131072。`autoReview.goalMaxBytes` 是 UTF-8 byte 数，默认值为 32768。`autoReview.timeoutMs` 默认值为 30000。该超时覆盖一次 Auto Review 判定的全部 retry 和 fallback。预算值和超时必须是正整数。`maximumBreakpoints` 可以为 0，用于禁用 breakpoint 计划。`retainedTokens` 和两个 `projectedTokens` 不得大于对应 `triggerTokens`。`outputReserveTokens + safetyMarginTokens` 不小于模型窗口时，本次 Context Build 返回 `MODEL_CONTEXT_LIMIT`，不得静默缩小用户配置。无效覆盖使整个新配置失效。
 
 `executive.verification` 是 v1 唯一的 Verification Contract 配置来源。每项包含唯一 `id` 和非空 `description`，最多 128 项。Runtime 为每项生成 `config:executive.verification:<id>` 来源 ID、固定 source version 和内容 digest。普通用户 Message 只形成 UserIntent；v1 不从自由文本、Result、Artifact 或模型输出猜测 Verification。该配置可以热加载，但只影响之后创建的 Prepared Model Attempt 诊断。
 
-Context Budget Plan 使用 Provider 声明的窗口、token estimator/Tokenizer 和这两个预留值计算本次 `input_threshold`。每次请求必须先生成 token estimate；Provider 缺少可靠 tokenizer 时，Plan 标记 `estimated|unknown` 和 `budget_verified=false`，但仍可用版本化 estimator 决定是否执行 Work Context 本地转换。系统不得宣称估算值等于 Provider 可靠 usage。Automatic Compaction 使用本次 preflight estimate，可靠 usage 只用于 postflight 诊断和 estimator 校准。
+Context Budget Plan 使用 Provider 声明的窗口、Universal TEL 和这两个预留值计算本次 `input_threshold`。每次请求必须先生成 token estimate；Universal TEL 的 `safe` 值用于预算，`expected` 值用于诊断，Plan 标记 `estimated` 和 `budget_verified=false`，但仍可用版本化 estimator 决定是否执行 Work Context 本地转换。系统不得宣称估算值等于 Provider 可靠 usage。Automatic Compaction 使用本次 preflight estimate，可靠 usage 只用于 postflight 诊断和 estimator 校准。
 
 `providerPromptCache.enabled=false` 时，Cache Planner 生成 `status=disabled` 的 metadata。`minimumEligiblePrefixTokens` 和 `maximumBreakpoints` 只控制 breakpoint 计划，不得改变段正文、段顺序或 ModelAttempt 的业务语义。当前架构不把计划映射到 Provider wire，并在 Agent Attempt 中固定记录 `hints_applied=false`。
 
@@ -469,7 +469,8 @@ export interface RuntimeRoleDefinition {
     }
   },
   "tokenizer": {
-    "mode": "unavailable"
+    "mode": "universal_tel",
+    "version": 1
   }
 }
 ```
@@ -494,7 +495,7 @@ Policy Runtime 读取 `roles.auto-review`，并通过 PolicyPort 的模型判定
 
 Role 选择运行参数。Profile resolver 再对 Role 的 Model Reference 选择 Model Harness Profile。不同 Provider 的同名模型可以匹配不同 Profile rule；同一 Adapter 下的不同模型也可以匹配不同 rule。Auto Review 不运行 Profile resolver。
 
-`TokenizerPort` 预留外部程序输入和输出合同。输入包含 Model Reference、Provider-neutral 内容和稳定序列化版本。输出包含 token 数、tokenizer ID 和可靠性。当前架构固定返回 `unavailable`，且不得启动外部程序。配置中除 `mode=unavailable` 外的值必须返回 `CONFIG_INVALID`。
+`TokenizerPort` 是本地估算输入和输出合同。输入包含 Provider-neutral 内容和稳定序列化版本；输出包含 `expected`、面向预算的 `safe`、tokenizer ID/version 和可靠性。v1 默认实现是永久的 Universal TEL，不启动外部程序。`tokenizer.mode=universal_tel` 且 `version=1` 是规范配置；旧的 `mode=unavailable` 只作为本地配置兼容读取，运行时仍使用 Universal TEL。
 
 ### 6.4 历史保留
 

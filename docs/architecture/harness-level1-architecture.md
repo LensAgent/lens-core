@@ -6,7 +6,7 @@
 
 Lens 是单用户、单设备的 Agent 执行系统。Lens Kernel 负责状态、事务、调度、Policy、Recovery 和一致性。外围 Adapter 连接模型、Capability、执行环境、协议、持久化和观测系统。
 
-发布目标是 Windows 11 x64 和 Linux x64。Lens 不是 Agent/Harness 集合器或集中控制平台。
+v1 声明支持 Windows、Linux 和 macOS。当前验收目标是 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。Lens 不是 Agent/Harness 集合器或集中控制平台。
 
 ## 阅读指南
 
@@ -45,11 +45,11 @@ Lens 不签发登录 Token，也不创建 Cookie Session。MAC、硬件 ID 和�
 
 `config/lens.jsonc` 是 Harness 配置来源。用户可以通过 UI 修改配置。Agent 可以按照配置 Skill 直接修改文件。
 
-Provider 通过 AI SDK npm 包接入。核心包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。所有模型标识都使用 `provider/model`，第一个 `/` 分隔 Provider ID。`roles.agent`、`roles.subagent`、`roles.compactor` 和 `roles.auto-review` 使用同一种完整 Role Schema。Agent、Subagent 和 Compactor 走 Model Gateway。Auto Review 属于 Policy Runtime，不创建 ModelAttempt。
+Provider Adapter 通过 AI SDK npm 包接入。核心包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`；Kernel 不导入这些 SDK，只调用 SDK 无关的 Model Gateway Port。所有模型标识都使用 `provider/model`，第一个 `/` 分隔 Provider ID。`roles.agent`、`roles.subagent`、`roles.compactor` 和 `roles.auto-review` 使用同一种完整 Role Schema。Agent、Subagent 和 Compactor 走 Model Gateway。Auto Review 属于 Policy Runtime，不创建 ModelAttempt。
 
 Model Harness Profile 固定 Harness 给模型的 Provider-neutral 行为合同，并作为完整结构进入模型输入快照。Profile resolver 读取 Model Reference 对应的显式 `harnessProfile`；没有显式引用时使用内置版本化 `generic` Profile。Provider Adapter 只处理 wire、流事件和 usage。Profile 选择与 Adapter 解析是两个独立步骤。
 
-当前架构只保留外部 `TokenizerPort` 和配置占位，不启动 tokenizer 程序。Tokenizer 不可用时，Runtime 明确标记 token 预算未验证，并使用确定性 byte 规则选择 Preserved Segment。
+Context 使用永久本地 Universal TEL `TokenizerPort`。它是零依赖、Unicode-aware 的模型无关近似估算器：`expected` 用于 UI/诊断，`safe` 用于 context budget、裁剪、chunking 和 Compaction。Runtime 保留 `estimated` 与 `budget_verified=false`，不把它描述为 Provider exact tokenizer 或 billing 计数。
 
 ```mermaid
 flowchart LR

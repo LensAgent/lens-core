@@ -3,7 +3,6 @@ import { configuredModelForReference, type HarnessConfig } from '../config/schem
 import {
   buildContextBudgetPlan,
   projectContext,
-  unavailableTokenizer,
   type AppliedOverride,
   type ContextBudgetPlan,
   type ContextUnit,
@@ -12,6 +11,7 @@ import {
   type ProjectionStage,
   type TokenizerPort
 } from './projection.js'
+import { universalTelTokenizer } from './universal-tel-tokenizer.js'
 
 export interface MessagePartSource {
   readonly part_id: string
@@ -96,11 +96,48 @@ export interface ContextBuildSettings {
 
 export interface TokenEstimate {
   readonly value: number | null
+  readonly expectedValue: number | null
+  readonly safeValue: number | null
   readonly confidence: 'verified' | 'estimated' | 'unknown'
   readonly estimatorId: string
   readonly estimatorVersion: string
   readonly inputDigest: string
   readonly inputThresholdTokens: number | null
+}
+
+export interface TokenEstimateDocument {
+  readonly value: number | null
+  readonly expected_value: number | null
+  readonly safe_value: number | null
+  readonly confidence: 'verified' | 'estimated' | 'unknown'
+  readonly estimator_id: string
+  readonly estimator_version: string
+  readonly input_digest: string
+}
+
+export function toTokenEstimateDocument(value: unknown): TokenEstimateDocument | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const record = value as Readonly<Record<string, unknown>>
+  const confidence = record.confidence === 'verified'
+    || record.confidence === 'estimated'
+    || record.confidence === 'unknown'
+    ? record.confidence
+    : 'unknown'
+  return {
+    value: nullableEstimateNumber(record.value),
+    expected_value: nullableEstimateNumber(record.expectedValue ?? record.expected),
+    safe_value: nullableEstimateNumber(record.safeValue ?? record.safe),
+    confidence,
+    estimator_id: typeof record.estimatorId === 'string'
+      ? record.estimatorId
+      : typeof record.estimator_id === 'string' ? record.estimator_id : 'unknown',
+    estimator_version: typeof record.estimatorVersion === 'string'
+      ? record.estimatorVersion
+      : typeof record.estimator_version === 'string' ? record.estimator_version : 'unknown',
+    input_digest: typeof record.inputDigest === 'string'
+      ? record.inputDigest
+      : typeof record.input_digest === 'string' ? record.input_digest : 'unknown'
+  }
 }
 
 export interface WorkContextSnapshot {
@@ -149,7 +186,7 @@ export function defaultContextBuildSettings(): ContextBuildSettings {
     inputThresholdTokens: null,
     outputReserveTokens: 16000,
     safetyMarginTokens: 4096,
-    estimatorId: 'core-estimate',
+    estimatorId: 'universal-tel',
     estimatorVersion: '1'
   }
 }
@@ -193,8 +230,10 @@ export function resolveContextBuildSettings(
       : Math.max(0, contextWindowTokens - positive(outputReserveTokens, 16000) - positive(safetyMarginTokens, 4096)),
     outputReserveTokens: positive(outputReserveTokens, 16000),
     safetyMarginTokens: positive(safetyMarginTokens, 4096),
-    estimatorId: estimator?.mode === 'core_estimate' || estimator?.mode === undefined
-      ? 'core-estimate'
+    estimatorId: estimator?.mode === 'universal_tel'
+      || estimator?.mode === 'unavailable'
+      || estimator?.mode === undefined
+      ? 'universal-tel'
       : `configured:${estimator.mode}`,
     estimatorVersion: Number.isSafeInteger(estimator?.version) && Number(estimator?.version) > 0
       ? String(estimator?.version)
@@ -213,7 +252,7 @@ export function contextBuildSettingsFromConfig(
     contextWindowTokens,
     config.contextBudget?.outputReserveTokens ?? 16000,
     config.contextBudget?.safetyMarginTokens ?? 4096,
-    config.tokenEstimator
+    config.tokenizer
   )
 }
 
@@ -470,21 +509,6 @@ export interface PreviewAssembly {
   readonly projection: ProjectionResult
 }
 
-const textEncoder = new TextEncoder()
-
-/**
- * The v1 estimator is deliberately approximate. It can decide when to try a
- * local Work Context transform, but it never becomes reliable Provider usage.
- */
-export const coreEstimateTokenizer: TokenizerPort = Object.freeze({
-  id: 'core-estimate',
-  available: true,
-  reliable: false,
-  countTokens: (text: string) => Math.ceil(textEncoder.encode(text).byteLength / 4),
-  slice: (text: string, maxTokens: number) => sliceByEstimatedTokens(text, maxTokens, false),
-  sliceTail: (text: string, maxTokens: number) => sliceByEstimatedTokens(text, maxTokens, true)
-})
-
 export function deriveWorkContextSourceDigest(input: {
   readonly fullContextSourceDigest: string
   readonly fullContextRevision: number
@@ -519,7 +543,7 @@ export function prepareWorkContext(input: {
   /** A matching in-process projection can be reused after the new preflight estimate is calculated. */
   readonly existingProjection?: ProjectionResult
 }): WorkContextPreparation {
-  const tokenizer = input.tokenizer ?? coreEstimateTokenizer
+  const tokenizer = input.tokenizer ?? universalTelTokenizer
   const { units: baseUnits, overridesByUnit } = unitsToContextUnits(
     input.segments,
     input.overridesById ?? new Map()
@@ -668,7 +692,7 @@ export function assembleContextProjection(
   overridesById: ReadonlyMap<string, OverrideInput>,
   settings: ContextBuildSettings,
   configDigest: string,
-  tokenizer: TokenizerPort = unavailableTokenizer
+  tokenizer: TokenizerPort = universalTelTokenizer
 ): PreviewAssembly {
   const { units, overridesByUnit } = unitsToContextUnits(segments, overridesById)
   const projection = projectContext({
@@ -686,7 +710,7 @@ export function assembleContextProjection(
   const effectiveContextTokens = tokenizer.available
     ? projection.units.reduce<number | null>((total, unit) => {
         if (total === null) return null
-        const tokens = tokenizer.countTokens(unit.text)
+        const tokens = tokenizer.countTokens(unit.text, 'safe')
         return tokens === null ? null : total + tokens
       }, 0)
     : null
@@ -695,6 +719,9 @@ export function assembleContextProjection(
     outputReserveTokens: settings.outputReserveTokens,
     safetyMarginTokens: settings.safetyMarginTokens,
     effectiveContextTokens,
+    estimateConfidence: effectiveContextTokens === null
+      ? 'unknown'
+      : tokenizer.reliable === false ? 'estimated' : 'verified',
     stageCounts: {
       tool_result_budget: stageCounts.tool_result_budget ?? 0,
       snip: stageCounts.snip ?? 0,
@@ -748,12 +775,15 @@ function estimateUnits(
   frameDigest: string,
   phase: 'preflight' | 'post_projection'
 ): TokenEstimate {
-  let value = 0
+  let expectedValue = 0
+  let safeValue = 0
   for (const unit of units) {
-    const tokens = tokenizer.countTokens(unit.text)
-    if (tokens === null) {
+    const estimate = tokenizer.estimateTokens(unit.text)
+    if (estimate === null) {
       return {
         value: null,
+        expectedValue: null,
+        safeValue: null,
         confidence: 'unknown',
         estimatorId: settings.estimatorId,
         estimatorVersion: settings.estimatorVersion,
@@ -761,10 +791,13 @@ function estimateUnits(
         inputThresholdTokens: settings.inputThresholdTokens
       }
     }
-    value += tokens
+    expectedValue += estimate.expected
+    safeValue += estimate.safe
   }
   return {
-    value,
+    value: safeValue,
+    expectedValue,
+    safeValue,
     confidence: tokenizer.reliable === false ? 'estimated' : 'verified',
     estimatorId: settings.estimatorId,
     estimatorVersion: settings.estimatorVersion,
@@ -824,37 +857,10 @@ function projectionStageSummary(
   ])) as Readonly<Record<ProjectionStage, 'not_run' | 'applied' | 'skipped' | 'failed'>>
 }
 
-function sliceByEstimatedTokens(
-  text: string,
-  maxTokens: number,
-  tail: boolean
-): { readonly text: string; readonly tokenCount: number } {
-  const maxBytes = Math.max(1, maxTokens * 4)
-  const characters = Array.from(text)
-  if (!tail) {
-    let bytes = 0
-    let end = 0
-    for (const character of characters) {
-      const next = textEncoder.encode(character).byteLength
-      if (bytes + next > maxBytes) break
-      bytes += next
-      end += 1
-    }
-    const value = characters.slice(0, end).join('')
-    return { text: value, tokenCount: coreEstimateTokenizer.countTokens(value) ?? 0 }
-  }
-  let bytes = 0
-  let start = characters.length
-  for (let index = characters.length - 1; index >= 0; index -= 1) {
-    const character = characters[index]
-    if (character === undefined) continue
-    const next = textEncoder.encode(character).byteLength
-    if (bytes + next > maxBytes) break
-    bytes += next
-    start = index
-  }
-  const value = characters.slice(start).join('')
-  return { text: value, tokenCount: coreEstimateTokenizer.countTokens(value) ?? 0 }
+function nullableEstimateNumber(value: unknown): number | null {
+  return value === null || value === undefined
+    ? null
+    : typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
 function freezeDeep<T>(value: T, seen = new WeakSet<object>()): T {

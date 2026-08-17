@@ -1,14 +1,13 @@
-import { isModelReference } from '../../../../../packages/contracts/src/index.js'
+import {
+  isModelReference,
+  type FrozenProviderRequestContract,
+  type ModelReference,
+  type ProviderRequestValue
+} from '../../../../../packages/contracts/src/index.js'
 import { digestJson } from '../../shared/codec.js'
 import { configuredModelForReference, type HarnessConfig } from '../config/schema.js'
 
-export type ProviderRequestValue =
-  | null
-  | boolean
-  | number
-  | string
-  | readonly ProviderRequestValue[]
-  | { readonly [key: string]: ProviderRequestValue }
+export type { ProviderRequestValue } from '../../../../../packages/contracts/src/index.js'
 
 export interface SystemPromptPolicy {
   readonly sourceVersion: string
@@ -70,8 +69,8 @@ export interface FreezeProviderRequestInput {
   readonly settings?: { readonly [key: string]: ProviderRequestValue }
 }
 
-export interface FrozenProviderRequest extends FreezeProviderRequestInput {
-  readonly requestFingerprint: string
+export interface FrozenProviderRequest extends Omit<FrozenProviderRequestContract, 'profile'> {
+  readonly profile: ModelHarnessProfile
 }
 
 export const GENERIC_MODEL_HARNESS_PROFILE: ModelHarnessProfile = freezeDeep({
@@ -215,7 +214,7 @@ export function freezeProviderRequest(input: FreezeProviderRequestInput): Frozen
     ...(input.settings === undefined ? {} : { settings: input.settings })
   })
   const requestFingerprint = digestJson(request)
-  return freezeDeep({ ...request, requestFingerprint })
+  return freezeDeep({ ...request, requestFingerprint }) as FrozenProviderRequest
 }
 
 function assertModelReference(reference: string): void {

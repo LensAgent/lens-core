@@ -60,7 +60,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **`active_config_digest`**：当前进程实际使用的 effective config 摘要。它包含已经应用的新 hot 值和仍在使用的旧 restart-only 值。待重启值不进入该摘要。Runtime Snapshot、SSE、ModelAttempt 和缓存键中的 `config_digest` 都指该摘要。`file_digest` 覆盖磁盘原文。无效候选文件只改变 `file_digest` 和校验诊断。
 
-**Provider**：通过 AI SDK Provider 包连接模型服务的配置实例。v1 核心适配器包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。
+**Provider**：由 Provider Adapter 通过 AI SDK Provider 包连接模型服务的配置实例。Kernel 不导入 AI SDK。v1 核心适配器包括 `@ai-sdk/openai-compatible`、`@ai-sdk/openai` 和 `@ai-sdk/anthropic`。
 
 **Model Reference**：模型的稳定引用，格式为 `provider/model`。第一个 `/` 分隔 Provider ID 与 Provider 内模型 ID。Provider 配置的 `models` map 使用 Provider 内部模型 ID；核心通过完整引用定位 Provider 和该 key。不同 Provider 可以使用相同模型名称。除该 Provider-local map key 外，配置 Role、Store、HTTP、RuntimeEvent、日志和诊断中的模型标识都必须使用完整 Model Reference。Provider Adapter 再把已解析的内部模型 ID 映射为 wire model ID。
 
@@ -68,7 +68,9 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Model Harness Profile**：版本化的 Provider-neutral 模型行为合同。它包含 System Prompt Policy、Context 段顺序、Reasoning Codec、Tool Dialect、Model Effort Policy、Context Policy、Cache Policy 和 Model-visible Semantic Policy。具体字段覆盖 Segment stability、reasoning state、Tool Result 顺序、thinking continuation、Structured Output、effort 和 recovery constraints。Profile 作为完整结构进入 Frozen Provider Request，并以 ID、版本和 digest 进入 ModelAttempt 诊断快照。Profile 不包含 Provider 凭据、Policy、Capability 权限、执行权限或 retry/fallback 规则。Provider Adapter 兼容只说明 wire 映射能力；Profile resolver 按 Model Reference 单独选择模型行为合同。没有显式 `harnessProfile` 时，resolver 使用核心内置、版本化的 `generic` Profile；显式引用不存在或不通过 Schema 时，配置无效。
 
-**Tokenizer Port**：为外部 tokenizer 程序保留的 Port。当前架构定义接口和配置占位，但不启动外部 tokenizer。没有可靠 tokenizer 时，Runtime 必须把本地 token 预算标记为未验证。
+**Universal TEL**：v1 永久使用的零依赖、Unicode-aware、按 run 分类的本地 token length estimator。它同时返回 `expected` 和 `safe`：前者用于 UI/诊断，后者用于预算、裁剪、chunking 和 Compaction。它是模型无关的近似算法，不是任何 Provider 的 exact tokenizer，不能用于 billing accuracy。
+
+**Tokenizer Port**：Context 使用的版本化本地估算合同。当前实现是 Universal TEL，不启动外部 tokenizer。因为它不是 Provider exact tokenizer，Runtime 必须把结果标记为 `estimated`，并把预算标记为未验证。
 
 **热加载**：Config Runtime 在完整文件通过 Schema 校验后原子替换当前配置。新 Policy 只影响尚未完成判定的 Call。
 
@@ -190,7 +192,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Compaction**：使用 LLM 把 Full Context 的较旧前缀总结为普通 `kind=compaction` ContextItem 的持久化操作。它是唯一可以向 Full Context 写入摘要并产生新 Full Context revision 的上下文缩减操作；提交后必须从新的 Full Context 重建 Work Context。它没有独立的历史指针。
 
-**Preserved Segment**：完整 Compaction 后复制到新 Compaction boundary 之后的近期完整 Context 片段。它不得拆开 TurnGroup。Tokenizer 可用时使用 token 软预算。Tokenizer 不可用时使用确定性 UTF-8 byte 软预算。
+**Preserved Segment**：完整 Compaction 后复制到新 Compaction boundary 之后的近期完整 Context 片段。它不得拆开 TurnGroup。Universal TEL 的 `safe` token 估算用于 token 软预算；它不代表 Provider exact usage。
 
 **`compact_before(pivot)`**：在未锁定完整 TurnGroup 起点前执行手动 Compaction，并把 pivot 到最新项作为 Preserved Segment。当前架构不提供 `compact_from`。
 

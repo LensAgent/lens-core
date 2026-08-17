@@ -33,6 +33,7 @@ import { DirectCallRuntime } from '../../server/src/modules/execution/direct-cal
 import { ArtifactCoordinator } from '../../server/src/modules/execution/artifact-coordinator.js'
 import { registerMcpCapabilities } from '../../server/src/modules/mcp/adapter.js'
 import { MaintenanceController } from '../../server/src/modules/maintenance/controller.js'
+import { createModelGateway } from '../../server/src/modules/model/model-gateway.js'
 import { StructuredLogRecorder } from '../../server/src/modules/observability/structured-log.js'
 import { openDatabase } from '../../server/src/modules/store/database.js'
 import { LensStore } from '../../server/src/modules/store/store.js'
@@ -218,7 +219,7 @@ async function buildComponents(input: {
       directCalls,
       input.events,
       input.workspaceRoot,
-      undefined,
+      createModelGateway(),
       undefined,
       undefined,
       input.logs

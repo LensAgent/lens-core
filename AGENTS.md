@@ -8,7 +8,7 @@
 
 `lens-core` 是 Lens Harness 的后端核心仓库。仓库包含 TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server 和 Node.js 入口；架构文档仍是行为与验收依据。历史测试文档保留用于追溯，不代表当前仓库必须保留测试套件。
 
-v1 把 Windows 11 x64 和 Linux x64 作为首发目标。不得声称仓库已经支持其他平台或 CPU 架构。
+v1 声明支持 Windows、Linux 和 macOS。Windows 11 x64 与 Linux x64 是当前验收架构；macOS 按现有 `darwin-x64` 和 `darwin-arm64` Adapter Manifest 分别验收。不得把未验收的其他 CPU 架构写成已支持。
 
 ## 规范优先级
 
@@ -44,7 +44,8 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - Context 必须支持追加、编辑、Override、TurnGroup 原子重排、Compaction 和 Fork。最近 Compaction 之前的范围在原 Session 中锁定。
 - ContextOverride 必须在 Work Context 的 Tool Result Budget、`snip`、`microcompact`、Context Collapse 之前应用。四层是按顺序执行的本地确定性转换，只在本次 preflight token estimate 超过输入阈值时运行，不得修改持久化事实或调用外部服务。
 - 每次 Provider 请求前必须计算 token estimate。只有 Work Context 本地转换后仍超过输入阈值，才允许执行 Automatic Compaction。可靠 Provider usage 只用于 postflight 诊断和估算器校准。Reactive Compaction 每 Step 最多一次，且只重试模型请求。
-- Provider 使用 AI SDK 包。Model Reference 使用 `provider/model`。Compactor 通过普通 Model Gateway。Auto Review 属于 Policy，不创建 ModelAttempt 或保存模型调用记录。v1 不启动外部 Tokenizer。
+- Provider Adapter 使用 AI SDK 包，Kernel 只依赖 SDK 无关的 Model Gateway Port。Model Reference 使用 `provider/model`。Compactor 通过普通 Model Gateway。Auto Review 属于 Policy，不创建 ModelAttempt 或保存模型调用记录。v1 使用永久本地 Universal TEL，不启动外部 Tokenizer。
+- Universal TEL 是零依赖、Unicode-aware 的模型无关近似估算器。`expected` 用于 UI 和诊断，`safe` 用于 context budget、裁剪、chunking 和 Compaction；两者都不是 Provider exact tokenizer 或 billing 计数。
 - Automatic Compaction 失败必须终结当前 `READY` Run，并保留 PendingMessage、Run 目标 Message 和 Step pending 标记。用户只能显式创建新 Run 重试。
 - 创建 ModelAttempt 时，`AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities` 必须相对于同一集合快照成立；历史 Manifest 不随当前集合变化。Assignment 只能由用户在 Agent 空闲时刷新；加载只影响下一次 eligible `initial|reactive_compaction` ModelAttempt，`provider_retry|fallback` 继续使用固定 Manifest。
 - 每次 Provider 请求必须创建独立 ModelAttempt。完整结构化 Tool block 才能创建 Call。`call_ordinal` 使用 LLM Tool choice 逻辑顺序。不完整 block 必须保留 ordinal 账本，但不能创建 Call。普通模型文本不得触发执行，旧 Attempt 事件不得改变状态。
@@ -73,7 +74,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 6. 使用仓库实际存在的脚本验证。
 7. 检查最终差异、链接、术语和未提交文件。
 
-必须从 `package.json` 和 `pnpm-lock.yaml` 读取实际命令及版本。当前脚本包括 `pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run dev` 和 `pnpm start`；不得编造其他命令。
+必须从 `package.json` 和 `pnpm-lock.yaml` 读取实际命令及版本。当前脚本包括 `pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run secret-scan`、`pnpm run dev` 和 `pnpm start`；不得编造其他命令。
 
 ## 测试与交付
 
@@ -86,7 +87,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - 客户端标识、pair 文件、HTTP、HTTPS 或 TLS。
 - HTTP Route Schema、分页、Runtime Snapshot、SSE 握手、归档或受控清理。
 - Policy、Effect scope、Capability Assignment/加载、Prompt Cache 或 Adapter 合同。
-- Provider、Runtime Role、Policy Auto Review 或 Tokenizer 占位。
+- Provider、Runtime Role、Policy Auto Review 或 Universal TEL Tokenizer。
 - Store 事务、CAS、Context revision 或 Recovery。
 - Context 编辑、Override、TurnGroup、Projection、Compaction、Fork 或跨 Agent Message 复制。
 - ModelAttempt、Tool block 解析、资源 Claim、Partition、Yield 或全局并发限制。

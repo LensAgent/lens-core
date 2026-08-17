@@ -8,13 +8,14 @@
 
 ## 开发与运行
 
-要求 Node.js 24 或更高版本。首发运行目标仅为 Windows 11 x64 和 Linux x64。
+要求 Node.js 24 或更高版本。v1 声明支持 Windows、Linux 和 macOS；当前验收目标为 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
 
 ```bash
 pnpm install
 pnpm run typecheck
 pnpm run lint
 pnpm run build
+pnpm run secret-scan
 pnpm run dev
 ```
 
@@ -27,7 +28,8 @@ pnpm run dev
 - Full Context 保留 Session 的全部上下文事实。Work Context 是用于 LLM 请求的可替换派生流。每次请求先计算 token estimate，超阈值时才在 Work Context 上按顺序执行本地 Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。本地处理不改写 Full Context。LLM Compaction 才会追加 Full Context 并重建 Work Context。最近一次 Compaction 之前的范围在原 Session 中锁定。
 - Capability 使用 Assigned、Loaded 和 Attempt Schema Manifest 三层集合；Manifest 同时容纳 Callable Schema 和 Skill instruction 等 model surface。轻量 Catalog 与 `capability_search` 支持按需加载。
 - 每次 Provider 请求使用独立 ModelAttempt。没有前序 ordinal 缺口时，当前 Attempt 的完整 Tool block 会立即创建 Call。Scheduler 按资源冲突构造有序并行分区。
-- Provider 使用 AI SDK 包接入。模型用 `provider/model` 消歧。Compactor 使用普通 Model Gateway。
+- Provider Adapter 使用 AI SDK 包接入；Kernel 通过 SDK 无关的 Model Gateway Port 调用模型。模型用 `provider/model` 消歧。Compactor 使用普通 Model Gateway。
+- Universal TEL 是永久的本地模型无关近似估算器。`expected` 用于 UI/诊断，`safe` 用于 context budget、裁剪、chunking 和 Compaction；不声称 exact tokenizer 或 billing accuracy。
 - Auto Review 属于 Policy。`auto_approve` 只保存 Call 是否通过，不保存模型调用记录。只有明确批准的 Call 才进入执行队列。
 - Prompt 使用稳定分段和 metadata-only Prefix Manifest。Provider Cache 只优化命中，不限制 Context 编辑或改变业务状态。
 - 每个 Capability 只保存一个 Policy 值。Policy 热加载不重新检查已经完成判定的 Call。
@@ -87,11 +89,11 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 |---|---|
 | 语言 | TypeScript `strict`、ESM |
 | 运行时 | Node.js 优先。Bun 运行同一份业务代码 |
-| 首发平台 | Windows 11 x64 和 Linux x64 |
+| v1 平台 | Windows、Linux、macOS；当前验收为 Windows 11 x64、Linux x64、`darwin-x64`、`darwin-arm64` |
 | HTTP | Fastify、TypeBox、Ajv |
 | 状态存储 | SQLite WAL、单连接 Store Actor |
 | Provider | AI SDK Provider 包、`provider/model` 和统一 Runtime Role |
-| Tokenizer | 只保留外部 `TokenizerPort`；v1 不启动实现 |
+| Tokenizer | 永久本地 Universal TEL；expected/safe 近似，不用于 exact tokenizer 或 billing |
 | Worker | 普通 OS 子进程、超时、取消和输出限制 |
 | 扩展 | v1 只包含核心 Adapter；插件是 v2+ 候选能力 |
 | 模型输入 | ModelAttempt、稳定 Prompt 分段、可选 Provider Cache 提示 |

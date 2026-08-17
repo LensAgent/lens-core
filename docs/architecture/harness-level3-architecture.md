@@ -23,7 +23,7 @@
 ## 1. 实现目标
 
 - 使用 TypeScript、ESM 和严格类型检查。
-- 支持 Windows 11 x64 和 Linux x64。
+- v1 声明支持 Windows、Linux 和 macOS；当前验收目标是 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
 - Node.js 是默认运行时。
 - Bun 运行同一份业务代码和协议。
 - Server 使用模块化单体。
@@ -31,7 +31,7 @@
 - SQLite WAL 保存业务事实。
 - RuntimeEvent 只发送临时通知。
 - v1 只加载仓库内的核心 Adapter 和 Capability。插件属于 v2+ 候选能力。
-- Provider 通过 AI SDK 包接入，并使用 `provider/model` 引用消歧。
+- Provider Adapter 通过 AI SDK 包接入，并使用 `provider/model` 引用消歧；Kernel 只依赖 SDK 无关的 Model Gateway Port。
 - Lens 使用 Kernel、versioned Port、AdapterManifest 和可替换 Strategy。Kernel 不导入具体 Provider、MCP、LSP 或 Worker SDK。
 - 版本化 Model Harness Profile 定义 Provider-neutral 模型行为合同。Profile 不属于 input-only Frozen Sampling Round。
 - Provider Adapter wire 兼容与模型对 Profile 的行为兼容分别声明和验证。
