@@ -1,30 +1,74 @@
 # Dependencies
 node_modules/
+.pnpm-store/
 
-# Build artifacts
+# Build and generated artifacts
 build/
 dist/
 *.tsbuildinfo
+*.map
+*.zip
 
-# Runtime data
+# Local runtime state
 data/
 artifacts/
+runtime/
+tmp/
+temp/
+.cache/
 config/pair.json
 *.db
 *.db-shm
 *.db-wal
 
+# Test data and test output
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+**/test-data/
+**/testdata/
+**/fixtures/
+**/__fixtures__/
+**/snapshots/
+**/test-output/
+
+# Local configuration and secrets
+config/*.local.*
+config/*-local.*
+config/*.secret.*
+config/*.secrets.*
+config/*.private.*
+secrets/
+credentials/
+**/secrets/
+**/credentials/
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets
+*.credential
+*.credentials
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
+
 # Logs
 *.log
-!**/waste.log
 npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
-# Env / secrets
-.env
-.env.*
-!.env.example
+# Temporary and editor files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
 
 # OS
 .DS_Store
@@ -35,4 +79,4 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 
-# Note: waste/ is archived history and remains tracked.
+# Note: source, architecture, migration, and waste history documents remain tracked.
