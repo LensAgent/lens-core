@@ -31,6 +31,7 @@ import { ConfigRuntime } from '../../server/src/modules/config/runtime.js'
 import { EventBus } from '../../server/src/modules/events/event-bus.js'
 import { DirectCallRuntime } from '../../server/src/modules/execution/direct-call-runtime.js'
 import { ArtifactCoordinator } from '../../server/src/modules/execution/artifact-coordinator.js'
+import { registerMcpCapabilities } from '../../server/src/modules/mcp/adapter.js'
 import { MaintenanceController } from '../../server/src/modules/maintenance/controller.js'
 import { StructuredLogRecorder } from '../../server/src/modules/observability/structured-log.js'
 import { openDatabase } from '../../server/src/modules/store/database.js'
@@ -254,6 +255,7 @@ async function buildComponents(input: {
       },
       logs: input.logs
     })
+    await registerMcpCapabilities(registry, input.config.current, input.logs)
     input.config.registerSemanticValidator((current) => registry.configReferenceIssues(current))
     assertAdapterManifestSet([
       ...coreRuntimeAdapterManifests(input.config.current),
@@ -277,7 +279,10 @@ async function buildComponents(input: {
     if (recoveryStarted && !recoveryCompleted) {
       return { ok: false, blocker: { code: 'RECOVERY_INCOMPLETE', message: 'Runtime recovery did not complete.' } }
     }
-    if (isLensError(error) && (error.code === 'ADAPTER_INCOMPATIBLE' || error.code === 'CONFIG_INVALID')) {
+    if (isLensError(error) && (
+      error.code === 'ADAPTER_INCOMPATIBLE'
+      || error.code === 'CONFIG_INVALID'
+    )) {
       return { ok: false, blocker: { code: error.code, message: error.safeMessage } }
     }
     return { ok: false, blocker: { code: 'INTERNAL_ERROR', message: 'The runtime components could not be initialized.' } }

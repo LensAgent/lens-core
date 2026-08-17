@@ -16,6 +16,7 @@ export interface CapabilityDefinition {
   readonly modelSurfaces: readonly ModelSurface[]
   readonly inputSchema?: TSchema
   readonly outputSchema?: TSchema
+  readonly inputSchemaDialect?: 'typebox' | 'json_schema'
   readonly promptText?: string
   readonly adapterId: string
   readonly staticEffectScope?: EffectScope
@@ -45,6 +46,7 @@ export interface AdapterInput {
   readonly arguments: Readonly<Record<string, unknown>>
   readonly agentId: string | null
   readonly workspaceRoot: string
+  readonly continuation?: Readonly<Record<string, unknown>>
 }
 
 export interface ArtifactCandidate {
@@ -57,8 +59,12 @@ export interface AdapterOutput {
   readonly outcome?: 'success' | 'failed'
   readonly errorCode?: ErrorCode
   readonly text?: string
-  readonly structured?: Readonly<Record<string, unknown>> | readonly unknown[]
+  readonly structured?: unknown
   readonly artifacts?: readonly ArtifactCandidate[]
+  readonly waitForUser?: {
+    readonly prompt: Readonly<Record<string, unknown>>
+    readonly continuation?: Readonly<Record<string, unknown>>
+  }
 }
 
 export interface CapabilityAdapter {

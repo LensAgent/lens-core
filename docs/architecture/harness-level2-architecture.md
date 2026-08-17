@@ -225,7 +225,7 @@ MAC、硬件 ID 和浏览器指纹均由客户端声明。该流程是设备白�
 4. 校验失败时继续使用最后一次有效配置，并发送通知和日志。
 5. 分别列出已热加载的字段和需要重启的字段。
 
-Policy、模型参数、限额和 Capability 分配规则可以热加载。监听地址、TLS 文件和数据库位置必须重启加载。
+Policy、模型参数、限额和 Capability 分配规则可以热加载。监听地址、TLS 文件、数据库位置和 `mcpServers` 必须重启加载。
 
 `active_config_digest` 必须覆盖当前进程实际使用的 effective config。合法文件同时修改两类字段时，effective config 使用新 hot 字段和仍在运行的旧 restart-only 字段。待重启值只进入 `pending_restart`，不能进入 `active_config_digest`。下一次启动成功加载完整文件后，restart-only 值才进入 effective config 和摘要。`file_digest` 始终覆盖磁盘原文。
 
@@ -283,6 +283,14 @@ Root Agent 必须取得 Registry 中全部 `defaultAssignment=all_new_agents` De
 Attempt Schema Manifest 必须按 `kind + capability_id + definition_version` 稳定排序，并保存每项实际发送的全部 model surface。ModelAttempt 创建后，其 Manifest 是独立历史快照，不再要求是当前 Loaded 或 Assigned 集合的子集，也不得因配置、加载状态或 Registry 变化而改变。Definition 在执行时已经无法解析的 Call 必须以 `CAPABILITY_UNAVAILABLE` 失败，系统不得静默替换为同名实现。
 
 配置、核心 Registry 或环境变化后，既有 Agent 的 Assigned Capabilities 不得自动变化。用户必须显式执行 Capability 刷新。刷新只允许在 Agent 没有非终态 Run 时执行，并重建 Catalog；刷新不会自动加载全部 deferred Capability。Root Agent 刷新使用当前 `roles.agent` 选择。Subagent 刷新使用当前 `roles.subagent` 选择，并再次与 Parent 当前 Assignment 取交集。Capability 加载只改变 Assigned 集合内的 Loaded 子集，不等同于刷新，也不绕过 Policy。
+
+### 5.5 MCP Client Adapter
+
+v1 只实现 MCP `2026-07-28` 的 Stateless Streamable HTTP Client。每个 JSON-RPC request 都是独立 `POST`，必须带 `Accept: application/json, text/event-stream`、`MCP-Protocol-Version`、`Mcp-Method` 以及 `tools/call` 所需的 `Mcp-Name`。请求 `params._meta` 必须包含 `io.modelcontextprotocol/protocolVersion`、`io.modelcontextprotocol/clientInfo` 和 `io.modelcontextprotocol/clientCapabilities`。Lens 声明 `elicitation.form` 和 `elicitation.url`，不声明 sampling 或 roots。
+
+`mcpServers.<id>` 至少包含绝对 HTTP(S) `endpoint`，可选静态 Header、环境变量 `SecretReference`、timeout 和 output limit。MCP transport headers 由 Lens 生成，配置不得覆盖。工具目录通过 `tools/list` 获取，cursor 是 opaque string；每页的 `ttlMs` 和 `cacheScope` 只作为缓存提示，MRTR request 不进入缓存。工具名称按 Server 命名空间生成稳定 Capability ID，合法 JSON Schema 和 `x-mcp-header` 才能注册。单 Server discovery、协议或工具校验失败只隔离该 Server/Tool，并记录诊断；不使其他 Server 或整个 readiness 失败。
+
+MCP `tools/call` 的 `resultType=complete` 转为普通 Result：`content` 的 text 进入 normalized text，image/audio/embedded blob 进入 Artifact，resource link 和 `structuredContent` 保留在 structured JSON 中；`isError=true` 形成 `MCP_TOOL_EXECUTION_FAILED`。`outputSchema` 在 Result 进入 Store 前校验。`resultType=input_required` 只接受 `elicitation/create` 的 form 或 url 请求，form content 必须符合 `requestedSchema`，URL response 不得带 content。Lens 将 MRTR continuation 持久化到 `calls.adapter_state_json`，并通过 `WAITING_USER -> QUEUED -> EXECUTING` 继续调用；`requestState` 不解析、不修改。
 
 ## 6. Policy
 
@@ -748,7 +756,7 @@ Worker 与 Harness 具有同一用户权限。本架构不承诺文件、网络�
 
 ### 10.2 Result
 
-每个 Call 最多保存一个规范化 Result。Result 可以包含规范化文本、结构化数据和 Artifact 引用。
+每个 Call 最多保存一个规范化 Result。Result 可以包含规范化文本、任意 JSON 结构化数据和 Artifact 引用。
 
 - 不同时保存 Raw Result 和 PreparedResult。
 - Result 写入后，ContextItem 通过 `result_id` 引用。
@@ -856,5 +864,5 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | A9 Result | 覆盖单一规范化 Result、普通失败不终结 Run、全部 Call 终态后的整批 Yield、截断、Artifact、跨 Agent Result 引用和终态后输出丢弃 |
 | A10 Recovery | 覆盖 ModelAttempt、Worker 和 Server 中断、迟到事件、失败副作用账本、`outcome_unknown`、无自动重试和新对象重试 |
 | A11 Events | 覆盖 `state_revision`、`metadata_revision`、每订阅 sequence、双订阅单播隔离、先订阅后 Snapshot、缓冲事件、`subscription.ready`、心跳发现遗漏、epoch 变化、RuntimeEvent 可丢失、集合级历史分页和暂定事件合同 |
-| A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Tokenizer 占位、重启字段和 UI/Agent 并发修改提示 |
+| A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Tokenizer 占位、MCP `mcpServers` 的 restart-only 配置与脱敏、重启字段和 UI/Agent 并发修改提示 |
 | A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-22、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、HTTP Subagent replay、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail，以及 Runtime 诊断敏感字段边界 |

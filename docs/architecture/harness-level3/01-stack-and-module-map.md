@@ -15,6 +15,7 @@
 | Schema | TypeBox 和 Ajv |
 | 数据库 | SQLite WAL、单连接 Store Actor |
 | 模型 | AI SDK Provider Adapter；`provider/model` 引用；版本化 Model Harness Profile |
+| MCP | MCP `2026-07-28` Stateless Streamable HTTP Client；JSON Schema/Ajv；MRTR |
 | Worker | 普通 OS 子进程 |
 | 日志 | 结构化日志，接收器暂定 |
 
@@ -196,6 +197,7 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - TLS 开关、证书和私钥。
 - SQLite 路径。
 - Artifact 目录。
+- `mcpServers` endpoint、Header、timeout 和 output limit。
 - 核心 migration。
 
 Config Runtime 必须报告 `applied_hot` 和 `pending_restart`。它不得假装已应用需要重启的字段。
@@ -535,6 +537,10 @@ Capability Resolver 可以为大型 Capability Definition 提供稳定 Proxy、C
 
 MCP、LSP、Skill、Browser、Computer、Shell、Git、Filesystem 和 Remote Service 都是 Capability Adapter。ACP、A2A、AG-UI 和 Remote Execution 都是 Protocol 或 Execution Adapter。它们不得成为 Kernel，也不得引入 Workspace Federation、Dashboard 控制平面或第三方 Harness 生命周期统一接口。
 
+MCP Client Adapter 位于 `apps/server/src/modules/mcp/`，通过 `packages/contracts/src/mcp.ts` 的 `McpClientPort` 与 Kernel 边界通信。`McpHttpClient` 只发送每请求 `POST`，支持 JSON 或 request-scoped SSE response，跟随 `tools/list` opaque cursor，并按 `ttlMs`/`cacheScope` 保存有界工具目录缓存。它不执行 `initialize`、不创建 `Mcp-Session-Id`，也不回退到 stdio 或旧 HTTP+SSE。`McpToolAdapter` 把已发现工具映射为 `kind=mcp`，使用 JSON Schema/Ajv 校验参数和输出，并把 `x-mcp-header` 的静态可达 primitive 参数镜像到 `Mcp-Param-*`。
+
+启动装配按 Server 隔离 MCP discovery。网络错误、JSON-RPC 错误、无效 Schema、重复或不支持的工具只记录诊断并跳过对应 Server/Tool；它们不阻断 Lens readiness。MCP 请求声明 `elicitation.form|url`，`input_required` 通过 `WAITING_USER` Call 和 `calls.adapter_state_json` 持久化 MRTR continuation；`requestState` 作为 opaque string 原样回显。MCP 的 Effect Scope 固定为 `full`，`mcp.http` 没有更细并发分析时使用 fail-closed serial Claim。
+
 Worktree 和 Write Lease 必须映射为版本化 Resource Claim。Instance Claim Coordinator 必须在同一临界区完成 Claim admission、并发槽保留和 `QUEUED -> EXECUTING` CAS。Lease 不得建立第二套持久锁或绕过 `outcome_unknown`。
 
 v1 使用 `capability_search` 作为稳定 Proxy。它只解析 Agent 的 Assigned Capability。非空 `load` 只能修改 Loaded 集合。`read_file`、`write_file` 和 `edit_file` 使用规范绝对路径 Resource Claim。任意进程执行使用保守的全局独占 Claim。v1 不持久化独立 Worktree 或 Write Lease 实体。执行期间的进程内 Resource Claim 就是 Write Lease。Runtime 只能在同一 Instance Claim Coordinator 临界区取得和释放该 Lease。
@@ -602,7 +608,7 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 3. 按已校验的 listener 和 TLS 配置绑定 HTTP 或 HTTPS，并进入 health-only 模式。启用 TLS 时不得回退到 HTTP。绑定失败使进程退出。
 4. 读取并校验 `pair.json`。
 5. 打开 SQLite。
-6. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1，再执行 `002-frontend-api.sql` version 2。
+6. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4 和 `005-mcp-mrtr.sql` version 5。
 7. 构造核心模块。
 8. 建立 Capability Registry。
 9. 执行 Recovery。

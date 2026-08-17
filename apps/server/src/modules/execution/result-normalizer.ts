@@ -6,7 +6,7 @@ export interface NormalizedResult {
   readonly outcome: 'success' | 'failed'
   readonly errorCode: ErrorCode | null
   readonly text: string | null
-  readonly structured: Readonly<Record<string, unknown>> | readonly unknown[] | null
+  readonly structured: unknown
   readonly artifacts: readonly ArtifactCandidate[]
   readonly truncated: boolean
   readonly totalBytes: number

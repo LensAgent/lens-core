@@ -433,6 +433,14 @@ Store 验证 Call 为 `WAITING_USER` 且 `expected_revision` 匹配，再读取 
 
 答案不执行任意 Adapter，也不能修改已经终态的 Call。revision 冲突返回 `REVISION_CONFLICT`，结构不合法返回 `USER_INPUT_INVALID`。
 
+### 10.4 MCP `input_required`
+
+MCP `InputRequiredResult` 不在 SQLite 事务内执行外部请求。Execution Runtime 先把 Adapter 返回的 elicitation 请求和 continuation 通过 `PauseCallForUser` 持久化：Call 进入 `WAITING_USER`，`user_prompt_json` 保存 `mcp-input-required-v1` 与 `inputRequests`，`adapter_state_json` 保存版本化 `requestState` 和已有 `inputResponses`。Store 只保存 JSON continuation，不解析或修改 `requestState`。
+
+`AnswerCall` 在 Store 写事务外校验 MCP response 的 action、form primitive content 和 `requestedSchema`，再进入 revision CAS。事务重新确认 Call 仍为 `WAITING_USER`，将当前请求的 response 合并进 continuation，清除 `user_prompt_json`，把 Call 设为 `QUEUED` 并递增 revision。提交后 Direct Call Coordinator 重新取得 Lease 并执行 `tools/call`；MCP Client 必须使用新的 JSON-RPC request ID，并只回显此前存在的 opaque `requestState`。Form `accept` 必须带符合 Schema 的 content；URL response 不得带 content；未知 response key 按 MRTR 规则忽略。
+
+MCP Retry 返回新的 `input_required` 时，旧 continuation 由本次 Adapter 输出替换为新的 request state，同时保留已经收集的 responses。Call 完成、用户取消、shutdown 和 Recovery 都清除 `user_prompt_json` 与 `adapter_state_json`，并且不得自动重试外部 MCP 动作。
+
 ## 11. StartCallExecution
 
 Scheduler 为队首 Partition 调用该 Command。Direct Call Coordinator 也使用该 Command，但不检查 Partition。两者必须先通过 Instance Claim Coordinator。

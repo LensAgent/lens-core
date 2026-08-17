@@ -67,13 +67,15 @@ Kernel 只调用版本化 Port。Adapter 实现 Port，并声明 Adapter ID/vers
 
 Config Runtime 只应用完整且合法的文件。非法变化不会替换最后一次有效配置。
 
-Policy、模型默认值和分配规则可以热加载。监听地址、TLS 和数据库路径需要重启。
+Policy、模型默认值和分配规则可以热加载。监听地址、TLS、数据库路径和 `mcpServers` 需要重启。
 
 v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 migration 或 `Context Build Hook`。插件属于 v2+ 候选能力。
 
 既有 Agent 的 Tool、MCP、Function、Skill、LSP 和 Command Assignment 不自动变化。用户必须在 Agent 空闲时手动刷新。
 
 每个 Agent 使用三层 Capability 集合：Assigned Capabilities 是用户允许的全集，Loaded Capabilities 是已经加载的子集，Attempt Schema Manifest 是本次模型请求真正发送的有序 Capability Definition 输入，包含各 Definition 的 Callable Schema 和/或完整 instruction surface。`capability_search` 始终可用，用轻量 Catalog 发现按需 Capability；新加载的 Definition 从下一次模型请求开始生效。Manifest 在 ModelAttempt 创建时相对于当时的 Loaded 和 Assigned 快照验证，之后保持不变。
+
+`mcpServers` 是 restart-only 配置。启动时，MCP Client Adapter 对每个 Server 使用 `POST` Streamable HTTP 请求 `tools/list`，跟随 opaque `nextCursor`，按 `ttlMs`/`cacheScope` 处理工具目录，并把每个有效工具注册为 `kind=mcp` Capability。发现或单个工具校验失败只跳过对应 Server 或工具，并写诊断，不阻断整个 Lens readiness。当前只实现 MCP `2026-07-28` 的 `tools/list`、`tools/call`、JSON Schema、`x-mcp-header` 和 MRTR；不实现 initialize、Session、stdio、旧 HTTP+SSE、Resources、Prompts、Tasks 或 OAuth。
 
 ## 3. Task 与 Agent
 
@@ -186,6 +188,8 @@ flowchart LR
 
 Model Gateway 流式接收 Provider 输出。所有事件绑定 `attempt_id`，旧 Attempt 的迟到事件只能进入诊断。普通文本只发送 UI delta。当前 Attempt Schema Manifest 中的完整 `tool_use` block 才能创建 Call。
 
+MCP Tool Adapter 使用每请求 metadata：`MCP-Protocol-Version`、`Mcp-Method`、必要时的 `Mcp-Name` 和 `Mcp-Param-*`，并在 JSON-RPC `params._meta` 声明 Lens 的 client info 与 `elicitation.form|url`。MCP Server 返回 `input_required` 时，Lens 把 `elicitation/create` 请求保存为 `WAITING_USER` Call；用户答案通过 revision CAS 写回 `inputResponses`，再以新的 JSON-RPC request ID 重试原 `tools/call`。`requestState` 只按 opaque string 保存和回显。
+
 ```mermaid
 flowchart LR
     STREAM["Model stream"] --> BLOCK["Complete tool_use block"]
@@ -253,7 +257,7 @@ Result 可以乱序完成，但必须按 `call_ordinal` 回传模型。普通 Ca
 
 ## 9. Result 与 Artifact
 
-每个 Call 只保存一个规范化 Result。Lens 不同时保存 Raw Result 和 PreparedResult。
+每个 Call 只保存一个规范化 Result。Lens 不同时保存 Raw Result 和 PreparedResult。Result 的 `structured` 可以是任意 JSON 值；MCP text/image/audio/resource/resource-link content 分别进入文本、Artifact 或结构化结果。
 
 ```mermaid
 flowchart LR

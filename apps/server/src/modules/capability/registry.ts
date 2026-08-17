@@ -14,6 +14,7 @@ import { canonicalJson, digestJson } from '../../shared/codec.js'
 import type { SchemaIssue } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
 import type { DefinitionSnapshot } from '../store/store.js'
+import { assertJsonSchemaValue } from '../../shared/json-schema.js'
 import { capabilityManifestEffectScopes } from './effects.js'
 
 interface RegisteredCapability extends DefinitionSnapshot {
@@ -85,8 +86,12 @@ export class CapabilityRegistry implements ExecutionRegistryPort {
     if (typeof input !== 'object' || input === null || Array.isArray(input)) {
       throw lensError('CALL_ARGUMENTS_INVALID', 'Call arguments must be an object.', 422)
     }
-    if (definition.inputSchema !== undefined && !Value.Check(definition.inputSchema, input)) {
-      throw lensError('CALL_ARGUMENTS_INVALID', 'Call arguments do not match the Capability schema.', 422)
+    if (definition.inputSchema !== undefined) {
+      if (definition.inputSchemaDialect === 'json_schema') {
+        assertJsonSchemaValue(definition.inputSchema, input)
+      } else if (!Value.Check(definition.inputSchema, input)) {
+        throw lensError('CALL_ARGUMENTS_INVALID', 'Call arguments do not match the Capability schema.', 422)
+      }
     }
     return input as Readonly<Record<string, unknown>>
   }

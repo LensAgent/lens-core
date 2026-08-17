@@ -27,12 +27,16 @@ const CORE_RUNTIMES = Object.freeze(['node', 'bun'] as const)
 
 export function createCapabilityAdapterManifest(
   definition: CapabilityDefinition,
-  configSchema?: unknown
+  configSchema?: unknown,
+  additionalPortVersions: Readonly<Record<string, string>> = {}
 ): AdapterManifest {
   return manifest({
     id: definition.adapterId,
     version: definition.version,
-    portVersions: { capability_adapter: PORT_CONTRACT_VERSIONS.capability_adapter },
+    portVersions: {
+      capability_adapter: PORT_CONTRACT_VERSIONS.capability_adapter,
+      ...additionalPortVersions
+    },
     capabilities: [definition.id],
     effectScopes: capabilityManifestEffectScopes(definition),
     configSchemaDigest: digestJson({

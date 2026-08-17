@@ -2,6 +2,7 @@ import type { AdapterManifest } from './adapter.js'
 import type { CapabilityAdapter, CapabilityDefinition } from './capability.js'
 import type { ChangedEntityRef, TrustedIngress } from './domain.js'
 import type { RuntimeEventPublication } from './events.js'
+import type { McpClientPort } from './mcp.js'
 
 export const PORT_CONTRACT_VERSIONS = Object.freeze({
   access: '1.0.0',
@@ -15,7 +16,8 @@ export const PORT_CONTRACT_VERSIONS = Object.freeze({
   model_gateway: '1.0.0',
   tokenizer: '1.0.0',
   cache_planner: '1.0.0',
-  observability: '1.0.0'
+  observability: '1.0.0',
+  mcp_client: '1.0.0'
 })
 
 export const CORE_ACCESS_CONTRACT = Object.freeze({
@@ -51,6 +53,8 @@ export interface StorePort {
 export interface EventPort {
   publish(event: RuntimeEventPublication): void
 }
+
+export type { McpClientPort }
 
 export interface ExecutionRegistryPort {
   registerDefinition(
