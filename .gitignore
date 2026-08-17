@@ -34,11 +34,10 @@ playwright-report/
 **/test-output/
 
 # Local configuration and secrets
-config/*.local.*
-config/*-local.*
-config/*.secret.*
-config/*.secrets.*
-config/*.private.*
+# Any non-example config may contain credentials, private endpoints, or TLS paths.
+config/*
+!config/lens.example.jsonc
+!config/pair.example.json
 secrets/
 credentials/
 **/secrets/
