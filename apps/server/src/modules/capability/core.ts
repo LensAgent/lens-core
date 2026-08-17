@@ -1,5 +1,6 @@
-import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
-import { dirname, relative, resolve } from 'node:path'
+import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
+import { readdirSync, readFileSync, type Dirent } from 'node:fs'
+import { dirname, relative, resolve, sep } from 'node:path'
 import { Type } from '@sinclair/typebox'
 import type {
   AdapterInput,
@@ -7,7 +8,7 @@ import type {
   CapabilityAdapter,
   CapabilityDefinition
 } from '../../../../../packages/contracts/src/index.js'
-import { lensError } from '../../../../../packages/contracts/src/index.js'
+import { lensError, type PolicyValue } from '../../../../../packages/contracts/src/index.js'
 import type { FrontendIngress, LensStore } from '../store/store.js'
 import { runWorker } from '../execution/worker.js'
 import { createCapabilityAdapterManifest } from '../adapters/manifests.js'
@@ -26,6 +27,43 @@ export interface CoreSubagentCreateInput {
   readonly frontendReplay?: FrontendIngress
 }
 
+export interface CoreUserQuestion {
+  readonly version: 'user-question-v1'
+  readonly kind: 'ask_user' | 'policy_approval'
+  readonly question: string
+  readonly options?: readonly {
+    readonly label: string
+    readonly value: string
+    readonly description?: string
+  }[]
+  readonly allowFreeform: boolean
+  readonly multiSelect: boolean
+}
+
+export function userQuestionFromArguments(
+  argumentsValue: Readonly<Record<string, unknown>>
+): CoreUserQuestion {
+  const rawOptions = Array.isArray(argumentsValue.options) ? argumentsValue.options : []
+  const options = rawOptions.flatMap((option) => {
+    if (typeof option !== 'object' || option === null || Array.isArray(option)) return []
+    const record = option as Readonly<Record<string, unknown>>
+    if (typeof record.label !== 'string' || typeof record.value !== 'string') return []
+    return [{
+      label: record.label,
+      value: record.value,
+      ...(typeof record.description === 'string' ? { description: record.description } : {})
+    }]
+  })
+  return {
+    version: 'user-question-v1',
+    kind: 'ask_user',
+    question: String(argumentsValue.question),
+    ...(options.length === 0 ? {} : { options }),
+    allowFreeform: argumentsValue.allow_freeform === true || options.length === 0,
+    multiSelect: argumentsValue.multi_select === true
+  }
+}
+
 export function registerCoreCapabilities(
   registry: CapabilityRegistry,
   dependencies: {
@@ -34,12 +72,19 @@ export function registerCoreCapabilities(
     readonly workerSettings?: () => { readonly timeoutMs: number; readonly outputLimitBytes: number }
     readonly capabilityInputSettings?: () => { readonly searchResultMaxTokens: number }
     readonly createSubagent?: (input: CoreSubagentCreateInput) => Promise<Readonly<Record<string, unknown>>>
+    readonly policyForCapability?: (agentId: string, capabilityId: string) => PolicyValue | undefined
+    readonly compactContext?: (agentId: string) => Promise<Readonly<Record<string, unknown>>>
     readonly logs?: StructuredLogRecorder
   }
 ): void {
   registry.register(
     capabilitySearchDefinition,
-    new CapabilitySearchAdapter(registry, dependencies.store, dependencies.capabilityInputSettings),
+    new CapabilitySearchAdapter(
+      registry,
+      dependencies.store,
+      dependencies.capabilityInputSettings,
+      dependencies.policyForCapability
+    ),
     createCapabilityAdapterManifest(capabilitySearchDefinition, HarnessConfigSchema.properties.capabilityInput)
   )
   registry.register(echoDefinition, new EchoAdapter(), createCapabilityAdapterManifest(echoDefinition))
@@ -54,9 +99,25 @@ export function registerCoreCapabilities(
     createCapabilityAdapterManifest(fileWriteDefinition)
   )
   registry.register(
-    commandRunDefinition,
-    new CommandRunAdapter(dependencies.workspaceRoot, dependencies.workerSettings, dependencies.logs),
-    createCapabilityAdapterManifest(commandRunDefinition, HarnessConfigSchema.properties.worker)
+    terminalCommandRunDefinition,
+    new TerminalCommandRunAdapter(dependencies.workspaceRoot, dependencies.workerSettings, dependencies.logs),
+    createCapabilityAdapterManifest(terminalCommandRunDefinition, HarnessConfigSchema.properties.worker)
+  )
+  registry.register(editFileDefinition, new EditFileAdapter(dependencies.workspaceRoot), createCapabilityAdapterManifest(editFileDefinition))
+  registry.register(globDefinition, new GlobAdapter(dependencies.workspaceRoot), createCapabilityAdapterManifest(globDefinition))
+  registry.register(grepDefinition, new GrepAdapter(dependencies.workspaceRoot), createCapabilityAdapterManifest(grepDefinition))
+  registry.register(updatePlanDefinition, new UpdatePlanAdapter(dependencies.store), createCapabilityAdapterManifest(updatePlanDefinition))
+  registry.register(updateTodoDefinition, new UpdatePlanAdapter(dependencies.store), createCapabilityAdapterManifest(updateTodoDefinition))
+  registry.register(askUserDefinition, new AskUserAdapter(), createCapabilityAdapterManifest(askUserDefinition))
+  registry.register(
+    slashCommandListDefinition,
+    new SlashCommandListAdapter(registry, dependencies.policyForCapability),
+    createCapabilityAdapterManifest(slashCommandListDefinition)
+  )
+  registry.register(
+    slashCommandRunDefinition,
+    new SlashCommandRunAdapter(registry),
+    createCapabilityAdapterManifest(slashCommandRunDefinition)
   )
   registry.register(subagentCreateDefinition, new SubagentCreateAdapter(
     dependencies.store,
@@ -72,6 +133,17 @@ export function registerCoreCapabilities(
     new SubagentBroadcastAdapter(dependencies.store),
     createCapabilityAdapterManifest(subagentBroadcastDefinition)
   )
+  registry.register(
+    subagentWaitDefinition,
+    new SubagentWaitAdapter(dependencies.store),
+    createCapabilityAdapterManifest(subagentWaitDefinition)
+  )
+  registry.register(
+    compactCommandDefinition,
+    new CompactCommandAdapter(dependencies.compactContext),
+    createCapabilityAdapterManifest(compactCommandDefinition)
+  )
+  registerWorkspaceSlashCommands(registry, dependencies.workspaceRoot)
 }
 
 const capabilitySearchDefinition: CapabilityDefinition = {
@@ -125,16 +197,16 @@ const echoDefinition: CapabilityDefinition = {
 }
 
 const fileReadDefinition: CapabilityDefinition = {
-  id: 'workspace_file_read',
+  id: 'read_file',
   version: '1.0.0',
-  name: 'Workspace File Read',
+  name: 'Read File',
   kind: 'tool',
   shortDescription: 'Read a UTF-8 file under the configured workspace.',
   searchHints: ['file', 'read', 'workspace'],
   loadMode: 'deferred',
   modelSurfaces: ['callable_schema'],
   inputSchema: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
-  adapterId: 'core.workspace-file-read',
+  adapterId: 'core.read-file',
   staticEffectScope: 'read_only',
   concurrencyAnalyzerId: 'core.file',
   defaultAssignment: 'all_new_agents',
@@ -143,9 +215,9 @@ const fileReadDefinition: CapabilityDefinition = {
 }
 
 const fileWriteDefinition: CapabilityDefinition = {
-  id: 'workspace_file_write',
+  id: 'write_file',
   version: '1.0.0',
-  name: 'Workspace File Write',
+  name: 'Write File',
   kind: 'tool',
   shortDescription: 'Write a UTF-8 file under the configured workspace.',
   searchHints: ['file', 'write', 'workspace'],
@@ -155,7 +227,7 @@ const fileWriteDefinition: CapabilityDefinition = {
     { path: Type.String({ minLength: 1 }), content: Type.String() },
     { additionalProperties: false }
   ),
-  adapterId: 'core.workspace-file-write',
+  adapterId: 'core.write-file',
   staticEffectScope: 'workspace_write',
   concurrencyAnalyzerId: 'core.file',
   defaultAssignment: 'all_new_agents',
@@ -163,11 +235,11 @@ const fileWriteDefinition: CapabilityDefinition = {
   outputLimitBytes: 1048576
 }
 
-const commandRunDefinition: CapabilityDefinition = {
-  id: 'command_run',
+const terminalCommandRunDefinition: CapabilityDefinition = {
+  id: 'terminal_command_run',
   version: '1.0.0',
-  name: 'Command Run',
-  kind: 'command',
+  name: 'Terminal Command Run',
+  kind: 'tool',
   shortDescription: 'Run a process with explicit arguments and environment.',
   searchHints: ['process', 'shell', 'command'],
   loadMode: 'deferred',
@@ -181,10 +253,184 @@ const commandRunDefinition: CapabilityDefinition = {
     },
     { additionalProperties: false }
   ),
-  adapterId: 'core.command-run',
+  adapterId: 'core.terminal-command-run',
   staticEffectScope: 'full',
   concurrencyAnalyzerId: 'core.process',
-  defaultAssignment: 'none',
+  defaultAssignment: 'configured',
+  timeoutMs: 120000,
+  outputLimitBytes: 1048576
+}
+
+const editFileDefinition: CapabilityDefinition = {
+  id: 'edit_file',
+  version: '1.0.0',
+  name: 'Edit File',
+  kind: 'tool',
+  shortDescription: 'Replace an exact string in a UTF-8 workspace file.',
+  searchHints: ['file', 'edit', 'replace', 'patch'],
+  loadMode: 'deferred',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({
+    path: Type.String({ minLength: 1 }),
+    old_string: Type.String({ minLength: 1 }),
+    new_string: Type.String(),
+    replace_all: Type.Optional(Type.Boolean())
+  }, { additionalProperties: false }),
+  adapterId: 'core.edit-file',
+  staticEffectScope: 'workspace_write',
+  concurrencyAnalyzerId: 'core.file',
+  defaultAssignment: 'all_new_agents',
+  timeoutMs: 30000,
+  outputLimitBytes: 262144
+}
+
+const globDefinition: CapabilityDefinition = {
+  id: 'glob',
+  version: '1.0.0',
+  name: 'Glob',
+  kind: 'tool',
+  shortDescription: 'Find workspace files matching a glob pattern.',
+  searchHints: ['file', 'find', 'glob', 'list'],
+  loadMode: 'deferred',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({
+    pattern: Type.String({ minLength: 1 }),
+    path: Type.Optional(Type.String({ minLength: 1 })),
+    include_hidden: Type.Optional(Type.Boolean()),
+    max_results: Type.Optional(Type.Integer({ minimum: 1, maximum: 10000 }))
+  }, { additionalProperties: false }),
+  adapterId: 'core.glob',
+  staticEffectScope: 'read_only',
+  concurrencyAnalyzerId: 'core.file-search',
+  defaultAssignment: 'all_new_agents',
+  timeoutMs: 30000,
+  outputLimitBytes: 1048576
+}
+
+const grepDefinition: CapabilityDefinition = {
+  id: 'grep',
+  version: '1.0.0',
+  name: 'Grep',
+  kind: 'tool',
+  shortDescription: 'Search UTF-8 workspace files for a text or regular expression.',
+  searchHints: ['file', 'search', 'grep', 'text'],
+  loadMode: 'deferred',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({
+    pattern: Type.String({ minLength: 1 }),
+    path: Type.Optional(Type.String({ minLength: 1 })),
+    glob: Type.Optional(Type.String({ minLength: 1 })),
+    literal: Type.Optional(Type.Boolean()),
+    case_sensitive: Type.Optional(Type.Boolean()),
+    include_hidden: Type.Optional(Type.Boolean()),
+    max_results: Type.Optional(Type.Integer({ minimum: 1, maximum: 10000 })),
+    max_bytes_per_file: Type.Optional(Type.Integer({ minimum: 1, maximum: 10485760 }))
+  }, { additionalProperties: false }),
+  adapterId: 'core.grep',
+  staticEffectScope: 'read_only',
+  concurrencyAnalyzerId: 'core.file-search',
+  defaultAssignment: 'all_new_agents',
+  timeoutMs: 30000,
+  outputLimitBytes: 2097152
+}
+
+const planInputSchema = Type.Object({
+  explanation: Type.Optional(Type.String()),
+  plan: Type.Array(Type.Object({
+    step: Type.String({ minLength: 1 }),
+    status: Type.Union([
+      Type.Literal('pending'), Type.Literal('in_progress'), Type.Literal('completed')
+    ])
+  }, { additionalProperties: false }), { maxItems: 100 })
+}, { additionalProperties: false })
+
+const updatePlanDefinition: CapabilityDefinition = {
+  id: 'update_plan',
+  version: '1.0.0',
+  name: 'Update Plan',
+  kind: 'tool',
+  shortDescription: 'Replace the current Agent execution plan.',
+  searchHints: ['plan', 'progress', 'todo', 'steps'],
+  loadMode: 'eager',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: planInputSchema,
+  adapterId: 'core.update-plan',
+  staticEffectScope: 'workspace_write',
+  concurrencyAnalyzerId: 'core.agent-capabilities',
+  defaultAssignment: 'all_new_agents',
+  timeoutMs: 5000,
+  outputLimitBytes: 262144
+}
+
+const updateTodoDefinition: CapabilityDefinition = {
+  ...updatePlanDefinition,
+  id: 'update_todo',
+  name: 'Update Todo',
+  adapterId: 'core.update-todo'
+}
+
+const askUserDefinition: CapabilityDefinition = {
+  id: 'ask_user',
+  version: '1.0.0',
+  name: 'Ask User',
+  kind: 'tool',
+  shortDescription: 'Pause the current Agent and request a structured user answer.',
+  searchHints: ['user', 'question', 'input', 'choice', 'approval'],
+  loadMode: 'eager',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({
+    question: Type.String({ minLength: 1 }),
+    options: Type.Optional(Type.Array(Type.Object({
+      label: Type.String({ minLength: 1 }),
+      value: Type.String({ minLength: 1 }),
+      description: Type.Optional(Type.String())
+    }, { additionalProperties: false }), { maxItems: 100 })),
+    allow_freeform: Type.Optional(Type.Boolean()),
+    multi_select: Type.Optional(Type.Boolean())
+  }, { additionalProperties: false }),
+  adapterId: 'core.ask-user',
+  staticEffectScope: 'read_only',
+  concurrencyAnalyzerId: 'core.read-only',
+  defaultAssignment: 'all_new_agents',
+  timeoutMs: 86400000,
+  outputLimitBytes: 262144
+}
+
+const slashCommandListDefinition: CapabilityDefinition = {
+  id: 'slash_command_list',
+  version: '1.0.0',
+  name: 'Slash Command List',
+  kind: 'tool',
+  shortDescription: 'List the available user slash commands and their input schemas.',
+  searchHints: ['slash', 'command', 'list', 'discover'],
+  loadMode: 'eager',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({}, { additionalProperties: false }),
+  adapterId: 'core.slash-command-list',
+  staticEffectScope: 'read_only',
+  concurrencyAnalyzerId: 'core.read-only',
+  defaultAssignment: 'all_new_agents',
+  timeoutMs: 5000,
+  outputLimitBytes: 524288
+}
+
+const slashCommandRunDefinition: CapabilityDefinition = {
+  id: 'slash_command_run',
+  version: '1.0.0',
+  name: 'Slash Command Run',
+  kind: 'tool',
+  shortDescription: 'Invoke a user slash command such as /compact.',
+  searchHints: ['slash', 'command', 'run', 'invoke'],
+  loadMode: 'eager',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({
+    command: Type.String({ minLength: 1 }),
+    arguments: Type.Optional(Type.Record(Type.String({ minLength: 1 }), Type.Unknown()))
+  }, { additionalProperties: false }),
+  adapterId: 'core.slash-command-run',
+  staticEffectScope: 'full',
+  concurrencyAnalyzerId: 'core.agent-capabilities',
+  defaultAssignment: 'all_new_agents',
   timeoutMs: 120000,
   outputLimitBytes: 1048576
 }
@@ -231,20 +477,53 @@ const subagentBroadcastDefinition: CapabilityDefinition = {
   timeoutMs: 30000, outputLimitBytes: 262144
 }
 
+const subagentWaitDefinition: CapabilityDefinition = {
+  id: 'subagent_wait', version: '1.0.0', name: 'Subagent Wait', kind: 'tool',
+  shortDescription: 'Wait for a Subagent to finish its active Run or send a message.',
+  searchHints: ['agent', 'wait', 'child', 'message'], loadMode: 'eager',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({
+    targetAgentId: Type.String({ minLength: 1 }),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 120000 }))
+  }, { additionalProperties: false }),
+  adapterId: 'core.subagent-wait', staticEffectScope: 'read_only',
+  concurrencyAnalyzerId: 'core.subagent-wait', defaultAssignment: 'all_new_agents',
+  timeoutMs: 125000, outputLimitBytes: 262144
+}
+
+const compactCommandDefinition: CapabilityDefinition = {
+  id: 'compact', version: '1.0.0', name: '/compact', kind: 'command',
+  shortDescription: 'Compact the current Agent Context.',
+  searchHints: ['slash', 'compact', 'context'], loadMode: 'eager',
+  modelSurfaces: ['prompt_instruction'],
+  promptText: 'Invoke /compact when the current Context should be compacted before continuing.',
+  adapterId: 'core.slash-command-compact', staticEffectScope: 'full',
+  concurrencyAnalyzerId: 'core.agent-capabilities', defaultAssignment: 'all_new_agents',
+  timeoutMs: 120000, outputLimitBytes: 1048576
+}
+
 class CapabilitySearchAdapter implements CapabilityAdapter {
   constructor(
     private readonly registry: CapabilityRegistry,
     private readonly store: LensStore,
-    private readonly settings: (() => { readonly searchResultMaxTokens: number }) | undefined
+    private readonly settings: (() => { readonly searchResultMaxTokens: number }) | undefined,
+    private readonly policyForCapability?: (agentId: string, capabilityId: string) => PolicyValue | undefined
   ) {}
 
   async execute(input: AdapterInput): Promise<AdapterOutput> {
     const query = String(input.arguments.query)
     const kinds = Array.isArray(input.arguments.kinds) ? input.arguments.kinds as string[] : undefined
     const limit = typeof input.arguments.limit === 'number' ? input.arguments.limit : 20
-    const catalog = input.agentId === null
+    const agentId = input.agentId
+    const policyForCapability = this.policyForCapability
+    const slashCommandsEnabled = agentId === null || policyForCapability === undefined
+      || policyForCapability(agentId, 'slash_command_run') !== undefined
+    const catalog = agentId === null
       ? this.registry.catalog()
-      : this.store.assignedCapabilityCatalog(input.agentId)
+      : this.store.assignedCapabilityCatalog(agentId).filter((entry) => entry.capability_id === 'capability_search'
+        || (entry.kind === 'command' && slashCommandsEnabled)
+        || policyForCapability === undefined
+        || policyForCapability(agentId, entry.capability_id) !== undefined)
     const matches = this.registry.catalog(undefined, query)
       .filter((entry) => catalog.some((assigned) => assigned.capability_id === entry.capability_id))
       .filter((entry) => kinds === undefined || kinds.includes(entry.kind))
@@ -310,7 +589,7 @@ class FileWriteAdapter implements CapabilityAdapter {
   }
 }
 
-class CommandRunAdapter implements CapabilityAdapter {
+class TerminalCommandRunAdapter implements CapabilityAdapter {
   constructor(
     private readonly root: string,
     private readonly settings: (() => { readonly timeoutMs: number; readonly outputLimitBytes: number }) | undefined,
@@ -324,7 +603,7 @@ class CommandRunAdapter implements CapabilityAdapter {
       timeoutMs: input.capability.timeoutMs,
       outputLimitBytes: input.capability.outputLimitBytes
     }
-    const output = await runWorker({
+      const output = await runWorker({
       callId: input.callId,
       command: String(input.arguments.command),
       args: Array.isArray(input.arguments.args) ? input.arguments.args.map(String) : [],
@@ -351,6 +630,199 @@ class CommandRunAdapter implements CapabilityAdapter {
         stderr_truncated: output.stderrTruncated
       }
     }
+  }
+}
+
+class EditFileAdapter implements CapabilityAdapter {
+  constructor(private readonly root: string) {}
+
+  async execute(input: AdapterInput): Promise<AdapterOutput> {
+    const path = await withinWorkspace(this.root, String(input.arguments.path), false)
+    const oldString = String(input.arguments.old_string)
+    const newString = String(input.arguments.new_string)
+    const content = await readFile(path, 'utf8')
+    const occurrences = content.split(oldString).length - 1
+    if (occurrences === 0) {
+      throw lensError('CALL_ARGUMENTS_INVALID', 'The old_string was not found in the file.', 422)
+    }
+    if (occurrences > 1 && input.arguments.replace_all !== true) {
+      throw lensError('CALL_ARGUMENTS_INVALID', 'The old_string occurs more than once; set replace_all to edit all matches.', 422)
+    }
+    const updated = input.arguments.replace_all === true
+      ? content.split(oldString).join(newString)
+      : content.replace(oldString, newString)
+    await writeFile(path, updated, 'utf8')
+    return {
+      structured: {
+        path: relative(this.root, path),
+        replacements: input.arguments.replace_all === true ? occurrences : 1,
+        bytes: Buffer.byteLength(updated)
+      }
+    }
+  }
+}
+
+class GlobAdapter implements CapabilityAdapter {
+  constructor(private readonly root: string) {}
+
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
+    const pattern = String(input.arguments.pattern)
+    const matcher = globMatcher(pattern)
+    const files = await workspaceFiles(
+      this.root,
+      typeof input.arguments.path === 'string' ? input.arguments.path : '.',
+      input.arguments.include_hidden === true,
+      signal
+    )
+    const maximum = positiveLimit(input.arguments.max_results, 1000)
+    const matches = files
+      .map((file) => file.relativePath)
+      .filter((path) => matcher.test(path))
+      .sort(compareCodePoint)
+    const selected = matches.slice(0, maximum)
+    return {
+      text: selected.join('\n'),
+      structured: { matches: selected, count: selected.length, truncated: matches.length > selected.length }
+    }
+  }
+}
+
+class GrepAdapter implements CapabilityAdapter {
+  constructor(private readonly root: string) {}
+
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
+    const pattern = createSearchRegExp(String(input.arguments.pattern), input.arguments)
+    const fileMatcher = typeof input.arguments.glob === 'string'
+      ? globMatcher(input.arguments.glob)
+      : null
+    const files = await workspaceFiles(
+      this.root,
+      typeof input.arguments.path === 'string' ? input.arguments.path : '.',
+      input.arguments.include_hidden === true,
+      signal
+    )
+    const maximum = positiveLimit(input.arguments.max_results, 1000)
+    const maxBytes = positiveLimit(input.arguments.max_bytes_per_file, 1048576)
+    const matches: Array<Readonly<Record<string, unknown>>> = []
+    let truncated = false
+    for (const file of files) {
+      if (fileMatcher !== null && !fileMatcher.test(file.relativePath)) continue
+      if (signal.aborted) throw new DOMException('The search was cancelled.', 'AbortError')
+      const bytes = await readFile(file.absolutePath)
+      if (bytes.includes(0)) continue
+      const text = bytes.subarray(0, maxBytes).toString('utf8')
+      const lines = text.split(/\r?\n/u)
+      for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index] ?? ''
+        pattern.lastIndex = 0
+        if (!pattern.test(line)) continue
+        if (matches.length >= maximum) {
+          truncated = true
+          break
+        }
+        matches.push({ path: file.relativePath, line: index + 1, text: line })
+      }
+      if (truncated) break
+    }
+    return {
+      text: matches.map((match) => `${String(match.path)}:${String(match.line)}:${String(match.text)}`).join('\n'),
+      structured: { matches, count: matches.length, truncated }
+    }
+  }
+}
+
+class UpdatePlanAdapter implements CapabilityAdapter {
+  constructor(private readonly store: LensStore) {}
+
+  async execute(input: AdapterInput): Promise<AdapterOutput> {
+    if (input.agentId === null) throw lensError('CALL_ARGUMENTS_INVALID', 'A Plan requires an Agent context.', 422)
+    const plan = Array.isArray(input.arguments.plan)
+      ? input.arguments.plan as readonly Readonly<Record<string, unknown>>[]
+      : []
+    const explanation = typeof input.arguments.explanation === 'string' ? input.arguments.explanation : null
+    return { structured: await this.store.updateAgentPlan(input.agentId, plan, explanation) }
+  }
+}
+
+class AskUserAdapter implements CapabilityAdapter {
+  execute(): Promise<AdapterOutput> {
+    return Promise.reject(lensError('CALL_STATE_CONFLICT', 'Ask User Calls must be answered by the user.', 409))
+  }
+}
+
+class SlashCommandListAdapter implements CapabilityAdapter {
+  constructor(
+    private readonly registry: CapabilityRegistry,
+    private readonly policyForCapability?: (agentId: string, capabilityId: string) => PolicyValue | undefined
+  ) {}
+
+  execute(input: AdapterInput): Promise<AdapterOutput> {
+    const agentId = input.agentId
+    const policyForCapability = this.policyForCapability
+    const slashCommandsEnabled = agentId === null || policyForCapability === undefined
+      || policyForCapability(agentId, 'slash_command_run') !== undefined
+    const commands = this.registry.catalog('command').flatMap((entry) => {
+      const commandPolicy = agentId === null || policyForCapability === undefined
+        ? undefined
+        : policyForCapability(agentId, entry.capability_id)
+      if (!slashCommandsEnabled && commandPolicy === undefined) return []
+      const definition = this.registry.resolve(entry.capability_id).definition
+      return [{
+        name: `/${entry.capability_id}`,
+        capability_id: entry.capability_id,
+        description: entry.short_description,
+        input_schema: definition.inputSchema ?? null,
+        definition_version: entry.definition_version
+      }]
+    })
+    return Promise.resolve({ structured: { commands } })
+  }
+}
+
+class SlashCommandRunAdapter implements CapabilityAdapter {
+  constructor(private readonly registry: CapabilityRegistry) {}
+
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
+    const commandId = normalizeSlashCommand(String(input.arguments.command))
+    if (!this.registry.catalog('command').some((entry) => entry.capability_id === commandId)) {
+      throw lensError('SLASH_COMMAND_NOT_FOUND', 'The requested slash command is not registered.', 422)
+    }
+    const registered = this.registry.resolve(commandId)
+    if (registered.definition.kind !== 'command') {
+      throw lensError('SLASH_COMMAND_NOT_FOUND', 'The requested slash command is not registered.', 422)
+    }
+    const commandArguments = input.arguments.arguments === undefined
+      ? {}
+      : input.arguments.arguments as Readonly<Record<string, unknown>>
+    const argumentsValue = registered.definition.inputSchema === undefined
+      ? commandArguments
+      : this.registry.validateArguments(commandId, commandArguments)
+    return registered.adapter.execute({
+      callId: `${input.callId}:slash:${commandId}`,
+      capability: registered.definition,
+      arguments: argumentsValue,
+      agentId: input.agentId,
+      workspaceRoot: input.workspaceRoot
+    }, signal)
+  }
+}
+
+class CompactCommandAdapter implements CapabilityAdapter {
+  constructor(private readonly compactContext?: (agentId: string) => Promise<Readonly<Record<string, unknown>>>) {}
+
+  async execute(input: AdapterInput): Promise<AdapterOutput> {
+    if (input.agentId === null || this.compactContext === undefined) {
+      throw lensError('SLASH_COMMAND_NOT_FOUND', 'The /compact command requires an active Agent Runtime.', 422)
+    }
+    return { structured: await this.compactContext(input.agentId) }
+  }
+}
+
+class WorkspaceSlashCommandAdapter implements CapabilityAdapter {
+  constructor(private readonly filePath: string) {}
+
+  async execute(): Promise<AdapterOutput> {
+    return { text: await readFile(this.filePath, 'utf8'), structured: { command_file: true } }
   }
 }
 
@@ -402,6 +874,158 @@ class SubagentBroadcastAdapter implements CapabilityAdapter {
     const created = await this.store.broadcastSubagentMessage(input.agentId, String(input.arguments.message))
     return { structured: { deliveries: created } }
   }
+}
+
+class SubagentWaitAdapter implements CapabilityAdapter {
+  constructor(private readonly store: LensStore) {}
+
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
+    if (input.agentId === null) throw lensError('SUBAGENT_TARGET_INVALID', 'A Direct Call cannot wait for a Subagent.', 422)
+    const timeoutMs = positiveLimit(input.arguments.timeoutMs, 30000)
+    return {
+      structured: await this.store.waitForSubagent(
+        input.agentId,
+        String(input.arguments.targetAgentId),
+        timeoutMs,
+        signal
+      )
+    }
+  }
+}
+
+function registerWorkspaceSlashCommands(registry: CapabilityRegistry, workspaceRoot: string): void {
+  const commandRoot = resolve(workspaceRoot, '.lens', 'commands')
+  let entries: readonly Dirent[]
+  try {
+    entries = readdirSync(commandRoot, { withFileTypes: true })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  const registered = new Set(registry.catalog('command').map((entry) => entry.capability_id))
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue
+    const id = entry.name.slice(0, -3)
+    if (!/^[A-Za-z0-9._:-]{1,128}$/u.test(id)) continue
+    if (registered.has(id)) {
+      throw lensError('CAPABILITY_CONFLICT', `Duplicate Capability ID: ${id}`, 503)
+    }
+    const filePath = resolve(commandRoot, entry.name)
+    const firstLine = readFileSync(filePath, 'utf8').split(/\r?\n/u).find((line) => line.trim().length > 0)
+    const description = firstLine?.replace(/^#+\s*/u, '').trim() || `User slash command /${id}.`
+    const definition: CapabilityDefinition = {
+      id,
+      version: '1.0.0',
+      name: `/${id}`,
+      kind: 'command',
+      shortDescription: description,
+      searchHints: ['slash', 'command', id],
+      loadMode: 'deferred',
+      modelSurfaces: ['prompt_instruction'],
+      promptText: `The user command /${id} is available through slash_command_run.`,
+      adapterId: `core.user-command-${id}`,
+      staticEffectScope: 'full',
+      concurrencyAnalyzerId: 'core.agent-capabilities',
+      defaultAssignment: 'all_new_agents',
+      timeoutMs: 120000,
+      outputLimitBytes: 1048576
+    }
+    registry.register(definition, new WorkspaceSlashCommandAdapter(filePath), createCapabilityAdapterManifest(definition))
+    registered.add(id)
+  }
+}
+
+async function workspaceFiles(
+  root: string,
+  startPath: string,
+  includeHidden: boolean,
+  signal: AbortSignal
+): Promise<readonly { readonly absolutePath: string; readonly relativePath: string }[]> {
+  const start = await withinWorkspace(root, startPath, false)
+  const startInfo = await lstat(start)
+  const result: Array<{ readonly absolutePath: string; readonly relativePath: string }> = []
+  const visit = async (absolutePath: string, relativePath: string): Promise<void> => {
+    if (signal.aborted) throw new DOMException('The file operation was cancelled.', 'AbortError')
+    const info = await lstat(absolutePath)
+    if (info.isFile()) {
+      result.push({ absolutePath, relativePath })
+      return
+    }
+    if (!info.isDirectory()) return
+    const entries = await readdir(absolutePath, { withFileTypes: true })
+    for (const entry of entries) {
+      if (!includeHidden && entry.name.startsWith('.')) continue
+      if (entry.isSymbolicLink()) continue
+      const childAbsolute = resolve(absolutePath, entry.name)
+      const childRelative = relativePath === '' ? entry.name : `${relativePath}/${entry.name}`
+      if (!isWithin(await realpath(resolve(root)), childAbsolute)) continue
+      await visit(childAbsolute, childRelative.replaceAll(sep, '/'))
+    }
+  }
+  const relativeStart = relative(root, start).replaceAll(sep, '/')
+  if (!includeHidden && relativeStart.split('/').some((part) => part.startsWith('.'))) return []
+  if (startInfo.isFile()) {
+    return [{ absolutePath: start, relativePath: relativeStart }]
+  }
+  await visit(start, relativeStart)
+  return result.sort((left, right) => compareCodePoint(left.relativePath, right.relativePath))
+}
+
+function createSearchRegExp(pattern: string, argumentsValue: Readonly<Record<string, unknown>>): RegExp {
+  const source = argumentsValue.literal === true ? escapeRegExp(pattern) : pattern
+  try {
+    return new RegExp(source, argumentsValue.case_sensitive === false ? 'iu' : 'u')
+  } catch (error) {
+    throw lensError('CALL_ARGUMENTS_INVALID', 'The grep pattern is not a valid regular expression.', 422, { cause: error })
+  }
+}
+
+function globMatcher(pattern: string): RegExp {
+  const normalized = pattern.replaceAll('\\', '/')
+  if (normalized.startsWith('/')) throw lensError('CALL_ARGUMENTS_INVALID', 'The glob pattern must be workspace-relative.', 422)
+  const hasSlash = normalized.includes('/')
+  let source = '^'
+  if (!hasSlash) source += '(?:.*/)?'
+  for (let index = 0; index < normalized.length; index += 1) {
+    const character = normalized[index]
+    if (character === undefined) continue
+    if (character === '*' && normalized[index + 1] === '*') {
+      index += 1
+      if (normalized[index + 1] === '/') {
+        index += 1
+        source += '(?:.*/)?'
+      } else {
+        source += '.*'
+      }
+    } else if (character === '*') {
+      source += '[^/]*'
+    } else if (character === '?') {
+      source += '[^/]'
+    } else {
+      source += escapeRegExp(character)
+    }
+  }
+  return new RegExp(`${source}$`, 'u')
+}
+
+function normalizeSlashCommand(value: string): string {
+  const normalized = value.trim().replace(/^\/+/, '')
+  if (!/^[A-Za-z0-9._:-]{1,128}$/u.test(normalized)) {
+    throw lensError('SLASH_COMMAND_NOT_FOUND', 'The slash command name is invalid.', 422)
+  }
+  return normalized
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function positiveLimit(value: unknown, fallback: number): number {
+  return Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : fallback
+}
+
+function compareCodePoint(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0
 }
 
 async function withinWorkspace(root: string, path: string, allowMissing: boolean): Promise<string> {

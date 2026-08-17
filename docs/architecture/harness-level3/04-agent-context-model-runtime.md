@@ -80,6 +80,12 @@ READY -> RUNNING -> WAITING -> READY
 - `RUNNING` 表示 Step 正在准备或接收模型流。
 - `WAITING` 表示模型流已关闭，Step 正在等待 Review、用户决定、Call 执行或 Yield。
 
+Agent Plan 是 Agent detail 的持久化交互状态，不属于 Context。`update_plan` 与 `update_todo` 接收同一 Schema：最多 100 个 `{ step, status }` 项，状态为 `pending|in_progress|completed`，并可带 `explanation`。两个 Capability 更新同一 `agent_plans` 行，返回新的 Plan revision。
+
+`ask_user`、Policy `ask` 和 Auto Review 未通过都使用 `user-question-v1`。它们在用户回答前保持 `WAITING_USER`，不能调用 Adapter。答案通过 `POST /api/v1/calls/:call_id/answer` 的 Store CAS 提交；`ask_user` 生成 Result，Policy approval 则把 Call 重新放入 `QUEUED`。
+
+`subagent_wait` 只能等待同 Task 的 Subagent。Store 反复读取目标活动 Run 和当前 Agent Session 中来自目标的 PendingMessage；任一目标 Run 终结或消息出现即返回。等待只保留进程内 AbortSignal 和超时，不创建新的 Run、Message 或 Result；PendingMessage 仍由后续 `BeginStep` 按正常 FIFO 规则消费。
+
 Call 从 `QUEUED` 进入 `EXECUTING` 时，Run 保持 `WAITING`。Yield 完成后，Store 设置 `tool_continuation_pending=true`，并把 Run 设为 `READY`。Tool Result 必须通过下一 Step 的模型请求发送。该 Step 不依赖新 PendingMessage。
 
 模型流在没有 Call 时直接完成 Step。有 PendingMessage 时，Run 可以从 `RUNNING` 进入 `READY`。

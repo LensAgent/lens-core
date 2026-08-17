@@ -389,6 +389,7 @@ export interface CallSummary extends Revisioned {
   readonly effect_scope: 'read_only' | 'workspace_write' | 'external' | 'full' | null
   readonly state: 'WAITING_REVIEW' | 'WAITING_USER' | 'QUEUED' | 'EXECUTING' | 'COMPLETED' | 'YIELDED'
   readonly auto_review_passed: boolean | null
+  readonly user_prompt: Readonly<Record<string, unknown>> | null
   readonly outcome: 'success' | 'failed' | 'cancelled' | 'interrupted' | null
   readonly outcome_unknown: boolean
   readonly error_code: string | null
@@ -1019,6 +1020,11 @@ export interface DecideCallRequest {
   readonly expected_revision: number
 }
 
+export interface AnswerCallRequest {
+  readonly expected_revision: number
+  readonly answer: unknown
+}
+
 export interface IncludeResultRequest {
   readonly agent_id: string
   readonly expected_context_revision: number
@@ -1038,6 +1044,7 @@ export interface CallDetail {
     readonly claims: readonly ResourceClaimDocument[]
     readonly reason: string
   }
+  readonly user_prompt: Readonly<Record<string, unknown>> | null
   readonly result_id: string | null
   readonly agent_id: string | null
 }
@@ -1067,11 +1074,12 @@ export interface ResultDocument {
 | POST | `/api/v1/calls/:call_id/approve` | `DecideCallRequest` | `CallDecisionResponse`，`result=null` |
 | POST | `/api/v1/calls/:call_id/reject` | `DecideCallRequest` | `CallDecisionResponse`，包含取消 Result |
 | POST | `/api/v1/calls/:call_id/cancel` | `DecideCallRequest` | `CallDecisionResponse` |
+| POST | `/api/v1/calls/:call_id/answer` | `AnswerCallRequest` | `CallDecisionResponse` |
 | GET | `/api/v1/results/:result_id` | 无 | `ResultDocument` |
 | POST | `/api/v1/results/:result_id/include` | `IncludeResultRequest` | `ContextItemSummary`，状态 `201` |
 | GET | `/api/v1/artifacts/:artifact_id` | `ArtifactHeaders` | Artifact bytes、`ETag=sha256`；Range 成功返回 `206` |
 
-approve/reject 只接受 `WAITING_USER`。`WAITING_REVIEW` 必须等待 Policy Auto Review 完成或被取消。Direct Call 请求键冲突返回 `409 DIRECT_REQUEST_KEY_CONFLICT`。
+approve/reject 只接受 `WAITING_USER`。`ask_user` Call 必须使用 `answer`，不能使用 approve。`answer` 同时处理 `ask_user`、Policy `ask` 和 Auto Review 未通过后的 `policy_approval`，要求 `expected_revision` 匹配；答案无效返回 `422 USER_INPUT_INVALID`。批准 Policy Call 后重新进入 `QUEUED`，回答 `ask_user` 后创建 Result。`WAITING_REVIEW` 必须等待 Policy Auto Review 完成或被取消。Direct Call 请求键冲突返回 `409 DIRECT_REQUEST_KEY_CONFLICT`。
 
 当前架构不提供 Direct Call、其 Result 或 Artifact 的删除 Route。这些对象永久保留，以保证相同 Idempotency-Key 可以返回原 Call。Task 的受控清理不得删除它们。存储增长限制见 01 和 Level 2。
 
@@ -1079,7 +1087,7 @@ approve/reject 只接受 `WAITING_USER`。`WAITING_REVIEW` 必须等待 Policy A
 
 ## 12. 完整前端 HTTP Route
 
-本节定义 CORE-01 至 CORE-21。所有响应使用 `SuccessEnvelope<T>`。所有读取 Route 都是只读操作。它们不得创建业务对象、推进 `state_revision` 或发布 `entity.changed`。
+本节定义 CORE-01 至 CORE-22。所有响应使用 `SuccessEnvelope<T>`。所有读取 Route 都是只读操作。它们不得创建业务对象、推进 `state_revision` 或发布 `entity.changed`。
 
 ```ts
 export interface ContextItemDetail extends ContextItemSummary {
@@ -1380,6 +1388,7 @@ export interface RuntimeStorageStats {
 | CORE-19 | GET | `/api/v1/runtime/diagnostics` | 无 | `RuntimeDiagnostics` |
 | CORE-20 | GET | `/api/v1/runtime/operations` | 无 | `RuntimeOperations` |
 | CORE-21 | GET | `/api/v1/runtime/storage` | 无 | `RuntimeStorageStats` |
+| CORE-22 | POST | `/api/v1/calls/:call_id/answer` | `AnswerCallRequest` | `CallDecisionResponse` |
 
 CORE-05 至 CORE-08 的 ID 数组必须包含 1 至 1,000 个唯一值。Store 在一个 SQLite 只读事务中读取全部对象和 `state_revision`。`items` 按请求 ID 顺序返回。不存在的 ID 按请求顺序进入 `missing_ids`。
 

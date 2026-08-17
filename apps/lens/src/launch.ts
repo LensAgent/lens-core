@@ -199,14 +199,15 @@ async function buildComponents(input: {
   let recoveryCompleted = false
   try {
     const artifacts = new ArtifactCoordinator()
-    store = new LensStore(database, input.events, artifacts, input.logs)
+    const runtimeStore = new LensStore(database, input.events, artifacts, input.logs)
+    store = runtimeStore
     const registry = new CapabilityRegistry()
     const directCalls = new DirectCallRuntime(store, registry, input.workspaceRoot, {
       instanceMax: input.config.current.concurrency.instanceMax,
       perAdapterMax: input.config.current.concurrency.perAdapterMax,
       perStepMax: input.config.current.concurrency.perStepMax
     }, resolve(input.workspaceRoot, input.config.current.artifacts.directory), artifacts, (definition) =>
-      definition.adapterId === 'core.command-run'
+      definition.adapterId === 'core.terminal-command-run'
         ? input.config.current.worker.outputLimitBytes
         : definition.outputLimitBytes, input.logs)
     const agentRuntime = new AgentRuntime(
@@ -238,6 +239,19 @@ async function buildComponents(input: {
           ?? 4000
       }),
       createSubagent: (subagentInput) => agentRuntime.createSubagent(subagentInput),
+      policyForCapability: (agentId, capabilityId) => {
+        const agent = runtimeStore.agentDetail(agentId).agent as Readonly<Record<string, unknown>>
+        const presetName = typeof agent.policy_preset === 'string' ? agent.policy_preset : null
+        return presetName === null
+          ? undefined
+          : input.config.current.policyPresets[presetName]?.capabilities[capabilityId]
+      },
+      compactContext: async (agentId) => {
+        const detail = runtimeStore.agentDetail(agentId) as Readonly<Record<string, unknown>>
+        const session = detail.session as Readonly<Record<string, unknown>>
+        const contextRevision = typeof session.context_revision === 'number' ? session.context_revision : 0
+        return agentRuntime.compact(agentId, contextRevision)
+      },
       logs: input.logs
     })
     input.config.registerSemanticValidator((current) => registry.configReferenceIssues(current))

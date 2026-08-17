@@ -511,6 +511,7 @@ CREATE TABLE calls (
   client_request_id TEXT,
   client_request_digest TEXT,
   created_at TEXT NOT NULL,
+  user_prompt_json TEXT,
   started_at TEXT,
   completed_at TEXT,
   yielded_at TEXT,
@@ -851,6 +852,20 @@ CREATE TABLE agent_loaded_capabilities (
 
 Call 创建时从对应 Attempt Schema 行复制 `capability_id` 和 `definition_digest`。如果对应 Adapter 已不可用，Call 失败。创建 ModelAttempt 时，Store 必须相对于事务中读取的 Assigned/Loaded 集合验证 `AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities`。历史 Attempt Schema 是独立快照；后续卸载或刷新不得改写它，也不要求它仍是当前集合的子集。
 
+Agent 的交互计划单独保存在 `agent_plans`，不写入 Context 事实：
+
+```sql
+CREATE TABLE agent_plans (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
+  plan_json TEXT NOT NULL,
+  explanation TEXT,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991),
+  updated_at TEXT NOT NULL
+) STRICT;
+```
+
+`update_plan` 和 `update_todo` 在同一 Store Command 中 upsert 该行；首次写入的 revision 为 `0`，后续写入递增。事务同时递增 Agent revision，并发布 Agent detail 的 `entity.changed`。Plan 不属于 Context、ModelAttempt 或 Result，不能被模型文本直接推断为已持久化。
+
 ## 10. 索引
 
 ```sql
@@ -1008,9 +1023,9 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 ```
 
-v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库先执行 `001-core.sql` version 1，再执行 `002-frontend-api.sql` version 2。已存在 version 1 的数据库必须原子升级到 version 2。其他 `owner_id` 和任意未知历史版本不属于当前合同。
+v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库先执行 `001-core.sql` version 1，再执行 `002-frontend-api.sql` version 2、`003-context-streams.sql` version 3 和 `004-capability-interactions.sql` version 4。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`。其他 `owner_id` 和任意未知历史版本不属于当前合同。
 
-每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 失败时，version 1 的既有数据保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2、3 或 4 失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
 
 DDL 中的 format 1 只用于无损读取兼容。当前 Runtime 没有导入或升级 format 1 的入口。Route 遇到 format 1 的可空字段时必须返回 `null`，不能把缺失摘要显示为已验证值。Format 2 Cache Plan 只写显式 Segment stability、Prefix Barrier 和 `prefix_reachable`。Cache Planner 不得读取旧 `volatile` 或 Dynamic Tail 字段作为 stability 输入。
 
