@@ -10,7 +10,7 @@
 
 - `lens-core` 已具备启动、Access、Config、Task/Agent、Context、Model、Capability、Policy、Execution、Result、MCP、SSE、Observability、Recovery 和 Maintenance 的核心模块。
 - CORE-01 至 CORE-22 已有 HTTP Route 注册；具体 Route 合同以 `docs/architecture/harness-level3/02a-http-route-schemas.md` 为准。
-- 当前配置不再保存 Provider 明文 API Key。`config/lens.jsonc` 只保存 `CUSTOM_PROVIDER_1_API_KEY` 环境变量引用。
+- Git 中只保留不含真实凭据、私有端点或 TLS 路径的 `config/lens.example.jsonc`；本地 `config/lens.jsonc` 可能包含这些敏感值，已被 Git 忽略。
 - 本地 pair 文件、SQLite、Artifact、日志、构建输出、依赖、Secret 文件、测试输出和生成压缩包已加入 `.gitignore`；已跟踪的历史日志和生成压缩包从 Git 索引移除，但 `waste/` 历史文档仍保留。
 
 ### 当前事实与限制
@@ -47,7 +47,7 @@ flowchart TD
 
 - 立即在 Provider 服务端撤销并重新生成本轮之前已经暴露过的旧 Key。只修改 Git 当前文件不能撤销已经进入历史或外部日志的凭据。
 - 建立提交前 secret scan 和忽略规则检查。检查范围应覆盖已跟踪文件、暂存区和最近提交，不把 `<redacted>`、环境变量名称或 `client_id` 摘要误判为 Secret。
-- 保持 `config/lens.jsonc` 为可提交的无明文凭据模板；实际值只通过 `CUSTOM_PROVIDER_1_API_KEY` 等环境变量提供。
+- 保持 `config/lens.example.jsonc` 为不含真实凭据、私有端点和 TLS 路径的模板；实际 `config/lens.jsonc` 只在本地存在，Provider Key 通过 `CUSTOM_PROVIDER_1_API_KEY` 等环境变量提供。
 - 继续保留 `waste/` 历史资料和当前架构文档；不要用宽泛规则忽略 `docs/`，否则会遮蔽规范和本计划。
 
 验收：当前提交和暂存区没有 Provider Key、pair 数据库、日志、运行态文件或构建产物；旧 Key 已在 Provider 侧失效。
