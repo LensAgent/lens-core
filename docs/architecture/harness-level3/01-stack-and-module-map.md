@@ -130,7 +130,7 @@ Port 返回只读数据，不返回数据库句柄、Fastify 对象或运行时 
 - Observability 不得驱动业务状态。
 - Store Port 隔离 Kernel 与 SQLite 实现细节，但不授权替换事实来源。PostgreSQL、远程 Store 或其他 authoritative backend 必须先修改 Level 2 的一致性、事务和 Recovery 合同。
 
-v1 不加载仓库外运行时代码。所有 Adapter 和 Capability 必须由核心装配代码显式注册。
+v1 不加载仓库外运行时代码。所有 Adapter 和 Capability 必须由核心装配代码显式注册。当前核心交互 Capability 包括 `read_file`、`write_file`、`terminal_command_run`、`edit_file`、`glob`、`grep`、`update_plan`、`update_todo`、`ask_user`、`slash_command_list`、`slash_command_run`、`subagent_wait` 和内置 `/compact` Command。`terminal_command_run` 使用普通 OS 子进程；它不提供 OS Sandbox。
 
 ## 6. Config Runtime
 
@@ -537,7 +537,7 @@ MCP、LSP、Skill、Browser、Computer、Shell、Git、Filesystem 和 Remote Ser
 
 Worktree 和 Write Lease 必须映射为版本化 Resource Claim。Instance Claim Coordinator 必须在同一临界区完成 Claim admission、并发槽保留和 `QUEUED -> EXECUTING` CAS。Lease 不得建立第二套持久锁或绕过 `outcome_unknown`。
 
-v1 使用 `capability_search` 作为稳定 Proxy。它只解析 Agent 的 Assigned Capability。非空 `load` 只能修改 Loaded 集合。`workspace_file_read` 和 `workspace_file_write` 使用规范绝对路径 Resource Claim。任意进程执行使用保守的全局独占 Claim。v1 不持久化独立 Worktree 或 Write Lease 实体。执行期间的进程内 Resource Claim 就是 Write Lease。Runtime 只能在同一 Instance Claim Coordinator 临界区取得和释放该 Lease。
+v1 使用 `capability_search` 作为稳定 Proxy。它只解析 Agent 的 Assigned Capability。非空 `load` 只能修改 Loaded 集合。`read_file`、`write_file` 和 `edit_file` 使用规范绝对路径 Resource Claim。任意进程执行使用保守的全局独占 Claim。v1 不持久化独立 Worktree 或 Write Lease 实体。执行期间的进程内 Resource Claim 就是 Write Lease。Runtime 只能在同一 Instance Claim Coordinator 临界区取得和释放该 Lease。
 
 ### 7.2 Executive Runtime 与 AgentOps
 

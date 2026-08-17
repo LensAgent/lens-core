@@ -122,6 +122,10 @@ const DirectCallBody = Type.Object({
   capability_id: Id,
   arguments: Type.Record(Type.String({ minLength: 1 }), Type.Unknown())
 }, { additionalProperties: false })
+const UserAnswerBody = Type.Object({
+  expected_revision: Revision,
+  answer: Type.Unknown()
+}, { additionalProperties: false })
 const OverrideTargetKind = Type.Union([
   Type.Literal('turn_group'), Type.Literal('context_item'),
   Type.Literal('message_part'), Type.Literal('call')
@@ -767,6 +771,23 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       return success(response, request.id)
     })
   }
+  app.post('/api/v1/calls/:call_id/answer', { schema: {
+    params: IdParams('call_id'), body: UserAnswerBody
+  } }, async (request) => {
+    const response = await dependencies.store.answerCall(
+      request.params.call_id,
+      request.body.expected_revision,
+      request.body.answer
+    )
+    const call = response.call as Readonly<Record<string, unknown>>
+    if (response.result === null) {
+      void dependencies.directCalls.kick(request.params.call_id)
+    } else if (typeof call.step_id === 'string') {
+      const yielded = await dependencies.store.yieldStepIfReady(call.step_id)
+      if (yielded.yielded && yielded.agentId !== null) dependencies.agentRuntime.kick(yielded.agentId)
+    }
+    return success(response, request.id)
+  })
   app.get('/api/v1/results/:result_id', { schema: { params: IdParams('result_id'), querystring: Empty } }, async (request) => success(
     dependencies.store.resultDocument(request.params.result_id), request.id
   ))

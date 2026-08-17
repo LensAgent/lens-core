@@ -526,7 +526,7 @@ export class LensStore {
       'tasks', 'agents', 'agent_sessions', 'messages', 'pending_messages', 'runs', 'steps',
       'model_attempts', 'call_partitions', 'calls', 'results', 'artifacts', 'context_turn_groups',
       'context_items', 'context_overrides', 'projection_decisions', 'agent_assigned_capabilities',
-      'agent_loaded_capabilities', 'frontend_ingress_requests'
+      'agent_loaded_capabilities', 'agent_plans', 'frontend_ingress_requests'
     ] as const
     const counts: Record<string, string> = {}
     for (const table of tables) {
@@ -1073,6 +1073,87 @@ export class LensStore {
         collectionKeys: targetIds.map((targetId) => `agent:${targetId}:runs`)
       }
     })
+  }
+
+  async updateAgentPlan(
+    agentId: string,
+    plan: readonly Readonly<Record<string, unknown>>[],
+    explanation: string | null
+  ): Promise<Row> {
+    return this.#write(() => {
+      const agent = this.#requireAgent(agentId)
+      this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
+      const timestamp = now()
+      this.database.prepare(`
+        INSERT INTO agent_plans(agent_id, plan_json, explanation, revision, updated_at)
+        VALUES (?, ?, ?, 0, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET
+          plan_json = excluded.plan_json,
+          explanation = excluded.explanation,
+          revision = agent_plans.revision + 1,
+          updated_at = excluded.updated_at
+      `).run(agentId, canonicalJson(plan), explanation, timestamp)
+      this.database.prepare(`
+        UPDATE agents SET revision = revision + 1, updated_at = ? WHERE agent_id = ?
+      `).run(timestamp, agentId)
+      const saved = this.database.prepare('SELECT * FROM agent_plans WHERE agent_id = ?').get(agentId) as Row
+      return {
+        value: agentPlanDocument(saved),
+        changes: [entity('agent', agentId, stringField(agent, 'task_id'), `/api/v1/agents/${agentId}`, numberField(agent, 'revision') + 1, 'updated')],
+        collectionKeys: [`task:${stringField(agent, 'task_id')}:agents`]
+      }
+    })
+  }
+
+  async waitForSubagent(
+    sourceAgentId: string,
+    targetAgentId: string,
+    timeoutMs: number,
+    signal: AbortSignal
+  ): Promise<Row> {
+    const source = this.#requireAgent(sourceAgentId)
+    const target = this.#requireAgent(targetAgentId)
+    if (stringField(source, 'task_id') !== stringField(target, 'task_id')
+      || nullableField(target, 'parent_agent_id') === null) {
+      throw lensError('SUBAGENT_TARGET_INVALID', 'The target must be a Subagent in the same Task.', 422)
+    }
+    this.#ensureTaskActive(this.#requireTask(stringField(source, 'task_id')))
+    const sourceSession = this.#requireSessionByAgent(sourceAgentId)
+    const deadline = Date.now() + Math.max(1, Math.min(timeoutMs, 120000))
+    for (;;) {
+      if (signal.aborted) throw new DOMException('The Subagent wait was cancelled.', 'AbortError')
+      const message = this.database.prepare(`
+        SELECT p.pending_message_id, p.pending_seq, m.message_id, m.body_text, m.created_at
+        FROM pending_messages p JOIN messages m ON m.message_id = p.message_id
+        WHERE p.session_id = ? AND m.origin_agent_id = ?
+        ORDER BY p.pending_seq LIMIT 1
+      `).get(stringField(sourceSession, 'session_id'), targetAgentId) as Row | undefined
+      if (message !== undefined) {
+        return {
+          status: 'message',
+          target_agent_id: targetAgentId,
+          pending_message_id: stringField(message, 'pending_message_id'),
+          message_id: stringField(message, 'message_id'),
+          pending_seq: numberField(message, 'pending_seq'),
+          message: stringField(message, 'body_text'),
+          created_at: stringField(message, 'created_at')
+        }
+      }
+      const activeRuns = this.database.prepare(`
+        SELECT run_id FROM agent_sessions s JOIN runs r ON r.session_id = s.session_id
+        WHERE s.agent_id = ? AND r.status IN ('READY', 'RUNNING', 'WAITING')
+        ORDER BY r.created_at, r.run_id
+      `).pluck().all(targetAgentId) as string[]
+      if (activeRuns.length === 0) {
+        return { status: 'completed', target_agent_id: targetAgentId, active_run_ids: [] }
+      }
+      if (Date.now() >= deadline) {
+        throw lensError('CALL_TIMEOUT', 'The Subagent wait timed out.', 408, {
+          details: { target_agent_id: targetAgentId }
+        })
+      }
+      await waitForSignal(signal, Math.min(50, Math.max(1, deadline - Date.now())))
+    }
   }
 
   async beginStep(runId: string): Promise<Row> {
@@ -1777,6 +1858,7 @@ export class LensStore {
     readonly concurrency: ConcurrencyAnalysis
     readonly initialState: 'QUEUED' | 'WAITING_USER' | 'WAITING_REVIEW'
     readonly errorCode: string | null
+    readonly userPrompt?: Readonly<Record<string, unknown>> | null
   }): Promise<Row> {
     return this.#write(() => {
       const attempt = this.#requireAttempt(input.attemptId)
@@ -1842,13 +1924,15 @@ export class LensStore {
           call_id, step_id, attempt_id, partition_id, call_ordinal, provider_call_id,
           source, requested_capability, capability_id, capability_definition_digest,
           arguments_json, policy_value, effect_scope, concurrency_json, state, error_code, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'llm', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          , user_prompt_json
+        ) VALUES (?, ?, ?, ?, ?, ?, 'llm', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         callId, stepId, input.attemptId, partitionId, input.toolOrdinal, input.providerCallId,
         input.requestedCapability, input.capabilityId, input.definitionDigest,
         input.arguments === null ? null : canonicalJson(input.arguments), input.policyValue,
         input.effectScope, canonicalJson(input.concurrency), input.initialState,
-        input.errorCode, timestamp
+        input.errorCode, timestamp,
+        input.userPrompt === undefined || input.userPrompt === null ? null : canonicalJson(input.userPrompt)
       )
       this.database.prepare(`
         INSERT INTO attempt_tool_ordinals(
@@ -2093,9 +2177,16 @@ export class LensStore {
         throw lensError('CALL_STATE_CONFLICT', 'Auto Review is no longer active.', 409)
       }
       this.database.prepare(`
-        UPDATE calls SET state = ?, auto_review_passed = ?, revision = revision + 1
+        UPDATE calls SET state = ?, auto_review_passed = ?,
+          user_prompt_json = ?, revision = revision + 1
         WHERE call_id = ? AND state = 'WAITING_REVIEW' AND revision = ? AND auto_review_passed IS NULL
-      `).run(passed ? 'QUEUED' : 'WAITING_USER', passed ? 1 : 0, callId, expectedRevision)
+      `).run(
+        passed ? 'QUEUED' : 'WAITING_USER',
+        passed ? 1 : 0,
+        passed ? null : canonicalJson(policyApprovalPrompt(call)),
+        callId,
+        expectedRevision
+      )
       return {
         value: callSummary(this.#requireCall(callId)),
         changes: [entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, expectedRevision + 1, 'updated')],
@@ -2887,6 +2978,8 @@ export class LensStore {
     readonly arguments: Readonly<Record<string, unknown>>
     readonly effectScope: string
     readonly concurrency: ConcurrencyAnalysis
+    readonly initialState?: 'QUEUED' | 'WAITING_USER'
+    readonly userPrompt?: Readonly<Record<string, unknown>> | null
   }): Promise<Row> {
     return this.#write(() => {
       const previous = this.database.prepare(`
@@ -2903,10 +2996,10 @@ export class LensStore {
       this.database.prepare(`
         INSERT INTO calls(
           call_id, source, requested_capability, capability_id,
-          capability_definition_digest, arguments_json, effect_scope,
-          concurrency_json, state, client_id, client_request_id,
-          client_request_digest, created_at
-        ) VALUES (?, 'user', ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)
+           capability_definition_digest, arguments_json, effect_scope,
+           concurrency_json, state, client_id, client_request_id,
+           client_request_digest, created_at, user_prompt_json
+         ) VALUES (?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         callId,
         input.requestedCapability,
@@ -2914,12 +3007,14 @@ export class LensStore {
         input.definition.definitionDigest,
         canonicalJson(input.arguments),
         input.effectScope,
-        canonicalJson(input.concurrency),
-        input.clientId,
-        input.idempotencyKey,
-        input.requestDigest,
-        timestamp
-      )
+         canonicalJson(input.concurrency),
+         input.initialState ?? 'QUEUED',
+         input.clientId,
+         input.idempotencyKey,
+         input.requestDigest,
+         timestamp,
+         input.userPrompt === undefined || input.userPrompt === null ? null : canonicalJson(input.userPrompt)
+       )
       return {
         value: callSummary(this.#requireCall(callId)),
         changes: [entity('call', callId, null, `/api/v1/calls/${callId}`, 0, 'created')],
@@ -3065,6 +3160,9 @@ export class LensStore {
         if (state !== 'WAITING_USER') throw lensError('CALL_STATE_CONFLICT', 'The Call is not waiting for the user.', 409)
       }
       if (decision === 'approve') {
+        if (nullableField(call, 'capability_id') === 'ask_user') {
+          throw lensError('CALL_STATE_CONFLICT', 'Ask User Calls require an answer payload.', 409)
+        }
         this.database.prepare(`UPDATE calls SET state = 'QUEUED', revision = revision + 1 WHERE call_id = ?`).run(callId)
         return {
           value: { call: callSummary(this.#requireCall(callId)), result: null },
@@ -3096,6 +3194,69 @@ export class LensStore {
     })
   }
 
+  async answerCall(callId: string, expectedRevision: number, answer: unknown): Promise<Row> {
+    return this.#write<Row>(() => {
+      const call = this.#requireCall(callId)
+      this.#expectRevision(call, expectedRevision)
+      if (stringField(call, 'state') !== 'WAITING_USER') {
+        throw lensError('CALL_STATE_CONFLICT', 'The Call is not waiting for a user answer.', 409)
+      }
+      const prompt = nullableField(call, 'user_prompt_json') === null
+        ? policyApprovalPrompt(call)
+        : parseJsonValue(stringField(call, 'user_prompt_json'))
+      const promptRecord = asRecord(prompt)
+      if (promptRecord?.kind === 'policy_approval') {
+        const decision = policyDecision(answer)
+        if (decision === null) {
+          throw lensError('USER_INPUT_INVALID', 'The policy answer must be approve or reject.', 422)
+        }
+        if (decision === 'approve') {
+          this.database.prepare(`
+            UPDATE calls SET state = 'QUEUED', user_prompt_json = NULL, revision = revision + 1
+            WHERE call_id = ?
+          `).run(callId)
+          return {
+            value: { call: callSummary(this.#requireCall(callId)), result: null },
+            changes: [entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, expectedRevision + 1, 'updated')],
+            collectionKeys: ['calls']
+          }
+        }
+        const timestamp = now()
+        this.#completeCancelledCall(call, timestamp, 'cancelled', 'user_rejected', false)
+        const resultId = this.database.prepare('SELECT result_id FROM results WHERE call_id = ?').pluck().get(callId) as string
+        return {
+          value: { call: callSummary(this.#requireCall(callId)), result: this.resultDocument(resultId) },
+          changes: [
+            entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, expectedRevision + 1, 'updated'),
+            entity('result', resultId, callId, `/api/v1/results/${resultId}`, null, 'created')
+          ],
+          collectionKeys: ['calls']
+        }
+      }
+      validateUserAnswer(promptRecord, answer)
+      const timestamp = now()
+      const resultId = this.#insertResult(
+        call,
+        timestamp,
+        typeof answer === 'string' ? answer : null,
+        { answer },
+        false
+      )
+      this.database.prepare(`
+        UPDATE calls SET state = 'COMPLETED', outcome = 'success', error_code = NULL,
+          completed_at = ?, revision = revision + 1 WHERE call_id = ?
+      `).run(timestamp, callId)
+      return {
+        value: { call: callSummary(this.#requireCall(callId)), result: this.resultDocument(resultId) },
+        changes: [
+          entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, expectedRevision + 1, 'updated'),
+          entity('result', resultId, callId, `/api/v1/results/${resultId}`, null, 'created')
+        ],
+        collectionKeys: ['calls']
+      }
+    })
+  }
+
   callDetail(callId: string): Row {
     const call = this.database.prepare(`
       SELECT c.*, p.partition_ordinal, p.kind AS partition_kind, s.run_id,
@@ -3114,6 +3275,9 @@ export class LensStore {
       provider_call_id: nullableField(call, 'provider_call_id'),
       arguments: call.arguments_json === null ? null : JSON.parse(stringField(call, 'arguments_json')),
       concurrency: JSON.parse(stringField(call, 'concurrency_json')),
+      user_prompt: nullableField(call, 'user_prompt_json') === null
+        ? null
+        : parseJsonValue(stringField(call, 'user_prompt_json')),
       result_id: resultId ?? null,
       agent_id: nullableField(call, 'owner_agent_id')
     }
@@ -5108,10 +5272,12 @@ export class LensStore {
     const session = this.#requireSessionByAgent(agentId)
     const sessionId = stringField(session, 'session_id')
     const run = this.#liveRun(sessionId)
+    const plan = this.database.prepare('SELECT * FROM agent_plans WHERE agent_id = ?').get(agentId) as Row | undefined
     return {
       agent,
       session: sessionSummary(session),
-      active_run: run === undefined ? null : runSummary(run)
+      active_run: run === undefined ? null : runSummary(run),
+      plan: plan === undefined ? null : agentPlanDocument(plan)
     }
   }
 
@@ -7027,6 +7193,9 @@ export function callSummary(row: Row): Row {
     auto_review_passed: nullableNumber(row, 'auto_review_passed') === null
       ? null
       : numberField(row, 'auto_review_passed') === 1,
+    user_prompt: row.user_prompt_json === undefined || row.user_prompt_json === null
+      ? null
+      : parseJsonValue(stringField(row, 'user_prompt_json')),
     outcome: nullableField(row, 'outcome'),
     outcome_unknown: numberField(row, 'outcome_unknown') === 1,
     error_code: nullableField(row, 'error_code'),
@@ -7383,6 +7552,94 @@ function compareCodePoint(left: string, right: string): number {
 function parseJsonValue(value: string): unknown {
   const parsed: unknown = JSON.parse(value)
   return parsed
+}
+
+function asRecord(value: unknown): Readonly<Record<string, unknown>> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Readonly<Record<string, unknown>>
+    : null
+}
+
+function policyApprovalPrompt(call: Row): Readonly<Record<string, unknown>> {
+  const requested = stringField(call, 'requested_capability')
+  const argumentsValue = nullableField(call, 'arguments_json') === null
+    ? null
+    : parseJsonValue(stringField(call, 'arguments_json'))
+  return {
+    version: 'user-question-v1',
+    kind: 'policy_approval',
+    question: `Approve the capability call ${requested}?`,
+    options: [
+      { label: 'Approve', value: 'approve' },
+      { label: 'Reject', value: 'reject' }
+    ],
+    allowFreeform: false,
+    multiSelect: false,
+    capability_id: nullableField(call, 'capability_id'),
+    arguments: argumentsValue
+  }
+}
+
+function policyDecision(answer: unknown): 'approve' | 'reject' | null {
+  const record = asRecord(answer)
+  const value = record === null ? answer : record.decision
+  return value === 'approve' || value === 'reject' ? value : null
+}
+
+function validateUserAnswer(prompt: Readonly<Record<string, unknown>> | null, answer: unknown): void {
+  if (answer === null || answer === undefined) {
+    throw lensError('USER_INPUT_INVALID', 'A user answer is required.', 422)
+  }
+  const options = prompt?.options
+  const optionValues = Array.isArray(options)
+    ? options.flatMap((option) => {
+        const record = asRecord(option)
+        return typeof record?.value === 'string' ? [record.value] : []
+      })
+    : []
+  const multiSelect = prompt?.multiSelect === true
+  const allowFreeform = prompt?.allowFreeform !== false
+  const answers = Array.isArray(answer) ? answer : [answer]
+  if (Array.isArray(answer) && !multiSelect) {
+    throw lensError('USER_INPUT_INVALID', 'This question accepts one answer.', 422)
+  }
+  if (answers.length === 0 || answers.some((value) => value === null || value === undefined)) {
+    throw lensError('USER_INPUT_INVALID', 'The user answer is empty.', 422)
+  }
+  if (!allowFreeform && optionValues.length > 0 && answers.some(
+    (value) => typeof value !== 'string' || !optionValues.includes(value)
+  )) {
+    throw lensError('USER_INPUT_INVALID', 'The user answer is not one of the available options.', 422)
+  }
+}
+
+function agentPlanDocument(row: Row): Row {
+  return {
+    agent_id: stringField(row, 'agent_id'),
+    plan: parseJsonValue(stringField(row, 'plan_json')),
+    explanation: nullableField(row, 'explanation'),
+    revision: numberField(row, 'revision'),
+    updated_at: stringField(row, 'updated_at')
+  }
+}
+
+function waitForSignal(signal: AbortSignal, timeoutMs: number): Promise<void> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal.aborted) {
+      rejectPromise(new DOMException('The wait was cancelled.', 'AbortError'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolvePromise()
+    }, timeoutMs)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      rejectPromise(new DOMException('The wait was cancelled.', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function parseOptionalJsonRecord(value: string | null): Readonly<Record<string, unknown>> | null {

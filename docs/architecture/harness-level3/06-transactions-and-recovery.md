@@ -230,6 +230,8 @@ Registry 在事务前构造完整 Assignment 和 Catalog Entry。Store 比较 Ag
 
 `LoadAgentCapabilities` 验证每个 ID 和 Definition digest 位于当前 Assignment，再插入或复用 Loaded 行。`UnloadAgentCapabilities` 只允许删除 deferred Loaded 行。两者都递增 Agent revision，但不要求 Agent 空闲，因为已创建 ModelAttempt 绑定独立 Schema Manifest；变化只能由后续 `PrepareModelAttempt(reason=initial|reactive_compaction)` 读取，`provider_retry|fallback` 不读取。模型经 `capability_search` 加载时，Command 还必须验证 ID 来自该 Call 的确定性搜索结果。
 
+`UpdateAgentPlan` 由 `update_plan` 和 `update_todo` 共用。Store 在一个写事务中验证 Agent 和 Task 未归档，upsert `agent_plans`，首次 revision 为 `0`、后续 revision 加一，同时递增 Agent revision。Plan 只出现在 Agent detail 和 Capability Result 中，不追加 ContextItem。
+
 ## 7. BeginStep
 
 `BeginStep` 必须：
@@ -424,6 +426,12 @@ error_code=user_rejected
 ```
 
 Store 同时检查 Partition 是否完成。提交后，Scheduler 推进下一 Partition，Runtime 尝试 Yield。
+
+### 10.3 `AnswerCall`
+
+Store 验证 Call 为 `WAITING_USER` 且 `expected_revision` 匹配，再读取 `user_prompt_json`。`kind=ask_user` 必须通过 `allowFreeform`、`multiSelect` 和选项值校验；成功时在同一事务创建唯一 Result，把 Call 设为 `COMPLETED + outcome=success`。`kind=policy_approval` 只接受 `approve|reject`：批准把 Call 设为 `QUEUED`，拒绝创建 `user_rejected` 取消 Result。事务提交后分别唤醒 Direct Call Coordinator 或所属 Step Scheduler。
+
+答案不执行任意 Adapter，也不能修改已经终态的 Call。revision 冲突返回 `REVISION_CONFLICT`，结构不合法返回 `USER_INPUT_INVALID`。
 
 ## 11. StartCallExecution
 

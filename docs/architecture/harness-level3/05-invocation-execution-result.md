@@ -48,6 +48,27 @@ Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 
 
 核心 Registry 中的 `capability_id` 必须全局唯一。重复注册相同 ID 时，Registry 必须以 `CAPABILITY_CONFLICT` 拒绝该 Definition。核心不得按注册顺序覆盖 Definition。
 
+### 1.1 核心交互 Capability
+
+当前 v1 核心装配必须注册以下 Capability。`kind=command` 的用户命令通过 `slash_command_run` 间接调用，不作为 Provider Callable Tool 直接执行。
+
+| ID | kind | model surface | load mode | 静态 Effect Scope | 默认 Assignment |
+|---|---|---|---|---|---|
+| `read_file` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
+| `write_file` | `tool` | `callable_schema` | `deferred` | `workspace_write` | `all_new_agents` |
+| `terminal_command_run` | `tool` | `callable_schema` | `deferred` | `full` | `configured` |
+| `edit_file` | `tool` | `callable_schema` | `deferred` | `workspace_write` | `all_new_agents` |
+| `glob` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
+| `grep` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
+| `update_plan` | `tool` | `callable_schema` | `eager` | `workspace_write` | `all_new_agents` |
+| `update_todo` | `tool` | `callable_schema` | `eager` | `workspace_write` | `all_new_agents` |
+| `ask_user` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
+| `slash_command_list` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
+| `slash_command_run` | `tool` | `callable_schema` | `eager` | `full` | `all_new_agents` |
+| `subagent_wait` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
+
+内置 `/compact` 和工作区 `.lens/commands/*.md` 文件注册为 `kind=command`。它们使用 `prompt_instruction` surface，由 `slash_command_run` 解析 `/` 前缀、校验参数并调用已注册 Adapter。命令文件只允许工作区相对的单层文件名；未注册命令返回 `SLASH_COMMAND_NOT_FOUND`。
+
 ## 2. Assignment、Catalog、Loaded 与 Attempt Manifest
 
 Capability Resolver 从 `agent_assigned_capabilities` 生成完整 Catalog。Catalog Entry 只包含 `id`、`version`、`kind`、短描述、搜索提示、加载模式、model surfaces 和 Definition digest。完整 Skill 正文、Callable Schema、MCP 描述和 Command/LSP 说明不得进入 Entry。Resolver 可以为大型 Definition 提供稳定 Proxy，但 Proxy 只能解析 Assignment 内的版本化 Definition。
@@ -170,6 +191,8 @@ export interface AutoReviewPolicyOutput {
 只有结构化 `approve` 表示通过。`escalate`、拒绝性文本、无效结构、超时、Provider 错误、取消或 retry/fallback 耗尽都表示未通过。Store 只保存 `auto_review_passed`。Policy Runtime 不保存 Prompt、响应、reason、错误、usage、Cache、Profile 或尝试记录。结构化日志和 RuntimeEvent 只能引用 Call ID 和最终 boolean，不得记录 Review 模型调用详情。
 
 用户批准后，Call 进入 `QUEUED`。用户拒绝后，Call 形成取消 Result 并进入 `COMPLETED`。
+
+`ask_user` Adapter 不执行外部动作。它的 Call 创建为 `WAITING_USER`，并在 `user_prompt_json` 保存：`version=user-question-v1`、问题、可选项、`allowFreeform` 和 `multiSelect`。Policy `ask`、超出允许 Effect Scope 和 Auto Review 未通过也生成同一协议；答案只能通过 `AnswerCall` 校验并提交。
 
 ## 5. Tool block
 
@@ -355,8 +378,8 @@ Direct Call 来自已验证客户端。它不属于 Step 或 Partition。
 5. 解析参数和目标。
 6. 校验 Schema。
 7. 使用空的开放分区计算 Effect Scope 和 Concurrency Analysis。
-8. 调用 `CreateDirectCall`。Store 在事务中再次检查请求键，再创建带 `concurrency_json` 的 `QUEUED` Call。
-9. 提交后等待 Direct Call Coordinator 派发。
+8. 调用 `CreateDirectCall`。普通 Capability 在事务中创建带 `concurrency_json` 的 `QUEUED` Call；`ask_user` 创建 `WAITING_USER` Call 并保存 `user_prompt_json`。
+9. 提交后等待 Direct Call Coordinator 派发，或等待 `AnswerCall`。
 10. 保存规范化 Result。
 
 Direct Call 不经过 Agent Policy。它仍需要可用 Definition 和 Adapter。

@@ -89,6 +89,11 @@
 - Deferred Capability 加载和卸载只影响下一次 eligible `initial|reactive_compaction` ModelAttempt，当前 Attempt Schema Manifest 保持逐字不变。
 - 在 `provider_retry|fallback` 两次 preparation 之间发生 UI load 或 unload 时，新 Attempt 仍使用原 Manifest；之后下一次 eligible `initial|reactive_compaction` Attempt 才读取当前 Loaded 集合。
 - eager Capability 不能卸载，Assignment 外 Capability 不能加载。
+- 核心 Capability 注册包含 `read_file`、`write_file`、`terminal_command_run`、`edit_file`、`glob`、`grep`、`update_plan`、`update_todo`、`ask_user`、`slash_command_list`、`slash_command_run` 和 `subagent_wait`；旧 ID 不得出现在当前 Registry 或配置中。
+- `update_plan` 与 `update_todo` 写入同一 Agent Plan，首次和后续 revision、Agent revision、Snapshot/detail 和 `entity.changed` 一致。
+- `ask_user`、Policy `ask` 和 Auto Review escalation 都产生 `WAITING_USER + user-question-v1`；错误 revision、错误选项、自由文本限制和 multi-select 限制返回 `USER_INPUT_INVALID`，成功回答只产生一个规范化 Result。
+- `.lens/commands/*.md` 和 `/compact` 通过 `slash_command_list` / `slash_command_run` 暴露；未知命令、越界文件和重复 Registry ID 必须 fail-closed。
+- `subagent_wait` 在目标 Run 终态或目标消息进入当前 Agent PendingMessage 后返回，超时/取消不改变目标状态，也不丢失 PendingMessage。
 - Attempt Schema Manifest 按 `kind + capability_id + definition_version` 固定 canonical tool order。Tool Materialization 必须保序，并保存 `schema_manifest_digest` 与 `tool_order_digest`。
 - 纯 `callable_schema`、纯 `prompt_instruction` 和双 surface Definition 都保存完整 Manifest 并映射到正确 Provider 容器；instruction-only Definition 被伪造为 Tool selector 时只能形成 validation error，不能执行 Adapter。
 - 完整 Schema 或 Skill 正文超过预算时拒绝 ModelAttempt，不截断 Definition。
@@ -514,7 +519,7 @@ Runtime Snapshot 测试必须覆盖未归档 Task、Agent、AgentSession、Pendi
 
 HTTP Contract test 必须为 02A 的每个核心 Route 验证 TypeBox Params、Query、Headers、Body、success、error、保留字段、状态码和 Content-Type。测试必须覆盖默认值、未知或重复 query、严格 integer/boolean 转换、共享 ID/digest/RFC 3339/UTF-8 文本/Model Reference Schema、Provider ID 小写与首字符规则、数组唯一性和上限、超过 1000 个 Group 的完整 Context 重排、Projection stage 枚举、缺失或重复 Idempotency-Key 和稳定 wire digest。空的响应正文和空配置候选必须可编码，普通 Message/Context 请求空正文必须拒绝。外部配置文件超过 2 MiB 时，Config GET 必须返回完整文件摘要、`content=null`、`content_omitted=true` 和规范 uint64 十进制 byte 大小，不返回超限正文。外部 `provider_call_id` 可以包含 Opaque ID 禁止但 Provider Schema 允许的 Unicode 或空格，ASCII control 和超过 byte 上限的值必须在 Provider ingress 和 Store 两层拒绝，并按 `MODEL_TOOL_BLOCK_INVALID` 终结流。Message 和 Direct Call 缺少 Header 必须分别在通用 Schema 错误前返回 `428 MESSAGE_REQUEST_KEY_REQUIRED` 和 `428 DIRECT_REQUEST_KEY_REQUIRED`。Artifact 下载必须单独覆盖 `200`、单 Range `206`、`ETag`、`Content-Range` 和 `416`。
 
-CORE-01 至 CORE-21 的 Contract test 还必须覆盖：detail 关联引用和敏感字段排除；四条 Batch Route 的 1 至 1,000 个唯一 ID、请求顺序、`missing_ids` 和同一 `state_revision`；CORE-09 的 Step/Call 独立 cursor 及 `(step_ordinal, call_ordinal, call_id)` 跨 Step 顺序；CORE-10 至 CORE-12 的持久化 replay、摘要冲突、目标校验和广播拓扑；TurnGroup 的真实多页和 Context revision 冲突；Projection Decision 的真实多页和独立 collection revision 冲突；Projection 写入和 reset 不改变 Context revision 或 `state_revision`；Step Output 的 `none|partial_attempt|assistant_message`；Capability assignment；Goal 截断与 source digest；Config options 和 Runtime diagnostics/storage 的敏感字段边界。CORE-10 至 CORE-12 缺少、重复或非法 `Idempotency-Key` 必须返回 `400 IDEMPOTENCY_KEY_INVALID`。
+CORE-01 至 CORE-22 的 Contract test 还必须覆盖：detail 关联引用和敏感字段排除；四条 Batch Route 的 1 至 1,000 个唯一 ID、请求顺序、`missing_ids` 和同一 `state_revision`；CORE-09 的 Step/Call 独立 cursor 及 `(step_ordinal, call_ordinal, call_id)` 跨 Step 顺序；CORE-10 至 CORE-12 的持久化 replay、摘要冲突、目标校验和广播拓扑；TurnGroup 的真实多页和 Context revision 冲突；Projection Decision 的真实多页和独立 collection revision 冲突；Projection 写入和 reset 不改变 Context revision 或 `state_revision`；Step Output 的 `none|partial_attempt|assistant_message`；Capability assignment；Goal 截断与 source digest；Config options 和 Runtime diagnostics/storage 的敏感字段边界。CORE-10 至 CORE-12 缺少、重复或非法 `Idempotency-Key` 必须返回 `400 IDEMPOTENCY_KEY_INVALID`。
 
 Revision wire 测试必须覆盖 `0`、JavaScript safe integer 边界以上的合法值、SQLite int64 最大值、前导零、负数、20 位溢出和非数字。`state_revision` 和 `metadata_revision` 必须使用精确整数比较；测试必须包含字符串字典序与数值顺序相反的值。`collection_revision` 必须分别覆盖规范十进制、`<task revision>:<archived_at>` 和 digest，并且只能执行完整字符串相等比较。
 

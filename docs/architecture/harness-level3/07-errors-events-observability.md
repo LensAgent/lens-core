@@ -53,6 +53,7 @@ export interface LensError {
 | `CAPABILITY_UNAVAILABLE` | 422 | 已绑定的 Capability Definition 或 Adapter 无法解析 |
 | `CAPABILITY_NOT_ASSIGNED` | 422 | 加载请求不在 Agent Assignment 中 |
 | `CAPABILITY_NOT_LOADED` | 422 | Call selector 不在当前 Attempt Schema Manifest 中 |
+| `SLASH_COMMAND_NOT_FOUND` | 422 | slash command 未注册或命令名无效 |
 
 ### 2.3 Task、Agent 与 Context
 
@@ -99,6 +100,7 @@ export interface LensError {
 | `CALL_STATE_CONFLICT` | 409 | Call state 不允许当前操作；`expected_revision` 失配仍使用 `REVISION_CONFLICT` |
 | `CALL_ARGUMENTS_INVALID` | 422 | Tool 参数不能解析或不符合 Schema |
 | `CALL_WAITING_USER` | 409 | Call 等待用户决定 |
+| `USER_INPUT_INVALID` | 422 | 用户答案缺失、结构不匹配或不在可选值中 |
 | `POLICY_PRESET_MISSING` | 409 | 当前预设或 Capability policy 不存在 |
 | `DIRECT_REQUEST_KEY_REQUIRED` | 428 | Direct Call 缺少 Idempotency-Key |
 | `DIRECT_REQUEST_KEY_CONFLICT` | 409 | 同一请求键绑定不同内容 |

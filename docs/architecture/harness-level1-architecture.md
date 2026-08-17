@@ -223,6 +223,8 @@ Policy 使用一个互斥值：
 
 配置界面把五个 Policy 显示为互斥选项。每个 Capability 只保存一个 `policy` 值。预设名称只标识一组映射，不隐含权限。
 
+核心交互 Capability 使用稳定 ID：`read_file`、`write_file`、`terminal_command_run`、`edit_file`、`glob`、`grep`、`update_plan`、`update_todo`、`ask_user`、`slash_command_list`、`slash_command_run` 和 `subagent_wait`。`ask_user` 把需要用户选择或输入的请求统一持久化为 `user-question-v1`，进入 `WAITING_USER`；用户提交答案后，Store 才创建 Result 或重新排队 Call。`update_plan` 和 `update_todo` 写入同一份 Agent Plan。`slash_command_run` 只能调用 Registry 中已注册的 `/xxx` Command，`subagent_wait` 在目标 Subagent 的活动 Run 结束或向当前 Agent 投递 PendingMessage 时返回。
+
 ## 8. 有序并行
 
 Scheduler 根据操作类型、目标资源和读写 Claim 判断并发。

@@ -10,6 +10,7 @@ import { resolve } from 'node:path'
 import { createId, digestBytes, digestJson } from '../../shared/codec.js'
 import { Mutex } from '../../shared/mutex.js'
 import type { CapabilityRegistry } from '../capability/registry.js'
+import { userQuestionFromArguments } from '../capability/core.js'
 import { analyzeCapabilityEffect } from '../capability/effects.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
 import { analysesConflict, failClosedConcurrency, fileClaim } from '../scheduler/concurrency.js'
@@ -108,6 +109,7 @@ export class DirectCallRuntime {
     const args = this.registry.validateArguments(input.capabilityId, input.arguments)
     const scope = analyzeCapabilityEffect(registered.definition, args)
     const analysis = analyzeCapabilityConcurrency(registered.definition.concurrencyAnalyzerId, args, this.workspaceRoot)
+    const initialState = registered.definition.id === 'ask_user' ? 'WAITING_USER' as const : 'QUEUED' as const
     const call = await this.store.createDirectCall({
       clientId: input.clientId,
       idempotencyKey: input.idempotencyKey,
@@ -116,7 +118,11 @@ export class DirectCallRuntime {
       definition: registered,
       arguments: args,
       effectScope: scope,
-      concurrency: analysis
+      concurrency: analysis,
+      initialState,
+      ...(registered.definition.id === 'ask_user'
+        ? { userPrompt: userQuestionFromArguments(args) as unknown as Readonly<Record<string, unknown>> }
+        : {})
     })
     const summary = call as unknown as CallSummaryLike
     if (summary.state === 'QUEUED') void this.kick(summary.call_id)
@@ -234,7 +240,7 @@ export class DirectCallRuntime {
           throw error
         }
       )
-      const outcome = registered.definition.adapterId === 'core.command-run'
+      const outcome = registered.definition.adapterId === 'core.terminal-command-run'
         ? await execution.then(
             (output) => ({ kind: 'output' as const, output }),
             (error: unknown) => ({ kind: 'error' as const, error })
@@ -343,6 +349,20 @@ export function analyzeCapabilityConcurrency(
   }
   if (analyzerId === 'core.file' && typeof args.path === 'string') {
     return fileClaim(workspaceRoot, args.path, 'content' in args ? 'write' : 'read')
+  }
+  if (analyzerId === 'core.file-search') {
+    return {
+      safe: true,
+      claims: [{ key: 'workspace:filesystem', access: 'read' }],
+      reason: 'workspace file search'
+    }
+  }
+  if (analyzerId === 'core.subagent-wait') {
+    return {
+      safe: true,
+      claims: [{ key: 'global:agent-capabilities', access: 'read' }],
+      reason: 'waits for committed Subagent state'
+    }
   }
   if (analyzerId === 'core.agent-capabilities') {
     return { safe: false, claims: [{ key: 'global:agent-capabilities', access: 'exclusive' }], reason: 'agent state mutation' }

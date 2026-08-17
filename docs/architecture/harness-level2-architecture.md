@@ -160,6 +160,14 @@ Call 使用独立的 `outcome=null|success|failed|cancelled|interrupted` 保存�
 
 范围 Policy 自动允许的 Call 从 `QUEUED` 开始。`ask` 或超出范围的 Call 进入 `WAITING_USER`。`auto_approve` Call 先进入 `WAITING_REVIEW`。Policy Runtime 在事务外执行 Auto Review。明确批准后，Store 写 `auto_review_passed=true`，并把 Call 改为 `QUEUED`。拒绝、无效输出、超时或失败时，Store 写 `auto_review_passed=false`，并把 Call 改为 `WAITING_USER`。用户批准后，Call 进入 `QUEUED`，但 `auto_review_passed` 保持 `false`。用户拒绝后，Call 形成 `COMPLETED + outcome=cancelled + error_code=user_rejected`。如果 Step 可以 Yield，该 Call 再按顺序进入 `YIELDED`。系统不使用 `PENDING_REVIEW`、`DENIED` 或 `EXPIRED`。
 
+核心交互 Capability 的稳定 ID 包括：
+
+- 文件与终端：`read_file`、`write_file`、`terminal_command_run`、`edit_file`、`glob`、`grep`。
+- Agent 状态：`update_plan`、`update_todo`、`subagent_wait`。
+- 用户交互：`ask_user`、`slash_command_list`、`slash_command_run`。
+
+`update_plan` 和 `update_todo` 使用同一份 Agent Plan 数据，只有名称和 Adapter ID 不同。`ask_user` 无论来自模型 Tool 还是 Direct Call 都创建 `WAITING_USER` Call，并把结构化 `user-question-v1` 写入 Call。Policy `ask`、超出 Policy 范围和 Auto Review 未通过也使用同一用户问题协议；用户答案必须通过 Store 的 revision CAS 提交。`slash_command_run` 只能解析已经注册的 Command，例如内置 `/compact` 或工作区 `.lens/commands/*.md` 文件；普通模型文本不能直接执行 slash command。`subagent_wait` 只等待同 Task 的 Subagent，目标活动 Run 终结或目标向当前 Agent 写入 PendingMessage 时返回，超时和取消不改变目标状态。
+
 ModelAttempt 的 `kind` 为 `agent` 或 `compaction`。每次 Agent 或 Compaction Provider 请求必须创建新 ModelAttempt。`kind=agent` Attempt 属于 Step。`kind=compaction` Attempt 属于一次 Compaction operation。Auto Review 是 Policy 判定，不是 ModelAttempt。Provider retry、fallback 和 Reactive Compaction retry 不得覆盖旧 Attempt。每个 AgentSession 同时最多有一个非终态 Run。一个 Step 可以有多个并行 Call。
 
 ## 4. Access
@@ -299,6 +307,8 @@ Policy 预设是 `Capability ID -> policy` 的映射。预设名称只是名称�
 | `external` | `read_only`、`workspace_write` 和 `external` 自动通过，`full` 等待用户 |
 | `ask` | 每个 Call 都等待用户 |
 | `auto_approve` | 创建 `WAITING_REVIEW` Call，并由 Policy Runtime 复核；只有明确批准才自动进入 `QUEUED` |
+
+`ask_user` 是统一的用户输入入口，不执行 Adapter。它的 Call 必须保存 `user_prompt_json`；答案由 `answer` Command 校验 `user-question-v1` 后提交为规范化 Result，或把 Policy Call 重新置为 `QUEUED`。`approve`/`reject` 仍用于没有自由答案的旧式 Policy 决定，但不得绕过 `ask_user` 的答案校验。
 
 内部范围顺序为：
 
@@ -847,4 +857,4 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | A10 Recovery | 覆盖 ModelAttempt、Worker 和 Server 中断、迟到事件、失败副作用账本、`outcome_unknown`、无自动重试和新对象重试 |
 | A11 Events | 覆盖 `state_revision`、`metadata_revision`、每订阅 sequence、双订阅单播隔离、先订阅后 Snapshot、缓冲事件、`subscription.ready`、心跳发现遗漏、epoch 变化、RuntimeEvent 可丢失、集合级历史分页和暂定事件合同 |
 | A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Tokenizer 占位、重启字段和 UI/Agent 并发修改提示 |
-| A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-21、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、HTTP Subagent replay、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail，以及 Runtime 诊断敏感字段边界 |
+| A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-22、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、HTTP Subagent replay、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail，以及 Runtime 诊断敏感字段边界 |

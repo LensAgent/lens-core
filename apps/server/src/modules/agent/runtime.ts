@@ -12,7 +12,7 @@ import { Mutex } from '../../shared/mutex.js'
 import type { CapabilityRegistry } from '../capability/registry.js'
 import { buildCapabilityCatalogView } from '../capability/registry.js'
 import { analyzeCapabilityEffect } from '../capability/effects.js'
-import type { CoreSubagentCreateInput } from '../capability/core.js'
+import { userQuestionFromArguments, type CoreSubagentCreateInput } from '../capability/core.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import { DEFAULT_CONTEXT_BUDGET, type HarnessConfig } from '../config/schema.js'
 import { analyzeCapabilityConcurrency } from '../execution/direct-call-runtime.js'
@@ -1154,9 +1154,16 @@ export class AgentRuntime {
               { details: { budget_decision: budgetDecision } }
             )
           }
-          const definitions = this.store.loadedCapabilityDefinitions(agentId)
-          const catalogView = buildCapabilityCatalogView(
-            this.store.assignedCapabilityCatalog(agentId),
+           const policyPreset = configSnapshot.policyPresets[agent.agent.policy_preset]
+           const definitions = visibleModelDefinitions(
+             this.store.loadedCapabilityDefinitions(agentId),
+             policyPreset?.capabilities
+           )
+           const catalogView = buildCapabilityCatalogView(
+             visibleCapabilityCatalog(
+               this.store.assignedCapabilityCatalog(agentId),
+               policyPreset?.capabilities
+             ),
             configuredPositiveInt(
               configSnapshot.capabilityInput?.catalogMaxTokens,
               DEFAULT_CONTEXT_BUDGET.catalogMaxTokens
@@ -1404,9 +1411,16 @@ export class AgentRuntime {
               configDigest,
               agent.agent.model_reference
             )
-            const definitions = this.store.loadedCapabilityDefinitions(agentId)
-            const catalogView = buildCapabilityCatalogView(
-              this.store.assignedCapabilityCatalog(agentId),
+             const policyPreset = configSnapshot.policyPresets[agent.agent.policy_preset]
+             const definitions = visibleModelDefinitions(
+               this.store.loadedCapabilityDefinitions(agentId),
+               policyPreset?.capabilities
+             )
+             const catalogView = buildCapabilityCatalogView(
+               visibleCapabilityCatalog(
+                 this.store.assignedCapabilityCatalog(agentId),
+                 policyPreset?.capabilities
+               ),
               configuredPositiveInt(
                 configSnapshot.capabilityInput?.catalogMaxTokens,
                 DEFAULT_CONTEXT_BUDGET.catalogMaxTokens
@@ -1587,7 +1601,13 @@ export class AgentRuntime {
       ? failClosedConcurrency('validation error')
       : analyzeCapabilityConcurrency(definition.concurrencyAnalyzerId, argumentsValue, this.workspaceRoot)
     const initialState = errorCode !== null ? 'QUEUED'
-      : decidePolicy(policy, scope ?? 'full')
+      : definition?.id === 'ask_user' ? 'WAITING_USER'
+        : decidePolicy(policy, scope ?? 'full')
+    const userPrompt = initialState === 'WAITING_USER' && definition !== null && argumentsValue !== null
+      ? definition.id === 'ask_user'
+        ? buildUserQuestion(argumentsValue)
+        : buildPolicyQuestion(definition, argumentsValue, scope, policy)
+      : null
     const call = await this.store.createStreamCall({
       attemptId: attempt.attempt_id,
       providerCallId: pending.providerCallId,
@@ -1601,6 +1621,7 @@ export class AgentRuntime {
       concurrency,
       initialState,
       errorCode,
+      userPrompt,
     }) as Readonly<Record<string, unknown>>
     const callId = String(call.call_id)
     if (initialState === 'WAITING_REVIEW' && attempt.step_id !== null) {
@@ -1799,6 +1820,51 @@ function buildTools(definitions: readonly CapabilityDefinition[]): ToolSet {
     })
   }
   return tools
+}
+
+function visibleModelDefinitions(
+  definitions: readonly CapabilityDefinition[],
+  policies: Readonly<Record<string, PolicyValue>> | undefined
+): readonly CapabilityDefinition[] {
+  return definitions.filter((definition) => definition.id === 'capability_search'
+    || policies?.[definition.id] !== undefined
+    || (policies?.slash_command_run !== undefined && definition.kind === 'command'))
+}
+
+function visibleCapabilityCatalog<T extends { readonly capability_id: string; readonly kind: string }>(
+  entries: readonly T[],
+  policies: Readonly<Record<string, PolicyValue>> | undefined
+): readonly T[] {
+  return entries.filter((entry) => entry.capability_id === 'capability_search'
+    || policies?.[entry.capability_id] !== undefined
+    || (policies?.slash_command_run !== undefined && entry.kind === 'command'))
+}
+
+function buildUserQuestion(argumentsValue: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
+  return userQuestionFromArguments(argumentsValue) as unknown as Readonly<Record<string, unknown>>
+}
+
+function buildPolicyQuestion(
+  definition: CapabilityDefinition,
+  argumentsValue: Readonly<Record<string, unknown>>,
+  scope: EffectScope | null,
+  policy: PolicyValue | undefined
+): Readonly<Record<string, unknown>> {
+  return {
+    version: 'user-question-v1',
+    kind: 'policy_approval',
+    question: `Approve the capability call ${definition.id}?`,
+    options: [
+      { label: 'Approve', value: 'approve' },
+      { label: 'Reject', value: 'reject' }
+    ],
+    allowFreeform: false,
+    multiSelect: false,
+    capability_id: definition.id,
+    arguments: argumentsValue,
+    effect_scope: scope,
+    policy: policy ?? null
+  }
 }
 
 function configuredPositiveInt(value: unknown, fallback: number): number {
