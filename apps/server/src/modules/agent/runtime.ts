@@ -158,8 +158,12 @@ interface AttemptPreparationInput {
   readonly schemaManifest?: readonly CapabilityDefinition[]
 }
 
-type ContextPreparationMetadata = Pick<AttemptPreparationInput,
-  'workContextRevision' | 'workContextDigest' | 'requestContextFrameDigest' | 'tokenEstimate'>
+interface ContextPreparationMetadata {
+  readonly workContextRevision: number
+  readonly workContextDigest: string
+  readonly requestContextFrameDigest: string
+  readonly tokenEstimate: Readonly<Record<string, unknown>>
+}
 
 interface SamplingInput extends SamplingMetadataInput {
   readonly resolved: ResolvedModel
@@ -2087,12 +2091,19 @@ function contextPreparationFromSource(
   const workContextDigest = source.work_context_digest ?? source.workContextDigest
   const requestContextFrameDigest = source.request_context_frame_digest ?? source.requestContextFrameDigest
   const tokenEstimate = source.preflight_token_estimate ?? source.preflightTokenEstimate
+  if (typeof workContextRevision !== 'number'
+    || typeof workContextDigest !== 'string'
+    || typeof requestContextFrameDigest !== 'string'
+    || typeof tokenEstimate !== 'object'
+    || tokenEstimate === null
+    || Array.isArray(tokenEstimate)) {
+    throw new TypeError('Context preparation metadata is incomplete.')
+  }
   return {
-    ...(typeof workContextRevision === 'number' ? { workContextRevision } : {}),
-    ...(typeof workContextDigest === 'string' ? { workContextDigest } : {}),
-    ...(typeof requestContextFrameDigest === 'string' ? { requestContextFrameDigest } : {}),
-    ...(typeof tokenEstimate === 'object' && tokenEstimate !== null && !Array.isArray(tokenEstimate)
-      ? { tokenEstimate: tokenEstimate as Readonly<Record<string, unknown>> } : {})
+    workContextRevision,
+    workContextDigest,
+    requestContextFrameDigest,
+    tokenEstimate: tokenEstimate as Readonly<Record<string, unknown>>
   }
 }
 

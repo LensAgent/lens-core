@@ -6,7 +6,7 @@
 
 ## 项目状态
 
-`lens-core` 是 Lens Harness 的后端核心仓库。仓库包含 TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server、Node.js 入口和测试；架构文档仍是行为与验收依据。
+`lens-core` 是 Lens Harness 的后端核心仓库。仓库包含 TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server 和 Node.js 入口；架构文档仍是行为与验收依据。历史测试文档保留用于追溯，不代表当前仓库必须保留测试套件。
 
 v1 把 Windows 11 x64 和 Linux x64 作为首发目标。不得声称仓库已经支持其他平台或 CPU 架构。
 
@@ -69,17 +69,19 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 2. 读取本次范围对应的 Architecture。
 3. 确认本次改动影响 Level 1、Level 2 或 Level 3。
 4. 只修改完成请求所需的文件。
-5. 为行为变化增加对应层次的测试。
+5. 不主动编写防御性测试代码；只有用户明确要求恢复或维护测试、或现有质量门禁仍明确要求时，才增加对应层次的测试。
 6. 使用仓库实际存在的脚本验证。
 7. 检查最终差异、链接、术语和未提交文件。
 
-必须从 `package.json` 和 `pnpm-lock.yaml` 读取实际命令及版本。当前脚本包括 `pnpm test`、`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run dev` 和 `pnpm start`；不得编造其他命令。
+必须从 `package.json` 和 `pnpm-lock.yaml` 读取实际命令及版本。当前脚本包括 `pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run dev` 和 `pnpm start`；不得编造其他命令。
 
 ## 测试与交付
 
+当前阶段不主动编写防御性测试代码。历史架构文档中的测试清单用于记录原设计和后续恢复测试时的验收边界；除非用户明确要求，不为假设性错误、重复性边界或已移除流程新增测试套件。
+
 测试范围必须匹配改动风险。可用类型包括 Unit、Contract、Property、Integration、Process、Recovery、Runtime compatibility 和 Performance。
 
-修改以下领域时，必须增加对应的合同或故障测试：
+如果用户明确要求恢复或维护测试，修改以下领域时，才增加对应的合同或故障测试：
 
 - 客户端标识、pair 文件、HTTP、HTTPS 或 TLS。
 - HTTP Route Schema、分页、Runtime Snapshot、SSE 握手、归档或受控清理。
