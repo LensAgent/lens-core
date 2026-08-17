@@ -22,16 +22,19 @@ import type { EventBus } from '../events/event-bus.js'
 import { ArtifactCoordinator } from '../execution/artifact-coordinator.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
 import {
-  assembleContextProjection,
   buildContextSource,
   buildProviderNeutralUnits,
   compactionProjectionDigest,
+  deriveWorkContextSourceDigest,
   defaultContextBuildSettings,
+  prepareWorkContext,
   projectedSegments,
   type ContextBuildSettings,
   type ContextItemSource,
   type MessagePartSource,
-  type OverrideInput
+  type ProjectedProviderNeutralSegment,
+  type OverrideInput,
+  type ProviderNeutralSegment
 } from '../context/builder.js'
 import type { ProjectionDecision } from '../context/projection.js'
 import type { SqliteDatabase } from './database.js'
@@ -42,6 +45,12 @@ interface WriteResult<T> {
   readonly value: T
   readonly changes: readonly ChangedEntityRef[]
   readonly collectionKeys?: readonly string[]
+}
+
+interface WorkContextProjectionCacheEntry {
+  readonly key: string
+  readonly sourceSegments: readonly ProviderNeutralSegment[]
+  readonly workSegments: readonly ProviderNeutralSegment[]
 }
 
 export interface AgentDefaults {
@@ -145,6 +154,7 @@ export class LensStore {
   readonly #writeMutex = new Mutex()
   readonly #contextLocks = new Map<string, Mutex>()
   readonly #frontendIngressLocks = new Map<string, Mutex>()
+  readonly #workContextProjectionCache = new Map<string, WorkContextProjectionCacheEntry[]>()
   readonly #artifacts: ArtifactCoordinator
   readonly #logs: StructuredLogRecorder | undefined
 
@@ -163,6 +173,7 @@ export class LensStore {
   }
 
   close(): void {
+    this.#workContextProjectionCache.clear()
     this.database.close()
   }
 
@@ -1215,8 +1226,15 @@ export class LensStore {
     readonly sessionId: string
     readonly contextRevision: number
     readonly contextHighWater: number
+    readonly workContextRevision: number
+    readonly workContextDigest: string
+    readonly workContextSourceDigest: string
+    readonly requestContextFrameDigest: string
+    readonly preflightTokenEstimate: Readonly<Record<string, unknown>>
+    readonly postProjectionTokenEstimate: Readonly<Record<string, unknown>> | null
     readonly messages: readonly { readonly role: string; readonly text: string }[]
     readonly providerNeutralSegments: readonly Row[]
+    readonly projectionDecisions: readonly ProjectionDecision[]
     readonly budgetPlan: Readonly<Record<string, unknown>>
     readonly projectionDigest: string
     readonly sourceViewDigest: string
@@ -1240,7 +1258,9 @@ export class LensStore {
       numberField(session, 'context_revision'),
       configDigest,
       registryDigest,
-      options?.settings
+      options?.settings,
+      [],
+      true
     )
     const segments = preview.provider_neutral_segments as readonly Row[]
     const messages = segments.map((segment) => ({
@@ -1262,8 +1282,17 @@ export class LensStore {
       sessionId,
       contextRevision: numberField(session, 'context_revision'),
       contextHighWater: numberField(session, 'context_ordinal_high_water'),
+      workContextRevision: numberField(preview, 'work_context_revision'),
+      workContextDigest: stringField(preview, 'work_context_digest'),
+      workContextSourceDigest: stringField(preview, 'work_context_source_digest'),
+      requestContextFrameDigest: stringField(preview, 'request_context_frame_digest'),
+      preflightTokenEstimate: parseJsonValue(stringField(preview, 'preflight_token_estimate_json')) as Readonly<Record<string, unknown>>,
+      postProjectionTokenEstimate: preview.post_projection_token_estimate === null
+        ? null
+        : parseJsonValue(stringField(preview, 'post_projection_token_estimate_json')) as Readonly<Record<string, unknown>>,
       messages,
       providerNeutralSegments: segments,
+      projectionDecisions: preview.projection_decisions as readonly ProjectionDecision[],
       budgetPlan: preview.budget_plan as Readonly<Record<string, unknown>>,
       executive,
       contextSource,
@@ -1274,6 +1303,11 @@ export class LensStore {
         pending_seq_high_water: numberField(session, 'pending_seq_high_water'),
         config_digest: configDigest,
         registry_digest: registryDigest,
+        full_context_source_digest: contextSource.output_digest,
+        work_context_revision: preview.work_context_revision,
+        work_context_digest: preview.work_context_digest,
+        work_context_source_digest: preview.work_context_source_digest,
+        request_context_frame_digest: preview.request_context_frame_digest,
         context_source: preview.context_source,
         context_source_map: preview.context_source_map
       }),
@@ -1287,6 +1321,9 @@ export class LensStore {
         decisions: preview.projection_decisions,
         context_source: preview.context_source,
         context_source_map: preview.context_source_map,
+        work_context_revision: preview.work_context_revision,
+        work_context_digest: preview.work_context_digest,
+        request_context_frame_digest: preview.request_context_frame_digest,
         config_digest: configDigest,
         registry_digest: registryDigest
       })
@@ -1488,6 +1525,10 @@ export class LensStore {
     readonly inputDigest: string
     readonly projectionDigest: string
     readonly configDigest: string
+    readonly workContextRevision?: number
+    readonly workContextDigest?: string
+    readonly requestContextFrameDigest?: string
+    readonly tokenEstimate?: Readonly<Record<string, unknown>>
     readonly contextBudgetPlan?: Readonly<Record<string, unknown>>
     readonly providerCache?: Readonly<Record<string, unknown>>
     readonly preparation?: AttemptPreparation
@@ -1557,6 +1598,30 @@ export class LensStore {
       const contextHighWater = sourceAttempt === undefined
         ? numberField(session, 'context_ordinal_high_water')
         : numberField(sourceAttempt, 'context_high_water')
+      const workContextRevision = sourceAttempt === undefined
+        ? input.workContextRevision ?? contextRevision
+        : numberField(sourceAttempt, 'work_context_revision')
+      const workContextDigest = sourceAttempt === undefined
+        ? input.workContextDigest ?? input.projectionDigest
+        : stringField(sourceAttempt, 'work_context_digest')
+      const requestContextFrameDigest = sourceAttempt === undefined
+        ? input.requestContextFrameDigest ?? digestJson({
+            version: 'request-context-frame-v1',
+            context_revision: contextRevision,
+            context_high_water: contextHighWater,
+            work_context_digest: workContextDigest
+          })
+        : stringField(sourceAttempt, 'request_context_frame_digest')
+      const tokenEstimate = sourceAttempt === undefined
+        ? input.tokenEstimate ?? {
+            value: null,
+            confidence: 'unknown',
+            estimator_id: 'store-contract',
+            estimator_version: '1',
+            input_digest: input.inputDigest,
+            input_threshold_tokens: null
+          }
+        : parseJsonValue(stringField(sourceAttempt, 'token_estimate_json')) as Readonly<Record<string, unknown>>
       const inputDigest = copiesFrozenRequest && sourceAttempt !== undefined
         ? stringField(sourceAttempt, 'input_digest')
         : input.inputDigest
@@ -1599,11 +1664,13 @@ export class LensStore {
         INSERT INTO model_attempts(
           attempt_id, attempt_kind, session_id, step_id, attempt_ordinal, status,
           reason, model_reference, model_reasoning_effort, context_revision,
-          context_high_water, source_digest, profile_id, profile_version, profile_digest,
+          context_high_water, work_context_revision, work_context_digest,
+          request_context_frame_digest, token_estimate_json,
+          source_digest, profile_id, profile_version, profile_digest,
           input_digest, provider_request_digest, preparation_digest, context_projection_digest,
           context_budget_plan_json, preparation_metadata_json, schema_manifest_digest, tool_order_digest,
           prompt_prefix_manifest_json, provider_cache_json, created_at
-        ) VALUES (?, 'agent', ?, ?, ?, 'PREPARED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, 'agent', ?, ?, ?, 'PREPARED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         attemptId,
         stringField(session, 'session_id'),
@@ -1614,6 +1681,10 @@ export class LensStore {
         input.modelReasoningEffort,
         contextRevision,
         contextHighWater,
+        workContextRevision,
+        workContextDigest,
+        requestContextFrameDigest,
+        canonicalJson(tokenEstimate),
         preparation.sourceDigest,
         preparation.profileId,
         preparation.profileVersion,
@@ -2245,6 +2316,10 @@ export class LensStore {
       summary: attemptSummary(row),
       context_revision: numberField(row, 'context_revision'),
       context_high_water: numberField(row, 'context_high_water'),
+      work_context_revision: numberField(row, 'work_context_revision'),
+      work_context_digest: stringField(row, 'work_context_digest'),
+      request_context_frame_digest: stringField(row, 'request_context_frame_digest'),
+      token_estimate: parseJsonValue(stringField(row, 'token_estimate_json')),
       preparation_metadata_version: numberField(row, 'preparation_metadata_version'),
       source_digest: nullableField(row, 'source_digest'),
       profile_id: nullableField(row, 'profile_id'),
@@ -3379,7 +3454,9 @@ export class LensStore {
     expectedContextRevision: number,
     configDigest: string,
     registryDigest: string,
-    settings?: ContextBuildSettings
+    settings?: ContextBuildSettings,
+    pendingSources: readonly ContextItemSource[] = [],
+    reuseWorkContextProjection = false
   ): Row {
     const session = this.#requireSessionByAgent(agentId)
     if (numberField(session, 'context_revision') !== expectedContextRevision) {
@@ -3387,13 +3464,17 @@ export class LensStore {
     }
     const sessionId = stringField(session, 'session_id')
     const boundary = this.#compactionBoundary(sessionId)
-    const items = this.database.prepare(`
-      SELECT * FROM context_items WHERE session_id = ? AND ordinal >= ? AND visible = 1
+    const allItems = this.database.prepare(`
+      SELECT * FROM context_items WHERE session_id = ?
       ORDER BY ordinal, context_item_id
-    `).all(sessionId, boundary === 0 ? 1 : boundary) as Row[]
-    for (const groupId of new Set(items.map((item) => stringField(item, 'turn_group_id')))) {
+    `).all(sessionId) as Row[]
+    for (const groupId of new Set(allItems.map((item) => stringField(item, 'turn_group_id')))) {
       this.#requireCompleteGroup(groupId, sessionId)
     }
+    const workItems = allItems.filter((item) =>
+      numberField(item, 'visible') === 1
+      && (boundary === 0 || numberField(item, 'ordinal') >= boundary)
+    )
     const overrides = this.database.prepare(`
       SELECT o.* FROM context_overrides o JOIN context_turn_groups g ON g.turn_group_id = o.turn_group_id
       WHERE g.session_id = ? ORDER BY o.created_at, o.context_override_id
@@ -3406,17 +3487,84 @@ export class LensStore {
       mode: stringField(override, 'mode') as OverrideInput['mode'],
       body_text: stringField(override, 'body_text')
     }))
-    const overridesById = new Map(overrideInputs.map((override) => [override.id, override]))
-    const sources = items.map((item) => this.#contextItemSource(item))
-    const contextSource = buildContextSource(sources, configDigest, registryDigest)
-    const segments = buildProviderNeutralUnits(contextSource.segments, overrideInputs)
-    const { budget_plan, projection } = assembleContextProjection(
-      segments,
-      overridesById,
-      settings ?? defaultContextBuildSettings(),
-      configDigest
+    const fullSources = allItems.map((item) => this.#contextItemSource(item))
+    const workSources = workItems.map((item) => this.#contextItemSource(item))
+    const contextSource = buildContextSource(fullSources, configDigest, registryDigest)
+    const workSegments = buildProviderNeutralUnits(workSources, overrideInputs)
+    const pendingSegments = buildProviderNeutralUnits(pendingSources, [])
+    const effectiveSettings = settings ?? defaultContextBuildSettings()
+    const boundaryItem = boundary === 0 ? undefined : this.database.prepare(`
+      SELECT context_item_id FROM context_items
+      WHERE session_id = ? AND kind = 'compaction' AND ordinal = ?
+    `).get(sessionId, boundary) as Row | undefined
+    const compactionBoundary = boundaryItem === undefined ? null : stringField(boundaryItem, 'context_item_id')
+    const workContextSourceDigest = deriveWorkContextSourceDigest({
+      fullContextSourceDigest: contextSource.output_digest,
+      fullContextRevision: numberField(session, 'context_revision'),
+      fullContextHighWater: numberField(session, 'context_ordinal_high_water'),
+      compactionBoundary,
+      segments: workSegments
+    })
+    const projectionCacheKey = digestJson({
+      version: 'work-context-projection-cache-v1',
+      config_digest: configDigest,
+      registry_digest: registryDigest,
+      settings: effectiveSettings
+    })
+    const cachedEntry = reuseWorkContextProjection
+      ? this.#workContextProjectionCache
+        .get(agentId)
+        ?.find((entry) => entry.key === projectionCacheKey)
+      : undefined
+    const canExtendCachedWorkContext = cachedEntry !== undefined
+      && hasProviderSegmentPrefix(cachedEntry.sourceSegments, workSegments)
+    const effectiveWorkSegments = canExtendCachedWorkContext
+      ? [
+          ...cachedEntry.workSegments,
+          ...workSegments.slice(cachedEntry.sourceSegments.length)
+        ]
+      : workSegments
+    const preparation = prepareWorkContext({
+      fullContextRevision: numberField(session, 'context_revision'),
+      fullContextHighWater: numberField(session, 'context_ordinal_high_water'),
+      compactionBoundary,
+      fullContextSourceDigest: contextSource.output_digest,
+      workContextSourceDigest,
+      segments: effectiveWorkSegments,
+      settings: effectiveSettings,
+      configDigest,
+      requestContextFrameDigest: digestJson({
+        version: 'request-context-frame-v1',
+        full_context_revision: numberField(session, 'context_revision'),
+        full_context_high_water: numberField(session, 'context_ordinal_high_water'),
+        pending_seq_high_water: numberField(session, 'pending_seq_high_water'),
+        work_segments: effectiveWorkSegments,
+        pending_segments: pendingSegments,
+        output_reserve_tokens: effectiveSettings.outputReserveTokens,
+        safety_margin_tokens: effectiveSettings.safetyMarginTokens
+      }),
+      pendingSegments,
+      overridesById: new Map(overrideInputs.map((override) => [override.id, override]))
+    })
+    const providerNeutralSegments = projectedSegments(
+      effectiveWorkSegments,
+      preparation.projection
     )
-    const providerNeutralSegments = projectedSegments(segments, projection)
+    const activeWorkSegments = providerNeutralSegments.map(stripProjectionMetadata)
+    const budgetDecision = String(preparation.budgetPlan.decision)
+    if (reuseWorkContextProjection
+      && budgetDecision !== 'reject') {
+      const entries = this.#workContextProjectionCache.get(agentId) ?? []
+      const withoutCurrent = entries.filter((entry) => entry.key !== projectionCacheKey)
+      withoutCurrent.push({
+        key: projectionCacheKey,
+        sourceSegments: workSegments,
+        workSegments: activeWorkSegments
+      })
+      this.#workContextProjectionCache.set(agentId, withoutCurrent.slice(-4))
+    }
+    const preflightTokenEstimate = preparation.snapshot.preflightTokenEstimate
+    const postProjectionTokenEstimate = preparation.snapshot.postProjectionTokenEstimate
     return {
       session_id: sessionId,
       context_revision: numberField(session, 'context_revision'),
@@ -3430,9 +3578,21 @@ export class LensStore {
         input_digest: contextSource.input_digest,
         output_digest: contextSource.output_digest
       },
-      budget_verified: budget_plan.budget_verified,
-      budget_decision: budget_plan.decision,
-      budget_plan,
+      full_context_source_digest: contextSource.output_digest,
+      work_context_revision: preparation.snapshot.workContextRevision,
+      work_context_digest: preparation.snapshot.workContextDigest,
+      work_context_source_digest: preparation.snapshot.workContextSourceDigest,
+      request_context_frame_digest: preparation.snapshot.requestContextFrameDigest,
+      preflight_token_estimate_json: canonicalJson(preflightTokenEstimate),
+      post_projection_token_estimate_json: postProjectionTokenEstimate === null
+        ? null
+        : canonicalJson(postProjectionTokenEstimate),
+      preflight_token_estimate: preflightTokenEstimate,
+      post_projection_token_estimate: postProjectionTokenEstimate,
+      input_threshold_tokens: effectiveSettings.inputThresholdTokens,
+      budget_verified: preparation.budgetPlan.budget_verified,
+      budget_decision: preparation.budgetPlan.decision,
+      budget_plan: preparation.budgetPlan,
       provider_neutral_segments: providerNeutralSegments,
       source_map: providerNeutralSegments.map((segment) => ({
         context_item_id: segment.context_item_id,
@@ -3443,10 +3603,52 @@ export class LensStore {
         applied_override_ids: segment.applied_override_ids,
         fact_digest: segment.fact_digest
       })),
-      projection_decisions: projection.decisions,
+      projection_decisions: preparation.projection.decisions,
       context_source_map: contextSource.source_map,
-      diagnostics: projection.diagnostics
+      diagnostics: preparation.projection.diagnostics,
+      full_context_item_count: fullSources.length,
+      work_context_item_count: workSources.length,
+      pending_input_segment_count: pendingSegments.length
     }
+  }
+
+  #pendingContextSources(sessionId: string): readonly ContextItemSource[] {
+    const rows = this.database.prepare(`
+      SELECT p.pending_message_id, p.pending_seq, m.*
+      FROM pending_messages p
+      JOIN messages m ON m.message_id = p.message_id
+      WHERE p.session_id = ?
+      ORDER BY p.pending_seq
+    `).all(sessionId) as Row[]
+    return rows.map((row) => {
+      const structured = row.structured_json === null
+        ? null
+        : JSON.parse(stringField(row, 'structured_json')) as unknown
+      const pendingId = stringField(row, 'pending_message_id')
+      const messageId = stringField(row, 'message_id')
+      const parts = this.#messageParts(structured)
+      return {
+        context_item_id: `pending:${pendingId}`,
+        turn_group_id: `pending:${pendingId}`,
+        source_version: numberField(row, 'revision'),
+        kind: 'message',
+        role: stringField(row, 'role') as ContextItemSource['role'],
+        text: stringField(row, 'body_text'),
+        ...(parts === undefined ? {} : { parts }),
+        fact_digest: digestJson({
+          version: 'pending-message-fact-v1',
+          pending_message_id: pendingId,
+          pending_seq: numberField(row, 'pending_seq'),
+          message_id: messageId,
+          role: stringField(row, 'role'),
+          origin: stringField(row, 'origin'),
+          origin_agent_id: nullableField(row, 'origin_agent_id'),
+          body_text: stringField(row, 'body_text'),
+          structured,
+          revision: numberField(row, 'revision')
+        })
+      }
+    })
   }
 
   #contextItemSource(item: Row): ContextItemSource {
@@ -3501,27 +3703,7 @@ export class LensStore {
       }
     }
     const structured = fact.structured
-    let parts: readonly MessagePartSource[] | undefined
-    if (typeof structured === 'object' && structured !== null && !Array.isArray(structured)) {
-      const candidate = (structured as Readonly<Record<string, unknown>>).parts
-      if (Array.isArray(candidate)) {
-        parts = candidate
-          .filter((value): value is MessagePartSource => {
-            if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-            const part = value as Readonly<Record<string, unknown>>
-            return typeof part.part_id === 'string'
-              && typeof part.type === 'string'
-          })
-          .map((part) => ({
-            part_id: part.part_id,
-            type: part.type,
-            ...(typeof part.text === 'string' ? { text: part.text } : {}),
-            ...(typeof part.call_id === 'string' ? { call_id: part.call_id } : {}),
-            ...(typeof part.capability_id === 'string' ? { capability_id: part.capability_id } : {}),
-            ...(typeof part.provider_call_id === 'string' ? { provider_call_id: part.provider_call_id } : {})
-          }))
-      }
-    }
+    const parts = this.#messageParts(structured)
     return {
       context_item_id: stringField(item, 'context_item_id'),
       source_version: numberField(item, 'revision'),
@@ -3532,6 +3714,26 @@ export class LensStore {
       ...(parts === undefined ? {} : { parts }),
       fact_digest: stringField(fact.sourceRef, 'fact_digest')
     }
+  }
+
+  #messageParts(structured: unknown): readonly MessagePartSource[] | undefined {
+    if (typeof structured !== 'object' || structured === null || Array.isArray(structured)) return undefined
+    const candidate = (structured as Readonly<Record<string, unknown>>).parts
+    if (!Array.isArray(candidate)) return undefined
+    return candidate
+      .filter((value): value is Readonly<Record<string, unknown>> => {
+        if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+        return typeof (value as Readonly<Record<string, unknown>>).part_id === 'string'
+          && typeof (value as Readonly<Record<string, unknown>>).type === 'string'
+      })
+      .map((part) => ({
+        part_id: part.part_id as string,
+        type: part.type as string,
+        ...(typeof part.text === 'string' ? { text: part.text } : {}),
+        ...(typeof part.call_id === 'string' ? { call_id: part.call_id } : {}),
+        ...(typeof part.capability_id === 'string' ? { capability_id: part.capability_id } : {}),
+        ...(typeof part.provider_call_id === 'string' ? { provider_call_id: part.provider_call_id } : {})
+      }))
   }
 
   manualCompactionSource(
@@ -3558,7 +3760,8 @@ export class LensStore {
     session: Row,
     pivotTurnGroupId: string | undefined,
     preservedSegmentBytes: number,
-    options?: ContextBuildSourceOptions
+    options?: ContextBuildSourceOptions,
+    preparedPreview?: Row
   ): Row {
     const sessionId = stringField(session, 'session_id')
     const boundary = this.#compactionBoundary(sessionId)
@@ -3568,13 +3771,15 @@ export class LensStore {
       GROUP BY turn_group_id ORDER BY first_ordinal
     `).all(sessionId, boundary === 0 ? 1 : boundary) as Row[]
     for (const group of groups) this.#requireCompleteGroup(stringField(group, 'turn_group_id'), sessionId)
-    const preview = this.contextPreview(
-      agentId,
-      numberField(session, 'context_revision'),
-      options?.configDigest ?? '',
-      options?.registryDigest ?? '',
-      options?.settings
-    )
+    const preview = preparedPreview ?? this.contextPreview(
+        agentId,
+        numberField(session, 'context_revision'),
+        options?.configDigest ?? '',
+        options?.registryDigest ?? '',
+        options?.settings,
+        [],
+        true
+      )
     const previewSegments = preview.provider_neutral_segments as readonly Row[]
     let preservedStart: number
     if (pivotTurnGroupId !== undefined) {
@@ -3603,7 +3808,13 @@ export class LensStore {
         changed: false,
         session_id: sessionId,
         context_revision: numberField(session, 'context_revision'),
-        context_high_water: numberField(session, 'context_ordinal_high_water')
+        context_high_water: numberField(session, 'context_ordinal_high_water'),
+        work_context_revision: numberField(preview, 'work_context_revision'),
+        work_context_digest: stringField(preview, 'work_context_digest'),
+        work_context_source_digest: stringField(preview, 'work_context_source_digest'),
+        request_context_frame_digest: stringField(preview, 'request_context_frame_digest'),
+        preflight_token_estimate: preview.preflight_token_estimate,
+        post_projection_token_estimate: preview.post_projection_token_estimate
       }
     }
     const pivot = groups[preservedStart]
@@ -3637,6 +3848,12 @@ export class LensStore {
       context_source: contextSource,
       context_projection_digest: projectionDigest,
       context_budget_plan: preview.budget_plan,
+      work_context_revision: numberField(preview, 'work_context_revision'),
+      work_context_digest: stringField(preview, 'work_context_digest'),
+      work_context_source_digest: stringField(preview, 'work_context_source_digest'),
+      request_context_frame_digest: stringField(preview, 'request_context_frame_digest'),
+      preflight_token_estimate: preview.preflight_token_estimate,
+      post_projection_token_estimate: preview.post_projection_token_estimate,
       prefix_digest: prefixDigest,
       input_digest: digestJson({
         version: 'compaction-input-v1',
@@ -3676,40 +3893,41 @@ export class LensStore {
     if (stringField(run, 'session_id') !== sessionId || stringField(run, 'status') !== 'READY') {
       throw lensError('RUN_TERMINAL', 'Automatic Compaction requires the current READY Run.', 409)
     }
-    const step = this.database.prepare(`
-      SELECT st.* FROM steps st
-      JOIN runs r ON r.run_id = st.run_id
-      WHERE r.session_id = ? AND st.status = 'COMPLETED'
-      ORDER BY st.created_at DESC, st.step_ordinal DESC, st.step_id DESC LIMIT 1
-    `).get(sessionId) as Row | undefined
-    if (step === undefined) return { eligible: false, reason: 'no_completed_step' }
-    const notYielded = this.database.prepare(`
-      SELECT 1 FROM calls WHERE step_id = ? AND state <> 'YIELDED' LIMIT 1
-    `).get(stringField(step, 'step_id'))
-    if (notYielded !== undefined) return { eligible: false, reason: 'calls_not_yielded' }
-    const attempt = this.database.prepare(`
-      SELECT * FROM model_attempts
-      WHERE step_id = ? AND attempt_kind = 'agent' AND status = 'COMPLETED'
-      ORDER BY attempt_ordinal DESC, attempt_id DESC LIMIT 1
-    `).get(stringField(step, 'step_id')) as Row | undefined
-    if (attempt === undefined
-      || attempt.provider_input_tokens === null
-      || attempt.provider_output_tokens === null
-      || attempt.provider_context_window_tokens === null) {
-      return { eligible: false, reason: 'reliable_usage_unavailable' }
-    }
-    const inputTokens = numberField(attempt, 'provider_input_tokens')
-    const outputTokens = numberField(attempt, 'provider_output_tokens')
-    const contextWindowTokens = numberField(attempt, 'provider_context_window_tokens')
-    if ((inputTokens + outputTokens) / contextWindowTokens < 0.9) {
-      return { eligible: false, reason: 'below_threshold' }
+    const preview = this.contextPreview(
+      agentId,
+      numberField(session, 'context_revision'),
+      options?.configDigest ?? '',
+      options?.registryDigest ?? '',
+      options?.settings,
+      this.#pendingContextSources(sessionId),
+      true
+    )
+    const budgetDecision = stringField(preview, 'budget_decision')
+    if (budgetDecision !== 'compact') {
+      return {
+        eligible: false,
+        reason: budgetDecision === 'reject' ? 'estimate_unavailable' : 'below_threshold',
+        context_revision: numberField(session, 'context_revision'),
+        context_high_water: numberField(session, 'context_ordinal_high_water'),
+        budget_decision: budgetDecision,
+        preflight_token_estimate: preview.preflight_token_estimate,
+        post_projection_token_estimate: preview.post_projection_token_estimate
+      }
     }
     return {
       eligible: true,
       run_id: runId,
-      usage_attempt_id: stringField(attempt, 'attempt_id'),
-      usage_ratio: (inputTokens + outputTokens) / contextWindowTokens,
-      ...this.#buildCompactionSource(agentId, session, undefined, preservedSegmentBytes, options)
+      budget_decision: budgetDecision,
+      preflight_token_estimate: preview.preflight_token_estimate,
+      post_projection_token_estimate: preview.post_projection_token_estimate,
+      ...this.#buildCompactionSource(
+        agentId,
+        session,
+        undefined,
+        preservedSegmentBytes,
+        options,
+        preview
+      )
     }
   }
 
@@ -3743,6 +3961,10 @@ export class LensStore {
     readonly inputDigest: string
     readonly projectionDigest: string
     readonly configDigest: string
+    readonly workContextRevision?: number
+    readonly workContextDigest?: string
+    readonly requestContextFrameDigest?: string
+    readonly tokenEstimate?: Readonly<Record<string, unknown>>
     readonly contextBudgetPlan?: Readonly<Record<string, unknown>>
     readonly purpose?: 'manual' | 'automatic' | 'reactive' | 'fork'
     readonly runId?: string
@@ -3793,16 +4015,34 @@ export class LensStore {
         inputDigest: input.inputDigest,
         projectionDigest: input.projectionDigest
       })
+      const workContextRevision = input.workContextRevision ?? input.contextRevision
+      const workContextDigest = input.workContextDigest ?? input.projectionDigest
+      const requestContextFrameDigest = input.requestContextFrameDigest ?? digestJson({
+        version: 'request-context-frame-v1',
+        context_revision: input.contextRevision,
+        context_high_water: input.contextHighWater,
+        work_context_digest: workContextDigest
+      })
+      const tokenEstimate = input.tokenEstimate ?? {
+        value: null,
+        confidence: 'unknown',
+        estimator_id: 'store-contract',
+        estimator_version: '1',
+        input_digest: input.inputDigest,
+        input_threshold_tokens: null
+      }
       this.database.prepare(`
         INSERT INTO model_attempts(
           attempt_id, attempt_kind, session_id, operation_id, operation_purpose,
           operation_run_id, operation_step_id,
           attempt_ordinal, status, reason, model_reference, model_reasoning_effort,
-          context_revision, context_high_water, source_digest, profile_id, profile_version,
+          context_revision, context_high_water, work_context_revision, work_context_digest,
+          request_context_frame_digest, token_estimate_json,
+          source_digest, profile_id, profile_version,
           profile_digest, input_digest, provider_request_digest, preparation_digest,
           context_projection_digest, context_budget_plan_json, preparation_metadata_json,
           prompt_prefix_manifest_json, provider_cache_json, created_at
-        ) VALUES (?, 'compaction', ?, ?, ?, ?, ?, 1, 'PREPARED', 'initial', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, 'compaction', ?, ?, ?, ?, ?, 1, 'PREPARED', 'initial', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         attemptId,
         sessionId,
@@ -3814,6 +4054,10 @@ export class LensStore {
         input.modelReasoningEffort,
         input.contextRevision,
         input.contextHighWater,
+        workContextRevision,
+        workContextDigest,
+        requestContextFrameDigest,
+        canonicalJson(tokenEstimate),
         preparation.sourceDigest,
         preparation.profileId,
         preparation.profileVersion,
@@ -3847,6 +4091,10 @@ export class LensStore {
     readonly reason: 'provider_retry' | 'fallback'
     readonly inputDigest?: string
     readonly projectionDigest?: string
+    readonly workContextRevision?: number
+    readonly workContextDigest?: string
+    readonly requestContextFrameDigest?: string
+    readonly tokenEstimate?: Readonly<Record<string, unknown>>
     readonly promptPrefixManifest?: readonly Readonly<Record<string, unknown>>[]
     readonly providerCache?: Readonly<Record<string, unknown>>
     readonly preparation?: AttemptPreparation
@@ -3917,6 +4165,18 @@ export class LensStore {
       const requestProviderCache = input.reason === 'provider_retry'
         ? nullableField(source, 'provider_cache_json')
         : canonicalJson(input.providerCache as Readonly<Record<string, unknown>>)
+      const requestWorkContextRevision = input.reason === 'provider_retry'
+        ? numberField(source, 'work_context_revision')
+        : input.workContextRevision ?? numberField(source, 'work_context_revision')
+      const requestWorkContextDigest = input.reason === 'provider_retry'
+        ? stringField(source, 'work_context_digest')
+        : input.workContextDigest ?? stringField(source, 'work_context_digest')
+      const requestContextFrameDigest = input.reason === 'provider_retry'
+        ? stringField(source, 'request_context_frame_digest')
+        : input.requestContextFrameDigest ?? stringField(source, 'request_context_frame_digest')
+      const requestTokenEstimate = input.reason === 'provider_retry'
+        ? stringField(source, 'token_estimate_json')
+        : canonicalJson(input.tokenEstimate ?? parseJsonValue(stringField(source, 'token_estimate_json')))
       const requestModel = input.reason === 'provider_retry' ? stringField(source, 'model_reference') : input.model
       const requestReasoningEffort = input.reason === 'provider_retry'
         ? stringField(source, 'model_reasoning_effort')
@@ -3944,11 +4204,17 @@ export class LensStore {
           attempt_id, attempt_kind, session_id, operation_id, operation_purpose,
           operation_run_id, operation_step_id, attempt_ordinal,
           status, reason, model_reference, model_reasoning_effort, context_revision,
-          context_high_water, source_digest, profile_id, profile_version, profile_digest,
+          context_high_water, work_context_revision, work_context_digest,
+          request_context_frame_digest, token_estimate_json,
+          source_digest, profile_id, profile_version, profile_digest,
           input_digest, provider_request_digest, preparation_digest, context_projection_digest,
           context_budget_plan_json, preparation_metadata_json, prompt_prefix_manifest_json,
           provider_cache_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED',
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )
       `).run(
         attemptId,
         attemptKind,
@@ -3963,6 +4229,10 @@ export class LensStore {
         requestReasoningEffort,
         numberField(source, 'context_revision'),
         numberField(source, 'context_high_water'),
+        requestWorkContextRevision,
+        requestWorkContextDigest,
+        requestContextFrameDigest,
+        requestTokenEstimate,
         preparation.sourceDigest,
         preparation.profileId,
         preparation.profileVersion,
@@ -4466,7 +4736,9 @@ export class LensStore {
         }
         return this.#contextRevisionResponse(sessionId)
       })
-      return transaction()
+      const result = transaction()
+      this.#workContextProjectionCache.delete(agentId)
+      return result
     }))
   }
 
@@ -4494,14 +4766,22 @@ export class LensStore {
             INSERT INTO projection_decisions(
               anchor_context_item_id, stage, decision_key, source_set_digest,
               override_set_digest, tokenizer_id, stage_version, config_digest,
+              full_context_revision, full_context_high_water, work_context_source_digest,
+              request_context_frame_digest, estimator_id, estimator_version,
               decision_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(anchor_context_item_id, stage, decision_key) DO UPDATE SET
               source_set_digest = excluded.source_set_digest,
               override_set_digest = excluded.override_set_digest,
               tokenizer_id = excluded.tokenizer_id,
               stage_version = excluded.stage_version,
               config_digest = excluded.config_digest,
+              full_context_revision = excluded.full_context_revision,
+              full_context_high_water = excluded.full_context_high_water,
+              work_context_source_digest = excluded.work_context_source_digest,
+              request_context_frame_digest = excluded.request_context_frame_digest,
+              estimator_id = excluded.estimator_id,
+              estimator_version = excluded.estimator_version,
               decision_json = excluded.decision_json,
               created_at = excluded.created_at
           `).run(
@@ -4513,6 +4793,12 @@ export class LensStore {
             decision.tokenizer_id,
             decision.stage_version,
             decision.config_digest,
+            decision.full_context_revision ?? numberField(session, 'context_revision'),
+            decision.full_context_high_water ?? numberField(session, 'context_ordinal_high_water'),
+            decision.work_context_source_digest ?? decision.source_set_digest,
+            decision.request_context_frame_digest ?? decision.source_set_digest,
+            decision.estimator_id ?? decision.tokenizer_id,
+            decision.estimator_version ?? '1',
             canonicalJson(decision.decision_json),
             timestamp
           )
@@ -4545,6 +4831,12 @@ export class LensStore {
         tokenizer_id: stringField(row, 'tokenizer_id'),
         stage_version: stringField(row, 'stage_version'),
         config_digest: stringField(row, 'config_digest'),
+        full_context_revision: numberField(row, 'full_context_revision'),
+        full_context_high_water: numberField(row, 'full_context_high_water'),
+        work_context_source_digest: stringField(row, 'work_context_source_digest'),
+        request_context_frame_digest: stringField(row, 'request_context_frame_digest'),
+        estimator_id: stringField(row, 'estimator_id'),
+        estimator_version: stringField(row, 'estimator_version'),
         decision_json: parseJsonValue(stringField(row, 'decision_json')),
         created_at: stringField(row, 'created_at')
       })),
@@ -6311,7 +6603,10 @@ export class LensStore {
     return {
       session_id: sessionId,
       context_revision: numberField(session, 'context_revision'),
-      context_high_water: numberField(session, 'context_ordinal_high_water')
+      context_high_water: numberField(session, 'context_ordinal_high_water'),
+      work_context_revision: null,
+      work_context_digest: null,
+      request_context_frame_digest: null
     }
   }
 
@@ -6482,6 +6777,19 @@ export class LensStore {
           const schemaCount = this.database.prepare(
             'SELECT count(*) FROM attempt_capability_schemas WHERE attempt_id = ?'
           ).pluck().get(change.entity_id) as number
+          const estimate = isRecordValue(budget?.preflight_token_estimate)
+            ? budget.preflight_token_estimate
+            : undefined
+          const estimateValue = estimate !== undefined
+            && (estimate.value === null || typeof estimate.value === 'number')
+            ? estimate.value
+            : undefined
+          const estimateConfidence = estimate !== undefined
+            && (estimate.confidence === 'verified'
+              || estimate.confidence === 'estimated'
+              || estimate.confidence === 'unknown')
+            ? estimate.confidence
+            : undefined
           tryWriteLog(this.#logs, {
             level: status === 'FAILED' || status === 'INTERRUPTED' ? 'error' : 'info',
             class: 'operation',
@@ -6497,8 +6805,17 @@ export class LensStore {
             stateRevision,
             contextRevision: numberField(row, 'context_revision'),
             contextHighWater: numberField(row, 'context_high_water'),
+            workContextRevision: numberField(row, 'work_context_revision'),
+            workContextDigest: stringField(row, 'work_context_digest'),
+            requestContextFrameDigest: stringField(row, 'request_context_frame_digest'),
             ...(typeof budget?.decision === 'string' && isContextBudgetDecision(budget.decision)
               ? { contextBudgetDecision: budget.decision } : {}),
+            ...(estimateValue !== undefined && estimateConfidence !== undefined
+              ? {
+                  preflightTokenEstimate: estimateValue,
+                  preflightTokenEstimateConfidence: estimateConfidence
+                }
+              : {}),
             ...(schemaManifestDigest === null ? {} : { schemaManifestDigest }),
             schemaCount,
             modelHarnessProfileId: stringField(row, 'profile_id'),
@@ -6615,7 +6932,10 @@ function sessionSummary(row: Row): Row {
     agent_id: stringField(row, 'agent_id'),
     context_revision: numberField(row, 'context_revision'),
     context_high_water: numberField(row, 'context_ordinal_high_water'),
-    pending_seq_high_water: numberField(row, 'pending_seq_high_water')
+    pending_seq_high_water: numberField(row, 'pending_seq_high_water'),
+    work_context_revision: null,
+    work_context_digest: null,
+    request_context_frame_digest: null
   }
 }
 
@@ -6661,12 +6981,33 @@ function stepHistorySummary(row: Row): Row {
   }
 }
 
+function hasProviderSegmentPrefix(
+  prefix: readonly ProviderNeutralSegment[],
+  current: readonly ProviderNeutralSegment[]
+): boolean {
+  if (prefix.length > current.length) return false
+  return prefix.every((segment, index) => {
+    const candidate = current[index]
+    return candidate !== undefined && digestJson(segment) === digestJson(candidate)
+  })
+}
+
+function stripProjectionMetadata(
+  segment: ProjectedProviderNeutralSegment
+): ProviderNeutralSegment {
+  const source = { ...segment } as Record<string, unknown>
+  delete source.projection
+  delete source.projection_decision
+  return source as unknown as ProviderNeutralSegment
+}
+
 function isAttemptReason(value: string): value is 'initial' | 'provider_retry' | 'fallback' | 'reactive_compaction' {
   return ['initial', 'provider_retry', 'fallback', 'reactive_compaction'].includes(value)
 }
 
-function isContextBudgetDecision(value: string): value is 'proceed' | 'project' | 'compact' | 'reject' {
-  return ['proceed', 'project', 'compact', 'reject'].includes(value)
+function isContextBudgetDecision(value: string): value is
+  'reuse' | 'local_project' | 'proceed' | 'project' | 'compact' | 'reject' {
+  return ['reuse', 'local_project', 'proceed', 'project', 'compact', 'reject'].includes(value)
 }
 
 function isProviderCacheStatus(value: string): value is 'disabled' | 'unsupported' | 'miss' | 'write' | 'hit' | 'unknown' {
@@ -6688,6 +7029,12 @@ function attemptSummary(row: Row): Row {
     reason: stringField(row, 'reason'),
     model_reference: stringField(row, 'model_reference'),
     model_reasoning_effort: stringField(row, 'model_reasoning_effort'),
+    context_revision: numberField(row, 'context_revision'),
+    context_high_water: numberField(row, 'context_high_water'),
+    work_context_revision: numberField(row, 'work_context_revision'),
+    work_context_digest: stringField(row, 'work_context_digest'),
+    request_context_frame_digest: stringField(row, 'request_context_frame_digest'),
+    token_estimate: parseJsonValue(stringField(row, 'token_estimate_json')),
     content_started_at: nullableField(row, 'content_started_at'),
     provider_input_tokens: nullableNumber(row, 'provider_input_tokens'),
     provider_output_tokens: nullableNumber(row, 'provider_output_tokens'),
@@ -6788,6 +7135,12 @@ function projectionDecisionDocument(row: Row): Row {
     tokenizer_id: stringField(row, 'tokenizer_id'),
     stage_version: stringField(row, 'stage_version'),
     config_digest: stringField(row, 'config_digest'),
+    full_context_revision: numberField(row, 'full_context_revision'),
+    full_context_high_water: numberField(row, 'full_context_high_water'),
+    work_context_source_digest: stringField(row, 'work_context_source_digest'),
+    request_context_frame_digest: stringField(row, 'request_context_frame_digest'),
+    estimator_id: stringField(row, 'estimator_id'),
+    estimator_version: stringField(row, 'estimator_version'),
     decision: parseJsonValue(stringField(row, 'decision_json')),
     created_at: stringField(row, 'created_at')
   }

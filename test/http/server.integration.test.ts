@@ -348,7 +348,7 @@ describe('HTTP contracts', () => {
     expect(arrayField(preview, 'context_source_map')).toHaveLength(1)
     expect(recordOf(preview.budget_plan)).toMatchObject({
       budget_verified: false,
-      decision: 'proceed'
+      decision: 'reuse'
     })
 
     const direct = await fixture.app.inject({

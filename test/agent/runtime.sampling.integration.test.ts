@@ -291,7 +291,10 @@ describe('Agent Runtime sampling', () => {
     await mkdir(join(root, 'config'), { recursive: true })
     const configPath = join(root, 'config', 'lens.jsonc')
     const content = JSON.parse(await readFile(resolve('config/lens.jsonc'), 'utf8')) as Record<string, unknown>
-    configuredRoleModel(content).usageReliable = true
+    const model = configuredRoleModel(content)
+    model.contextWindowTokens = 100
+    model.usageReliable = true
+    content.contextBudget = { outputReserveTokens: 1, safetyMarginTokens: 1 }
     content.compaction = { preservedSegmentBytes: 1, summaryMaxTokens: 8000 }
     await writeFile(configPath, JSON.stringify(content), 'utf8')
     const config = new ConfigRuntime(configPath)
@@ -325,7 +328,7 @@ describe('Agent Runtime sampling', () => {
     try {
       const task = await store.createTask('Automatic Compaction Context Source')
       const agent = await store.createAgent({
-        taskId: String(task.task_id), name: 'Agent', initialPrompt: 'older context',
+        taskId: String(task.task_id), name: 'Agent', initialPrompt: 'older context '.repeat(17),
         defaults: {
           model: config.current.roles.agent.model,
           modelReasoningEffort: config.current.roles.agent.modelReasoningEffort,
@@ -344,7 +347,7 @@ describe('Agent Runtime sampling', () => {
 
       const enqueued = await store.enqueueMessage({
         agentId, clientId: 'sha256:client', idempotencyKey: 'automatic-hook-2',
-        requestDigest: 'sha256:automatic-hook-2', text: 'trigger automatic compaction'
+        requestDigest: 'sha256:automatic-hook-2', text: 'trigger automatic compaction '.repeat(4)
       })
       runtime.kick(agentId)
       await waitFor(() => store.runsPage(agentId).items.some((run) =>
@@ -1094,6 +1097,10 @@ function expectPreparationDigest(detail: Readonly<Record<string, unknown>>): voi
     version: 'context-budget-plan-v1',
     plan: detail.context_budget_plan
   }))
+  expect(metadata.token_estimate_digest).toBe(digestJson({
+    version: 'token-estimate-metadata-v1',
+    estimate: detail.token_estimate
+  }))
   expect(metadata.schema_manifest_digest ?? null).toBe(detail.schema_manifest_digest)
   expect(detail.preparation_digest).toBe(digestJson({
     version: 'prepared-model-attempt-v1',
@@ -1109,6 +1116,10 @@ function expectPreparationDigest(detail: Readonly<Record<string, unknown>>): voi
     tool_order_digest: detail.tool_order_digest,
     context_projection_digest: detail.context_projection_digest,
     context_budget_plan_digest: metadata.context_budget_plan_digest,
+    work_context_revision: detail.work_context_revision,
+    work_context_digest: detail.work_context_digest,
+    request_context_frame_digest: detail.request_context_frame_digest,
+    token_estimate_digest: metadata.token_estimate_digest,
     context_processing_strategy: strategy,
     provider_request_digest: detail.provider_request_digest,
     request_fingerprint: detail.input_digest

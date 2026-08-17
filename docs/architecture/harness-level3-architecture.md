@@ -118,14 +118,15 @@ test/
 1. Access Server 检查 pair 文件。
 2. Store 创建 Message 和 PendingMessage。
 3. Agent Runtime 启动或复用当前 Run。
-4. Agent Runtime 检查是否需要 Automatic Compaction。
+4. Agent Runtime 固定 Full Context 来源和当前 Work Context Snapshot。
 5. `BeginStep` 消费 PendingMessage。
-6. Context Builder 固定 Context Source View、Pending 输入、配置和 Attempt Schema Manifest，创建 input-only Frozen Sampling Round。
-7. Profile resolver 选择目标 Model Harness Profile。Runtime 执行 target-specific Projection、Budget 和 Context Strategy，封存 Processed Context，并从固定来源编译 Agent IR。
-8. Runtime 按 Manifest canonical order 执行 Tool Materialization。Model Compiler 从 Agent IR、Processed Context、Tool Materialization、Profile 和 sampling settings 冻结 Provider Request。
-9. Cache Planner 生成 Prefix Manifest、Provider-visible fingerprint、stability/barrier/divergence 和 breakpoint 计划，并记录 `hints_applied=false`。
-10. Store 只保存 source kind/digest、Agent IR digest、Profile ID/version/digest、Projection、Budget、Strategy、Tool order、Request digest、Prefix 和 Cache metadata，并创建 `PREPARED` ModelAttempt。完整 Frozen Sampling Round、Agent IR、Profile、Processed Context、Provider Request 和 Prepared Model Attempt 只保留在当前进程。
-11. Attempt 以 CAS 进入 `STREAMING` 后，Model Gateway 通过独立 Provider Adapter 启动流式请求。
+6. Context Builder 构造 RequestContextFrame，每次请求先计算 token estimate；只有超阈值才在 Work Context 上按顺序执行本地 Tool Result Budget、`snip`、`microcompact` 和可选 Context Collapse，然后再次 estimate。
+7. 本地处理后仍超阈值时，Context Engine 通过 LLM Compaction 追加 Full Context、递增 Context revision，并从新的 Full Context 重建 Work Context；通过阈值后才创建 input-only Frozen Sampling Round。
+8. Profile resolver 选择目标 Model Harness Profile。Runtime 从 Work Context 执行 Context Strategy，封存 Processed Context，并从固定来源编译 Agent IR。
+9. Runtime 按 Manifest canonical order 执行 Tool Materialization。Model Compiler 从 Agent IR、Processed Context、Tool Materialization、Profile 和 sampling settings 冻结 Provider Request。
+10. Cache Planner 生成 Prefix Manifest、Provider-visible fingerprint、stability/barrier/divergence 和 breakpoint 计划，并记录 `hints_applied=false`。
+11. Store 只保存 source kind/digest、Agent IR digest、Profile ID/version/digest、Full/Work Context digest、Projection、Budget、Strategy、Tool order、Request digest、Prefix 和 Cache metadata，并创建 `PREPARED` ModelAttempt。完整 Frozen Sampling Round、Agent IR、Profile、Work Context、Processed Context、Provider Request 和 Prepared Model Attempt 只保留在当前进程。
+12. Attempt 以 CAS 进入 `STREAMING` 后，Model Gateway 通过独立 Provider Adapter 启动流式请求。
 
 ### 4.2 流式 Call
 
@@ -153,14 +154,14 @@ test/
 | 动作 | 事务内 | 提交后 |
 |---|---|---|
 | 用户消息 | Message、PendingMessage、顺序号 | 调度 Agent |
-| 准备模型请求 | ModelAttempt、Round/source、Profile、Projection、Budget、Strategy、Tool order、Request、Prefix/Cache metadata、顺序号 | CAS 后派发 Provider |
+| 准备模型请求 | ModelAttempt、Full/Work Context source、Round/source、Profile、Projection、Budget、Strategy、Tool order、Request、Prefix/Cache metadata、顺序号 | CAS 后派发 Provider |
 | 完整 Tool block | Call、Policy 结果、分区和顺序号 | 派发进程内 Auto Review 或尝试派发队首分区 |
 | 开始 Call | `QUEUED -> EXECUTING` | 调用 Adapter 或 Worker |
 | 完成 Call | Result、`COMPLETED`、outcome | 推进分区 |
 | Yield | Assistant/Result TurnGroup、`YIELDED`、Step 状态 | 启动下一次 Context preparation |
 | Broadcast | 每个目标的 Message 和 PendingMessage | 通知目标 Agent |
-| Compaction | Compaction、Preserved Segment 和 Context revision | 发布 Context 变化 |
-| Reactive Compaction | Compaction、Preserved Segment、Attempt 终态和尝试标记 | 创建新 ModelAttempt |
+| Compaction | Full Context 中的 Compaction、Preserved Segment 和 Context revision；失效旧 Work Context | 发布 Context 变化并重建 Work Context |
+| Reactive Compaction | Full Context 中的 Compaction、Preserved Segment、Attempt 终态和尝试标记 | 重建 Work Context 并创建新 ModelAttempt |
 | Recovery | Attempt/Call 中断或取消状态、Side-Effect Ledger | 开放 HTTP 和调度 |
 
 事务内不得等待模型、Worker、网络、Compaction 或配置文件。

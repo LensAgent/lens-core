@@ -96,7 +96,7 @@ Command 同时修改多个对象时，按以下顺序读取：
 
 ### 4.3 `CreateSubagent`
 
-Compaction 或 Context 复制计划必须在事务前准备。输入包含 Parent revision、Parent Context revision、Context high-water 和完整复制计划。
+Compaction 或 Context 复制计划必须在事务前准备。输入包含 Parent revision、Parent Full Context revision/high-water、Work Context source digest 和完整复制计划。
 
 `fork_context=none` 且 `initial_prompt` 和 `initial_message` 都为空时，Store 返回 `SUBAGENT_INPUT_REQUIRED`。Store 不得只依赖事务前校验。
 
@@ -185,13 +185,13 @@ Store 只能直接更新普通 Message 正文。结构化 Tool part、Compaction
 
 Store 验证完整 TurnGroup ID 集、Group 内部顺序和最近 Compaction 边界。它使用临时 ordinal 处理唯一约束，再按 Group 写最终顺序。
 
-`ResetProjectionDecisions` 删除指定未锁定 ContextItem 或整个 Session 的 Projection Decision，并递增 `agent:<agent_id>:projection-decisions` collection revision。它不得修改 ContextItem、ContextOverride 或 Compaction，也不得递增 Context revision 或 `state_revision`。
+`ResetProjectionDecisions` 删除指定未锁定 ContextItem 或整个 Session 的 Work Context Projection Decision，并递增 `agent:<agent_id>:projection-decisions` collection revision。它不得修改 Full Context item、ContextOverride 或 Compaction，也不得递增 Full Context `context_revision` 或 `state_revision`。
 
 ### 5.5 `CommitCompaction`
 
 Compactor 在事务外返回摘要。
 
-Command 输入包含已完成的 Compaction `attempt_id`、源 Context revision、高水位、Compaction 元数据和 Preserved Segment 复制计划。Store 从 Attempt 读取摘要正文，并重新检查 Attempt owner、revision、高水位、对象归属和复制计划。Store 不接受调用方重复提交摘要正文。
+Command 输入包含已完成的 Compaction `attempt_id`、源 Full Context revision/high water、Work Context digest、Compaction 元数据和 Preserved Segment 复制计划。Store 从 Attempt 读取摘要正文，并重新检查 Attempt owner、Full/Work source、revision、高水位、对象归属和复制计划。Store 不接受调用方重复提交摘要正文。
 
 匹配时，Store 在一个事务中：
 
@@ -200,7 +200,7 @@ Command 输入包含已完成的 Compaction `attempt_id`、源 Context revision�
 3. 为 Message、已有 Compaction 和 ContextOverride 创建正文副本与新映射。
 4. 为 Result 和 Artifact 创建指向原对象的 ContextItem。
 5. 更新 Context ordinal 高水位。
-6. 递增 Context revision。
+6. 递增 Full Context `context_revision`，并使旧 Work Context Snapshot 失效。
 
 冲突时，Store 不保存摘要。
 
@@ -214,11 +214,11 @@ Command 使用 `CommitCompaction` 的输入，并增加原 Agent `step_id`、`ag
 2. 验证 Agent Attempt 是该 Step 当前的 `STREAMING` Attempt，且 `content_started_at IS NULL`。
 3. 验证 `reactive_compaction_attempted=0`。
 4. 验证 Attempt 没有 Call。
-5. 验证 Context revision 和高水位。
+5. 验证 Full Context revision/high water、Work Context digest 和 Compaction source digest。
 6. 追加 Compaction、Preserved Segment、TurnGroup 和 Override 映射。
 7. 把当前 Agent Attempt 设为 `FAILED + MODEL_CONTEXT_LIMIT`。
 8. 设置 `reactive_compaction_attempted=1`。
-9. 递增 Step revision 和 Context revision。
+9. 递增 Step revision 和 Full Context `context_revision`，并使旧 Work Context Snapshot 失效。
 
 以上写入必须位于一个事务中。事务失败时，不得写入部分 Compaction 或尝试标记。事务提交后，Runtime 释放 coordinator gate，通过 `PrepareModelAttempt(reason=reactive_compaction)` 创建新 Attempt。它不得重试 Call。
 
@@ -246,31 +246,31 @@ Registry 在事务前构造完整 Assignment 和 Catalog Entry。Store 比较 Ag
 10. 保存 Context revision 和高水位。
 11. 把 Run 改为 `RUNNING`。
 
-Agent Runtime 必须在调用 `BeginStep` 前取得 Context preparation lock，并在锁内完成可选 Automatic Compaction。提交后，Runtime 在同一把锁内固定 Frozen Sampling Round、构造 target-specific Prepared Model Attempt，并调用 `PrepareModelAttempt`。Attempt 提交后 Runtime 才释放锁。
+Agent Runtime 必须在调用 `BeginStep` 前取得 Context preparation lock，并在锁内取得或构造 Work Context、计算 preflight token estimate，按需执行本地 Work Context 转换和 LLM Compaction。提交后，Runtime 在同一把锁内固定 Full Context Source View、Work Context Snapshot、Frozen Sampling Round、构造 target-specific Prepared Model Attempt，并调用 `PrepareModelAttempt`。Attempt 提交后 Runtime 才释放锁。
 
 ### 7.1 `PrepareModelAttempt`
 
-Runtime 在事务外完成 Context Source View、Frozen Sampling Round、Profile 选择、Projection、Budget、Context Strategy、Processed Context、Manifest canonical order、Tool Materialization、Model compilation、Cache Plan 和 digest 计算。Command 输入只包含 Attempt metadata、完整 Attempt Schema 快照和预期 revisions，不包含完整 Prompt、Processed Context 正文或 Projection Decision candidates。Runtime 在进程内保留 Prepared Model Attempt 和本次实际使用的 Decision candidate batch。
+Runtime 在事务外完成 Full Context Source View、Work Context Snapshot、RequestContextFrame、preflight token estimate、Frozen Sampling Round、Profile 选择、Work Context Projection、Budget、Context Strategy、Processed Context、Manifest canonical order、Tool Materialization、Model compilation、Cache Plan 和 digest 计算。Command 输入只包含 Attempt metadata、完整 Attempt Schema 快照和预期 revisions，不包含完整 Prompt、Work Context 正文、Processed Context 正文或 Projection Decision candidates。Runtime 在进程内保留 Prepared Model Attempt 和本次实际使用的 Decision candidate batch。
 
-`reason=initial|reactive_compaction` 时，Command 输入必须包含 Frozen Sampling Round 的 `source_digest`、Agent IR digest、Profile ID/version/digest、`input_digest`、`provider_request_digest`、`preparation_digest`、Processed Context/Projection/Budget/Strategy metadata、Schema/Tool order digest、Prefix Manifest 和 `provider_cache_json`。Cache metadata 包含 Provider-visible fingerprint、Context Source metadata、Segment stability、Prefix Barrier、prefix divergence、diagnostics、breakpoint 计划和 `hints_applied=false`。Command 不包含完整 Round、Agent IR、Profile、Processed Context、Provider Request 或 Prepared Model Attempt。
+`reason=initial|reactive_compaction` 时，Command 输入必须包含 Frozen Sampling Round 的 `source_digest`、Full/Work Context digest、RequestContextFrame digest、token estimate metadata、Agent IR digest、Profile ID/version/digest、`input_digest`、`provider_request_digest`、`preparation_digest`、Processed Context/Projection/Budget/Strategy metadata、Schema/Tool order digest、Prefix Manifest 和 `provider_cache_json`。Cache metadata 包含 Provider-visible fingerprint、Full/Work Context metadata、Segment stability、Prefix Barrier、prefix divergence、diagnostics、breakpoint 计划和 `hints_applied=false`。Command 不包含完整 Round、Agent IR、Profile、Work Context、Processed Context、Provider Request 或 Prepared Model Attempt。
 
 所有新 Attempt 必须写 `preparation_metadata_version=2`。Store 不接受调用方创建 format 1 行。DDL 只为无损读取保留 format 1 表示。当前 `001-core.sql` 不执行旧数据库升级，也不创建 format 1 业务行。
 
-`reason=provider_retry` 时，Command 必须逐字复制上一 Attempt 的全部 preparation 和 Cache metadata。`reason=fallback` 必须固定 `source_digest`、Context revision/high water、Pending 来源、配置快照摘要和 Schema Manifest，同时接受目标 Model Reference/Profile 的 Projection、Budget、Strategy、Tool Materialization、Request、Prefix/Cache metadata 和新 digest。Store 必须拒绝覆盖来源 Attempt 或复用不匹配的 target metadata。`reason=reactive_compaction` 必须使用 Compaction 提交后的 revision、新 Context Source View 和新 Frozen Sampling Round `source_digest`。Store 不读取这期间新到达的 PendingMessage。
+`reason=provider_retry` 时，Command 必须逐字复制上一 Attempt 的全部 Work Context、RequestContextFrame、preparation 和 Cache metadata，不重新执行本地转换。`reason=fallback` 必须固定 `source_digest`、Full Context revision/high water、Work source digest、Pending 来源、配置快照摘要和 Schema Manifest，同时接受目标 Model Reference/Profile 的 Work Context 派生、Projection、Budget、Strategy、Tool Materialization、Request、Prefix/Cache metadata 和新 digest。Store 必须拒绝覆盖来源 Attempt 或复用不匹配的 target metadata。`reason=reactive_compaction` 必须使用 Compaction 提交后的 Full Context revision、新 Work Context、新 Context Source View 和新 Frozen Sampling Round `source_digest`。Store 不读取这期间新到达的 PendingMessage。
 
 Store 必须：
 
 1. 验证 Step 为 `MODEL_STREAMING`，且没有 `PREPARED` 或 `STREAMING` Attempt。
-2. `initial` 和 `reactive_compaction` 验证 Session 当前 Context revision/high water 与输入一致；`provider_retry` 验证全部 Prepared Model Attempt metadata 与上一 Attempt 一致；`fallback` 验证 `source_digest`、固定来源 Context/Pending/配置和 Schema Manifest 与上一 Attempt 一致，不要求当前 Session 仍停留在旧 revision。
+2. `initial` 和 `reactive_compaction` 验证 Session 当前 Full Context revision/high water、Work Context digest 和 RequestContextFrame digest 与输入一致；`provider_retry` 验证全部 Prepared Model Attempt metadata 与上一 Attempt 一致；`fallback` 验证 `source_digest`、固定 Full/Work 来源、Pending/配置和 Schema Manifest 与上一 Attempt 一致，不要求当前 Session 仍停留在旧 revision。
 3. `initial` 和 `reactive_compaction` 相对于同一事务中读取的集合快照，验证每个 Definition 同时存在于 Assigned 和 Loaded 集合且 digest 匹配；`provider_retry` 和 `fallback` 验证 Definition 集与上一 Attempt 快照一致，不重新读取当前 Loaded 集合。
 4. 验证 `capability_search` 位于 Manifest。
 5. 递增 `attempt_ordinal_high_water`。
 6. 创建 `PREPARED` ModelAttempt，保存全部 preparation metadata，并按 Manifest canonical order 写入包含实际 model surface 的 `attempt_capability_schemas`；提交后这些行不再依赖当前 Assigned/Loaded 集合。
-`PrepareModelAttempt` 事务不得写 Projection Decision。Provider retry 和 fallback 不生成当前 Session 的 Decision candidate batch，也不用旧来源视图覆盖当前 Decision。Cache Plan metadata 随 Attempt 提交，但它不能驱动 Command admission、Policy、Call、Result 或 Recovery。
+`PrepareModelAttempt` 事务不得写 Projection Decision。Provider retry 和 fallback 不生成当前 Session 的 Decision candidate batch，也不用旧来源视图覆盖当前 Work Context Decision。Cache Plan metadata 随 Attempt 提交，但它不能驱动 Command admission、Policy、Call、Result 或 Recovery。
 
 ### 7.2 `CacheProjectionDecisions`
 
-`PrepareModelAttempt(reason=initial|reactive_compaction)` 成功提交后，Runtime 可以在释放 Context preparation lock 前调用该 best-effort Command。输入包含 `attempt_id`、Attempt 的 Context revision/high-water/Builder 与 Projection digest，以及本次输入实际使用的 candidates。每个 candidate 包含 `anchor_context_item_id`、stage、`decision_key`、`source_set_digest`、`override_set_digest`、tokenizer ID、stage version、config digest 和 `decision_json`。
+`PrepareModelAttempt(reason=initial|reactive_compaction)` 成功提交后，Runtime 可以在释放 Context preparation lock 前调用该 best-effort Command。输入包含 `attempt_id`、Attempt 的 Full/Work revision/high-water、Work source、RequestContextFrame、Builder 与 Projection digest，以及本次输入实际使用的 candidates。每个 candidate 包含 `anchor_context_item_id`、stage、`decision_key`、Full Context source digest、Work Context source digest、RequestContextFrame digest、`override_set_digest`、tokenizer/estimator ID/version、stage version、config digest 和 `decision_json`。
 
 Store 在独立短事务中验证 Attempt 已存在、来源 metadata 与 Attempt 一致、每个 anchor 属于该 Session 并位于 Attempt high-water 内、键在批内唯一，然后按 `anchor_context_item_id + stage + decision_key` upsert。成功事务只递增 `agent:<agent_id>:projection-decisions` collection revision。任一 candidate 无效、约束冲突、Store busy 或写入失败时，Store 回滚整批缓存并返回诊断；它不得修改 Attempt、Step、Run、Context revision、`state_revision` 或输入摘要，也不得发布业务 `entity.changed`。Runtime 继续执行 `StartModelAttempt`。禁用 Decision 缓存时跳过该 Command。
 
@@ -292,7 +292,7 @@ Store 必须在一个事务中验证 Step 为 `MODEL_STREAMING`、没有 `PREPAR
 
 `PrepareOperationModelAttempt` 为 Compaction 创建第一个或后续 Attempt。
 
-输入必须包含 `attempt_kind=compaction`、`operation_id`、`operation_purpose`、owner ID、Model Reference、reason、Frozen Compaction Operation Source 的 `source_digest`、Profile ID/version/digest、全部 Request/preparation digest、Context revision/high water、预算、Strategy、Prefix Manifest 和 Cache Plan metadata。输入不得包含 Capability Schema 或 Tool order，也不得包含完整 Frozen Compaction Operation Source、Profile、Processed Context 或 Provider Request。`provider_retry` 逐字复制同一 Prepared Model Attempt metadata；`fallback` 固定 operation 来源和配置快照，但传入目标 Profile sibling preparation 的完整 metadata。
+输入必须包含 `attempt_kind=compaction`、`operation_id`、`operation_purpose`、owner ID、Model Reference、reason、Frozen Compaction Operation Source 的 `source_digest`、Profile ID/version/digest、全部 Request/preparation digest、Full Context revision/high water、Work Context digest、预算、Strategy、Prefix Manifest 和 Cache Plan metadata。输入不得包含 Capability Schema 或 Tool order，也不得包含完整 Frozen Compaction Operation Source、Profile、Processed Context 或 Provider Request。`provider_retry` 逐字复制同一 Prepared Model Attempt metadata；`fallback` 固定 operation 来源和配置快照，但传入目标 Profile sibling preparation 的完整 metadata。
 
 Store 必须：
 

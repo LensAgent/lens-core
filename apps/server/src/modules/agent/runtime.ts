@@ -151,8 +151,15 @@ interface AttemptPreparationInput {
   readonly configDigest: string
   readonly contextProjectionDigest: string
   readonly contextBudgetPlan: Readonly<Record<string, unknown>>
+  readonly workContextRevision?: number
+  readonly workContextDigest?: string
+  readonly requestContextFrameDigest?: string
+  readonly tokenEstimate?: Readonly<Record<string, unknown>>
   readonly schemaManifest?: readonly CapabilityDefinition[]
 }
+
+type ContextPreparationMetadata = Pick<AttemptPreparationInput,
+  'workContextRevision' | 'workContextDigest' | 'requestContextFrameDigest' | 'tokenEstimate'>
 
 interface SamplingInput extends SamplingMetadataInput {
   readonly resolved: ResolvedModel
@@ -333,11 +340,16 @@ export class AgentRuntime {
         providerCache: providerCacheMetadata(sampling),
         projectionDigest: sampling.projectionDigest,
         contextBudgetPlan,
+        ...contextPreparationFromSource(source),
         preparation: attemptPreparationMetadata(sampling, {
           sourceDigest,
           configDigest,
           contextProjectionDigest: sampling.projectionDigest,
-          contextBudgetPlan
+          contextBudgetPlan,
+          workContextRevision: Number(source.work_context_revision),
+          workContextDigest: String(source.work_context_digest),
+          requestContextFrameDigest: String(source.request_context_frame_digest),
+          tokenEstimate: source.preflight_token_estimate as Readonly<Record<string, unknown>>
         })
       }) as unknown as OperationAttemptLike
       try {
@@ -348,7 +360,8 @@ export class AgentRuntime {
           sampling,
           'compaction-context-v1',
           sourceDigest,
-          contextBudgetPlan
+          contextBudgetPlan,
+          contextPreparationFromSource(source)
         )
         return await this.store.commitManualCompaction({
           agentId,
@@ -511,11 +524,16 @@ export class AgentRuntime {
       providerCache: providerCacheMetadata(sampling),
       projectionDigest: sampling.projectionDigest,
       contextBudgetPlan,
+      ...contextPreparationFromSource(source),
       preparation: attemptPreparationMetadata(sampling, {
         sourceDigest,
         configDigest,
         contextProjectionDigest: sampling.projectionDigest,
-        contextBudgetPlan
+        contextBudgetPlan,
+        workContextRevision: Number(source.work_context_revision),
+        workContextDigest: String(source.work_context_digest),
+        requestContextFrameDigest: String(source.request_context_frame_digest),
+        tokenEstimate: source.preflight_token_estimate as Readonly<Record<string, unknown>>
       })
     }) as unknown as OperationAttemptLike
     try {
@@ -526,7 +544,8 @@ export class AgentRuntime {
         sampling,
         'compact-fork-context-v1',
         sourceDigest,
-        contextBudgetPlan
+        contextBudgetPlan,
+        contextPreparationFromSource(source)
       )
       return {
         attemptId: completedAttemptId,
@@ -544,6 +563,7 @@ export class AgentRuntime {
     const configSnapshot = structuredClone(this.config.current)
     const configDigest = digestJson(configSnapshot)
     const model = configSnapshot.roles.compactor.model
+    const contextModel = (this.store.agentDetail(agentId) as unknown as AgentDetailLike).agent.model_reference
     let source: Readonly<Record<string, unknown>>
     try {
       source = this.store.automaticCompactionSource(
@@ -553,7 +573,7 @@ export class AgentRuntime {
           configSnapshot.compaction?.preservedSegmentBytes,
           DEFAULT_CONTEXT_BUDGET.preservedSegmentBytes
         ),
-        this.#contextBuildOptions(configSnapshot, configDigest, model)
+        this.#contextBuildOptions(configSnapshot, configDigest, contextModel)
       )
     } catch {
       await this.store.failAutomaticCompaction(runId)
@@ -598,11 +618,16 @@ export class AgentRuntime {
         providerCache: providerCacheMetadata(sampling),
         projectionDigest: sampling.projectionDigest,
         contextBudgetPlan,
+        ...contextPreparationFromSource(source),
         preparation: attemptPreparationMetadata(sampling, {
           sourceDigest,
           configDigest,
           contextProjectionDigest: sampling.projectionDigest,
-          contextBudgetPlan
+          contextBudgetPlan,
+          workContextRevision: Number(source.work_context_revision),
+          workContextDigest: String(source.work_context_digest),
+          requestContextFrameDigest: String(source.request_context_frame_digest),
+          tokenEstimate: source.preflight_token_estimate as Readonly<Record<string, unknown>>
         })
       }) as unknown as OperationAttemptLike
       attemptId = attempt.attempt_id
@@ -613,7 +638,8 @@ export class AgentRuntime {
         sampling,
         'automatic-compaction-context-v1',
         sourceDigest,
-        contextBudgetPlan
+        contextBudgetPlan,
+        contextPreparationFromSource(source)
       )
       await this.store.commitManualCompaction({
         agentId,
@@ -640,6 +666,7 @@ export class AgentRuntime {
     const configSnapshot = structuredClone(this.config.current)
     const configDigest = digestJson(configSnapshot)
     const model = configSnapshot.roles.compactor.model
+    const contextModel = (this.store.agentDetail(agentId) as unknown as AgentDetailLike).agent.model_reference
     let source: Readonly<Record<string, unknown>>
     try {
       source = this.store.reactiveCompactionSource(
@@ -650,7 +677,7 @@ export class AgentRuntime {
           configSnapshot.compaction?.preservedSegmentBytes,
           DEFAULT_CONTEXT_BUDGET.preservedSegmentBytes
         ),
-        this.#contextBuildOptions(configSnapshot, configDigest, model)
+        this.#contextBuildOptions(configSnapshot, configDigest, contextModel)
       )
     } catch {
       await this.store.failStepPreparation(stepId, 'COMPACTION_FAILED')
@@ -699,11 +726,16 @@ export class AgentRuntime {
         providerCache: providerCacheMetadata(sampling),
         projectionDigest: sampling.projectionDigest,
         contextBudgetPlan,
+        ...contextPreparationFromSource(source),
         preparation: attemptPreparationMetadata(sampling, {
           sourceDigest,
           configDigest,
           contextProjectionDigest: sampling.projectionDigest,
-          contextBudgetPlan
+          contextBudgetPlan,
+          workContextRevision: Number(source.work_context_revision),
+          workContextDigest: String(source.work_context_digest),
+          requestContextFrameDigest: String(source.request_context_frame_digest),
+          tokenEstimate: source.preflight_token_estimate as Readonly<Record<string, unknown>>
         })
       }) as unknown as OperationAttemptLike
       attemptId = attempt.attempt_id
@@ -714,7 +746,8 @@ export class AgentRuntime {
         sampling,
         'reactive-compaction-context-v1',
         sourceDigest,
-        contextBudgetPlan
+        contextBudgetPlan,
+        contextPreparationFromSource(source)
       )
       await this.store.commitManualCompaction({
         agentId,
@@ -743,7 +776,8 @@ export class AgentRuntime {
     initialSampling: OperationSamplingInput,
     sourceVersion: string,
     sourceDigest: string,
-    contextBudgetPlan: Readonly<Record<string, unknown>>
+    contextBudgetPlan: Readonly<Record<string, unknown>>,
+    contextPreparation: ContextPreparationMetadata
   ): Promise<string> {
     let attempt = initialAttempt
     let sampling = initialSampling
@@ -783,7 +817,8 @@ export class AgentRuntime {
               sourceDigest,
               configDigest,
               contextProjectionDigest: nextSampling.projectionDigest,
-              contextBudgetPlan
+              contextBudgetPlan,
+              ...contextPreparation
             })
           }) as unknown as OperationAttemptLike
           sampling = nextSampling
@@ -861,32 +896,17 @@ export class AgentRuntime {
 
   #cacheProjectionDecisionsBestEffort(
     agentId: string,
-    contextRevision: number,
-    config: Readonly<HarnessConfig>,
-    configDigest: string,
-    model: string
+    decisions: readonly ProjectionDecision[]
   ): void {
-    try {
-      const preview = this.store.contextPreview(
-        agentId,
-        contextRevision,
-        configDigest,
-        this.registry.digest,
-        contextBuildSettingsFromConfig(config, model)
-      )
-      const decisions = preview.projection_decisions as readonly ProjectionDecision[]
-      if (decisions.length === 0) return
-      void this.store.cacheProjectionDecisions(agentId, decisions).catch(() => {
-        this.events.publish({
-          kind: 'runtime.notice',
-          code: 'projection_cache_failed',
-          details: { context_revision: contextRevision },
-          occurred_at: now()
-        })
+    if (decisions.length === 0) return
+    void this.store.cacheProjectionDecisions(agentId, decisions).catch(() => {
+      this.events.publish({
+        kind: 'runtime.notice',
+        code: 'projection_cache_failed',
+        details: { decision_count: decisions.length },
+        occurred_at: now()
       })
-    } catch {
-      // Best-effort by contract: a degraded Preview must never block Attempt dispatch.
-    }
+    })
   }
 
   #contextBuildSource(
@@ -1096,7 +1116,6 @@ export class AgentRuntime {
       if (this.#stopping) return
       const run = this.store.readyRunForAgent(agentId) as unknown as RunLike | null
       if (run === null) return
-      if (!await this.#maybeAutomaticCompaction(agentId, run.run_id)) return
       let configSnapshot = structuredClone(this.config.current)
       let configDigest = digestJson(configSnapshot)
       let preparedStepId: string | undefined
@@ -1110,6 +1129,9 @@ export class AgentRuntime {
       } | undefined
       try {
         prepared = await this.store.withContextPreparationLock(agentId, async () => {
+          if (!await this.#maybeAutomaticCompaction(agentId, run.run_id)) return undefined
+          configSnapshot = structuredClone(this.config.current)
+          configDigest = digestJson(configSnapshot)
           const step = await this.store.beginStep(run.run_id) as unknown as StepLike
           preparedStepId = step.step_id
           const agent = this.store.agentDetail(agentId) as unknown as AgentDetailLike
@@ -1119,6 +1141,15 @@ export class AgentRuntime {
             configDigest,
             agent.agent.model_reference
           )
+          const budgetDecision = String(source.budgetPlan.decision)
+          if (budgetDecision === 'compact' || budgetDecision === 'reject') {
+            throw lensError(
+              'MODEL_CONTEXT_LIMIT',
+              'The prepared RequestContextFrame exceeds the configured context budget.',
+              422,
+              { details: { budget_decision: budgetDecision } }
+            )
+          }
           const definitions = this.store.loadedCapabilityDefinitions(agentId)
           const catalogView = buildCapabilityCatalogView(
             this.store.assignedCapabilityCatalog(agentId),
@@ -1156,6 +1187,7 @@ export class AgentRuntime {
             projectionDigest: source.projectionDigest,
             configDigest,
             contextBudgetPlan: source.budgetPlan,
+            ...contextPreparationFromSource(source as unknown as Readonly<Record<string, unknown>>),
             promptPrefixManifest: sampling.cachePlan.prefixManifest,
             providerCache: providerCacheMetadata(sampling),
             preparation: attemptPreparationMetadata(sampling, {
@@ -1163,15 +1195,13 @@ export class AgentRuntime {
               configDigest,
               contextProjectionDigest: source.projectionDigest,
               contextBudgetPlan: source.budgetPlan,
+              ...contextPreparationFromSource(source as unknown as Readonly<Record<string, unknown>>),
               schemaManifest: definitions
             })
           }) as unknown as AttemptLike
           this.#cacheProjectionDecisionsBestEffort(
             agentId,
-            source.contextRevision,
-            configSnapshot,
-            configDigest,
-            agent.agent.model_reference
+            source.projectionDecisions
           )
           await this.store.startModelAttempt(attempt.attempt_id, attempt.revision)
           return { step, source, agent, attempt, sampling, sourceDigest }
@@ -1185,6 +1215,7 @@ export class AgentRuntime {
         }
         return
       }
+      if (prepared === undefined) return
       const { step, agent } = prepared
       let { source, attempt, sampling, sourceDigest } = prepared
       const callIds: string[] = []
@@ -1416,24 +1447,23 @@ export class AgentRuntime {
                 inputDigest: sampling.frozen.requestFingerprint,
                 projectionDigest: source.projectionDigest,
                 configDigest,
-                contextBudgetPlan: source.budgetPlan,
-                promptPrefixManifest: sampling.cachePlan.prefixManifest,
+              contextBudgetPlan: source.budgetPlan,
+              ...contextPreparationFromSource(source as unknown as Readonly<Record<string, unknown>>),
+              promptPrefixManifest: sampling.cachePlan.prefixManifest,
                 providerCache: providerCacheMetadata(sampling),
                 preparation: attemptPreparationMetadata(sampling, {
                   sourceDigest,
                   configDigest,
                   contextProjectionDigest: source.projectionDigest,
                   contextBudgetPlan: source.budgetPlan,
+                  ...contextPreparationFromSource(source as unknown as Readonly<Record<string, unknown>>),
                   schemaManifest: definitions
                 })
               }) as unknown as AttemptLike
               attempt = prepared
               this.#cacheProjectionDecisionsBestEffort(
                 agentId,
-                source.contextRevision,
-                configSnapshot,
-                configDigest,
-                agent.agent.model_reference
+                source.projectionDecisions
               )
               await this.store.startModelAttempt(attempt.attempt_id, attempt.revision)
               retrying = true
@@ -1470,6 +1500,7 @@ export class AgentRuntime {
                 projectionDigest: source.projectionDigest,
                 configDigest,
                 contextBudgetPlan: source.budgetPlan,
+                ...contextPreparationFromSource(source as unknown as Readonly<Record<string, unknown>>),
                 promptPrefixManifest: nextSampling.cachePlan.prefixManifest,
                 providerCache: providerCacheMetadata(nextSampling),
                 preparation: attemptPreparationMetadata(nextSampling, {
@@ -1477,6 +1508,7 @@ export class AgentRuntime {
                   configDigest,
                   contextProjectionDigest: source.projectionDigest,
                   contextBudgetPlan: source.budgetPlan,
+                  ...contextPreparationFromSource(source as unknown as Readonly<Record<string, unknown>>),
                   schemaManifest: attempt.schema_entries
                 }),
                 sourceAttemptId
@@ -1906,6 +1938,10 @@ function attemptPreparationMetadata(
     version: 'context-budget-plan-v1',
     plan: input.contextBudgetPlan
   })
+  const tokenEstimateDigest = digestJson({
+    version: 'token-estimate-metadata-v1',
+    estimate: input.tokenEstimate ?? null
+  })
   const schemaManifestDigest = input.schemaManifest === undefined
     ? undefined
     : digestJson(input.schemaManifest.map((definition) => ({
@@ -1928,6 +1964,10 @@ function attemptPreparationMetadata(
     tool_order_digest: toolOrderDigest ?? null,
     context_projection_digest: input.contextProjectionDigest,
     context_budget_plan_digest: contextBudgetPlanDigest,
+    work_context_revision: input.workContextRevision ?? null,
+    work_context_digest: input.workContextDigest ?? null,
+    request_context_frame_digest: input.requestContextFrameDigest ?? null,
+    token_estimate_digest: tokenEstimateDigest,
     context_processing_strategy: strategy,
     provider_request_digest: providerRequestDigest,
     request_fingerprint: sampling.frozen.requestFingerprint
@@ -1956,6 +1996,11 @@ function attemptPreparationMetadata(
       context_processing_strategy_output_digest: strategy.output_digest,
       context_projection_digest: input.contextProjectionDigest,
       context_budget_plan_digest: contextBudgetPlanDigest,
+      work_context_revision: input.workContextRevision ?? null,
+      work_context_digest: input.workContextDigest ?? null,
+      request_context_frame_digest: input.requestContextFrameDigest ?? null,
+      token_estimate_digest: tokenEstimateDigest,
+      token_estimate: input.tokenEstimate ?? null,
       ...(schemaManifestDigest === undefined
         ? {}
         : { schema_manifest_digest: schemaManifestDigest }),
@@ -2032,6 +2077,22 @@ function contextSourceMetadata(
     input_digest: metadata.input_digest as string,
     output_digest: metadata.output_digest as string,
     source_map_digest: metadata.source_map_digest as string
+  }
+}
+
+function contextPreparationFromSource(
+  source: Readonly<Record<string, unknown>>
+): ContextPreparationMetadata {
+  const workContextRevision = source.work_context_revision ?? source.workContextRevision
+  const workContextDigest = source.work_context_digest ?? source.workContextDigest
+  const requestContextFrameDigest = source.request_context_frame_digest ?? source.requestContextFrameDigest
+  const tokenEstimate = source.preflight_token_estimate ?? source.preflightTokenEstimate
+  return {
+    ...(typeof workContextRevision === 'number' ? { workContextRevision } : {}),
+    ...(typeof workContextDigest === 'string' ? { workContextDigest } : {}),
+    ...(typeof requestContextFrameDigest === 'string' ? { requestContextFrameDigest } : {}),
+    ...(typeof tokenEstimate === 'object' && tokenEstimate !== null && !Array.isArray(tokenEstimate)
+      ? { tokenEstimate: tokenEstimate as Readonly<Record<string, unknown>> } : {})
   }
 }
 

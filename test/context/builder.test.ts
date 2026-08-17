@@ -4,6 +4,7 @@ import {
   buildProviderNeutralUnits,
   contextBuildSettingsFromConfig,
   defaultContextBuildSettings,
+  prepareWorkContext,
   type ContextItemSource,
   type OverrideInput
 } from '../../apps/server/src/modules/context/builder.js'
@@ -393,5 +394,133 @@ describe('Context Projection layers', () => {
       available_input_tokens: 6,
       effective_context_tokens: 22
     })
+  })
+})
+
+describe('Full Context and Work Context preparation', () => {
+  const baseSettings = defaultContextBuildSettings()
+
+  function prepare(text: string, settings: typeof baseSettings) {
+    const segments = buildProviderNeutralUnits([
+      source({
+        context_item_id: 'item:work',
+        turn_group_id: 'group:work',
+        kind: 'message',
+        role: 'user',
+        text
+      })
+    ], [])
+    return {
+      segments,
+      preparation: prepareWorkContext({
+        fullContextRevision: 7,
+        fullContextHighWater: 12,
+        compactionBoundary: null,
+        fullContextSourceDigest: 'sha256:full-context',
+        segments,
+        settings,
+        configDigest: 'sha256:config',
+        tokenizer: charTokenizer
+      })
+    }
+  }
+
+  it('reuses Work Context without running Projection when preflight is within threshold', () => {
+    const original = 'short context'
+    const { segments, preparation } = prepare(original, {
+      ...baseSettings,
+      contextWindowTokens: 100,
+      inputThresholdTokens: 80
+    })
+
+    expect(preparation.budgetPlan).toMatchObject({ decision: 'reuse' })
+    expect(preparation.projection.decisions).toHaveLength(0)
+    expect(preparation.segments[0]?.text).toBe(original)
+    expect(preparation.snapshot.fullContextRevision).toBe(7)
+    expect(preparation.snapshot.workContextRevision).toBe(7)
+    expect(segments[0]?.text).toBe(original)
+  })
+
+  it('applies snip only to Work Context and keeps Full Context revision unchanged', () => {
+    const original = 'x'.repeat(100)
+    const { segments, preparation } = prepare(original, {
+      ...baseSettings,
+      contextWindowTokens: 100,
+      inputThresholdTokens: 70,
+      limits: {
+        ...baseSettings.limits,
+        snipTriggerTokens: 10,
+        snipRetainedTokens: 6
+      }
+    })
+
+    expect(preparation.budgetPlan).toMatchObject({ decision: 'local_project' })
+    expect(preparation.projection.decisions.map((decision) => decision.stage)).toContain('snip')
+    expect(preparation.segments[0]?.text).not.toBe(original)
+    expect(segments[0]?.text).toBe(original)
+    expect(preparation.snapshot.fullContextRevision).toBe(7)
+    expect(preparation.snapshot.workContextRevision).toBe(8)
+    expect(preparation.snapshot.postProjectionTokenEstimate?.value).toBeLessThanOrEqual(70)
+  })
+
+  it('requests LLM Compaction after local Work Context Projection still exceeds threshold', () => {
+    const { preparation } = prepare('x'.repeat(100), {
+      ...baseSettings,
+      contextWindowTokens: 100,
+      inputThresholdTokens: 20,
+      limits: {
+        ...baseSettings.limits,
+        snipTriggerTokens: 10,
+        snipRetainedTokens: 80
+      }
+    })
+
+    expect(preparation.budgetPlan).toMatchObject({ decision: 'compact' })
+    expect(preparation.projection.decisions.map((decision) => decision.stage)).toContain('snip')
+    expect(preparation.snapshot.fullContextRevision).toBe(7)
+    expect(preparation.snapshot.postProjectionTokenEstimate?.value).toBeGreaterThan(20)
+  })
+
+  it('reuses a matching Work Context Projection without running local slicing again', () => {
+    const original = 'x'.repeat(100)
+    const settings = {
+      ...baseSettings,
+      contextWindowTokens: 100,
+      inputThresholdTokens: 70,
+      limits: {
+        ...baseSettings.limits,
+        snipTriggerTokens: 10,
+        snipRetainedTokens: 6
+      }
+    }
+    const first = prepare(original, settings).preparation
+    const noSliceTokenizer: TokenizerPort = {
+      ...charTokenizer,
+      slice: () => { throw new Error('Projection was recomputed.') },
+      sliceTail: () => { throw new Error('Projection was recomputed.') }
+    }
+    const segments = buildProviderNeutralUnits([source({
+      context_item_id: 'item:work',
+      turn_group_id: 'group:work',
+      kind: 'message',
+      role: 'user',
+      text: original
+    })], [])
+    const reused = prepareWorkContext({
+      fullContextRevision: 7,
+      fullContextHighWater: 12,
+      compactionBoundary: null,
+      fullContextSourceDigest: 'sha256:full-context',
+      segments,
+      settings,
+      configDigest: 'sha256:config',
+      tokenizer: noSliceTokenizer,
+      existingProjection: first.projection
+    })
+
+    expect(reused.segments[0]?.text).toBe(first.segments[0]?.text)
+    expect(reused.budgetPlan.decision).toBe('local_project')
+    expect(reused.projection.decisions[0]?.request_context_frame_digest)
+      .toBe(reused.snapshot.requestContextFrameDigest)
   })
 })

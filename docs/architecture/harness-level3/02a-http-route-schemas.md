@@ -345,6 +345,14 @@ export interface RunSummary extends Revisioned {
   readonly error_code: string | null
 }
 
+export interface TokenEstimateDocument {
+  readonly value: number | null
+  readonly confidence: 'verified' | 'estimated' | 'unknown'
+  readonly estimator_id: string
+  readonly estimator_version: string
+  readonly input_digest: string
+}
+
 export interface ModelAttemptSummary extends Revisioned {
   readonly attempt_id: string
   readonly attempt_kind: 'agent' | 'compaction'
@@ -392,6 +400,10 @@ export interface AgentSessionRuntimeSummary {
   readonly context_revision: number
   readonly context_high_water: number
   readonly pending_seq_high_water: number
+  readonly work_context_revision: number | null
+  readonly work_context_digest: string | null
+  readonly request_context_frame_digest: string | null
+  readonly token_estimate: TokenEstimateDocument | null
 }
 
 export interface PendingMessageSummary {
@@ -770,6 +782,12 @@ export interface ModelAttemptDetail {
   readonly summary: ModelAttemptSummary
   readonly context_revision: number
   readonly context_high_water: number
+  readonly work_context_revision: number | null
+  readonly work_context_digest: string | null
+  readonly request_context_frame_digest: string | null
+  readonly preflight_token_estimate: TokenEstimateDocument | null
+  readonly post_projection_token_estimate: TokenEstimateDocument | null
+  readonly input_threshold_tokens: number | null
   readonly preparation_metadata_version: 1 | 2
   readonly source_digest: string | null
   readonly profile_id: string | null
@@ -895,17 +913,23 @@ export interface ContextRevisionResponse {
   readonly session_id: string
   readonly context_revision: number
   readonly context_high_water: number
+  readonly work_context_revision: number | null
+  readonly work_context_digest: string | null
+  readonly request_context_frame_digest: string | null
 }
 
 export interface ContextBudgetPlanDocument {
-  readonly decision: 'proceed' | 'project' | 'compact' | 'reject'
+  readonly decision: 'reuse' | 'local_project' | 'compact' | 'reject'
   readonly budget_verified: boolean
   readonly context_window_tokens: number | null
   readonly output_reserve_tokens: number
   readonly safety_margin_tokens: number
-  readonly available_input_tokens: number | null
-  readonly effective_context_tokens: number | null
-  readonly stage_summary: Readonly<Record<'tool_result_budget' | 'snip' | 'microcompact' | 'context_collapse', number>>
+  readonly input_threshold_tokens: number | null
+  readonly preflight_token_estimate: TokenEstimateDocument
+  readonly post_projection_token_estimate: TokenEstimateDocument | null
+  readonly work_context_source_digest: string
+  readonly request_context_frame_digest: string
+  readonly stage_summary: Readonly<Record<'tool_result_budget' | 'snip' | 'microcompact' | 'context_collapse', 'not_run' | 'applied' | 'skipped' | 'failed'>>
   readonly diagnostic: string
 }
 
@@ -929,11 +953,17 @@ export interface ContextBuildPreview {
   readonly context_revision: number
   readonly context_high_water: number
   readonly pending_seq_high_water: number
+  readonly work_context_revision: number
+  readonly work_context_digest: string
+  readonly request_context_frame_digest: string
   readonly config_digest: string
   readonly registry_digest: string
   readonly context_source: ContextSourceMetadata
   readonly budget_verified: boolean
-  readonly budget_decision: 'proceed' | 'project' | 'compact' | 'reject'
+  readonly budget_decision: 'reuse' | 'local_project' | 'compact' | 'reject'
+  readonly preflight_token_estimate: TokenEstimateDocument
+  readonly post_projection_token_estimate: TokenEstimateDocument | null
+  readonly input_threshold_tokens: number | null
   readonly budget_plan: ContextBudgetPlanDocument
   readonly provider_neutral_segments: readonly Readonly<Record<string, unknown>>[]
   readonly source_map: readonly Readonly<Record<string, unknown>>[]
@@ -950,7 +980,9 @@ export interface CompactionResponse {
 }
 ```
 
-`budget_plan` 必须来自本次 Preview 实际使用的 Context Budget Plan。Tokenizer 或 Context Window 不可靠时，相关 token 字段为 `null`，且 `budget_verified=false`。Server 不得用 byte 或字符数填充 token 字段。
+`context_revision` 和 `context_high_water` 在本节始终表示 Full Context。`work_context_revision`、`work_context_digest` 和 `request_context_frame_digest` 只描述本次可替换的 Work Context 及其请求框架。没有活动 Work Context 时，运行摘要和 mutation response 中的 Work 字段为 `null`。
+
+`budget_plan` 必须来自本次 Preview 实际使用的 Context Budget Plan。Preview 和 ModelAttempt detail 必须同时返回 preflight estimate、处理后的 estimate、输入阈值和估算可信度。Tokenizer 或 Context Window 不可靠时，相关 token 字段为 `null`，且 `budget_verified=false`。Server 不得用 byte 或字符数填充 token 字段。`reuse` 表示 preflight estimate 未超过阈值，`local_project` 表示只完成了 Work Context 本地转换，`compact` 表示本地转换后仍超过阈值，`reject` 表示不能安全发送请求。
 
 | Method | Route | Request | Response |
 |---|---|---|---|
@@ -1244,9 +1276,16 @@ export interface ProjectionDecisionDocument {
   readonly anchor_context_item_id: string
   readonly stage: 'tool_result_budget' | 'snip' | 'microcompact' | 'context_collapse'
   readonly decision_key: string
+  readonly full_context_revision: number
+  readonly full_context_high_water: number
+  readonly work_context_revision: number
+  readonly work_context_digest: string
+  readonly request_context_frame_digest: string
   readonly source_set_digest: string
   readonly override_set_digest: string | null
   readonly tokenizer_id: string
+  readonly estimator_id: string
+  readonly estimator_version: string
   readonly stage_version: string
   readonly config_digest: string
   readonly decision: unknown

@@ -25,7 +25,7 @@ pnpm run dev
 
 - 一个 Task 可以包含多个 Root Agent。每个 Agent 也可以包含多个 Subagent。
 - Root Agent 和 Subagent 使用同一个 Agent 实体和执行模型。Parent 关系只由 `parent_agent_id` 表示。
-- ContextOverride 先改变后续模型视图，四层临时投影再缩减输入；两者都不改写原事实。Compaction 保留近期完整 TurnGroup，最近一次 Compaction 之前的范围在原 Session 中锁定。
+- Full Context 保留 Session 的全部上下文事实。Work Context 是用于 LLM 请求的可替换派生流。每次请求先计算 token estimate，超阈值时才在 Work Context 上按顺序执行本地 Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。本地处理不改写 Full Context。LLM Compaction 才会追加 Full Context 并重建 Work Context。最近一次 Compaction 之前的范围在原 Session 中锁定。
 - Capability 使用 Assigned、Loaded 和 Attempt Schema Manifest 三层集合；Manifest 同时容纳 Callable Schema 和 Skill instruction 等 model surface。轻量 Catalog 与 `capability_search` 支持按需加载。
 - 每次 Provider 请求使用独立 ModelAttempt。没有前序 ordinal 缺口时，当前 Attempt 的完整 Tool block 会立即创建 Call。Scheduler 按资源冲突构造有序并行分区。
 - Provider 使用 AI SDK 包接入。模型用 `provider/model` 消歧。Compactor 使用普通 Model Gateway。

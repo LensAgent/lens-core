@@ -72,11 +72,31 @@ describe('SQLite migration application', () => {
       expect(upgraded.prepare(
         "SELECT count(*) FROM schema_migrations WHERE owner_id = 'core' AND version = 2"
       ).pluck().get()).toBe(1)
+      expect(columnNames(upgraded, 'model_attempts')).toEqual(expect.arrayContaining([
+        'work_context_revision',
+        'work_context_digest',
+        'request_context_frame_digest',
+        'token_estimate_json'
+      ]))
+      expect(columnNames(upgraded, 'projection_decisions')).toEqual(expect.arrayContaining([
+        'full_context_revision',
+        'full_context_high_water',
+        'work_context_source_digest',
+        'request_context_frame_digest',
+        'estimator_id',
+        'estimator_version'
+      ]))
+      expect(upgraded.prepare(
+        "SELECT count(*) FROM schema_migrations WHERE owner_id = 'core' AND version = 3"
+      ).pluck().get()).toBe(1)
       upgraded.close()
 
       const reopened = openDatabase(resolve('.'), databasePath)
       expect(reopened.prepare(
         "SELECT count(*) FROM schema_migrations WHERE owner_id = 'core' AND version = 2"
+      ).pluck().get()).toBe(1)
+      expect(reopened.prepare(
+        "SELECT count(*) FROM schema_migrations WHERE owner_id = 'core' AND version = 3"
       ).pluck().get()).toBe(1)
       reopened.close()
     } finally {
@@ -89,4 +109,9 @@ function tableExists(database: Database.Database, table: string): boolean {
   return database.prepare(
     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"
   ).get(table) !== undefined
+}
+
+function columnNames(database: Database.Database, table: string): readonly string[] {
+  return (database.prepare(`PRAGMA table_info(${table})`).all() as Readonly<Record<string, unknown>>[])
+    .map((row) => String(row.name))
 }

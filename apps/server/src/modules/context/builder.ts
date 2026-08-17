@@ -9,6 +9,7 @@ import {
   type ContextUnit,
   type ProjectionLimits,
   type ProjectionResult,
+  type ProjectionStage,
   type TokenizerPort
 } from './projection.js'
 
@@ -86,8 +87,46 @@ export interface ContextBuildSettings {
   readonly limits: ProjectionLimits
   readonly stageVersion: string
   readonly contextWindowTokens: number | null
+  readonly inputThresholdTokens: number | null
   readonly outputReserveTokens: number
   readonly safetyMarginTokens: number
+  readonly estimatorId: string
+  readonly estimatorVersion: string
+}
+
+export interface TokenEstimate {
+  readonly value: number | null
+  readonly confidence: 'verified' | 'estimated' | 'unknown'
+  readonly estimatorId: string
+  readonly estimatorVersion: string
+  readonly inputDigest: string
+  readonly inputThresholdTokens: number | null
+}
+
+export interface WorkContextSnapshot {
+  readonly fullContextRevision: number
+  readonly fullContextHighWater: number
+  readonly compactionBoundary: string | null
+  readonly workContextRevision: number
+  readonly workContextDigest: string
+  readonly workContextSourceDigest: string
+  readonly requestContextFrameDigest: string
+  readonly localTransformDigest: string
+  readonly sourceMap: readonly ContextSourceMapEntry[]
+  readonly preflightTokenEstimate: TokenEstimate
+  readonly postProjectionTokenEstimate: TokenEstimate | null
+}
+
+export interface WorkContextPreparation {
+  readonly snapshot: WorkContextSnapshot
+  readonly segments: readonly ProviderNeutralSegment[]
+  readonly projection: ProjectionResult
+  readonly budgetPlan: Readonly<Record<string, unknown>>
+}
+
+export interface ProjectedProviderNeutralSegment extends ProviderNeutralSegment {
+  readonly projection: Readonly<Record<string, unknown>>
+  readonly projection_decision: ProjectionResult['decisions'][number] | null
 }
 
 export const DEFAULT_PROJECTION_LIMITS: ProjectionLimits = Object.freeze({
@@ -107,8 +146,11 @@ export function defaultContextBuildSettings(): ContextBuildSettings {
     limits: DEFAULT_PROJECTION_LIMITS,
     stageVersion: 'projection-v1',
     contextWindowTokens: null,
+    inputThresholdTokens: null,
     outputReserveTokens: 16000,
-    safetyMarginTokens: 4096
+    safetyMarginTokens: 4096,
+    estimatorId: 'core-estimate',
+    estimatorVersion: '1'
   }
 }
 
@@ -124,7 +166,8 @@ export function resolveContextBuildSettings(
   compaction: Readonly<HarnessConfig['compaction']> | undefined,
   contextWindowTokens: number | null,
   outputReserveTokens: number,
-  safetyMarginTokens: number
+  safetyMarginTokens: number,
+  estimator?: Readonly<{ readonly mode?: string; readonly version?: number }>
 ): ContextBuildSettings {
   const positive = (value: unknown, fallback: number): number => {
     return Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : fallback
@@ -145,8 +188,17 @@ export function resolveContextBuildSettings(
       ? overrides.stageVersion
       : 'projection-v1',
     contextWindowTokens,
+    inputThresholdTokens: contextWindowTokens === null
+      ? null
+      : Math.max(0, contextWindowTokens - positive(outputReserveTokens, 16000) - positive(safetyMarginTokens, 4096)),
     outputReserveTokens: positive(outputReserveTokens, 16000),
-    safetyMarginTokens: positive(safetyMarginTokens, 4096)
+    safetyMarginTokens: positive(safetyMarginTokens, 4096),
+    estimatorId: estimator?.mode === 'core_estimate' || estimator?.mode === undefined
+      ? 'core-estimate'
+      : `configured:${estimator.mode}`,
+    estimatorVersion: Number.isSafeInteger(estimator?.version) && Number(estimator?.version) > 0
+      ? String(estimator?.version)
+      : '1'
   }
 }
 
@@ -160,7 +212,8 @@ export function contextBuildSettingsFromConfig(
     config.compaction,
     contextWindowTokens,
     config.contextBudget?.outputReserveTokens ?? 16000,
-    config.contextBudget?.safetyMarginTokens ?? 4096
+    config.contextBudget?.safetyMarginTokens ?? 4096,
+    config.tokenEstimator
   )
 }
 
@@ -417,6 +470,199 @@ export interface PreviewAssembly {
   readonly projection: ProjectionResult
 }
 
+const textEncoder = new TextEncoder()
+
+/**
+ * The v1 estimator is deliberately approximate. It can decide when to try a
+ * local Work Context transform, but it never becomes reliable Provider usage.
+ */
+export const coreEstimateTokenizer: TokenizerPort = Object.freeze({
+  id: 'core-estimate',
+  available: true,
+  reliable: false,
+  countTokens: (text: string) => Math.ceil(textEncoder.encode(text).byteLength / 4),
+  slice: (text: string, maxTokens: number) => sliceByEstimatedTokens(text, maxTokens, false),
+  sliceTail: (text: string, maxTokens: number) => sliceByEstimatedTokens(text, maxTokens, true)
+})
+
+export function deriveWorkContextSourceDigest(input: {
+  readonly fullContextSourceDigest: string
+  readonly fullContextRevision: number
+  readonly fullContextHighWater: number
+  readonly compactionBoundary: string | null
+  readonly segments: readonly ProviderNeutralSegment[]
+}): string {
+  return digestJson({
+    version: 'work-context-source-v1',
+    full_context_source_digest: input.fullContextSourceDigest,
+    full_context_revision: input.fullContextRevision,
+    full_context_high_water: input.fullContextHighWater,
+    compaction_boundary: input.compactionBoundary,
+    segments: input.segments
+  })
+}
+
+export function prepareWorkContext(input: {
+  readonly fullContextRevision: number
+  readonly fullContextHighWater: number
+  readonly compactionBoundary: string | null
+  readonly fullContextSourceDigest: string
+  readonly workContextSourceDigest?: string
+  readonly segments: readonly ProviderNeutralSegment[]
+  readonly settings: ContextBuildSettings
+  readonly configDigest: string
+  readonly requestContextFrameDigest?: string
+  readonly tokenizer?: TokenizerPort
+  readonly overridesById?: ReadonlyMap<string, OverrideInput>
+  /** Pending input is counted for the request budget but is not part of Work Context until BeginStep commits it. */
+  readonly pendingSegments?: readonly ProviderNeutralSegment[]
+  /** A matching in-process projection can be reused after the new preflight estimate is calculated. */
+  readonly existingProjection?: ProjectionResult
+}): WorkContextPreparation {
+  const tokenizer = input.tokenizer ?? coreEstimateTokenizer
+  const { units: baseUnits, overridesByUnit } = unitsToContextUnits(
+    input.segments,
+    input.overridesById ?? new Map()
+  )
+  const pendingUnits = unitsToContextUnits(input.pendingSegments ?? [], new Map()).units
+  const requestUnits = [...baseUnits, ...pendingUnits]
+  const workContextSourceDigest = input.workContextSourceDigest ?? deriveWorkContextSourceDigest({
+    fullContextSourceDigest: input.fullContextSourceDigest,
+    fullContextRevision: input.fullContextRevision,
+    fullContextHighWater: input.fullContextHighWater,
+    compactionBoundary: input.compactionBoundary,
+    segments: input.segments
+  })
+  const requestContextFrameDigest = input.requestContextFrameDigest ?? digestJson({
+    version: 'request-context-frame-v1',
+    work_context_source_digest: workContextSourceDigest,
+    segments: input.segments,
+    pending_segments: input.pendingSegments ?? [],
+    output_reserve_tokens: input.settings.outputReserveTokens,
+    safety_margin_tokens: input.settings.safetyMarginTokens
+  })
+  const preflightTokenEstimate = estimateUnits(
+    requestUnits,
+    tokenizer,
+    input.settings,
+    requestContextFrameDigest,
+    'preflight'
+  )
+  const threshold = input.settings.inputThresholdTokens
+  const exceedsThreshold = threshold !== null
+    && preflightTokenEstimate.value !== null
+    && preflightTokenEstimate.value > threshold
+  const identityProjection: ProjectionResult = {
+    units: baseUnits.map((unit) => ({ unit, text: unit.text, metadata: {}, decision: null })),
+    decisions: [],
+    diagnostics: []
+  }
+  const rawProjection = exceedsThreshold
+    ? input.existingProjection ?? projectContext({
+      units: baseUnits,
+      overridesByUnit,
+      tokenizer,
+      limits: input.settings.limits,
+      configDigest: input.configDigest,
+      stageVersion: input.settings.stageVersion
+    })
+    : identityProjection
+  const projection = exceedsThreshold
+    ? enrichProjectionDecisions(
+        rawProjection,
+        { ...input, estimatorVersion: input.settings.estimatorVersion },
+        workContextSourceDigest,
+        requestContextFrameDigest,
+        tokenizer
+      )
+    : rawProjection
+  const projectedUnits = projection.units.map((entry) => ({
+    ...entry.unit,
+    text: entry.text
+  }))
+  const postProjectionTokenEstimate = exceedsThreshold
+    ? estimateUnits(
+        [...projectedUnits, ...pendingUnits],
+        tokenizer,
+        input.settings,
+        requestContextFrameDigest,
+        'post_projection'
+      )
+    : null
+  const stillExceedsThreshold = threshold !== null
+    && (postProjectionTokenEstimate === null
+      || postProjectionTokenEstimate.value === null
+      || postProjectionTokenEstimate.value > threshold)
+  const decision = threshold === null
+    ? 'reuse'
+    : preflightTokenEstimate.value === null
+      ? 'reject'
+      : !exceedsThreshold
+        ? 'reuse'
+        : stillExceedsThreshold ? 'compact' : 'local_project'
+  const projected = projectedSegments(input.segments, projection)
+  const localTransformDigest = digestJson({
+    version: 'work-context-local-transform-v1',
+    decision,
+    projection_decisions: projection.decisions,
+    diagnostics: projection.diagnostics
+  })
+  const workContextRevision = input.fullContextRevision + (decision === 'reuse' ? 0 : 1)
+  const workContextDigest = digestJson({
+    version: 'work-context-v1',
+    full_context_revision: input.fullContextRevision,
+    full_context_high_water: input.fullContextHighWater,
+    work_context_revision: workContextRevision,
+    work_context_source_digest: workContextSourceDigest,
+    request_context_frame_digest: requestContextFrameDigest,
+    local_transform_digest: localTransformDigest,
+    segments: projected
+  })
+  const sourceMap = projected.map((segment) => ({
+    output_context_item_id: segment.context_item_id,
+    source_item_ids: segment.source_item_ids
+  }))
+  const budgetPlan = {
+    budget_verified: preflightTokenEstimate.confidence === 'verified'
+      && (postProjectionTokenEstimate === null || postProjectionTokenEstimate.confidence === 'verified'),
+    decision,
+    context_window_tokens: input.settings.contextWindowTokens,
+    output_reserve_tokens: input.settings.outputReserveTokens,
+    safety_margin_tokens: input.settings.safetyMarginTokens,
+    input_threshold_tokens: threshold,
+    preflight_token_estimate: preflightTokenEstimate,
+    post_projection_token_estimate: postProjectionTokenEstimate,
+    pending_input_segment_count: pendingUnits.length,
+    work_context_source_digest: workContextSourceDigest,
+    request_context_frame_digest: requestContextFrameDigest,
+    stage_summary: projectionStageSummary(projection),
+    diagnostic: decision === 'reuse'
+      ? 'within_input_threshold'
+      : decision === 'local_project'
+        ? 'local_work_context_projection_applied'
+        : decision === 'compact' ? 'requires_llm_compaction' : 'input_estimate_unavailable'
+  } as const
+  const snapshot = freezeDeep({
+    fullContextRevision: input.fullContextRevision,
+    fullContextHighWater: input.fullContextHighWater,
+    compactionBoundary: input.compactionBoundary,
+    workContextRevision,
+    workContextDigest,
+    workContextSourceDigest,
+    requestContextFrameDigest,
+    localTransformDigest,
+    sourceMap,
+    preflightTokenEstimate,
+    postProjectionTokenEstimate
+  })
+  return {
+    snapshot,
+    segments: projected,
+    projection,
+    budgetPlan
+  }
+}
+
 export function assembleContextProjection(
   segments: readonly ProviderNeutralSegment[],
   overridesById: ReadonlyMap<string, OverrideInput>,
@@ -462,17 +708,153 @@ export function assembleContextProjection(
 export function projectedSegments(
   segments: readonly ProviderNeutralSegment[],
   projection: ProjectionResult
-): readonly Readonly<Record<string, unknown>>[] {
-  const byUnit = new Map(projection.units.map((unit) => [unit.unit.unitId, unit]))
-  return segments.map((segment) => {
-    const projected = byUnit.get(segment.unit_id)
+): readonly ProjectedProviderNeutralSegment[] {
+  const bySource = new Map(segments.map((segment) => [segment.unit_id, segment]))
+  return projection.units.map((projected) => {
+    const segment = bySource.get(projected.unit.unitId)
     return {
-      ...segment,
-      text: projected?.text ?? segment.text,
-      projection: projected?.metadata ?? null,
-      projection_decision: projected?.decision ?? null
+      unit_id: projected.unit.unitId,
+      context_item_id: segment?.context_item_id
+        ?? projected.unit.sourceItemIds[0]
+        ?? projected.unit.unitId,
+      turn_group_id: projected.unit.turnGroupId,
+      kind: projected.unit.kind,
+      role: projected.unit.role,
+      text: projected.text,
+      part_id: projected.unit.partId,
+      call_id: projected.unit.callId,
+      capability_id: projected.unit.capabilityId,
+      artifact_ids: projected.unit.artifactIds,
+      outcome: projected.unit.outcome,
+      error_code: projected.unit.errorCode,
+      outcome_unknown: projected.unit.outcomeUnknown,
+      source_item_ids: projected.unit.sourceItemIds,
+      applied_override_ids: segment?.applied_override_ids ?? [],
+      fact_digest: segment?.fact_digest ?? digestJson({
+        version: 'projected-unit-fact-v1',
+        unit: projected.unit
+      }),
+      source_version: segment?.source_version ?? 0,
+      projection: projected.metadata,
+      projection_decision: projected.decision
     }
   })
+}
+
+function estimateUnits(
+  units: readonly ContextUnit[],
+  tokenizer: TokenizerPort,
+  settings: ContextBuildSettings,
+  frameDigest: string,
+  phase: 'preflight' | 'post_projection'
+): TokenEstimate {
+  let value = 0
+  for (const unit of units) {
+    const tokens = tokenizer.countTokens(unit.text)
+    if (tokens === null) {
+      return {
+        value: null,
+        confidence: 'unknown',
+        estimatorId: settings.estimatorId,
+        estimatorVersion: settings.estimatorVersion,
+        inputDigest: digestJson({ version: 'token-estimate-v1', phase, frameDigest, units }),
+        inputThresholdTokens: settings.inputThresholdTokens
+      }
+    }
+    value += tokens
+  }
+  return {
+    value,
+    confidence: tokenizer.reliable === false ? 'estimated' : 'verified',
+    estimatorId: settings.estimatorId,
+    estimatorVersion: settings.estimatorVersion,
+    inputDigest: digestJson({ version: 'token-estimate-v1', phase, frameDigest, units }),
+    inputThresholdTokens: settings.inputThresholdTokens
+  }
+}
+
+function enrichProjectionDecisions(
+  projection: ProjectionResult,
+  input: {
+    readonly fullContextRevision: number
+    readonly fullContextHighWater: number
+    readonly configDigest: string
+    readonly estimatorVersion: string
+  },
+  workContextSourceDigest: string,
+  requestContextFrameDigest: string,
+  tokenizer: TokenizerPort
+): ProjectionResult {
+  const decisions = projection.decisions.map((decision) => ({
+    ...decision,
+    full_context_revision: input.fullContextRevision,
+    full_context_high_water: input.fullContextHighWater,
+    work_context_source_digest: workContextSourceDigest,
+    request_context_frame_digest: requestContextFrameDigest,
+    estimator_id: tokenizer.id,
+    estimator_version: input.estimatorVersion
+  }))
+  const byDecisionKey = new Map(decisions.map((decision) => [
+    `${decision.anchor_context_item_id}\u0000${decision.stage}\u0000${decision.decision_key}`,
+    decision
+  ]))
+  return {
+    ...projection,
+    units: projection.units.map((entry) => entry.decision === null
+      ? entry
+      : {
+          ...entry,
+          decision: byDecisionKey.get(
+            `${entry.decision.anchor_context_item_id}\u0000${entry.decision.stage}\u0000${entry.decision.decision_key}`
+          ) ?? entry.decision
+        }),
+    decisions
+  }
+}
+
+function projectionStageSummary(
+  projection: ProjectionResult
+): Readonly<Record<ProjectionStage, 'not_run' | 'applied' | 'skipped' | 'failed'>> {
+  const stages: readonly ProjectionStage[] = [
+    'tool_result_budget', 'snip', 'microcompact', 'context_collapse'
+  ]
+  return Object.fromEntries(stages.map((stage) => [
+    stage,
+    projection.decisions.some((decision) => decision.stage === stage) ? 'applied' : 'skipped'
+  ])) as Readonly<Record<ProjectionStage, 'not_run' | 'applied' | 'skipped' | 'failed'>>
+}
+
+function sliceByEstimatedTokens(
+  text: string,
+  maxTokens: number,
+  tail: boolean
+): { readonly text: string; readonly tokenCount: number } {
+  const maxBytes = Math.max(1, maxTokens * 4)
+  const characters = Array.from(text)
+  if (!tail) {
+    let bytes = 0
+    let end = 0
+    for (const character of characters) {
+      const next = textEncoder.encode(character).byteLength
+      if (bytes + next > maxBytes) break
+      bytes += next
+      end += 1
+    }
+    const value = characters.slice(0, end).join('')
+    return { text: value, tokenCount: coreEstimateTokenizer.countTokens(value) ?? 0 }
+  }
+  let bytes = 0
+  let start = characters.length
+  for (let index = characters.length - 1; index >= 0; index -= 1) {
+    const character = characters[index]
+    if (character === undefined) continue
+    const next = textEncoder.encode(character).byteLength
+    if (bytes + next > maxBytes) break
+    bytes += next
+    start = index
+  }
+  const value = characters.slice(start).join('')
+  return { text: value, tokenCount: coreEstimateTokenizer.countTokens(value) ?? 0 }
 }
 
 function freezeDeep<T>(value: T, seen = new WeakSet<object>()): T {

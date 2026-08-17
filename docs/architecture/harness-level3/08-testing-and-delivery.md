@@ -96,7 +96,7 @@
 - 预设名称变化不改变其中的 Policy 映射。
 - Context Projection 和 Compaction 配置热加载只影响之后开始的 Context preparation。
 - Cache Planner 配置热加载只影响之后创建的 Prepared Model Attempt。已冻结 Prefix Manifest、Provider-visible fingerprint 和 Provider-neutral 输入保持不变。
-- Automatic Compaction 阈值固定为 90%，不能由配置覆盖。
+- 每次模型请求必须先计算 token estimate。只有 estimate 超过 `input_threshold` 才允许执行 Work Context 本地转换；本地转换后必须再次 estimate，仍超阈值才允许 LLM Compaction。可靠 Provider usage 不替代 preflight estimate，只用于 postflight 诊断和 estimator 校准。
 - 未配置预算时使用核心默认值：输出预留 `outputReserveTokens=16000`、安全余量 `safetyMarginTokens=4096`、Catalog View `catalogMaxTokens=8000`、Capability 搜索结果 `searchResultMaxTokens=4000`、Tool Result Budget `toolResultMaxTokens=12000`、`snip=16000/8000`、`microcompact=8000/2000`、Context Collapse `12000/2000`、Preserved Segment `preservedSegmentTokens=32000` 和 `preservedSegmentBytes=131072`、Compaction summary `summaryMaxTokens=8000`、Auto Review `goalMaxBytes=32768`、最小缓存前缀 `minimumEligiblePrefixTokens=1024`。
 - 用户可以覆盖任一 Context 预算，未覆盖字段继续使用核心默认值。
 - 非正整数或输出预算大于触发预算时，整个新配置不生效。
@@ -163,15 +163,15 @@ Fork、关系修改和并发创建后必须重新检查这些属性。
 - Fork Result 和 Artifact 保留引用。
 - 从 Compaction 前 Fork 后，新 Agent 可以编辑复制内容。
 - 普通 Fork 只接受完整 TurnGroup 末项，不能产生缺少 Result 的 `tool_use` part。
-- Tool Result Budget、`snip`、`microcompact` 和 Context Collapse 严格按顺序执行。
-- `snip` 和 `microcompact` 可以在同一次 Context Build 中同时生效。
-- 四层 Context Projection 不创建或修改 Message、Result、Artifact、ContextItem 和 Call。
-- 四层 Context Projection 不调用模型、网络、Worker 或其他外部服务。
-- 相同阶段输入、tokenizer 和配置产生相同投影。
-- Projection Decision 只有在 stable `decision_key`、来源、Override、tokenizer、阶段版本和配置摘要全部匹配时复用；同一 Message 的多个 part 使用不同键，跨多个 ContextItem 的 Decision 使用全部有序依赖的聚合来源与 Override 摘要，不能只校验锚点。
-- 任一 Decision 输入变化时重新计算；用户重置不修改来源事实或 Compaction 边界。
+- Full Context 必须保留 `system`、`user`、`tool_list`、`tool_choice`、`tool_result`、Artifact、Compaction 和来源关系；Work Context 必须带 Full Context revision/high water、RequestContextFrame digest、source map 和 Work digest。
+- 每次 Context preparation 必须在冻结 Provider Request 前计算一次 token estimate，并记录可信度、estimator ID/version 和 `input_threshold`。
+- estimate 不超过阈值时必须复用或直接使用 Work Context，不得执行 `snip` 或 `microcompact`；estimate 超过阈值时，Tool Result Budget、`snip`、`microcompact` 和 Context Collapse 严格按顺序作用于 Work Context。
+- 本地 Work Context 转换可以在同一次逻辑请求中同时生效，但必须在完成后再次 estimate；它们不得创建或修改 Message、Result、Artifact、ContextItem、Call 或 Full Context revision。
+- 本地转换不调用模型、网络、Worker 或其他外部服务；相同 Full/Work source、RequestContextFrame、estimator 和配置产生相同 Work Context。
+- Projection Decision 只有在 Full Context source、Work Context source、RequestContextFrame、Override、tokenizer/estimator、阶段版本和配置摘要全部匹配时复用；同一 Message 的多个 part 使用不同键，跨多个 ContextItem 的 Decision 使用全部有序依赖，不能只校验锚点。
+- 真实 Context preparation 可以复用匹配的有界进程内 Work Context Projection；Full Context 仅追加新 Work 段时延续活动 Work Context 并追加尾部，Pending 输入变化只重新执行当前 request estimate，不重复已完成的本地裁剪。进程重启、缓存淘汰或任一 Decision 输入变化时从 Full Context 重新计算；只读 Preview 不填充活动缓存，用户重置不修改来源事实或 Compaction 边界并清除该缓存。
 - `PrepareModelAttempt` 事务不写 Projection Decision。只有成功提交的 `initial|reactive_compaction` Attempt 可以把本次实际使用的 candidate 交给独立 `CacheProjectionDecisions`。
-- `CacheProjectionDecisions` 验证 anchor/高水位/键/Builder metadata；缓存禁用、candidate 无效、约束冲突、Store busy 或写入失败时整批回滚，但已提交 Attempt、Step/Run、Context revision、输入和 Provider 派发行为保持不变。retry/fallback 不携带 candidate，也不用旧来源覆盖当前 Session Decision。
+- `CacheProjectionDecisions` 验证 anchor/Full Context high water/Work source/RequestContextFrame/键/Builder metadata；缓存禁用、candidate 无效、约束冲突、Store busy 或写入失败时整批回滚，但已提交 Attempt、Step/Run、Full Context revision、输入和 Provider 派发行为保持不变。retry/fallback 不携带 candidate，也不用旧来源覆盖当前 Work Context Decision。
 - 必需结构元数据超过软预算时完整保留，并记录实际 token 数。
 - Tool Result Budget 和 `snip` 的省略片段包含来源 ID、省略范围和 Artifact 引用。
 - 完整 Result 可以通过对象 Route 读取，且正文没有被投影修改。
@@ -179,9 +179,9 @@ Fork、关系修改和并发创建后必须重新检查这些属性。
 - 投影保留 Call outcome、错误、`outcome_unknown` 和 Artifact 引用。
 - Context Collapse 不折叠 `user`、`system`、Compaction、Tool turn、Result 或 Artifact。
 - 任一投影层失败时，下一层接收失败层之前的完整投影，并产生 `runtime.notice/context_projection_degraded`；该诊断不形成 HTTP `LensError`，也不阻止 Provider 请求。
-- Frozen Sampling Round 只包含 Context Source View、Context revision/high water、Pending 输入、Attempt Schema Manifest、配置和 Routing/Fallback Plan。Profile、Projection、Budget、Processed Context、Tool Materialization、Cache Plan 和 Request 不得进入 Round。
+- Frozen Sampling Round 只包含 Full Context Source View、Full Context revision/high water、Pending 输入、Attempt Schema Manifest、token estimator、配置和 Routing/Fallback Plan。Profile、Work Context Snapshot、Projection、Budget、Processed Context、Tool Materialization、Cache Plan 和 Request 不得进入 Round。
 - Profile 选择必须发生在 target-specific Projection、Budget 和 Context Strategy 之前。不同目标 Profile 可以从同一 Round 产生不同的 sibling Processed Context。
-- Processed Context 必须保存有序 Segment、来源 ID/version、来源映射、Projection、Budget、Strategy ID/version 和 `context_projection_digest`。完成对象必须深冻结。
+- Processed Context 必须保存有序 Segment、Full Context source ID/version、Work Context digest、RequestContextFrame digest、来源映射、Projection、Budget、Strategy ID/version 和 `context_projection_digest`。完成对象必须深冻结。
 - Cache miss、cache usage、Provider Adapter、RuntimeEvent、新 PendingMessage、配置热加载、Capability 变化、后续 Call 和 retry 都不能修改已完成 Processed Context。
 - Context Strategy 输出必须通过 Schema。失败时只允许使用重新通过全部硬约束的完整基线。基线无效时 preparation fail-closed，不得派发 Provider。
 - JSON、Log、Diff、Code、pytest、grep、HTML、CSV 和 YAML 内容不得触发专用压缩或自动算法选择。
@@ -192,9 +192,9 @@ Fork、关系修改和并发创建后必须重新检查这些属性。
 - `unknown` 保留正文和顺序，不生成稳定 breakpoint。纯 Prefix Cache 中第一个 `dynamic|unknown|ineligible` Segment 形成 Prefix Barrier；其后 `stable` Segment 必须 `prefix_reachable=false`。
 - 没有比较基线或可靠 cache usage 时，divergence 或 usage 必须为 `unknown|null`，不得猜测命中或节省。
 - 静态 System Prompt 的 Cache hints 不改变模型输入或 Canonical State。
-- Context Budget Plan 覆盖 `proceed|project|compact|reject`，并验证输出预留和安全余量后的最终硬上限。
-- Budget Plan 不替代或改变 Automatic Compaction 的可靠 usage 90% admission。
-- 未满足 90% admission 时，Budget Plan 的 `compact` 返回显式错误和手动建议，不得自行执行 Automatic Compaction；`reject` 不得发送请求。
+- Context Budget Plan 必须覆盖 Work Context 的 `reuse|local_project|compact|reject`，并验证输出预留和安全余量后的 `input_threshold`。
+- Budget Plan 必须以本次 token estimate 作为 Automatic Compaction 的 preflight admission；可靠 Provider usage 不替代 estimate。
+- estimate 不超阈值时必须返回 `reuse`；超阈值后本地 Work Context 处理仍超阈值时才进入 `compact`；`reject` 不得发送请求。
 - Prompt 段稳定排序，不把时间戳、随机 ID、usage 或诊断插入稳定前缀。
 - Context 编辑只使首个变化段之后的缓存后缀失效，未变化前缀 digest 保持相同。
 - Cache Planner 的 `planned|ineligible|indeterminate|unsupported|disabled` 状态、可靠 cache usage 是否存在以及 Planner 降级，都必须产生相同正文、Schema、Policy、Call、Result、Recovery 和输出顺序。
@@ -205,7 +205,7 @@ Fork、关系修改和并发创建后必须重新检查这些属性。
 - Memory 的持久内容只通过 Message、Artifact 或 Capability 输入出现，不能隐藏注入。
 - 用户编辑必须递增 Context revision，使受影响来源后的旧 Processed Context 和 Cache metadata 不再用于新请求，但不能回写旧 ModelAttempt、Result、Artifact 或 Processed Context。
 - Context Build Preview 与相同已提交 Context 快照、目标 Model Reference 和 Profile 下的 Builder 纯计算结果一致。响应返回目标 Model Reference、Profile ID/version/digest、Provider-neutral 段、来源映射、Projection Decision、诊断和 Budget Plan。Preview 不消费或虚拟追加 PendingMessage，不创建 Frozen Sampling Round 或其他业务对象，不写 Projection Decision，也不调用 Provider、Capability 或 Cache Planner。任一 Context/Pending 水位、配置摘要、Registry 摘要或 Profile digest 变化后可检测过期。
-- Manual、Automatic、Reactive 和 Compact Fork Compaction 必须使用有效 `roles.compactor` 配置、Registry 摘要和同一个核心 Context Build 管线。Frozen Compaction Operation Source 保存 Context Source/Projection/Prefix digest。Automatic 失败必须提交 `COMPACTION_FAILED` Run。Reactive 失败必须终结当前 Step 和 Run。
+- Manual、Automatic、Reactive 和 Compact Fork Compaction 必须使用有效 `roles.compactor` 配置、Registry 摘要和同一个 Full/Work Context Build 管线。Frozen Compaction Operation Source 保存 Full Context source、Work Context、RequestContextFrame/Projection/Prefix digest。Automatic 失败必须提交 `COMPACTION_FAILED` Run。Reactive 失败必须终结当前 Step 和 Run。
 - 完整 Compaction 只总结 Preserved Segment 之前的前缀。
 - Preserved Segment 从末尾按完整 turn 选择，且允许单个 turn 超过软预算。
 - Tokenizer 可用时，Preserved Segment 使用 token 软预算。Tokenizer 不可用时，它使用稳定 UTF-8 byte 软预算，并且不把 byte 数记为 token。
@@ -221,10 +221,10 @@ Fork、关系修改和并发创建后必须重新检查这些属性。
 - `compact_before(pivot)` 只接受未锁定完整 TurnGroup 起点，准确保留 pivot 到最新 Group。
 - Compaction 和 Preserved Segment 在一个事务中全部提交或全部回滚。
 - Context revision 或高水位冲突时不保存摘要和 Preserved Segment。
-- 可靠 usage 达到和低于 90% 边界时得到正确 Automatic Compaction 决定。
-- 投影后低于 90% 时跳过完整 Compaction。
-- usage 或窗口缺失时不自动执行完整 Compaction。Tokenizer 缺失但 Provider usage 可靠时，直接执行完整 Compaction，并跳过投影后 token 阈值判断。
-- Automatic Compaction 等到 TurnGroup 完成且全部 Result 已 Yield，并在下一次 `BeginStep` 前执行。
+- estimate 在阈值上下得到正确的 Work Context `reuse|local_project|compact` 决定。
+- 本地 Work Context 处理后不超阈值时跳过 LLM Compaction；处理后仍超阈值时只创建一次 Compaction operation。
+- estimate 为 `estimated|unknown` 时保留 `budget_verified=false`，不得把 byte/字符数写成可靠 token；无法证明可发送时返回 `MODEL_CONTEXT_LIMIT` 或进入 Reactive Compaction。
+- Automatic Compaction 在请求前、TurnGroup/Result 来源可用且 preparation lock 持有时执行；成功提交后必须重建 Work Context 并重新 preflight。
 
 测试不要求逐字重建编辑前的历史 Prompt。
 
@@ -232,25 +232,25 @@ Fork、关系修改和并发创建后必须重新检查这些属性。
 
 `fork_context=full` 必须：
 
-- 复制 Parent 当前有效 Context。
-- 不复制最近 Compaction 之前的无效历史。
+- 复制 Parent 选定的 Full Context 范围，并保留其 `system`、`tool_list`、`tool_choice`、`tool_result` 和来源关系。
+- 不把 Parent 的 Work Context 裁剪正文写成 Child Full Context 事实。
 - 不复制 Parent PendingMessage。
 - 复制 Message 正文。
 - 引用 Result 和 Artifact。
 
 `fork_context=compact` 必须：
 
-- 先构建有效 Context。
-- 再按固定顺序生成四层 Context Projection。
+- 先构建 Parent Full Context 和 Work Context。
+- 只有 preflight estimate 超过阈值时才按固定顺序生成 Work Context 本地转换。
 - 选择不拆分 TurnGroup 的 Preserved Segment，并在存在较旧前缀时调用 Compactor。
 - 为每个 Child 创建独立 Preserved Segment Message，并在存在摘要时创建独立 Compaction Message。
 - 为每个 Child 引用原 Result 和 Artifact。
 - 相同缓存 Key 只调用一次 Compactor。
-- Projection 配置变化后不复用旧结果。
-- Context Source 输出摘要变化后不复用旧结果。
-- ContextOverride、Provider 或 tokenizer 变化后不复用旧结果。
-- Parent Context revision 变化后不复用旧结果。
-- Parent Context high-water 变化后不复用旧结果。
+- Work Projection 配置变化后不复用旧结果。
+- Full Context source、Work Context source 或 RequestContextFrame 摘要变化后不复用旧结果。
+- ContextOverride、Provider、Profile、tokenizer 或 estimator 变化后不复用旧结果。
+- Parent Full Context revision 变化后不复用旧结果。
+- Parent Full Context high-water 变化后不复用旧结果。
 - Server 重启后允许重新压缩。
 - 不修改 Parent Context。
 

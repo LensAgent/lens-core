@@ -248,7 +248,7 @@ Model–Harness ABI 必须覆盖 reasoning/thinking 保存与回填、Tool Call/
 
 四个 Runtime Role 必须使用同一种完整 Schema。Agent 和 Subagent 的 `policyPreset` 必须引用现有预设。Agent、Subagent 和 Compactor 在 v1 必须使用 `contextStrategy=default`。Config Runtime 必须拒绝未知 Context Strategy、Role 模型不支持的 reasoning effort、未知 Policy 预设和不合法的 Capability 选择，并保留最后一次有效配置。Compactor 和 Auto Review 必须把不适用的 Policy、Capability 或 Context 字段设为 `null` 或空数组。Kernel 不得从这些字段授予权限。Compactor 必须通过普通 Model Gateway 和 Provider Adapter 发起 `provider/model` 请求。Auto Review 由 Policy Runtime 调用配置的 Provider Adapter。它只接收固定 Policy 输入，只接受结构化 `approve|escalate`，不得取得 Capability Schema，也不得从输出创建 Call。
 
-Harness 保留 `TokenizerPort` 和外部程序配置结构。当前架构不启动外部 tokenizer。没有可靠 tokenizer 时，Context Build 必须把本地 token 计数和硬上限标记为未验证。系统不得用字符数伪装精确 token 数。Automatic Compaction 可以使用 Provider 返回的可靠 usage。Provider 拒绝过长输入时，系统仍可以进入 Reactive Compaction。
+Harness 保留 `TokenizerPort` 和外部程序配置结构。当前架构不启动外部 tokenizer。每次请求前仍必须计算带可信度标记的 token estimate；没有可靠 tokenizer 时，estimate 必须标记为 `estimated|unknown`，本地预算和硬上限标记为未验证。系统不得用字符数伪装精确 token 数。Automatic Compaction 由本次 preflight estimate 触发，Provider usage 只用于 postflight 诊断和校准。Provider 拒绝过长输入时，系统仍可以进入 Reactive Compaction。
 
 ### 5.3 v1 扩展边界
 
@@ -348,7 +348,7 @@ Harness 不定义 Direct Call 与 Agent Call 的公平调度。用户在 Agent �
 
 ### 7.2 `fork_context=full`
 
-Context Engine 先构造 Parent 当前有效 Context。有效范围从最近一个 Compaction ContextItem 开始。不存在 Compaction 时，有效范围从第一项开始。有效范围的终点是最新已提交 ContextItem。
+Context Engine 先读取 Parent 的 Full Context，并按用户选择的范围构造 Child 的初始 Full Context。默认模型有效范围从最近一个 Compaction ContextItem 开始；Full Context 中更早历史仍可被用户用于引用或选择 Fork 范围。
 
 系统把该范围复制到 Child：
 
@@ -361,14 +361,14 @@ Context Engine 先构造 Parent 当前有效 Context。有效范围从最近一�
 
 Child 真正创建前，Context Engine 必须：
 
-1. 构造 Parent 当前有效 Context。
-2. 按 8.3 节生成 Context Projection。
+1. 构造 Parent 的 Full Context 和当前 Work Context Snapshot。
+2. 按 8.3 节的 preflight 规则生成 Work Context。
 3. 从末尾选择不拆分 Tool turn 的 Preserved Segment。
 4. Preserved Segment 之前存在前缀时，执行一次 Compaction。
 5. 使用可选 Compaction 和 Preserved Segment 创建 Child 的初始 Context。
 6. 再创建 Subagent、Session 和初始 Run。
 
-连续创建多个 `fork_context=compact` Child 时，如果 Parent 的有效 Context、Override、投影输入摘要、Provider tokenizer、Context Projection、Preserved Segment、Compaction 配置和模型均未变化，系统必须复用同一次 Compaction 输出。该复用可以使用进程内缓存。缓存丢失后允许重新压缩。存在摘要时，每个 Child 保存自己的 Compaction 副本。每个 Child 都保存自己的 Message 副本。
+连续创建多个 `fork_context=compact` Child 时，如果 Parent 的 Full Context、Work Context source、Override、RequestContextFrame、token estimator、Preserved Segment、Compaction 配置和模型均未变化，系统必须复用同一次 Compaction 输出。该复用可以使用进程内缓存。缓存丢失后允许重新压缩。存在摘要时，每个 Child 保存自己的 Compaction 副本。每个 Child 都保存自己的 Message 副本。
 
 `fork_context=compact` 不要求把这次临时压缩写入 Parent Context。
 
@@ -417,70 +417,72 @@ ContextOverride 只改变后续 ModelAttempt 看到的投影视图，不得改�
 
 同一 Assistant response 的 text、thinking、全部 `tool_use` part 及其对应 Result 形成一个 TurnGroup。Context Projection、Compaction、Fork、可见性和重排不得拆分 TurnGroup。尚未取得 Result 的开放 Tool turn 不能成为手动编辑、重排、Compaction 或 Fork 的边界。
 
-### 8.2 有效 Context
+### 8.2 Full Context 与 Work Context
 
-Context Builder 从最新 ContextItem 向上扫描：
+Lens 同时维护两条上下文流：
 
-1. 在全部 ContextItem 中找到最近的 Compaction ContextItem。
-2. 如果没有 Compaction，则把 Session 第一项作为范围起点。
-3. 收集起点到最新项之间的可见 ContextItem。
-4. Compaction ContextItem 必须可见，并作为范围内第一项进入模型输入。
-5. 反转扫描结果，得到本次有效 Context。
-6. 应用与来源摘要匹配的 ContextOverride，再进入 Context Projection。
+| 流 | 作用 | 内容 | 是否可被本地裁剪 |
+|---|---|---|---|
+| Full Context | Canonical State、历史引用、审计、Fork 和 Compaction 来源 | 全部 `system`、`user`、`tool_list`、`tool_choice`、`tool_result`、`artifact`、`compaction` 及来源关系 | 否 |
+| Work Context | 下一次 LLM 请求的 Provider-neutral 输入 | 当前 `system`、最近 Compaction 之后的消息、当前 Tool Schema/Tool choice、Tool Result 和可逆的本地转换结果 | 是 |
 
-新 PendingMessage 只在下一次 `BeginStep` 中进入 Context。它不得改变已经发送给模型的输入。
+Full Context 是 AgentSession 的完整事实流。`ContextItem`、Message、Result、Artifact、Attempt Schema Manifest、Tool ordinal/choice ledger、ContextOverride 和 Compaction 共同构成该流；Provider-visible 的 `system`、`tool_list`、`tool_choice` 和 `tool_result` 不得只存在于一次临时 Prompt 中。存储可以按现有规范化表拆分，但 Full Context 的读取必须能够重建全部类别和原始顺序。最近 Compaction 之前的历史仍保留在 Full Context，只是当前 Session 的编辑和默认 Work Context 范围被锁定。
 
-### 8.3 分级 Context Projection
+Work Context 是从固定 Full Context revision/high water 和 RequestContextFrame 派生的活动快照。它可以只携带最近 Compaction 之后的消息和必要 Tool transcript，但必须保留每个段的 Full Context 来源 ID、版本、范围和 digest。Work Context 不产生新的事实；它可以被丢弃、替换或从 Full Context 重建。
 
-Context preparation 必须按以下顺序生成目标模型输入：
+`context_revision` 表示 Full Context revision。追加、编辑、Override、可见性、TurnGroup 重排和 LLM Compaction 提交必须递增它。Work Context replacement 使用独立的进程内 `work_context_revision` 和 `work_context_digest` 诊断，不递增 `context_revision`、`state_revision` 或业务集合 revision。
 
-1. 读取固定的 Context Source View，并形成 input-only Frozen Sampling Round。
-2. 选择目标 Model Reference 和 Model Harness Profile。
-3. 选择有效 Context，并应用来源摘要匹配的 ContextOverride。
-4. Tool Result Budget 替换超过模型输入预算的 Result 正文。
-5. `snip` 裁剪单个过长文本 part 中的低价值范围。
-6. `microcompact` 按 Call 关系压缩较旧的完整 Tool turn。
-7. Context Collapse 折叠符合条件的较旧完整片段。
-8. 按目标 Profile 的 Context Policy、Context Window、输出预留和安全余量生成 Context Budget Plan。
-9. 调用已启用的 Context Processing Strategy，并生成 Provider-neutral Segment 和来源映射。
-10. 计算 `context_projection_digest`，并标记 `Processed Context Ready`。
-11. 从固定来源编译带来源 ID/version/digest 的 Agent IR。
-12. 按 Attempt Schema Manifest 的 canonical order 执行 Tool Materialization。
-13. Model Compiler 组合 Agent IR、Processed Context、Tool Materialization、Profile、Model Reference 和 sampling settings，冻结 Frozen Provider Request。
-14. Cache Planner 读取固定的 Provider-visible Segment，并生成 metadata-only Cache Plan。
-15. Runtime 封存 Prepared Model Attempt，再创建 ModelAttempt。
+新 PendingMessage 只在下一次 `BeginStep` 中进入 Full Context 和新的 Work Context。它不得改变已经冻结的 Processed Context 或 Provider Request。
 
-Context Budget Plan 必须至少描述目标 Profile、上下文窗口、期望输出预留、安全余量、稳定 Prompt、动态 Prompt、Catalog、Schema Manifest、有效 Context 和四个投影层。Tokenizer 可用时，Plan 使用 token 数并给出 `proceed|project|compact|reject` 诊断。`compact` 表示四层投影后仍需完整 Compaction，`reject` 表示固定 Prompt、Schema 或预留本身不能容纳。Tokenizer 不可用时，token 计数为 `null`，Plan 标记 `budget_verified=false`，并跳过依赖 token 阈值的本地投影决定。系统可以发送未被确认超限的请求，并依赖 Provider usage 与 Reactive Compaction。它不得用字符数伪装精确 token 数。
+### 8.3 Work Context、RequestContextFrame 与请求前置处理
 
-步骤 4-7 生成四层 Context Projection。步骤 9-13 生成 Processed Context、Agent IR、Tool Materialization 和 Frozen Provider Request。Cache Planner 只在步骤 14 生成 metadata。四个轻量层只修改本次 Context Projection。它们不得修改或新建 Message、Result、Artifact、ContextItem 或 Call。每个替换片段必须保留来源对象 ID、替换原因、省略范围和可用的 Artifact 引用。
+Context preparation 必须先固定 Full Context，再取得或构造 Work Context Snapshot。`Context Source View` 只描述 Full Context 的持久化事实；Work Context 是该事实的派生输入，不能反过来覆盖来源。
 
-四个轻量层必须是本地确定性转换。它们不得调用模型、网络、Worker 或其他外部服务。Tokenizer 可用时，相同的阶段输入、Tokenizer 和配置必须产生相同投影。Tokenizer 不可用时，显式结构规则仍可运行，依赖 token 阈值的规则必须跳过并返回诊断。Context Collapse 不得折叠 `user`、`system`、Compaction、Tool turn、Result 或 Artifact。
+`RequestContextFrame` 必须显式包含 `system`、`messages`、`tool_list`、`tool_choice`、`tool_result`、Pending 输入、输出预留、安全余量和其他声明的动态输入。`system` 来自目标 Profile 的版本化快照；`tool_list` 来自固定的 Attempt Schema Manifest；`tool_choice` 和 `tool_result` 必须保留稳定 ordinal、Call outcome、错误、`outcome_unknown` 和 Artifact 引用。
 
-Tool Result Budget 和 `snip` 不得改变已持久化 Result。`microcompact` 和 Context Collapse 不得拆开 TurnGroup，不得删除 `outcome_unknown`、错误状态或 Artifact 引用。某一层失败时，Context Builder 必须使用该层之前的投影，并记录诊断。失败层不得静默丢弃内容。
+Work Context Snapshot 至少绑定 Full Context revision/high water、最近 Compaction boundary、RequestContextFrame digest、目标 Profile/Schema digest、本地处理规则版本、Work digest、来源映射和 token estimate。Full Context 可以按多个规范化表存储，但必须能够重建全部 Provider-visible 类别和原始顺序；Work Context 可以被丢弃、替换或重建。
 
-系统可以持久化 Projection Decision，以稳定后续 Prompt 和提高缓存命中。跨多个 ContextItem 的 `microcompact` 或 Context Collapse Decision 必须把全部依赖项按稳定顺序计算为聚合来源摘要和聚合 ContextOverride 摘要，不能只校验锚点。Decision 只有在来源摘要、ContextOverride 摘要、Provider tokenizer、阶段版本和相关配置摘要全部相同时才能复用。任何不匹配都必须重新计算。用户可以重置 Decision。Decision 不是 Compaction boundary、commit、snapshot 或业务事实，不得锁定 Context。
+准备目标模型输入时按以下顺序执行：
+
+1. 固定 Full Context、Pending 输入、Attempt Schema Manifest、token estimator、配置和 Routing/Fallback Plan，形成 input-only Frozen Sampling Round。
+2. 当前 Work Context Snapshot 的 Full Context revision、高水位、RequestContextFrame digest、Manifest、配置和算法版本全部匹配时复用它；否则从 Full Context 派生新的 Work Context Snapshot。
+3. 在冻结 Provider Request 前，对完整 RequestContextFrame 计算一次 `token_estimate`。结果必须标明 `verified|estimated|unknown`、estimator ID/version 和输入 digest；估算值不得伪装成 Provider 可靠 usage。
+4. 计算 `input_threshold = context_window - output_reserve - safety_margin`。只有 `token_estimate` 超过阈值时，才在当前 Work Context Snapshot 上依次尝试 Tool Result Budget、`snip`、`microcompact` 和已启用的 Context Collapse。
+5. 本地转换直接替换当前 Work Context Snapshot，并保留 Full Context 来源 ID、版本、省略范围、原因和 Artifact 引用。它们不得修改 Full Context、ContextItem、Message、Result、Artifact、Call 或 `context_revision`。
+6. 本地转换完成后重新计算 token estimate。估算值不超过阈值时，使用该 Work Context 继续编译 Processed Context；仍超过阈值时，转入完整 LLM Compaction。
+7. 完整 Compaction 成功提交后，重新读取新的 Full Context，创建新的 Work Context Snapshot，并从第 3 步重新执行 preflight。单次逻辑请求不得在同一 Compaction operation 上无限循环。
+
+Context Budget Plan 必须描述目标 Profile、上下文窗口、期望输出预留、安全余量、RequestContextFrame、Work Context、token estimate、估算可信度、输入阈值、本地转换结果和最终决定。它至少使用 `reuse|local_project|compact|reject` 诊断。Tokenizer 不可用时，估算器可以返回 `estimated` 或 `unknown`，但必须标记 `budget_verified=false`，不得把 byte 或字符数伪装成精确 token 数。`compact` 只表示本地 Work Context 转换后仍超阈值，不代表已经修改 Full Context。
+
+本地 Work Context 转换只在 preflight estimate 超过输入阈值后运行。它们直接替换当前 Work Context Snapshot，而不是创建只供一次请求使用的临时副本。每个替换片段必须保留 Full Context 来源对象 ID、替换原因、省略范围和可用的 Artifact 引用；这些转换不得修改或新建 Message、Result、Artifact、ContextItem 或 Call。
+
+Tool Result Budget、`snip`、`microcompact` 和 Context Collapse 必须是本地确定性转换。它们不得调用模型、网络、Worker 或其他外部服务。相同 Full Context source、Work Context source、RequestContextFrame、估算器和配置必须产生相同结果。Context Collapse 不得折叠 `user`、`system`、Compaction、Tool turn、Result 或 Artifact。
+
+Tool Result Budget、`snip`、`microcompact` 和 Context Collapse 不得改变已持久化 Full Context。它们不得拆开 TurnGroup，不得删除 `outcome_unknown`、错误状态或 Artifact 引用。某一层失败时，Context Builder 必须保留该层之前的 Work Context，并记录诊断。失败层不得静默丢弃内容。
+
+系统可以持久化 Projection Decision，以重建 Work Context 和提高缓存命中。跨多个 ContextItem 的 Decision 必须把全部依赖项按稳定顺序计算为 Full Context source digest、Work Context source digest 和 ContextOverride digest，不能只校验锚点。Decision 只有在这些摘要、RequestContextFrame、估算器、阶段版本和相关配置摘要全部相同时才能复用。任何不匹配都必须重新计算。用户可以重置 Decision。Decision 不是 Compaction boundary、commit、snapshot 或业务事实，不得锁定 Full Context。
 
 Projection Decision 必须在业务 `PREPARED` ModelAttempt 提交后通过独立 best-effort 缓存事务写入。candidate 无效、约束冲突、Store busy、禁用缓存或写入失败时，系统丢弃该批缓存并记录诊断；不得回滚 Attempt、终结 Step/Run、改变模型输入或阻止 Provider 派发。
 
 Projection Decision 写入和重置必须递增 `agent:<agent_id>:projection-decisions` 的独立集合 revision。它们不得递增 Context revision、`state_revision` 或其他业务集合 revision，也不得发布业务 `entity.changed`。分页 cursor 必须绑定该独立 revision。
 
-Processed Context 是目标模型特定的不可变派生对象。它必须包含目标 Model Reference、Profile digest、有序 Provider-neutral Segment、来源 ID/version、来源映射、Projection Decision、Budget Plan、Strategy ID/version 和 `context_projection_digest`。Processed Context 不包含 Tool Schema、完整 Profile 或 Transport Envelope。
+Processed Context 是从 Work Context Snapshot 和 RequestContextFrame 派生的目标模型特定不可变对象。它必须包含目标 Model Reference、Profile digest、有序 Provider-neutral Segment、Full Context source map、Work Context digest、Projection Decision、Budget Plan、Strategy ID/version 和 `context_projection_digest`。Processed Context 不包含 Tool Schema、完整 Profile 或 Transport Envelope。
 
-Processed Context 进入 Ready 后，Harness、Provider Adapter、Cache Planner、RuntimeEvent、日志、配置热加载、新 PendingMessage、后续 Call、cache miss 和 cache usage 都不得修改正文、顺序、来源映射或 digest。内存实现必须深复制或深冻结完成对象。Store metadata 必须用 revision 和 digest 证明来源。
+Processed Context 进入 Ready 后，Harness、Provider Adapter、Cache Planner、RuntimeEvent、日志、配置热加载、新 PendingMessage、后续 Call、cache miss 和 cache usage 都不得修改正文、顺序、来源映射或 digest。活动 Work Context 可以被新的 Snapshot 替换，但不能回写已完成 Processed Context 或 Frozen Provider Request。内存实现必须深复制或深冻结完成对象。Store metadata 必须用 Full Context revision、Work Context digest 和其他摘要证明来源。
 
-Context Processing Strategy 只能接收已物化的只读 Context Source View、Projection、Budget Plan、Profile Context Policy、Tokenizer 状态、Strategy 配置和 Projection Decision。Strategy 输出必须包含完整 Segment、来源映射、省略或替换范围、对象引用、token/byte 估计、Strategy ID/version、输入/输出 digest 和诊断。输出通过 Schema 后，Kernel 才能创建 Processed Context。
+Context Processing Strategy 只能接收已物化的只读 Full Context Source View、Work Context Snapshot、RequestContextFrame、Budget Plan、Profile Context Policy、Tokenizer/Estimator 状态、Strategy 配置和 Projection Decision。Strategy 输出必须包含完整 Segment、Full Context 来源映射、Work Context digest、省略或替换范围、对象引用、token/byte 估计、Strategy ID/version、输入/输出 digest 和诊断。输出通过 Schema 后，Kernel 才能创建 Processed Context。
 
-Strategy 失败时，Kernel 只能降级到 Strategy 之前的完整投影。该基线必须重新通过 Context Window、必需 System Prompt、Pending 输入、Capability Schema、输出预留、TurnGroup、Tool Result 和 Profile 语义检查。基线有效时，Runtime 把它封存为新的完整 Processed Context，并记录降级。没有有效基线时，preparation 必须 fail-closed，不能发送部分或已知过长的请求。
+Strategy 失败时，Kernel 只能降级到 Strategy 之前的完整 Work Context。该基线必须重新通过 Context Window、必需 System Prompt、Pending 输入、Capability Schema、输出预留、TurnGroup、Tool Result 和 Profile 语义检查。基线有效时，Runtime 把它封存为新的完整 Processed Context，并记录降级。没有有效基线时，preparation 必须 fail-closed，不能发送部分或已知过长的请求。
 
 当前架构不提供内容类型压缩 Strategy。系统不得因为识别 JSON、Log、Diff、Code、pytest、grep、HTML、CSV 或 YAML 而改变模型可见正文。未来 Strategy 只能实现上述 Kernel-internal interface，并通过 Differential Benchmark、Conformance Test、来源保真、确定性和失败降级检查。
 
-用户必须可以请求只读 Context Build Preview。Preview 解析 Agent 当前 Model Reference 和对应 Profile，并使用与真实 preparation 相同的 Context 扫描、Override、预算、四层 Projection、Catalog、Schema Manifest 和 Prompt 分段代码。响应返回目标 Model Reference、Profile ID/version/digest、provider-neutral 段正文、Context Source、来源映射、Decision、token 数、摘要和诊断。Preview 不得消费或虚拟追加 PendingMessage，不得创建 Frozen Sampling Round、Step 或 ModelAttempt，也不得调用 Provider、执行 Capability、调用 Cache Planner 或写 Projection Decision。响应必须带 Context revision、Context/Pending 高水位、配置和 Registry 摘要；任一值变化后，Preview 只表示旧快照，不能作为后续派发授权。
+用户必须可以请求只读 Context Build Preview。Preview 解析 Agent 当前 Model Reference 和对应 Profile，并使用与真实 preparation 相同的 Full Context 读取、Work Context 派生、Override、预算、preflight estimate、本地 Projection、Catalog、Schema Manifest 和 Prompt 分段代码。响应返回 Full Context revision/high water、Work Context source/work revision、RequestContextFrame digest、目标 Model Reference、Profile ID/version/digest、最终 provider-neutral 段正文、来源映射、Decision、token estimate 和诊断。Preview 不得消费或虚拟追加 PendingMessage，不得创建 Frozen Sampling Round、Step 或 ModelAttempt，不得修改活动 Work Context，也不得调用 Provider、执行 Capability、调用 Cache Planner 或写 Projection Decision。任一 Full Context/Pending 水位、配置、Registry、Profile 或 Manifest 摘要变化后，Preview 只表示旧快照，不能作为后续派发授权。
 
 ### 8.4 完整 Compaction
 
-完整 Compaction 只总结当前有效 Context 中 Preserved Segment 之前的前缀。Compactor 使用应用 ContextOverride 和前四层处理后的投影前缀，不总结 System Prompt、Capability Catalog、Capability Definition 或模型配置。Preserved Segment 从末尾选择。Tokenizer 可用时使用 `preservedSegmentTokens` 软预算。Tokenizer 不可用时使用 UTF-8 `preservedSegmentBytes` 软预算。字节预算是确定性边界，不代表 token 估算。选择边界不得拆开 TurnGroup。单个完整 TurnGroup 可以超过该软预算。
+完整 Compaction 只总结 Full Context 中 Preserved Segment 之前的前缀。Compactor 可以读取当前 Work Context 的本地视图作为输入准备，但 Compaction source 必须同时绑定 Full Context revision/high water、完整来源摘要、当前 Work Context digest、Override 摘要和 Preserved Segment 选择。System、Capability Catalog、Capability Definition 和模型配置不作为可被摘要替换的历史事实；新的 `system` 和 `tool_list` 仍由新的 RequestContextFrame 生成。Preserved Segment 从 Full Context 末尾选择。Tokenizer 可用时使用 `preservedSegmentTokens` 软预算；不可用时使用 UTF-8 `preservedSegmentBytes` 软预算。字节预算是边界规则，不代表 token 估算。选择边界不得拆开 TurnGroup。单个完整 TurnGroup 可以超过该软预算。
 
-Preserved Segment 已覆盖全部有效 Context 时，系统不得创建空 Compaction。手动和 Automatic Compaction 是无变化成功。Compact Fork 只复制 Preserved Segment。Reactive Compaction 不可用，并保留原 Provider 大小错误。最终输入已知超过模型限制时，Context Build 返回 `MODEL_CONTEXT_LIMIT`。
+Preserved Segment 已覆盖全部默认 Work Context 历史时，系统不得创建空 Compaction。手动和 Automatic Compaction 是无变化成功，并保留当前 Work Context。Compact Fork 只复制 Preserved Segment。最终 RequestContextFrame 仍超过模型限制时，Context Build 返回 `MODEL_CONTEXT_LIMIT`。
 
 Compaction 摘要必须保留当前目标、用户约束、已完成工作、未完成工作、关键对象 ID、路径、错误、Call outcome、`outcome_unknown` 和下一步。摘要不得把未确认结果写成成功，也不得编造来源中不存在的事实。
 
@@ -488,7 +490,7 @@ Compaction 摘要必须保留当前目标、用户约束、已完成工作、未
 
 Automatic Compaction 在 `BeginStep` 前失败时，Store 必须把当前 `READY` Run 转为 `FAILED`，设置 `error_code=COMPACTION_FAILED`，并保留尚未消费的 PendingMessage、Run 目标 Message 和两个 Step pending 标记。用户修改 `roles.compactor` 或 Provider 配置后，必须通过显式 Retry 入口创建新 Run。新 Run 引用失败 Run，并复制其 Run 目标 Message 和两个标记，但不新增、复制或消费 Message。系统不得自动重复 Compaction。手动 Compaction 失败只终结该请求，不改变 Run。Reactive Compaction 失败按当前 Step 的模型流失败处理。
 
-Store 在一个事务中追加 `kind=compaction` ContextItem，再把 Preserved Segment 复制到该 boundary 之后。Message 和 Compaction 正文必须复制。Result 和 Artifact 可以继续引用原记录或文件。适用于复制 Group 的 ContextOverride 必须取得新 ID 并复制正文；Group 和 ContextItem selector 映射为新 ID，Message `part_id` 与所复制 Tool turn 的 `call_id` selector 保持稳定。旧 ContextItem 不删除。
+Store 在一个事务中向 Full Context 追加 `kind=compaction` ContextItem，再把 Preserved Segment 复制到该 boundary 之后。Message 和 Compaction 正文必须复制。Result 和 Artifact 可以继续引用原记录或文件。适用于复制 Group 的 ContextOverride 必须取得新 ID 并复制正文；Group 和 ContextItem selector 映射为新 ID，Message `part_id` 与所复制 Tool turn 的 `call_id` selector 保持稳定。旧 ContextItem 不删除。事务提交后，旧 Work Context Snapshot 失效，Runtime 必须从新的 Full Context revision 重建 Work Context；不能把旧 Work Context 的裁剪正文当作新 Full Context 事实。
 
 系统不建立独立 Compaction 聚合、当前 Compaction 指针或锁表。四个轻量层也不持久化自己的 boundary、commit 或 snapshot。
 
@@ -496,21 +498,19 @@ Store 在一个事务中追加 `kind=compaction` ContextItem，再把 Preserved 
 
 最近一个 Compaction 之前的 ContextItem 在当前 Session 中不可编辑或重排。Store 可以通过从末尾查找最近 Compaction 的 ordinal 来判定锁定范围。
 
-手动 `compact_before(pivot)` 只接受当前有效 Context 中完整 TurnGroup 的起点。它总结起点到 `pivot` 之前的前缀，并把 `pivot` 到最新项作为 Preserved Segment。`pivot` 位于锁定范围、开放 Tool turn、第一项之前或最新项之后时必须拒绝。当前架构不提供会从历史中段创建多个有效起点的 `compact_from`；最近 Compaction 仍是唯一有效 Context 起点。
+手动 `compact_before(pivot)` 只接受 Full Context 中完整 TurnGroup 的起点。它总结起点到 `pivot` 之前的前缀，并把 `pivot` 到最新项作为 Preserved Segment。`pivot` 位于锁定范围、开放 Tool turn、第一项之前或最新项之后时必须拒绝。当前架构不提供会从历史中段创建多个有效起点的 `compact_from`；最近 Compaction 仍是 Work Context 的唯一默认历史起点。
 
 ### 8.5 Automatic Compaction
 
-Provider 必须在可用时返回该 Session 最近一个已完成 Step 的最终成功 ModelAttempt 的 `input_tokens`、`output_tokens` 和 `context_window_tokens`。以下条件全部满足时，Agent Runtime 才可以启动 Automatic Compaction：
+Automatic Compaction 的触发依据是当前逻辑请求的 preflight estimate，不是上一 Provider 请求的 usage。Agent Runtime 必须在下一次 `BeginStep` 前取得 Agent 的 Context preparation lock，并执行：
 
-- 三个 token 值都存在且可靠。
-- 上一 Step 已完成。
-- 上一 Step 的全部 Call 已按顺序 Yield。
-- Run 为 `READY`。
-- `(input_tokens + output_tokens) / context_window_tokens >= 0.90`。
+1. 从 Full Context 取得或验证 Work Context Snapshot。
+2. 计算完整 RequestContextFrame 的 token estimate。
+3. 当 estimate 不超过 `input_threshold` 时，复用当前 Work Context，不执行 `snip`、`microcompact` 或 Compaction。
+4. 当 estimate 超过阈值时，只在 Work Context 上执行本地转换，并再次 estimate。
+5. 再次 estimate 仍超过阈值时，启动一次 `operation_purpose=automatic` 的 LLM Compaction；Compaction 成功后递增 Full Context revision、重建 Work Context，并重新执行请求前置检查。
 
-Agent Runtime 必须在下一次 `BeginStep` 前取得该 Agent 的 Context preparation lock。Tokenizer 可用时，它先生成四层 Context Projection，再重新计算预计输入。如果投影后的输入低于上下文窗口 90%，Runtime 跳过完整 Compaction。如果投影后仍达到 90%，Runtime 执行完整 Compaction。Tokenizer 不可用时，Runtime 使用上一成功 ModelAttempt 的可靠 Provider usage 直接执行完整 Compaction，不执行投影后跳过判断。
-
-Provider usage 或上下文窗口缺失时，系统不得根据字符数猜测并自动执行完整 Compaction。用户仍可以手动执行 Compaction。Context Build 确认输入已经超限时，系统必须返回明确错误，不得发送已知过长的请求。
+可靠 Provider usage 必须保存为 postflight 事实和诊断，可用于校准估算器，但不能替代本次 preflight，也不能使本次请求重新执行本地转换。estimate 缺失或可信度不足时，Plan 必须明确标记 `unknown|estimated`；系统不得把 byte 或字符数伪装成可靠 token。最终已知超过模型硬上限时，不得发送请求，并返回 `MODEL_CONTEXT_LIMIT`。
 
 ### 8.6 Reactive Compaction
 
@@ -521,7 +521,7 @@ Provider 以 Prompt 大小错误拒绝请求时，系统只有在以下条件全
 - 当前 Step 尚未尝试 Reactive Compaction。
 - 请求没有收到用户取消。
 
-Context Engine 必须重新生成四层 Context Projection，再执行一次完整 Compaction。Compaction 提交后，Runtime 为同一 Step 创建新的 ModelAttempt，并使用新 Context 重试模型请求。每个 Step 最多执行一次 Reactive Compaction。第二次大小错误、Compaction 失败或 Provider 已返回内容时，系统必须按模型流失败终结 Step。
+Runtime 必须保留被拒绝请求的 Frozen Work Context、Processed Context 和 Frozen Provider Request 不变。它从 Full Context 创建一次新的 `operation_purpose=reactive` LLM Compaction；Compaction 提交后，Full Context revision 递增，旧 Work Context 失效，Runtime 从新的 Full Context 重建 Work Context，并为同一 Step 创建新的 Frozen Sampling Round 和 `reason=reactive_compaction` ModelAttempt。每个 Step 最多执行一次 Reactive Compaction。第二次大小错误、Compaction 失败或 Provider 已返回内容时，系统必须按模型流失败终结 Step。
 
 Reactive Compaction 只重试模型请求。它不得重试任何 Call，也不得绕过 `outcome_unknown` 或 Recovery 规则。
 
@@ -545,14 +545,14 @@ Provider 返回媒体大小错误时，系统不得执行 Reactive Compaction。
 
 ### 8.8 Prompt 分段与 Provider Cache
 
-Context Builder 必须以稳定顺序构造逻辑 Prompt 段：
+Context Builder 必须从 Work Context Snapshot 以稳定顺序构造 RequestContextFrame 的逻辑 Prompt 段：
 
 1. Model Harness Profile `systemPrompt` 提供的稳定核心指令。
 2. 稳定的用户、项目和 Agent 指令。
 3. Capability Catalog。
 4. Attempt Schema Manifest 对应的完整 Skill、Tool、MCP、Function、LSP 和 Command 定义。
 5. 必需的动态运行环境内容。
-6. Compaction 与投影后的有效 Context。
+6. Work Context 中的 Compaction、消息和本地转换结果。
 7. 本轮 PendingMessage 和其他必须位于末尾的动态输入。
 
 每一段内部必须使用稳定序列化和稳定排序。动态运行环境只包含模型本轮确实需要的数据；时间戳、随机 ID、usage 和其他每次变化的诊断不得插入稳定段。Provider 格式要求把 Tool Schema 与 Message 分开时，Provider Adapter 可以映射容器，但不得改变逻辑内容或顺序语义。
@@ -579,11 +579,11 @@ Context 编辑只使从首个变化段开始的后缀失效；未变化的稳定
 
 ### 9.1 ModelAttempt 与 Tool block 实时解析
 
-`BeginStep` 提交后，Runtime 必须为 `kind=agent` 固定 Context Source View、Context revision/high water、Attempt Schema Manifest、Pending 输入、配置快照和 Routing/Fallback Plan，形成 input-only Frozen Sampling Round。Round 不包含目标 Profile、Projection、Budget、Processed Context、Tool Materialization、Cache Plan 或 Frozen Provider Request，也不建立持久化实体、状态机或当前指针。`kind=compaction` 不创建 Frozen Sampling Round，而是固定 Frozen Compaction Operation Source。
+`BeginStep` 提交后，Runtime 必须为 `kind=agent` 固定 Full Context Source View、Full Context revision/high water、Attempt Schema Manifest、Pending 输入、配置快照和 Routing/Fallback Plan，形成 input-only Frozen Sampling Round。Round 不包含目标 Profile、Work Context Snapshot、Projection、Budget、Processed Context、Tool Materialization、Cache Plan 或 Frozen Provider Request，也不建立持久化实体、状态机或当前指针。`kind=compaction` 不创建 Frozen Sampling Round，而是固定 Frozen Compaction Operation Source。
 
-Frozen Compaction Operation Source 固定 operation purpose、Context revision/high water、Context Source/Projection/Prefix digest、Preserved Segment selection、有效 `roles.compactor` 与 Routing/Fallback Plan。它是 compaction 的进程内 input-only 来源；不包含完整 Profile、Processed Context、Frozen Provider Request 或 Prepared Model Attempt，也不建立持久化实体、状态机或当前指针。
+Frozen Compaction Operation Source 固定 operation purpose、Full Context revision/high water、Full Context source digest、Work Context digest、RequestContextFrame/Prefix digest、Preserved Segment selection、有效 `roles.compactor` 与 Routing/Fallback Plan。它是 compaction 的进程内 input-only 来源；不包含完整 Profile、Processed Context、Frozen Provider Request 或 Prepared Model Attempt，也不建立持久化实体、状态机或当前指针。
 
-Runtime 为目标 Model Reference/Profile 创建 Prepared Model Attempt。它先执行 target-specific Projection、Budget 和 Context Strategy，封存 Processed Context，再按 Attempt Schema Manifest 的 canonical order 执行 Tool Materialization。Model Compiler 把 Processed Context、Tool Materialization、完整 Profile、Model Reference 和 sampling settings 组合为 Provider-neutral Request，并冻结 Frozen Provider Request。Cache Planner 只读取该 Request 对应的固定 Provider-visible Segment。Prepared Model Attempt 必须在 Processed Context、Tool Materialization、Frozen Provider Request、全部必需 digest 和 Cache Plan 都完成后进入 Ready。任何部分对象都不得派发。
+Runtime 为目标 Model Reference/Profile 创建 Prepared Model Attempt。它先取得或生成 Work Context Snapshot，执行一次 preflight token estimate；仅在超阈值时执行 Work Context Projection，并在本地转换后再次 estimate。通过阈值后，Runtime 执行 Context Strategy，封存 Processed Context，按 Attempt Schema Manifest 的 canonical order 执行 Tool Materialization，再把 Processed Context、Tool Materialization、完整 Profile、Model Reference 和 sampling settings 组合为 RequestContextFrame/Frozen Provider Request。Cache Planner 只读取该冻结请求对应的 Provider-visible Segment。Prepared Model Attempt 必须在 Work Context、Processed Context、Tool Materialization、Frozen Provider Request、全部必需 digest 和 Cache Plan 都完成后进入 Ready。任何部分对象都不得派发。
 
 Attempt Schema Manifest 创建时必须确定唯一 canonical tool order。当前 order key 是 `kind + capability_id + definition_version`。Tool Materialization 只能保序转换 `callable_schema|prompt_instruction` surface，并生成 `schema_manifest_digest` 与 `tool_order_digest`。它不得再次排序，也不得读取当前 Capability Registry。
 
@@ -599,9 +599,9 @@ Provider retry、fallback 或 Reactive Compaction retry 必须创建更高 `atte
 
 `provider_retry` 必须创建新的 ModelAttempt，并在进程内复用同一个 Prepared Model Attempt。Processed Context、Profile、Provider-neutral Request、Provider-specific settings、Frozen Provider Request、Prefix Manifest、Provider-visible fingerprint、Cache Plan 和全部 preparation digest 必须逐字不变。
 
-`kind=agent` 的 `fallback` 必须复用同一 Frozen Sampling Round 的 Context Source View、Context revision/high water、Pending 输入、Attempt Schema Manifest、配置快照和 Routing/Fallback Plan。`kind=compaction` 的 `fallback` 必须复用同一 Frozen Compaction Operation Source。两者都为目标 Model Reference/Profile 创建 sibling Prepared Model Attempt，并可以重新执行适用的 target-specific Projection、Budget、Context Strategy、Processed Context、Tool Materialization、Provider-neutral Request、Frozen Provider Request、Prefix Manifest 和 Cache Plan。Sibling 之间不得共享可变对象，也不得修改来源 Attempt；不得吸收其间发生的 Context 编辑、PendingMessage、Capability 加载或配置变化。
+`kind=agent` 的 `fallback` 必须复用同一 Frozen Sampling Round 的 Full Context Source View、Full Context revision/high water、Pending 输入、Attempt Schema Manifest、配置快照和 Routing/Fallback Plan。`kind=compaction` 的 `fallback` 必须复用同一 Frozen Compaction Operation Source。两者都为目标 Model Reference/Profile 创建 sibling Prepared Model Attempt，并可以重新执行适用的 Work Context 派生、Projection、Budget、Context Strategy、Processed Context、Tool Materialization、Provider-neutral Request、Frozen Provider Request、Prefix Manifest 和 Cache Plan。Sibling 之间不得共享可变对象，也不得修改来源 Attempt；不得吸收其间发生的 Context 编辑、PendingMessage、Capability 加载或配置变化。
 
-Authorization、临时凭据、request/trace ID、deadline、连接头和 AbortSignal 属于 per-dispatch Transport Envelope。Envelope 不属于 Frozen Provider Request，也不进入上述摘要。`provider_retry` 可以刷新凭据并重建 Envelope，但不得改变 Prepared Model Attempt。Reactive Compaction 提交新 Context 后创建新的 Context Source View、Frozen Compaction Operation Source、Processed Context 和 ModelAttempt。完整来源对象不持久化，因此进程内数据已丢失时不得自动恢复 retry/fallback。
+Authorization、临时凭据、request/trace ID、deadline、连接头和 AbortSignal 属于 per-dispatch Transport Envelope。Envelope 不属于 Frozen Provider Request，也不进入上述摘要。`provider_retry` 可以刷新凭据并重建 Envelope，但不得改变 Prepared Model Attempt、Work Context、Processed Context 或 RequestContextFrame。Reactive Compaction 提交新的 Full Context 后创建新的 Full Context Source View、Work Context Snapshot、Frozen Compaction Operation Source、Processed Context 和 ModelAttempt。完整来源对象不持久化，因此进程内数据已丢失时不得自动恢复 retry/fallback。
 
 所有流事件必须绑定 `attempt_id`。只有当前 Step 的活动 Attempt 可以推进模型流、创建 Call 或写入模型输出。旧 Attempt 的迟到事件、重复结束事件和终态后的事件只能记入诊断，不得改变业务状态。
 
@@ -821,13 +821,13 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | I2 | Task 可以有多个 Root Agent。所有 Agent 使用同一实现。Parent 关系必须同 Task 且无环 |
 | I3 | `is_subagent` 从 `parent_agent_id` 生成。`subagent_list` 只能查询生成 |
 | I4 | 跨 Agent Message 必须复制。Result 和 Artifact 可以引用 |
-| I5 | Context Builder 从最新项扫描到最近 Compaction 或第一项。ContextOverride 先于四层 Projection 和 Context Strategy 应用。编辑和投影不得改写事实或拆开 TurnGroup。Processed Context Ready 后不可变。只有用户编辑、新来源输入、target-specific sibling preparation 或 Reactive Compaction 可以产生新 Processed Context |
+| I5 | Full Context 是 AgentSession 的完整 Canonical Context，保留 `system`、`user`、`tool_list`、`tool_choice`、`tool_result`、`artifact`、`compaction` 和来源关系。Work Context 是绑定 Full Context revision 的派生可替换快照。请求前必须先计算 token estimate；只有超阈值才在 Work Context 上执行 Tool Result Budget、`snip`、`microcompact` 等本地转换，并在处理后再次估算。任何本地转换不得修改 Full Context；只有 LLM Compaction 可以追加 Full Context、递增 `context_revision` 并重建 Work Context。ContextOverride 先于 Work Context 派生，TurnGroup 不得拆分，Processed Context Ready 后不可变 |
 | I6 | 创建 `kind=agent` Frozen Sampling Round 时，`AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities` 必须相对于同一集合快照成立。Manifest 同时固定 canonical tool order；Tool Materialization 只能保序。历史 Manifest 独立于当前集合；Assignment 只在 Agent 空闲时由用户刷新，加载只影响下一次 eligible `initial|reactive_compaction` Round，不能越过 Assignment 或 Policy；`provider_retry|fallback` 使用固定 Manifest |
 | I7 | 每次 Provider 请求使用独立 ModelAttempt。`kind=agent` 的 `provider_retry|fallback` 只能在首内容前且无 Call 时使用同一 input-only Frozen Sampling Round；`kind=compaction` 使用同一 Frozen Compaction Operation Source。retry 复用同一个 Prepared Model Attempt，fallback 为目标 Profile 创建不可变 sibling preparation。Reactive Compaction 创建新的 Frozen Compaction Operation Source。Transport Envelope 可以逐次重建，但不得改变 Frozen Provider Request。Call 只在 `kind=agent` Attempt 的完整结构化 Tool block 结束后创建，并继续在线持久化和调度 |
 | I8 | Call 判定使用 Policy Engine 实际读取的 Policy。`auto_approve` 必须先持久化 `WAITING_REVIEW` Call。Store 只保存 `auto_review_passed`。Auto Review 不创建 ModelAttempt，不保存模型调用记录。只有明确批准才能进入 `QUEUED`。完成判定后不因热加载重新检查 |
 | I9 | Call 必须先持久化再派发。连续 ordinal 立即进入在线分区，不能等待后续 block。分区严格按生成顺序执行。分类失败或冲突不明时必须降级为串行屏障。Execution admission 必须原子保留 Claim 和并发槽 |
 | I10 | 每个 Call 只保存一个规范化 Result。普通 Call 失败不自动终结 Run；模型流关闭后，全部 Call 必须先 `COMPLETED`，再按 `call_ordinal` 整批 Yield。Attempt 或所属 Step 非正常终结时，已创建 Call 必须形成可见副作用账本。每个 AgentSession 最多一个非终态 Run |
-| I11 | RuntimeEvent、日志、Agent IR、Evidence、Projection Decision、Processed Context、Prepared Model Attempt、Cache Plan、Provider-visible fingerprint 和 Provider Cache 不代表业务事实。SQLite 已提交 Canonical State 是唯一业务事实源，系统不得使用 Event Sourcing。业务提交递增 `state_revision`，可见运行 metadata 变化递增 `metadata_revision`。禁用 Strategy、Cache Planner 或缓存不得改变 Canonical State、Policy、Call、Result、Recovery 或输出顺序 |
+| I11 | RuntimeEvent、日志、Agent IR、Evidence、Work Context、Projection Decision、Processed Context、Prepared Model Attempt、Cache Plan、Provider-visible fingerprint 和 Provider Cache 不代表业务事实。SQLite 已提交 Full Context 等 Canonical State 是唯一业务事实源，系统不得使用 Event Sourcing。业务提交递增 `state_revision`，可见运行 metadata 变化递增 `metadata_revision`。禁用 Strategy、Cache Planner 或缓存不得改变 Full Context、Policy、Call、Result、Recovery 或输出顺序 |
 | I12 | 执行中对象在启动时转为 `INTERRUPTED`，不得自动重试。迟到 Attempt 事件不得改变终态 |
 | I13 | 完整前端 HTTP 面必须复用 Canonical State、Runtime 和 Store 边界。Batch 与 Timeline 使用单一只读事务。HTTP Subagent mutation 使用持久化 replay。Projection Decision 只推进独立集合 revision。只读诊断不得泄露 Prompt、Secret、Pair 内容、日志正文或本地路径 |
 
@@ -841,7 +841,7 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | A4 Policy | 覆盖互斥配置界面、可编辑预设、五个 policy、四个实际范围、未知范围转 `full`、Policy 读取竞态、Run 目标 Message、Tool continuation 的 Auto Review、仅保存通过状态、approve/escalate/无效输出/失败、取消、Recovery、热加载和已判定 Call 不重检 |
 | A5 Agent | 覆盖一个 Task 多 Root、Parent/Child 查询、无环约束、三个 Subagent Tool、消息复制、Task 归档、恢复和受控清理 |
 | A6 Fork | 覆盖 `full`、`compact`、`none`、compact 的分级投影与 Preserved Segment、连续 compact 复用、普通 Fork、Override 映射和跨 Agent Message 映射 |
-| A7 Context | 覆盖 Context Source View、Preview 同纯计算路径、target-specific Projection/Budget、Processed Context 深冻结和 mutation test、Strategy Schema、fail-open-to-valid-baseline、无有效基线 fail-closed、用户编辑后缀失效、显式 Segment stability、Prefix Barrier、不运行 `Volatility Detector`、无内容类型压缩、四层 Projection、Compaction、Fork 和 Reactive 新 revision |
+| A7 Context | 覆盖 Full Context/Work Context 双流、RequestContextFrame、Full/Work revision 和 digest、有效 Work Snapshot 复用、每次请求前 token estimate、超阈值才执行本地 Tool Result Budget/`snip`/`microcompact`、处理后再次估算、本地转换不改变 Full Context、LLM Compaction 追加 Full Context 并重建 Work Context、Processed Context 深冻结和 mutation test、Strategy Schema、Preview 过期、TurnGroup、Compaction、Fork 和 Reactive 新 revision |
 | A8 Streaming | 覆盖 preparation 失败原子终结、Attempt fencing、Agent input-only Frozen Sampling Round、Compaction Frozen Compaction Operation Source、Prepared Model Attempt 完成边界、摘要语义、Manifest canonical tool order、Tool Materialization 保序、retry 同 preparation、fallback sibling isolation、Transport Envelope、Adapter/Profile 分离、Reactive 新来源、交错 Tool block、在线分区、并发上限、整批有序 Yield、失败副作用账本和单 Call 失败隔离 |
 | A9 Result | 覆盖单一规范化 Result、普通失败不终结 Run、全部 Call 终态后的整批 Yield、截断、Artifact、跨 Agent Result 引用和终态后输出丢弃 |
 | A10 Recovery | 覆盖 ModelAttempt、Worker 和 Server 中断、迟到事件、失败副作用账本、`outcome_unknown`、无自动重试和新对象重试 |

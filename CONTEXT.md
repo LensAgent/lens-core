@@ -102,7 +102,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **`subagent_list`**：Snapshot 中按 `task_id + parent_agent_id` 查询生成的直接 Child 列表。
 
-**AgentSession**：每个 Agent 唯一的 Session。它保存 PendingMessage 顺序、Context 顺序和 Context revision。当前非终态 Run 通过 Session 上的唯一性查询取得。
+**AgentSession**：每个 Agent 唯一的 Session。它保存 PendingMessage 顺序、Full Context 顺序和 Full Context revision。当前非终态 Run 通过 Session 上的唯一性查询取得。
 
 **Run**：Agent 的一次连续执行。每个 AgentSession 最多有一个非终态 Run。Run 累计本次执行已经消费的目标 Message，并保存两个 Step pending 标记。
 
@@ -140,9 +140,9 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **`subagent_create`**：创建 Child。它接受 `fork_context=full|compact|none`、完整 Model Reference `model`、`model_reasoning_effort` 和初始内容。
 
-**`fork_context=full`**：复制 Parent 当前有效 Context。Message 和 Compaction 创建副本。Result 和 Artifact 保留引用。
+**`fork_context=full`**：复制 Parent 选定的 Full Context 范围。Message 和 Compaction 创建副本。Result 和 Artifact 保留引用。不得把 Parent Work Context 的本地裁剪结果写成 Child Full Context 事实。
 
-**`fork_context=compact`**：先为 Parent 当前有效 Context 生成 Context Projection，再总结 Preserved Segment 之前的前缀。相同 Context revision、高水位、模型和配置使用 single-flight。每个 Child 保存自己的 Preserved Segment 正文副本。存在摘要时，Child 也保存自己的 Compaction 副本。
+**`fork_context=compact`**：先构造 Parent Full Context 和 Work Context。只有 preflight estimate 超过阈值时，才按顺序在 Work Context 上执行本地转换。然后总结 Preserved Segment 之前的 Full Context 前缀。相同 Full Context、Work Context、RequestContextFrame、estimator、模型和配置使用 single-flight。每个 Child 保存自己的 Preserved Segment 正文副本。存在摘要时，Child 也保存自己的 Compaction 副本。
 
 **`fork_context=none`**：不复制 Parent Context。Child 只取得系统配置和显式初始内容。`initial_prompt` 和 `initial_message` 至少有一项必须非空。
 
@@ -154,39 +154,49 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **ContextItem**：AgentSession 中的有序项。类型为 `message`、`result`、`artifact` 或 `compaction`。
 
-**有效 Context**：从最近 Compaction 到最新项的可见范围。没有 Compaction 时，范围从第一项开始。
+**完整上下文（Full Context）**：AgentSession 的 Canonical Context 流。它保留该 Session 的全部上下文事实和来源关系，不因为模型窗口而删除或覆盖历史。逻辑上至少包含 `system`、`user`、`tool_list`、`tool_choice`、`tool_result`、`artifact`、`compaction` 和必要的运行输入。它可以由多个规范化表联合物化，但任何一类 Provider-visible 事实都不得只存在于临时 Prompt 中。
 
-**Context Build**：Context Builder 从最新项向前扫描到最近 Compaction 或第一项，再按正序构造模型输入。
+**工作上下文（Work Context）**：从 Full Context 派生的、用于下一次 LLM 请求的可替换快照。它通常包含当前 `system`、最近 Compaction 之后的消息、当前 `tool_list`、`tool_choice`、`tool_result` 和本地裁剪结果。Work Context 不是 Canonical State，不拥有独立事实；它可以被丢弃并从 Full Context 重建。
 
-**Context Build Preview**：使用同一纯计算管线预览下一次 provider-neutral 输入、来源映射、Override、预算、Projection、Capability 和 Prompt 分段的只读操作。它不消费消息、创建 Attempt 或调用外部服务。
+**RequestContextFrame**：一次目标模型请求的完整 Provider-neutral 输入框架。它明确承载 `system`、`messages`、`tool_list`、`tool_choice`、`tool_result`、输出预留和必要动态输入。Frozen Provider Request 必须从固定的 RequestContextFrame 派生；Provider retry 不得重新裁剪或修改该框架。
+
+**Full Context revision**：Session 完整上下文的事实版本，使用现有 `context_revision` 表示。追加、编辑、Override、可见性、TurnGroup 重排或 LLM Compaction 提交都会递增它。`snip`、`microcompact`、Tool Result Budget 和其他本地 Work Context 转换不得递增它。
+
+**Work Context Snapshot**：一次 Work Context 派生结果。它至少绑定 Full Context revision/high water、最近 Compaction boundary、RequestContextFrame digest、目标 Profile/Schema digest、本地处理规则版本、Work digest、估算 token 信息和来源映射。活动 Runtime 可以用新 Snapshot 替换旧 Snapshot，但已冻结的 Processed Context 和 Frozen Provider Request 不得原地修改。
+
+**有效 Full Context 范围**：从最近 Compaction 到最新项的默认模型历史范围。它是 Work Context 的默认来源范围，不是 Full Context 的存储范围。没有 Compaction 时，默认范围从第一项开始。
+
+**Context Build**：Context Builder 读取 Full Context 和 RequestContextFrame，验证 TurnGroup、Override 和来源关系，并取得或派生 Work Context Snapshot。它不把 Full Context 截断为最近范围后再保存。
+
+**Context Build Preview**：使用同一纯计算管线预览 Full Context 摘要、Work Context Snapshot、RequestContextFrame、来源映射、Override、预算和 Prompt 分段的只读操作。它不消费消息、创建 Attempt、修改 Work Context 或调用外部服务。
 
 **TurnGroup**：不能被 Context Projection、Compaction 或 Fork 拆开的模型协议单元。它包含同一 Assistant response 的 text、thinking、全部 `tool_use` part 及其 Result。
 
-**ContextOverride**：用户为不能直接改写的 TurnGroup、ContextItem、Assistant Message part 或 Call 指定的模型可见替代内容或注释。Override 归属于一个 TurnGroup，并用稳定 selector 精确定位来源；Assistant Provider-neutral part 必须有稳定 `part_id`。它不修改原 Message、Result、Artifact 或 Call，并在 Context Projection 前应用。
+**ContextOverride**：用户为不能直接改写的 TurnGroup、ContextItem、Assistant Message part 或 Call 指定的模型可见替代内容或注释。Override 归属于一个 TurnGroup，并用稳定 selector 精确定位来源；Assistant Provider-neutral part 必须有稳定 `part_id`。它不修改原 Message、Result、Artifact 或 Call，但本身是 Full Context 的可见事实，并在派生 Work Context 前应用。
 
-**Context Budget Plan**：一次 Context Build 对窗口、输出预留、安全余量、Prompt 分段和各 Projection 层预算的确定性计划。它输出 `proceed|project|compact|reject` 诊断，但 Automatic Compaction 仍使用可靠 Provider usage 的 90% 触发条件。
+**Context Budget Plan**：一次请求前置处理对上下文窗口、输出预留、安全余量、RequestContextFrame 和 Work Context 的确定性计划。它包含本次请求前的 token estimate、阈值、估算可信度、本地转换结果和最终决定。决定使用 `reuse|local_project|compact|reject`。它不以历史 Provider usage 代替本次预估。
 
-**Context Projection**：Context Builder 在 ContextOverride 之后，为一次模型请求生成的本地确定性输入视图。它可以裁剪或折叠低价值内容，但不得修改 Message、Result、Artifact 或 ContextItem，也不得调用外部服务。
+**Context Projection**：Work Context 上的本地确定性转换。它可以裁剪或折叠低价值内容，但不得修改 Full Context 中的 Message、Result、Artifact、ContextItem 或其他事实，也不得调用外部服务。每次请求只有在 preflight estimate 超过阈值时才执行这些阶段。
 
-**Projection Decision**：对一个或多个来源内容作出的可检查投影决定。Decision 可以通过独立 best-effort 缓存写入持久化以稳定后续 Prompt；写入失败不得影响 ModelAttempt 或其他业务状态。多来源 Decision 必须使用全部依赖的聚合来源摘要和聚合 Override 摘要。只有来源、Override、tokenizer、阶段版本和配置摘要全部匹配时才能复用。用户可以重置。
+**Projection Decision**：对 Work Context 中一个或多个来源内容作出的可检查本地转换决定。Decision 可以通过独立 best-effort 缓存写入以复用工作快照；写入失败不得影响 ModelAttempt 或其他业务状态。多来源 Decision 必须使用全部依赖的 Full Context 来源摘要、Work Context source digest 和 Override 摘要。只有来源、工作快照、估算器、阶段版本和配置摘要全部匹配时才能复用。用户可以重置。
 
 **Tool Result Budget**：Context Projection 的第一层。它把过大的 Result 转成带来源 ID、省略标记和 Artifact 引用的模型输入片段。完整 Result 保持不变。
 
-**`snip`**：Context Projection 的第二层。它对单个过长文本 part 做局部裁剪，并保留来源和省略范围。
+**`snip`**：Work Context Projection 的局部转换。它对单个过长文本 part 做局部裁剪，并保留来源和省略范围。它只替换当前 Work Context，不修改 Full Context。
 
-**`microcompact`**：Context Projection 的第三层。它按完整 TurnGroup 压缩较旧 Tool turn，同时保留 Call、outcome、错误和 Artifact 引用。
+**`microcompact`**：Work Context Projection 的局部转换。它按完整 TurnGroup 压缩较旧 Tool turn，同时保留 Call、outcome、错误和 Artifact 引用。它只替换当前 Work Context，不修改 Full Context。
 
 **Context Collapse**：Context Projection 的第四层。它把符合条件的较旧完整片段折叠为结构化视图。该视图不持久化。
 
-**Compaction**：把较旧 Context 前缀总结为普通 `kind=compaction` ContextItem 的持久化操作。它没有独立状态机或当前指针。
+**Compaction**：使用 LLM 把 Full Context 的较旧前缀总结为普通 `kind=compaction` ContextItem 的持久化操作。它是唯一可以向 Full Context 写入摘要并产生新 Full Context revision 的上下文缩减操作；提交后必须从新的 Full Context 重建 Work Context。它没有独立的历史指针。
 
 **Preserved Segment**：完整 Compaction 后复制到新 Compaction boundary 之后的近期完整 Context 片段。它不得拆开 TurnGroup。Tokenizer 可用时使用 token 软预算。Tokenizer 不可用时使用确定性 UTF-8 byte 软预算。
 
 **`compact_before(pivot)`**：在未锁定完整 TurnGroup 起点前执行手动 Compaction，并把 pivot 到最新项作为 Preserved Segment。当前架构不提供 `compact_from`。
 
-**Automatic Compaction**：上一 Provider 请求的可靠 `input_tokens + output_tokens` 达到上下文窗口 90% 后，在下一次 `BeginStep` 前按条件执行的 Compaction。
+**Automatic Compaction**：请求前置 token estimate 在本次局部 Work Context 转换后仍超过输入阈值时，在 Provider 请求前执行的 Compaction。可靠 Provider usage 仍用于 postflight 诊断和校准，不替代本次 preflight estimate。
 
-**Reactive Compaction**：Provider 在输出任何 text、thinking 或 Tool part 前拒绝过长 Prompt 时，系统每 Step 最多执行一次的恢复性 Compaction。它为同一 Step 创建新的 ModelAttempt，但不得重试 Call。媒体过大错误不进入该流程。
+**Reactive Compaction**：Provider 在输出任何 text、thinking 或 Tool part 前拒绝过长 Work Context 时，系统每 Step 最多执行一次的恢复性 LLM Compaction。它写入 Full Context、重建 Work Context，并为同一 Step 创建新的 ModelAttempt；不得重试 Call。媒体过大错误不进入该流程。
 
 **锁定范围**：最近 Compaction 之前的 ContextItem。原 AgentSession 不能编辑或重排该范围。
 
@@ -194,9 +204,9 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Prompt Prefix Manifest**：ModelAttempt 的 metadata-only 有序段摘要。它保存来源版本、字节数、token 数、digest 和缓存资格，不保存完整 Prompt，也不阻止 Context 编辑。
 
-**Context Source View**：Context Builder 在一次 preparation 开始时读取的持久化事实视图。它绑定 Session、Context revision/high water、Compaction 边界、ContextOverride、Pending 输入和来源摘要，但不包含目标 Model Harness Profile、Projection、Budget 或 Processed Context。
+**Context Source View**：Context Builder 在一次 preparation 开始时读取的 Full Context 持久化事实视图。它绑定 Session、Full Context revision/high water、Compaction 边界、ContextOverride、Pending 输入和全部来源摘要，但不包含目标 Model Harness Profile、Work Context、Projection、Budget 或 Processed Context。
 
-**Processed Context**：Context Processing 完成后的不可变、目标模型特定的 Provider-neutral Context。它包含有序 Segment、来源映射、Projection Decision、Budget Plan、Strategy ID/version 和 `context_projection_digest`。Harness 只能通过新的来源 revision 或 sibling preparation 产生新对象，不能回写已完成对象。
+**Processed Context**：从一个固定 Work Context Snapshot 和 RequestContextFrame 完成 Processing 后得到的不可变、目标模型特定的 Provider-neutral Context。它包含有序 Segment、来源映射、Projection Decision、Budget Plan、Strategy ID/version、Work Context digest 和 `context_projection_digest`。Harness 只能通过新的 Work Context source 或 sibling preparation 产生新对象，不能回写已完成对象。
 
 **Prepared Model Attempt**：Runtime 从一个 Frozen Sampling Round 或 Frozen Compaction Operation Source 为一个目标 Model Reference/Profile 派生的不可变 preparation package。它包含 Processed Context、Tool Materialization（仅 Agent）、Frozen Provider Request、Cache Plan 和摘要。它不是 Canonical State、新 ModelAttempt 实体或独立状态机。
 
@@ -214,9 +224,9 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Provider Cache Adapter**：Provider Adapter 内读取可靠 cache usage 的兼容边界。当前架构不应用 Provider wire hints，并在使用 Cache Planner 的 Agent Attempt 中固定记录 `hints_applied=false`。Adapter 不得重写、重排、合并、截断或删除模型输入。
 
-**Frozen Sampling Round**：`kind=agent` 一次逻辑采样的进程内 Provider-neutral input-only 来源快照。它固定 Context Source View、Context revision/high water、Attempt Schema Manifest、Pending 输入、配置快照和 Routing/Fallback Plan。它不包含目标 Profile、Projection、Budget、Processed Context、Tool Materialization、Cache Plan 或 Frozen Provider Request。`provider_retry` 复用同一个 Prepared Model Attempt；`fallback` 从同一 Round 创建目标 Profile 专属 sibling Prepared Model Attempt，不得读取新 Context、PendingMessage、Capability 或配置。两者都只允许在首内容前且没有 Call 时发生。Reactive Compaction 创建新 Round。
+**Frozen Sampling Round**：`kind=agent` 一次逻辑采样的进程内 Provider-neutral input-only 来源快照。它固定 Full Context Source View、Full Context revision/high water、Attempt Schema Manifest、Pending 输入、token estimator、配置快照和 Routing/Fallback Plan。它不包含目标 Profile、Work Context Snapshot、Projection、Budget、Processed Context、Tool Materialization、Cache Plan 或 Frozen Provider Request。`provider_retry` 复用同一个 Prepared Model Attempt；`fallback` 从同一 Round 创建目标 Profile 专属 sibling Prepared Model Attempt，不得读取新 Full Context、PendingMessage、Capability 或配置。两者都只允许在首内容前且没有 Call 时发生。Reactive Compaction 创建新 Round。
 
-**Frozen Compaction Operation Source**：`kind=compaction` 的进程内 input-only 来源快照。它固定 operation purpose、源 Context revision/high water、待总结投影前缀及其 digest、Preserved Segment 选择、`roles.compactor` 的有效配置、Model Reference 和 Routing/Fallback Plan。它不包含完整 Profile、Processed Context、Cache Plan 或 Frozen Provider Request，也不包含 Agent PendingMessage、Attempt Schema Manifest 或 Capability。Compaction retry 复用同一 Prepared Model Attempt；fallback 只从同一 Source 创建目标 Profile sibling preparation，不得吸收其间的 Context、配置或 Role 变化。
+**Frozen Compaction Operation Source**：`kind=compaction` 的进程内 input-only 来源快照。它固定 operation purpose、源 Full Context revision/high water、Full Context source digest、Work Context digest、RequestContextFrame/Projection/Prefix digest、待总结前缀、Preserved Segment 选择、`roles.compactor` 的有效配置、Model Reference 和 Routing/Fallback Plan。它不包含完整 Profile、Processed Context、Cache Plan 或 Frozen Provider Request，也不包含 Agent PendingMessage、Attempt Schema Manifest 或 Capability。Compaction retry 复用同一 Prepared Model Attempt；fallback 只从同一 Source 创建目标 Profile sibling preparation，不得吸收其间的 Full Context、配置或 Role 变化。
 
 **Session Memory**：Compactor 或用户输入形成的长期信息。当前架构没有隐藏 Memory 事实层。持久 Memory 必须表现为可见 Message、Artifact 或 Capability 输入。
 
