@@ -1525,15 +1525,15 @@ export class LensStore {
     readonly inputDigest: string
     readonly projectionDigest: string
     readonly configDigest: string
-    readonly workContextRevision?: number
-    readonly workContextDigest?: string
-    readonly requestContextFrameDigest?: string
-    readonly tokenEstimate?: Readonly<Record<string, unknown>>
-    readonly contextBudgetPlan?: Readonly<Record<string, unknown>>
-    readonly providerCache?: Readonly<Record<string, unknown>>
-    readonly preparation?: AttemptPreparation
+    readonly workContextRevision: number
+    readonly workContextDigest: string
+    readonly requestContextFrameDigest: string
+    readonly tokenEstimate: Readonly<Record<string, unknown>>
+    readonly contextBudgetPlan: Readonly<Record<string, unknown>>
+    readonly providerCache: Readonly<Record<string, unknown>>
+    readonly preparation: AttemptPreparation
     readonly sourceAttemptId?: string
-    readonly promptPrefixManifest?: readonly Readonly<Record<string, unknown>>[]
+    readonly promptPrefixManifest: readonly Readonly<Record<string, unknown>>[]
   }): Promise<Row> {
     return this.#write(() => {
       const step = this.#requireStep(input.stepId)
@@ -1599,28 +1599,16 @@ export class LensStore {
         ? numberField(session, 'context_ordinal_high_water')
         : numberField(sourceAttempt, 'context_high_water')
       const workContextRevision = sourceAttempt === undefined
-        ? input.workContextRevision ?? contextRevision
+        ? input.workContextRevision
         : numberField(sourceAttempt, 'work_context_revision')
       const workContextDigest = sourceAttempt === undefined
-        ? input.workContextDigest ?? input.projectionDigest
+        ? input.workContextDigest
         : stringField(sourceAttempt, 'work_context_digest')
       const requestContextFrameDigest = sourceAttempt === undefined
-        ? input.requestContextFrameDigest ?? digestJson({
-            version: 'request-context-frame-v1',
-            context_revision: contextRevision,
-            context_high_water: contextHighWater,
-            work_context_digest: workContextDigest
-          })
+        ? input.requestContextFrameDigest
         : stringField(sourceAttempt, 'request_context_frame_digest')
       const tokenEstimate = sourceAttempt === undefined
-        ? input.tokenEstimate ?? {
-            value: null,
-            confidence: 'unknown',
-            estimator_id: 'store-contract',
-            estimator_version: '1',
-            input_digest: input.inputDigest,
-            input_threshold_tokens: null
-          }
+        ? input.tokenEstimate
         : parseJsonValue(stringField(sourceAttempt, 'token_estimate_json')) as Readonly<Record<string, unknown>>
       const inputDigest = copiesFrozenRequest && sourceAttempt !== undefined
         ? stringField(sourceAttempt, 'input_digest')
@@ -1630,28 +1618,16 @@ export class LensStore {
         : input.projectionDigest
       const contextBudgetPlanJson = copiesFrozenRequest && sourceAttempt !== undefined
         ? stringField(sourceAttempt, 'context_budget_plan_json')
-        : canonicalJson(input.contextBudgetPlan ?? {
-            budget_verified: false,
-            decision: 'proceed',
-            config_digest: input.configDigest
-          })
+        : canonicalJson(input.contextBudgetPlan)
       const promptPrefixManifestJson = copiesFrozenRequest && sourceAttempt !== undefined
         ? stringField(sourceAttempt, 'prompt_prefix_manifest_json')
-        : canonicalJson(input.promptPrefixManifest ?? [])
+        : canonicalJson(input.promptPrefixManifest)
       const providerCacheJson = copiesFrozenRequest && sourceAttempt !== undefined
         ? nullableField(sourceAttempt, 'provider_cache_json')
-        : canonicalJson(input.providerCache ?? { status: 'unsupported' })
+        : canonicalJson(input.providerCache)
       const preparation = copiesFrozenRequest && sourceAttempt !== undefined
         ? preparationFromRow(sourceAttempt)
-          : resolveAttemptPreparation(input.preparation, {
-              modelReference: input.model,
-              inputDigest,
-              projectionDigest,
-              ...(input.reason === 'fallback' && sourceAttempt !== undefined
-                ? { sourceDigest: stringField(sourceAttempt, 'source_digest') }
-                : {}),
-              toolOrderDigest: digestJson(manifest.map((row) => stringField(row, 'capability_id')))
-            })
+        : input.preparation
       if (input.reason === 'fallback' && sourceAttempt !== undefined
         && preparation.sourceDigest !== stringField(sourceAttempt, 'source_digest')) {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'Fallback must preserve the frozen source digest.', 409)
@@ -3961,17 +3937,17 @@ export class LensStore {
     readonly inputDigest: string
     readonly projectionDigest: string
     readonly configDigest: string
-    readonly workContextRevision?: number
-    readonly workContextDigest?: string
-    readonly requestContextFrameDigest?: string
-    readonly tokenEstimate?: Readonly<Record<string, unknown>>
-    readonly contextBudgetPlan?: Readonly<Record<string, unknown>>
+    readonly workContextRevision: number
+    readonly workContextDigest: string
+    readonly requestContextFrameDigest: string
+    readonly tokenEstimate: Readonly<Record<string, unknown>>
+    readonly contextBudgetPlan: Readonly<Record<string, unknown>>
     readonly purpose?: 'manual' | 'automatic' | 'reactive' | 'fork'
     readonly runId?: string
     readonly stepId?: string
-    readonly promptPrefixManifest?: readonly Readonly<Record<string, unknown>>[]
-    readonly providerCache?: Readonly<Record<string, unknown>>
-    readonly preparation?: AttemptPreparation
+    readonly promptPrefixManifest: readonly Readonly<Record<string, unknown>>[]
+    readonly providerCache: Readonly<Record<string, unknown>>
+    readonly preparation: AttemptPreparation
   }): Promise<Row> {
     return this.#write(() => {
       const session = this.#requireSessionByAgent(input.agentId)
@@ -4010,27 +3986,11 @@ export class LensStore {
       }
       const attemptId = createId('attempt')
       const timestamp = now()
-      const preparation = resolveAttemptPreparation(input.preparation, {
-        modelReference: input.model,
-        inputDigest: input.inputDigest,
-        projectionDigest: input.projectionDigest
-      })
-      const workContextRevision = input.workContextRevision ?? input.contextRevision
-      const workContextDigest = input.workContextDigest ?? input.projectionDigest
-      const requestContextFrameDigest = input.requestContextFrameDigest ?? digestJson({
-        version: 'request-context-frame-v1',
-        context_revision: input.contextRevision,
-        context_high_water: input.contextHighWater,
-        work_context_digest: workContextDigest
-      })
-      const tokenEstimate = input.tokenEstimate ?? {
-        value: null,
-        confidence: 'unknown',
-        estimator_id: 'store-contract',
-        estimator_version: '1',
-        input_digest: input.inputDigest,
-        input_threshold_tokens: null
-      }
+      const preparation = input.preparation
+      const workContextRevision = input.workContextRevision
+      const workContextDigest = input.workContextDigest
+      const requestContextFrameDigest = input.requestContextFrameDigest
+      const tokenEstimate = input.tokenEstimate
       this.database.prepare(`
         INSERT INTO model_attempts(
           attempt_id, attempt_kind, session_id, operation_id, operation_purpose,
@@ -4066,14 +4026,10 @@ export class LensStore {
         preparation.providerRequestDigest,
         preparation.preparationDigest,
         input.projectionDigest,
-        canonicalJson(input.contextBudgetPlan ?? {
-          budget_verified: false,
-          decision: 'proceed',
-          config_digest: input.configDigest
-        }),
+        canonicalJson(input.contextBudgetPlan),
         canonicalJson(preparation.metadata),
-        canonicalJson(input.promptPrefixManifest ?? []),
-        canonicalJson(input.providerCache ?? { status: 'unsupported' }),
+        canonicalJson(input.promptPrefixManifest),
+        canonicalJson(input.providerCache),
         timestamp
       )
       return {
@@ -4097,7 +4053,7 @@ export class LensStore {
     readonly tokenEstimate?: Readonly<Record<string, unknown>>
     readonly promptPrefixManifest?: readonly Readonly<Record<string, unknown>>[]
     readonly providerCache?: Readonly<Record<string, unknown>>
-    readonly preparation?: AttemptPreparation
+    readonly preparation: AttemptPreparation
   }): Promise<Row> {
     return this.#write(() => {
       const source = this.#requireAttempt(input.sourceAttemptId)
@@ -4189,12 +4145,7 @@ export class LensStore {
       const timestamp = now()
       const preparation = input.reason === 'provider_retry'
         ? preparationFromRow(source)
-        : resolveAttemptPreparation(input.preparation, {
-            modelReference: requestModel,
-            inputDigest: requestInputDigest,
-            projectionDigest: requestProjectionDigest,
-            sourceDigest: stringField(source, 'source_digest')
-          })
+        : input.preparation
       if (input.reason === 'fallback'
         && preparation.sourceDigest !== stringField(source, 'source_digest')) {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'Fallback must preserve the frozen source digest.', 409)
@@ -7395,36 +7346,6 @@ function preparationFromRow(row: Row): AttemptPreparation {
     ...(nullableField(row, 'tool_order_digest') === null
       ? {}
       : { toolOrderDigest: stringField(row, 'tool_order_digest') })
-  }
-}
-
-function resolveAttemptPreparation(
-  value: AttemptPreparation | undefined,
-  input: {
-    readonly modelReference: string
-    readonly inputDigest: string
-    readonly projectionDigest: string
-    readonly sourceDigest?: string
-    readonly toolOrderDigest?: string
-  }
-): AttemptPreparation {
-  if (value !== undefined) return value
-  const profile = { id: 'store-contract-test', version: 1, model_reference: input.modelReference }
-  const sourceDigest = input.sourceDigest ?? digestJson({
-    input_digest: input.inputDigest,
-    context_projection_digest: input.projectionDigest
-  })
-  const profileDigest = digestJson(profile)
-  const providerRequestDigest = input.inputDigest
-  return {
-    sourceDigest,
-    profileId: profile.id,
-    profileVersion: profile.version,
-    profileDigest,
-    providerRequestDigest,
-    preparationDigest: digestJson({ sourceDigest, profileDigest, providerRequestDigest }),
-    metadata: { source: 'explicit-store-contract-input', model_reference: input.modelReference },
-    ...(input.toolOrderDigest === undefined ? {} : { toolOrderDigest: input.toolOrderDigest })
   }
 }
 

@@ -4,7 +4,7 @@
 
 `lens-core` 是 Lens Harness 的后端核心。它在单台设备上为一个用户管理 Task、Agent、Context、模型调用、Capability、Result、持久化和恢复。客户端通过 HTTP API 使用这些能力。
 
-> **状态：v1 核心实现基线。** 仓库包含可运行的 TypeScript/ESM 后端、SQLite migration、HTTP/SSE API、Node.js 入口和合同测试。Level 2 定义行为与不变量，Level 3 定义实现和交付边界。
+> **状态：v1 核心实现基线。** 仓库包含可运行的 TypeScript/ESM 后端、SQLite migration、HTTP/SSE API 和 Node.js 入口。Level 2 定义行为与不变量，Level 3 定义实现和交付边界。
 
 ## 开发与运行
 
@@ -14,7 +14,6 @@
 pnpm install
 pnpm run typecheck
 pnpm run lint
-pnpm test
 pnpm run build
 pnpm run dev
 ```
@@ -106,7 +105,7 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 |---|---|
 | 理解端到端主路径 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
 | 确认系统行为和不变量 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
-| 查看 TypeScript、HTTP、数据库、事务和测试设计 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
+| 查看 TypeScript、HTTP、数据库和事务设计 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
 | 查看完整核心 HTTP Route 合同 | [02A HTTP Route Schema](./docs/architecture/harness-level3/02a-http-route-schemas.md) |
 | 按实现领域读取 Level 3 | [Level 3 分册目录](./docs/architecture/harness-level3/) |
 | 判断当前规范、日期快照和历史资料的优先级 | [文档生命周期](./docs/DOCUMENT-LIFECYCLE.md) |

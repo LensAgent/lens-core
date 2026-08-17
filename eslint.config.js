@@ -3,7 +3,7 @@ import { defineConfig } from 'eslint/config'
 import tseslint from 'typescript-eslint'
 
 export default defineConfig(
-  { ignores: ['dist/**', 'coverage/**', 'data/**'] },
+  { ignores: ['dist/**', 'data/**'] },
   eslint.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
   {

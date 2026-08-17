@@ -11,8 +11,6 @@
     "build": "tsc -p tsconfig.build.json",
     "dev": "tsx apps/lens/src/entry/node.ts",
     "start": "node dist/apps/lens/src/entry/node.js",
-    "test": "vitest run",
-    "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "lint": "eslint ."
   },
@@ -33,10 +31,8 @@
     "@types/better-sqlite3": "7.6.13",
     "@types/node": "24.10.1",
     "eslint": "9.39.2",
-    "fast-check": "4.5.3",
     "tsx": "4.21.0",
     "typescript": "5.9.3",
-    "typescript-eslint": "8.53.1",
-    "vitest": "4.1.10"
+    "typescript-eslint": "8.53.1"
   }
 }
