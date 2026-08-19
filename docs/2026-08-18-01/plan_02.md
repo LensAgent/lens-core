@@ -12,7 +12,7 @@
 
 > **Kernel 调度 Operation，而不是直接调 Tool、Provider 或 Worker。**
 
-现有 ModelAttempt、Call、Compaction、MCP invocation、LSP request、A2A task 等都可以映射为 Operation，但 v1 不要求删除原表。
+现有 ModelAttempt、Call、Compaction、MCP invocation 和 LSP request 都可以映射为 Operation，但 v1 不要求删除原表。A2A、Memory 等 v2 Operation kind 必须复用本合同，不在 v1 实现。
 
 ---
 
@@ -28,8 +28,6 @@ type OperationKind =
   | 'subagent'
   | 'mcp'
   | 'lsp'
-  | 'remote_agent'
-  | 'memory'
   | 'verification'
   | 'system'
 
@@ -142,7 +140,6 @@ interface Suspension {
 用于：
 
 - MCP Tasks
-- A2A remote Task
 - 长时间构建
 - 外部审批
 - 远程 job
@@ -263,4 +260,4 @@ PLAN 01 的 DispatchIntent 在此阶段正式由 Operation Dispatcher 消费。
 6. OUTCOME_UNKNOWN 禁止隐式重试未知副作用。
 7. Adapter 只返回事件/receipt，不直接修改 Canonical State。
 8. Transactional Outbox 实际驱动外部 dispatch。
-9. 后续 MCP/LSP/A2A 不需要再建立独立执行状态机。
+9. 后续 MCP/LSP 以及 v2 的 A2A、Memory 等 Adapter 不需要再建立独立执行状态机。

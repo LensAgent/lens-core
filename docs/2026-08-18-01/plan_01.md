@@ -1,4 +1,4 @@
-# Lens Harness v1 · PLAN 01 — Kernel 合同、Provider-visible Compiler 与冻结模型调用
+# Lens Harness v1 · PLAN 01 — Kernel 合同、Provider-visible Compiler、Advanced Context Compiler 与冻结模型调用
 
 日期：2026-08-18
 基线：`c0f0d08beac887d0fa61c5328e6c07413a020576`
@@ -14,7 +14,7 @@
 新的版本原则：
 
 1. **v1 尽可能完成下一代 Harness 的核心内部架构。**
-2. **v2 不允许重新定义 Canonical State、Agent、Operation、Effect、Prompt IR、Capability、Memory 或 Adapter 的核心语义。**
+2. **v2 不允许重新定义 Canonical State、Agent、Operation、Effect、Prompt IR、Capability 或 Adapter 的核心语义。**
 3. v2 只能在 v1 已冻结的 Port、IR、Manifest、状态机和迁移规则上增加实现、协议、优化和分布式能力。
 4. 当前 Task / Agent / Session / Run / Step / ModelAttempt / Call / Context / Result / Artifact 不推倒重写；新抽象通过兼容层、引用关系和增量 migration 接入。
 5. 所有未来扩展通过版本化合同实现，不允许依靠隐藏状态、特殊分支或第二套 Runtime。
@@ -28,7 +28,7 @@ Kernel Transition Engine
       ↓
 Semantic Agent IR
       ↓
-Context / Memory Projection
+Context Projection / versioned extensions
       ↓
 Provider-visible Prompt IR
       ↓
@@ -41,7 +41,7 @@ Model Gateway Port
 Provider Adapter
 ```
 
-执行侧将在 PLAN 02/03 扩展为 Operation / Effect / Agent Process，但本阶段先冻结模型侧编译链和 Kernel ABI。
+执行侧将在 PLAN 02/03 扩展为 Operation / Effect / Agent Process，但本阶段先冻结模型侧编译链、Advanced Context Compiler 和 Kernel ABI。Memory projection 是 v2 的可选扩展，不是 v1 Canonical State 或 v1 Prompt source。
 
 ---
 
@@ -150,10 +150,11 @@ interface ProviderVisibleFrame {
 4. `capability_instructions`
 5. `tool_schemas`
 6. `runtime_environment`
-7. `memory_projection`
-8. `effective_context`
-9. `pending_input`
-10. 后续 Profile 明确添加的 Provider-neutral segment
+7. `effective_context`
+8. `pending_input`
+9. 后续 Profile 明确添加的 Provider-neutral segment
+
+`memory_projection` 只保留为 v2 的 versioned extension point，v1 不生成或持久化 Memory source。
 
 Model Compiler 与 Cache Planner 不得再分别拼装相似内容。
 
@@ -266,7 +267,6 @@ Profile / System / Capability / Tool 固定开销
 - Tool descriptions
 - Tool JSON Schema
 - Runtime environment
-- Memory injection
 - Effective Context
 - Pending Input
 - 可稳定建模的 Provider-neutral framing overhead
@@ -291,6 +291,21 @@ Compactor 自身超限时必须明确失败，或走 deterministic chunk/merge�
 - model/profile dimension
 
 v1 不在线修改 Universal TEL 权重。权重变化必须提升 estimator version。
+
+### 4.6 Advanced Context Compiler（v1）
+
+Advanced Context Compiler 在 v1 直接消费 Full Context、Work Context、Context Policy、Model Harness Profile 和 Agent IR，并输出唯一的 Provider-visible Prompt IR。它不建立第二套 Canonical State。
+
+v1 固定：
+
+- relevance-aware retention 的确定性策略接口
+- source-aware compaction 和 decision/unresolved-work preservation
+- artifact reference 与 verification state 的保留接口
+- tool-result 的结构化投影接口
+- compiler version、source digest、projection decision 和输出 digest
+- model/profile-specific tokenizer、learned policy、cross-session Memory、代码感知切片和多模态检索留给 v2
+
+任何 strategy 只能改变投影，不能修改 Full Context、Message、Result、Artifact 或其他持久化事实。
 
 ---
 

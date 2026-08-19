@@ -1,4 +1,4 @@
-# Lens Harness v1 · PLAN 06 — Sandbox、WASI、Workspace、Security、Remote Execution 与 Speculative Runtime
+# Lens Harness v1 · PLAN 06 — Workspace、Staged Workspace、Remote Execution 与 Speculative Runtime
 
 日期：2026-08-18
 阶段：06 / 08
@@ -6,84 +6,11 @@
 
 ## 0. 目标
 
-v1 直接定义最终安全执行和投机执行边界。即使部分平台实现先标 experimental，合同也必须在 v1 冻结，使 v2 不再重写执行权限模型。
+在不宣称强 Sandbox 的前提下，冻结 v1 的 Workspace、staged execution、RemoteExecutionPort 和受限 Speculation 合同。Sandbox Grant、Native/WASI backend、Network Policy、Secret Broker 和安全审计实现属于 PLAN 08。
 
 ---
 
-## 1. Sandbox Grant Model
-
-EffectContract lower 成 Sandbox Grants：
-
-```ts
-interface SandboxGrant {
-  filesystem: ...
-  network: ...
-  process: ...
-  environment: ...
-  clock: ...
-  random: ...
-  device: ...
-}
-```
-
-默认无 ambient authority。
-
----
-
-## 2. Native Sandbox Backend
-
-Windows：
-
-- Job Object
-- restricted token / AppContainer 可选
-- process tree kill
-- filesystem grant
-- network policy
-- resource limits
-
-Linux：
-
-- namespaces
-- cgroups v2
-- seccomp
-- mount namespace
-- user namespace
-- network namespace / egress policy
-
-macOS：
-
-- sandbox-exec 替代方案评估
-- seatbelt/profile 或受控 helper
-- process/resource limit
-
-平台能力不足必须明确降级，不得假装 full sandbox。
-
----
-
-## 3. WASI Backend
-
-引入 WASI component runtime：
-
-- no ambient FS
-- explicit preopened dirs
-- explicit network
-- env grants
-- async stream/future
-- capability-oriented execution
-
-适用于：
-
-- plugins
-- skill scripts
-- converters
-- analyzers
-- deterministic utilities
-
-不要求 bash/git/python 全部 WASM 化。
-
----
-
-## 4. Workspace Abstraction
+## 1. Workspace Abstraction
 
 Workspace 不再等同 `process.cwd()`。
 
@@ -98,11 +25,11 @@ Workspace 不再等同 `process.cwd()`。
 - staged overlay
 - artifact root
 
-Operation 只通过 Workspace reference 获取路径。
+Operation 只通过 Workspace reference 获取路径。Workspace reference 不授予额外文件、网络或进程权限；v1 Worker 仍是普通 OS 子进程。
 
 ---
 
-## 5. Staged Workspace
+## 2. Staged Workspace
 
 支持 speculative/staged execution：
 
@@ -118,47 +45,13 @@ verification
 commit / discard
 ```
 
-所有 stageable Effect 都可复用。
+Stageable Effect 使用 PLAN 03 的 `EffectContract.commitMode`、ResourceClaim 和 Verification Operation。它不依赖 v1 Sandbox Grant，也不能被描述为安全隔离。
 
 ---
 
-## 6. Network Policy
+## 3. Remote Execution
 
-EffectContract 声明：
-
-- hostname
-- port
-- protocol
-- read/write semantics
-- credential class
-
-支持 allowlist/denylist。
-
-Secrets 不直接进入 Prompt IR。
-
----
-
-## 7. Secret Broker
-
-建立 Secret Port：
-
-- env reference
-- credential reference
-- plugin secret scope
-- provider secret
-- external account token
-
-Kernel 只保存 reference。
-
-Adapter 在 dispatch 最后一刻解析。
-
-日志、digest、Snapshot 不出现值。
-
----
-
-## 8. Remote Execution
-
-v1 定义 RemoteExecutionPort：
+v1 定义 `RemoteExecutionPort`：
 
 - submit frozen operation
 - stream progress
@@ -167,13 +60,13 @@ v1 定义 RemoteExecutionPort：
 - fetch artifacts
 - report effect receipt
 
-remote worker 必须验证 runtime contract digest。
+Remote worker 必须验证 runtime contract digest，并明确声明其平台、运行时、Effect scope、Recovery 和隔离能力。RemoteExecutionPort 本身不承诺 Sandbox；真正的 Sandbox backend 和安全审计属于 PLAN 08。
 
 本地仍是默认 backend。
 
 ---
 
-## 9. Speculative Execution
+## 4. Speculative Execution
 
 v1 直接实现受限 Speculation。
 
@@ -189,11 +82,11 @@ interface SpeculationProposal {
 }
 ```
 
-Kernel 根据 EffectContract 决定 admissible。
+Kernel 根据 EffectContract、幂等性、可逆性和 commit mode 决定 admissible。
 
 ---
 
-## 10. Speculation Admission
+## 5. Speculation Admission
 
 允许：
 
@@ -212,9 +105,11 @@ Kernel 根据 EffectContract 决定 admissible。
 - unknown effect
 - credential mutation
 
+未知 Effect、未知副作用或无法确认 Recovery 的 Operation 必须 fail-closed。
+
 ---
 
-## 11. Commit Barrier
+## 6. Commit Barrier
 
 Speculative Operation 结果先进入 staged receipt。
 
@@ -224,48 +119,27 @@ Speculative Operation 结果先进入 staged receipt。
 - commit
 - expose as canonical evidence
 
-否则 discard。
+否则 discard。未采用的结果不得进入 Context、Artifact 或未来 v2 Memory。
 
 ---
 
-## 12. Speculative Model Calls
+## 7. Speculative Model Calls
 
-也允许模型调用投机：
+允许模型调用投机：
 
 - fallback prewarm
 - likely next-step small model
 - alternative reasoning branch
 
-但成本 policy 独立控制。
-
-未采用输出不得进入 Context/Memory。
+成本 Policy 独立控制。Provider retry/fallback 仍必须遵守 Frozen Model Invocation，且不能把未采用输出写入 Canonical Context。
 
 ---
 
-## 13. Security Audit Trail
+## 8. Definition of Done
 
-记录：
-
-- grant
-- effect
-- policy decision
-- user approval
-- sandbox backend
-- external endpoint
-- secret reference class
-- outcome
-- unknown outcome
-- commit/discard
-
----
-
-## 14. Definition of Done
-
-1. Sandbox Grant 与 EffectContract 打通。
-2. Workspace 有稳定 abstraction。
-3. Native sandbox / WASI 至少有一种可用安全 backend。
-4. Secret value 不进入 Kernel。
-5. RemoteExecutionPort 冻结。
-6. Speculation 使用 proposal + admission + staged commit。
-7. 不可逆 external write 默认禁止 speculation。
-8. v2 扩展 sandbox backend 不需要改变 Operation/Effect 合同。
+1. Workspace 有稳定 reference 和 revision 语义。
+2. staged execution 使用统一 EffectContract、ResourceClaim 和 commit barrier。
+3. RemoteExecutionPort 冻结，并明确不提供 Sandbox 承诺。
+4. Speculation 使用 proposal + admission + staged commit。
+5. 不可逆 external write 默认禁止 speculation。
+6. v1 不把普通 OS Worker 描述为 Sandbox；Sandbox Grant、Native/WASI、Network、Secret 和 Security Audit 留给 PLAN 08。

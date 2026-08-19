@@ -1,4 +1,4 @@
-# Lens Harness v1 · PLAN 04 — Capability Runtime、Skills、Plugin、MCP、LSP、A2A、ACP 与统一扩展系统
+# Lens Harness v1 · PLAN 04 — Capability Runtime、Skills、MCP、LSP、AG-UI 与统一扩展系统
 
 日期：2026-08-18
 阶段：04 / 08
@@ -6,7 +6,7 @@
 
 ## 0. 目标
 
-v1 直接建立最终扩展边界，避免 v2 再把 Capability / Plugin / Protocol 重新组织一次。
+v1 直接建立核心 Capability、Skill、MCP、LSP 和 UI Adapter 边界。Plugin、A2A、ACP 属于 v2，必须在 v1 Port、Operation、Effect 和 Policy 合同之上接入。
 
 核心原则：
 
@@ -38,6 +38,8 @@ v1 直接建立最终扩展边界，避免 v2 再把 Capability / Plugin / Proto
 - compatibility range
 
 历史 Attempt 固定 Definition snapshot。
+
+`sandbox requirement`、`trust level` 和 `source package` 在 v1 只作为兼容声明或诊断元数据；具体 Sandbox Grant、信任加载和外部 Package Runtime 属于 v2。
 
 ---
 
@@ -83,56 +85,9 @@ Skill 中引用工具只能通过 Capability Registry。
 
 ---
 
-## 4. Plugin Runtime v1
+## 4. Core Context Extension
 
-v1 不再延期 Plugin Runtime。
-
-建立：
-
-```text
-Plugin Package
-  ├─ manifest
-  ├─ skills
-  ├─ mcp config
-  ├─ capability adapters
-  ├─ optional LSP
-  ├─ assets
-  └─ Lens extension metadata
-```
-
-Plugin 不得：
-
-- 直接注册 HTTP Route 绕过 Access/Policy
-- 直接 migration 任意表
-- 直接写 Store
-- 绕过 Operation Runtime
-- 注入任意 Context Hook 而无版本合同
-
----
-
-## 5. Plugin Trust / Lifecycle
-
-支持：
-
-- install
-- inspect
-- enable
-- disable
-- upgrade
-- downgrade
-- uninstall
-- compatibility check
-- signature/provenance metadata
-- permission preview
-- migration preview
-
-插件升级不得改写历史 Attempt Definition snapshot。
-
----
-
-## 6. Context Extension
-
-允许插件提供 Context Source / Projector，但必须走版本化 Strategy/Port：
+核心 Capability 可以提供 Context Source / Projector，但必须走版本化 Strategy/Port：
 
 - deterministic
 - source mapped
@@ -140,35 +95,29 @@ Plugin 不得：
 - no network/model call in pure projection
 - external retrieval 必须先成为 Operation，再生成 committed receipt
 
-禁止任意 `Context Build Hook` 修改 Prompt。
+禁止外部运行时代码或未注册的 `Context Build Hook` 修改 Prompt。Plugin Context Extension 属于 v2。
 
 ---
 
-## 7. MCP
+## 5. MCP
 
-v1 扩展到完整现代 MCP 核心能力，至少设计兼容：
+v1 保持当前 MCP `2026-07-28` Stateless Streamable HTTP Client 合同：
 
-- initialize/session
 - Streamable HTTP
-- stdio
-- tools
-- resources
-- prompts
-- elicitation / MRTR
-- tasks
-- OAuth / auth extension
+- `tools/list`
+- `tools/call`
 - pagination / ttl / cache scope
+- elicitation / MRTR
 - cancellation
-- progress
-- logging
+- normalized Result / Artifact
 
-MCP Task 映射为 Detached Operation，不映射成 Lens Task。
+MCP 的 Task、stdio、prompts、OAuth 和未来协议版本不属于本 v1 MCP 实现，后续通过 v2 Adapter 扩展。
 
 MCP Resource 映射成只读 external source/capability，不直接写 Context。
 
 ---
 
-## 8. LSP
+## 6. LSP
 
 完整 LSP Adapter：
 
@@ -189,55 +138,11 @@ MCP Resource 映射成只读 external source/capability，不直接写 Context�
 
 所有写动作需要 EffectContract。
 
-LSP process 由 Operation/Sandbox 管理。
+LSP process 由 Operation/Execution Adapter 管理。Sandbox backend 属于 v2，v1 不得对 LSP 宣称强隔离。
 
 ---
 
-## 9. A2A
-
-v1 建立 A2A Adapter：
-
-- AgentCard discovery
-- auth metadata
-- Message
-- Task
-- Artifact
-- streaming
-- polling
-- push notification
-- cancel
-- extensions
-
-远程 A2A Agent 不成为内部 Subagent 实现。
-
-映射：
-
-```text
-A2A Agent → Remote Agent Descriptor
-A2A Task  → Detached Operation
-A2A Artifact → Artifact reference
-```
-
----
-
-## 10. ACP
-
-建立 Agent Client Protocol Adapter，用于 IDE / editor client：
-
-- session
-- user prompt
-- permission request
-- filesystem/editor context
-- terminal capability
-- cancellation
-- progress
-- tool call visualization
-
-ACP 是 Client/Transport Adapter，不成为 Kernel primitive。
-
----
-
-## 11. AG-UI / UI Event Compatibility
+## 7. AG-UI / UI Event Compatibility
 
 如需支持 AG-UI 或类似 UI protocol，统一从 Snapshot / RuntimeEvent / Operation progress 派生。
 
@@ -245,9 +150,9 @@ ACP 是 Client/Transport Adapter，不成为 Kernel primitive。
 
 ---
 
-## 12. Protocol Capability Negotiation
+## 8. Protocol Capability Negotiation
 
-所有 Adapter 提供 versioned capability negotiation：
+v1 的 MCP、LSP 和 AG-UI Adapter 提供 versioned capability negotiation：
 
 - protocol version
 - supported methods
@@ -263,12 +168,10 @@ Kernel 根据 Manifest fail-closed。
 
 ---
 
-## 13. Definition of Done
+## 9. Definition of Done
 
-1. Skill/Plugin/MCP/LSP/A2A/ACP 都进入统一 Capability/Adapter/Operation 边界。
-2. Plugin Runtime 在 v1 定型。
-3. v2 增加协议时不需要重新设计 Plugin/Capability 内核。
-4. MCP Task 与 Lens Task 不混淆。
-5. 远程 Agent 与内部 Subagent 不混淆。
-6. Context extension 有确定性和来源合同。
-7. Plugin 不能绕过 Store、Policy、Effect、Operation。
+1. Skill/MCP/LSP/AG-UI 都进入统一 Capability/Adapter/Operation 边界。
+2. MCP v1 范围与当前 Stateless Streamable HTTP 合同一致。
+3. Context extension 有确定性和来源合同。
+4. v2 的 Plugin/A2A/ACP 不需要改变 v1 Kernel 状态机。
+5. v2 的外部协议不能绕过 Store、Policy、Effect、Operation。
