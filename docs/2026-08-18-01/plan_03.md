@@ -1,4 +1,4 @@
-# Lens Harness v1 · PLAN 03 — Effect Contract V2、资源模型、Agent Process 与 Execution IR
+# Lens Harness v1 · PLAN 03 — Effect Contract V2、资源模型、Agent Process、Execution IR 与 Agent Compiler
 
 日期：2026-08-18
 阶段：03 / 08
@@ -40,6 +40,8 @@ interface EffectContract {
   readonly speculation: SpeculationContract
 }
 ```
+
+`requiredGrants` 在 v1 只作为 EffectContract 的声明性字段；Sandbox Grant、Native/WASI backend、Network Policy 和 Secret Broker 属于 v2。v1 不得把该字段解释成已经提供强隔离能力。
 
 ---
 
@@ -269,6 +271,25 @@ v1 支持三种来源：
 
 ---
 
+## 11.5 Agent Compiler（v1）
+
+Agent Compiler 消费 Semantic Agent IR，并生成带来源映射的 Execution IR。它是 Kernel 内的确定性编译阶段，不是第二套 Agent Runtime，也不直接执行 Operation。
+
+v1 支持：
+
+- dependency inference
+- parallelization
+- dead node elimination
+- verification insertion
+- resource-aware planning
+- static safety analysis
+
+编译结果必须保存 compiler version、输入 IR digest、输出 digest 和 diagnostics。编译器不得创建新的 Canonical State、绕过 Policy、授予 scheduler 权限或隐式增加用户要求。
+
+plan_08 中原有的 Agent Compiler 内容已提前到本节；plan_08 只保留后续优化策略。
+
+---
+
 ## 12. Budget 与 Quota
 
 Agent Process 支持：
@@ -309,4 +330,4 @@ Executive Runtime 的 Progress Guard 从纯 diagnostics 升级为可配置 guard
 6. Subagent supervision / join 是正式合同。
 7. Execution IR 独立于 Semantic Agent IR。
 8. 模型不能绕过 Kernel 直接执行 Execution IR。
-9. Operation、Effect、Agent Process 三层已经足以承载后续 Sandbox 和 Speculation。
+9. Operation、Effect、Agent Process 和 Agent Compiler 已足以承载 v1 Speculation；v2 Sandbox 只能作为外围 Grant/Backend 接入。

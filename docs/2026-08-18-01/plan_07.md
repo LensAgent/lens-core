@@ -1,4 +1,4 @@
-# Lens Harness v1 · PLAN 07 — Observability、Evals、UI、Testing、Compatibility 与 v1 Contract Freeze
+# Lens Harness v1 · PLAN 07 — Observability、UI 与 v1 Contract Freeze
 
 日期：2026-08-18
 阶段：07 / 08
@@ -6,7 +6,7 @@
 
 ## 0. 目标
 
-把前六阶段形成的下一代 Harness 作为真正 v1 发布基线冻结，并建立用户控制面、测试、可观测和演进门禁。
+把前六阶段形成的 v1 Kernel、Operation、Effect、Agent Process、Prompt Compiler、Capability、Workspace 和 Speculation 合同冻结，并建立用户控制面、运行时观测和 Snapshot/SSE 交互边界。正式 Testing、Eval、Replay、Compatibility、Security、Migration 和 Release Gate 全部移入 PLAN 08。
 
 ---
 
@@ -23,11 +23,11 @@ Operation
 ModelAttempt
 Call
 Adapter
-Sandbox
 Verification
+Speculation
 ```
 
-每个 span 使用 stable IDs。
+每个 span 使用 stable IDs。Observability 只能消费 Canonical State 和 Runtime metadata，不能成为业务事实来源。
 
 ---
 
@@ -45,7 +45,6 @@ Verification
 - context budget
 - recovery
 - effect classes
-- sandbox
 - speculation
 
 OTel 不是 Canonical State。
@@ -65,52 +64,20 @@ OTel 不是 Canonical State。
 - cache prefix reuse
 - token estimate error
 - compaction frequency
-- memory retrieval hit
 - zero-gain streak
 - child agent utilization
 - resource conflict
-- sandbox startup
 - speculation hit rate
 - speculation wasted cost
-- crash recovery count
+- crash/recovery diagnostic count
+
+指标实现和准确性验证属于 v2 Testing/Quality system；v1 只冻结名称、来源和脱敏边界。
 
 ---
 
-## 4. Eval Harness
+## 4. lens-facet 控制面
 
-建立离线 Eval：
-
-- tool selection
-- context retention
-- compaction faithfulness
-- memory retrieval
-- verification completeness
-- loop avoidance
-- subagent decomposition
-- cache stability
-- speculative prediction accuracy
-- safety/effect admission
-
-Eval case 可版本化。
-
----
-
-## 5. Replay / Simulation
-
-基于 Canonical snapshots + Transition Journal 提供 diagnostic replay：
-
-- 不重放真实副作用
-- Adapter 使用 recorded/fake receipt
-- 验证 deterministic transition
-- 对比新旧 compiler/profile
-
-用于回归和迁移验证。
-
----
-
-## 6. lens-facet 控制面
-
-必须覆盖：
+v1 必须覆盖：
 
 - Task / Agent / Subagent
 - Run / Step / Operation
@@ -118,10 +85,8 @@ Eval case 可版本化。
 - Context
 - Prompt preview
 - Token expected/safe
-- Memory
-- Capability / Skill / Plugin
+- Capability / Skill
 - Policy / Effect
-- Sandbox grant
 - User input / permission
 - Call / Result / Artifact
 - Verification
@@ -130,11 +95,13 @@ Eval case 可版本化。
 - Config / Pair
 - Logs / diagnostics
 
+Memory、Plugin 和 Sandbox grant 控制面属于 PLAN 08。
+
 ---
 
-## 7. User Control
+## 5. User Control
 
-任何高风险操作都有用户可见入口：
+任何 v1 高风险操作都有用户可见入口：
 
 - approve/reject
 - cancel
@@ -144,13 +111,13 @@ Eval case 可版本化。
 - inspect effect
 - inspect resource claim
 - inspect frozen input digest
-- delete memory
-- disable plugin
 - revoke client
+
+Memory delete、Plugin disable 和 Sandbox grant 管理属于 PLAN 08。
 
 ---
 
-## 8. Snapshot / SSE
+## 6. Snapshot / SSE
 
 SSE 继续只通知。
 
@@ -169,126 +136,7 @@ connect
 
 ---
 
-## 9. Test Layers
-
-正式恢复：
-
-1. Unit
-2. Contract
-3. Property
-4. Integration
-5. Process
-6. Recovery
-7. Compatibility
-8. Security
-9. Performance
-10. Eval
-
----
-
-## 10. Priority Tests
-
-### Kernel
-
-- transition determinism
-- CAS
-- outbox
-- recovery
-- journal consistency
-
-### Prompt/Model
-
-- Prompt IR ordering
-- digest stability
-- full request budget
-- fallback target-specific compilation
-- provider retry frozen identity
-- tool ordinal normalization
-
-### Operation
-
-- suspension/resume
-- detached
-- outcome unknown
-- idempotency
-- cancellation
-- crash
-
-### Effect
-
-- resource conflict
-- path normalization
-- unknown effect fail-closed
-- stage/commit
-
-### Agent
-
-- mailbox
-- supervision
-- join
-- budget
-- loop guard
-
-### Memory
-
-- source
-- retrieval
-- delete
-- stale index
-
-### Plugin/Protocol
-
-- compatibility
-- MCP
-- LSP
-- A2A
-- ACP
-
-### Sandbox
-
-- grant enforcement
-- network
-- process tree
-- secret isolation
-
-### Speculation
-
-- unsafe denial
-- stage discard
-- digest match commit
-
----
-
-## 11. Platform Matrix
-
-Node 24：
-
-- Linux x64
-- Windows x64
-- macOS x64
-- macOS arm64
-
-Bun 若继续声明支持，必须纳入 runtime compatibility。
-
-Sandbox backend 分平台声明，不得以基础 Node build 代替安全验证。
-
----
-
-## 12. Migration Policy
-
-v1 进入 RC 前冻结 migration rules：
-
-- additive first
-- explicit schema version
-- backup
-- migration transaction
-- recovery after migration crash
-- downgrade policy
-- plugin data migration isolation
-
----
-
-## 13. Contract Freeze
+## 7. Contract Freeze
 
 冻结 v1：
 
@@ -301,13 +149,15 @@ v1 进入 RC 前冻结 migration rules：
 - Agent Process semantics
 - Semantic Agent IR
 - Execution IR
+- Agent Compiler
 - Prompt IR
+- Advanced Context Compiler
 - Frozen Model Invocation
-- Memory
+- Artifact / Verification contracts
 - CapabilityDefinition
 - AdapterManifest
-- Plugin manifest
-- Sandbox Grant
+- Workspace / staged execution
+- Speculation proposal and commit barrier
 - Transition Journal
 - Worker/RemoteExecution protocol
 - HTTP API v1
@@ -315,36 +165,14 @@ v1 进入 RC 前冻结 migration rules：
 - runtime events
 - provider-visible fingerprint
 
-v2 只能版本化扩展，不得破坏性替换。
+v2 只能版本化扩展，不得破坏性替换上述合同。
 
 ---
 
-## 14. Release Gate
+## 8. Definition of Done
 
-v1 RC 必须：
-
-- typecheck
-- lint
-- build
-- secret scan
-- unit/contract/property
-- integration
-- recovery
-- platform compatibility
-- security
-- migration rehearsal
-- archive/restore
-- crash rehearsal
-- key rotation
-- dependency audit
-- release evidence
-
----
-
-## 15. Definition of Done
-
-1. 用户可通过 UI 操作所有核心状态。
-2. v1 核心合同冻结。
-3. 下一代 Harness 的 Kernel/Operation/Effect/Agent/Memory/Plugin/Sandbox/Speculation 基础均已经在 v1。
-4. v2 不需要大规模重构。
-5. CI、测试、Recovery、安全和发布证据与实际声明一致。
+1. 用户可通过 UI 观察和操作 v1 核心状态。
+2. v1 Kernel、Operation、Effect、Agent、Prompt、Capability、Workspace 和 Speculation 合同冻结。
+3. OTel、Snapshot、SSE、诊断和控制面不成为 Canonical State 来源。
+4. Memory、Knowledge、Plugin、A2A、ACP、Sandbox 和正式 Testing 不再是 v1 隐含依赖。
+5. PLAN 08 可以通过 v1 Port、IR、Operation、Effect 和 Adapter 合同增量接入延期能力。

@@ -1,4 +1,4 @@
-# Lens Harness v1 · PLAN 05 — Memory、Knowledge、Artifact、Verification 与 Context Intelligence
+# Lens Harness v1 · PLAN 05 — Artifact、Verification 与 Context Intelligence
 
 日期：2026-08-18
 阶段：05 / 08
@@ -6,146 +6,11 @@
 
 ## 0. 目标
 
-把长期 Memory 和知识管理直接纳入 v1，而不是作为 v2 的大改项。Memory 必须是独立、用户可控、有来源的对象，不允许变成隐藏 Conversation Cache。
+把 Artifact、Evidence、Verification 和 Context Intelligence 纳入 v1，并保持它们可追溯、可审计、可由用户控制。Memory 与 Knowledge Object 不属于 v1，完整定义移入 [PLAN 08](./plan_08.md)。
 
 ---
 
-## 1. Memory Canonical Model
-
-建议：
-
-```ts
-interface MemoryRecord {
-  memoryId: string
-  scope: MemoryScope
-  kind: MemoryKind
-  body: unknown
-  sourceRefs: readonly SourceRef[]
-  confidence: number | null
-  createdAt: string
-  updatedAt: string
-  expiresAt: string | null
-  revision: number
-  digest: string
-}
-```
-
-Scope：
-
-- user
-- workspace
-- project
-- task
-- agent
-- plugin
-- provider-specific
-
-Kind：
-
-- preference
-- fact
-- decision
-- procedure
-- relationship
-- environment
-- project_state
-- semantic_note
-
----
-
-## 2. Memory Write Policy
-
-模型不得隐式把任意 Context 写入 Memory。
-
-Memory write 必须：
-
-- 通过 Capability / Operation
-- 经过 Policy
-- 带来源
-- 支持用户确认策略
-- 有 dedupe/conflict handling
-- 有 revision
-
----
-
-## 3. Memory Retrieval
-
-Memory retrieval 是派生过程：
-
-```text
-Canonical Memory
-      ↓
-Query / Retrieval Strategy
-      ↓
-Memory Projection
-      ↓
-Prompt IR Segment
-```
-
-每次注入保存：
-
-- memory IDs
-- revisions
-- digests
-- retrieval strategy
-- relevance score
-- projection digest
-
----
-
-## 4. 删除与撤回
-
-用户必须可以：
-
-- list
-- inspect
-- edit
-- delete
-- disable
-- expire
-- clear scope
-
-删除后不能继续通过隐藏 embedding cache 注入。
-
-Index 必须支持 tombstone / rebuild。
-
----
-
-## 5. Semantic Index
-
-v1 可加入向量/全文混合索引，但索引只是派生数据。
-
-支持：
-
-- FTS
-- embedding
-- metadata filter
-- recency
-- source scope
-- hybrid rank
-
-Embedding Provider 通过 Port/Adapter。
-
----
-
-## 6. Knowledge Objects
-
-区分 Memory 与 Knowledge Resource。
-
-Knowledge 可来源：
-
-- workspace files
-- docs
-- external resource
-- MCP resources
-- user library
-- indexed artifacts
-
-Knowledge 注入始终带 source citation。
-
----
-
-## 7. Artifact Model 扩展
+## 1. Artifact Model
 
 Artifact 增加：
 
@@ -160,13 +25,13 @@ Artifact 增加：
 - user visibility
 - staged/committed status
 
-Artifact 不只是文件路径。
+Artifact 不只是文件路径。Result 可以保留 Artifact reference，但 Artifact 的内容、版本和生命周期必须由 Canonical State 与 Content Store 合同管理。
 
 ---
 
-## 8. Evidence / Verification
+## 2. Evidence / Verification
 
-Executive Runtime 升级：
+Executive Runtime v1 继续维护：
 
 - User Intent Ledger
 - Verification Contract
@@ -174,30 +39,25 @@ Executive Runtime 升级：
 - Working Checkpoint
 - Completion Gate
 
-v1 允许 Completion Gate 真正阻止自动完成，但必须由显式 Verification Contract 驱动。
-
-不能从隐藏 Memory 自动添加用户要求。
+Verification Contract 只能来自显式 `executive.verification` 配置。Completion Gate 只能检查已经声明的 Contract；当前 v1 继续记录 `not_configured|pending_explicit_verification` 诊断，不从普通 Message、模型输出或隐藏 Memory 增加用户要求，也不宣称阻断完成。
 
 ---
 
-## 9. Verification Operation
+## 3. Verification Operation
 
-支持：
+Verification 作为 Operation，有 EffectContract 和 Evidence Receipt。v1 支持：
 
-- tests
-- lint
-- build
 - file existence
 - structured predicates
 - external check
 - human approval
 - child-agent review
 
-Verification 作为 Operation，有 EffectContract 和 Evidence Receipt。
+Test、lint、build、Recovery rehearsal 和其他正式质量验证属于 v2 Testing/Quality system，不作为 v1 Verification Operation 的默认实现。
 
 ---
 
-## 10. Context Intelligence
+## 4. Context Intelligence
 
 在现有 Projection 上增加：
 
@@ -209,11 +69,11 @@ Verification 作为 Operation，有 EffectContract 和 Evidence Receipt。
 - verification state preservation
 - tool-result structured summarization
 
-不得直接覆盖 raw source。
+不得直接覆盖 raw source。所有投影必须提供 source IDs、source version、source digest、projection decision 和输出 digest，并交给 PLAN 01 的 Advanced Context Compiler 生成 Prompt IR。
 
 ---
 
-## 11. Semantic Compression
+## 5. Semantic Compression
 
 定义 `CompressionPort`：
 
@@ -238,9 +98,11 @@ interface CompressionPort {
 - preserved references
 - confidence/diagnostics
 
+Compactor request 仍必须遵守 PLAN 01 的完整 Provider-visible budget 和 Frozen Model Invocation。
+
 ---
 
-## 12. Multi-level Compression
+## 6. Multi-level Compression
 
 支持：
 
@@ -252,17 +114,16 @@ raw
 → full LLM compaction
 ```
 
-选择由 Context Policy 决定。
+选择由 Context Policy 决定。所有层都只能产生派生 Projection 或 Compression Receipt，不能改写 Canonical Context。
 
 ---
 
-## 13. Definition of Done
+## 7. Definition of Done
 
-1. Memory 是独立 Canonical object。
-2. Memory write 必须经过 Capability/Policy。
-3. Memory injection 完全可追溯。
-4. 用户能查看、修改、删除 Memory。
-5. Knowledge / Artifact / Memory 三者语义分离。
-6. Completion Gate 可以基于显式 Verification Contract 阻止完成。
-7. Semantic compression 有 Port、版本和来源。
-8. Context Intelligence 不改写原始事实。
+1. Artifact 有 immutable digest、版本、来源、producer Operation 和 staged/committed 状态。
+2. Verification Contract 有明确来源，Evidence Receipt 可追溯。
+3. Verification Operation 不绕过 Policy、Operation 或 Store。
+4. Completion Gate 不从隐藏 Memory 或模型输出推断要求。
+5. Context Intelligence 不改写原始事实。
+6. Semantic compression 有 Port、版本和来源。
+7. Memory、Knowledge、Embedding Index 和用户 Memory 控制面全部留给 PLAN 08。
