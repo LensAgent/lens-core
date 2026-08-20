@@ -80,7 +80,7 @@ export const universalTelTokenizer: TokenizerPort = Object.freeze({
   estimateTokens,
   countTokens: (text: string, mode: TokenizerMode = 'safe') => {
     const estimate = estimateTokens(text)
-    return estimate === null ? null : estimate[mode]
+    return estimate[mode]
   },
   slice: (text: string, maxTokens: number, mode: TokenizerMode = 'safe') =>
     sliceByRuns(text, maxTokens, mode, false),

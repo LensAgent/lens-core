@@ -53,6 +53,24 @@ function migrate(database: SqliteDatabase, migrationPath: string): void {
     5,
     readFileSync(resolve(dirname(migrationPath), '005-mcp-mrtr.sql'), 'utf8')
   )
+  applySqlMigrationAtomically(
+    database,
+    'core',
+    6,
+    readFileSync(resolve(dirname(migrationPath), '006-ptc-parent-call.sql'), 'utf8')
+  )
+  applySqlMigrationAtomically(
+    database,
+    'core',
+    7,
+    readFileSync(resolve(dirname(migrationPath), '007-lifecycle-state-outcome.sql'), 'utf8')
+  )
+  applySqlMigrationAtomically(
+    database,
+    'core',
+    8,
+    readFileSync(resolve(dirname(migrationPath), '008-canonical-lifecycle-authority.sql'), 'utf8')
+  )
 }
 
 export function applySqlMigrationAtomically(

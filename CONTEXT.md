@@ -74,7 +74,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **热加载**：Config Runtime 在完整文件通过 Schema 校验后原子替换当前配置。新 Policy 只影响尚未完成判定的 Call。
 
-**重启加载**：监听地址、TLS 文件、数据库位置、Artifact 目录和 migration 只能在重启时应用。
+**重启加载**：监听地址、TLS 文件、数据库位置、Artifact 目录、`mcpServers`、`lspServers` 和 migration 只能在重启时应用。
 
 **v1 扩展边界**：v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 migration 或 `Context Build Hook`。v1 只加载仓库内注册的核心 Adapter 和 Capability。插件属于 v2+ 候选能力，不能作为当前配置或运行时合同。
 
@@ -89,6 +89,10 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 **Loaded Capabilities**：Assigned Capabilities 中已经为当前 AgentSession 按需加载的子集。加载不改变 Assignment，也不绕过 Policy。
 
 **Attempt Schema Manifest**：一次 ModelAttempt 真正发送给 Provider 的有序 Capability Definition 输入清单。每项声明 `callable_schema`、`prompt_instruction` 或两种 model surface；Callable surface 提供 Schema，Skill 等 instruction surface 提供完整指令正文。它必须在该 Attempt 创建时来自当时的 Loaded Capabilities 快照，创建后不随当前 Loaded 或 Assigned 集合变化。
+
+**Workspace Skill**：从 workspace 内按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级发现的 `SKILL.md` instruction surface。Discovery 只读取有界 metadata 前缀；完整正文只在合法 `capability_search.load` 时读取。正文 digest 变化会刷新对应 Agent 的 Definition，并只影响下一次 eligible ModelAttempt。Skill 路径和加载时重新解析的真实路径都必须留在 workspace 内。
+
+**LSP Server Definition**：`lspServers.<server_id>` 中由用户配置的 command、args、workspace、initialization options 和 frame/buffer limits。该配置为 restart-only。模型只能选择 `server_id`、受允许的方法和参数，不能提供 executable、args 或 cwd；initialize、shutdown、exit 和 cancellation 由 Adapter 管理。Pool 关闭已初始化 session 时先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。
 
 ## Task 与 Agent
 
@@ -242,13 +246,19 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Policy**：每个 Capability 保存的单值。可选值为 `read_only`、`workspace_write`、`external`、`ask` 或 `auto_approve`。
 
-**Auto Review**：`auto_approve` Policy 使用的模型判定。Store 只持久化 Call 和 `auto_review_passed`。Policy Runtime 在进程内调用配置的模型。它不创建 ModelAttempt，不保存 Prompt、响应、usage、Cache、Profile、retry 或 fallback 记录。只有结构化 `approve` 使 `auto_review_passed=true` 并让 Call 进入 `QUEUED`。其他结果使 `auto_review_passed=false` 并让 Call 进入 `WAITING_USER`。
+**Auto Review**：`auto_approve` Policy 使用的模型判定。Store 只持久化 Call 和 `auto_review_passed`。Policy Runtime 在进程内调用配置的模型。它不创建 ModelAttempt，不保存 Prompt、响应、usage、Cache、Profile、retry 或 fallback 记录。只有结构化 `approve` 使 `auto_review_passed=true` 并让 Call 进入 `QUEUED`。其他结果使 `auto_review_passed=false` 并让 Call 进入 `state=WAITING`、`wait_reason=user_input`；旧 Call `state=WAITING_USER` 只作为兼容写列。
 
 **CurrentGoalView**：Policy Runtime 从当前 Step 固定的 Run 目标 Message 快照构造的本地确定性视图。Tool continuation Step 继承该 Run 已消费的目标 Message。该视图使用 byte 预算。它只存在于当前进程，不写入 Store。
 
 **Effect scope**：调用的实际影响范围。顺序为 `read_only < workspace_write < external < full`。无法可靠判断时使用 `full`。
 
 **Call**：一次持久化的 Capability 调用。Call 必须先提交，再派发 Adapter。
+
+**Programmatic Tool Calling（PTC）**：一个 ModelAttempt 内的 bounded、tool-heavy 编排路径。PTC 不拥有独立 Policy、Scheduler、Result 或 Recovery；root `programmatic_tool_run` 和 nested Capability Call 都复用普通 Call、Effect、Concurrency、Partition、Adapter 和 Result 合同。
+
+**Provider-hosted PTC**：由目标 Provider 在一次 Provider 请求内执行 program、由 Lens 提供受控 Tool bridge 的 PTC 形态。Lens 不实现本地 JavaScript、Sandbox、Worker fallback 或 hosted-program continuation。Lens 的 `programmatic_tool_run` 概念输入是 `program` 和 Frozen `capabilityIds`，可以由 Adapter lower 为 Provider-native `programmatic_tool_calling`；当前 OpenAI wire input 是 `code`/`fingerprint`，wire output 是 `result`/`status`。Adapter 验证 `fingerprint` 存在后丢弃它，把 `code` 归一化为 `program` 并注入 Frozen `capabilityIds`；`fingerprint` 不进入 Lens Call 参数、Canonical State 或后续 Provider 请求。
+
+**PTC nested Call**：由 hosted program 发出的 Capability Call。它必须属于同一 Attempt，`parent_call_id` 必须指向 root `programmatic_tool_run` Call，并重新执行目标 Schema、Policy、Effect 和 Concurrency。交互式 Policy 返回 `POLICY_REQUIRES_DIRECT_CALL`，不把 hosted program 置于长期等待。nested Result 保留在 Store 和 program 内，不独立进入 Model Context。
 
 **LLM-owned Call**：从 Provider 的完整结构化 Tool block 创建的 `source=llm` Call。普通模型文本不能创建 Call。
 
@@ -272,20 +282,22 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Tool ordinal**：Provider Adapter 按 LLM 返回的 Tool choice 逻辑顺序分配的稳定序号。`tool_start`、`tool_delta` 和 `tool_end` 必须携带同一个 ordinal。
 
-**Yield**：模型流关闭且本 Step 的全部 Call 都进入 `COMPLETED` 后，Store 在一个事务中按 `call_ordinal` 把整批 Result 加入 Context，并把 Call 设为 `YIELDED`。普通失败 Result 与成功 Result 使用同一屏障。单个 Call 失败不得自动终结 Run。
+**Yield**：模型流关闭且本 Step 的全部 Call 都进入终态后，Store 在一个事务中按 `call_ordinal` 把根 Call 的整批 Result 加入 Context，并设置 Call 的 `yielded_at`。普通失败 Result 与成功 Result 使用同一屏障。单个 Call 失败不得自动终结 Run；PTC nested Result 不独立 Yield。
 
 ## 状态
 
 | 对象 | 状态 |
 |---|---|
-| Run | `READY`、`RUNNING`、`WAITING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
-| Step | `MODEL_STREAMING`、`WAITING_CALLS`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
-| ModelAttempt | `PREPARED`、`STREAMING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
-| Call | `WAITING_REVIEW`、`WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED`、`YIELDED` |
+| Run state | `READY`、`RUNNING`、`WAITING`、`TERMINAL` |
+| Step state | `RUNNING`、`WAITING`、`TERMINAL` |
+| ModelAttempt state | `PREPARED`、`RUNNING`、`TERMINAL` |
+| Call state | `WAITING`、`QUEUED`、`RUNNING`、`TERMINAL` |
 
 **Call outcome**：与 Call state 分离的执行结果。值为 `success`、`failed`、`cancelled` 或 `interrupted`。
 
 **`outcome_unknown`**：Call 已派发，但 Harness 无法确认副作用结果。系统不得自动重试该 Call。
+
+Migration 007 把旧 Run/Step/ModelAttempt `status` 和 Call `state` 投影为 canonical 生命周期字段。Migration 008 起，Store 只以 Run/Step/ModelAttempt `state/outcome` 和 Call `lifecycle_state/wait_reason/outcome/yielded_at` 决策和写入；canonical-to-legacy trigger 只维护兼容 shadow。legacy-only mutation 不得反向改变 canonical 状态。旧 Call CHECK 仍在，因此 canonical Call 进入终态时必须在同一 SQL statement 中同时写入兼容 `state='COMPLETED'` 和非空 `outcome`，随后 trigger 再投影 `COMPLETED|YIELDED`。
 
 ## Result、事件与恢复
 
@@ -313,7 +325,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Canonical State**：SQLite 已提交的业务状态。它是唯一业务事实源。RuntimeEvent、SSE、日志、Projection Decision、Cache Plan、Provider-visible fingerprint 和 Provider cache usage 都不能驱动业务状态。Lens 不使用 Event Sourcing 重建 Canonical State。
 
-**Recovery**：Server 启动时终结中断对象的过程。`PREPARED` 或 `STREAMING` ModelAttempt 进入 `INTERRUPTED`；执行中的 Call 形成 `COMPLETED + outcome=interrupted` Result。中断的 Agent Step 及其所属 Run 进入 `INTERRUPTED`，其尚未执行的 Call 形成取消 Result。没有中断 Step 的 `READY` Run 保持不变。中断的 Automatic Compaction 使关联 Run 进入 `FAILED + COMPACTION_FAILED`。系统不恢复 Agent 工作流，也不自动重试。
+**Recovery**：Server 启动时终结中断对象的过程。`state=PREPARED` 或 `state=RUNNING` ModelAttempt 进入 `state=TERMINAL`、`outcome=interrupted`；执行中的 Call 形成 `state=TERMINAL`、`outcome=interrupted` Result。中断的 Agent Step 及其所属 Run 进入 `state=TERMINAL`、`outcome=interrupted`，其尚未执行的 Call 形成取消 Result。没有中断 Step 的 `READY` Run 保持不变。中断的 Automatic Compaction 使关联 Run 进入 `state=TERMINAL`、`outcome=failed`、`error_code=COMPACTION_FAILED`。系统不恢复 Agent 工作流，也不自动重试。
 
 ## 核心关系
 

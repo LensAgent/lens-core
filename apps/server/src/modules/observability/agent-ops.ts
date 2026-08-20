@@ -36,10 +36,10 @@ export class AgentOpsRecorder {
   }
 }
 
-const SECRET_KEY = /(^|[_-])(authorization|cookie|secret|password|token|api[_-]?key|credential)([_-]|$)/i
+const SENSITIVE_KEY = /(^|[_-])(authorization|cookie|secret|password|token|api[_-]?key|credential|prompt|program|arguments?|result|content|body|path|cwd|environment|env|message|response|request)([_-]|$)/i
 
 function redact(value: unknown, key = '', seen = new WeakSet<object>()): unknown {
-  if (SECRET_KEY.test(key)) return '[REDACTED]'
+  if (SENSITIVE_KEY.test(key)) return '[REDACTED]'
   if (Array.isArray(value)) return value.map((item) => redact(item, '', seen))
   if (typeof value !== 'object' || value === null) return value
   if (seen.has(value)) return '[REDACTED:CYCLE]'

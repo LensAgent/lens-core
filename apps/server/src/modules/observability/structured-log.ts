@@ -20,11 +20,18 @@ export interface LogFields {
   readonly attemptOrdinal?: number
   readonly attemptReason?: 'initial' | 'provider_retry' | 'fallback' | 'reactive_compaction'
   readonly callId?: string
+  readonly parentCallId?: string
+  readonly providerCallId?: string
+  readonly callOrdinal?: number
   readonly capabilityId?: string
   readonly adapterId?: string
   readonly modelReference?: `${string}/${string}`
   readonly state?: string
   readonly outcome?: string
+  readonly waitReason?: string
+  readonly outcomeUnknown?: boolean
+  readonly yielded?: boolean
+  readonly autoReviewPassed?: boolean
   readonly durationMs?: number
   readonly errorCode?: string
   readonly stateRevision?: string
@@ -145,7 +152,9 @@ const LOG_INPUT_KEYS = [
   'level', 'class', 'event', 'component', 'method', 'route', 'httpStatus',
   'correlationId', 'clientId', 'taskId', 'agentId', 'runId', 'stepId',
   'attemptId', 'attemptKind', 'attemptOrdinal', 'attemptReason', 'callId',
-  'capabilityId', 'adapterId', 'modelReference', 'state', 'outcome',
+  'parentCallId', 'providerCallId', 'callOrdinal', 'capabilityId', 'adapterId',
+  'modelReference', 'state', 'outcome', 'waitReason', 'outcomeUnknown',
+  'yielded', 'autoReviewPassed',
   'durationMs', 'errorCode', 'stateRevision', 'configDigest', 'contextRevision',
   'contextHighWater', 'contextWindowTokens', 'outputReserveTokens',
   'safetyMarginTokens', 'contextBudgetDecision', 'capabilityCatalogDigest',

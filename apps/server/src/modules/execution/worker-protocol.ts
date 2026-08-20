@@ -1,5 +1,6 @@
 export const WORKER_PROTOCOL_VERSION = '1.0.0'
 export const WORKER_PROTOCOL_MAX_FRAME_BYTES = 64 * 1024 * 1024
+export const WORKER_PROTOCOL_MAX_ARTIFACTS = 128
 
 export interface WorkerProtocolRequest {
   readonly protocolVersion: typeof WORKER_PROTOCOL_VERSION
@@ -8,6 +9,7 @@ export interface WorkerProtocolRequest {
   readonly args: readonly string[]
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
+  readonly artifactPaths: readonly string[]
   readonly stdoutLimitBytes: number
   readonly stderrLimitBytes: number
   readonly outputLimitBytes: number
@@ -76,12 +78,21 @@ export function parseWorkerResponse(value: unknown, callId: string): WorkerProto
     || (value.signal !== null && typeof value.signal !== 'string')
     || typeof value.stdout !== 'string' || typeof value.stderr !== 'string'
     || typeof value.durationMs !== 'number' || value.durationMs < 0
-    || !Array.isArray(value.artifacts)
+    || !Array.isArray(value.artifacts) || value.artifacts.length > WORKER_PROTOCOL_MAX_ARTIFACTS
+    || !value.artifacts.every(isArtifact)
     || typeof value.stdoutTruncated !== 'boolean' || typeof value.stderrTruncated !== 'boolean'
     || typeof value.totalTruncated !== 'boolean') {
     throw new TypeError('The Worker response does not match the protocol.')
   }
   return value as unknown as WorkerProtocolResponse
+}
+
+function isArtifact(value: unknown): value is WorkerProtocolArtifact {
+  if (!isRecord(value)) return false
+  return typeof value.name === 'string' && value.name.length > 0
+    && typeof value.mediaType === 'string' && value.mediaType.length > 0
+    && Number.isSafeInteger(value.byteLength) && Number(value.byteLength) >= 0
+    && typeof value.path === 'string' && value.path.length > 0
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

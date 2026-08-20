@@ -5,13 +5,13 @@ import type {
   LensError
 } from '../../../../../packages/contracts/src/index.js'
 import { isLensError, lensError } from '../../../../../packages/contracts/src/index.js'
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createId, digestBytes, digestJson } from '../../shared/codec.js'
 import { Mutex } from '../../shared/mutex.js'
 import type { CapabilityRegistry } from '../capability/registry.js'
 import { userQuestionFromArguments } from '../capability/core.js'
-import { analyzeCapabilityEffect } from '../capability/effects.js'
+import { analyzeCapabilityEffect, isAllowedLspMethod, isLspWriteMethod } from '../capability/effects.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
 import { analysesConflict, failClosedConcurrency, fileClaim } from '../scheduler/concurrency.js'
 import type { LensStore } from '../store/store.js'
@@ -292,12 +292,17 @@ export class DirectCallRuntime {
           artifacts
         })
       } catch (error) {
-        await Promise.all(artifacts.map((artifact) => rm(artifact.filePath, { force: true })))
+        await Promise.all(artifacts.map(async (artifact) => {
+          await rm(artifact.filePath, { force: true })
+          await this.artifactCoordinator.unregister(artifact.filePath)
+        }))
         throw error
+      } finally {
+        await Promise.all(artifacts.map((artifact) => this.artifactCoordinator.unregister(artifact.filePath)))
       }
     } catch (error) {
       const detail = this.store.callDetail(lease.callId) as unknown as CallDetailLike
-      if (detail.summary.state === 'EXECUTING') {
+      if (detail.summary.state === 'RUNNING') {
         const failure = normalizeError(error)
         await this.store.completeCall({
           callId: lease.callId,
@@ -307,7 +312,7 @@ export class DirectCallRuntime {
           structured: { error_code: failure.code },
           truncated: false,
           errorCode: failure.code,
-          outcomeUnknown: lease.controller.signal.aborted
+          outcomeUnknown: lease.controller.signal.aborted || failure.code === 'WORKER_TIMEOUT'
         })
       }
     } finally {
@@ -318,7 +323,7 @@ export class DirectCallRuntime {
         if (yielded.yielded && yielded.agentId !== null) this.#onAgentReady?.(yielded.agentId)
       }
       if (!this.#stopping) {
-        const queued = this.store.callsPage(undefined, 'QUEUED').items as unknown as readonly CallSummaryLike[]
+        const queued = this.store.callsPage({ state: 'QUEUED' }).items as unknown as readonly CallSummaryLike[]
         for (const call of queued) void this.kick(call.call_id)
         for (const agentId of this.store.readyAgentIds()) this.#onAgentReady?.(agentId)
       }
@@ -369,6 +374,22 @@ export function analyzeCapabilityConcurrency(
       reason: 'workspace file search'
     }
   }
+  if (analyzerId === 'core.skill') {
+    return {
+      safe: true,
+      claims: [{ key: 'workspace:filesystem', access: 'read' }],
+      reason: 'workspace Skill instruction read'
+    }
+  }
+  if (analyzerId === 'core.lsp') {
+    const method = typeof args.method === 'string' ? args.method : ''
+    if (!isAllowedLspMethod(method)) return failClosedConcurrency('unknown LSP method')
+    return {
+      safe: !isLspWriteMethod(method),
+      claims: [{ key: 'workspace:filesystem', access: isLspWriteMethod(method) ? 'exclusive' : 'read' }],
+      reason: isLspWriteMethod(method) ? 'LSP workspace mutation' : 'LSP workspace query'
+    }
+  }
   if (analyzerId === 'core.subagent-wait') {
     return {
       safe: true,
@@ -416,23 +437,44 @@ async function persistArtifacts(
       const filePath = resolve(root, `${artifactId.replace(':', '_')}-${safeName}`)
       const temporary = `${filePath}.${process.pid}.tmp`
       await coordinator.register(filePath)
+      await coordinator.register(temporary)
+      let retained = false
       try {
         await writeFile(temporary, candidate.bytes, { flag: 'wx' })
         await rename(temporary, filePath)
+        const information = await lstat(filePath)
+        if (!information.isFile() || information.isSymbolicLink()) {
+          throw lensError('RESULT_NORMALIZATION_FAILED', 'The Artifact file is not a regular file.', 422)
+        }
+        const persistedBytes = await readFile(filePath)
+        const persistedDigest = digestBytes(persistedBytes)
+        if (persistedBytes.byteLength !== candidate.bytes.byteLength
+          || persistedDigest !== digestBytes(candidate.bytes)) {
+          throw lensError('RESULT_NORMALIZATION_FAILED', 'The Artifact changed during persistence.', 422)
+        }
         persisted.push({
           artifactId,
           filePath,
-          sha256: digestBytes(candidate.bytes),
-          byteLength: candidate.bytes.byteLength,
+          sha256: persistedDigest,
+          byteLength: persistedBytes.byteLength,
           mediaType: candidate.mediaType
         })
+        retained = true
       } finally {
-        await coordinator.unregister(filePath)
+        await rm(temporary, { force: true })
+        await coordinator.unregister(temporary)
+        if (!retained) {
+          await rm(filePath, { force: true })
+          await coordinator.unregister(filePath)
+        }
       }
     }
     return persisted
   } catch (error) {
-    await Promise.all(persisted.map((artifact) => rm(artifact.filePath, { force: true })))
+    await Promise.all(persisted.map(async (artifact) => {
+      await rm(artifact.filePath, { force: true })
+      await coordinator.unregister(artifact.filePath)
+    }))
     throw error
   }
 }

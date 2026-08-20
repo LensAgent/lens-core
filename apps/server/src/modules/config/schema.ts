@@ -36,6 +36,20 @@ const McpServerSchema = Type.Object({
   outputLimitBytes: Type.Optional(PositiveInt)
 }, { additionalProperties: false })
 
+const LspServerIdSchema = Type.String({
+  minLength: 1,
+  maxLength: 64,
+  pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+})
+const LspServerSchema = Type.Object({
+  command: Type.String({ minLength: 1, maxLength: 4096 }),
+  args: Type.Optional(Type.Array(Type.String({ maxLength: 4096 }), { maxItems: 64 })),
+  workspace: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
+  initializationOptions: Type.Optional(Type.Unknown()),
+  maxFrameBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: 67108864 })),
+  maxBufferBytes: Type.Optional(Type.Integer({ minimum: 4096, maximum: 134217728 }))
+}, { additionalProperties: false })
+
 export type ModelReference = `${string}/${string}`
 
 const ModelReferenceSchema = Type.String({ minLength: 3, maxLength: 512, pattern: '^[^/]+/.+$' })
@@ -91,6 +105,7 @@ const ProviderModelSchema = Type.Object(
     contextWindowTokens: Type.Optional(PositiveInt),
     usageReliable: Type.Optional(Type.Boolean()),
     cacheSupported: Type.Optional(Type.Boolean()),
+    programmaticToolCallingSupported: Type.Optional(Type.Boolean()),
     harnessProfile: Type.Optional(Type.String({ minLength: 1 }))
   },
   { additionalProperties: false }
@@ -98,6 +113,7 @@ const ProviderModelSchema = Type.Object(
 
 export type ProviderModelConfig = Static<typeof ProviderModelSchema>
 export type McpServerConfig = Static<typeof McpServerSchema>
+export type LspServerConfig = Static<typeof LspServerSchema>
 
 const ProviderSchema = Type.Object(
   {
@@ -136,6 +152,7 @@ export const HarnessConfigSchema = Type.Object(
     database: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
     artifacts: Type.Object({ directory: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
     mcpServers: Type.Optional(Type.Record(McpServerIdSchema, McpServerSchema)),
+    lspServers: Type.Optional(Type.Record(LspServerIdSchema, LspServerSchema)),
     providers: Type.Record(Type.String({ minLength: 1 }), ProviderSchema),
     modelHarnessProfiles: Type.Optional(Type.Record(
       Type.String({ minLength: 1 }),
@@ -166,6 +183,12 @@ export const HarnessConfigSchema = Type.Object(
             preserveReasoningState: Type.Boolean()
           }, { additionalProperties: false })
         }, { additionalProperties: false }),
+        ptc: Type.Optional(Type.Object({
+          enabledByDefault: Type.Optional(Type.Boolean()),
+          maxToolCalls: Type.Optional(PositiveInt),
+          schemaVersion: Type.Optional(Type.String({ minLength: 1 })),
+          instruction: Type.Optional(Type.String({ minLength: 1 }))
+        }, { additionalProperties: false })),
         effort: Type.Object({
           allowed: Type.Array(ReasoningEffortSchema, { minItems: 1, uniqueItems: true }),
           default: ReasoningEffortSchema

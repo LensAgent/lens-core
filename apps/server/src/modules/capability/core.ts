@@ -1,19 +1,30 @@
-import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve, sep } from 'node:path'
 import { Type } from '@sinclair/typebox'
 import type {
   AdapterInput,
   AdapterOutput,
+  ArtifactCandidate,
   CapabilityAdapter,
   CapabilityDefinition
 } from '../../../../../packages/contracts/src/index.js'
 import { lensError, type PolicyValue } from '../../../../../packages/contracts/src/index.js'
 import type { FrontendIngress, LensStore } from '../store/store.js'
+import { restrictedProcessEnvironment } from '../execution/process-environment.js'
 import { runWorker } from '../execution/worker.js'
 import { createCapabilityAdapterManifest } from '../adapters/manifests.js'
 import { HarnessConfigSchema } from '../config/schema.js'
-import type { StructuredLogRecorder } from '../observability/structured-log.js'
-import { budgetCapabilityEntries, type CapabilityRegistry } from './registry.js'
+import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
+import type { LspServerConfig } from '../config/schema.js'
+import { budgetCapabilityEntries, searchCatalog, type CapabilityRegistry } from './registry.js'
+import {
+  discoverWorkspaceSkills,
+  loadWorkspaceSkill,
+  type LoadedWorkspaceSkill,
+  type WorkspaceSkill
+} from './skill-loader.js'
+import { LspClientPool, lspWorkspacePath } from './lsp-client.js'
+import { Mutex } from '../../shared/mutex.js'
 
 export interface CoreSubagentCreateInput {
   readonly parentAgentId: string
@@ -70,21 +81,42 @@ export function registerCoreCapabilities(
     readonly workspaceRoot: string
     readonly workerSettings?: () => { readonly timeoutMs: number; readonly outputLimitBytes: number }
     readonly capabilityInputSettings?: () => { readonly searchResultMaxTokens: number }
+    readonly lspSettings?: () => Readonly<Record<string, Readonly<LspServerConfig>>>
     readonly createSubagent?: (input: CoreSubagentCreateInput) => Promise<Readonly<Record<string, unknown>>>
     readonly policyForCapability?: (agentId: string, capabilityId: string) => PolicyValue | undefined
     readonly compactContext?: (agentId: string) => Promise<Readonly<Record<string, unknown>>>
     readonly logs?: StructuredLogRecorder
+    readonly lspPool?: LspClientPool
   }
 ): void {
+  const skillDiscovery = discoverWorkspaceSkills(dependencies.workspaceRoot)
+  const skillsById = new Map(skillDiscovery.skills.map((skill) => [skill.id, skill]))
+  for (const conflict of skillDiscovery.conflicts) {
+    tryWriteLog(dependencies.logs, {
+      level: 'warn',
+      class: 'diagnostic',
+      event: 'capability.skill_conflict',
+      component: 'capability-registry',
+      capabilityId: conflict.id,
+      sourceDigest: conflict.selectedDiscoveryDigest
+    })
+  }
   registry.register(
     capabilitySearchDefinition,
     new CapabilitySearchAdapter(
       registry,
       dependencies.store,
       dependencies.capabilityInputSettings,
-      dependencies.policyForCapability
+      dependencies.policyForCapability,
+      skillsById,
+      dependencies.logs
     ),
     createCapabilityAdapterManifest(capabilitySearchDefinition, HarnessConfigSchema.properties.capabilityInput)
+  )
+  registry.register(
+    programmaticToolRunDefinition,
+    new ProgrammaticToolRunAdapter(),
+    createCapabilityAdapterManifest(programmaticToolRunDefinition)
   )
   registry.register(echoDefinition, new EchoAdapter(), createCapabilityAdapterManifest(echoDefinition))
   registry.register(
@@ -142,6 +174,18 @@ export function registerCoreCapabilities(
     new CompactCommandAdapter(dependencies.compactContext),
     createCapabilityAdapterManifest(compactCommandDefinition)
   )
+  for (const skill of skillDiscovery.skills) {
+    registry.register(
+      skillDefinition(skill),
+      new SkillInstructionAdapter(skill),
+      createCapabilityAdapterManifest(skillDefinition(skill))
+    )
+  }
+  registry.register(
+    lspRequestDefinition,
+    new LspRequestAdapter(dependencies.workspaceRoot, dependencies.lspSettings, dependencies.lspPool),
+    createCapabilityAdapterManifest(lspRequestDefinition, HarnessConfigSchema.properties.lspServers)
+  )
 }
 
 const capabilitySearchDefinition: CapabilityDefinition = {
@@ -171,6 +215,31 @@ const capabilitySearchDefinition: CapabilityDefinition = {
   defaultAssignment: 'all_new_agents',
   timeoutMs: 5000,
   outputLimitBytes: 262144
+}
+
+const programmaticToolRunDefinition: CapabilityDefinition = {
+  id: 'programmatic_tool_run',
+  version: '1.0.1',
+  name: 'Programmatic Tool Run',
+  kind: 'tool',
+  shortDescription: 'Run bounded tool-heavy work through the Provider-hosted program runtime.',
+  searchHints: ['program', 'ptc', 'tool', 'batch'],
+  loadMode: 'eager',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({
+    program: Type.String({ minLength: 1 }),
+    capabilityIds: Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true })
+  }, { additionalProperties: false }),
+  outputSchema: Type.Object({
+    result: Type.String(),
+    status: Type.Union([Type.Literal('completed'), Type.Literal('incomplete')])
+  }, { additionalProperties: false }),
+  adapterId: 'core.programmatic-tool-run',
+  staticEffectScope: 'read_only',
+  concurrencyAnalyzerId: 'core.read-only',
+  defaultAssignment: 'all_new_agents',
+  timeoutMs: 120000,
+  outputLimitBytes: 1048576
 }
 
 const echoDefinition: CapabilityDefinition = {
@@ -247,7 +316,8 @@ const terminalCommandRunDefinition: CapabilityDefinition = {
       command: Type.String({ minLength: 1 }),
       args: Type.Optional(Type.Array(Type.String())),
       cwd: Type.Optional(Type.String({ minLength: 1 })),
-      env: Type.Optional(Type.Record(Type.String(), Type.String()))
+      env: Type.Optional(Type.Record(Type.String(), Type.String())),
+      artifact_paths: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 128 }))
     },
     { additionalProperties: false }
   ),
@@ -501,11 +571,16 @@ const compactCommandDefinition: CapabilityDefinition = {
 }
 
 class CapabilitySearchAdapter implements CapabilityAdapter {
+  readonly #loadedSkillDigests = new Map<string, string>()
+  readonly #skillLoadMutex = new Mutex()
+
   constructor(
     private readonly registry: CapabilityRegistry,
     private readonly store: LensStore,
     private readonly settings: (() => { readonly searchResultMaxTokens: number }) | undefined,
-    private readonly policyForCapability?: (agentId: string, capabilityId: string) => PolicyValue | undefined
+    private readonly policyForCapability?: (agentId: string, capabilityId: string) => PolicyValue | undefined,
+    private readonly skills: ReadonlyMap<string, WorkspaceSkill> = new Map(),
+    private readonly logs?: StructuredLogRecorder
   ) {}
 
   async execute(input: AdapterInput): Promise<AdapterOutput> {
@@ -522,8 +597,8 @@ class CapabilitySearchAdapter implements CapabilityAdapter {
         || (entry.kind === 'command' && slashCommandsEnabled)
         || policyForCapability === undefined
         || policyForCapability(agentId, entry.capability_id) !== undefined)
-    const matches = this.registry.catalog(undefined, query)
-      .filter((entry) => catalog.some((assigned) => assigned.capability_id === entry.capability_id))
+    const matches = searchCatalog(catalog, query)
+      .map((result) => result.entry)
       .filter((entry) => kinds === undefined || kinds.includes(entry.kind))
       .slice(0, limit)
     const budgeted = budgetCapabilityEntries(
@@ -531,13 +606,65 @@ class CapabilitySearchAdapter implements CapabilityAdapter {
       this.settings?.().searchResultMaxTokens ?? 4000
     )
     const requested = Array.isArray(input.arguments.load) ? input.arguments.load.map(String) : []
-    const loaded = input.agentId === null
+    const allowedCapabilityIds = budgeted.entries.map((entry) => entry.capability_id)
+    if (requested.some((capabilityId) => !allowedCapabilityIds.includes(capabilityId))) {
+      throw lensError('CALL_ARGUMENTS_INVALID', 'A requested Capability was not returned by this search.', 422)
+    }
+    const loadAgentId = input.agentId
+    const loaded = loadAgentId === null
       ? []
-      : await this.store.loadCapabilitiesFromSearch(
-          input.agentId,
-          requested,
-          budgeted.entries.map((entry) => entry.capability_id)
-        )
+      : await this.#skillLoadMutex.runExclusive(async () => {
+          const preparedSkills = requested.flatMap((capabilityId) => {
+            const skill = this.skills.get(capabilityId)
+            if (skill === undefined) return []
+            const loadedSkill = loadWorkspaceSkill(skill)
+            const definition = skillDefinition(loadedSkill)
+            const adapter = new SkillInstructionAdapter(skill)
+            const manifest = createCapabilityAdapterManifest(definition)
+            const snapshot = this.registry.previewDefinitionReplacement(definition, adapter, manifest)
+            return [{ capabilityId, loadedSkill, definition, adapter, manifest, snapshot }]
+          })
+          const result = await this.store.loadCapabilitiesFromSearch(
+            loadAgentId,
+            requested,
+            allowedCapabilityIds,
+            preparedSkills.map((item) => item.snapshot)
+          )
+          for (const prepared of preparedSkills) {
+            this.registry.replaceDefinition(prepared.definition, prepared.adapter, prepared.manifest)
+            const cacheKey = `${loadAgentId}\u0000${prepared.capabilityId}`
+            const previousDigest = this.#loadedSkillDigests.get(cacheKey)
+            this.#loadedSkillDigests.set(cacheKey, prepared.loadedSkill.digest)
+            tryWriteLog(this.logs, {
+              level: 'info',
+              class: 'operation',
+              event: previousDigest === undefined
+                ? 'capability.skill_loaded'
+                : result.refreshed.includes(prepared.capabilityId)
+                    && previousDigest !== prepared.loadedSkill.digest
+                  ? 'capability.skill_reloaded'
+                  : 'capability.skill_cache_hit',
+              component: 'capability-registry',
+              agentId: loadAgentId,
+              capabilityId: prepared.capabilityId,
+              sourceDigest: prepared.loadedSkill.digest,
+              inputBytes: Buffer.byteLength(prepared.loadedSkill.promptText, 'utf8')
+            })
+          }
+          return result.loaded
+        })
+    if (input.agentId !== null) {
+      for (const capabilityId of loaded) {
+        tryWriteLog(this.logs, {
+          level: 'info',
+          class: 'operation',
+          event: 'capability.loaded',
+          component: 'capability-registry',
+          agentId: input.agentId,
+          capabilityId
+        })
+      }
+    }
     const omittedCount = Object.values(budgeted.omittedByKind).reduce((sum, count) => sum + count, 0)
     return {
       structured: {
@@ -564,6 +691,16 @@ class EchoAdapter implements CapabilityAdapter {
         ? { structured: input.arguments.data as Readonly<Record<string, unknown>> }
         : {})
     })
+  }
+}
+
+class ProgrammaticToolRunAdapter implements CapabilityAdapter {
+  execute(): Promise<AdapterOutput> {
+    return Promise.reject(lensError(
+      'CAPABILITY_UNAVAILABLE',
+      'Programmatic Tool Run is Provider-hosted and cannot execute through a local Adapter.',
+      422
+    ))
   }
 }
 
@@ -601,19 +738,40 @@ class TerminalCommandRunAdapter implements CapabilityAdapter {
       timeoutMs: input.capability.timeoutMs,
       outputLimitBytes: input.capability.outputLimitBytes
     }
-      const output = await runWorker({
+    const explicitEnvironment = typeof input.arguments.env === 'object' && input.arguments.env !== null
+      ? input.arguments.env as Readonly<Record<string, string>>
+      : {}
+    const output = await runWorker({
       callId: input.callId,
       command: String(input.arguments.command),
       args: Array.isArray(input.arguments.args) ? input.arguments.args.map(String) : [],
       cwd,
-      env: typeof input.arguments.env === 'object' && input.arguments.env !== null
-        ? input.arguments.env as Readonly<Record<string, string>>
-        : {},
+      env: restrictedProcessEnvironment(explicitEnvironment),
+      artifactPaths: Array.isArray(input.arguments.artifact_paths)
+        ? await Promise.all(input.arguments.artifact_paths.map((path) => withinWorkspace(this.root, String(path), false)))
+        : [],
       timeoutMs: settings.timeoutMs,
       stdoutLimitBytes: settings.outputLimitBytes,
       stderrLimitBytes: settings.outputLimitBytes,
       outputLimitBytes: settings.outputLimitBytes
     }, signal, this.logs)
+    const artifactCandidates: ArtifactCandidate[] = []
+    let artifactTruncated = false
+    let remainingArtifactBytes = settings.outputLimitBytes
+    for (const artifact of output.artifacts) {
+      const path = await withinWorkspace(this.root, artifact.path, false)
+      if (artifact.byteLength > remainingArtifactBytes) {
+        artifactTruncated = true
+        continue
+      }
+      const bytes = await readWorkerArtifact(path, artifact.byteLength)
+      artifactCandidates.push({
+        name: relative(this.root, path),
+        mediaType: artifact.mediaType,
+        bytes
+      })
+      remainingArtifactBytes -= bytes.byteLength
+    }
     return {
       outcome: output.exitCode === 0 && output.signal === null ? 'success' : 'failed',
       ...(output.exitCode === 0 && output.signal === null ? {} : { errorCode: 'WORKER_EXIT_NONZERO' as const }),
@@ -623,11 +781,41 @@ class TerminalCommandRunAdapter implements CapabilityAdapter {
         signal: output.signal,
         stderr: output.stderr,
         duration_ms: output.durationMs,
-        artifacts: output.artifacts,
+        artifacts: output.artifacts.map((artifact) => ({
+          media_type: artifact.mediaType,
+          byte_length: artifact.byteLength
+        })),
         stdout_truncated: output.stdoutTruncated,
-        stderr_truncated: output.stderrTruncated
-      }
+        stderr_truncated: output.stderrTruncated,
+        artifact_truncated: artifactTruncated
+      },
+      artifacts: artifactCandidates,
+      ...(artifactTruncated ? { truncated: true } : {})
     }
+  }
+}
+
+async function readWorkerArtifact(path: string, expectedByteLength: number): Promise<Buffer> {
+  const handle = await open(path, 'r')
+  try {
+    const before = await handle.stat()
+    if (!before.isFile() || before.size !== expectedByteLength) {
+      throw lensError('RESULT_NORMALIZATION_FAILED', 'The Worker Artifact changed before it was collected.', 422)
+    }
+    const bytes = Buffer.alloc(expectedByteLength)
+    let offset = 0
+    while (offset < expectedByteLength) {
+      const read = await handle.read(bytes, offset, expectedByteLength - offset, offset)
+      if (read.bytesRead === 0) break
+      offset += read.bytesRead
+    }
+    const after = await handle.stat()
+    if (offset !== expectedByteLength || after.size !== expectedByteLength) {
+      throw lensError('RESULT_NORMALIZATION_FAILED', 'The Worker Artifact changed before it was collected.', 422)
+    }
+    return bytes
+  } finally {
+    await handle.close()
   }
 }
 
@@ -813,6 +1001,110 @@ class CompactCommandAdapter implements CapabilityAdapter {
       throw lensError('SLASH_COMMAND_NOT_FOUND', 'The /compact command requires an active Agent Runtime.', 422)
     }
     return { structured: await this.compactContext(input.agentId) }
+  }
+}
+
+function skillDefinition(skill: WorkspaceSkill | LoadedWorkspaceSkill): CapabilityDefinition {
+  return {
+    id: skill.id,
+    version: skill.version,
+    name: skill.name,
+    kind: 'skill',
+    shortDescription: `Workspace instruction Skill from ${skill.relativePath}.`,
+    searchHints: ['skill', 'instruction', skill.name],
+    loadMode: 'deferred',
+    modelSurfaces: ['prompt_instruction'],
+    promptText: 'promptText' in skill
+      ? skill.promptText
+      : `Skill ${skill.name} is deferred. Load ${skill.id} before using its instructions.`,
+    adapterId: `core.skill.${skill.id.slice('skill:'.length)}`,
+    staticEffectScope: 'read_only',
+    effectAnalyzerId: 'core.skill',
+    concurrencyAnalyzerId: 'core.skill',
+    defaultAssignment: 'all_new_agents',
+    timeoutMs: 5000,
+    outputLimitBytes: 262144
+  }
+}
+
+class SkillInstructionAdapter implements CapabilityAdapter {
+  constructor(private readonly skill: WorkspaceSkill) {}
+
+  execute(): Promise<AdapterOutput> {
+    const loaded = loadWorkspaceSkill(this.skill)
+    return Promise.resolve({
+      text: loaded.promptText,
+      structured: {
+        skill_id: loaded.id,
+        source_path: loaded.relativePath,
+        content_digest: loaded.digest
+      }
+    })
+  }
+}
+
+const lspRequestDefinition: CapabilityDefinition = {
+  id: 'lsp_request',
+  version: '1.1.0',
+  name: 'LSP Request',
+  kind: 'lsp',
+  shortDescription: 'Send a bounded JSON-RPC request or notification to a local Language Server.',
+  searchHints: ['lsp', 'language server', 'diagnostics', 'hover', 'definition', 'references', 'rename', 'completion'],
+  loadMode: 'deferred',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({
+    server_id: Type.String({ minLength: 1, maxLength: 64, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$' }),
+    session_id: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    method: Type.String({ minLength: 1, maxLength: 256 }),
+    params: Type.Optional(Type.Record(Type.String(), Type.Unknown()))
+  }, { additionalProperties: false }),
+  adapterId: 'core.lsp.stdio',
+  effectAnalyzerId: 'core.lsp',
+  concurrencyAnalyzerId: 'core.lsp',
+  defaultAssignment: 'configured',
+  timeoutMs: 30000,
+  outputLimitBytes: 1048576
+}
+
+class LspRequestAdapter implements CapabilityAdapter {
+  private readonly pool: LspClientPool
+
+  constructor(
+    private readonly workspaceRoot: string,
+    private readonly settings?: () => Readonly<Record<string, Readonly<LspServerConfig>>>,
+    pool?: LspClientPool
+  ) {
+    this.pool = pool ?? new LspClientPool()
+  }
+
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
+    const serverId = String(input.arguments.server_id)
+    const server = this.settings?.()[serverId]
+    if (server === undefined) {
+      throw lensError('LSP_SERVER_UNAVAILABLE', 'The configured LSP server is unavailable.', 422)
+    }
+    const cwd = lspWorkspacePath(this.workspaceRoot, server.workspace ?? '.')
+    const method = String(input.arguments.method)
+    const result = await this.pool.execute({
+      serverId,
+      command: server.command,
+      args: server.args ?? [],
+      cwd,
+      sessionId: typeof input.arguments.session_id === 'string' ? input.arguments.session_id : 'default',
+      method,
+      params: input.arguments.params ?? {},
+      ...(server.initializationOptions === undefined ? {} : { initializationOptions: server.initializationOptions }),
+      ...(server.maxFrameBytes === undefined ? {} : { maxFrameBytes: server.maxFrameBytes }),
+      ...(server.maxBufferBytes === undefined ? {} : { maxBufferBytes: server.maxBufferBytes })
+    }, signal)
+    return {
+      structured: {
+        method: result.method,
+        response: result.response,
+        notifications: result.notifications,
+        restarted: result.restarted
+      }
+    }
   }
 }
 

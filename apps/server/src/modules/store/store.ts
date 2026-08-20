@@ -4,9 +4,13 @@ import {
   lensError,
   type CapabilityCatalogEntry,
   type CapabilityDefinition,
+  type CallState,
+  type CallWaitReason,
   type ChangedEntityRef,
   type ConcurrencyAnalysis,
-  type Page
+  type Page,
+  type RunOutcome,
+  type RunState
 } from '../../../../../packages/contracts/src/index.js'
 import {
   canonicalJson,
@@ -121,6 +125,22 @@ export interface StorePageWindow {
   readonly limit: number
   readonly after?: StoreCursorKey
   readonly expectedCollectionRevision?: string
+}
+
+export type TerminalOutcome = Exclude<RunOutcome, null>
+export type CallWaitReasonValue = Exclude<CallWaitReason, null>
+
+export interface RunPageFilter {
+  readonly state?: RunState
+  readonly outcome?: TerminalOutcome
+}
+
+export interface CallPageFilter {
+  readonly source?: 'user' | 'llm'
+  readonly state?: CallState
+  readonly waitReason?: CallWaitReasonValue
+  readonly outcome?: TerminalOutcome
+  readonly yielded?: boolean
 }
 
 export interface StoreWindowedPage<T> extends Page<T> {
@@ -328,7 +348,7 @@ export class LensStore {
       const attempts = this.database.prepare(`
         SELECT m.* FROM model_attempts m
         JOIN steps s ON s.step_id = m.step_id
-        WHERE s.run_id = ? AND m.status IN ('PREPARED', 'STREAMING')
+        WHERE s.run_id = ? AND m.state IN ('PREPARED', 'RUNNING')
         ORDER BY m.attempt_ordinal, m.attempt_id
       `).all(runId) as Row[]
       const calls = includeCalls
@@ -351,7 +371,7 @@ export class LensStore {
     const agentId = stringField(session, 'agent_id')
     const active = this.database.prepare(`
       SELECT step_id FROM steps
-      WHERE run_id = ? AND status IN ('MODEL_STREAMING', 'WAITING_CALLS')
+      WHERE run_id = ? AND state IN ('RUNNING', 'WAITING')
       ORDER BY step_ordinal DESC, step_id DESC LIMIT 1
     `).pluck().get(runId) as string | undefined
     return {
@@ -510,11 +530,11 @@ export class LensStore {
   runtimeOperationSummary(): Row {
     const activeAttempts = this.database.prepare(`
       SELECT attempt_id FROM model_attempts
-      WHERE status IN ('PREPARED', 'STREAMING') ORDER BY created_at, attempt_id
+      WHERE state IN ('PREPARED', 'RUNNING') ORDER BY created_at, attempt_id
     `).pluck().all() as string[]
     const activeCalls = this.database.prepare(`
       SELECT call_id FROM calls
-      WHERE state IN ('WAITING_REVIEW', 'WAITING_USER', 'QUEUED', 'EXECUTING')
+      WHERE lifecycle_state IN ('WAITING', 'QUEUED', 'RUNNING')
       ORDER BY created_at, call_id
     `).pluck().all() as string[]
     return {
@@ -719,8 +739,8 @@ export class LensStore {
       if (run === undefined) {
         const runId = createId('run')
         this.database.prepare(`
-          INSERT INTO runs(run_id, session_id, status, created_at)
-          VALUES (?, ?, 'READY', ?)
+          INSERT INTO runs(run_id, session_id, status, state, created_at)
+          VALUES (?, ?, 'READY', 'READY', ?)
         `).run(runId, sessionId, timestamp)
         run = this.#requireRun(runId)
       }
@@ -857,7 +877,8 @@ export class LensStore {
         }
         const attempt = this.#requireAttempt(compact.attemptId)
         if (stringField(attempt, 'attempt_kind') !== 'compaction'
-          || stringField(attempt, 'status') !== 'COMPLETED'
+          || stringField(attempt, 'state') !== 'TERMINAL'
+          || nullableField(attempt, 'outcome') !== 'success'
           || nullableField(attempt, 'operation_purpose') !== 'fork'
           || nullableField(attempt, 'operation_id') !== compact.operationId
           || stringField(attempt, 'session_id') !== stringField(parentSession, 'session_id')) {
@@ -949,8 +970,8 @@ export class LensStore {
       if (run === undefined) {
         const runId = createId('run')
         this.database.prepare(`
-          INSERT INTO runs(run_id, session_id, initial_step_pending, status, created_at)
-          VALUES (?, ?, 1, 'READY', ?)
+          INSERT INTO runs(run_id, session_id, initial_step_pending, status, state, created_at)
+          VALUES (?, ?, 1, 'READY', 'READY', ?)
         `).run(runId, created.sessionId, timestamp)
         run = this.#requireRun(runId)
       } else {
@@ -1143,7 +1164,7 @@ export class LensStore {
       }
       const activeRuns = this.database.prepare(`
         SELECT run_id FROM agent_sessions s JOIN runs r ON r.session_id = s.session_id
-        WHERE s.agent_id = ? AND r.status IN ('READY', 'RUNNING', 'WAITING')
+        WHERE s.agent_id = ? AND r.state IN ('READY', 'RUNNING', 'WAITING')
         ORDER BY r.created_at, r.run_id
       `).pluck().all(targetAgentId) as string[]
       if (activeRuns.length === 0) {
@@ -1161,7 +1182,7 @@ export class LensStore {
   async beginStep(runId: string): Promise<Row> {
     return this.#write(() => {
       const run = this.#requireRun(runId)
-      if (stringField(run, 'status') !== 'READY') {
+      if (stringField(run, 'state') !== 'READY') {
         throw lensError('RUN_TERMINAL', 'The Run is not ready.', 409)
       }
       const sessionId = stringField(run, 'session_id')
@@ -1196,10 +1217,10 @@ export class LensStore {
       const currentSession = this.#requireSession(sessionId)
       this.database.prepare(`
         INSERT INTO steps(
-          step_id, run_id, step_ordinal, status, model, model_reasoning_effort,
+          step_id, run_id, step_ordinal, status, state, model, model_reasoning_effort,
           input_message_ids_json, goal_message_ids_json, context_revision_at_start,
           context_high_water, created_at
-        ) VALUES (?, ?, ?, 'MODEL_STREAMING', ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, 'MODEL_STREAMING', 'RUNNING', ?, ?, ?, ?, ?, ?, ?)
       `).run(
         stepId, runId, stepOrdinal, stringField(agent, 'model'),
         stringField(agent, 'model_reasoning_effort'), canonicalJson(inputMessageIds),
@@ -1208,7 +1229,7 @@ export class LensStore {
       )
       this.database.prepare(`
         UPDATE runs SET goal_message_ids_json = ?, initial_step_pending = 0,
-          tool_continuation_pending = 0, status = 'RUNNING',
+          tool_continuation_pending = 0, state = 'RUNNING', outcome = NULL,
           started_at = coalesce(started_at, ?), revision = revision + 1
         WHERE run_id = ?
       `).run(canonicalJson(goals), timestamp, runId)
@@ -1226,7 +1247,7 @@ export class LensStore {
   readyRunForAgent(agentId: string): Row | null {
     const session = this.#requireSessionByAgent(agentId)
     const row = this.database.prepare(`
-      SELECT * FROM runs WHERE session_id = ? AND status = 'READY'
+      SELECT * FROM runs WHERE session_id = ? AND state = 'READY'
     `).get(stringField(session, 'session_id')) as Row | undefined
     return row === undefined ? null : runSummary(row)
   }
@@ -1237,7 +1258,7 @@ export class LensStore {
       JOIN agent_sessions s ON s.agent_id = a.agent_id
       JOIN runs r ON r.session_id = s.session_id
       JOIN tasks t ON t.task_id = a.task_id
-      WHERE r.status = 'READY' AND t.archived_at IS NULL ORDER BY a.agent_id
+      WHERE r.state = 'READY' AND t.archived_at IS NULL ORDER BY a.agent_id
     `).pluck().all() as string[]
   }
 
@@ -1279,9 +1300,9 @@ export class LensStore {
   async failStepPreparation(stepId: string, errorCode: string): Promise<void> {
     await this.#write(() => {
       const step = this.#requireStep(stepId)
-      if (stringField(step, 'status') !== 'MODEL_STREAMING') return { value: undefined, changes: [] }
+      if (stringField(step, 'state') !== 'RUNNING') return { value: undefined, changes: [] }
       const active = this.database.prepare(`
-        SELECT 1 FROM model_attempts WHERE step_id = ? AND status IN ('PREPARED','STREAMING') LIMIT 1
+        SELECT 1 FROM model_attempts WHERE step_id = ? AND state IN ('PREPARED','RUNNING') LIMIT 1
       `).get(stepId)
       if (active !== undefined) throw lensError('MODEL_ATTEMPT_CONFLICT', 'A ModelAttempt is still active.', 409)
       const run = this.#requireRun(stringField(step, 'run_id'))
@@ -1289,10 +1310,10 @@ export class LensStore {
       const agentId = stringField(session, 'agent_id')
       const timestamp = now()
       this.database.prepare(`
-        UPDATE steps SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1 WHERE step_id = ?
+        UPDATE steps SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1 WHERE step_id = ?
       `).run(timestamp, errorCode, stepId)
       this.database.prepare(`
-        UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1 WHERE run_id = ?
+        UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1 WHERE run_id = ?
       `).run(timestamp, errorCode, stringField(run, 'run_id'))
       this.#ensurePendingRun(stringField(session, 'session_id'), timestamp)
       return {
@@ -1416,7 +1437,7 @@ export class LensStore {
   #executiveSourceSnapshot(agentId: string, sessionId: string): ExecutiveSourceSnapshot {
     const attemptEvidence = (this.database.prepare(`
       SELECT * FROM model_attempts
-      WHERE session_id = ? AND status IN ('COMPLETED','FAILED','CANCELLED','INTERRUPTED')
+      WHERE session_id = ? AND state = 'TERMINAL'
       ORDER BY created_at, attempt_id
     `).all(sessionId) as Row[]).map((attempt) => {
       const attemptId = stringField(attempt, 'attempt_id')
@@ -1431,7 +1452,7 @@ export class LensStore {
           version: String(numberField(attempt, 'revision')),
           digest: sourceDigest
         },
-        outcomeUnknown: stringField(attempt, 'status') === 'INTERRUPTED',
+        outcomeUnknown: nullableField(attempt, 'outcome') === 'interrupted',
         digest: digestJson({ version: 'model-attempt-evidence-v1', source_digest: sourceDigest })
       }
     })
@@ -1442,7 +1463,7 @@ export class LensStore {
       JOIN runs ru ON ru.run_id = st.run_id
       JOIN results re ON re.call_id = c.call_id
       WHERE ru.session_id = ?
-        AND c.state IN ('COMPLETED','YIELDED')
+        AND c.lifecycle_state = 'TERMINAL'
         AND c.effect_scope IN ('workspace_write','full')
       ORDER BY c.created_at, c.call_id
     `).all(sessionId) as Row[]).map((call) => {
@@ -1475,7 +1496,7 @@ export class LensStore {
       const activeRuns = this.database.prepare(`
         SELECT r.* FROM runs r
         JOIN agent_sessions s ON s.session_id = r.session_id
-        WHERE s.agent_id = ? AND r.status IN ('READY','RUNNING','WAITING')
+        WHERE s.agent_id = ? AND r.state IN ('READY','RUNNING','WAITING')
         ORDER BY r.created_at, r.run_id
       `).all(childAgentId) as Row[]
       const activeRunIds = activeRuns.map((run) => stringField(run, 'run_id'))
@@ -1620,11 +1641,11 @@ export class LensStore {
   }): Promise<Row> {
     return this.#write(() => {
       const step = this.#requireStep(input.stepId)
-      if (stringField(step, 'status') !== 'MODEL_STREAMING') {
+      if (stringField(step, 'state') !== 'RUNNING') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Step is not accepting a ModelAttempt.', 409)
       }
       const active = this.database.prepare(`
-        SELECT 1 FROM model_attempts WHERE step_id = ? AND status IN ('PREPARED','STREAMING')
+        SELECT 1 FROM model_attempts WHERE step_id = ? AND state IN ('PREPARED','RUNNING')
       `).get(input.stepId)
       if (active !== undefined) throw lensError('MODEL_ATTEMPT_CONFLICT', 'A ModelAttempt is already active.', 409)
       const run = this.#requireRun(stringField(step, 'run_id'))
@@ -1642,7 +1663,8 @@ export class LensStore {
         const call = this.database.prepare('SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1').get(input.sourceAttemptId)
         if (stringField(sourceAttempt, 'attempt_kind') !== 'agent'
           || nullableField(sourceAttempt, 'step_id') !== input.stepId
-          || stringField(sourceAttempt, 'status') !== 'FAILED'
+          || stringField(sourceAttempt, 'state') !== 'TERMINAL'
+          || nullableField(sourceAttempt, 'outcome') !== 'failed'
           || sourceAttempt.content_started_at !== null
           || call !== undefined) {
           throw lensError('MODEL_ATTEMPT_CONFLICT', 'The source ModelAttempt cannot be retried.', 409)
@@ -1721,7 +1743,7 @@ export class LensStore {
       `).run(attemptOrdinal, input.stepId)
       this.database.prepare(`
         INSERT INTO model_attempts(
-          attempt_id, attempt_kind, session_id, step_id, attempt_ordinal, status,
+          attempt_id, attempt_kind, session_id, step_id, attempt_ordinal, status, state,
           reason, model_reference, model_reasoning_effort, context_revision,
           context_high_water, work_context_revision, work_context_digest,
           request_context_frame_digest, token_estimate_json,
@@ -1729,7 +1751,7 @@ export class LensStore {
           input_digest, provider_request_digest, preparation_digest, context_projection_digest,
           context_budget_plan_json, preparation_metadata_json, schema_manifest_digest, tool_order_digest,
           prompt_prefix_manifest_json, provider_cache_json, created_at
-        ) VALUES (?, 'agent', ?, ?, ?, 'PREPARED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, 'agent', ?, ?, ?, 'PREPARED', 'PREPARED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         attemptId,
         stringField(session, 'session_id'),
@@ -1789,14 +1811,14 @@ export class LensStore {
     return this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
       if (stringField(attempt, 'attempt_kind') !== 'agent'
-        || !['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))
+        || !['PREPARED', 'RUNNING'].includes(stringField(attempt, 'state'))
         || attempt.content_started_at !== null
         || this.database.prepare('SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1').get(attemptId) !== undefined) {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt cannot be retried.', 409)
       }
       const timestamp = now()
       this.database.prepare(`
-        UPDATE model_attempts SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1
+        UPDATE model_attempts SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1
         WHERE attempt_id = ?
       `).run(timestamp, errorCode, attemptId)
       const stepId = stringField(attempt, 'step_id')
@@ -1817,11 +1839,11 @@ export class LensStore {
     return this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
       this.#expectRevision(attempt, expectedRevision)
-      if (stringField(attempt, 'status') !== 'PREPARED') {
+      if (stringField(attempt, 'state') !== 'PREPARED') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not prepared.', 409)
       }
       this.database.prepare(`
-        UPDATE model_attempts SET status = 'STREAMING', started_at = ?, revision = revision + 1 WHERE attempt_id = ?
+        UPDATE model_attempts SET state = 'RUNNING', outcome = NULL, started_at = ?, revision = revision + 1 WHERE attempt_id = ?
       `).run(now(), attemptId)
       return {
         value: attemptSummary(this.#requireAttempt(attemptId)),
@@ -1833,7 +1855,7 @@ export class LensStore {
   async markAttemptContentStarted(attemptId: string): Promise<void> {
     await this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
-      if (stringField(attempt, 'status') !== 'STREAMING') {
+      if (stringField(attempt, 'state') !== 'RUNNING') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not streaming.', 409)
       }
       if (attempt.content_started_at !== null) return { value: undefined, changes: [] }
@@ -1860,11 +1882,12 @@ export class LensStore {
     readonly concurrency: ConcurrencyAnalysis
     readonly initialState: 'QUEUED' | 'WAITING_USER' | 'WAITING_REVIEW'
     readonly errorCode: string | null
+    readonly parentCallId?: string | null
     readonly userPrompt?: Readonly<Record<string, unknown>> | null
   }): Promise<Row> {
     return this.#write(() => {
       const attempt = this.#requireAttempt(input.attemptId)
-      if (stringField(attempt, 'status') !== 'STREAMING' || stringField(attempt, 'attempt_kind') !== 'agent') {
+      if (stringField(attempt, 'state') !== 'RUNNING' || stringField(attempt, 'attempt_kind') !== 'agent') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not active.', 409)
       }
       if (numberField(attempt, 'call_ordinal_high_water') + 1 !== input.toolOrdinal) {
@@ -1874,6 +1897,24 @@ export class LensStore {
         throw lensError('MODEL_TOOL_BLOCK_INVALID', 'Provider Call ID is invalid.', 422)
       }
       const stepId = stringField(attempt, 'step_id')
+      const parentCallId = input.parentCallId ?? null
+      if (parentCallId !== null) {
+        const parent = this.database.prepare(
+          `SELECT attempt_id, step_id, requested_capability, capability_id, parent_call_id,
+            lifecycle_state, outcome, error_code FROM calls WHERE call_id = ?`
+        ).get(parentCallId) as Row | undefined
+        if (parent === undefined
+          || nullableField(parent, 'attempt_id') !== input.attemptId
+          || nullableField(parent, 'step_id') !== stepId
+          || stringField(parent, 'requested_capability') !== 'programmatic_tool_run'
+          || nullableField(parent, 'capability_id') !== 'programmatic_tool_run'
+          || nullableField(parent, 'parent_call_id') !== null
+          || stringField(parent, 'lifecycle_state') !== 'RUNNING'
+          || nullableField(parent, 'outcome') !== null
+          || nullableField(parent, 'error_code') !== null) {
+          throw lensError('CALL_STATE_CONFLICT', 'The nested Call parent is invalid.', 409)
+        }
+      }
       const open = this.database.prepare(`
         SELECT * FROM call_partitions WHERE attempt_id = ? AND is_closed = 0 ORDER BY partition_ordinal DESC LIMIT 1
       `).get(input.attemptId) as Row | undefined
@@ -1896,7 +1937,7 @@ export class LensStore {
         if (open !== undefined) {
           this.database.prepare('UPDATE call_partitions SET is_closed = 1 WHERE partition_id = ?').run(stringField(open, 'partition_id'))
           const unfinished = this.database.prepare(`
-            SELECT 1 FROM calls WHERE partition_id = ? AND state NOT IN ('COMPLETED','YIELDED') LIMIT 1
+            SELECT 1 FROM calls WHERE partition_id = ? AND lifecycle_state <> 'TERMINAL' LIMIT 1
           `).get(stringField(open, 'partition_id'))
           if (unfinished === undefined) {
             this.database.prepare(`
@@ -1921,19 +1962,23 @@ export class LensStore {
       }
       const callId = createId('call')
       const timestamp = now()
+      const lifecycle = canonicalCallAdmission(input.initialState)
       this.database.prepare(`
         INSERT INTO calls(
           call_id, step_id, attempt_id, partition_id, call_ordinal, provider_call_id,
           source, requested_capability, capability_id, capability_definition_digest,
-          arguments_json, policy_value, effect_scope, concurrency_json, state, error_code, created_at
+          arguments_json, policy_value, effect_scope, concurrency_json, state, lifecycle_state,
+          wait_reason, error_code, created_at,
+          parent_call_id
           , user_prompt_json
-        ) VALUES (?, ?, ?, ?, ?, ?, 'llm', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, 'llm', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         callId, stepId, input.attemptId, partitionId, input.toolOrdinal, input.providerCallId,
         input.requestedCapability, input.capabilityId, input.definitionDigest,
         input.arguments === null ? null : canonicalJson(input.arguments), input.policyValue,
         input.effectScope, canonicalJson(input.concurrency), input.initialState,
-        input.errorCode, timestamp,
+        lifecycle.state, lifecycle.waitReason, input.errorCode, timestamp,
+        parentCallId,
         input.userPrompt === undefined || input.userPrompt === null ? null : canonicalJson(input.userPrompt)
       )
       this.database.prepare(`
@@ -1966,7 +2011,7 @@ export class LensStore {
   }): Promise<void> {
     await this.#write(() => {
       const attempt = this.#requireAttempt(input.attemptId)
-      if (stringField(attempt, 'status') !== 'STREAMING'
+      if (stringField(attempt, 'state') !== 'RUNNING'
         || stringField(attempt, 'attempt_kind') !== 'agent') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not active.', 409)
       }
@@ -2074,7 +2119,7 @@ export class LensStore {
   }): Promise<Row> {
     return this.#write(() => {
       const attempt = this.#requireAttempt(input.attemptId)
-      if (stringField(attempt, 'status') !== 'STREAMING') {
+      if (stringField(attempt, 'state') !== 'RUNNING') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not streaming.', 409)
       }
       const stepId = stringField(attempt, 'step_id')
@@ -2091,7 +2136,7 @@ export class LensStore {
         WHERE attempt_id = ? AND is_closed = 1 AND completed_at IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM calls c WHERE c.partition_id = call_partitions.partition_id
-              AND c.state NOT IN ('COMPLETED','YIELDED')
+              AND c.lifecycle_state <> 'TERMINAL'
           )
       `).run(timestamp, input.attemptId)
       const callCount = this.database.prepare(`SELECT count(*) FROM calls WHERE attempt_id = ?`).pluck().get(input.attemptId) as number
@@ -2119,8 +2164,15 @@ export class LensStore {
       }
       this.database.prepare(`
         UPDATE steps SET assistant_message_id = ?, stream_closed = 1, stream_closed_at = ?,
-          status = ?, ended_at = ?, revision = revision + 1 WHERE step_id = ?
-      `).run(messageId, timestamp, callCount > 0 ? 'WAITING_CALLS' : 'COMPLETED', callCount > 0 ? null : timestamp, stepId)
+          state = ?, outcome = ?, ended_at = ?, revision = revision + 1 WHERE step_id = ?
+      `).run(
+        messageId,
+        timestamp,
+        callCount > 0 ? 'WAITING' : 'TERMINAL',
+        callCount > 0 ? null : 'success',
+        callCount > 0 ? null : timestamp,
+        stepId
+      )
       const usage = input.usage
       const existingCacheValue = attempt.provider_cache_json === null
         ? {}
@@ -2142,7 +2194,7 @@ export class LensStore {
             }
           }
       this.database.prepare(`
-        UPDATE model_attempts SET status = 'COMPLETED', output_json = ?,
+        UPDATE model_attempts SET state = 'TERMINAL', outcome = 'success', output_json = ?,
           provider_input_tokens = ?, provider_output_tokens = ?, provider_context_window_tokens = ?,
           provider_cache_json = ?, ended_at = ?, revision = revision + 1 WHERE attempt_id = ?
       `).run(
@@ -2151,12 +2203,17 @@ export class LensStore {
         canonicalJson(providerCache), timestamp, input.attemptId
       )
       if (callCount > 0) {
-        this.database.prepare(`UPDATE runs SET status = 'WAITING', revision = revision + 1 WHERE run_id = ?`).run(stringField(run, 'run_id'))
+        this.database.prepare(`UPDATE runs SET state = 'WAITING', outcome = NULL, revision = revision + 1 WHERE run_id = ?`).run(stringField(run, 'run_id'))
       } else {
         const pending = this.database.prepare(`SELECT 1 FROM pending_messages WHERE session_id = ? LIMIT 1`).get(stringField(session, 'session_id'))
         this.database.prepare(`
-          UPDATE runs SET status = ?, ended_at = ?, revision = revision + 1 WHERE run_id = ?
-        `).run(pending === undefined ? 'COMPLETED' : 'READY', pending === undefined ? timestamp : null, stringField(run, 'run_id'))
+          UPDATE runs SET state = ?, outcome = ?, ended_at = ?, revision = revision + 1 WHERE run_id = ?
+        `).run(
+          pending === undefined ? 'TERMINAL' : 'READY',
+          pending === undefined ? 'success' : null,
+          pending === undefined ? timestamp : null,
+          stringField(run, 'run_id')
+        )
       }
       return {
         value: stepSummary(this.#requireStep(stepId)),
@@ -2173,17 +2230,20 @@ export class LensStore {
   async completeAutoReviewPolicy(callId: string, expectedRevision: number, passed: boolean): Promise<Row> {
     return this.#write(() => {
       const call = this.#requireCall(callId)
-      if (stringField(call, 'state') !== 'WAITING_REVIEW'
+      if (stringField(call, 'lifecycle_state') !== 'WAITING'
+        || nullableField(call, 'wait_reason') !== 'policy_review'
         || numberField(call, 'revision') !== expectedRevision
         || nullableNumber(call, 'auto_review_passed') !== null) {
         throw lensError('CALL_STATE_CONFLICT', 'Auto Review is no longer active.', 409)
       }
       this.database.prepare(`
-        UPDATE calls SET state = ?, auto_review_passed = ?,
+        UPDATE calls SET lifecycle_state = ?, wait_reason = ?, auto_review_passed = ?,
           user_prompt_json = ?, revision = revision + 1
-        WHERE call_id = ? AND state = 'WAITING_REVIEW' AND revision = ? AND auto_review_passed IS NULL
+        WHERE call_id = ? AND lifecycle_state = 'WAITING' AND wait_reason = 'policy_review'
+          AND revision = ? AND auto_review_passed IS NULL
       `).run(
-        passed ? 'QUEUED' : 'WAITING_USER',
+        passed ? 'QUEUED' : 'WAITING',
+        passed ? null : 'user_input',
         passed ? 1 : 0,
         passed ? null : canonicalJson(policyApprovalPrompt(call)),
         callId,
@@ -2204,7 +2264,7 @@ export class LensStore {
   ): Promise<FailModelStreamResult> {
     return this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
-      if (!['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))) {
+      if (!['PREPARED', 'RUNNING'].includes(stringField(attempt, 'state'))) {
         return { value: { executingCallIds: [], autoReviewCallIds: [] }, changes: [] }
       }
       const step = this.#requireStep(stringField(attempt, 'step_id'))
@@ -2214,17 +2274,18 @@ export class LensStore {
       const sessionId = stringField(session, 'session_id')
       const timestamp = now()
       this.database.prepare(`
-        UPDATE model_attempts SET status = 'FAILED', output_json = ?, ended_at = ?, error_code = ?, revision = revision + 1
+        UPDATE model_attempts SET state = 'TERMINAL', outcome = 'failed', output_json = ?, ended_at = ?, error_code = ?, revision = revision + 1
         WHERE attempt_id = ?
       `).run(canonicalJson({ text: partialText, incomplete: true }), timestamp, errorCode, attemptId)
       const calls = this.database.prepare(`
         SELECT * FROM calls WHERE attempt_id = ? ORDER BY call_ordinal, call_id
       `).all(attemptId) as Row[]
       const executingCallIds = calls
-        .filter((call) => stringField(call, 'state') === 'EXECUTING')
+        .filter((call) => stringField(call, 'lifecycle_state') === 'RUNNING')
         .map((call) => stringField(call, 'call_id'))
       const autoReviewCallIds = calls
-        .filter((call) => stringField(call, 'state') === 'WAITING_REVIEW')
+        .filter((call) => stringField(call, 'lifecycle_state') === 'WAITING'
+          && nullableField(call, 'wait_reason') === 'policy_review')
         .map((call) => stringField(call, 'call_id'))
       let partialMessageId: string | null = null
       if (partialText.length > 0) {
@@ -2245,14 +2306,14 @@ export class LensStore {
       }
       if (calls.length > 0) {
         for (const call of calls) {
-          const state = stringField(call, 'state')
-          if (['COMPLETED', 'YIELDED'].includes(state)) continue
+          const state = stringField(call, 'lifecycle_state')
+          if (state === 'TERMINAL') continue
           this.#completeCancelledCall(
             call,
             timestamp,
-            state === 'EXECUTING' ? 'interrupted' : 'cancelled',
-            state === 'EXECUTING' ? 'OUTCOME_UNKNOWN' : errorCode,
-            state === 'EXECUTING'
+            state === 'RUNNING' ? 'interrupted' : 'cancelled',
+            state === 'RUNNING' ? 'OUTCOME_UNKNOWN' : errorCode,
+            state === 'RUNNING'
           )
         }
         this.database.prepare(`
@@ -2262,11 +2323,11 @@ export class LensStore {
         this.#appendAttemptLedger(attempt, step, session, timestamp, 'failed', partialMessageId)
       }
       this.database.prepare(`
-        UPDATE steps SET status = 'FAILED', stream_closed = 1, stream_closed_at = ?,
+        UPDATE steps SET state = 'TERMINAL', outcome = 'failed', stream_closed = 1, stream_closed_at = ?,
           ended_at = ?, error_code = ?, revision = revision + 1 WHERE step_id = ?
       `).run(timestamp, timestamp, errorCode, stringField(step, 'step_id'))
       this.database.prepare(`
-        UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1 WHERE run_id = ?
+        UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1 WHERE run_id = ?
       `).run(timestamp, errorCode, stringField(run, 'run_id'))
       this.#ensurePendingRun(sessionId, timestamp)
       return {
@@ -2286,11 +2347,11 @@ export class LensStore {
       const run = this.#requireRun(stringField(step, 'run_id'))
       const session = this.#requireSession(stringField(run, 'session_id'))
       const agentId = stringField(session, 'agent_id')
-      if (stringField(step, 'status') !== 'WAITING_CALLS' || numberField(step, 'stream_closed') !== 1) {
+      if (stringField(step, 'state') !== 'WAITING' || numberField(step, 'stream_closed') !== 1) {
         return { value: { yielded: false, agentId }, changes: [] }
       }
       const remaining = this.database.prepare(`
-        SELECT 1 FROM calls WHERE step_id = ? AND state <> 'COMPLETED' LIMIT 1
+        SELECT 1 FROM calls WHERE step_id = ? AND lifecycle_state <> 'TERMINAL' LIMIT 1
       `).get(stepId)
       const open = this.database.prepare(`SELECT 1 FROM call_partitions WHERE step_id = ? AND is_closed = 0 LIMIT 1`).get(stepId)
       if (remaining !== undefined || open !== undefined) return { value: { yielded: false, agentId }, changes: [] }
@@ -2303,7 +2364,9 @@ export class LensStore {
       if (group === undefined) throw lensError('CONTEXT_GROUP_INVALID', 'Assistant TurnGroup is missing.', 422)
       const timestamp = now()
       this.#appendMessageToGroup(stringField(session, 'session_id'), stringField(group, 'turn_group_id'), messageId, timestamp)
-      const calls = this.database.prepare(`SELECT * FROM calls WHERE step_id = ? ORDER BY call_ordinal`).all(stepId) as Row[]
+      const calls = this.database.prepare(`
+        SELECT * FROM calls WHERE step_id = ? AND parent_call_id IS NULL ORDER BY call_ordinal
+      `).all(stepId) as Row[]
       let groupOrdinal = 1
       for (const call of calls) {
         groupOrdinal += 1
@@ -2312,17 +2375,17 @@ export class LensStore {
           stringField(session, 'session_id'), stringField(group, 'turn_group_id'), resultId, groupOrdinal, timestamp
         )
         this.database.prepare(`
-          UPDATE calls SET state = 'YIELDED', yielded_at = ?, revision = revision + 1 WHERE call_id = ?
+          UPDATE calls SET yielded_at = ?, revision = revision + 1 WHERE call_id = ?
         `).run(timestamp, stringField(call, 'call_id'))
       }
       this.database.prepare(`
         UPDATE context_turn_groups SET state = 'COMPLETE', completed_at = ?, revision = revision + 1 WHERE turn_group_id = ?
       `).run(timestamp, stringField(group, 'turn_group_id'))
       this.database.prepare(`
-        UPDATE steps SET status = 'COMPLETED', ended_at = ?, revision = revision + 1 WHERE step_id = ?
+        UPDATE steps SET state = 'TERMINAL', outcome = 'success', ended_at = ?, revision = revision + 1 WHERE step_id = ?
       `).run(timestamp, stepId)
       this.database.prepare(`
-        UPDATE runs SET status = 'READY', tool_continuation_pending = 1, revision = revision + 1 WHERE run_id = ?
+        UPDATE runs SET state = 'READY', outcome = NULL, tool_continuation_pending = 1, revision = revision + 1 WHERE run_id = ?
       `).run(stringField(run, 'run_id'))
       return {
         value: { yielded: true, agentId },
@@ -2365,7 +2428,7 @@ export class LensStore {
     const session = this.#requireSessionByAgent(agentId)
     const value = this.database.prepare(`
       SELECT prompt_prefix_manifest_json FROM model_attempts
-      WHERE session_id = ? AND attempt_kind = 'agent' AND status = 'COMPLETED'
+      WHERE session_id = ? AND attempt_kind = 'agent' AND state = 'TERMINAL' AND outcome = 'success'
       ORDER BY ended_at DESC, attempt_id DESC LIMIT 1
     `).pluck().get(stringField(session, 'session_id')) as string | undefined
     if (value === undefined) return []
@@ -2420,19 +2483,19 @@ export class LensStore {
         WHERE a.task_id = ? AND (
           EXISTS (
             SELECT 1 FROM runs r WHERE r.session_id = s.session_id
-              AND r.status IN ('READY','RUNNING','WAITING')
+              AND r.state IN ('READY','RUNNING','WAITING')
           ) OR EXISTS (
             SELECT 1 FROM steps st JOIN runs r ON r.run_id = st.run_id
             WHERE r.session_id = s.session_id
-              AND st.status IN ('MODEL_STREAMING','WAITING_CALLS')
+              AND st.state IN ('RUNNING','WAITING')
           ) OR EXISTS (
             SELECT 1 FROM model_attempts ma WHERE ma.session_id = s.session_id
-              AND ma.status IN ('PREPARED','STREAMING')
+              AND ma.state IN ('PREPARED','RUNNING')
           ) OR EXISTS (
             SELECT 1 FROM calls c JOIN steps st ON st.step_id = c.step_id
               JOIN runs r ON r.run_id = st.run_id
             WHERE r.session_id = s.session_id
-              AND c.state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+              AND c.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
           )
         ) LIMIT 1
       `).get(taskId)
@@ -2510,12 +2573,13 @@ export class LensStore {
       const failed = this.#requireRun(failedRunId)
       this.#expectRevision(failed, expectedFailedRevision)
       if (stringField(failed, 'session_id') !== sessionId
-        || stringField(failed, 'status') !== 'FAILED'
+        || stringField(failed, 'state') !== 'TERMINAL'
+        || nullableField(failed, 'outcome') !== 'failed'
         || nullableField(failed, 'error_code') !== 'COMPACTION_FAILED') {
         throw lensError('RUN_NOT_RETRYABLE', 'Only an Automatic Compaction failure can be retried.', 409)
       }
       const latestFailedId = this.database.prepare(`
-        SELECT run_id FROM runs WHERE session_id = ? AND status = 'FAILED'
+        SELECT run_id FROM runs WHERE session_id = ? AND state = 'TERMINAL' AND outcome = 'failed'
         ORDER BY created_at DESC, run_id DESC LIMIT 1
       `).pluck().get(sessionId) as string | undefined
       const alreadyRetried = this.database.prepare(
@@ -2537,8 +2601,8 @@ export class LensStore {
       this.database.prepare(`
         INSERT INTO runs(
           run_id, session_id, retry_of_run_id, goal_message_ids_json,
-          initial_step_pending, tool_continuation_pending, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'READY', ?)
+          initial_step_pending, tool_continuation_pending, status, state, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'READY', 'READY', ?)
       `).run(
         runId,
         sessionId,
@@ -2569,10 +2633,10 @@ export class LensStore {
       const runtime = this.database.prepare(`
         SELECT 1 FROM agents a
         JOIN agent_sessions s ON s.agent_id = a.agent_id
-        LEFT JOIN runs r ON r.session_id = s.session_id AND r.status IN ('READY','RUNNING','WAITING')
-        LEFT JOIN steps st ON st.run_id = r.run_id AND st.status IN ('MODEL_STREAMING','WAITING_CALLS')
-        LEFT JOIN model_attempts ma ON ma.session_id = s.session_id AND ma.status IN ('PREPARED','STREAMING')
-        LEFT JOIN calls c ON c.step_id = st.step_id AND c.state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+        LEFT JOIN runs r ON r.session_id = s.session_id AND r.state IN ('READY','RUNNING','WAITING')
+        LEFT JOIN steps st ON st.run_id = r.run_id AND st.state IN ('RUNNING','WAITING')
+        LEFT JOIN model_attempts ma ON ma.session_id = s.session_id AND ma.state IN ('PREPARED','RUNNING')
+        LEFT JOIN calls c ON c.step_id = st.step_id AND c.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
         WHERE a.task_id = ? AND (r.run_id IS NOT NULL OR st.step_id IS NOT NULL
           OR ma.attempt_id IS NOT NULL OR c.call_id IS NOT NULL) LIMIT 1
       `).get(taskId)
@@ -2860,13 +2924,13 @@ export class LensStore {
       this.#expectRevision(run, expectedRevision)
       const session = this.#requireSession(stringField(run, 'session_id'))
       if (stringField(session, 'agent_id') !== agentId) throw lensError('RUN_NOT_FOUND', 'Run not found.', 404)
-      if (!['READY', 'RUNNING', 'WAITING'].includes(stringField(run, 'status'))) {
+      if (!['READY', 'RUNNING', 'WAITING'].includes(stringField(run, 'state'))) {
         throw lensError('RUN_TERMINAL', 'The Run is already terminal.', 409)
       }
       const timestamp = now()
       const activeAttempts = this.database.prepare(`
         SELECT ma.* FROM model_attempts ma
-        WHERE ma.status IN ('PREPARED','STREAMING') AND (
+        WHERE ma.state IN ('PREPARED','RUNNING') AND (
           ma.step_id IN (SELECT step_id FROM steps WHERE run_id = ?)
           OR ma.operation_run_id = ?
         )
@@ -2874,31 +2938,32 @@ export class LensStore {
       `).all(runId, runId) as Row[]
       const activeCalls = this.database.prepare(`
         SELECT c.* FROM calls c JOIN steps st ON st.step_id = c.step_id
-        WHERE st.run_id = ? AND c.state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+        WHERE st.run_id = ? AND c.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
         ORDER BY c.call_ordinal, c.call_id
       `).all(runId) as Row[]
       const activeSteps = this.database.prepare(`
-        SELECT * FROM steps WHERE run_id = ? AND status IN ('MODEL_STREAMING','WAITING_CALLS')
+        SELECT * FROM steps WHERE run_id = ? AND state IN ('RUNNING','WAITING')
         ORDER BY step_ordinal, step_id
       `).all(runId) as Row[]
       const executingCallIds = activeCalls
-        .filter((call) => stringField(call, 'state') === 'EXECUTING')
+        .filter((call) => stringField(call, 'lifecycle_state') === 'RUNNING')
         .map((call) => stringField(call, 'call_id'))
       const autoReviewCallIds = activeCalls
-        .filter((call) => stringField(call, 'state') === 'WAITING_REVIEW')
+        .filter((call) => stringField(call, 'lifecycle_state') === 'WAITING'
+          && nullableField(call, 'wait_reason') === 'policy_review')
         .map((call) => stringField(call, 'call_id'))
       this.database.prepare(`
-        UPDATE model_attempts SET status = 'CANCELLED', ended_at = ?, error_code = 'WORKER_CANCELLED', revision = revision + 1
-        WHERE status IN ('PREPARED','STREAMING') AND (
+        UPDATE model_attempts SET state = 'TERMINAL', outcome = 'cancelled', ended_at = ?, error_code = 'WORKER_CANCELLED', revision = revision + 1
+        WHERE state IN ('PREPARED','RUNNING') AND (
           step_id IN (SELECT step_id FROM steps WHERE run_id = ?)
           OR operation_run_id = ?
         )
       `).run(timestamp, runId, runId)
       this.database.prepare(`
-        UPDATE steps SET status = 'CANCELLED', stream_closed = 1,
+        UPDATE steps SET state = 'TERMINAL', outcome = 'cancelled', stream_closed = 1,
           stream_closed_at = coalesce(stream_closed_at, ?), ended_at = ?,
           error_code = 'WORKER_CANCELLED', revision = revision + 1
-        WHERE run_id = ? AND status IN ('MODEL_STREAMING','WAITING_CALLS')
+        WHERE run_id = ? AND state IN ('RUNNING','WAITING')
       `).run(timestamp, timestamp, runId)
       this.#cancelCallsForRun(runId, timestamp, 'cancelled')
       this.database.prepare(`
@@ -2928,7 +2993,7 @@ export class LensStore {
         )
       }
       this.database.prepare(`
-        UPDATE runs SET status = 'CANCELLED', ended_at = ?, error_code = 'WORKER_CANCELLED', revision = revision + 1
+        UPDATE runs SET state = 'TERMINAL', outcome = 'cancelled', ended_at = ?, error_code = 'WORKER_CANCELLED', revision = revision + 1
         WHERE run_id = ?
       `).run(timestamp, runId)
       this.#ensurePendingRun(stringField(run, 'session_id'), timestamp)
@@ -2995,13 +3060,15 @@ export class LensStore {
       }
       const callId = createId('call')
       const timestamp = now()
+      const initialState = input.initialState ?? 'QUEUED'
+      const lifecycle = canonicalCallAdmission(initialState)
       this.database.prepare(`
         INSERT INTO calls(
           call_id, source, requested_capability, capability_id,
            capability_definition_digest, arguments_json, effect_scope,
-           concurrency_json, state, client_id, client_request_id,
+           concurrency_json, state, lifecycle_state, wait_reason, client_id, client_request_id,
            client_request_digest, created_at, user_prompt_json
-         ) VALUES (?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         callId,
         input.requestedCapability,
@@ -3010,7 +3077,9 @@ export class LensStore {
         canonicalJson(input.arguments),
         input.effectScope,
          canonicalJson(input.concurrency),
-         input.initialState ?? 'QUEUED',
+         initialState,
+         lifecycle.state,
+         lifecycle.waitReason,
          input.clientId,
          input.idempotencyKey,
          input.requestDigest,
@@ -3040,16 +3109,34 @@ export class LensStore {
     return this.#write(() => {
       const call = this.#requireCall(callId)
       this.#expectRevision(call, expectedRevision)
-      if (stringField(call, 'state') !== 'QUEUED') {
+      if (stringField(call, 'lifecycle_state') !== 'QUEUED') {
         throw lensError('CALL_STATE_CONFLICT', 'The Call is not queued.', 409)
       }
       const partitionId = nullableField(call, 'partition_id')
       if (partitionId !== null) {
         const partition = this.database.prepare('SELECT * FROM call_partitions WHERE partition_id = ?').get(partitionId) as Row
-        const blocker = this.database.prepare(`
-          SELECT 1 FROM call_partitions
-          WHERE attempt_id = ? AND partition_ordinal < ? AND completed_at IS NULL LIMIT 1
-        `).get(stringField(partition, 'attempt_id'), numberField(partition, 'partition_ordinal'))
+        const parentCallId = nullableField(call, 'parent_call_id')
+        const blocker = parentCallId === null
+          ? this.database.prepare(`
+              SELECT 1 FROM call_partitions
+              WHERE attempt_id = ? AND partition_ordinal < ? AND completed_at IS NULL LIMIT 1
+            `).get(stringField(partition, 'attempt_id'), numberField(partition, 'partition_ordinal'))
+          : this.database.prepare(`
+              SELECT 1 FROM call_partitions p
+              WHERE p.attempt_id = ? AND p.partition_ordinal < ? AND p.completed_at IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM calls parent
+                  WHERE parent.call_id = ? AND parent.partition_id = p.partition_id
+                    AND parent.attempt_id = p.attempt_id
+                    AND parent.requested_capability = 'programmatic_tool_run'
+                    AND parent.lifecycle_state = 'RUNNING'
+                )
+              LIMIT 1
+            `).get(
+              stringField(partition, 'attempt_id'),
+              numberField(partition, 'partition_ordinal'),
+              parentCallId
+            )
         if (blocker !== undefined) throw lensError('PARTITION_CONFLICT', 'A previous Partition is not complete.', 409)
         if (stringField(partition, 'kind') === 'serial') {
           const other = this.database.prepare(`
@@ -3063,7 +3150,8 @@ export class LensStore {
       }
       const timestamp = now()
       this.database.prepare(`
-        UPDATE calls SET state = 'EXECUTING', started_at = ?, revision = revision + 1 WHERE call_id = ?
+        UPDATE calls SET lifecycle_state = 'RUNNING', wait_reason = NULL,
+          started_at = ?, revision = revision + 1 WHERE call_id = ?
       `).run(timestamp, callId)
       return {
         value: callSummary(this.#requireCall(callId)),
@@ -3082,7 +3170,7 @@ export class LensStore {
     return this.#write<Row>(() => {
       const call = this.#requireCall(input.callId)
       this.#expectRevision(call, input.expectedRevision)
-      if (stringField(call, 'state') !== 'EXECUTING') {
+      if (stringField(call, 'lifecycle_state') !== 'RUNNING') {
         throw lensError('CALL_STATE_CONFLICT', 'The Call is not executing.', 409)
       }
       const promptJson = canonicalJson(input.prompt)
@@ -3090,7 +3178,8 @@ export class LensStore {
         ? null
         : canonicalJson(input.continuation)
       this.database.prepare(`
-        UPDATE calls SET state = 'WAITING_USER', outcome = NULL, error_code = NULL,
+        UPDATE calls SET lifecycle_state = 'WAITING', wait_reason = 'user_input',
+          outcome = NULL, error_code = NULL,
           user_prompt_json = ?, adapter_state_json = ?, revision = revision + 1
         WHERE call_id = ?
       `).run(promptJson, continuationJson, input.callId)
@@ -3125,8 +3214,17 @@ export class LensStore {
     return this.#write(() => {
       const call = this.#requireCall(input.callId)
       this.#expectRevision(call, input.expectedRevision)
-      if (stringField(call, 'state') !== 'EXECUTING') {
+      if (stringField(call, 'lifecycle_state') !== 'RUNNING') {
         throw lensError('CALL_STATE_CONFLICT', 'The Call is not executing.', 409)
+      }
+      if (nullableField(call, 'parent_call_id') === null
+        && stringField(call, 'requested_capability') === 'programmatic_tool_run') {
+        const unfinishedNested = this.database.prepare(`
+          SELECT 1 FROM calls WHERE parent_call_id = ? AND lifecycle_state <> 'TERMINAL' LIMIT 1
+        `).get(input.callId)
+        if (unfinishedNested !== undefined) {
+          throw lensError('CALL_STATE_CONFLICT', 'The Programmatic Tool Call still has active nested Calls.', 409)
+        }
       }
       const timestamp = now()
       const resultId = this.#insertResult(call, timestamp, input.text, input.structured, input.truncated)
@@ -3149,7 +3247,8 @@ export class LensStore {
         `).run(resultId, artifact.artifactId, ordinal + 1)
       }
       this.database.prepare(`
-        UPDATE calls SET state = 'COMPLETED', outcome = ?, outcome_unknown = ?,
+        UPDATE calls SET lifecycle_state = 'TERMINAL', wait_reason = NULL, state = 'COMPLETED',
+          outcome = ?, outcome_unknown = ?,
           error_code = ?, user_prompt_json = NULL, adapter_state_json = NULL,
           completed_at = ?, revision = revision + 1 WHERE call_id = ?
       `).run(
@@ -3162,7 +3261,7 @@ export class LensStore {
       const partitionId = nullableField(call, 'partition_id')
       if (partitionId !== null) {
         const pending = this.database.prepare(`
-          SELECT 1 FROM calls WHERE partition_id = ? AND state NOT IN ('COMPLETED','YIELDED') LIMIT 1
+          SELECT 1 FROM calls WHERE partition_id = ? AND lifecycle_state <> 'TERMINAL' LIMIT 1
         `).get(partitionId)
         const closed = this.database.prepare(`
           SELECT is_closed FROM call_partitions WHERE partition_id = ?
@@ -3190,9 +3289,12 @@ export class LensStore {
     return this.#write<Row>(() => {
       const call = this.#requireCall(callId)
       this.#expectRevision(call, expectedRevision)
-      const state = stringField(call, 'state')
+      const state = stringField(call, 'lifecycle_state')
+      const waitReason = nullableField(call, 'wait_reason')
       if (decision === 'approve' || decision === 'reject') {
-        if (state !== 'WAITING_USER') throw lensError('CALL_STATE_CONFLICT', 'The Call is not waiting for the user.', 409)
+        if (state !== 'WAITING' || waitReason !== 'user_input') {
+          throw lensError('CALL_STATE_CONFLICT', 'The Call is not waiting for the user.', 409)
+        }
       }
       if (decision === 'approve') {
         if (nullableField(call, 'capability_id') === 'ask_user') {
@@ -3204,18 +3306,21 @@ export class LensStore {
         if (prompt?.kind === 'mcp_input_required') {
           throw lensError('CALL_STATE_CONFLICT', 'MCP input-required Calls require an answer payload.', 409)
         }
-        this.database.prepare(`UPDATE calls SET state = 'QUEUED', revision = revision + 1 WHERE call_id = ?`).run(callId)
+        this.database.prepare(`
+          UPDATE calls SET lifecycle_state = 'QUEUED', wait_reason = NULL,
+            revision = revision + 1 WHERE call_id = ?
+        `).run(callId)
         return {
           value: { call: callSummary(this.#requireCall(callId)), result: null },
           changes: [entity('call', callId, nullableField(call, 'step_id'), `/api/v1/calls/${callId}`, expectedRevision + 1, 'updated')],
           collectionKeys: ['calls']
         }
       }
-      if (!['WAITING_REVIEW', 'WAITING_USER', 'QUEUED', 'EXECUTING'].includes(state)) {
+      if (!['WAITING', 'QUEUED', 'RUNNING'].includes(state)) {
         throw lensError('CALL_STATE_CONFLICT', 'The Call is already terminal.', 409)
       }
       const timestamp = now()
-      const outcomeUnknown = state === 'EXECUTING'
+      const outcomeUnknown = state === 'RUNNING'
       this.#completeCancelledCall(
         call,
         timestamp,
@@ -3238,12 +3343,15 @@ export class LensStore {
   async answerCall(callId: string, expectedRevision: number, answer: unknown): Promise<Row> {
     const initialCall = this.#requireCall(callId)
     this.#expectRevision(initialCall, expectedRevision)
-    const initialState = stringField(initialCall, 'state')
+    const initialState = stringField(initialCall, 'lifecycle_state')
+    const initialWaitReason = nullableField(initialCall, 'wait_reason')
     const initialPrompt = nullableField(initialCall, 'user_prompt_json') === null
       ? null
       : parseJsonValue(stringField(initialCall, 'user_prompt_json'))
     const initialPromptRecord = asRecord(initialPrompt)
-    const mcpResponses = initialState === 'WAITING_USER' && initialPromptRecord?.kind === 'mcp_input_required'
+    const mcpResponses = initialState === 'WAITING'
+      && initialWaitReason === 'user_input'
+      && initialPromptRecord?.kind === 'mcp_input_required'
       ? prepareMcpAnswer(
           initialPromptRecord,
           parseOptionalJsonRecord(nullableField(initialCall, 'adapter_state_json')),
@@ -3253,7 +3361,8 @@ export class LensStore {
     return this.#write<Row>(() => {
       const call = this.#requireCall(callId)
       this.#expectRevision(call, expectedRevision)
-      if (stringField(call, 'state') !== 'WAITING_USER') {
+      if (stringField(call, 'lifecycle_state') !== 'WAITING'
+        || nullableField(call, 'wait_reason') !== 'user_input') {
         throw lensError('CALL_STATE_CONFLICT', 'The Call is not waiting for a user answer.', 409)
       }
       const prompt = nullableField(call, 'user_prompt_json') === null
@@ -3267,7 +3376,8 @@ export class LensStore {
         }
         if (decision === 'approve') {
           this.database.prepare(`
-            UPDATE calls SET state = 'QUEUED', user_prompt_json = NULL, revision = revision + 1
+            UPDATE calls SET lifecycle_state = 'QUEUED', wait_reason = NULL,
+              user_prompt_json = NULL, revision = revision + 1
             WHERE call_id = ?
           `).run(callId)
           return {
@@ -3303,7 +3413,7 @@ export class LensStore {
           inputResponses: responses
         }
         this.database.prepare(`
-          UPDATE calls SET state = 'QUEUED', user_prompt_json = NULL,
+          UPDATE calls SET lifecycle_state = 'QUEUED', wait_reason = NULL, user_prompt_json = NULL,
             adapter_state_json = ?, revision = revision + 1 WHERE call_id = ?
         `).run(canonicalJson(nextContinuation), callId)
         return {
@@ -3324,7 +3434,8 @@ export class LensStore {
         false
       )
       this.database.prepare(`
-        UPDATE calls SET state = 'COMPLETED', outcome = 'success', error_code = NULL,
+        UPDATE calls SET lifecycle_state = 'TERMINAL', wait_reason = NULL, state = 'COMPLETED',
+          outcome = 'success', error_code = NULL,
           user_prompt_json = NULL, adapter_state_json = NULL,
           completed_at = ?, revision = revision + 1 WHERE call_id = ?
       `).run(timestamp, callId)
@@ -3355,6 +3466,7 @@ export class LensStore {
     return {
       summary: callSummary(call),
       provider_call_id: nullableField(call, 'provider_call_id'),
+      parent_call_id: nullableField(call, 'parent_call_id'),
       arguments: call.arguments_json === null ? null : JSON.parse(stringField(call, 'arguments_json')),
       concurrency: JSON.parse(stringField(call, 'concurrency_json')),
       user_prompt: nullableField(call, 'user_prompt_json') === null
@@ -3375,12 +3487,17 @@ export class LensStore {
     }
   }
 
-  callsPage(source?: 'user' | 'llm', state?: string, window?: StorePageWindow): StoreWindowedPage<Row> {
+  callsPage(filter: CallPageFilter = {}, window?: StorePageWindow): StoreWindowedPage<Row> {
     const transaction = this.database.transaction(() => {
       const clauses: string[] = []
       const parameters: Array<string | number> = []
-      if (source !== undefined) { clauses.push('c.source = ?'); parameters.push(source) }
-      if (state !== undefined) { clauses.push('c.state = ?'); parameters.push(state) }
+      if (filter.source !== undefined) { clauses.push('c.source = ?'); parameters.push(filter.source) }
+      if (filter.state !== undefined) { clauses.push('c.lifecycle_state = ?'); parameters.push(filter.state) }
+      if (filter.waitReason !== undefined) { clauses.push('c.wait_reason = ?'); parameters.push(filter.waitReason) }
+      if (filter.outcome !== undefined) { clauses.push('c.outcome = ?'); parameters.push(filter.outcome) }
+      if (filter.yielded !== undefined) {
+        clauses.push(filter.yielded ? 'c.yielded_at IS NOT NULL' : 'c.yielded_at IS NULL')
+      }
       const after = pairCursor(window?.after, 'string', 'string')
       if (after !== null) {
         clauses.push('(c.created_at > ? OR (c.created_at = ? AND c.call_id > ?))')
@@ -4122,7 +4239,7 @@ export class LensStore {
     const session = this.#requireSessionByAgent(agentId)
     const sessionId = stringField(session, 'session_id')
     const run = this.#requireRun(runId)
-    if (stringField(run, 'session_id') !== sessionId || stringField(run, 'status') !== 'READY') {
+    if (stringField(run, 'session_id') !== sessionId || stringField(run, 'state') !== 'READY') {
       throw lensError('RUN_TERMINAL', 'Automatic Compaction requires the current READY Run.', 409)
     }
     const preview = this.contextPreview(
@@ -4175,7 +4292,7 @@ export class LensStore {
     const step = this.#requireStep(stepId)
     if (stringField(run, 'session_id') !== stringField(session, 'session_id')
       || stringField(step, 'run_id') !== runId
-      || stringField(step, 'status') !== 'MODEL_STREAMING'
+      || stringField(step, 'state') !== 'RUNNING'
       || numberField(step, 'reactive_compaction_attempted') !== 0
       || this.database.prepare('SELECT 1 FROM calls WHERE step_id = ? LIMIT 1').get(stepId) !== undefined) {
       throw lensError('MODEL_ATTEMPT_CONFLICT', 'Reactive Compaction is not allowed for this Step.', 409)
@@ -4224,14 +4341,14 @@ export class LensStore {
         if (input.runId === undefined) throw lensError('MODEL_ATTEMPT_CONFLICT', 'Runtime Compaction requires a Run.', 409)
         const run = this.#requireRun(input.runId)
         if (stringField(run, 'session_id') !== sessionId
-          || (purpose === 'automatic' && stringField(run, 'status') !== 'READY')) {
+          || (purpose === 'automatic' && stringField(run, 'state') !== 'READY')) {
           throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Compaction Run is invalid.', 409)
         }
         if (purpose === 'reactive') {
           if (input.stepId === undefined) throw lensError('MODEL_ATTEMPT_CONFLICT', 'Reactive Compaction requires a Step.', 409)
           const step = this.#requireStep(input.stepId)
           if (stringField(step, 'run_id') !== input.runId
-            || stringField(step, 'status') !== 'MODEL_STREAMING'
+            || stringField(step, 'state') !== 'RUNNING'
             || numberField(step, 'reactive_compaction_attempted') !== 0) {
             throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Reactive Compaction Step is invalid.', 409)
           }
@@ -4251,14 +4368,14 @@ export class LensStore {
         INSERT INTO model_attempts(
           attempt_id, attempt_kind, session_id, operation_id, operation_purpose,
           operation_run_id, operation_step_id,
-          attempt_ordinal, status, reason, model_reference, model_reasoning_effort,
+          attempt_ordinal, status, state, reason, model_reference, model_reasoning_effort,
           context_revision, context_high_water, work_context_revision, work_context_digest,
           request_context_frame_digest, token_estimate_json,
           source_digest, profile_id, profile_version,
           profile_digest, input_digest, provider_request_digest, preparation_digest,
           context_projection_digest, context_budget_plan_json, preparation_metadata_json,
           prompt_prefix_manifest_json, provider_cache_json, created_at
-        ) VALUES (?, 'compaction', ?, ?, ?, ?, ?, 1, 'PREPARED', 'initial', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, 'compaction', ?, ?, ?, ?, ?, 1, 'PREPARED', 'PREPARED', 'initial', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         attemptId,
         sessionId,
@@ -4317,7 +4434,8 @@ export class LensStore {
       const operationId = nullableField(source, 'operation_id')
       if (attemptKind !== 'compaction'
         || operationId === null
-        || stringField(source, 'status') !== 'FAILED'
+        || stringField(source, 'state') !== 'TERMINAL'
+        || nullableField(source, 'outcome') !== 'failed'
         || source.content_started_at !== null) {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The operation ModelAttempt cannot be retried.', 409)
       }
@@ -4335,7 +4453,8 @@ export class LensStore {
       }
       if (this.database.prepare(`
         SELECT 1 FROM model_attempts
-        WHERE attempt_kind = ? AND operation_id = ? AND status IN ('PREPARED','STREAMING','COMPLETED')
+        WHERE attempt_kind = ? AND operation_id = ?
+          AND (state IN ('PREPARED','RUNNING') OR (state = 'TERMINAL' AND outcome = 'success'))
         LIMIT 1
       `).get(attemptKind, operationId) !== undefined) {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The operation already has an active or successful ModelAttempt.', 409)
@@ -4349,12 +4468,12 @@ export class LensStore {
         ).get(stringField(run, 'session_id')) !== undefined
           || numberField(run, 'initial_step_pending') === 1
           || numberField(run, 'tool_continuation_pending') === 1
-        if (stringField(run, 'status') !== 'READY' || !hasPendingWork) {
+        if (stringField(run, 'state') !== 'READY' || !hasPendingWork) {
           throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Automatic Compaction Run is no longer eligible.', 409)
         }
       } else if (purpose === 'reactive') {
         const step = this.#requireStep(stringField(source, 'operation_step_id'))
-        if (stringField(step, 'status') !== 'MODEL_STREAMING'
+        if (stringField(step, 'state') !== 'RUNNING'
           || this.database.prepare('SELECT 1 FROM calls WHERE step_id = ? LIMIT 1')
             .get(stringField(step, 'step_id')) !== undefined) {
           throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Reactive Compaction Step is no longer eligible.', 409)
@@ -4410,7 +4529,7 @@ export class LensStore {
         INSERT INTO model_attempts(
           attempt_id, attempt_kind, session_id, operation_id, operation_purpose,
           operation_run_id, operation_step_id, attempt_ordinal,
-          status, reason, model_reference, model_reasoning_effort, context_revision,
+          status, state, reason, model_reference, model_reasoning_effort, context_revision,
           context_high_water, work_context_revision, work_context_digest,
           request_context_frame_digest, token_estimate_json,
           source_digest, profile_id, profile_version, profile_digest,
@@ -4418,7 +4537,7 @@ export class LensStore {
           context_budget_plan_json, preparation_metadata_json, prompt_prefix_manifest_json,
           provider_cache_json, created_at
         ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED',
+          ?, ?, ?, ?, ?, ?, ?, ?, 'PREPARED', 'PREPARED',
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
@@ -4473,7 +4592,7 @@ export class LensStore {
     return this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
       if (stringField(attempt, 'attempt_kind') !== 'compaction'
-        || stringField(attempt, 'status') !== 'STREAMING'
+        || stringField(attempt, 'state') !== 'RUNNING'
         || summaryText.trim().length === 0
         || (usage !== undefined && maximumOutputTokens !== undefined
           && usage.outputTokens > maximumOutputTokens)) {
@@ -4481,7 +4600,7 @@ export class LensStore {
       }
       const timestamp = now()
       this.database.prepare(`
-        UPDATE model_attempts SET status = 'COMPLETED', output_json = ?,
+        UPDATE model_attempts SET state = 'TERMINAL', outcome = 'success', output_json = ?,
           provider_input_tokens = ?, provider_output_tokens = ?, provider_context_window_tokens = ?,
           ended_at = ?, revision = revision + 1
         WHERE attempt_id = ?
@@ -4500,11 +4619,11 @@ export class LensStore {
   async failCompactionAttempt(attemptId: string, errorCode: string): Promise<void> {
     await this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
-      if (!['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))) {
+      if (!['PREPARED', 'RUNNING'].includes(stringField(attempt, 'state'))) {
         return { value: undefined, changes: [] }
       }
       this.database.prepare(`
-        UPDATE model_attempts SET status = 'FAILED', ended_at = ?, error_code = ?, revision = revision + 1
+        UPDATE model_attempts SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1
         WHERE attempt_id = ?
       `).run(now(), errorCode, attemptId)
       return {
@@ -4525,11 +4644,12 @@ export class LensStore {
       const operationId = nullableField(attempt, 'operation_id')
       const priorFailure = parseOptionalJsonRecord(nullableField(attempt, 'output_json'))
       const finalizingRetryFailure = disposition === 'final'
-        && stringField(attempt, 'status') === 'FAILED'
+        && stringField(attempt, 'state') === 'TERMINAL'
+        && nullableField(attempt, 'outcome') === 'failed'
         && priorFailure?.failure_disposition === 'retry'
       if (attemptKind !== 'compaction'
         || operationId === null
-        || (!['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))
+        || (!['PREPARED', 'RUNNING'].includes(stringField(attempt, 'state'))
           && !finalizingRetryFailure)
         || (disposition === 'retry' && attempt.content_started_at !== null)) {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The operation ModelAttempt cannot be failed.', 409)
@@ -4544,7 +4664,7 @@ export class LensStore {
       }
       const timestamp = now()
       this.database.prepare(`
-        UPDATE model_attempts SET status = 'FAILED', output_json = ?, ended_at = ?,
+        UPDATE model_attempts SET state = 'TERMINAL', outcome = 'failed', output_json = ?, ended_at = ?,
           error_code = ?, revision = revision + 1 WHERE attempt_id = ?
       `).run(canonicalJson({ failure_disposition: disposition }), timestamp, errorCode, attemptId)
       const changes: ChangedEntityRef[] = [entity(
@@ -4557,11 +4677,11 @@ export class LensStore {
         if (purpose === 'automatic') {
           const runId = stringField(attempt, 'operation_run_id')
           const run = this.#requireRun(runId)
-          if (stringField(run, 'status') !== 'READY') {
+          if (stringField(run, 'state') !== 'READY') {
             throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Automatic Compaction Run is no longer ready.', 409)
           }
           this.database.prepare(`
-            UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+            UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED',
               revision = revision + 1 WHERE run_id = ?
           `).run(timestamp, runId)
           const session = this.#requireSession(stringField(run, 'session_id'))
@@ -4574,16 +4694,16 @@ export class LensStore {
           const stepId = stringField(attempt, 'operation_step_id')
           const step = this.#requireStep(stepId)
           const run = this.#requireRun(stringField(step, 'run_id'))
-          if (stringField(step, 'status') !== 'MODEL_STREAMING') {
+          if (stringField(step, 'state') !== 'RUNNING') {
             throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Reactive Compaction Step is no longer active.', 409)
           }
           this.database.prepare(`
-            UPDATE steps SET status = 'FAILED', stream_closed = 1, stream_closed_at = ?,
+            UPDATE steps SET state = 'TERMINAL', outcome = 'failed', stream_closed = 1, stream_closed_at = ?,
               ended_at = ?, error_code = 'COMPACTION_FAILED', revision = revision + 1
             WHERE step_id = ?
           `).run(timestamp, timestamp, stepId)
           this.database.prepare(`
-            UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+            UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED',
               revision = revision + 1 WHERE run_id = ?
           `).run(timestamp, stringField(run, 'run_id'))
           this.#ensurePendingRun(stringField(run, 'session_id'), timestamp)
@@ -4611,7 +4731,7 @@ export class LensStore {
   async failAutomaticCompaction(runId: string, attemptId?: string): Promise<void> {
     await this.#write(() => {
       const run = this.#requireRun(runId)
-      if (stringField(run, 'status') !== 'READY') return { value: undefined, changes: [] }
+      if (stringField(run, 'state') !== 'READY') return { value: undefined, changes: [] }
       const timestamp = now()
       const changes: ChangedEntityRef[] = []
       if (attemptId !== undefined) {
@@ -4620,9 +4740,9 @@ export class LensStore {
           || nullableField(attempt, 'operation_purpose') !== 'automatic') {
           throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Automatic Compaction Attempt is invalid.', 409)
         }
-        if (['PREPARED', 'STREAMING'].includes(stringField(attempt, 'status'))) {
+        if (['PREPARED', 'RUNNING'].includes(stringField(attempt, 'state'))) {
           this.database.prepare(`
-            UPDATE model_attempts SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+            UPDATE model_attempts SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED',
               revision = revision + 1 WHERE attempt_id = ?
           `).run(timestamp, attemptId)
           changes.push(entity(
@@ -4632,7 +4752,7 @@ export class LensStore {
         }
       }
       this.database.prepare(`
-        UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED', revision = revision + 1
+        UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED', revision = revision + 1
         WHERE run_id = ?
       `).run(timestamp, runId)
       const session = this.#requireSession(stringField(run, 'session_id'))
@@ -4661,7 +4781,8 @@ export class LensStore {
       const sessionId = stringField(session, 'session_id')
       const purpose = input.purpose ?? 'manual'
       if (stringField(attempt, 'attempt_kind') !== 'compaction'
-        || stringField(attempt, 'status') !== 'COMPLETED'
+        || stringField(attempt, 'state') !== 'TERMINAL'
+        || nullableField(attempt, 'outcome') !== 'success'
         || nullableField(attempt, 'operation_id') !== input.operationId
         || nullableField(attempt, 'operation_purpose') !== purpose
         || nullableField(attempt, 'operation_run_id') !== (input.runId ?? null)
@@ -4804,12 +4925,12 @@ export class LensStore {
       `).run(ordinal, timestamp, sessionId)
       if (purpose === 'automatic') {
         const run = input.runId === undefined ? undefined : this.#requireRun(input.runId)
-        if (run === undefined || stringField(run, 'status') !== 'READY' || stringField(run, 'session_id') !== sessionId) {
+        if (run === undefined || stringField(run, 'state') !== 'READY' || stringField(run, 'session_id') !== sessionId) {
           throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Automatic Compaction Run changed.', 409)
         }
       } else if (purpose === 'reactive') {
         const step = input.stepId === undefined ? undefined : this.#requireStep(input.stepId)
-        if (step === undefined || stringField(step, 'status') !== 'MODEL_STREAMING'
+        if (step === undefined || stringField(step, 'state') !== 'RUNNING'
           || numberField(step, 'reactive_compaction_attempted') !== 0) {
           throw lensError('MODEL_ATTEMPT_CONFLICT', 'The Reactive Compaction Step changed.', 409)
         }
@@ -5252,28 +5373,68 @@ export class LensStore {
   async loadCapabilitiesFromSearch(
     agentId: string,
     capabilityIds: readonly string[],
-    allowedCapabilityIds: readonly string[]
-  ): Promise<readonly string[]> {
+    allowedCapabilityIds: readonly string[],
+    definitionRefreshes: readonly DefinitionSnapshot[] = []
+  ): Promise<{
+    readonly loaded: readonly string[]
+    readonly refreshed: readonly string[]
+  }> {
     return this.#write(() => {
-      this.#requireAgent(agentId)
+      const agent = this.#requireAgent(agentId)
       if (capabilityIds.some((id) => !allowedCapabilityIds.includes(id))) {
         throw lensError('CALL_ARGUMENTS_INVALID', 'A requested Capability was not returned by this search.', 422)
       }
-      const timestamp = now()
-      const loaded: string[] = []
-      for (const capabilityId of capabilityIds) {
+      const requestedIds = new Set(capabilityIds)
+      const refreshById = new Map(definitionRefreshes.map((snapshot) => [snapshot.definition.id, snapshot]))
+      if (refreshById.size !== definitionRefreshes.length
+        || definitionRefreshes.some((snapshot) => !requestedIds.has(snapshot.definition.id))) {
+        throw lensError('CALL_ARGUMENTS_INVALID', 'A Capability refresh does not belong to this search load.', 422)
+      }
+      const assignedById = new Map(capabilityIds.map((capabilityId) => {
         const assigned = this.database.prepare(`
           SELECT * FROM agent_assigned_capabilities WHERE agent_id = ? AND capability_id = ?
         `).get(agentId, capabilityId) as Row | undefined
         if (assigned === undefined) {
           throw lensError('CAPABILITY_NOT_ASSIGNED', 'A Capability is not assigned to this Agent.', 422)
         }
+        return [capabilityId, assigned] as const
+      }))
+      const timestamp = now()
+      const loaded: string[] = []
+      const refreshed: string[] = []
+      for (const capabilityId of capabilityIds) {
+        const assigned = assignedById.get(capabilityId)
+        if (assigned === undefined) throw new TypeError('The assigned Capability snapshot is unavailable.')
+        const refresh = refreshById.get(capabilityId)
+        const definitionDigest = refresh?.definitionDigest ?? stringField(assigned, 'definition_digest')
+        if (refresh !== undefined && definitionDigest !== stringField(assigned, 'definition_digest')) {
+          this.database.prepare(`
+            UPDATE agent_assigned_capabilities SET
+              definition_version = ?, definition_json = ?, definition_digest = ?,
+              catalog_entry_json = ?, load_mode = ?
+            WHERE agent_id = ? AND capability_id = ?
+          `).run(
+            refresh.definition.version,
+            refresh.definitionJson,
+            refresh.definitionDigest,
+            canonicalJson(refresh.catalogEntry),
+            refresh.definition.loadMode,
+            agentId,
+            capabilityId
+          )
+          refreshed.push(capabilityId)
+        }
         this.database.prepare(`
           INSERT INTO agent_loaded_capabilities(
             agent_id, capability_id, definition_digest, loaded_by, loaded_at
           ) VALUES (?, ?, ?, 'capability_search', ?)
-          ON CONFLICT(agent_id, capability_id) DO NOTHING
-        `).run(agentId, capabilityId, stringField(assigned, 'definition_digest'), timestamp)
+          ON CONFLICT(agent_id, capability_id) DO UPDATE SET
+            definition_digest = excluded.definition_digest,
+            loaded_by = excluded.loaded_by,
+            loaded_at = excluded.loaded_at,
+            revision = agent_loaded_capabilities.revision + 1
+          WHERE agent_loaded_capabilities.definition_digest <> excluded.definition_digest
+        `).run(agentId, capabilityId, definitionDigest, timestamp)
         loaded.push(capabilityId)
       }
       if (loaded.length > 0) {
@@ -5281,11 +5442,32 @@ export class LensStore {
           UPDATE agents SET revision = revision + 1, updated_at = ? WHERE agent_id = ?
         `).run(timestamp, agentId)
       }
+      const changes: ChangedEntityRef[] = loaded.length === 0
+        ? []
+        : [entity('agent', agentId, stringField(agent, 'task_id'), `/api/v1/agents/${agentId}`, null, 'updated')]
+      for (const capabilityId of refreshed) {
+        changes.push(entity(
+          'capability_assignment',
+          `${agentId}:${capabilityId}`,
+          agentId,
+          `/api/v1/agents/${agentId}/capabilities?view=assigned`,
+          null,
+          'updated'
+        ))
+      }
+      for (const capabilityId of loaded) {
+        changes.push(entity(
+          'loaded_capability',
+          `${agentId}:${capabilityId}`,
+          agentId,
+          `/api/v1/agents/${agentId}/capabilities?view=loaded`,
+          null,
+          'updated'
+        ))
+      }
       return {
-        value: loaded,
-        changes: loaded.length === 0
-          ? []
-          : [entity('agent', agentId, stringField(this.#requireAgent(agentId), 'task_id'), `/api/v1/agents/${agentId}`, null, 'updated')],
+        value: { loaded, refreshed },
+        changes,
         collectionKeys: [`agent:${agentId}:capabilities`]
       }
     }, true)
@@ -5325,7 +5507,7 @@ export class LensStore {
     const active = this.database.prepare(`
       SELECT count(*) FROM runs r JOIN agent_sessions s ON s.session_id = r.session_id
       JOIN agents a ON a.agent_id = s.agent_id
-      WHERE a.task_id = ? AND r.status IN ('READY','RUNNING','WAITING')
+      WHERE a.task_id = ? AND r.state IN ('READY','RUNNING','WAITING')
     `).pluck().get(taskId) as number
     return {
       task,
@@ -5455,12 +5637,13 @@ export class LensStore {
     return transaction()
   }
 
-  runsPage(agentId: string, status?: string, window?: StorePageWindow): StoreWindowedPage<Row> {
+  runsPage(agentId: string, filter: RunPageFilter = {}, window?: StorePageWindow): StoreWindowedPage<Row> {
     const transaction = this.database.transaction(() => {
       const session = this.#requireSessionByAgent(agentId)
       const clauses = ['session_id = ?']
       const parameters: Array<string | number> = [stringField(session, 'session_id')]
-      if (status !== undefined) { clauses.push('status = ?'); parameters.push(status) }
+      if (filter.state !== undefined) { clauses.push('state = ?'); parameters.push(filter.state) }
+      if (filter.outcome !== undefined) { clauses.push('outcome = ?'); parameters.push(filter.outcome) }
       const after = pairCursor(window?.after, 'string', 'string')
       if (after !== null) {
         clauses.push('(created_at > ? OR (created_at = ? AND run_id > ?))')
@@ -5567,29 +5750,30 @@ export class LensStore {
       const runs = this.database.prepare(`
         SELECT r.* FROM runs r JOIN agent_sessions s ON s.session_id = r.session_id
         JOIN agents a ON a.agent_id = s.agent_id JOIN tasks t ON t.task_id = a.task_id
-        WHERE t.archived_at IS NULL AND r.status IN ('READY','RUNNING','WAITING')
+        WHERE t.archived_at IS NULL AND r.state IN ('READY','RUNNING','WAITING')
       `).all() as Row[]
       const steps = this.database.prepare(`
         SELECT st.* FROM steps st JOIN runs r ON r.run_id = st.run_id
-        WHERE r.status IN ('READY','RUNNING','WAITING')
-          AND st.status IN ('MODEL_STREAMING','WAITING_CALLS')
+        WHERE r.state IN ('READY','RUNNING','WAITING')
+          AND st.state IN ('RUNNING','WAITING')
       `).all() as Row[]
       const attempts = this.database.prepare(`
         SELECT m.* FROM model_attempts m JOIN agent_sessions s ON s.session_id = m.session_id
         JOIN agents a ON a.agent_id = s.agent_id JOIN tasks t ON t.task_id = a.task_id
-        WHERE t.archived_at IS NULL AND m.status IN ('PREPARED','STREAMING')
+        WHERE t.archived_at IS NULL AND m.state IN ('PREPARED','RUNNING')
       `).all() as Row[]
       const partitions = this.database.prepare(`
         SELECT p.* FROM call_partitions p JOIN steps st ON st.step_id = p.step_id
-        WHERE st.status IN ('MODEL_STREAMING','WAITING_CALLS') AND p.completed_at IS NULL
+        WHERE st.state IN ('RUNNING','WAITING') AND p.completed_at IS NULL
       `).all() as Row[]
       const calls = this.database.prepare(`
-        SELECT * FROM calls WHERE state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+        SELECT * FROM calls WHERE lifecycle_state IN ('WAITING','QUEUED','RUNNING')
       `).all() as Row[]
       const assignments = this.database.prepare('SELECT * FROM agent_assigned_capabilities ORDER BY agent_id, capability_id').all() as Row[]
       const loaded = this.database.prepare('SELECT * FROM agent_loaded_capabilities ORDER BY agent_id, capability_id').all() as Row[]
       const attention = calls
-        .filter((call) => stringField(call, 'state') === 'WAITING_USER')
+        .filter((call) => stringField(call, 'lifecycle_state') === 'WAITING'
+          && nullableField(call, 'wait_reason') === 'user_input')
         .map((call) => ({ code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: stringField(call, 'call_id') }))
       const counts = {
         task_count: tasks.length,
@@ -5636,42 +5820,42 @@ export class LensStore {
   }
 
   async recoverRuntime(): Promise<{ readonly interruptedAttempts: number; readonly interruptedCalls: number }> {
-    return this.#write(() => {
+    const recovered = await this.#write(() => {
       const timestamp = now()
-      const executing = this.database.prepare("SELECT * FROM calls WHERE state = 'EXECUTING'").all() as Row[]
+      const executing = this.database.prepare("SELECT * FROM calls WHERE lifecycle_state = 'RUNNING'").all() as Row[]
       const pendingCalls = this.database.prepare(`
-        SELECT * FROM calls WHERE state IN ('WAITING_REVIEW','WAITING_USER','QUEUED')
-          AND step_id IN (SELECT step_id FROM steps WHERE status IN ('MODEL_STREAMING','WAITING_CALLS'))
+        SELECT * FROM calls WHERE lifecycle_state IN ('WAITING','QUEUED')
+          AND step_id IN (SELECT step_id FROM steps WHERE state IN ('RUNNING','WAITING'))
       `).all() as Row[]
       const activeSteps = this.database.prepare(`
-        SELECT * FROM steps WHERE status IN ('MODEL_STREAMING','WAITING_CALLS')
+        SELECT * FROM steps WHERE state IN ('RUNNING','WAITING')
       `).all() as Row[]
       const activeRuns = this.database.prepare(`
-        SELECT * FROM runs WHERE status IN ('RUNNING','WAITING')
+        SELECT * FROM runs WHERE state IN ('RUNNING','WAITING')
       `).all() as Row[]
       for (const call of executing) this.#completeCancelledCall(call, timestamp, 'interrupted', 'OUTCOME_UNKNOWN', true)
       const attempts = this.database.prepare(`
-        SELECT * FROM model_attempts WHERE status IN ('PREPARED','STREAMING')
+        SELECT * FROM model_attempts WHERE state IN ('PREPARED','RUNNING')
       `).all() as Row[]
       const automaticRunIds = [...new Set(attempts
         .filter((attempt) => stringField(attempt, 'attempt_kind') === 'compaction'
           && nullableField(attempt, 'operation_purpose') === 'automatic')
         .map((attempt) => stringField(attempt, 'operation_run_id')))]
       this.database.prepare(`
-        UPDATE model_attempts SET status = 'INTERRUPTED', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
-        WHERE status IN ('PREPARED','STREAMING')
+        UPDATE model_attempts SET state = 'TERMINAL', outcome = 'interrupted', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
+        WHERE state IN ('PREPARED','RUNNING')
       `).run(timestamp)
       this.database.prepare(`
-        UPDATE calls SET state = 'COMPLETED',
-          auto_review_passed = CASE WHEN state = 'WAITING_REVIEW' THEN 0 ELSE auto_review_passed END,
+        UPDATE calls SET lifecycle_state = 'TERMINAL', wait_reason = NULL, state = 'COMPLETED',
+          auto_review_passed = CASE WHEN wait_reason = 'policy_review' THEN 0 ELSE auto_review_passed END,
           outcome = 'cancelled', error_code = 'RECOVERY_INCOMPLETE',
           user_prompt_json = NULL, adapter_state_json = NULL,
           completed_at = ?, revision = revision + 1
-        WHERE state IN ('WAITING_REVIEW','WAITING_USER','QUEUED')
-          AND step_id IN (SELECT step_id FROM steps WHERE status IN ('MODEL_STREAMING','WAITING_CALLS'))
+        WHERE lifecycle_state IN ('WAITING','QUEUED')
+          AND step_id IN (SELECT step_id FROM steps WHERE state IN ('RUNNING','WAITING'))
       `).run(timestamp)
       const unfinished = this.database.prepare(`
-        SELECT * FROM calls WHERE state = 'COMPLETED' AND outcome = 'cancelled' AND completed_at = ?
+        SELECT * FROM calls WHERE lifecycle_state = 'TERMINAL' AND outcome = 'cancelled' AND completed_at = ?
       `).all(timestamp) as Row[]
       for (const call of unfinished) {
         if (this.database.prepare('SELECT 1 FROM results WHERE call_id = ?').get(stringField(call, 'call_id')) === undefined) {
@@ -5692,20 +5876,20 @@ export class LensStore {
         WHERE state = 'OPEN'
       `).run(timestamp)
       this.database.prepare(`
-        UPDATE steps SET status = 'INTERRUPTED', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
-        WHERE status IN ('MODEL_STREAMING','WAITING_CALLS')
+        UPDATE steps SET state = 'TERMINAL', outcome = 'interrupted', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
+        WHERE state IN ('RUNNING','WAITING')
       `).run(timestamp)
       this.database.prepare(`
-        UPDATE runs SET status = 'INTERRUPTED', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
-        WHERE status IN ('RUNNING','WAITING')
+        UPDATE runs SET state = 'TERMINAL', outcome = 'interrupted', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
+        WHERE state IN ('RUNNING','WAITING')
       `).run(timestamp)
       const automaticRuns: Row[] = []
       for (const runId of automaticRunIds) {
         const run = this.#requireRun(runId)
-        if (stringField(run, 'status') !== 'READY') continue
+        if (stringField(run, 'state') !== 'READY') continue
         automaticRuns.push(run)
         this.database.prepare(`
-          UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+          UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED',
             revision = revision + 1 WHERE run_id = ?
         `).run(timestamp, runId)
       }
@@ -5714,11 +5898,12 @@ export class LensStore {
       `).pluck().all() as string[]
       for (const sessionId of readySessions) {
         const latest = this.database.prepare(`
-          SELECT status, error_code FROM runs WHERE session_id = ?
+          SELECT state, outcome, error_code FROM runs WHERE session_id = ?
           ORDER BY created_at DESC, rowid DESC LIMIT 1
         `).get(sessionId) as Row | undefined
         if (latest !== undefined
-          && stringField(latest, 'status') === 'FAILED'
+          && stringField(latest, 'state') === 'TERMINAL'
+          && nullableField(latest, 'outcome') === 'failed'
           && nullableField(latest, 'error_code') === 'COMPACTION_FAILED') continue
         this.#ensurePendingRun(sessionId, timestamp)
       }
@@ -5754,6 +5939,15 @@ export class LensStore {
         collectionKeys: ['calls']
       }
     }, true)
+    tryWriteLog(this.#logs, {
+      level: recovered.interruptedAttempts > 0 || recovered.interruptedCalls > 0 ? 'warn' : 'info',
+      class: 'operation',
+      event: 'runtime.recovery.completed',
+      component: 'store',
+      stateRevision: this.stateRevision,
+      changeCount: recovered.interruptedAttempts + recovered.interruptedCalls
+    })
+    return recovered
   }
 
   async finalizeShutdown(input: {
@@ -5775,19 +5969,19 @@ export class LensStore {
       const unconfirmedAttemptIds = new Set(input.unconfirmedAttemptIds ?? [])
       const unconfirmedCallIds = new Set(input.unconfirmedCallIds ?? [])
       const activeAttempts = this.database.prepare(`
-        SELECT * FROM model_attempts WHERE status IN ('PREPARED','STREAMING')
+        SELECT * FROM model_attempts WHERE state IN ('PREPARED','RUNNING')
         ORDER BY created_at, attempt_id
       `).all() as Row[]
       const activeCalls = this.database.prepare(`
-        SELECT * FROM calls WHERE state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+        SELECT * FROM calls WHERE lifecycle_state IN ('WAITING','QUEUED','RUNNING')
         ORDER BY call_ordinal, call_id
       `).all() as Row[]
       const activeSteps = this.database.prepare(`
-        SELECT * FROM steps WHERE status IN ('MODEL_STREAMING','WAITING_CALLS')
+        SELECT * FROM steps WHERE state IN ('RUNNING','WAITING')
         ORDER BY step_ordinal, step_id
       `).all() as Row[]
       const activeRuns = this.database.prepare(`
-        SELECT * FROM runs WHERE status IN ('READY','RUNNING','WAITING')
+        SELECT * FROM runs WHERE state IN ('READY','RUNNING','WAITING')
       `).all() as Row[]
 
       const cancelledAttempts: Row[] = []
@@ -5795,13 +5989,13 @@ export class LensStore {
       const automaticCompactionRuns = new Map<string, Row>()
       for (const attempt of activeAttempts) {
         const attemptId = stringField(attempt, 'attempt_id')
-        if (stringField(attempt, 'status') === 'STREAMING' && unconfirmedAttemptIds.has(attemptId)) {
+        if (stringField(attempt, 'state') === 'RUNNING' && unconfirmedAttemptIds.has(attemptId)) {
           preservedAttempts.push(attempt)
           continue
         }
         cancelledAttempts.push(attempt)
         this.database.prepare(`
-          UPDATE model_attempts SET status = 'CANCELLED', ended_at = ?, error_code = 'SHUTDOWN_CANCELLED',
+          UPDATE model_attempts SET state = 'TERMINAL', outcome = 'cancelled', ended_at = ?, error_code = 'SHUTDOWN_CANCELLED',
             revision = revision + 1 WHERE attempt_id = ?
         `).run(timestamp, attemptId)
         if (stringField(attempt, 'attempt_kind') === 'compaction'
@@ -5813,10 +6007,10 @@ export class LensStore {
       const failedCompactionRunRows: Row[] = []
       for (const runId of automaticCompactionRuns.keys()) {
         const run = this.#requireRun(runId)
-        if (['READY', 'RUNNING', 'WAITING'].includes(stringField(run, 'status'))) {
+        if (['READY', 'RUNNING', 'WAITING'].includes(stringField(run, 'state'))) {
           failedCompactionRunRows.push(run)
           this.database.prepare(`
-            UPDATE runs SET status = 'FAILED', ended_at = ?, error_code = 'COMPACTION_FAILED',
+            UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED',
               revision = revision + 1 WHERE run_id = ?
           `).run(timestamp, runId)
         }
@@ -5826,13 +6020,13 @@ export class LensStore {
       const preservedCalls: Row[] = []
       for (const call of activeCalls) {
         const callId = stringField(call, 'call_id')
-        const state = stringField(call, 'state')
-        if (state === 'EXECUTING' && unconfirmedCallIds.has(callId)) {
+        const state = stringField(call, 'lifecycle_state')
+        if (state === 'RUNNING' && unconfirmedCallIds.has(callId)) {
           preservedCalls.push(call)
           continue
         }
         cancelledCalls.push(call)
-        const executing = state === 'EXECUTING'
+        const executing = state === 'RUNNING'
         this.#completeCancelledCall(
           call,
           timestamp,
@@ -5901,7 +6095,7 @@ export class LensStore {
           }
         }
         this.database.prepare(`
-          UPDATE steps SET status = 'CANCELLED', stream_closed = 1,
+          UPDATE steps SET state = 'TERMINAL', outcome = 'cancelled', stream_closed = 1,
             stream_closed_at = coalesce(stream_closed_at, ?), ended_at = ?,
             error_code = 'SHUTDOWN_CANCELLED', revision = revision + 1 WHERE step_id = ?
         `).run(timestamp, timestamp, stepId)
@@ -5920,7 +6114,7 @@ export class LensStore {
         cancelledRuns.push(run)
         const session = this.#requireSession(stringField(run, 'session_id'))
         this.database.prepare(`
-          UPDATE runs SET status = 'CANCELLED', ended_at = ?, error_code = 'SHUTDOWN_CANCELLED',
+          UPDATE runs SET state = 'TERMINAL', outcome = 'cancelled', ended_at = ?, error_code = 'SHUTDOWN_CANCELLED',
             revision = revision + 1 WHERE run_id = ?
         `).run(timestamp, stringField(run, 'run_id'))
         this.#ensurePendingRun(stringField(session, 'session_id'), timestamp)
@@ -6233,7 +6427,7 @@ export class LensStore {
     if (run === undefined) {
       const runId = createId('run')
       this.database.prepare(`
-        INSERT INTO runs(run_id, session_id, status, created_at) VALUES (?, ?, 'READY', ?)
+        INSERT INTO runs(run_id, session_id, status, state, created_at) VALUES (?, ?, 'READY', 'READY', ?)
       `).run(runId, sessionId, timestamp)
       run = this.#requireRun(runId)
     }
@@ -6626,10 +6820,10 @@ export class LensStore {
   #cancelCallsForRun(runId: string, timestamp: string, outcome: 'cancelled' | 'interrupted'): void {
     const rows = this.database.prepare(`
       SELECT c.* FROM calls c JOIN steps s ON s.step_id = c.step_id
-      WHERE s.run_id = ? AND c.state IN ('WAITING_REVIEW','WAITING_USER','QUEUED','EXECUTING')
+      WHERE s.run_id = ? AND c.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
     `).all(runId) as Row[]
     for (const call of rows) {
-      const executing = stringField(call, 'state') === 'EXECUTING'
+      const executing = stringField(call, 'lifecycle_state') === 'RUNNING'
       this.#completeCancelledCall(
         call,
         timestamp,
@@ -6649,8 +6843,8 @@ export class LensStore {
   ): void {
     const callId = stringField(call, 'call_id')
     this.database.prepare(`
-      UPDATE calls SET state = 'COMPLETED',
-        auto_review_passed = CASE WHEN state = 'WAITING_REVIEW' THEN 0 ELSE auto_review_passed END,
+      UPDATE calls SET lifecycle_state = 'TERMINAL', wait_reason = NULL, state = 'COMPLETED',
+        auto_review_passed = CASE WHEN wait_reason = 'policy_review' THEN 0 ELSE auto_review_passed END,
         outcome = ?, outcome_unknown = ?, error_code = ?, user_prompt_json = NULL,
         adapter_state_json = NULL, completed_at = ?, revision = revision + 1
       WHERE call_id = ?
@@ -6675,7 +6869,7 @@ export class LensStore {
     const pending = this.database.prepare('SELECT 1 FROM pending_messages WHERE session_id = ? LIMIT 1').get(sessionId)
     if (pending === undefined) return
     this.database.prepare(`
-      INSERT INTO runs(run_id, session_id, status, created_at) VALUES (?, ?, 'READY', ?)
+      INSERT INTO runs(run_id, session_id, status, state, created_at) VALUES (?, ?, 'READY', 'READY', ?)
     `).run(createId('run'), sessionId, timestamp)
   }
 
@@ -6861,7 +7055,7 @@ export class LensStore {
 
   #liveRun(sessionId: string): Row | undefined {
     return this.database.prepare(`
-      SELECT * FROM runs WHERE session_id = ? AND status IN ('READY','RUNNING','WAITING')
+      SELECT * FROM runs WHERE session_id = ? AND state IN ('READY','RUNNING','WAITING')
     `).get(sessionId) as Row | undefined
   }
 
@@ -6966,19 +7160,21 @@ export class LensStore {
           const row = this.database.prepare('SELECT * FROM model_attempts WHERE attempt_id = ?')
             .get(change.entity_id) as Row | undefined
           if (row === undefined) continue
-          const status = stringField(row, 'status')
+          const state = stringField(row, 'state')
+          const outcome = nullableField(row, 'outcome')
           const revision = numberField(row, 'revision')
-          const event = change.change === 'created' && status === 'PREPARED'
-            ? 'model_attempt.prepared'
-            : status === 'STREAMING' && revision === 1
-              ? 'model_attempt.dispatch_committed'
-              : status === 'STREAMING' && revision === 2 && row.content_started_at !== null
-                ? 'model_attempt.first_content'
-                : ['COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED'].includes(status)
-                  ? 'model_attempt.terminal'
+          const kind = stringField(row, 'attempt_kind')
+          const eventPrefix = kind === 'compaction' ? 'context.compaction' : 'model_attempt'
+          const event = change.change === 'created' && state === 'PREPARED'
+            ? `${eventPrefix}.prepared`
+            : state === 'RUNNING' && revision === 1
+              ? `${eventPrefix}.dispatch_committed`
+              : state === 'RUNNING' && revision === 2 && row.content_started_at !== null
+                ? `${eventPrefix}.first_content`
+                : state === 'TERMINAL' && outcome !== null
+                  ? `${eventPrefix}.${outcome}`
                   : null
           if (event === null) continue
-          const kind = stringField(row, 'attempt_kind')
           const reason = stringField(row, 'reason')
           const budget = parseOptionalJsonRecord(nullableField(row, 'context_budget_plan_json'))
           const cache = parseOptionalJsonRecord(nullableField(row, 'provider_cache_json'))
@@ -7002,7 +7198,9 @@ export class LensStore {
             ? estimate.confidence
             : undefined
           tryWriteLog(this.#logs, {
-            level: status === 'FAILED' || status === 'INTERRUPTED' ? 'error' : 'info',
+            level: outcome === 'failed' || outcome === 'interrupted'
+              ? 'error'
+              : outcome === 'cancelled' ? 'warn' : 'info',
             class: 'operation',
             event,
             component: 'model-runtime',
@@ -7011,7 +7209,8 @@ export class LensStore {
             attemptOrdinal: numberField(row, 'attempt_ordinal'),
             ...(isAttemptReason(reason) ? { attemptReason: reason } : {}),
             modelReference: stringField(row, 'model_reference') as `${string}/${string}`,
-            state: status,
+            state,
+            ...(outcome === null ? {} : { outcome }),
             ...(row.error_code === null ? {} : { errorCode: stringField(row, 'error_code') }),
             stateRevision,
             contextRevision: numberField(row, 'context_revision'),
@@ -7039,6 +7238,9 @@ export class LensStore {
             ...(toolOrderDigest === null ? {} : { toolOrderDigest }),
             ...(typeof cacheStatus === 'string' && isProviderCacheStatus(cacheStatus)
               ? { providerCacheStatus: cacheStatus } : {}),
+            ...(kind === 'compaction' && isCompactionTrigger(nullableField(row, 'operation_purpose'))
+              ? { compactionTrigger: nullableField(row, 'operation_purpose') as 'manual' | 'automatic' | 'reactive' | 'fork' }
+              : {}),
             ...(row.provider_input_tokens === null ? {} : { providerInputTokens: numberField(row, 'provider_input_tokens') }),
             ...(row.provider_output_tokens === null ? {} : { providerOutputTokens: numberField(row, 'provider_output_tokens') }),
             ...(row.provider_context_window_tokens === null
@@ -7047,17 +7249,44 @@ export class LensStore {
         } else if (change.entity_type === 'call' && change.change !== 'deleted') {
           const row = this.database.prepare('SELECT * FROM calls WHERE call_id = ?').get(change.entity_id) as Row | undefined
           if (row === undefined) continue
-          const state = stringField(row, 'state')
-          if (state !== 'EXECUTING' && !['COMPLETED', 'FAILED', 'CANCELLED', 'YIELDED'].includes(state)) continue
+          const state = stringField(row, 'lifecycle_state')
+          const waitReason = nullableField(row, 'wait_reason')
+          const outcome = nullableField(row, 'outcome')
+          const autoReviewPassed = nullableNumber(row, 'auto_review_passed')
+          const event = row.yielded_at !== null
+            ? 'call.result.yielded'
+            : state === 'RUNNING'
+              ? 'call.execution.started'
+              : state === 'WAITING' && waitReason === 'policy_review'
+                ? 'call.waiting.policy_review'
+                : state === 'WAITING' && waitReason === 'user_input'
+                  ? autoReviewPassed === 0 ? 'call.review.user_required' : 'call.waiting.user_input'
+                  : state === 'QUEUED' && autoReviewPassed === 1
+                    ? 'call.review.auto_approved'
+                    : state === 'QUEUED' && autoReviewPassed === 0
+                      ? 'call.review.approved'
+                      : state === 'TERMINAL' && outcome !== null
+                        ? `call.execution.${outcome}`
+                        : null
+          if (event === null) continue
           tryWriteLog(this.#logs, {
-            level: state === 'FAILED' ? 'error' : 'info',
+            level: outcome === 'failed' || outcome === 'interrupted'
+              ? 'error'
+              : outcome === 'cancelled' ? 'warn' : 'info',
             class: 'operation',
-            event: state === 'EXECUTING' ? 'call.execution.started' : 'call.terminal',
+            event,
             component: 'execution',
             callId: change.entity_id,
+            ...(row.parent_call_id === null ? {} : { parentCallId: stringField(row, 'parent_call_id') }),
+            ...(row.provider_call_id === null ? {} : { providerCallId: stringField(row, 'provider_call_id') }),
+            ...(row.call_ordinal === null ? {} : { callOrdinal: numberField(row, 'call_ordinal') }),
             ...(row.capability_id === null ? {} : { capabilityId: stringField(row, 'capability_id') }),
             state,
-            ...(row.outcome === null ? {} : { outcome: stringField(row, 'outcome') }),
+            ...(outcome === null ? {} : { outcome }),
+            ...(waitReason === null ? {} : { waitReason }),
+            outcomeUnknown: numberField(row, 'outcome_unknown') === 1,
+            yielded: row.yielded_at !== null,
+            ...(autoReviewPassed === null ? {} : { autoReviewPassed: autoReviewPassed === 1 }),
             ...(row.error_code === null ? {} : { errorCode: stringField(row, 'error_code') }),
             stateRevision
           })
@@ -7151,13 +7380,16 @@ function sessionSummary(row: Row): Row {
 }
 
 function runSummary(row: Row): Row {
+  const legacyStatus = stringField(row, 'status')
   return {
     run_id: stringField(row, 'run_id'),
     session_id: stringField(row, 'session_id'),
     retry_of_run_id: nullableField(row, 'retry_of_run_id'),
     initial_step_pending: numberField(row, 'initial_step_pending') === 1,
     tool_continuation_pending: numberField(row, 'tool_continuation_pending') === 1,
-    status: stringField(row, 'status'),
+    state: stringField(row, 'state'),
+    outcome: nullableField(row, 'outcome'),
+    status: legacyStatus,
     created_at: stringField(row, 'created_at'),
     started_at: nullableField(row, 'started_at'),
     ended_at: nullableField(row, 'ended_at'),
@@ -7167,11 +7399,14 @@ function runSummary(row: Row): Row {
 }
 
 function stepSummary(row: Row): Row {
+  const legacyStatus = stringField(row, 'status')
   return {
     step_id: stringField(row, 'step_id'),
     run_id: stringField(row, 'run_id'),
     step_ordinal: numberField(row, 'step_ordinal'),
-    status: stringField(row, 'status'),
+    state: stringField(row, 'state'),
+    outcome: nullableField(row, 'outcome'),
+    status: legacyStatus,
     stream_closed: numberField(row, 'stream_closed') === 1,
     reactive_compaction_attempted: numberField(row, 'reactive_compaction_attempted') === 1,
     assistant_message_id: nullableField(row, 'assistant_message_id'),
@@ -7216,6 +7451,10 @@ function isAttemptReason(value: string): value is 'initial' | 'provider_retry' |
   return ['initial', 'provider_retry', 'fallback', 'reactive_compaction'].includes(value)
 }
 
+function isCompactionTrigger(value: string | null): value is 'manual' | 'automatic' | 'reactive' | 'fork' {
+  return value !== null && ['manual', 'automatic', 'reactive', 'fork'].includes(value)
+}
+
 function isContextBudgetDecision(value: string): value is
   'reuse' | 'local_project' | 'proceed' | 'project' | 'compact' | 'reject' {
   return ['reuse', 'local_project', 'proceed', 'project', 'compact', 'reject'].includes(value)
@@ -7226,6 +7465,7 @@ function isProviderCacheStatus(value: string): value is 'disabled' | 'unsupporte
 }
 
 function attemptSummary(row: Row): Row {
+  const legacyStatus = stringField(row, 'status')
   return {
     attempt_id: stringField(row, 'attempt_id'),
     attempt_kind: stringField(row, 'attempt_kind'),
@@ -7236,7 +7476,9 @@ function attemptSummary(row: Row): Row {
     operation_run_id: nullableField(row, 'operation_run_id'),
     operation_step_id: nullableField(row, 'operation_step_id'),
     attempt_ordinal: numberField(row, 'attempt_ordinal'),
-    status: stringField(row, 'status'),
+    state: stringField(row, 'state'),
+    outcome: nullableField(row, 'outcome'),
+    status: legacyStatus,
     reason: stringField(row, 'reason'),
     model_reference: stringField(row, 'model_reference'),
     model_reasoning_effort: stringField(row, 'model_reasoning_effort'),
@@ -7269,6 +7511,7 @@ function partitionSummary(row: Row): Row {
 }
 
 export function callSummary(row: Row): Row {
+  const legacyState = stringField(row, 'state')
   return {
     call_id: stringField(row, 'call_id'),
     source: stringField(row, 'source'),
@@ -7280,10 +7523,13 @@ export function callSummary(row: Row): Row {
     partition_kind: row.partition_kind === undefined ? null : nullableField(row, 'partition_kind'),
     call_ordinal: nullableNumber(row, 'call_ordinal'),
     requested_capability: stringField(row, 'requested_capability'),
+    parent_call_id: nullableField(row, 'parent_call_id'),
     capability_id: nullableField(row, 'capability_id'),
     policy_value: nullableField(row, 'policy_value'),
     effect_scope: nullableField(row, 'effect_scope'),
-    state: stringField(row, 'state'),
+    state: stringField(row, 'lifecycle_state'),
+    wait_reason: nullableField(row, 'wait_reason'),
+    legacy_state: legacyState,
     auto_review_passed: nullableNumber(row, 'auto_review_passed') === null
       ? null
       : numberField(row, 'auto_review_passed') === 1,
@@ -7292,6 +7538,7 @@ export function callSummary(row: Row): Row {
       : parseJsonValue(stringField(row, 'user_prompt_json')),
     outcome: nullableField(row, 'outcome'),
     outcome_unknown: numberField(row, 'outcome_unknown') === 1,
+    yielded_at: nullableField(row, 'yielded_at'),
     error_code: nullableField(row, 'error_code'),
     revision: numberField(row, 'revision')
   }
@@ -7531,6 +7778,16 @@ function nullableNumber(row: Row, key: string): number | null {
   const value = row[key]
   if (value === null) return null
   return numberField(row, key)
+}
+
+function canonicalCallAdmission(
+  state: 'QUEUED' | 'WAITING_USER' | 'WAITING_REVIEW'
+): { readonly state: 'QUEUED' | 'WAITING'; readonly waitReason: 'user_input' | 'policy_review' | null } {
+  if (state === 'QUEUED') return { state: 'QUEUED', waitReason: null }
+  return {
+    state: 'WAITING',
+    waitReason: state === 'WAITING_REVIEW' ? 'policy_review' : 'user_input'
+  }
 }
 
 function sqlPageLimit(window: StorePageWindow | undefined): number {

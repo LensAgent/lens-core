@@ -230,6 +230,9 @@ export interface AgentCapabilityPageQuery extends PageQuery {
 }
 
 export interface RunPageQuery extends PageQuery {
+  readonly state?: 'READY' | 'RUNNING' | 'WAITING' | 'TERMINAL'
+  readonly outcome?: 'success' | 'failed' | 'cancelled' | 'interrupted'
+  /** Compatibility filter. It is normalized to state/outcome before Store access. */
   readonly status?: 'READY' | 'RUNNING' | 'WAITING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED'
 }
 
@@ -247,7 +250,11 @@ export interface ContextPageQuery extends PageQuery {
 
 export interface CallPageQuery extends PageQuery {
   readonly source?: 'user' | 'llm'
-  readonly state?: 'WAITING_REVIEW' | 'WAITING_USER' | 'QUEUED' | 'EXECUTING' | 'COMPLETED' | 'YIELDED'
+  readonly state?: 'WAITING' | 'QUEUED' | 'RUNNING' | 'TERMINAL'
+    | 'WAITING_REVIEW' | 'WAITING_USER' | 'EXECUTING' | 'COMPLETED' | 'YIELDED'
+  readonly wait_reason?: 'user_input' | 'policy_review'
+  readonly outcome?: 'success' | 'failed' | 'cancelled' | 'interrupted'
+  readonly yielded?: 'true' | 'false'
 }
 
 export interface ExpectedRevisionQuery {
@@ -268,6 +275,8 @@ export interface EventHeaders {
 ```
 
 缺省值固定为：`limit=100`、Task `archive=active`、Agent Capability `view=assigned`、Context `direction=backward`、ModelAttempt `diagnostics=false`。其他可选过滤字段缺失时不过滤。Capability Catalog 的 `query` 长度为 1 至 256。`parent_agent_id` 和 `turn_group_id` 使用 `OpaqueIdSchema`。`expected_revision` 是非负 safe integer。Route 实现必须在进入 Handler 前完成上述转换与默认值填充。
+
+Run 查询优先使用 canonical `state`/`outcome`；全局 Call 查询优先使用 canonical `state`、`wait_reason`、`outcome` 和 `yielded`。Run 的 `status` 与 Call 的旧 transition 值仍接受兼容输入，并在进入 Store 前归一化为 canonical 过滤条件：`COMPLETED|FAILED|CANCELLED|INTERRUPTED` 映射为 `state=TERMINAL` 加对应 `outcome`，`WAITING_REVIEW|WAITING_USER` 映射为 `state=WAITING` 加对应 `wait_reason`，`EXECUTING` 映射为 `state=RUNNING`，`COMPLETED|YIELDED` 映射为 `state=TERMINAL` 加 `yielded=false|true`。Store 只按 canonical 列、`yielded_at` 和归一化条件查询。返回的 `RunSummary`、`StepRuntimeSummary`、`ModelAttemptSummary` 和 `CallSummary` 使用 canonical `state`/`outcome`，并显式保留对应 legacy projection。新的客户端不得根据 legacy projection 推导生命周期。
 
 `limit` 默认为 100，最小为 1，最大为 500。cursor 是 opaque base64url 字符串。cursor 绑定 Route、过滤条件摘要、稳定排序键和 collection revision。客户端不得修改 cursor。
 
@@ -338,6 +347,9 @@ export interface RunSummary extends Revisioned {
   readonly retry_of_run_id: string | null
   readonly initial_step_pending: boolean
   readonly tool_continuation_pending: boolean
+  readonly state: 'READY' | 'RUNNING' | 'WAITING' | 'TERMINAL'
+  readonly outcome: 'success' | 'failed' | 'cancelled' | 'interrupted' | null
+  /** Compatibility projection of the physical runs.status column. */
   readonly status: 'READY' | 'RUNNING' | 'WAITING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED'
   readonly created_at: string
   readonly started_at: string | null
@@ -365,6 +377,9 @@ export interface ModelAttemptSummary extends Revisioned {
   readonly operation_run_id: string | null
   readonly operation_step_id: string | null
   readonly attempt_ordinal: number
+  readonly state: 'PREPARED' | 'RUNNING' | 'TERMINAL'
+  readonly outcome: 'success' | 'failed' | 'cancelled' | 'interrupted' | null
+  /** Compatibility projection of the physical model_attempts.status column. */
   readonly status: 'PREPARED' | 'STREAMING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED'
   readonly reason: 'initial' | 'provider_retry' | 'fallback' | 'reactive_compaction'
   readonly model_reference: string
@@ -389,11 +404,16 @@ export interface CallSummary extends Revisioned {
   readonly capability_id: string | null
   readonly policy_value: 'read_only' | 'workspace_write' | 'external' | 'ask' | 'auto_approve' | null
   readonly effect_scope: 'read_only' | 'workspace_write' | 'external' | 'full' | null
-  readonly state: 'WAITING_REVIEW' | 'WAITING_USER' | 'QUEUED' | 'EXECUTING' | 'COMPLETED' | 'YIELDED'
+  readonly parent_call_id: string | null
+  readonly state: 'WAITING' | 'QUEUED' | 'RUNNING' | 'TERMINAL'
+  readonly wait_reason: 'user_input' | 'policy_review' | null
+  /** Compatibility projection of the physical calls.state column. */
+  readonly legacy_state: 'WAITING_REVIEW' | 'WAITING_USER' | 'QUEUED' | 'EXECUTING' | 'COMPLETED' | 'YIELDED'
   readonly auto_review_passed: boolean | null
   readonly user_prompt: Readonly<Record<string, unknown>> | null
   readonly outcome: 'success' | 'failed' | 'cancelled' | 'interrupted' | null
   readonly outcome_unknown: boolean
+  readonly yielded_at: string | null
   readonly error_code: string | null
 }
 
@@ -421,6 +441,9 @@ export interface StepRuntimeSummary extends Revisioned {
   readonly step_id: string
   readonly run_id: string
   readonly step_ordinal: number
+  readonly state: 'RUNNING' | 'WAITING' | 'TERMINAL'
+  readonly outcome: 'success' | 'failed' | 'cancelled' | 'interrupted' | null
+  /** Compatibility projection of the physical steps.status column. */
   readonly status: 'MODEL_STREAMING' | 'WAITING_CALLS' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED'
   readonly stream_closed: boolean
   readonly reactive_compaction_attempted: boolean
@@ -1081,7 +1104,7 @@ export interface ResultDocument {
 | POST | `/api/v1/results/:result_id/include` | `IncludeResultRequest` | `ContextItemSummary`，状态 `201` |
 | GET | `/api/v1/artifacts/:artifact_id` | `ArtifactHeaders` | Artifact bytes、`ETag=sha256`；Range 成功返回 `206` |
 
-approve/reject 只接受 `WAITING_USER`。`ask_user` Call 必须使用 `answer`，不能使用 approve。`answer` 同时处理 `ask_user`、Policy `ask` 和 Auto Review 未通过后的 `policy_approval`，要求 `expected_revision` 匹配；答案无效返回 `422 USER_INPUT_INVALID`。批准 Policy Call 后重新进入 `QUEUED`，回答 `ask_user` 后创建 Result。`WAITING_REVIEW` 必须等待 Policy Auto Review 完成或被取消。Direct Call 请求键冲突返回 `409 DIRECT_REQUEST_KEY_CONFLICT`。
+approve/reject 只接受 `state=WAITING` 且 `wait_reason=user_input` 的 Call。`ask_user` Call 必须使用 `answer`，不能使用 approve。`answer` 同时处理 `ask_user`、Policy `ask` 和 Auto Review 未通过后的 `policy_approval`，要求 `expected_revision` 匹配；答案无效返回 `422 USER_INPUT_INVALID`。批准 Policy Call 后重新进入 `QUEUED`，回答 `ask_user` 后创建 Result 并进入 `TERMINAL`。`state=WAITING` 且 `wait_reason=policy_review` 的 Call 必须等待 Policy Auto Review 完成或被取消。Direct Call 请求键冲突返回 `409 DIRECT_REQUEST_KEY_CONFLICT`。
 
 当前架构不提供 Direct Call、其 Result 或 Artifact 的删除 Route。这些对象永久保留，以保证相同 Idempotency-Key 可以返回原 Call。Task 的受控清理不得删除它们。存储增长限制见 01 和 Level 2。
 
@@ -1089,7 +1112,7 @@ approve/reject 只接受 `WAITING_USER`。`ask_user` Call 必须使用 `answer`�
 
 ## 12. 完整前端 HTTP Route
 
-本节定义 CORE-01 至 CORE-22。所有响应使用 `SuccessEnvelope<T>`。所有读取 Route 都是只读操作。它们不得创建业务对象、推进 `state_revision` 或发布 `entity.changed`。
+本节定义 CORE-01 至 CORE-23，并补充 Call 领域的 CALL-07。所有响应使用 `SuccessEnvelope<T>`。所有读取 Route 都是只读操作。它们不得创建业务对象、推进 `state_revision` 或发布 `entity.changed`。
 
 ```ts
 export interface ContextItemDetail extends ContextItemSummary {
@@ -1390,7 +1413,9 @@ export interface RuntimeStorageStats {
 | CORE-19 | GET | `/api/v1/runtime/diagnostics` | 无 | `RuntimeDiagnostics` |
 | CORE-20 | GET | `/api/v1/runtime/operations` | 无 | `RuntimeOperations` |
 | CORE-21 | GET | `/api/v1/runtime/storage` | 无 | `RuntimeStorageStats` |
-| CORE-22 | POST | `/api/v1/calls/:call_id/answer` | `AnswerCallRequest` | `CallDecisionResponse` |
+| CALL-07 | POST | `/api/v1/calls/:call_id/answer` | `AnswerCallRequest` | `CallDecisionResponse` |
+| CORE-22 | GET | `/api/v1/runtime/logs` | `RuntimeRecordQuery` | `RuntimeRecordWindow<StructuredLogRecord>` |
+| CORE-23 | GET | `/api/v1/runtime/agent-ops` | `RuntimeRecordQuery` | `RuntimeRecordWindow<AgentOpsRecord>` |
 
 CORE-05 至 CORE-08 的 ID 数组必须包含 1 至 1,000 个唯一值。Store 在一个 SQLite 只读事务中读取全部对象和 `state_revision`。`items` 按请求 ID 顺序返回。不存在的 ID 按请求顺序进入 `missing_ids`。
 
@@ -1400,7 +1425,7 @@ CORE-10 至 CORE-12 使用 `frontend_ingress_requests` 持久化 replay。账本
 
 CORE-16 的 `collection_revision` 使用 Session `context_revision`。CORE-17 使用独立 `agent:<agent_id>:projection-decisions` collection revision。Projection Decision 写入或重置不得改变 Context revision 或实例 `state_revision`，也不得发布业务 `entity.changed`。
 
-CORE-19 至 CORE-21 只返回安全摘要。响应不得包含日志正文、Prompt、Provider 请求、Secret、Pair 文件内容、SQLite 路径、Artifact 根路径或维护写操作。
+CORE-19 至 CORE-21 只返回安全摘要。CORE-22 和 CORE-23 返回有界进程内诊断窗口，不返回 Prompt、Provider 请求、Secret、Pair 文件内容、SQLite 路径、Artifact 根路径、完整参数/结果正文或维护写操作。CORE-22 使用 `StructuredLogRecord` 的白名单字段；CORE-23 使用 `AgentOpsRecord` 的 `sequence`、`event`、`occurredAt`、脱敏 `attributes` 和 `digest`。两条窗口 Route 都不提供 replay 或 `state_revision` 语义。
 
 ## 13. 状态码与错误
 
@@ -1418,6 +1443,6 @@ CORE-19 至 CORE-21 只返回安全摘要。响应不得包含日志正文、Pro
 | 同步手动 Compaction 失败 | 502 | `COMPACTION_FAILED` |
 | health-only 启动阻断 | 503 | `PAIR_FILE_INVALID`、`MIGRATION_FAILED`、`STORE_UNAVAILABLE`、`RECOVERY_INCOMPLETE` |
 
-Agent Provider 在异步执行中失败。它通过对象状态、attention 和 RuntimeEvent 暴露，不能回写已经返回的 HTTP 响应。Auto Review 的拒绝、无效输出、超时和 Provider 失败都归一为 `auto_review_passed=false`，并把 Call 转为 `WAITING_USER`。API 不暴露 Review 请求、响应或错误详情。
+Agent Provider 在异步执行中失败。它通过对象状态、attention 和 RuntimeEvent 暴露，不能回写已经返回的 HTTP 响应。Auto Review 的拒绝、无效输出、超时和 Provider 失败都归一为 `auto_review_passed=false`，并把 Call 转为 `state=WAITING`、`wait_reason=user_input`。API 不暴露 Review 请求、响应或错误详情。
 
 每个 Route 还可以返回 02 定义的 Access 错误和 07 定义的领域错误。实现不得为同一失败条件发明新的字符串。

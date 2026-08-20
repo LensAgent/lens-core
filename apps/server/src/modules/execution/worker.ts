@@ -3,10 +3,12 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { isLensError, lensError } from '../../../../../packages/contracts/src/index.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
+import { restrictedProcessEnvironment } from './process-environment.js'
 import {
   encodeWorkerFrame,
   parseWorkerResponse,
   WorkerFrameDecoder,
+  WORKER_PROTOCOL_MAX_ARTIFACTS,
   WORKER_PROTOCOL_VERSION,
   type WorkerProtocolArtifact,
   type WorkerProtocolResponse
@@ -18,6 +20,7 @@ export interface WorkerRequest {
   readonly args: readonly string[]
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
+  readonly artifactPaths: readonly string[]
   readonly timeoutMs: number
   readonly stdoutLimitBytes?: number
   readonly stderrLimitBytes?: number
@@ -56,6 +59,10 @@ export async function runWorker(
       throw lensError('WORKER_START_FAILED', `The Worker ${name} value is invalid.`, 503)
     }
   }
+  if (request.artifactPaths.length > WORKER_PROTOCOL_MAX_ARTIFACTS
+    || request.artifactPaths.some((path) => path.length === 0)) {
+    throw lensError('WORKER_START_FAILED', 'The Worker artifact request is invalid.', 503)
+  }
   const startedAt = Date.now()
   tryWriteLog(logs, {
     level: 'info',
@@ -74,7 +81,7 @@ export async function runWorker(
     const decoder = new WorkerFrameDecoder()
     const child = spawn(process.execPath, [workerRunnerPath()], {
       cwd: request.cwd,
-      env: process.env,
+      env: restrictedProcessEnvironment(),
       windowsHide: true,
       shell: false,
       detached: process.platform !== 'win32'
@@ -92,6 +99,13 @@ export async function runWorker(
         settled = true
         clearTimeout(timeout)
         signal.removeEventListener('abort', abort)
+        if (protocolError !== undefined && !timedOut && !signal.aborted) {
+          reject(lensError('WORKER_START_FAILED', 'The Worker protocol failed.', 503, {
+            cause: protocolError,
+            details: { runner_stderr: runnerStderr.toString('utf8').slice(0, 1024) }
+          }))
+          return
+        }
         reject(lensError(
           timedOut ? 'WORKER_TIMEOUT' : 'WORKER_CANCELLED',
           timedOut ? 'The Worker timed out.' : 'The Worker was cancelled.',
@@ -184,6 +198,7 @@ export async function runWorker(
       args: request.args,
       cwd: request.cwd,
       env: request.env,
+      artifactPaths: request.artifactPaths,
       stdoutLimitBytes,
       stderrLimitBytes,
       outputLimitBytes: request.outputLimitBytes
@@ -272,6 +287,7 @@ async function killWindowsTree(child: ChildProcess): Promise<void> {
       return
     }
     const killer = spawn('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], {
+      env: restrictedProcessEnvironment(),
       windowsHide: true,
       shell: false,
       stdio: 'ignore'

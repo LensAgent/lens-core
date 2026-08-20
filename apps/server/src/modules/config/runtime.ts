@@ -34,7 +34,7 @@ export interface ConfigDocument {
 export type ConfigSemanticValidator = (config: Readonly<HarnessConfig>) => readonly SchemaIssue[]
 
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024
-const RESTART_FIELDS = ['listen', 'tls', 'database', 'artifacts', 'mcpServers'] as const
+const RESTART_FIELDS = ['listen', 'tls', 'database', 'artifacts', 'mcpServers', 'lspServers'] as const
 const REDACTED_SECRET = '<redacted>'
 const CONFIG_FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' } as const
 

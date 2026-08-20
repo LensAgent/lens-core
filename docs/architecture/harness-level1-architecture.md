@@ -147,7 +147,7 @@ Context Builder 先读取 Full Context，构造包含 `system`、消息、`tool_
 
 如果 Work Context 在本地转换后仍超过输入阈值，Lens 在 Provider 请求前执行 LLM Compaction。Compaction 将摘要和 Preserved Segment 追加到 Full Context，递增 Full Context revision，并从新的 Full Context 重建 Work Context。可靠 Provider usage 只作为 postflight 诊断和估算器校准。
 
-每次 LLM Compaction 固定 Frozen Compaction Operation Source，其中包含 Full Context revision/high water、Work Context digest、待总结前缀、Preserved Segment 选择和 `roles.compactor` 配置。`provider_retry` 复用冻结的 Compaction preparation；fallback 只从该 source 创建目标 Profile sibling preparation。Automatic Compaction 失败时，当前 `READY` Run 进入 `FAILED + COMPACTION_FAILED`。PendingMessage、Run 目标 Message 和 Step pending 标记保持不变。用户修改 Compactor 或 Provider 配置后，显式创建新 Run 重试。系统不自动重试。
+每次 LLM Compaction 固定 Frozen Compaction Operation Source，其中包含 Full Context revision/high water、Work Context digest、待总结前缀、Preserved Segment 选择和 `roles.compactor` 配置。`provider_retry` 复用冻结的 Compaction preparation；fallback 只从该 source 创建目标 Profile sibling preparation。Automatic Compaction 失败时，当前 `READY` Run 进入 `state=TERMINAL`、`outcome=failed`、`error_code=COMPACTION_FAILED`。PendingMessage、Run 目标 Message 和 Step pending 标记保持不变。用户修改 Compactor 或 Provider 配置后，显式创建新 Run 重试。系统不自动重试。
 
 Provider 可以在输出任何内容前拒绝过长 Prompt。此时 Lens 可以为该 Step 执行一次 Reactive Compaction，并创建新的 ModelAttempt 重试模型请求。Lens 不重试 Call。媒体大小错误直接终结 Step。
 
@@ -188,7 +188,7 @@ flowchart LR
 
 Model Gateway 流式接收 Provider 输出。所有事件绑定 `attempt_id`，旧 Attempt 的迟到事件只能进入诊断。普通文本只发送 UI delta。当前 Attempt Schema Manifest 中的完整 `tool_use` block 才能创建 Call。
 
-MCP Tool Adapter 使用每请求 metadata：`MCP-Protocol-Version`、`Mcp-Method`、必要时的 `Mcp-Name` 和 `Mcp-Param-*`，并在 JSON-RPC `params._meta` 声明 Lens 的 client info 与 `elicitation.form|url`。MCP Server 返回 `input_required` 时，Lens 把 `elicitation/create` 请求保存为 `WAITING_USER` Call；用户答案通过 revision CAS 写回 `inputResponses`，再以新的 JSON-RPC request ID 重试原 `tools/call`。`requestState` 只按 opaque string 保存和回显。
+MCP Tool Adapter 使用每请求 metadata：`MCP-Protocol-Version`、`Mcp-Method`、必要时的 `Mcp-Name` 和 `Mcp-Param-*`，并在 JSON-RPC `params._meta` 声明 Lens 的 client info 与 `elicitation.form|url`。MCP Server 返回 `input_required` 时，Lens 把 `elicitation/create` 请求保存为 `state=WAITING`、`wait_reason=user_input` 的 Call；用户答案通过 revision CAS 写回 `inputResponses`，再以新的 JSON-RPC request ID 重试原 `tools/call`。`requestState` 只按 opaque string 保存和回显。
 
 ```mermaid
 flowchart LR
@@ -198,8 +198,8 @@ flowchart LR
     POLICY --> CLAIMS["Resource claims"]
     CLAIMS --> PARTITION["Ordered partition"]
     PARTITION -->|allowed| EXECUTE["Adapter / Worker"]
-    PARTITION -->|auto_approve| REVIEW["WAITING_REVIEW + Policy Auto Review"]
-    PARTITION -->|ask| WAIT_USER["WAITING_USER"]
+    PARTITION -->|auto_approve| REVIEW["WAITING + policy_review"]
+    PARTITION -->|ask| WAIT_USER["WAITING + user_input"]
     REVIEW -->|approve| EXECUTE
     REVIEW -->|escalate or fail| WAIT_USER
     WAIT_USER -->|user approves| EXECUTE
@@ -223,11 +223,11 @@ Policy 使用一个互斥值：
 
 无法判断 Effect Scope 时，系统使用 `full`。已经判定的 Call 不受后续 Policy 热加载影响。
 
-`auto_approve` 不直接通过 Call。Store 先创建 `WAITING_REVIEW` Call。Policy Runtime 在进程内执行 Auto Review。它不创建 ModelAttempt，也不保存模型请求或响应。只有结构化 `approve` 把 `auto_review_passed` 设为 `true`，并把 Call 改为 `QUEUED`。其他结果把该字段设为 `false`，并让 Call 进入 `WAITING_USER`。
+`auto_approve` 不直接通过 Call。Store 先创建 `state=WAITING`、`wait_reason=policy_review` 的 Call。Policy Runtime 在进程内执行 Auto Review。它不创建 ModelAttempt，也不保存模型请求或响应。只有结构化 `approve` 把 `auto_review_passed` 设为 `true`，并把 Call 改为 `QUEUED`。其他结果把该字段设为 `false`，并让 Call 进入 `state=WAITING`、`wait_reason=user_input`。
 
 配置界面把五个 Policy 显示为互斥选项。每个 Capability 只保存一个 `policy` 值。预设名称只标识一组映射，不隐含权限。
 
-核心交互 Capability 使用稳定 ID：`read_file`、`write_file`、`terminal_command_run`、`edit_file`、`glob`、`grep`、`update_plan`、`update_todo`、`ask_user`、`slash_command_list`、`slash_command_run` 和 `subagent_wait`。`ask_user` 把需要用户选择或输入的请求统一持久化为 `user-question-v1`，进入 `WAITING_USER`；用户提交答案后，Store 才创建 Result 或重新排队 Call。`update_plan` 和 `update_todo` 写入同一份 Agent Plan。`slash_command_run` 只能调用 Registry 中已注册的 `/xxx` Command，`subagent_wait` 在目标 Subagent 的活动 Run 结束或向当前 Agent 投递 PendingMessage 时返回。
+核心交互 Capability 使用稳定 ID：`read_file`、`write_file`、`terminal_command_run`、`edit_file`、`glob`、`grep`、`update_plan`、`update_todo`、`ask_user`、`slash_command_list`、`slash_command_run` 和 `subagent_wait`。`ask_user` 把需要用户选择或输入的请求统一持久化为 `user-question-v1`，进入 `state=WAITING`、`wait_reason=user_input`；用户提交答案后，Store 才创建 Result 或重新排队 Call。`update_plan` 和 `update_todo` 写入同一份 Agent Plan。`slash_command_run` 只能调用 Registry 中已注册的 `/xxx` Command，`subagent_wait` 在目标 Subagent 的活动 Run 结束或向当前 Agent 投递 PendingMessage 时返回。
 
 ## 8. 有序并行
 
@@ -248,9 +248,8 @@ Partition 按生成顺序执行。前一 Partition 全部完成后，下一 Part
 Call 使用以下状态：
 
 ```text
-WAITING_REVIEW -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
-               -> WAITING_USER -> QUEUED
-WAITING_USER -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
+WAITING(wait_reason=policy_review|user_input) -> QUEUED -> RUNNING -> TERMINAL
+WAITING(wait_reason=policy_review|user_input) -> TERMINAL(outcome=cancelled)
 ```
 
 Result 可以乱序完成，但必须按 `call_ordinal` 回传模型。普通 Call 失败、超时、validation error、非零退出或规范化错误都形成规范化 Result。单个 Call 失败不终结 Run，也不阻止其他 Call 或后续分区。
@@ -268,7 +267,7 @@ flowchart LR
     ARTIFACT --> CONTEXT
 ```
 
-大内容写入 Artifact。Result 和 Artifact 可以被多个 Agent 引用。Message 不能跨 Agent 共享。模型流关闭后，Lens 等待本 Step 的全部 Call 进入 `COMPLETED`，再在一个事务中按 `call_ordinal` 整批 Yield 成功和失败 Result。
+大内容写入 Artifact。Result 和 Artifact 可以被多个 Agent 引用。Message 不能跨 Agent 共享。模型流关闭后，Lens 等待本 Step 的全部 Call 进入 `state=TERMINAL` 并拥有 Result，再在一个事务中按 `call_ordinal` 整批 Yield 成功和失败 Result，同时设置 `yielded_at`。
 
 ## 10. 状态、事件与恢复
 
@@ -294,7 +293,7 @@ RuntimeEvent 当前包括：
 
 Runtime Snapshot 只包含未归档 Task 和当前运行对象。终态历史使用 keyset pagination Route。用户可以归档终态 Task，并对归档 Task 执行受控清理。清理前必须检查跨 Task Result/Artifact 引用。
 
-模型流失败时，Runtime 保留已完成 Result，终结该 Attempt 的其他 Call，并在存在 Call 时写入副作用账本。Server 重启时，Recovery 把丢失执行上下文的 ModelAttempt、Step、Run 和 Call 标为中断或取消。已经进入 `EXECUTING` 的 Call 不自动重试。副作用不明时，Call 设置 `outcome_unknown=true`。
+模型流失败时，Runtime 保留已完成 Result，终结该 Attempt 的其他 Call，并在存在 Call 时写入副作用账本。Server 重启时，Recovery 把丢失执行上下文的 ModelAttempt、Step、Run 和 Call 标为中断或取消。已经进入物理 `EXECUTING`（canonical `state=RUNNING`）的 Call 不自动重试。副作用不明时，Call 设置 `outcome_unknown=true`。
 
 Server shutdown 先停止 ingress 和新派发，再发送取消并等待宽限期。宽限期后，Store 只提交可以确认的终态。无法确认的对象保持非终态，并由下次 Recovery 处理。Lens 不实现进程级单实例互斥。
 
@@ -319,3 +318,11 @@ flowchart LR
     STORE --> EVENT["RuntimeEvent"]
     EVENT --> CLIENT
 ```
+
+## Provider-hosted PTC
+
+当目标 Model 明确支持 hosted PTC 时，Model Compiler 为当前 Frozen Attempt 增加 Lens `programmatic_tool_run` 语义，概念输入为 `program` 和 Frozen `capabilityIds`。Model Gateway 在 Provider Adapter 边界把它映射为 Provider-native tool；当前 OpenAI Adapter 使用 `programmatic_tool_calling`、`code`、`fingerprint`、`result` 和 `status`，验证并丢弃 `fingerprint`，再把 `code` 归一化回 `program`。Root program 和 nested bridge Call 必须在同一次 Provider 请求内完成；Lens 不发起 hosted-program continuation。
+
+Provider-hosted program 不得到 Adapter、Store、文件系统或凭据句柄。它发出的每一个 nested Capability Call 都回到 Lens Tool bridge，重新执行当前 Attempt Manifest、Schema、Policy、Effect、Concurrency、Call、Partition、Scheduler、Adapter 和 Result。交互式 Policy 返回 `POLICY_REQUIRES_DIRECT_CALL`，不把 hosted program 挂起等待用户。
+
+Nested Result 只在 Store 和 hosted program 内部流转。模型 Context 只接收根 `programmatic_tool_run` 的规范化 Result；Yield 查询使用 `parent_call_id IS NULL` 选择根 Call，同时等待 Step 内全部 Call 终态。Provider 不支持时不暴露该入口，也不回退到本地 JavaScript runtime。

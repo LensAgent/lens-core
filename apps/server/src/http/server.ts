@@ -30,11 +30,14 @@ import {
 } from '../modules/config/schema.js'
 import type { DirectCallRuntime } from '../modules/execution/direct-call-runtime.js'
 import type { EventBus } from '../modules/events/event-bus.js'
+import type { AgentOpsRecorder } from '../modules/observability/agent-ops.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../modules/observability/structured-log.js'
 import { resolveConfiguredModelHarnessProfile } from '../modules/model/model-profile.js'
 import type {
+  CallPageFilter,
   FrontendIngress,
   LensStore,
+  RunPageFilter,
   StorePageWindow,
   StoreWindowedPage
 } from '../modules/store/store.js'
@@ -62,6 +65,10 @@ const PageQueryProperties = {
   cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, pattern: '^[A-Za-z0-9_-]+={0,2}$' }))
 }
 const PageQuery = Type.Object(PageQueryProperties, { additionalProperties: false })
+const RuntimeRecordQuery = Type.Object({
+  limit: Type.Optional(Type.String({ pattern: '^(?:[1-9]|[1-9][0-9]|1[0-9]{2}|200)$' })),
+  after_sequence: Type.Optional(Type.String({ pattern: '^(0|[1-9][0-9]*)$', maxLength: 16 }))
+}, { additionalProperties: false })
 function IdParams<const Name extends string>(name: Name) {
   return Type.Object({ [name]: Id } as { [Key in Name]: typeof Id }, { additionalProperties: false })
 }
@@ -157,6 +164,118 @@ const TurnGroupQuery = Type.Object({
   ...PageQueryProperties,
   direction: Type.Optional(Type.Union([Type.Literal('forward'), Type.Literal('backward')]))
 }, { additionalProperties: false })
+const RunLifecycleStateQuery = Type.Union([
+  Type.Literal('READY'), Type.Literal('RUNNING'), Type.Literal('WAITING'), Type.Literal('TERMINAL')
+])
+const TerminalOutcomeQuery = Type.Union([
+  Type.Literal('success'), Type.Literal('failed'), Type.Literal('cancelled'), Type.Literal('interrupted')
+])
+const LegacyRunStatusQuery = Type.Union([
+  Type.Literal('READY'), Type.Literal('RUNNING'), Type.Literal('WAITING'),
+  Type.Literal('COMPLETED'), Type.Literal('FAILED'), Type.Literal('CANCELLED'), Type.Literal('INTERRUPTED')
+])
+const CallLifecycleStateQuery = Type.Union([
+  Type.Literal('WAITING'), Type.Literal('QUEUED'), Type.Literal('RUNNING'), Type.Literal('TERMINAL'),
+  Type.Literal('WAITING_REVIEW'), Type.Literal('WAITING_USER'), Type.Literal('EXECUTING'),
+  Type.Literal('COMPLETED'), Type.Literal('YIELDED')
+])
+const CallWaitReasonQuery = Type.Union([Type.Literal('user_input'), Type.Literal('policy_review')])
+const QueryBoolean = Type.Union([Type.Literal('true'), Type.Literal('false')])
+
+interface RunPageQueryInput {
+  readonly state?: string
+  readonly outcome?: string
+  readonly status?: string
+}
+
+interface CallPageQueryInput {
+  readonly source?: string
+  readonly state?: string
+  readonly wait_reason?: string
+  readonly outcome?: string
+  readonly yielded?: string
+}
+
+function incompatibleLegacyFilter(field: string, value: string, expected: string): never {
+  throw lensError(
+    'SCHEMA_INVALID',
+    `The canonical ${field} filter conflicts with the legacy lifecycle value.`,
+    400,
+    { details: { value, expected } }
+  )
+}
+
+function normalizeRunPageFilter(query: RunPageQueryInput): RunPageFilter {
+  let state = query.state
+  let outcome = query.outcome
+  if (query.status !== undefined) {
+    const legacy = {
+      READY: { state: 'READY' },
+      RUNNING: { state: 'RUNNING' },
+      WAITING: { state: 'WAITING' },
+      COMPLETED: { state: 'TERMINAL', outcome: 'success' },
+      FAILED: { state: 'TERMINAL', outcome: 'failed' },
+      CANCELLED: { state: 'TERMINAL', outcome: 'cancelled' },
+      INTERRUPTED: { state: 'TERMINAL', outcome: 'interrupted' }
+    }[query.status]
+    if (legacy === undefined) throw lensError('SCHEMA_INVALID', 'The Run status filter is invalid.', 400)
+    if (state !== undefined && state !== legacy.state) incompatibleLegacyFilter('state', state, legacy.state)
+    if (legacy.outcome !== undefined && outcome !== undefined && outcome !== legacy.outcome) {
+      incompatibleLegacyFilter('outcome', outcome, legacy.outcome)
+    }
+    state ??= legacy.state
+    outcome ??= legacy.outcome
+  }
+  return {
+    ...(state === undefined ? {} : { state: state as NonNullable<RunPageFilter['state']> }),
+    ...(outcome === undefined ? {} : { outcome: outcome as NonNullable<RunPageFilter['outcome']> })
+  }
+}
+
+function normalizeCallPageFilter(query: CallPageQueryInput): CallPageFilter {
+  let state = query.state
+  let waitReason = query.wait_reason
+  let yielded = query.yielded === undefined ? undefined : query.yielded === 'true'
+  const filter: CallPageFilter = {
+    ...(query.source === undefined ? {} : { source: query.source as 'user' | 'llm' }),
+    ...(query.outcome === undefined ? {} : {
+      outcome: query.outcome as NonNullable<CallPageFilter['outcome']>
+    })
+  }
+  if (query.state !== undefined) {
+    const legacy = {
+      WAITING_REVIEW: { state: 'WAITING', waitReason: 'policy_review' },
+      WAITING_USER: { state: 'WAITING', waitReason: 'user_input' },
+      QUEUED: { state: 'QUEUED' },
+      EXECUTING: { state: 'RUNNING' },
+      COMPLETED: { state: 'TERMINAL', yielded: false },
+      YIELDED: { state: 'TERMINAL', yielded: true }
+    }[query.state]
+    if (legacy !== undefined) {
+      state = legacy.state
+      if (legacy.waitReason !== undefined) {
+        if (waitReason !== undefined && waitReason !== legacy.waitReason) {
+          incompatibleLegacyFilter('wait_reason', waitReason, legacy.waitReason)
+        }
+        waitReason = legacy.waitReason
+      }
+      if (legacy.yielded !== undefined) {
+        if (yielded !== undefined && yielded !== legacy.yielded) {
+          incompatibleLegacyFilter('yielded', String(yielded), String(legacy.yielded))
+        }
+        yielded = legacy.yielded
+      }
+    }
+  }
+  return {
+    ...filter,
+    ...(state === undefined ? {} : { state: state as NonNullable<CallPageFilter['state']> }),
+    ...(waitReason === undefined ? {} : {
+      waitReason: waitReason as NonNullable<CallPageFilter['waitReason']>
+    }),
+    ...(yielded === undefined ? {} : { yielded })
+  }
+}
 
 export interface ServerDependencies {
   readonly workspaceRoot: string
@@ -168,6 +287,7 @@ export interface ServerDependencies {
   readonly directCalls: DirectCallRuntime
   readonly agentRuntime: AgentRuntime
   readonly readiness: ReadinessState
+  readonly agentOps: AgentOpsRecorder
   readonly logs?: StructuredLogRecorder
   readonly tls?: ServerOptions
 }
@@ -508,18 +628,18 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   app.get('/api/v1/agents/:agent_id/runs', { schema: {
     params: IdParams('agent_id'), querystring: Type.Object({
       ...PageQueryProperties,
-      status: Type.Optional(Type.Union([
-        Type.Literal('READY'), Type.Literal('RUNNING'), Type.Literal('WAITING'),
-        Type.Literal('COMPLETED'), Type.Literal('FAILED'), Type.Literal('CANCELLED'), Type.Literal('INTERRUPTED')
-      ]))
+      state: Type.Optional(RunLifecycleStateQuery),
+      outcome: Type.Optional(TerminalOutcomeQuery),
+      status: Type.Optional(LegacyRunStatusQuery)
     }, { additionalProperties: false })
-  } }, async (request) => success(
-    paginateStorePage(
-      (window) => dependencies.store.runsPage(request.params.agent_id, request.query.status, window),
-      `/api/v1/agents/${request.params.agent_id}/runs`, { status: request.query.status ?? null },
+  } }, async (request) => {
+    const filter = normalizeRunPageFilter(request.query)
+    return success(paginateStorePage(
+      (window) => dependencies.store.runsPage(request.params.agent_id, filter, window),
+      `/api/v1/agents/${request.params.agent_id}/runs`, filter,
       request.query, dependencies, (item) => [String(item.created_at), String(item.run_id)]
-    ), request.id
-  ))
+    ), request.id)
+  })
   app.get('/api/v1/runs/:run_id/steps', { schema: { params: IdParams('run_id'), querystring: PageQuery } }, async (request) => success(
     paginateStorePage(
       (window) => dependencies.store.stepsPage(request.params.run_id, window),
@@ -728,17 +848,18 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   app.get('/api/v1/calls', { schema: { querystring: Type.Object({
     ...PageQueryProperties,
     source: Type.Optional(Type.Union([Type.Literal('user'), Type.Literal('llm')])),
-    state: Type.Optional(Type.Union([
-      Type.Literal('WAITING_REVIEW'), Type.Literal('WAITING_USER'), Type.Literal('QUEUED'),
-      Type.Literal('EXECUTING'), Type.Literal('COMPLETED'), Type.Literal('YIELDED')
-    ]))
-  }, { additionalProperties: false }) } }, async (request) => success(
-    paginateStorePage(
-      (window) => dependencies.store.callsPage(request.query.source, request.query.state, window),
-      '/api/v1/calls', { source: request.query.source ?? null, state: request.query.state ?? null },
+    state: Type.Optional(CallLifecycleStateQuery),
+    wait_reason: Type.Optional(CallWaitReasonQuery),
+    outcome: Type.Optional(TerminalOutcomeQuery),
+    yielded: Type.Optional(QueryBoolean)
+  }, { additionalProperties: false }) } }, async (request) => {
+    const filter = normalizeCallPageFilter(request.query)
+    return success(paginateStorePage(
+      (window) => dependencies.store.callsPage(filter, window),
+      '/api/v1/calls', filter,
       request.query, dependencies, (item) => dependencies.store.callCursorKey(String(item.call_id))
-    ), request.id
-  ))
+    ), request.id)
+  })
   app.post('/api/v1/calls', { schema: { body: DirectCallBody } }, async (request, reply) => {
     const key = idempotencyKey(request, 'DIRECT_REQUEST_KEY_REQUIRED')
     const ingress = requireIngress(request)
@@ -1092,6 +1213,13 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       access_contract: CORE_ACCESS_CONTRACT
     }, request.id))
   )
+  app.get('/api/v1/runtime/logs', { schema: { querystring: RuntimeRecordQuery } }, async (request) => {
+    const records = dependencies.logs?.records() ?? []
+    return success(runtimeRecordPage(records, request.query), request.id)
+  })
+  app.get('/api/v1/runtime/agent-ops', { schema: { querystring: RuntimeRecordQuery } }, async (request) =>
+    success(runtimeRecordPage(dependencies.agentOps.records(), request.query), request.id)
+  )
   app.get('/api/v1/runtime/operations', { schema: { querystring: Empty } }, async (request) => {
     const summary = dependencies.store.runtimeOperationSummary()
     return success({
@@ -1350,7 +1478,7 @@ function paginatePage<T>(
 function paginateStorePage<T>(
   fetch: (window: StorePageWindow) => StoreWindowedPage<T>,
   route: string,
-  filters: Readonly<Record<string, unknown>>,
+  filters: unknown,
   query: { readonly limit?: string; readonly cursor?: string },
   dependencies: ServerDependencies,
   keyOf: (item: T) => CursorKey
@@ -1686,6 +1814,28 @@ function runtimeDigests(dependencies: ServerDependencies): {
     configDigest: dependencies.config.activeDigest,
     pairDigest: dependencies.pair.pairDigest,
     runtimeContractDigest: dependencies.events.digests.runtimeContractDigest
+  }
+}
+
+function runtimeRecordPage<T extends { readonly sequence: number }>(
+  records: readonly T[],
+  query: { readonly limit?: string; readonly after_sequence?: string }
+): {
+  readonly items: readonly T[]
+  readonly next_sequence: number | null
+  readonly has_more: boolean
+} {
+  const limit = query.limit === undefined ? 100 : Number(query.limit)
+  const afterSequence = query.after_sequence === undefined ? 0 : Number(query.after_sequence)
+  if (!Number.isSafeInteger(limit) || limit <= 0 || !Number.isSafeInteger(afterSequence) || afterSequence < 0) {
+    throw lensError('SCHEMA_INVALID', 'The Runtime record window is invalid.', 400)
+  }
+  const available = records.filter((record) => record.sequence > afterSequence)
+  const items = available.slice(0, Math.min(limit, 200))
+  return {
+    items,
+    next_sequence: items.at(-1)?.sequence ?? null,
+    has_more: available.length > items.length
   }
 }
 

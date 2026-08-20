@@ -1,11 +1,14 @@
 import {
   isModelReference,
-  type FrozenProviderRequestContract,
   type ModelReference,
+  type ModelToolDefinition,
+  type StructuredModelOutput,
+  type FrozenProviderRequestContract,
   type ProviderRequestValue
 } from '../../../../../packages/contracts/src/index.js'
 import { digestJson } from '../../shared/codec.js'
 import { configuredModelForReference, type HarnessConfig } from '../config/schema.js'
+import { materializePromptFrame, type PromptFrame } from './prompt-frame.js'
 
 export type { ProviderRequestValue } from '../../../../../packages/contracts/src/index.js'
 
@@ -33,6 +36,15 @@ export interface ModelSemanticPolicy {
   }
 }
 
+export interface ProgrammaticToolCallingPolicy {
+  readonly enabledByDefault: boolean
+  readonly maxToolCalls: number
+  readonly schemaVersion: string
+  readonly instruction: string
+  readonly allowNested: false
+  readonly allowCapabilitySearch: false
+}
+
 export interface ModelEffortPolicy {
   readonly allowed: readonly string[]
   readonly default: string
@@ -51,6 +63,7 @@ export interface ModelHarnessProfile {
   readonly systemPrompt: SystemPromptPolicy
   readonly context: ModelContextPolicy
   readonly semantics: ModelSemanticPolicy
+  readonly ptc: ProgrammaticToolCallingPolicy
   readonly effort: ModelEffortPolicy
   readonly cache: ModelCachePolicy
 }
@@ -67,10 +80,35 @@ export interface FreezeProviderRequestInput {
   readonly profile: ModelHarnessProfile
   readonly reference: string
   readonly settings?: { readonly [key: string]: ProviderRequestValue }
+  readonly structuredOutput?: StructuredModelOutput | null
+  readonly maxOutputTokens?: number | null
+  readonly ptc?: FrozenProgrammaticToolCalling
 }
 
 export interface FrozenProviderRequest extends Omit<FrozenProviderRequestContract, 'profile'> {
   readonly profile: ModelHarnessProfile
+}
+
+export interface FrozenModelInvocation extends Omit<FrozenProviderRequest, 'tools'> {
+  readonly tools: readonly ModelToolDefinition[]
+  readonly modelReference: ModelReference
+  readonly promptFrame: PromptFrame
+  readonly ptc: FrozenProgrammaticToolCalling
+  readonly structuredOutput: StructuredModelOutput | null
+  readonly maxOutputTokens: number | null
+  readonly configDigest: string
+  readonly digest: string
+}
+
+export interface FrozenProgrammaticToolCalling {
+  readonly enabled: boolean
+  readonly capabilityIds: readonly string[]
+  readonly schemaVersion: string
+  readonly maxToolCalls: number
+  readonly allowNested: false
+  readonly allowCapabilitySearch: false
+  readonly instruction: string
+  readonly digest: string
 }
 
 export const GENERIC_MODEL_HARNESS_PROFILE: ModelHarnessProfile = freezeDeep({
@@ -105,6 +143,14 @@ export const GENERIC_MODEL_HARNESS_PROFILE: ModelHarnessProfile = freezeDeep({
       partialResponseResume: 'forbidden',
       preserveReasoningState: false
     }
+  },
+  ptc: {
+    enabledByDefault: false,
+    maxToolCalls: 32,
+    schemaVersion: 'programmatic-tool-run-v1',
+    instruction: 'Run bounded tool-heavy work through the hosted programmatic tool runtime. Use only the capability IDs frozen in this request.',
+    allowNested: false,
+    allowCapabilitySearch: false
   },
   effort: {
     allowed: ['low', 'medium', 'high'],
@@ -166,6 +212,7 @@ export function resolveConfiguredModelHarnessProfile(
   if (profileId === undefined) return resolveModelHarnessProfile(reference)
   const configured = config.modelHarnessProfiles?.[profileId]
   if (configured === undefined) throw new TypeError(`Unknown Model Harness Profile: ${profileId}`)
+  const configuredPtc = configured.ptc
   return freezeDeep<ModelHarnessProfile>({
     id: profileId,
     version: configured.version,
@@ -190,6 +237,14 @@ export function resolveConfiguredModelHarnessProfile(
         preserveReasoningState: configured.semantics.recoveryConstraints.preserveReasoningState
       }
     },
+    ptc: {
+      enabledByDefault: configuredPtc?.enabledByDefault ?? GENERIC_MODEL_HARNESS_PROFILE.ptc.enabledByDefault,
+      maxToolCalls: configuredPtc?.maxToolCalls ?? GENERIC_MODEL_HARNESS_PROFILE.ptc.maxToolCalls,
+      schemaVersion: configuredPtc?.schemaVersion ?? GENERIC_MODEL_HARNESS_PROFILE.ptc.schemaVersion,
+      instruction: configuredPtc?.instruction ?? GENERIC_MODEL_HARNESS_PROFILE.ptc.instruction,
+      allowNested: false,
+      allowCapabilitySearch: false
+    },
     effort: {
       allowed: [...configured.effort.allowed],
       default: configured.effort.default
@@ -211,13 +266,130 @@ export function freezeProviderRequest(input: FreezeProviderRequestInput): Frozen
     tools: input.tools,
     profile: input.profile,
     reference: input.reference,
-    ...(input.settings === undefined ? {} : { settings: input.settings })
+    ...(input.settings === undefined ? {} : { settings: input.settings }),
+    ...(input.structuredOutput === undefined ? {} : { structuredOutput: input.structuredOutput }),
+    ...(input.maxOutputTokens === undefined ? {} : { maxOutputTokens: input.maxOutputTokens }),
+    ...(input.ptc === undefined ? {} : { ptc: input.ptc })
   })
-  const requestFingerprint = digestJson(request)
+  const requestFingerprint = digestJson(providerVisibleRequestDocument(request))
   return freezeDeep({ ...request, requestFingerprint }) as FrozenProviderRequest
 }
 
-function assertModelReference(reference: string): void {
+export function providerVisibleRequestDocument(input: {
+  readonly reference: ModelReference
+  readonly system: string
+  readonly prompt: ProviderRequestValue
+  readonly tools: readonly { readonly [key: string]: ProviderRequestValue }[]
+  readonly settings?: { readonly [key: string]: ProviderRequestValue }
+  readonly structuredOutput?: StructuredModelOutput | null
+  readonly maxOutputTokens?: number | null
+  readonly ptc?: FrozenProgrammaticToolCalling
+}): ProviderRequestValue {
+  const providerOptions = input.settings?.provider_options
+  const ptc = input.ptc
+  return {
+    version: 'provider-visible-request-v1',
+    model_reference: input.reference,
+    system: input.system,
+    prompt: input.prompt,
+    tools: input.tools,
+    max_retries: 0,
+    ...(providerOptions === undefined ? {} : { provider_options: providerOptions }),
+    ...(input.maxOutputTokens === undefined || input.maxOutputTokens === null
+      ? {} : { max_output_tokens: input.maxOutputTokens }),
+    ...(input.structuredOutput === undefined || input.structuredOutput === null
+      ? {} : { structured_output: input.structuredOutput }),
+    ...(ptc?.enabled !== true ? {} : {
+      hosted_programmatic_tool_calling: {
+        capability_ids: ptc.capabilityIds,
+        schema_version: ptc.schemaVersion,
+        max_tool_calls: ptc.maxToolCalls,
+        instruction: ptc.instruction
+      }
+    })
+  } as unknown as ProviderRequestValue
+}
+
+export function freezeModelInvocation(input: {
+  readonly promptFrame: PromptFrame
+  readonly profile: ModelHarnessProfile
+  readonly configDigest: string
+  readonly settings?: { readonly [key: string]: ProviderRequestValue }
+  readonly structuredOutput?: StructuredModelOutput | null
+  readonly maxOutputTokens?: number | null
+  readonly programmaticToolCallingSupported?: boolean
+}): FrozenModelInvocation {
+  if (input.configDigest.length === 0) throw new TypeError('FrozenModelInvocation requires a config digest.')
+  const maxOutputTokens = input.maxOutputTokens ?? null
+  if (maxOutputTokens !== null && (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens <= 0)) {
+    throw new RangeError('FrozenModelInvocation maxOutputTokens must be a positive integer or null.')
+  }
+  const materialized = materializePromptFrame(input.promptFrame)
+  const profileDigest = digestJson(input.profile)
+  if (profileDigest !== input.promptFrame.profileDigest) {
+    throw new TypeError('PromptFrame profile digest does not match the FrozenModelInvocation profile.')
+  }
+  const structuredOutput = input.structuredOutput ?? null
+  const ptcCapabilityIds = materialized.tools
+    .map((toolDefinition) => toolDefinition.name)
+    .filter((name) => name !== 'programmatic_tool_run' && name !== 'capability_search')
+  const ptcEnabled = input.programmaticToolCallingSupported === true
+    && input.profile.ptc.enabledByDefault
+    && materialized.tools.some((toolDefinition) => toolDefinition.name === 'programmatic_tool_run')
+  const ptc = {
+    enabled: ptcEnabled,
+    capabilityIds: ptcEnabled ? ptcCapabilityIds : [],
+    schemaVersion: input.profile.ptc.schemaVersion,
+    maxToolCalls: input.profile.ptc.maxToolCalls,
+    allowNested: false as const,
+    allowCapabilitySearch: false as const,
+    instruction: input.profile.ptc.instruction,
+    digest: digestJson({
+      version: 'frozen-programmatic-tool-calling-v1',
+      enabled: ptcEnabled,
+      capability_ids: ptcEnabled ? ptcCapabilityIds : [],
+      schema_version: input.profile.ptc.schemaVersion,
+      max_tool_calls: input.profile.ptc.maxToolCalls,
+      allow_nested: false,
+      allow_capability_search: false,
+      instruction: input.profile.ptc.instruction
+    })
+  } satisfies FrozenProgrammaticToolCalling
+  const providerRequest = freezeProviderRequest({
+    system: materialized.system,
+    prompt: materialized.prompt,
+    tools: materialized.tools,
+    profile: input.profile,
+    reference: input.promptFrame.modelReference,
+    ...(input.settings === undefined ? {} : { settings: input.settings }),
+    structuredOutput,
+    maxOutputTokens,
+    ptc
+  })
+  const digest = digestJson({
+    version: 'frozen-model-invocation-v1',
+    model_reference: input.promptFrame.modelReference,
+    prompt_frame_digest: input.promptFrame.digest,
+    provider_request_fingerprint: providerRequest.requestFingerprint,
+    structured_output: structuredOutput,
+    max_output_tokens: maxOutputTokens,
+    ptc,
+    config_digest: input.configDigest
+  })
+  return freezeDeep({
+    ...providerRequest,
+    tools: materialized.tools,
+    modelReference: input.promptFrame.modelReference,
+    promptFrame: input.promptFrame,
+    ptc,
+    structuredOutput,
+    maxOutputTokens,
+    configDigest: input.configDigest,
+    digest
+  })
+}
+
+function assertModelReference(reference: string): asserts reference is ModelReference {
   if (!isModelReference(reference)) {
     throw new TypeError(`Invalid model reference: ${reference}`)
   }

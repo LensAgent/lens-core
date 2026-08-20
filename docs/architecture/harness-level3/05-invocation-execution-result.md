@@ -4,6 +4,8 @@
 
 本册定义 Capability、Policy、Tool block、资源冲突、有序分区、Adapter、Worker 和 Result。
 
+本册使用 canonical lifecycle 字段描述运行时状态：Run 使用 `state=READY|RUNNING|WAITING|TERMINAL` 和独立 `outcome`；Step 使用 `state=RUNNING|WAITING|TERMINAL` 和独立 `outcome`；ModelAttempt 使用 `state=PREPARED|RUNNING|TERMINAL` 和独立 `outcome`；Call 使用 `state=WAITING|QUEUED|RUNNING|TERMINAL`、`wait_reason`、独立 `outcome` 和可空的 `yielded_at`。Migration 007 添加并 backfill canonical 列；migration 008 起 Store 只以 canonical 字段作为 guard、query 和 mutation authority，canonical-to-legacy trigger 维护 `runs.status`、`steps.status`、`model_attempts.status` 和旧 `calls.state` shadow。API、Snapshot、RuntimeEvent 和新实现不得以旧列驱动状态。
+
 ## 1. Capability Registry
 
 Registry 只包含核心装配代码显式注册的 Capability Definition 和 Adapter。
@@ -100,7 +102,21 @@ export interface CapabilitySearchInput {
 
 `capability_search` 只查询时 Effect Scope 为 `read_only`；携带非空 `load` 时按 Harness 内部状态写入处理，核心默认 Scope 为 `workspace_write`。这两个范围都必须经过 Agent 当前 Policy。Assignment 表示可加载上限，不等于自动批准加载 Call。
 
-### 2.1 MCP Capability Adapter
+### 2.1 Workspace Skill instruction surface
+
+Workspace Skill 只来自 workspace 的 `skills`、`.agents/skills`、`.codex/skills`，按该顺序确定冲突优先级。每个 root 只发现直接子目录内的 `SKILL.md`；目录名规范化为 `skill:<name>`。Discovery 最多读取前 8192 byte 以取得首个 H1 metadata，不读取正文或 resource。重复 ID 保留优先来源并记录 `capability.skill_conflict`，不得覆盖。
+
+`capability_search.load` 必须先基于该 Agent 已提交的 Assigned Catalog 排序搜索，并确认每个 requested ID 位于本次有界搜索结果且属于 Assignment，再读取完整正文。Loader 每次加载重新解析真实路径并验证仍在 workspace，拒绝 symlink/junction escape；正文按 SHA-256 digest 复用本地 immutable cache。全部 Skill Definition 必须先完成 Registry replacement validation；该 Agent 的 Assigned Definition refresh 和 Loaded 写入必须在同一个 Store 事务中提交，随后在返回 Call Result 前同步替换 Registry。任一步失败不得提交部分 Agent refresh/load。历史 Manifest 不变，新正文只进入下一 eligible ModelAttempt。`SKILL.md` 中的 resource reference 只是指令正文；读取 resource 必须另走普通 workspace Capability。
+
+### 2.2 LSP stdio Adapter
+
+`lsp_request` 使用 `kind=lsp`、`adapterId=core.lsp.stdio` 和 deferred/configured Assignment。模型输入仅包含 `server_id`、可选 `session_id`、method 和 params；command、args、workspace、initialization options、frame limit 和 buffer limit 只能来自 restart-only `lspServers`。Pool 按 `server_id + workspace + session_id` 复用普通 OS 子进程；子进程环境只包含固定启动 allowlist，不继承 Provider key 或其他 Server Secret。同一 key 的首次 initialize 进入进程内临界区，之后允许协议 request 并发。Pool 最多保留 32 个 session，按最近使用顺序淘汰并关闭最旧 session。AbortSignal 发送 `$/cancelRequest`，进程关闭、stdin 写失败或 protocol failure 后下一次调用创建新 session。Pool closing 后拒绝新请求。Pool close 对已初始化 session 先发送 1 秒有界 `shutdown` 请求，再发送 `exit` 通知；协议关闭失败、无效 frame/header/JSON 或进程未退出时执行有界 TERM/KILL，不能无限阻塞 Server shutdown。
+
+模型 method allowlist 只包含 document sync、diagnostics、hover、definition、references、rename、code action、completion、workspace diagnostics 和 workspace symbol。initialize、initialized、shutdown、exit、`$/cancelRequest`、server `workspace/applyEdit` 和 opaque execute-command 不对模型开放。带 method 和 ID 的 server-to-client request 返回 JSON-RPC `-32601`，不能命中 Lens pending response map；无 ID notification 最多保留 128 条，累计正文不得超过 session buffer limit。Abort 发送 cancel 失败时仍必须拒绝本地 pending request，不能使 Call 永久等待。
+
+配置 workspace、所有 `file:` URI 和 URI 已存在祖先的真实路径必须位于 workspace root。Header 上限为 8192 byte，默认 frame/buffer 上限为 8/16 MiB，且 buffer 必须容纳 frame 加 header。rename/code action 保守使用 `workspace_write` Effect；其余允许方法使用 `read_only`。该 Adapter 与 Server 使用同一 OS 用户，不构成 Sandbox。
+
+### 2.3 MCP Capability Adapter
 
 MCP Tool 的 `CapabilityDefinition` 使用 `kind=mcp`、`modelSurfaces=['callable_schema']`、`inputSchemaDialect='json_schema'`、`staticEffectScope='full'`、`concurrencyAnalyzerId='mcp.http'` 和 `defaultAssignment='configured'`。每个 MCP Server 的工具使用 `mcp.<server-id>.<tool-name>` 命名；超出 ID 长度或字符集时使用包含 Server/Tool digest 的稳定 ID。Registry 不把 MCP 工具当作核心 `tool` 或 `command` 覆盖。
 
@@ -183,9 +199,9 @@ Call Coordinator 在完整 Tool block 到达时：
 | `ask` | 无 |
 | `auto_approve` | 不直接通过；进入 Auto Review |
 
-范围超过自动通过范围时，Call 进入 `WAITING_USER`。缺失 preset 或 Capability policy 时，也进入 `WAITING_USER`。Policy 为 `auto_approve` 时，Call 进入 `WAITING_REVIEW`。Auto Review 明确批准后才进入 `QUEUED`；其他结果进入 `WAITING_USER`。
+范围超过自动通过范围时，Call 进入 `state=WAITING` 且 `wait_reason=user_input`。缺失 preset 或 Capability policy 时，也进入该状态。Policy 为 `auto_approve` 时，Call 进入 `state=WAITING` 且 `wait_reason=policy_review`。Auto Review 明确批准后才进入 `QUEUED`；其他结果进入 `state=WAITING` 且 `wait_reason=user_input`。
 
-Policy Engine 只读取一次当时可见的配置快照。该读取不与配置热加载同步。Policy 热加载只影响之后读取到新值的 Call。现有 `WAITING_REVIEW`、`WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED` 和 `YIELDED` Call 不重新判定。
+Policy Engine 只读取一次当时可见的配置快照。该读取不与配置热加载同步。Policy 热加载只影响之后读取到新值的 Call。现有 `WAITING`、`QUEUED`、`RUNNING` 和 `TERMINAL` Call 不重新判定。
 
 Auto Review 是 Policy Runtime 的异步判定，不是 Model Runtime operation。Policy Runtime 使用 `roles.auto-review`。该 Role 与其他角色使用相同 Schema，但 Auto Review 只读取 `model`、`modelReasoningEffort` 和 `providerRouting`。它不得读取 `policyPreset`、`capabilities` 或 `contextStrategy`，也不得创建 ModelAttempt。
 
@@ -203,9 +219,9 @@ export interface AutoReviewPolicyOutput {
 
 只有结构化 `approve` 表示通过。`escalate`、拒绝性文本、无效结构、超时、Provider 错误、取消或 retry/fallback 耗尽都表示未通过。Store 只保存 `auto_review_passed`。Policy Runtime 不保存 Prompt、响应、reason、错误、usage、Cache、Profile 或尝试记录。结构化日志和 RuntimeEvent 只能引用 Call ID 和最终 boolean，不得记录 Review 模型调用详情。
 
-用户批准后，Call 进入 `QUEUED`。用户拒绝后，Call 形成取消 Result 并进入 `COMPLETED`。
+用户批准后，Call 进入 `QUEUED`。用户拒绝后，Call 形成取消 Result，并以 `state=TERMINAL`、`outcome=cancelled` 结束。
 
-`ask_user` Adapter 不执行外部动作。它的 Call 创建为 `WAITING_USER`，并在 `user_prompt_json` 保存：`version=user-question-v1`、问题、可选项、`allowFreeform` 和 `multiSelect`。Policy `ask`、超出允许 Effect Scope 和 Auto Review 未通过也生成同一协议；答案只能通过 `AnswerCall` 校验并提交。
+`ask_user` Adapter 不执行外部动作。它的 Call 创建为 `state=WAITING`、`wait_reason=user_input`，并在 `user_prompt_json` 保存：`version=user-question-v1`、问题、可选项、`allowFreeform` 和 `multiSelect`。Policy `ask`、超出允许 Effect Scope 和 Auto Review 未通过也生成同一协议；答案只能通过 `AnswerCall` 校验并提交为 `QUEUED`。
 
 ## 5. Tool block
 
@@ -341,33 +357,31 @@ Instance Claim Coordinator 使用一个共享临界区完成以下动作：
 5. 保留包含 Claim 和槽的 `ActiveExecutionLease`。
 6. 执行 `StartCallExecution` CAS。
 
-CAS 失败时，Coordinator 立即释放 Lease。存在 Claim 冲突或没有可用槽时，Call 保持 `QUEUED`。正常完成时，Result 事务提交后释放 Lease。取消、超时、Model stream 失败或 Run 取消先终结 Call，但必须等到底层 Adapter Promise settled 或 Worker 进程退出后再释放 Lease。
+CAS 失败时，Coordinator 立即释放 Lease。存在 Claim 冲突或没有可用槽时，Call 保持 `QUEUED`。正常完成时，Result 事务提交后释放 Lease。取消、超时、Model stream 失败或 Run 取消先把 Call 置为 `state=TERMINAL`，但必须等到底层 Adapter Promise settled 或 Worker 进程退出后再释放 Lease。
 
-Lease 释放后，Coordinator 必须同时唤醒 Partition Scheduler 和 Direct Call Coordinator。Recovery 必须先终结旧 `EXECUTING` Call，再启动 Coordinator。
+Lease 释放后，Coordinator 必须同时唤醒 Partition Scheduler 和 Direct Call Coordinator。Recovery 必须先终结旧物理 `EXECUTING` Call，再启动 Coordinator；对外输出使用 `state=RUNNING` 到 `state=TERMINAL` 的 canonical 投影。
 
-`WAITING_REVIEW` 和 `WAITING_USER` Call 保留在所属分区。Parallel 分区中的其他可执行 Call 可以执行，但整个 Partition 必须等待复核或用户决定。Serial 分区中的等待 Call 会阻止后续 Partition。
+`state=WAITING` 的 Call 保留在所属分区，并由 `wait_reason` 区分复核或用户输入。Parallel 分区中的其他可执行 Call 可以执行，但整个 Partition 必须等待复核或用户决定。Serial 分区中的等待 Call 会阻止后续 Partition。
 
 Partition 完成需要：
 
 - Partition 已关闭。
-- 所有 Call 已进入 `COMPLETED` 或 `YIELDED`。
+- 所有 Call 已进入 `state=TERMINAL`，并已有规范化 Result。
 
 一个 Call 失败不取消同分区其他 Call。失败也不阻止后续 Partition。
 
 ## 9. Call 生命周期
 
 ```text
-WAITING_REVIEW -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
-               \-> WAITING_USER -> QUEUED
-WAITING_USER -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
-                       \-> COMPLETED -> YIELDED
+WAITING(wait_reason=policy_review|user_input) -> QUEUED -> RUNNING -> TERMINAL
+WAITING(wait_reason=policy_review|user_input) -> TERMINAL(outcome=cancelled)
 ```
 
 自动通过的 Call 从 `QUEUED` 开始。
 
-`auto_approve` Call 从 `WAITING_REVIEW` 开始。Store 只持久化 Call。Auto Review 明确批准后，Store 写 `auto_review_passed=true` 并进入 `QUEUED`。其他结果写 `auto_review_passed=false` 并进入 `WAITING_USER`。
+`auto_approve` Call 从 `state=WAITING`、`wait_reason=policy_review` 开始。Store 只持久化 Call。Auto Review 明确批准后，Store 写 `auto_review_passed=true` 并进入 `QUEUED`。其他结果写 `auto_review_passed=false`，改为 `state=WAITING`、`wait_reason=user_input`。
 
-Store 使用状态和 revision CAS。只有成功提交 `QUEUED -> EXECUTING` 的执行者可以调用 Adapter。
+Store 使用 canonical state 和 revision CAS。只有成功提交 `QUEUED -> RUNNING` 的执行者可以调用 Adapter。
 
 `outcome` 独立于 state：
 
@@ -376,7 +390,7 @@ Store 使用状态和 revision CAS。只有成功提交 `QUEUED -> EXECUTING` �
 - `cancelled`
 - `interrupted`
 
-`COMPLETED` 必须有 Result 和 outcome。`YIELDED` 表示 Result 已进入 Context。
+`state=TERMINAL` 必须有 Result 和非空 `outcome`。Result 进入 Context 后，Store 设置 `yielded_at`；这不是额外的 Call state，也不改变 `state=TERMINAL`。
 
 ## 10. Direct Call
 
@@ -391,7 +405,7 @@ Direct Call 来自已验证客户端。它不属于 Step 或 Partition。
 5. 解析参数和目标。
 6. 校验 Schema。
 7. 使用空的开放分区计算 Effect Scope 和 Concurrency Analysis。
-8. 调用 `CreateDirectCall`。普通 Capability 在事务中创建带 `concurrency_json` 的 `QUEUED` Call；`ask_user` 创建 `WAITING_USER` Call 并保存 `user_prompt_json`。
+8. 调用 `CreateDirectCall`。普通 Capability 在事务中创建带 `concurrency_json` 的 `QUEUED` Call；`ask_user` 创建 canonical `state=WAITING`、`wait_reason=user_input` 的 Call，并以兼容 admission 值 `WAITING_USER` 写入旧列，同时保存 `user_prompt_json`。
 9. 提交后等待 Direct Call Coordinator 派发，或等待 `AnswerCall`。
 10. 保存规范化 Result。
 
@@ -401,7 +415,7 @@ Direct Call 也必须经过 Instance Claim Coordinator。它不参加 Step Parti
 
 `client_id + Idempotency-Key` 唯一。重复请求的 wire 摘要一致时，Server 返回原 Call。该路径不读取当前 Registry。内容冲突时返回 `DIRECT_REQUEST_KEY_CONFLICT`。
 
-Direct Call 通常停在 `COMPLETED`。Include 创建 ContextItem，但不改变 Direct Call state，也不复制 Result。
+Direct Call 通常停在 `state=TERMINAL`。Include 创建 ContextItem，但不改变 Direct Call state，也不复制 Result。
 
 ## 11. Adapter
 
@@ -438,6 +452,8 @@ WorkerSupervisor 使用普通子进程。
 - 总输出上限。
 - AbortSignal。
 
+Supervisor 只从 Server 环境复制固定的进程启动 allowlist（`PATH`、Windows 启动变量、临时目录和 locale），再合并 Call 显式 `env`。显式值覆盖 allowlist；Windows 的覆盖按变量名大小写不敏感处理。不得把完整 `process.env` 传入 Worker。
+
 超时后，Supervisor 先请求终止，再尽力终止进程树。Windows Adapter 可以使用 Job Object。Linux Adapter 可以使用独立进程组。两种平台都必须遵守相同的超时、取消和 Result 合同。
 
 Harness 不提供 OS Sandbox。Worker 可以使用当前用户能够访问的文件、网络和系统资源。
@@ -467,6 +483,8 @@ Normalizer 必须：
 
 Artifact 必须保持声明格式完整。完整 structured canonical JSON 在剩余总量内时可以写为 `application/json` Artifact；无法完整容纳时必须省略该 payload 并设置 `truncated=true`，不得把 JSON byte 前缀标记为完整 JSON。text 截断必须停在 UTF-8 code point 边界。调用方提供的 Artifact 无法完整容纳时同样省略，不得保留与 media type 不一致的部分文件。text、structured 和全部 Artifact 共同占用 `outputLimitBytes`。
 
+Worker Adapter 在调用 normalizer 前读取 Artifact 时，全部候选共享一个 `outputLimitBytes` 预读取预算。候选声明长度超过剩余预算时必须跳过且不得读取；读取必须限制为声明长度，并在文件长度变化时以 `RESULT_NORMALIZATION_FAILED` 失败。该预读取预算只约束内存占用，normalizer 仍对 text、structured 和 Artifact 执行最终总预算。
+
 系统不得同时保存 Raw Result 和 PreparedResult。
 
 Normalizer 失败时，系统创建 `outcome=failed` 和 `error_code=RESULT_NORMALIZATION_FAILED` 的错误 Result。错误 Result 必须能安全序列化和显示。Adapter 只允许经过一次 normalizer。
@@ -493,20 +511,20 @@ LLM-owned Result 可以乱序完成。系统不得按完成顺序写入 Context�
 
 只有以下条件都成立时，Store 执行正常 Yield：
 
-- 产生这些 Call 的 ModelAttempt 已 `COMPLETED`，且 Step 模型流已关闭。
+- 产生这些 Call 的 ModelAttempt 已 `state=TERMINAL`，且 Step 模型流已关闭。
 - 所有 Partition 已关闭。
-- 所有 Call 为 `COMPLETED`。
-- Step 仍为 `WAITING_CALLS`。
+- 所有 Call 为 `state=TERMINAL`。
+- Step 仍为 `state=WAITING`。
 
-Store 先把 Assistant Message ContextItem 写入该 response 的 `OPEN` TurnGroup，再按 `call_ordinal` 追加 Result ContextItem，把 Call 改为 `YIELDED`，最后原子完成 TurnGroup。失败或中断 Attempt 不执行正常 Yield；04 分册定义的 Side-Effect Ledger 负责把已发生副作用带入后续 Context。
+Store 先把 Assistant Message ContextItem 写入该 response 的 `OPEN` TurnGroup，再按 `call_ordinal` 追加 Result ContextItem，设置 Call 的 `yielded_at`，最后原子完成 TurnGroup。失败或中断 Attempt 不执行正常 Yield；04 分册定义的 Side-Effect Ledger 负责把已发生副作用带入后续 Context。
 
 ## 16. 超时、取消和迟到输出
 
-每个 Call 有独立超时。通用 Capability Adapter 超时使用 `CALL_TIMEOUT`。Worker 子进程超时使用 `WORKER_TIMEOUT`。两者都形成 `COMPLETED + outcome=failed` Result。
+每个 Call 有独立超时。通用 Capability Adapter 超时使用 `CALL_TIMEOUT`。Worker 子进程超时使用 `WORKER_TIMEOUT`。两者都形成 `state=TERMINAL`、`outcome=failed` 的 Result。
 
 取消先提交状态，再发送 AbortSignal。Call 已开始且副作用无法确认时，Store 设置 `outcome_unknown=true`。`ActiveExecutionLease` 保留到底层执行 settled。Worker 终止可以按有界等待从普通终止升级为强制终止，但 `runWorker` 只能在直接子进程发出 `exit` 或 `close` 后 settle；发出 kill 信号或终止辅助进程退出不能作为 Worker 已退出。冲突或达到并发上限的 Call 在此之前保持 `QUEUED`。Lease 释放后必须重新唤醒两个调度器。
 
-Call 进入 `COMPLETED` 后到达的输出是迟到输出。Execution Runtime 丢弃正文并写结构化日志。迟到输出不得：
+Call 进入 `state=TERMINAL` 后到达的输出是迟到输出。Execution Runtime 丢弃正文并写结构化日志。迟到输出不得：
 
 - 修改 Result。
 - 改变 outcome。

@@ -4,6 +4,8 @@
 
 本册定义 SQLite Canonical State 所有权、核心 DDL、索引、Message 复制、Result 引用和 Artifact 文件。
 
+本册前半部分保留 version 1 至 version 6 的 DDL 兼容列和约束名称，以说明现有数据库如何无损升级。Migration 007 增加并 backfill lifecycle projection；migration 008 起 canonical 字段成为唯一写入与查询权威：Run、Step、ModelAttempt 使用 `state`/`outcome`，Call 使用 `lifecycle_state`/`wait_reason`/`outcome`，并用 `yielded_at` 表示 Result 是否已经交付。旧 `status`、旧 Call `state`、`WAITING_REVIEW`、`WAITING_USER`、`EXECUTING`、`COMPLETED` 和 `YIELDED` 只作为物理 compatibility shadow 或旧 CHECK 的输入保留。
+
 ## 1. 数据库所有权
 
 Store Actor 持有唯一写连接。业务模块只能提交 Store Command。业务模块不得：
@@ -605,16 +607,16 @@ Store 在插入 LLM-owned Call 和 Tool ordinal 账本前必须重新验证 `pro
 
 `attempt_tool_ordinals` 保存 Provider Tool choice 顺序账本。完整 block 和 Call 在同一事务中写 `disposition=call`。复合外键保证账本的 Attempt、ordinal、Provider Call ID 和 Harness Call ID 指向同一 Call。流结束时确认不完整的 block 写 `disposition=incomplete`，但不创建 Call。复合外键因 `call_id=NULL` 不检查该行。两种 disposition 都连续推进 `call_ordinal_high_water`。后续完整 block 只有在所有更小 ordinal 已写入账本后才能提交。
 
-`policy_value=auto_approve` 的有效 LLM-owned Call 初始状态必须为 `WAITING_REVIEW`，且 `auto_review_passed IS NULL`。CreateStreamCall 不创建 Review 实体或 ModelAttempt。明确批准时，Store 写 `auto_review_passed=1`，并把 Call 改为 `QUEUED`。其他结果写 `auto_review_passed=0`，并把 Call 改为 `WAITING_USER`。用户随后手动批准时，该字段保持 0。Call、Run、shutdown 或 Recovery 在 Review 完成前取消 Call 时，Store 也写 0。数据库不得保存 Auto Review Prompt、响应、reason、错误、usage、Cache、Profile 或尝试记录。
+`policy_value=auto_approve` 的有效 LLM-owned Call 初始 canonical 状态必须为 `state=WAITING`、`wait_reason=policy_review`，且 `auto_review_passed IS NULL`。version 1 至 version 6 的兼容 DDL 仍把该状态写为旧 `state=WAITING_REVIEW`；CreateStreamCall 不创建 Review 实体或 ModelAttempt。明确批准时，Store 写 `auto_review_passed=1`，并把 Call 改为 `QUEUED`。其他结果写 `auto_review_passed=0`，并把 Call 改为 `state=WAITING`、`wait_reason=user_input`，同时更新兼容列。用户随后手动批准时，该字段保持 0。Call、Run、shutdown 或 Recovery 在 Review 完成前取消 Call 时，Store 也写 0。数据库不得保存 Auto Review Prompt、响应、reason、错误、usage、Cache、Profile 或尝试记录。
 
-`user_prompt_json` 保存用户可见的 `user-question-v1` 或 `mcp-input-required-v1` 请求。MCP `WAITING_USER` Call 另外把 `adapter_state_json` 保存为版本化 continuation：只包含 MCP Client 下一次 `tools/call` 所需的 opaque `requestState` 和已接受的 `inputResponses`。用户通过 `AnswerCall` 提交时，Store 使用 Call revision CAS 合并当前请求的 response，清除 `user_prompt_json` 并把 Call 重新置为 `QUEUED`；MCP Adapter 读取 continuation 后发出新的 JSON-RPC request。Call 完成、取消、Recovery 或 shutdown 时两个字段都必须清除。`adapter_state_json` 不得被当作执行事实，也不得在 Store 事务中解析外部 MCP 内容。
+`user_prompt_json` 保存用户可见的 `user-question-v1` 或 `mcp-input-required-v1` 请求。MCP 等待用户的 Call 使用 canonical `state=WAITING`、`wait_reason=user_input`；兼容列仍保存旧 `state=WAITING_USER`，并另外把 `adapter_state_json` 保存为版本化 continuation：只包含 MCP Client 下一次 `tools/call` 所需的 opaque `requestState` 和已接受的 `inputResponses`。用户通过 `AnswerCall` 提交时，Store 使用 Call revision CAS 合并当前请求的 response，清除 `user_prompt_json` 并把 Call 重新置为 `QUEUED`；MCP Adapter 读取 continuation 后发出新的 JSON-RPC request。Call 完成、取消、Recovery 或 shutdown 时两个字段都必须清除。`adapter_state_json` 不得被当作执行事实，也不得在 Store 事务中解析外部 MCP 内容。
 
 Direct Call 的 `client_request_digest` 使用版本化 wire 规范化规则覆盖 Capability selector 和原始 JSON arguments。它不依赖当前 Registry、Definition 或参数 Schema。Store 使用它在解析 Capability 前判断同一请求键是否绑定相同内容。
 
 Partition 完成条件为：
 
 - `is_closed=1`。
-- Partition 内所有 Call 为 `COMPLETED` 或 `YIELDED`。
+- Partition 内所有 Call 为 canonical `state=TERMINAL`，并且已经有规范化 Result。`yielded_at` 是否为空只决定 Result 是否已经交付，不改变 Call 的生命周期状态；旧兼容列可能分别为 `COMPLETED` 或 `YIELDED`。
 
 只有前面所有 Partition 已完成时，Scheduler 才能启动当前 Partition。
 
@@ -653,7 +655,7 @@ CREATE TABLE result_artifacts (
 
 每个 Call 最多有一个 Result。Result 形成后不再编辑。大内容必须写入 Artifact 文件。
 
-普通 validation error、Adapter 错误、非零退出、超时或 Result normalizer 错误也必须创建唯一规范化 Result，并把 Call 设为 `COMPLETED`。`outcome=failed` 不会自动终结所属 Step 或 Run。全部 LLM-owned Call 进入 `COMPLETED` 后，`YieldStepResults` 按 `call_ordinal` 整批处理成功和失败 Result。
+普通 validation error、Adapter 错误、非零退出、超时或 Result normalizer 错误也必须创建唯一规范化 Result，并把 Call 设为 canonical `state=TERMINAL`、`outcome=failed`。`outcome=failed` 不会自动终结所属 Step 或 Run。全部 LLM-owned Call 进入 `state=TERMINAL` 后，`YieldStepResults` 按 `call_ordinal` 整批处理成功和失败 Result。
 
 Artifact 文件采用应用管理的稳定路径。数据库保存 SHA-256 和字节长度。读取时可以验证文件。
 
@@ -1028,10 +1030,41 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 ```
 
-v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库先执行 `001-core.sql` version 1，再执行 `002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4 和 `005-mcp-mrtr.sql` version 5。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`。其他 `owner_id` 和任意未知历史版本不属于当前合同。
+v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库依次执行 version 1 至 version 8：`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql`、`005-mcp-mrtr.sql`、`006-ptc-parent-call.sql`、`007-lifecycle-state-outcome.sql` 和 `008-canonical-lifecycle-authority.sql`。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`；version 6 增加 `calls.parent_call_id` 和索引；version 7 增加 lifecycle 列、backfill、legacy-to-canonical trigger 和索引；version 8 反转 trigger 方向并把唯一 live-object 索引切到 canonical 字段。其他 `owner_id` 和任意未知历史版本不属于当前合同。
 
-每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2、3、4 或 5 失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 至 version 8 任一失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
 
 DDL 中的 format 1 只用于无损读取兼容。当前 Runtime 没有导入或升级 format 1 的入口。Route 遇到 format 1 的可空字段时必须返回 `null`，不能把缺失摘要显示为已验证值。Format 2 Cache Plan 只写显式 Segment stability、Prefix Barrier 和 `prefix_reachable`。Cache Planner 不得读取旧 `volatile` 或 Dynamic Tail 字段作为 stability 输入。
 
 核心 API 只允许通过 `PurgeArchivedTask` 执行物理删除。其他 Task、Agent、Message、Result 或 Artifact 删除请求必须拒绝。现有 `RESTRICT` 关系用于阻止删除仍被引用的对象。
+
+## 16. Provider-hosted PTC Call storage
+
+PTC nested Call 使用现有 `calls` 表和 Call 状态机。version 6 的 DDL 为：
+
+```sql
+ALTER TABLE calls
+  ADD COLUMN parent_call_id TEXT REFERENCES calls(call_id) ON DELETE SET NULL;
+CREATE INDEX calls_parent_call_id_idx ON calls(parent_call_id);
+```
+
+`parent_call_id IS NULL` 表示 direct/root Call；非空值必须指向同一 `attempt_id`、同一 Step 且 `requested_capability='programmatic_tool_run'` 的根 Call。Store 在 `CreateStreamCall` 事务中验证该关系，并同时写 `attempt_tool_ordinals`、partition 和 `calls`。
+
+`YieldStepIfReady` 以 Step 内所有 Call 的 canonical `lifecycle_state=TERMINAL` 作为门槛，但只查询根 Call 写入 Assistant TurnGroup 和 Result ContextItem，并设置根 Call 的 `yielded_at`。canonical-to-legacy trigger 把旧 Call `state` shadow 投影为 `YIELDED`；canonical lifecycle 保持 `TERMINAL`。nested Result 不单独进入 Context。Call detail、Attempt detail 和分页仍可读取 nested Call 的审计记录。
+
+Provider-hosted 根 Call 的 `program-output` 只能通过 `CompleteCall` 写入唯一规范化 Result。流结束前没有结果的 Provider Call 必须以 `MODEL_STREAM_FAILED` 终结；Recovery 不自动恢复或重试该 hosted program。
+
+## 17. Canonical lifecycle authority and compatibility shadows
+
+version 7 增加以下 canonical 列并完成历史 backfill；version 8 起它们是当前读写合同的权威：
+
+| Legacy storage | Lifecycle projection |
+|---|---|
+| `runs.status` | `runs.state` + `runs.outcome` |
+| `steps.status` | `steps.state` + `steps.outcome` |
+| `model_attempts.status` | `model_attempts.state` + `model_attempts.outcome` |
+| `calls.state` | `calls.lifecycle_state` + `calls.wait_reason` + `calls.outcome`；`calls.yielded_at` 保留 Yield 事实 |
+
+Migration 008 删除 migration 007 的 legacy-to-canonical trigger，并创建八个 canonical-to-legacy `AFTER INSERT/UPDATE` trigger。Store guard、Snapshot、Recovery、Cancel、shutdown、Yield 和分页只依据 canonical 字段；`runs.status`、`steps.status`、`model_attempts.status` 和旧 `calls.state` 只由 trigger 维护并通过 summary 的 `status`/`legacy_state` 暴露。legacy-only UPDATE 不得改变 canonical 状态。
+
+version 1 的 `calls` 表仍有引用旧 `state` 与 `outcome` 的 CHECK，SQLite 在 `AFTER` trigger 前执行该 CHECK。因此任何把 Call 改为 canonical `lifecycle_state='TERMINAL'` 的 statement 必须同时写 `state='COMPLETED'` 和非空 `outcome`；随后 trigger 根据 `yielded_at` 把 shadow 调整为 `COMPLETED` 或 `YIELDED`。非终态 Call 由 trigger 投影为 `WAITING_REVIEW|WAITING_USER|QUEUED|EXECUTING`。未来只有通过重建 `calls` 表移除旧 CHECK 后，才能删除这个同 statement shadow seed。

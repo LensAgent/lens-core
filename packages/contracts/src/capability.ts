@@ -61,6 +61,7 @@ export interface AdapterOutput {
   readonly text?: string
   readonly structured?: unknown
   readonly artifacts?: readonly ArtifactCandidate[]
+  readonly truncated?: boolean
   readonly waitForUser?: {
     readonly prompt: Readonly<Record<string, unknown>>
     readonly continuation?: Readonly<Record<string, unknown>>

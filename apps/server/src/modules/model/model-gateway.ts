@@ -1,10 +1,12 @@
 import {
   jsonSchema,
   Output,
+  stepCountIs,
   streamText,
   tool,
   type LanguageModel,
   type LanguageModelUsage,
+  type Tool,
   type ToolSet
 } from 'ai'
 import { createAnthropic } from '@ai-sdk/anthropic'
@@ -25,7 +27,9 @@ import {
   type ModelStreamError,
   type ModelStreamPayload,
   type ModelStreamResult,
+  type ModelToolBridge,
   type ModelToolDefinition,
+  type ProviderRequestValue,
   type ProviderReasoningOptions,
   type ProviderUsage,
   type StructuredModelOutput
@@ -35,6 +39,15 @@ import {
   providerAdapterId
 } from '../adapters/manifests.js'
 import type { HarnessConfig } from '../config/schema.js'
+
+interface ResolvedLanguageModel {
+  readonly model: LanguageModel
+  readonly programmaticTool?: Tool
+}
+
+interface PtcCallerReference {
+  readonly parentProviderCallId: string | null
+}
 
 export interface NormalizedModelFailure {
   readonly code: ErrorCode
@@ -73,7 +86,8 @@ class AiSdkModelGateway implements ModelGatewayPort {
       adapter: providerConfig.adapter,
       contextWindowTokens: modelConfig.contextWindowTokens ?? null,
       usageReliable: modelConfig.usageReliable ?? false,
-      cacheSupported: modelConfig.cacheSupported ?? false
+      cacheSupported: modelConfig.cacheSupported ?? false,
+      programmaticToolCallingSupported: modelConfig.programmaticToolCallingSupported ?? false
     }
   }
 
@@ -95,51 +109,140 @@ class AiSdkModelGateway implements ModelGatewayPort {
       throw lensError('CONFIG_INVALID', 'The model reference is invalid.', 422)
     }
     const descriptor = this.resolve(request.config, request.model)
-    const model = resolveLanguageModel(request.config, descriptor)
-    const toolSet = request.tools === undefined ? undefined : buildTools(request.tools)
+    const resolvedModel = resolveLanguageModel(request.config, descriptor)
+    const model = resolvedModel.model
+    const frozenPtcEnabled = request.frozen.ptc?.enabled === true
+    if (frozenPtcEnabled && descriptor.adapter !== '@ai-sdk/openai') {
+      throw lensError(
+        'ADAPTER_INCOMPATIBLE',
+        'The configured Provider Adapter does not support hosted Programmatic Tool Calling.',
+        503
+      )
+    }
+    if (frozenPtcEnabled && !descriptor.programmaticToolCallingSupported) {
+      throw lensError(
+        'ADAPTER_INCOMPATIBLE',
+        'The configured Model does not support hosted Programmatic Tool Calling.',
+        503
+      )
+    }
+    if (frozenPtcEnabled && resolvedModel.programmaticTool === undefined) {
+      throw lensError(
+        'ADAPTER_INCOMPATIBLE',
+        'The configured Provider Adapter did not expose hosted Programmatic Tool Calling.',
+        503
+      )
+    }
+    const ptcBridge = request.ptcBridge
+    if (frozenPtcEnabled && ptcBridge === undefined) {
+      throw lensError(
+        'INTERNAL_ERROR',
+        'The hosted Programmatic Tool Calling bridge is unavailable.',
+        500
+      )
+    }
+    const ptcEnabled = frozenPtcEnabled
+    const callerByToolCallId = new Map<string, PtcCallerReference>()
+    const toolOrdinals = new Map<string, number>()
+    const toolSet = request.frozen.tools.length === 0 && !ptcEnabled
+      ? undefined
+      : buildTools(
+          request.frozen.tools as readonly ModelToolDefinition[],
+          ptcEnabled ? {
+            capabilityIds: request.frozen.ptc.capabilityIds,
+            bridge: ptcBridge as ModelToolBridge,
+            callerByToolCallId,
+            toolOrdinals,
+            programmaticTool: resolvedModel.programmaticTool as Tool
+          } : undefined
+        )
+    const providerOptions = frozenProviderOptions(request.frozen.settings?.provider_options)
+    const experimentalToolCallers = ptcEnabled
+      ? buildPtcToolCallers(request.frozen.ptc.capabilityIds)
+      : undefined
     const streamOptions = {
       model,
       system: request.frozen.system,
       prompt: promptText(request.frozen),
       ...(toolSet === undefined ? {} : { tools: toolSet }),
-      ...(request.providerOptions === undefined ? {} : { providerOptions: request.providerOptions }),
+      ...(experimentalToolCallers === undefined ? {} : { experimental_toolCallers: experimentalToolCallers }),
+      ...(ptcEnabled ? { stopWhen: stepCountIs(1) } : {}),
+      ...(ptcEnabled ? {
+        onToolExecutionStart: (event: unknown) => {
+          const record = isRecord(event) ? event : null
+          const call = record !== null && isRecord(record.toolCall) ? record.toolCall : null
+          if (call === null) return
+          const toolCallId = validProviderCallId(call.toolCallId)
+          if (toolCallId === null) return
+          const caller = providerCaller(call.providerMetadata)
+          callerByToolCallId.set(toolCallId, {
+            parentProviderCallId: caller.parentProviderCallId
+          })
+        }
+       } : {}),
+      ...(providerOptions === undefined ? {} : { providerOptions }),
       ...(request.abortSignal === undefined ? {} : { abortSignal: request.abortSignal }),
-      ...(request.maxOutputTokens === undefined ? {} : { maxOutputTokens: request.maxOutputTokens }),
+      ...(request.frozen.maxOutputTokens === undefined || request.frozen.maxOutputTokens === null
+        ? {} : { maxOutputTokens: request.frozen.maxOutputTokens }),
       maxRetries: 0,
-      ...(request.output === undefined ? {} : { output: buildStructuredOutput(request.output) })
+      ...(request.frozen.structuredOutput === undefined || request.frozen.structuredOutput === null
+        ? {} : { output: buildStructuredOutput(request.frozen.structuredOutput) })
     }
     const response = streamText(streamOptions as Parameters<typeof streamText>[0])
     const usage = Promise.resolve(response.usage)
       .then((value) => normalizeProviderUsage(value, descriptor))
       .catch((error: unknown) => { throw providerFailure(error) })
-    const output = request.output === undefined
+    const output = request.frozen.structuredOutput === undefined || request.frozen.structuredOutput === null
       ? Promise.resolve(null)
       : Promise.resolve(response.output)
         .then((value) => isRecord(value) ? value : null)
         .catch((error: unknown) => { throw providerFailure(error) })
     return {
-      stream: normalizeStream(response.stream, usage),
+      stream: normalizeStream(
+        response.stream,
+        usage,
+        toolOrdinals,
+        ptcEnabled ? request.frozen.ptc.capabilityIds : undefined
+      ),
       usage,
       output
     }
   }
 }
 
+function frozenProviderOptions(value: unknown): ProviderReasoningOptions | undefined {
+  if (!isRecord(value)) return undefined
+  const result: Record<string, Readonly<Record<string, string>>> = {}
+  for (const [provider, options] of Object.entries(value)) {
+    if (!isRecord(options)) return undefined
+    const strings: Record<string, string> = {}
+    for (const [key, option] of Object.entries(options)) {
+      if (typeof option !== 'string') return undefined
+      strings[key] = option
+    }
+    result[provider] = strings
+  }
+  return result
+}
+
 function resolveLanguageModel(
   config: ModelGatewayConfig,
   descriptor: ModelDescriptor
-): LanguageModel {
+): ResolvedLanguageModel {
   const providerConfig = config.providers[descriptor.providerId]
   if (providerConfig === undefined) {
     throw lensError('CONFIG_INVALID', 'The model Provider is not configured.', 422)
   }
   const apiKey = resolveApiKey(providerConfig.options.apiKey)
   let provider: (modelId: string) => LanguageModel
+  let programmaticTool: Tool | undefined
   if (providerConfig.adapter === '@ai-sdk/openai') {
-    provider = createOpenAI({
+    const openaiProvider = createOpenAI({
       ...(apiKey === undefined ? {} : { apiKey }),
       ...(typeof providerConfig.options.baseURL === 'string' ? { baseURL: providerConfig.options.baseURL } : {})
     })
+    provider = openaiProvider
+    programmaticTool = openaiProvider.tools.programmaticToolCalling()
   } else if (providerConfig.adapter === '@ai-sdk/anthropic') {
     provider = createAnthropic({
       ...(apiKey === undefined ? {} : { apiKey }),
@@ -159,18 +262,87 @@ function resolveLanguageModel(
   } else {
     throw lensError('ADAPTER_INCOMPATIBLE', 'The configured Provider Adapter is unsupported.', 503)
   }
-  return provider(descriptor.modelId)
+  return {
+    model: provider(descriptor.modelId),
+    ...(programmaticTool === undefined ? {} : { programmaticTool })
+  }
 }
 
-function buildTools(definitions: readonly ModelToolDefinition[]): ToolSet {
+function buildTools(
+  definitions: readonly ModelToolDefinition[],
+  ptc: {
+    readonly capabilityIds: readonly string[]
+    readonly bridge: ModelToolBridge
+    readonly callerByToolCallId: ReadonlyMap<string, PtcCallerReference>
+    readonly toolOrdinals: ReadonlyMap<string, number>
+    readonly programmaticTool: Tool
+  } | undefined
+): ToolSet {
   const tools: ToolSet = {}
   for (const definition of definitions) {
-    tools[definition.name] = tool({
+    const ptcEligible = ptc?.capabilityIds.includes(definition.name) === true
+    const providerOutputSchema = ptcEligible
+      ? mutableJsonObject(definition.output_schema)
+      : undefined
+    const definitionTool = {
       description: definition.description,
-      inputSchema: jsonSchema(definition.input_schema as never)
-    })
+      inputSchema: jsonSchema(definition.input_schema as never),
+      outputSchema: jsonSchema(
+        (definition.output_schema ?? { type: 'object', additionalProperties: true }) as never
+      ),
+      ...(providerOutputSchema === undefined ? {} : {
+        providerOptions: { openai: { outputSchema: providerOutputSchema } }
+      })
+    }
+    if (ptcEligible) {
+      tools[definition.name] = tool({
+        ...definitionTool,
+        execute: async (input: unknown, options: { readonly toolCallId: string; readonly abortSignal?: AbortSignal }) => {
+          const caller = ptc.callerByToolCallId.get(options.toolCallId)
+          const parentProviderCallId = caller?.parentProviderCallId ?? undefined
+          const toolOrdinal = ptc.toolOrdinals.get(options.toolCallId) ?? 1
+          const result = await ptc.bridge.execute({
+            capabilityId: definition.name,
+            arguments: input,
+            providerCallId: options.toolCallId,
+            toolOrdinal,
+            ...(parentProviderCallId === undefined ? {} : { parentProviderCallId })
+          }, options.abortSignal)
+          return result.output
+        }
+      })
+    } else {
+      tools[definition.name] = tool(definitionTool)
+    }
+  }
+  if (ptc !== undefined) {
+    tools.programmatic_tool_run = ptc.programmaticTool
   }
   return tools
+}
+
+type MutableJsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | MutableJsonValue[]
+  | { [key: string]: MutableJsonValue }
+
+function mutableJsonObject(value: ProviderRequestValue | undefined): {
+  [key: string]: MutableJsonValue
+} | undefined {
+  if (!isRecord(value)) return undefined
+  return structuredClone(value) as { [key: string]: MutableJsonValue }
+}
+
+function buildPtcToolCallers(capabilityIds: readonly string[]): Readonly<Record<string, readonly string[]>> {
+  const callers: Record<string, readonly string[]> = {}
+  for (const capabilityId of capabilityIds) {
+    if (capabilityId === 'programmatic_tool_run' || capabilityId === 'capability_search') continue
+    callers[capabilityId] = ['programmatic_tool_run', 'AI_SDK_DIRECT_TOOL_CALL']
+  }
+  return callers
 }
 
 function buildStructuredOutput(output: StructuredModelOutput): unknown {
@@ -183,7 +355,9 @@ function buildStructuredOutput(output: StructuredModelOutput): unknown {
 
 async function* normalizeStream(
   stream: AsyncIterable<Readonly<Record<string, unknown>>>,
-  usage: Promise<ProviderUsage | null>
+  usage: Promise<ProviderUsage | null>,
+  toolOrdinalSink?: Map<string, number>,
+  ptcCapabilityIds?: readonly string[]
 ): AsyncIterable<ModelStreamPayload> {
   const ordinals = new Map<string, number>()
   const started = new Set<string>()
@@ -205,6 +379,7 @@ async function* normalizeStream(
         }
         const toolOrdinal = ordinals.get(providerCallId) ?? ++nextOrdinal
         ordinals.set(providerCallId, toolOrdinal)
+        toolOrdinalSink?.set(providerCallId, toolOrdinal)
         started.add(providerCallId)
         yield { kind: 'tool_start', providerCallId, toolOrdinal }
       } else if (type === 'tool-input-delta') {
@@ -230,8 +405,11 @@ async function* normalizeStream(
         const providerCallId = validProviderCallId(part.toolCallId)
         if (providerCallId === null || typeof part.toolName !== 'string'
           || called.has(providerCallId)) throw invalidToolBlock()
+        const caller = providerCaller(part.providerMetadata)
+        const parentProviderCallId = caller.parentProviderCallId
         const toolOrdinal = ordinals.get(providerCallId) ?? ++nextOrdinal
         ordinals.set(providerCallId, toolOrdinal)
+        toolOrdinalSink?.set(providerCallId, toolOrdinal)
         if (!ended.has(providerCallId)) {
           ended.add(providerCallId)
           yield { kind: 'tool_end', providerCallId, toolOrdinal }
@@ -242,7 +420,30 @@ async function* normalizeStream(
           providerCallId,
           toolOrdinal,
           toolName: part.toolName,
-          input: part.input
+          input: part.toolName === 'programmatic_tool_run' && part.providerExecuted === true
+            ? normalizeProviderProgramInput(part.input, ptcCapabilityIds ?? [])
+            : part.input,
+          ...(parentProviderCallId === null ? {} : { parentProviderCallId }),
+          ...(part.providerExecuted === true || part.toolName === 'programmatic_tool_run'
+            ? { providerExecuted: true } : {}),
+          ...(caller.programmatic ? { programmaticCaller: true } : {})
+        }
+      } else if (type === 'tool-result') {
+        const providerCallId = validProviderCallId(part.toolCallId)
+        if (providerCallId === null || typeof part.toolName !== 'string') throw invalidToolBlock()
+        const caller = providerCaller(part.providerMetadata)
+        const toolOrdinal = ordinals.get(providerCallId) ?? ++nextOrdinal
+        ordinals.set(providerCallId, toolOrdinal)
+        toolOrdinalSink?.set(providerCallId, toolOrdinal)
+        yield {
+          kind: 'tool_result',
+          providerCallId,
+          toolOrdinal,
+          toolName: part.toolName,
+          output: 'output' in part ? part.output : part.result,
+          ...(part.providerExecuted === true || part.toolName === 'programmatic_tool_run'
+            ? { providerExecuted: true } : {}),
+          ...(caller.programmatic ? { programmaticCaller: true } : {})
         }
       } else if (type === 'error') {
         throw part.error
@@ -257,6 +458,41 @@ async function* normalizeStream(
   } catch (error) {
     yield { kind: 'stream_error', error: modelStreamError(error) }
   }
+}
+
+function normalizeProviderProgramInput(
+  value: unknown,
+  capabilityIds: readonly string[]
+): unknown {
+  if (!isRecord(value)
+    || typeof value.code !== 'string'
+    || typeof value.fingerprint !== 'string') return value
+  return {
+    program: value.code,
+    capabilityIds: [...capabilityIds]
+  }
+}
+
+function providerCaller(value: unknown): {
+  readonly programmatic: boolean
+  readonly parentProviderCallId: string | null
+} {
+  if (!isRecord(value)) return { programmatic: false, parentProviderCallId: null }
+  const candidates = [value, ...Object.values(value).filter(isRecord)]
+  for (const candidate of candidates) {
+    const caller = candidate.caller
+    if (!isRecord(caller) || typeof caller.type !== 'string') continue
+    if (caller.type === 'program') {
+      return {
+        programmatic: true,
+        parentProviderCallId: validProviderCallId(caller.callerId)
+          ?? validProviderCallId(caller.caller_id)
+          ?? validProviderCallId(caller.toolId)
+          ?? validProviderCallId(caller.tool_id)
+      }
+    }
+  }
+  return { programmatic: false, parentProviderCallId: null }
 }
 
 function modelStreamAborted(): Error {
@@ -275,9 +511,9 @@ function normalizeProviderUsage(
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
     contextWindowTokens: descriptor.contextWindowTokens,
-    ...(usage.inputTokenDetails?.cacheReadTokens === undefined
+    ...(usage.inputTokenDetails.cacheReadTokens === undefined
       ? {} : { cacheReadInputTokens: usage.inputTokenDetails.cacheReadTokens }),
-    ...(usage.inputTokenDetails?.cacheWriteTokens === undefined
+    ...(usage.inputTokenDetails.cacheWriteTokens === undefined
       ? {} : { cacheWriteInputTokens: usage.inputTokenDetails.cacheWriteTokens })
   }
 }

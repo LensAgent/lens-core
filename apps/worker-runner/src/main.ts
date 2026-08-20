@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process'
+import { stat } from 'node:fs/promises'
+import { extname } from 'node:path'
 
 const PROTOCOL_VERSION = '1.0.0'
 const MAX_FRAME_BYTES = 64 * 1024 * 1024
@@ -79,6 +81,7 @@ function execute(request: WorkerRequest): Promise<Record<string, unknown>> {
         signal: null,
         stdout,
         stderr,
+        artifacts: [],
         stdoutTruncated,
         stderrTruncated,
         totalTruncated,
@@ -88,16 +91,31 @@ function execute(request: WorkerRequest): Promise<Record<string, unknown>> {
     child.once('close', (exitCode, signal) => {
       if (settled) return
       settled = true
-      resolve(response(request.callId, started, {
-        ok: true,
-        exitCode,
-        signal,
-        stdout,
-        stderr,
-        stdoutTruncated,
-        stderrTruncated,
-        totalTruncated
-      }))
+      void collectArtifacts(request).then(
+        (artifacts) => resolve(response(request.callId, started, {
+          ok: true,
+          exitCode,
+          signal,
+          stdout,
+          stderr,
+          artifacts,
+          stdoutTruncated,
+          stderrTruncated,
+          totalTruncated
+        })),
+        (error: unknown) => resolve(response(request.callId, started, {
+          ok: false,
+          exitCode,
+          signal,
+          stdout,
+          stderr,
+          artifacts: [],
+          stdoutTruncated,
+          stderrTruncated,
+          totalTruncated,
+          error: { code: 'WORKER_START_FAILED', message: safeMessage(error) }
+        }))
+      )
     })
   })
 }
@@ -111,6 +129,7 @@ function response(
     readonly signal: NodeJS.Signals | null
     readonly stdout: Buffer
     readonly stderr: Buffer
+    readonly artifacts: readonly WorkerProtocolArtifact[]
     readonly stdoutTruncated: boolean
     readonly stderrTruncated: boolean
     readonly totalTruncated: boolean
@@ -126,7 +145,7 @@ function response(
     stdout: result.stdout.toString('utf8'),
     stderr: result.stderr.toString('utf8'),
     durationMs: performance.now() - started,
-    artifacts: [],
+    artifacts: result.artifacts,
     stdoutTruncated: result.stdoutTruncated,
     stderrTruncated: result.stderrTruncated,
     totalTruncated: result.totalTruncated,
@@ -149,6 +168,7 @@ interface WorkerRequest {
   readonly args: readonly string[]
   readonly cwd: string
   readonly env: Readonly<Record<string, string>>
+  readonly artifactPaths: readonly string[]
   readonly stdoutLimitBytes: number
   readonly stderrLimitBytes: number
   readonly outputLimitBytes: number
@@ -163,8 +183,48 @@ function isRequest(value: unknown): value is WorkerRequest {
     && Array.isArray(request.args) && request.args.every((item) => typeof item === 'string')
     && typeof request.cwd === 'string' && request.cwd.length > 0
     && typeof request.env === 'object' && request.env !== null && !Array.isArray(request.env)
+    && Array.isArray(request.artifactPaths) && request.artifactPaths.length <= 128
+    && request.artifactPaths.every((item) => typeof item === 'string' && item.length > 0)
     && positiveInteger(request.stdoutLimitBytes) && positiveInteger(request.stderrLimitBytes)
     && positiveInteger(request.outputLimitBytes)
+}
+
+interface WorkerProtocolArtifact {
+  readonly name: string
+  readonly mediaType: string
+  readonly byteLength: number
+  readonly path: string
+}
+
+async function collectArtifacts(request: WorkerRequest): Promise<readonly WorkerProtocolArtifact[]> {
+  const artifacts: WorkerProtocolArtifact[] = []
+  for (const path of request.artifactPaths) {
+    const information = await stat(path)
+    if (!information.isFile()) throw new TypeError(`The requested Artifact is not a file: ${path}`)
+    artifacts.push({
+      name: path,
+      mediaType: mediaTypeForPath(path),
+      byteLength: information.size,
+      path
+    })
+  }
+  return artifacts
+}
+
+function mediaTypeForPath(path: string): string {
+  switch (extname(path).toLowerCase()) {
+    case '.json': return 'application/json'
+    case '.txt': case '.log': case '.md': case '.csv': return 'text/plain; charset=utf-8'
+    case '.html': return 'text/html; charset=utf-8'
+    case '.xml': return 'application/xml'
+    case '.js': case '.mjs': case '.cjs': case '.ts': return 'text/javascript; charset=utf-8'
+    case '.png': return 'image/png'
+    case '.jpg': case '.jpeg': return 'image/jpeg'
+    case '.gif': return 'image/gif'
+    case '.webp': return 'image/webp'
+    case '.pdf': return 'application/pdf'
+    default: return 'application/octet-stream'
+  }
 }
 
 function positiveInteger(value: unknown): boolean {
