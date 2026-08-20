@@ -88,6 +88,7 @@ export interface ContextBuildSettings {
   readonly stageVersion: string
   readonly contextWindowTokens: number | null
   readonly inputThresholdTokens: number | null
+  readonly providerFixedInputTokens: number
   readonly outputReserveTokens: number
   readonly safetyMarginTokens: number
   readonly estimatorId: string
@@ -184,6 +185,7 @@ export function defaultContextBuildSettings(): ContextBuildSettings {
     stageVersion: 'projection-v1',
     contextWindowTokens: null,
     inputThresholdTokens: null,
+    providerFixedInputTokens: 0,
     outputReserveTokens: 16000,
     safetyMarginTokens: 4096,
     estimatorId: 'universal-tel',
@@ -228,6 +230,7 @@ export function resolveContextBuildSettings(
     inputThresholdTokens: contextWindowTokens === null
       ? null
       : Math.max(0, contextWindowTokens - positive(outputReserveTokens, 16000) - positive(safetyMarginTokens, 4096)),
+    providerFixedInputTokens: 0,
     outputReserveTokens: positive(outputReserveTokens, 16000),
     safetyMarginTokens: positive(safetyMarginTokens, 4096),
     estimatorId: estimator?.mode === 'universal_tel'
@@ -562,6 +565,7 @@ export function prepareWorkContext(input: {
     work_context_source_digest: workContextSourceDigest,
     segments: input.segments,
     pending_segments: input.pendingSegments ?? [],
+    provider_fixed_input_tokens: input.settings.providerFixedInputTokens,
     output_reserve_tokens: input.settings.outputReserveTokens,
     safety_margin_tokens: input.settings.safetyMarginTokens
   })
@@ -653,6 +657,7 @@ export function prepareWorkContext(input: {
     context_window_tokens: input.settings.contextWindowTokens,
     output_reserve_tokens: input.settings.outputReserveTokens,
     safety_margin_tokens: input.settings.safetyMarginTokens,
+    provider_fixed_input_tokens: input.settings.providerFixedInputTokens,
     input_threshold_tokens: threshold,
     preflight_token_estimate: preflightTokenEstimate,
     post_projection_token_estimate: postProjectionTokenEstimate,

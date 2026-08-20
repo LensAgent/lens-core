@@ -245,7 +245,7 @@ Projection Decision cache 的写入和重置不是业务提交。它们只推进
 
 ### 4.3 `attention.required`
 
-用于 `WAITING_USER` Call、无效配置和其他需要用户处理的状态。
+用于 `state=WAITING`、`wait_reason=user_input` 的 Call、无效配置和其他需要用户处理的状态。`CALL_WAITING_USER` 是保留的 HTTP 错误码名称，不是当前生命周期枚举。
 
 ```ts
 export interface AttentionRequiredEvent extends RuntimeEventBase {
@@ -420,15 +420,15 @@ Auto Review 日志只能引用 Call ID 和已提交的 `auto_review_passed`。�
 
 Context Projection 和 Compaction 日志必须区分“层未启用”“低于阈值”“执行成功”“降级继续”和“请求失败”。每次 preparation 必须记录本次 preflight estimate、估算可信度、estimator ID/version、输入阈值、Work revision/digest 和 RequestContextFrame digest；执行本地转换后必须记录 post-projection estimate。可靠 Provider usage 只用于 postflight 诊断和 estimator 校准，不决定本次 preflight admission。省略范围只记录长度和来源 ID，不记录正文。
 
-每个 ModelAttempt 必须按实际到达的生命周期阶段记录 `model_attempt.prepared`、`model_attempt.dispatch_committed`、`model_attempt.provider_dispatch_started`、`model_attempt.first_content` 和 `model_attempt.terminal`。未到达的阶段不得补写。`dispatch_committed` 表示 `PREPARED -> STREAMING` 已提交。`provider_dispatch_started` 表示 Model Runtime 开始调用 Provider Adapter。
+每个 Agent ModelAttempt 必须按实际到达的生命周期阶段记录 `model_attempt.prepared`、`model_attempt.dispatch_committed`、`model_attempt.provider_dispatch_started`、`model_attempt.first_content`，并以 `model_attempt.success|failed|cancelled|interrupted` 记录真实终态 outcome。Compaction Attempt 的 Store 阶段使用 `context.compaction.prepared|dispatch_committed|first_content|success|failed|cancelled|interrupted`，Provider 调用开始使用 `context.compaction.provider_dispatch_started`。未到达的阶段不得补写。`dispatch_committed` 表示 `state=PREPARED -> state=RUNNING` 已提交；日志 state 使用 canonical `RUNNING`，不得写物理兼容值 `STREAMING`。
 
 `prepared` 和 Store 状态日志必须记录当前可用的 Attempt kind/ordinal/reason、Full Context revision/high water、Work Context revision/digest、RequestContextFrame digest、`source_digest`、Profile ID/version/digest、Projection/Schema/Tool order/Provider Request/preparation digest、preflight/post-projection estimate、预算决定、Provider/cache usage 和错误码。其他阶段可以只记录关联 ID、Model Reference、state 和该阶段新增的可靠字段。缺失值必须省略，不得推测。日志不得保存完整 Frozen Sampling Round、Frozen Compaction Operation Source、Profile、Processed Context 或 Provider Request。Planner 抛错记录 `cache_planner_failed`，但不得记录成 Step preparation 或模型流失败。
 
 `provider_retry` 日志必须证明 Prepared Model Attempt metadata 相同，并区分重新构造的 Transport Envelope。`fallback` 必须记录固定 `source_digest` 和目标 sibling 的 Profile、Projection、Budget、Strategy、Request 与 Cache metadata。Provider Adapter 解析与 Profile resolver 结果必须分开记录。迟到事件记录原 `attempt_id`、sequence、当前 Attempt ID 和丢弃原因。日志不得用缓存命中推断业务成功。
 
-普通 Call 失败日志必须记录 Call outcome、规范化错误码和是否已进入整批 Yield。它不得把单个 Call 的 `outcome=failed` 记录成 Step 或 Run 失败。模型流失败、Cancel、shutdown 和 Recovery 使用各自终结事件。
+Call 日志使用 `call.execution.started|success|failed|cancelled|interrupted`、`call.waiting.policy_review|user_input`、`call.review.auto_approved|approved|user_required` 和 `call.result.yielded`。记录至少包含 Call ID、parent/provider Call ID、`call_ordinal`、Capability ID、canonical state/outcome、wait reason、`outcome_unknown`、yielded、Auto Review 结果、错误码和 state revision。它不得把单个 Call 的 `outcome=failed` 记录成 Step 或 Run 失败。模型流失败、Cancel、shutdown 和 Recovery 使用各自终结事件。
 
-HTTP 必须在响应完成后记录成功或失败。成功的 `POST|PUT|PATCH|DELETE` Route 必须另写 `audit` 记录。Store 必须在事务提交、`state_revision` 更新和 `entity.changed` 发布后记录 `store.transaction.committed`。Call 必须记录已提交的 `EXECUTING` 和终态。Capability Adapter 与 Worker 必须分别记录开始、完成或失败。
+HTTP 必须在响应完成后记录成功或失败。成功的 `POST|PUT|PATCH|DELETE` Route 必须另写 `audit` 记录。Store 必须在事务提交、`state_revision` 更新和 `entity.changed` 发布后记录 `store.transaction.committed`。Call 必须记录已提交的 `QUEUED -> RUNNING` 和终态；物理 `EXECUTING` 只作为兼容写列出现。Capability Adapter 与 Worker 必须分别记录开始、完成或失败。
 
 日志可以引用同一 Agent 中的 Message ID。日志不得通过共享 Message 引用连接多个 Agent。
 
@@ -448,7 +448,9 @@ HTTP 必须在响应完成后记录成功或失败。成功的 `POST|PUT|PATCH|D
 
 进程内 sink 使用异步 microtask。sink 抛错或 Promise rejection 只递增 `droppedSinkWrites`。它不得改变 HTTP 响应、Store 事务、ModelAttempt、Call、Adapter 或 Worker 结果。`tryWriteLog` 必须吞掉 recorder 故障。Store transaction 内不得调用 sink。
 
-`AgentOpsRecorder` 是独立的 Agent preparation 诊断记录。它默认保存最近 1024 条记录。它不替代 `StructuredLogRecorder`，也不进入 Canonical State。
+`AgentOpsRecorder` 是独立的 Agent preparation 诊断记录。它默认保存最近 1024 条记录。它不替代 `StructuredLogRecorder`，也不进入 Canonical State。`GET /api/v1/runtime/agent-ops` 只返回该有界窗口，使用 `sequence`/`after_sequence` 读取当前进程快照，不提供 replay 保证。
+
+AgentOps attributes 只能包含 digest、计数、状态、版本和兼容诊断。Recorder 对 secret/token、Prompt、program、arguments、result、content、message、request/response、路径、cwd、环境等字段做 `[REDACTED]` 处理；调用方不得把这些正文作为诊断输入。`GET /api/v1/runtime/logs` 同样只返回 `LogFields` 白名单字段，缺省 100 条、最大 200 条。
 
 以下内容尚未固定：
 
@@ -493,7 +495,7 @@ Trace 默认关闭。启用时，它只记录模块、状态、耗时和错误�
 
 ## 9. Health
 
-CORE-19 `/api/v1/runtime/diagnostics`、CORE-20 `/api/v1/runtime/operations` 和 CORE-21 `/api/v1/runtime/storage` 是只读安全摘要。diagnostics 可以返回 readiness、revision、digest、pending restart 和 Access contract。operations 可以返回活动或未确认对象 ID 与组件状态。storage 可以返回实体计数和十进制 byte 数。三条 Route 都不得返回日志正文、Prompt、Provider 请求、Secret、Pair 文件内容、数据库路径、Artifact 根路径或维护写操作。
+CORE-19 `/api/v1/runtime/diagnostics`、CORE-20 `/api/v1/runtime/operations` 和 CORE-21 `/api/v1/runtime/storage` 是只读安全摘要。diagnostics 可以返回 readiness、revision、digest、pending restart 和 Access contract。operations 可以返回活动或未确认对象 ID 与组件状态。storage 可以返回实体计数和十进制 byte 数。CORE-22 `/api/v1/runtime/logs` 和 CORE-23 `/api/v1/runtime/agent-ops` 是有界进程内诊断窗口。五条 Route 都不得返回日志正文、Prompt、Provider 请求、Secret、Pair 文件内容、数据库路径、Artifact 根路径或维护写操作；logs/AgentOps 也不得返回完整参数、结果、program 或环境。
 
 | Route | 条件 |
 |---|---|
@@ -513,3 +515,17 @@ Provider、MCP、LSP 或单个 Capability 故障不自动使整个 Server 未就
 - Trace Exporter 和采样策略。
 
 Snapshot/SSE 握手、`state_revision`、四个现有 kind、`subscription.ready`、`heartbeat` 和 `snapshot_required` 不属于待定项。
+
+## 11. PTC errors and observability
+
+PTC 复用普通 ModelAttempt、Call、Result 和 RuntimeEvent 合同。结构化日志记录 `programmatic_tool_run` Capability ID、Provider Call ID、parent Call ID、nested Call ID、`call_ordinal`、canonical state/outcome、`outcome_unknown`、Yield 和终态错误码。当前合同没有 Provider continuation 字段；日志不得推测或保存 continuation，也不得记录 program source、Provider credential、完整 nested arguments 或 Result 正文。
+
+以下错误语义固定：
+
+- Provider/Model 不支持 hosted PTC，或 Adapter 没有可用 native tool：`ADAPTER_INCOMPATIBLE`。
+- nested Policy 需要用户交互：`POLICY_REQUIRES_DIRECT_CALL`，并形成 failed Result，不创建长期等待状态。
+- Provider 返回无效 Tool block、缺失 ordinal 或无效 parent：`MODEL_TOOL_BLOCK_INVALID` 或 `CALL_STATE_CONFLICT`。
+- Provider 结束 hosted program 而没有规范化 `result/status`：root Call 使用 `MODEL_STREAM_FAILED`。
+- nested Call 超过 `maxToolCalls`：使用规范化 Call argument failure，且不得创建更多 nested Call。
+
+Root PTC Result 才能产生普通 `tool_continuation_pending` 和 Context 输入；nested Result 只产生 Call/Result/partition 变更。SSE 仍只发布已提交的 `entity.changed`、delta 或 attention 引用，不能把 Provider event 当作 Canonical State。

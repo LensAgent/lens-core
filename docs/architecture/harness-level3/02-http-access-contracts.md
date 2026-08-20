@@ -190,7 +190,7 @@ export interface TrustedIngress {
 
 Direct Call、用户 Message 入队和 CORE-10 至 CORE-12 的 HTTP Subagent mutation 必须携带 `Idempotency-Key`。02A 定义 Header 字符集、长度、重复 Header 和请求摘要规则。该 Header 只防止响应丢失后的请求重放。它不是登录 Token。Subagent mutation 缺少、重复或非法 Header 时统一返回 `400 IDEMPOTENCY_KEY_INVALID`。
 
-完整前端读取面包含 CORE-01 至 CORE-09 和 CORE-13 至 CORE-22。Batch、Timeline、TurnGroup 和 Projection Decision Route 使用有界分页或请求上限。Runtime diagnostics、operations 和 storage 只返回安全摘要。它们不得返回日志正文、Prompt、Secret、Pair 文件内容、Provider 请求、本地路径或维护写操作。
+完整前端读取面包含 CORE-01 至 CORE-09 和 CORE-13 至 CORE-23；CALL-07 提交等待中的用户回答。Batch、Timeline、TurnGroup 和 Projection Decision Route 使用有界分页或请求上限。Runtime diagnostics、operations 和 storage 只返回安全摘要；logs 和 AgentOps 使用有界进程内窗口。它们不得返回 Prompt、Secret、Pair 文件内容、Provider 请求、本地路径、完整参数/结果正文或维护写操作。
 
 ## 6. Route
 
@@ -204,6 +204,21 @@ Direct Call、用户 Message 入队和 CORE-10 至 CORE-12 的 HTTP Subagent mut
 | Task 和 Agent | `/api/v1/tasks/*`、`/api/v1/agents/*`、`/api/v1/messages/*`、`/api/v1/pending-messages/*` |
 | Context | `/api/v1/agents/:agent_id/context/*`、`/api/v1/context/*`、`/api/v1/context-overrides/*` |
 | Call 和历史 | `/api/v1/calls/*`、`/api/v1/model-attempts/*`、`/api/v1/results/*`、`/api/v1/artifacts/*` |
+| Runtime diagnostics | `/api/v1/runtime/diagnostics`、`/api/v1/runtime/operations`、`/api/v1/runtime/storage`、`/api/v1/runtime/logs`、`/api/v1/runtime/agent-ops` |
+
+### 6.1 Runtime diagnostics window
+
+`GET /api/v1/runtime/logs` 和 `GET /api/v1/runtime/agent-ops` 都要求普通 API Access。Query 使用 `limit` 和 `after_sequence`：缺省 `limit=100`，最大 `200`，缺省 `after_sequence=0`。响应为：
+
+```ts
+interface RuntimeRecordWindow<T> {
+  readonly items: readonly T[]
+  readonly next_sequence: number | null
+  readonly has_more: boolean
+}
+```
+
+窗口只读取当前进程内最近记录，不是 SSE replay、事件日志或 Canonical State。记录可能因容量淘汰而无法从旧 `after_sequence` 连续读取；客户端需要把它当作诊断快照。Structured Log 只返回 07 分册定义的白名单字段。AgentOps 的 `attributes` 只允许诊断摘要和 digest，正文、Prompt、program、完整 arguments/result、凭据、环境变量和路径必须脱敏或省略。
 
 需要重启的字段不能通过 Route 热激活。配置响应必须返回 `pending_restart`。
 

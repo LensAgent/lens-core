@@ -1,4 +1,4 @@
-import { resolve, sep } from 'node:path'
+import { relative, resolve, sep } from 'node:path'
 import type {
   ConcurrencyAnalysis,
   ResourceClaim
@@ -32,13 +32,24 @@ export function fileClaim(
   path: string,
   access: 'read' | 'write'
 ): ConcurrencyAnalysis {
-  const target = resolve(workspaceRoot, path)
+  const root = resolve(workspaceRoot)
+  const target = resolve(root, path)
+  const relation = relative(root, target)
+  if (relation === '..' || relation.startsWith(`..${sep}`)) {
+    return failClosedConcurrency('workspace path escapes the configured root')
+  }
   const normalized = process.platform === 'win32' ? target.toLowerCase() : target
-  return { safe: true, claims: [{ key: `file:${normalized}`, access }], reason: 'canonical file target' }
+  return {
+    safe: true,
+    claims: [{ key: `workspace:file:${normalized}`, access }],
+    reason: 'canonical workspace file target'
+  }
 }
 
 function resourceOverlap(left: string, right: string): boolean {
   if (left === right) return true
+  if (left === 'workspace:filesystem' && right.startsWith('workspace:')) return true
+  if (right === 'workspace:filesystem' && left.startsWith('workspace:')) return true
   const leftFile = parsePathKey(left)
   const rightFile = parsePathKey(right)
   if (leftFile === null || rightFile === null) return false
@@ -48,9 +59,12 @@ function resourceOverlap(left: string, right: string): boolean {
 }
 
 function parsePathKey(key: string): string | null {
-  const colon = key.indexOf(':')
-  const namespace = colon < 0 ? '' : key.slice(0, colon)
-  return namespace === 'file' || namespace === 'directory' ? key.slice(colon + 1) : null
+  const prefix = key.startsWith('workspace:file:')
+    ? 'workspace:file:'
+    : key.startsWith('workspace:dir:')
+      ? 'workspace:dir:'
+      : null
+  return prefix === null ? null : key.slice(prefix.length)
 }
 
 export function partitionAnalyses(

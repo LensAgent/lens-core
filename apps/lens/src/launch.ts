@@ -27,6 +27,7 @@ import {
 } from '../../server/src/modules/adapters/manifests.js'
 import { registerCoreCapabilities } from '../../server/src/modules/capability/core.js'
 import { CapabilityRegistry } from '../../server/src/modules/capability/registry.js'
+import { LspClientPool } from '../../server/src/modules/capability/lsp-client.js'
 import { ConfigRuntime } from '../../server/src/modules/config/runtime.js'
 import { EventBus } from '../../server/src/modules/events/event-bus.js'
 import { DirectCallRuntime } from '../../server/src/modules/execution/direct-call-runtime.js'
@@ -34,6 +35,7 @@ import { ArtifactCoordinator } from '../../server/src/modules/execution/artifact
 import { registerMcpCapabilities } from '../../server/src/modules/mcp/adapter.js'
 import { MaintenanceController } from '../../server/src/modules/maintenance/controller.js'
 import { createModelGateway } from '../../server/src/modules/model/model-gateway.js'
+import { AgentOpsRecorder } from '../../server/src/modules/observability/agent-ops.js'
 import { StructuredLogRecorder } from '../../server/src/modules/observability/structured-log.js'
 import { openDatabase } from '../../server/src/modules/store/database.js'
 import { LensStore } from '../../server/src/modules/store/store.js'
@@ -58,6 +60,7 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
   const tls = await loadTls(config.current.tls, workspaceRoot)
   const readiness = createReadinessState()
   const logs = options.logs ?? new StructuredLogRecorder()
+  const agentOps = new AgentOpsRecorder()
   const pair = new PairStore(resolve(workspaceRoot, options.pairPath ?? 'config/pair.json'))
   const events = new EventBus({
     configDigest: config.activeDigest,
@@ -75,12 +78,13 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
     get directCalls() { return requireComponent(slots, 'directCalls') },
     get agentRuntime() { return requireComponent(slots, 'agentRuntime') },
     readiness,
+    agentOps,
     logs,
     ...(tls === undefined ? {} : { tls })
   })
   events.start()
   await server.listen({ host: config.current.listen.host, port: config.current.listen.port })
-  const built = await buildComponents({ workspaceRoot, config, pair, events, adapterTarget, logs })
+  const built = await buildComponents({ workspaceRoot, config, pair, events, adapterTarget, agentOps, logs })
   const components = built.ok ? built.components : null
   slots.components = components
   readiness.blocker = built.ok ? null : built.blocker
@@ -120,7 +124,7 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
       void error
     })
     for (const agentId of components.store.readyAgentIds()) components.agentRuntime.kick(agentId)
-    for (const call of components.store.callsPage(undefined, 'QUEUED').items) {
+    for (const call of components.store.callsPage({ state: 'QUEUED' }).items) {
       const callId = call.call_id
       if (typeof callId === 'string') void components.directCalls.kick(callId)
     }
@@ -144,7 +148,8 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
         ? Promise.resolve()
         : Promise.all([
             components.agentRuntime.shutdown(),
-            components.directCalls.shutdown()
+            components.directCalls.shutdown(),
+            components.lspPool.close()
           ]).then(() => undefined)
       events.stop()
       if (components !== null) {
@@ -166,6 +171,7 @@ interface BuiltComponents {
   readonly registry: CapabilityRegistry
   readonly directCalls: DirectCallRuntime
   readonly agentRuntime: AgentRuntime
+  readonly lspPool: LspClientPool
 }
 
 type BuildResult =
@@ -178,6 +184,7 @@ async function buildComponents(input: {
   readonly pair: PairStore
   readonly events: EventBus
   readonly adapterTarget: AdapterRuntimeTarget
+  readonly agentOps: AgentOpsRecorder
   readonly logs: StructuredLogRecorder
 }): Promise<BuildResult> {
   let blocker: ReadinessBlocker | null = null
@@ -204,6 +211,7 @@ async function buildComponents(input: {
     const runtimeStore = new LensStore(database, input.events, artifacts, input.logs)
     store = runtimeStore
     const registry = new CapabilityRegistry()
+    const lspPool = new LspClientPool()
     const directCalls = new DirectCallRuntime(store, registry, input.workspaceRoot, {
       instanceMax: input.config.current.concurrency.instanceMax,
       perAdapterMax: input.config.current.concurrency.perAdapterMax,
@@ -221,7 +229,7 @@ async function buildComponents(input: {
       input.workspaceRoot,
       createModelGateway(),
       undefined,
-      undefined,
+      input.agentOps,
       input.logs
     )
     const maintenance = new MaintenanceController({
@@ -240,6 +248,7 @@ async function buildComponents(input: {
         searchResultMaxTokens: input.config.current.capabilityInput?.searchResultMaxTokens
           ?? 4000
       }),
+      lspSettings: () => input.config.current.lspServers ?? {},
       createSubagent: (subagentInput) => agentRuntime.createSubagent(subagentInput),
       policyForCapability: (agentId, capabilityId) => {
         const agent = runtimeStore.agentDetail(agentId).agent as Readonly<Record<string, unknown>>
@@ -254,7 +263,8 @@ async function buildComponents(input: {
         const contextRevision = typeof session.context_revision === 'number' ? session.context_revision : 0
         return agentRuntime.compact(agentId, contextRevision)
       },
-      logs: input.logs
+      logs: input.logs,
+      lspPool
     })
     await registerMcpCapabilities(registry, input.config.current, input.logs)
     input.config.registerSemanticValidator((current) => registry.configReferenceIssues(current))
@@ -272,7 +282,7 @@ async function buildComponents(input: {
     })
     return {
       ok: true,
-      components: { maintenance, store, registry, directCalls, agentRuntime }
+      components: { maintenance, store, registry, directCalls, agentRuntime, lspPool }
     }
   } catch (error) {
     if (store === undefined) database.close()

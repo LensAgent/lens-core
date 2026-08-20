@@ -118,7 +118,7 @@ Executive Runtime 的 User Intent Ledger 只能从用户可见输入推导。v1 
 
 v1 Working Checkpoint 汇总当前 Evidence Receipt。Progress Guard 比较当前 Frozen Sampling Round 与该 Round 之前最近一次 Executive Snapshot 的 Evidence Set digest。同一 Round 的 retry/fallback 复用固定 Executive 来源。v1 Subagent Barrier 只观察直接 Child Agent 的 `READY|RUNNING|WAITING` Run，并保持 `blocking=false`。这些对象不得写回来源事实。
 
-Capability Virtualization、稳定 Proxy、按需 Schema 加载、Worktree 和 Write Lease 必须复用现有 Assignment、Loaded、Attempt Schema Manifest、Policy、Resource Claim 和 Call 状态机。Write Lease 是 Resource Claim 的受约束扩展，不是绕过 `QUEUED -> EXECUTING` CAS 的第二套锁。
+Capability Virtualization、稳定 Proxy、按需 Schema 加载、Worktree 和 Write Lease 必须复用现有 Assignment、Loaded、Attempt Schema Manifest、Policy、Resource Claim 和 Call 状态机。Write Lease 是 Resource Claim 的受约束扩展，不是绕过 `QUEUED -> RUNNING` CAS 的第二套锁；`EXECUTING` 只保留为兼容写列。
 
 ## 3. 核心对象与状态
 
@@ -151,14 +151,16 @@ Root Agent 和 Subagent 使用相同的 Agent、Session、Run、Step 和 Call �
 
 | 对象 | 状态 |
 |---|---|
-| Run | `READY`、`RUNNING`、`WAITING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
-| Step | `MODEL_STREAMING`、`WAITING_CALLS`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
-| ModelAttempt | `PREPARED`、`STREAMING`、`COMPLETED`、`FAILED`、`CANCELLED`、`INTERRUPTED` |
-| Call | `WAITING_REVIEW`、`WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED`、`YIELDED` |
+| Run state | `READY`、`RUNNING`、`WAITING`、`TERMINAL` |
+| Step state | `RUNNING`、`WAITING`、`TERMINAL` |
+| ModelAttempt state | `PREPARED`、`RUNNING`、`TERMINAL` |
+| Call state | `WAITING`、`QUEUED`、`RUNNING`、`TERMINAL` |
 
-Call 使用独立的 `outcome=null|success|failed|cancelled|interrupted` 保存执行结果。`COMPLETED` 表示执行已经结束且 Result 已保存，不表示执行一定成功。`YIELDED` 表示该 Result 已按原始顺序加入 Context，并可在下一次模型请求中使用。
+Run、Step、ModelAttempt 和 Call 使用独立的 `outcome=null|success|failed|cancelled|interrupted` 保存终态原因。`TERMINAL` 只表示生命周期结束，不表示执行一定成功。Call 使用 `wait_reason=user_input|policy_review|null` 表达等待原因，使用 `yielded_at` 表达 Result 是否已经按原始顺序交付；Yield 不再是第二个生命周期状态。
 
-范围 Policy 自动允许的 Call 从 `QUEUED` 开始。`ask` 或超出范围的 Call 进入 `WAITING_USER`。`auto_approve` Call 先进入 `WAITING_REVIEW`。Policy Runtime 在事务外执行 Auto Review。明确批准后，Store 写 `auto_review_passed=true`，并把 Call 改为 `QUEUED`。拒绝、无效输出、超时或失败时，Store 写 `auto_review_passed=false`，并把 Call 改为 `WAITING_USER`。用户批准后，Call 进入 `QUEUED`，但 `auto_review_passed` 保持 `false`。用户拒绝后，Call 形成 `COMPLETED + outcome=cancelled + error_code=user_rejected`。如果 Step 可以 Yield，该 Call 再按顺序进入 `YIELDED`。系统不使用 `PENDING_REVIEW`、`DENIED` 或 `EXPIRED`。
+Migration 007 为已有数据库增加上述 lifecycle projection，并完成历史 backfill。Migration 008 反转写入权威：Store 的业务 guard、查询、唯一 live-object 索引和 mutation 只使用 canonical 字段，canonical-to-legacy trigger 维护旧 Run/Step/Attempt `status` 和 Call `state` shadow；legacy-only mutation 不得反向改变 canonical 状态。读取摘要继续保留 legacy 字段用于过渡观察。由于 version 1 的 Call CHECK 仍引用旧 `state/outcome`，任何 canonical Call 终态 mutation 必须在同一 SQL statement 中同时 seed `state='COMPLETED'` 和终态 `outcome`，然后由 trigger 根据 `yielded_at` 投影为 `COMPLETED|YIELDED`。这不是第二套状态机。
+
+范围 Policy 自动允许的 Call 从 `QUEUED` 开始。`ask` 或超出范围的 Call 进入 `state=WAITING`、`wait_reason=user_input`。`auto_approve` Call 先进入 `state=WAITING`、`wait_reason=policy_review`。Policy Runtime 在事务外执行 Auto Review。明确批准后，Store 写 `auto_review_passed=true`，并把 Call 改为 `QUEUED`。拒绝、无效输出、超时或失败时，Store 写 `auto_review_passed=false`，并把 Call 改为 `state=WAITING`、`wait_reason=user_input`。用户批准后，Call 进入 `QUEUED`，但 `auto_review_passed` 保持 `false`。用户拒绝后，Call 形成 `state=TERMINAL`、`outcome=cancelled`、`error_code=user_rejected` 的 Result。如果 Step 可以 Yield，Store 只设置该 Call 的 `yielded_at`。系统不使用 `PENDING_REVIEW`、`DENIED` 或 `EXPIRED`。
 
 核心交互 Capability 的稳定 ID 包括：
 
@@ -166,7 +168,7 @@ Call 使用独立的 `outcome=null|success|failed|cancelled|interrupted` 保存�
 - Agent 状态：`update_plan`、`update_todo`、`subagent_wait`。
 - 用户交互：`ask_user`、`slash_command_list`、`slash_command_run`。
 
-`update_plan` 和 `update_todo` 使用同一份 Agent Plan 数据，只有名称和 Adapter ID 不同。`ask_user` 无论来自模型 Tool 还是 Direct Call 都创建 `WAITING_USER` Call，并把结构化 `user-question-v1` 写入 Call。Policy `ask`、超出 Policy 范围和 Auto Review 未通过也使用同一用户问题协议；用户答案必须通过 Store 的 revision CAS 提交。`slash_command_run` 只能解析 Capability Registry 中已经注册的 Command，例如核心内置 `/compact`；未来的 Plugin Command 也必须先由 Plugin Runtime 注册。普通模型文本不能直接执行 slash command。`subagent_wait` 只等待同 Task 的 Subagent，目标活动 Run 终结或目标向当前 Agent 写入 PendingMessage 时返回，超时和取消不改变目标状态。
+`update_plan` 和 `update_todo` 使用同一份 Agent Plan 数据，只有名称和 Adapter ID 不同。`ask_user` 无论来自模型 Tool 还是 Direct Call 都创建 `state=WAITING`、`wait_reason=user_input` 的 Call，并把结构化 `user-question-v1` 写入 Call。Policy `ask`、超出 Policy 范围和 Auto Review 未通过也使用同一用户问题协议；用户答案必须通过 Store 的 revision CAS 提交。`slash_command_run` 只能解析 Capability Registry 中已经注册的 Command，例如核心内置 `/compact`；未来的 Plugin Command 也必须先由 Plugin Runtime 注册。普通模型文本不能直接执行 slash command。`subagent_wait` 只等待同 Task 的 Subagent，目标活动 Run 终结或目标向当前 Agent 写入 PendingMessage 时返回，超时和取消不改变目标状态。
 
 ModelAttempt 的 `kind` 为 `agent` 或 `compaction`。每次 Agent 或 Compaction Provider 请求必须创建新 ModelAttempt。`kind=agent` Attempt 属于 Step。`kind=compaction` Attempt 属于一次 Compaction operation。Auto Review 是 Policy 判定，不是 ModelAttempt。Provider retry、fallback 和 Reactive Compaction retry 不得覆盖旧 Attempt。每个 AgentSession 同时最多有一个非终态 Run。一个 Step 可以有多个并行 Call。
 
@@ -278,6 +280,10 @@ AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities
 
 Root Agent 必须取得 Registry 中全部 `defaultAssignment=all_new_agents` Definition，以及 `roles.agent.capabilities` 选中的 `defaultAssignment=configured` Definition。Role 不得选择未知 Definition、`all_new_agents` Definition 或 `defaultAssignment=none` Definition。v1 不提供把 `none` Definition 加入 Agent Assignment 的 Route。Subagent 使用 `roles.subagent` 的相同选择，再与 Parent 当前 Assigned 集合取交集。创建或刷新 Subagent 都不得扩大 Parent Assignment。Capability Registry 必须从最终集合生成轻量、确定性的 Capability Catalog。Catalog 只包含发现所需的名称、类型、短描述、搜索提示、加载模式和 Definition 摘要；完整 Skill 正文、Tool/MCP/Function Schema、LSP 说明和 Command 说明只在加载后进入候选输入。
 
+Workspace Skill discovery 按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级扫描直接子目录，并以 `skill:<normalized-directory>` 形成全局 ID。冲突时第一来源胜出并记录诊断，不按注册顺序覆盖。Discovery 只读取有界 metadata 前缀；合法搜索 load 才读取完整 `SKILL.md`、计算正文 digest，并在一个 Store 事务中刷新该 Agent 的 Assigned/Loaded Definition。搜索排序必须使用该 Agent 已提交的 Assigned Catalog，不能因另一 Agent 刷新全局 Registry 而提前看见新 Definition。相同 ID 未出现在本次有界搜索结果时必须在任何刷新前拒绝。正文变化只影响下一 eligible ModelAttempt；Skill 文件、目录和重新解析的真实路径不得通过 symlink/junction 越出 workspace。
+
+`lsp_request` 只能选择 restart-only `lspServers.<server_id>`。command、args、workspace 和 initialization options 由用户配置，不能来自模型参数。LSP 子进程只继承固定启动环境 allowlist，不得取得完整 Server `process.env`。Adapter 自主管理 initialize、shutdown、cancel 和 crash replacement；模型只允许 document sync、diagnostics、hover、definition、references、rename、code action、completion、workspace diagnostics 和 symbol 方法。Pool 关闭已初始化 session 时必须先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。所有 file URI 必须在配置 workspace 内，并检查已存在祖先的真实路径；frame/header/buffer 以及待返回 notification 的累计字节数都有界。server-to-client request 不得被误认成 Lens request 的 response，且 v1 不接受 server 发起的 workspace edit。rename/code action 使用 `workspace_write` Effect，其余允许方法使用 `read_only`；这仍不是 OS Sandbox。
+
 `capability_search` 是核心 eager Capability，始终进入 Attempt Schema Manifest。它只能搜索当前 Agent 的 Catalog。搜索或加载不得发现、注入或调用 Assignment 之外的 Definition。Deferred Capability 被选中并成功加载后，只能从下一次 eligible `initial|reactive_compaction` ModelAttempt 开始进入 Manifest；`provider_retry|fallback` 必须继续使用原 Attempt 的固定 Manifest。系统不得在正在流式执行的 Attempt 中改变输入。
 
 Attempt Schema Manifest 必须按 `kind + capability_id + definition_version` 稳定排序，并保存每项实际发送的全部 model surface。ModelAttempt 创建后，其 Manifest 是独立历史快照，不再要求是当前 Loaded 或 Assigned 集合的子集，也不得因配置、加载状态或 Registry 变化而改变。Definition 在执行时已经无法解析的 Call 必须以 `CAPABILITY_UNAVAILABLE` 失败，系统不得静默替换为同名实现。
@@ -290,7 +296,7 @@ v1 只实现 MCP `2026-07-28` 的 Stateless Streamable HTTP Client。每个 JSON
 
 `mcpServers.<id>` 至少包含绝对 HTTP(S) `endpoint`，可选静态 Header、环境变量 `SecretReference`、timeout 和 output limit。MCP transport headers 由 Lens 生成，配置不得覆盖。工具目录通过 `tools/list` 获取，cursor 是 opaque string；每页的 `ttlMs` 和 `cacheScope` 只作为缓存提示，MRTR request 不进入缓存。工具名称按 Server 命名空间生成稳定 Capability ID，合法 JSON Schema 和 `x-mcp-header` 才能注册。单 Server discovery、协议或工具校验失败只隔离该 Server/Tool，并记录诊断；不使其他 Server 或整个 readiness 失败。
 
-MCP `tools/call` 的 `resultType=complete` 转为普通 Result：`content` 的 text 进入 normalized text，image/audio/embedded blob 进入 Artifact，resource link 和 `structuredContent` 保留在 structured JSON 中；`isError=true` 形成 `MCP_TOOL_EXECUTION_FAILED`。`outputSchema` 在 Result 进入 Store 前校验。`resultType=input_required` 只接受 `elicitation/create` 的 form 或 url 请求，form content 必须符合 `requestedSchema`，URL response 不得带 content。Lens 将 MRTR continuation 持久化到 `calls.adapter_state_json`，并通过 `WAITING_USER -> QUEUED -> EXECUTING` 继续调用；`requestState` 不解析、不修改。
+MCP `tools/call` 的 `resultType=complete` 转为普通 Result：`content` 的 text 进入 normalized text，image/audio/embedded blob 进入 Artifact，resource link 和 `structuredContent` 保留在 structured JSON 中；`isError=true` 形成 `MCP_TOOL_EXECUTION_FAILED`。`outputSchema` 在 Result 进入 Store 前校验。`resultType=input_required` 只接受 `elicitation/create` 的 form 或 url 请求，form content 必须符合 `requestedSchema`，URL response 不得带 content。Lens 将 MRTR continuation 持久化到 `calls.adapter_state_json`，并通过 canonical `WAITING(wait_reason=user_input) -> QUEUED -> RUNNING` 继续调用；`requestState` 不解析、不修改。
 
 ## 6. Policy
 
@@ -310,11 +316,11 @@ Policy 预设是 `Capability ID -> policy` 的映射。预设名称只是名称�
 
 | policy | 行为 |
 |---|---|
-| `read_only` | `read_only` 调用自动通过，其他范围进入 `WAITING_USER` |
+| `read_only` | `read_only` 调用自动通过，其他范围进入 `state=WAITING`、`wait_reason=user_input` |
 | `workspace_write` | `read_only` 和 `workspace_write` 自动通过，更高范围等待用户 |
 | `external` | `read_only`、`workspace_write` 和 `external` 自动通过，`full` 等待用户 |
 | `ask` | 每个 Call 都等待用户 |
-| `auto_approve` | 创建 `WAITING_REVIEW` Call，并由 Policy Runtime 复核；只有明确批准才自动进入 `QUEUED` |
+| `auto_approve` | 创建 `state=WAITING`、`wait_reason=policy_review` 的 Call，并由 Policy Runtime 复核；只有明确批准才自动进入 `QUEUED` |
 
 `ask_user` 是统一的用户输入入口，不执行 Adapter。它的 Call 必须保存 `user_prompt_json`；答案由 `answer` Command 校验 `user-question-v1` 后提交为规范化 Result，或把 Policy Call 重新置为 `QUEUED`。`approve`/`reject` 仍用于没有自由答案的旧式 Policy 决定，但不得绕过 `ask_user` 的答案校验。
 
@@ -331,13 +337,13 @@ Capability Definition 或 Adapter 可以根据完整参数返回实际范围。�
 Policy Engine 在完整 Tool block 形成 Call 时读取一次当前有效 Policy，并把判定结果和使用的 Policy 值写入 Call。该读取不与配置热加载同步，也不比较配置摘要。并发修改 Policy 时，Call 使用 Policy Engine 实际读到的值。
 
 - 新 Policy 只影响尚未判定的 Call。
-- 已进入 `WAITING_REVIEW`、`WAITING_USER`、`QUEUED`、`EXECUTING`、`COMPLETED` 或 `YIELDED` 的 Call 不重新经过 Policy。
+- 已进入 `WAITING`、`QUEUED`、`RUNNING` 或 `TERMINAL` 的 Call 不重新经过 Policy。
 - 用户确认只推进对应 Call，不建立长期许可。
 - Definition、Schema 或 Adapter 不可用时，Policy 不得把 Call 变为可执行。
 
 Auto Review 输入必须包含当前 Step 固定的 Run 目标 Message 生成的确定性 `CurrentGoalView`、Capability Definition 摘要、规范化参数、解析后的目标、Effect Scope 和 Resource Claim。Run 目标 Message 是该 Run 截至当前 Step 已消费的全部 PendingMessage。Store 必须按消费顺序累计该列表，并为 Step 保存快照。Tool continuation Step 即使没有消费新 Message，也必须继承该快照。`CurrentGoalView` 使用 UTF-8 byte 软预算和明确省略范围。Policy Runtime 只在当前进程保留输入和有效配置快照。它可以执行有界 retry 或 fallback，但不得创建 ModelAttempt，也不得保存 Prompt、响应、reason、usage、Cache、Profile、retry 或 fallback 记录。
 
-Auto Review 只接受结构化 `approve|escalate`。只有 `approve` 表示通过。`escalate`、拒绝性文本、无效结构、超时、Provider 错误或 retry/fallback 耗尽都表示未通过。Store 只保存 `auto_review_passed=true|false`。它不得保存模型输入、输出或错误详情。Call、Run、shutdown 或 Recovery 终结 `WAITING_REVIEW` Call 时，Runtime 必须取消进程内 Review，请求结果固定为未通过。迟到结果必须通过 Call state 和 revision fencing 丢弃。
+Auto Review 只接受结构化 `approve|escalate`。只有 `approve` 表示通过。`escalate`、拒绝性文本、无效结构、超时、Provider 错误或 retry/fallback 耗尽都表示未通过。Store 只保存 `auto_review_passed=true|false`。它不得保存模型输入、输出或错误详情。Call、Run、shutdown 或 Recovery 终结 `state=WAITING`、`wait_reason=policy_review` 的 Call 时，Runtime 必须取消进程内 Review，请求结果固定为未通过。迟到结果必须通过 Call state 和 revision fencing 丢弃。
 
 用户通过 UI 发起的 Direct Call 不经过 Agent Policy，但仍必须通过 Definition、Schema 和 Adapter 可用性检查。Direct Call 也必须生成 Claim，并遵守实例全局和 Adapter 并发上限。
 
@@ -506,7 +512,7 @@ Compaction 摘要必须保留当前目标、用户约束、已完成工作、未
 
 只有完整 Compactor 可以为压缩调用模型。Compactor 使用 `roles.compactor`，并通过普通 Model Gateway 创建 `kind=compaction` ModelAttempt。每次 Provider 请求创建独立 Attempt。operation 必须持久化 `manual|automatic|reactive|fork` purpose。Automatic 和 Reactive operation 还必须绑定 Run，Reactive operation 还绑定原 Step。Compactor 不得向模型暴露 Capability Definition 或 Tool。模型输出中的 Tool 外形内容不得创建 Call。Compactor 只接受非空纯文本摘要，并把 `summaryMaxTokens` 作为 Provider 输出上限。Provider 返回可靠 usage 且超过上限时，Compactor 必须拒绝结果。空摘要、确认超限的摘要或模型失败必须返回 `COMPACTION_FAILED`，不得截断后提交。
 
-Automatic Compaction 在 `BeginStep` 前失败时，Store 必须把当前 `READY` Run 转为 `FAILED`，设置 `error_code=COMPACTION_FAILED`，并保留尚未消费的 PendingMessage、Run 目标 Message 和两个 Step pending 标记。用户修改 `roles.compactor` 或 Provider 配置后，必须通过显式 Retry 入口创建新 Run。新 Run 引用失败 Run，并复制其 Run 目标 Message 和两个标记，但不新增、复制或消费 Message。系统不得自动重复 Compaction。手动 Compaction 失败只终结该请求，不改变 Run。Reactive Compaction 失败按当前 Step 的模型流失败处理。
+Automatic Compaction 在 `BeginStep` 前失败时，Store 必须把当前 `READY` Run 转为 `state=TERMINAL`、`outcome=failed`，设置 `error_code=COMPACTION_FAILED`，并保留尚未消费的 PendingMessage、Run 目标 Message 和两个 Step pending 标记。用户修改 `roles.compactor` 或 Provider 配置后，必须通过显式 Retry 入口创建新 Run。新 Run 引用失败 Run，并复制其 Run 目标 Message 和两个标记，但不新增、复制或消费 Message。系统不得自动重复 Compaction。手动 Compaction 失败只终结该请求，不改变 Run。Reactive Compaction 失败按当前 Step 的模型流失败处理。
 
 Store 在一个事务中向 Full Context 追加 `kind=compaction` ContextItem，再把 Preserved Segment 复制到该 boundary 之后。Message 和 Compaction 正文必须复制。Result 和 Artifact 可以继续引用原记录或文件。适用于复制 Group 的 ContextOverride 必须取得新 ID 并复制正文；Group 和 ContextItem selector 映射为新 ID，Message `part_id` 与所复制 Tool turn 的 `call_id` selector 保持稳定。旧 ContextItem 不删除。事务提交后，旧 Work Context Snapshot 失效，Runtime 必须从新的 Full Context revision 重建 Work Context；不能把旧 Work Context 的裁剪正文当作新 Full Context 事实。
 
@@ -579,7 +585,7 @@ Context Builder 必须从 Work Context Snapshot 以稳定顺序构造 RequestCon
 
 系统不得使用正文正则、启发式、变化频率或历史命中率检测时间戳、UUID、JWT、Hash、随机 ID 或其他动态值。没有显式声明时，Segment 必须使用 `unknown`。Fingerprint 只能回答内容是否变化，不能改变稳定性声明。
 
-每个 ModelAttempt 保存 metadata-only Prompt Prefix Manifest。每项至少记录 `fingerprint_version`、`segment_ordinal`、Provider-visible container、`segment_type`、`source_version`、byte/token 数、段 digest、prefix digest、`stability`、缓存资格、`prefix_reachable`、breakpoint 和原因，不保存完整 Prompt。Model Harness Profile 的 ID、版本和 digest 进入 Attempt preparation metadata。
+每个 ModelAttempt 保存 metadata-only Prompt Prefix Manifest。每项至少记录 `fingerprint_version`、`segment_ordinal`、Provider-visible container、`segment_type`、`source_version`、byte/token 数、段 digest、prefix digest、`stability`、缓存资格、`prefix_reachable`、breakpoint 和原因，不保存完整 Prompt。`token_count` 使用 Universal TEL `expected` 估算，仅用于 cache 计划和诊断，不是 Provider exact tokenizer 或 billing 计数。Model Harness Profile 的 ID、版本和 digest 进入 Attempt preparation metadata。
 
 对于 `pure_prefix|explicit_breakpoint`，第一个 `dynamic|unknown|ineligible` Segment 构成 Prefix Barrier。Barrier 之后的 Segment 即使为 `stable`，也必须记录 `prefix_reachable=false`，不得计入该前缀的 Cache Coverage。`unknown` Segment 必须保留原正文和顺序，只记录 fingerprint，不生成稳定 breakpoint，也不运行正文检测。
 
@@ -607,13 +613,13 @@ Attempt Schema Manifest 创建时必须确定唯一 canonical tool order。当�
 
 摘要边界必须保持独立：`context_projection_digest` 覆盖有序 Processed Context Segment 和来源映射；`request_fingerprint` 覆盖完整 Lens Frozen Provider Request，并保存到 `input_digest`；`profile_digest` 覆盖完整 Profile；`provider_request_digest` 覆盖模型实际接收的语义输入；`preparation_digest` 覆盖 Round 来源摘要、Profile、Compiler、Manifest、Tool order、Projection、Budget、Strategy、Provider Request 和 `request_fingerprint`。所有摘要必须使用版本化 canonical serialization，不能依赖对象遍历顺序或未分隔字符串拼接。
 
-Store 在一个短事务中只保存 preparation metadata/digest、source kind/digest、目标 Model Reference、Profile ID/version/digest、Agent IR digest、Manifest 与 Tool order digest、Projection/Budget/Strategy digest、Provider Request/Prefix/Cache metadata，并创建 `PREPARED` ModelAttempt。它不得保存完整 Round、Agent IR、Profile、Processed Context、Request 或 Prepared Model Attempt；这些完整对象只保留在当前进程。派发 Provider 请求前，以 CAS 把 Attempt 推进为 `STREAMING`。
+Store 在一个短事务中只保存 preparation metadata/digest、source kind/digest、目标 Model Reference、Profile ID/version/digest、Agent IR digest、Manifest 与 Tool order digest、Projection/Budget/Strategy digest、Provider Request/Prefix/Cache metadata，并创建 `state=PREPARED` ModelAttempt。它不得保存完整 Round、Agent IR、Profile、Processed Context、Request 或 Prepared Model Attempt；这些完整对象只保留在当前进程。派发 Provider 请求前，以 CAS 把 Attempt 推进为 `state=RUNNING`；物理 `STREAMING` 只保留为兼容写列。
 
-`BeginStep` 已提交但 Prompt 构造或 `PrepareModelAttempt` 失败时，Store 必须以 CAS 在一个事务中把仍为 `MODEL_STREAMING` 且没有活动 Attempt 或 Call 的 Step 与所属 Run 设为 `FAILED`。已消费并追加到 Context 的 PendingMessage 和已提交 Compaction 保持不变；系统不得创建空 ModelAttempt 或 Side-Effect Ledger。该规则也适用于 retry、fallback 或 Reactive Compaction 后无法创建下一 Attempt 的情况。
+`BeginStep` 已提交但 Prompt 构造或 `PrepareModelAttempt` 失败时，Store 必须以 CAS 在一个事务中把仍为 `state=RUNNING` 且没有活动 Attempt 或 Call 的 Step 与所属 Run 设为 `state=TERMINAL`、`outcome=failed`；物理 `MODEL_STREAMING` 只保留为兼容写列。已消费并追加到 Context 的 PendingMessage 和已提交 Compaction 保持不变；系统不得创建空 ModelAttempt 或 Side-Effect Ledger。该规则也适用于 retry、fallback 或 Reactive Compaction 后无法创建下一 Attempt 的情况。
 
 Provider retry、fallback 或 Reactive Compaction retry 必须创建更高 `attempt_ordinal` 的新 ModelAttempt。只有 Provider 尚未返回任何 text、thinking、Tool part 或其他模型内容，并且当前 Attempt 没有 Call 时，Runtime 才可以依据显式配置进行 retry 或 fallback。收到任何模型内容后，系统不得透明重试或切换 Provider。完整 Tool block 继续在当前 Attempt 中在线持久化、分区和调度，不等待 Round 或模型流结束。
 
-该 retry/fallback 限制也适用于手动、Automatic、Reactive 和 Compact Fork Compaction。Compaction 必须在创建初始 operation Attempt 前固定 Frozen Compaction Operation Source。初始 Attempt、retry/fallback plan、Profile、reasoning `providerOptions` 和实际请求都读取同一来源快照。每个 operation Attempt 的 `input_digest`、Prefix Manifest 和 Cache metadata 必须描述该 Attempt 自身的 Frozen Provider Request。`provider_retry` 复制来源 metadata；`fallback` 只能从同一 Frozen Compaction Operation Source 创建目标 Profile sibling，不得重读 live Context、配置或 Preserved Segment selection。Store 只有在上一 operation Attempt 已按可重试错误进入 `FAILED`、`content_started_at IS NULL` 且 operation 没有活动或成功 Attempt 时，才能创建下一 Attempt。成功的 `COMPLETED` operation Attempt 不能再创建 retry 或 fallback。Auto Review retry/fallback 是 Policy Runtime 的进程内细节，不适用本节 ModelAttempt 合同。
+该 retry/fallback 限制也适用于手动、Automatic、Reactive 和 Compact Fork Compaction。Compaction 必须在创建初始 operation Attempt 前固定 Frozen Compaction Operation Source。初始 Attempt、retry/fallback plan、Profile、reasoning `providerOptions` 和实际请求都读取同一来源快照。每个 operation Attempt 的 `input_digest`、Prefix Manifest 和 Cache metadata 必须描述该 Attempt 自身的 Frozen Provider Request。`provider_retry` 复制来源 metadata；`fallback` 只能从同一 Frozen Compaction Operation Source 创建目标 Profile sibling，不得重读 live Context、配置或 Preserved Segment selection。Store 只有在上一 operation Attempt 已按可重试错误进入 `state=TERMINAL`、`outcome=failed`、`content_started_at IS NULL` 且 operation 没有活动或成功 Attempt 时，才能创建下一 Attempt。成功的 `state=TERMINAL`、`outcome=success` operation Attempt 不能再创建 retry 或 fallback。Auto Review retry/fallback 是 Policy Runtime 的进程内细节，不适用本节 ModelAttempt 合同。
 
 `provider_retry` 必须创建新的 ModelAttempt，并在进程内复用同一个 Prepared Model Attempt。Processed Context、Profile、Provider-neutral Request、Provider-specific settings、Frozen Provider Request、Prefix Manifest、Provider-visible fingerprint、Cache Plan 和全部 preparation digest 必须逐字不变。
 
@@ -646,7 +652,7 @@ Provider Adapter 必须按 LLM 返回的 Tool choice 逻辑顺序分配 `tool_or
 
 ### 9.2 并发安全分析
 
-每个完整 LLM-owned Call 在创建时取得分区。该步骤不受 Call 是否进入 `WAITING_REVIEW` 或 `WAITING_USER` 影响。等待模型复核或用户决定的 Call 会占用原始顺序位置，并阻止所属分区完成。Direct Call 不取得分区，但必须生成同样的 Concurrency Analysis 和 Claim。
+每个完整 LLM-owned Call 在创建时取得分区。该步骤不受 Call 是否进入 `state=WAITING`、`wait_reason=policy_review|user_input` 影响。等待模型复核或用户决定的 Call 会占用原始顺序位置，并阻止所属分区完成。Direct Call 不取得分区，但必须生成同样的 Concurrency Analysis 和 Claim。
 
 LLM-owned Call 的 Scheduler 调用 `isConcurrencySafe(input, open_partition)`。Direct Call Coordinator 使用相同分析，但不传开放分区。判断不能只使用 Capability 名称。输入至少包括：
 
@@ -672,7 +678,7 @@ Policy 和并发安全判定是独立步骤。Auto Review 是 Policy 的一种�
 
 分区分析只决定同一 Step 的生成顺序。Call 真正开始前，实例级 Claim Coordinator 必须在一个进程内临界区中检查 Resource Claim、实例并发槽、Adapter 并发槽和可选的每 Step 并发槽。检查通过后，它保留一个 `ActiveExecutionLease`，再执行 `StartCallExecution` CAS。CAS 失败时，它立即释放 Lease。该检查覆盖其他 Agent、其他 Step 和 Direct Call。存在冲突或没有可用槽时，Call 保持 `QUEUED`。
 
-强制终结的 Call 在底层 Adapter 或 Worker 实际结束前仍保留 `ActiveExecutionLease`。Lease 不持久化。Lease 释放时，Coordinator 必须同时唤醒 Partition Scheduler 和 Direct Call Coordinator。Recovery 必须在启动 Coordinator 前终结旧 `EXECUTING` Call。
+强制终结的 Call 在底层 Adapter 或 Worker 实际结束前仍保留 `ActiveExecutionLease`。Lease 不持久化。Lease 释放时，Coordinator 必须同时唤醒 Partition Scheduler 和 Direct Call Coordinator。Recovery 必须在启动 Coordinator 前终结旧 `state=RUNNING` Call；兼容列仍为 `EXECUTING`。
 
 ### 9.3 有序执行分区
 
@@ -686,7 +692,7 @@ Scheduler 按 `call_ordinal` 在线构建分区：
 
 Call Coordinator 每提交一个连续 ordinal 就更新开放分区。它不得等待尚未返回的后续 Tool block。较晚 Tool block 不影响已经持久化 Call 的分区和执行资格。
 
-分区必须严格按 `partition_ordinal` 执行。前一分区全部进入 `COMPLETED` 后，下一分区才能启动。并行分区到达队首后，其中已收到的 Call 可以立即启动。模型流后续收到且仍属于该开放分区的兼容 Call 也可以立即启动，但必须遵守并发上限。
+分区必须严格按 `partition_ordinal` 执行。前一分区全部进入 `state=TERMINAL` 后，下一分区才能启动。并行分区到达队首后，其中已收到的 Call 可以立即启动。模型流后续收到且仍属于该开放分区的兼容 Call 也可以立即启动，但必须遵守并发上限。
 
 示例：
 
@@ -700,26 +706,28 @@ parallel: [Read A, Read B, Read C]
 
 ### 9.4 Call 生命周期与结果顺序
 
-LLM-owned Call 进入执行队列后遵守：
+Canonical Call 进入执行队列后遵守：
 
 ```text
-WAITING_REVIEW -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
-               \-> WAITING_USER -> QUEUED
-WAITING_USER -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED
+WAITING -> QUEUED -> RUNNING -> TERMINAL
+WAITING -> TERMINAL
+QUEUED -> TERMINAL
 ```
 
-- `WAITING_REVIEW`：Call 已持久化，正在等待进程内 Policy Auto Review。
-- `WAITING_USER`：Policy 或 Auto Review 要求用户决定。
+- `WAITING + wait_reason=policy_review`：Call 已持久化，正在等待进程内 Policy Auto Review。
+- `WAITING + wait_reason=user_input`：Policy 或 Capability 要求用户决定。
 - `QUEUED`：Call 已持久化、已分区，但尚未取得执行资格。
-- `EXECUTING`：所属分区已到队首，Call 已取得并发槽并开始执行。
-- `COMPLETED`：执行成功、失败、超时、取消或中断已经形成规范化 Result。
-- `YIELDED`：Result 已按 `call_ordinal` 加入 Context，并可发送给模型。
+- `RUNNING`：所属分区已到队首，Call 已取得并发槽并开始执行。
+- `TERMINAL`：执行成功、失败、超时、取消或中断已经形成规范化 Result，或等待调用被终结。
+- `yielded_at != null`：Result 已按 `call_ordinal` 加入 Context，并可发送给模型。
 
-Direct Call 不属于 Step。它在 `COMPLETED` 停止，不进入 `YIELDED`。
+旧 transition column 的 `WAITING_REVIEW -> QUEUED -> EXECUTING -> COMPLETED -> YIELDED` 仅是上述 Canonical Call state/outcome/yielded_at 的兼容映射。
 
-Result 可以按任意顺序完成，但不能按完成顺序回传。模型流结束且该 Step 的全部 Call 都达到 `COMPLETED` 后，Store 必须在一个事务中先追加 Assistant Message ContextItem，再按 `call_ordinal` 追加 Result ContextItem，完成整个 TurnGroup，把对应 Call 推进为 `YIELDED`，并把 Run 设为带 Tool continuation 标记的 `READY`。
+Direct Call 不属于 Step。它在 `state=TERMINAL` 停止；它可以由 Include 创建 ContextItem，但不使用 `yielded_at` 作为模型 Yield 标记。
 
-普通 Call 的 validation error、Adapter 错误、非零退出、超时或 Result normalizer 错误都必须形成唯一规范化 Result，并使用对应 `outcome=failed|cancelled|interrupted`。这些失败不自动终结 Step 或 Run。Scheduler 继续执行同一分区中的其他 Call 和后续分区；Store 等待本 Step 全部 Call 进入 `COMPLETED` 后，把成功和失败 Result 按 `call_ordinal` 整批 Yield。
+Result 可以按任意顺序完成，但不能按完成顺序回传。模型流结束且该 Step 的全部 Call 都达到 `state=TERMINAL` 后，Store 必须在一个事务中先追加 Assistant Message ContextItem，再按 `call_ordinal` 追加 Result ContextItem，完成整个 TurnGroup，设置对应 Call 的 `yielded_at`，并把 Run 设为带 Tool continuation 标记的 `READY`。
+
+普通 Call 的 validation error、Adapter 错误、非零退出、超时或 Result normalizer 错误都必须形成唯一规范化 Result，并以 `state=TERMINAL` 使用对应 `outcome=failed|cancelled|interrupted`。这些失败不自动终结 Step 或 Run。Scheduler 继续执行同一分区中的其他 Call 和后续分区；Store 等待本 Step 全部 Call 进入 `state=TERMINAL` 后，把成功和失败 Result 按 `call_ordinal` 整批 Yield，并设置 `yielded_at`。
 
 Tool Result 只能在下一次模型请求中发送。系统不假定 Provider 支持向仍在进行的响应流写回 Result。
 
@@ -728,17 +736,17 @@ Tool Result 只能在下一次模型请求中发送。系统不假定 Provider �
 - 每个 Call 有独立超时和取消信号。
 - 一个 Call 失败不得自动取消同一并行分区中的其他 Call。
 - 一个 Call 失败不得阻止后续分区执行。失败 Result 仍按原始顺序回传。
-- Step 或 Run 取消时，尚未执行的 Call 形成 `COMPLETED + outcome=cancelled`，执行中的 Call 收到取消信号。
+- Step 或 Run 取消时，尚未执行的 Call 形成 `state=TERMINAL + outcome=cancelled`，执行中的 Call 收到取消信号。
 - Call 取消后，Store 必须重新计算 Partition 完成状态，并推进 Scheduler 和 Yield。
 - 强制终结执行中 Call 时，`ActiveExecutionLease` 必须保留到底层 Adapter Promise settled 或 Worker 进程退出。冲突或达到并发上限的 Call 在此之前保持 `QUEUED`。
 - 并行分区使用配置的每 Step 并发上限和实例全局并发上限。
 - 分类器抛错、返回不完整数据或超时时，Call 自动降级为串行屏障。
 
-如果 Provider 返回 `stream_error` 且 Retry 不再允许，Runtime 必须先终结当前 ModelAttempt 并关闭开放分区。已完成 Result 保持不变。`WAITING_REVIEW`、`WAITING_USER` 和 `QUEUED` Call 形成取消 Result。`EXECUTING` Call 形成 interrupted Result，并在提交后收到取消信号。Claim Coordinator 在底层执行实际结束后释放这些 Call 的 `ActiveExecutionLease`，再唤醒调度器。副作用不明时，Call 设置 `outcome_unknown=true`。
+如果 Provider 返回 `stream_error` 且 Retry 不再允许，Runtime 必须先终结当前 ModelAttempt 并关闭开放分区。已完成 Result 保持不变。`state=WAITING`、`QUEUED` 的 Call 形成取消 Result。`state=RUNNING` 的 Call 形成 interrupted Result，并在提交后收到取消信号。Claim Coordinator 在底层执行实际结束后释放这些 Call 的 `ActiveExecutionLease`，再唤醒调度器。副作用不明时，Call 设置 `outcome_unknown=true`。
 
-失败 Attempt 已创建任何 Call 时，Runtime 必须等待这些 Call 全部进入 `COMPLETED`，再在一个事务中按 `call_ordinal` 追加 Failed Attempt Side-Effect Ledger。Ledger 是不可直接改写的 Runtime Message，并以 `side_effect_ledger` TurnGroup 中的可见单项 ContextItem 进入 Context；它至少记录 `attempt_id`、Call selector、outcome、`outcome_unknown`、错误以及 Result 和 Artifact ID 引用。它以结构化 Message 呈现这些引用，不创建缺少 `tool_use` 对应关系的孤立 Result ContextItem。Ledger 不改写 Result，也不把失败 Attempt 的 Call 标为 `YIELDED`；用户只能通过 ContextOverride 调整后续模型可见内容。同一 `attempt_id` 的 Message、TurnGroup 和 ContextItem 必须一起幂等创建。Ledger 提交后，Runtime 才把 Step 和 Run 设为 `FAILED`。这样，下一次 Context Build 必须能看到已经发生或结果不明的副作用。
+失败 Attempt 已创建任何 Call 时，Runtime 必须等待这些 Call 全部进入 `state=TERMINAL`，再在一个事务中按 `call_ordinal` 追加 Failed Attempt Side-Effect Ledger。Ledger 是不可直接改写的 Runtime Message，并以 `side_effect_ledger` TurnGroup 中的可见单项 ContextItem 进入 Context；它至少记录 `attempt_id`、Call selector、outcome、`outcome_unknown`、错误以及 Result 和 Artifact ID 引用。它以结构化 Message 呈现这些引用，不创建缺少 `tool_use` 对应关系的孤立 Result ContextItem。Ledger 不改写 Result，也不设置失败 Attempt 的 Call `yielded_at`；用户只能通过 ContextOverride 调整后续模型可见内容。同一 `attempt_id` 的 Message、TurnGroup 和 ContextItem 必须一起幂等创建。Ledger 提交后，Runtime 才把 Step 和 Run 设为 `TERMINAL`、`outcome=failed`。这样，下一次 Context Build 必须能看到已经发生或结果不明的副作用。
 
-失败 Attempt 没有创建 Call 时，不生成空 Ledger。Attempt 已经输出部分 text 或 thinking 时，系统必须保存带 `incomplete=true` 的不可直接改写 Assistant Message；没有 Call 时，该 Message 通过单项完整 TurnGroup 进入 Context。有 Call 时，Ledger 引用该 Message。用户可以通过 ContextOverride 调整其后续模型视图。进程退出或连接丢失导致 Recovery 时，只有 `PREPARED` 或 `STREAMING` ModelAttempt 进入 `INTERRUPTED`；已经 `COMPLETED` 的 ModelAttempt 保持终态，即使所属 Step 和 Run 因未完成 Call 而进入 `INTERRUPTED`。系统不得自动重试 Call。
+失败 Attempt 没有创建 Call 时，不生成空 Ledger。Attempt 已经输出部分 text 或 thinking 时，系统必须保存带 `incomplete=true` 的不可直接改写 Assistant Message；没有 Call 时，该 Message 通过单项完整 TurnGroup 进入 Context。有 Call 时，Ledger 引用该 Message。用户可以通过 ContextOverride 调整其后续模型视图。进程退出或连接丢失导致 Recovery 时，只有 `state=PREPARED` 或 `state=RUNNING` ModelAttempt 进入 `state=TERMINAL`、`outcome=interrupted`；已经 `state=TERMINAL` 的 ModelAttempt 保持终态，即使所属 Step 和 Run 因未完成 Call 而进入 `state=TERMINAL`、`outcome=interrupted`。系统不得自动重试 Call。
 
 ## 10. Execution、Result、事件与恢复
 
@@ -754,6 +762,8 @@ Tool Result 只能在下一次模型请求中发送。系统不假定 Provider �
 
 Worker 与 Harness 具有同一用户权限。本架构不承诺文件、网络、凭据或系统调用隔离。
 
+Worker 不得整体继承 Server 的 `process.env`。Supervisor 只复制跨平台进程启动所需的固定环境变量 allowlist，再合并 Call 显式提交的 `env`；显式值覆盖 allowlist，Windows 上按环境变量名大小写不敏感处理。Provider key 和其他 Server Secret 不得因为启动普通子进程而被隐式传入。
+
 ### 10.2 Result
 
 每个 Call 最多保存一个规范化 Result。Result 可以包含规范化文本、任意 JSON 结构化数据和 Artifact 引用。
@@ -763,6 +773,7 @@ Worker 与 Harness 具有同一用户权限。本架构不承诺文件、网络�
 - 跨 Agent 可以引用同一个 Result 或 Artifact 文件。
 - Message 正文不得因为 Result 引用而跨 Agent 共享。
 - 超过限制的输出必须截断或转为 Artifact，再生成一个 Result。
+- Adapter 在 Result normalizer 前收集 Worker Artifact 时，也必须以单个 Call 的 `outputLimitBytes` 作为累计读取预算。超出剩余预算的 Artifact 必须在读取前省略并标记截断，预读取阶段不得累计最多 128 份各自达到上限的文件内容。
 
 ### 10.3 状态归档、Runtime Snapshot 与历史
 
@@ -819,11 +830,11 @@ Server 关闭采用 Level 3 定义的顺序。Server 先停止新请求和新派
 
 Server 启动时必须执行以下恢复：
 
-- 把 `MODEL_STREAMING` Step 设为 `INTERRUPTED`。
-- 把 `PREPARED` 或 `STREAMING` ModelAttempt 设为 `INTERRUPTED`。
-- 所有 `EXECUTING` Call 形成 `COMPLETED + outcome=interrupted`，不受其 Step 当前状态影响。
-- 属于中断 Step 且尚未执行的 `WAITING_REVIEW`、`WAITING_USER` 或 `QUEUED` Call 形成 `COMPLETED + outcome=cancelled`。
-- 包含中断 Step 的非终态 Run 设为 `INTERRUPTED`。
+- 把 `state=RUNNING` Step 设为 `state=TERMINAL`、`outcome=interrupted`；物理 `MODEL_STREAMING` 只表示旧写列。
+- 把 `PREPARED` 或 `state=RUNNING` ModelAttempt 设为 `state=TERMINAL`、`outcome=interrupted`；物理 `STREAMING` 只表示旧写列。
+- 所有物理 `EXECUTING`（canonical `state=RUNNING`）Call 形成 `state=TERMINAL`、`outcome=interrupted`，不受其 Step 当前状态影响。
+- 属于中断 Step 且尚未执行的 `state=WAITING` 或 `QUEUED` Call 形成 `state=TERMINAL`、`outcome=cancelled`。
+- 包含中断 Step 的非终态 Run 设为 `state=TERMINAL`、`outcome=interrupted`。
 
 已派发但无法确认副作用结果的 Call 必须设置 `outcome_unknown=true`。中断 Attempt 已创建 Call 时，Recovery 必须在终结这些 Call 后追加 Failed Attempt Side-Effect Ledger。系统不得自动重试。普通失败或 Recovery 中断后，只有新的用户 Message 才能驱动新 Run；该 Message 可以已经在旧 Run 终结前入队并仍处于 Pending 状态。没有 PendingMessage 时，用户必须在终结后提交新 Message。Automatic Compaction 的 `COMPACTION_FAILED` 只能使用显式 retry Route 创建新 Run。Direct Call 重试必须使用新的请求键。旧对象保持终态。
 
@@ -842,9 +853,9 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | I5 | Full Context 是 AgentSession 的完整 Canonical Context，保留 `system`、`user`、`tool_list`、`tool_choice`、`tool_result`、`artifact`、`compaction` 和来源关系。Work Context 是绑定 Full Context revision 的派生可替换快照。请求前必须先计算 token estimate；只有超阈值才在 Work Context 上执行 Tool Result Budget、`snip`、`microcompact` 等本地转换，并在处理后再次估算。任何本地转换不得修改 Full Context；只有 LLM Compaction 可以追加 Full Context、递增 `context_revision` 并重建 Work Context。ContextOverride 先于 Work Context 派生，TurnGroup 不得拆分，Processed Context Ready 后不可变 |
 | I6 | 创建 `kind=agent` Frozen Sampling Round 时，`AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities` 必须相对于同一集合快照成立。Manifest 同时固定 canonical tool order；Tool Materialization 只能保序。历史 Manifest 独立于当前集合；Assignment 只在 Agent 空闲时由用户刷新，加载只影响下一次 eligible `initial|reactive_compaction` Round，不能越过 Assignment 或 Policy；`provider_retry|fallback` 使用固定 Manifest |
 | I7 | 每次 Provider 请求使用独立 ModelAttempt。`kind=agent` 的 `provider_retry|fallback` 只能在首内容前且无 Call 时使用同一 input-only Frozen Sampling Round；`kind=compaction` 使用同一 Frozen Compaction Operation Source。retry 复用同一个 Prepared Model Attempt，fallback 为目标 Profile 创建不可变 sibling preparation。Reactive Compaction 创建新的 Frozen Compaction Operation Source。Transport Envelope 可以逐次重建，但不得改变 Frozen Provider Request。Call 只在 `kind=agent` Attempt 的完整结构化 Tool block 结束后创建，并继续在线持久化和调度 |
-| I8 | Call 判定使用 Policy Engine 实际读取的 Policy。`auto_approve` 必须先持久化 `WAITING_REVIEW` Call。Store 只保存 `auto_review_passed`。Auto Review 不创建 ModelAttempt，不保存模型调用记录。只有明确批准才能进入 `QUEUED`。完成判定后不因热加载重新检查 |
+| I8 | Call 判定使用 Policy Engine 实际读取的 Policy。`auto_approve` 必须先持久化 `state=WAITING`、`wait_reason=policy_review` 的 Call。Store 只保存 `auto_review_passed`。Auto Review 不创建 ModelAttempt，不保存模型调用记录。只有明确批准才能进入 `QUEUED`。完成判定后不因热加载重新检查 |
 | I9 | Call 必须先持久化再派发。连续 ordinal 立即进入在线分区，不能等待后续 block。分区严格按生成顺序执行。分类失败或冲突不明时必须降级为串行屏障。Execution admission 必须原子保留 Claim 和并发槽 |
-| I10 | 每个 Call 只保存一个规范化 Result。普通 Call 失败不自动终结 Run；模型流关闭后，全部 Call 必须先 `COMPLETED`，再按 `call_ordinal` 整批 Yield。Attempt 或所属 Step 非正常终结时，已创建 Call 必须形成可见副作用账本。每个 AgentSession 最多一个非终态 Run |
+| I10 | 每个 Call 只保存一个规范化 Result。普通 Call 失败不自动终结 Run；模型流关闭后，全部 Call 必须先 `state=TERMINAL`，再按 `call_ordinal` 整批 Yield 并设置 `yielded_at`。Attempt 或所属 Step 非正常终结时，已创建 Call 必须形成可见副作用账本。每个 AgentSession 最多一个非终态 Run |
 | I11 | RuntimeEvent、日志、Agent IR、Evidence、Work Context、Projection Decision、Processed Context、Prepared Model Attempt、Cache Plan、Provider-visible fingerprint 和 Provider Cache 不代表业务事实。SQLite 已提交 Full Context 等 Canonical State 是唯一业务事实源，系统不得使用 Event Sourcing。业务提交递增 `state_revision`，可见运行 metadata 变化递增 `metadata_revision`。禁用 Strategy、Cache Planner 或缓存不得改变 Full Context、Policy、Call、Result、Recovery 或输出顺序 |
 | I12 | 执行中对象在启动时转为 `INTERRUPTED`，不得自动重试。迟到 Attempt 事件不得改变终态 |
 | I13 | 完整前端 HTTP 面必须复用 Canonical State、Runtime 和 Store 边界。Batch 与 Timeline 使用单一只读事务。HTTP Subagent mutation 使用持久化 replay。Projection Decision 只推进独立集合 revision。只读诊断不得泄露 Prompt、Secret、Pair 内容、日志正文或本地路径 |
@@ -865,4 +876,31 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | A10 Recovery | 覆盖 ModelAttempt、Worker 和 Server 中断、迟到事件、失败副作用账本、`outcome_unknown`、无自动重试和新对象重试 |
 | A11 Events | 覆盖 `state_revision`、`metadata_revision`、每订阅 sequence、双订阅单播隔离、先订阅后 Snapshot、缓冲事件、`subscription.ready`、心跳发现遗漏、epoch 变化、RuntimeEvent 可丢失、集合级历史分页和暂定事件合同 |
 | A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Universal TEL 配置、MCP `mcpServers` 的 restart-only 配置与脱敏、重启字段和 UI/Agent 并发修改提示 |
-| A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-22、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、HTTP Subagent replay、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail，以及 Runtime 诊断敏感字段边界 |
+| A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-23 和 CALL-07、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、HTTP Subagent replay、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail，以及 Runtime 诊断窗口敏感字段边界 |
+
+## 13. Provider-hosted Programmatic Tool Calling
+
+PTC 是一个 ModelAttempt 内的 bounded、tool-heavy 编排路径。它不建立第二套权限、调度、Result 或 Recovery 状态机。Kernel 仍负责 Capability Registry、Attempt Schema Manifest、Policy、Effect、Concurrency、Call、Partition、Scheduler、Result 和 Canonical State。
+
+```mermaid
+flowchart LR
+    ROOT["programmatic_tool_run root Call"] --> BRIDGE["Lens Tool bridge"]
+    BRIDGE --> VALIDATE["Manifest + Schema + Policy + Effect + Claim"]
+    VALIDATE --> NESTED["nested Capability Call"]
+    NESTED --> SCHEDULER["existing Scheduler / Adapter"]
+    SCHEDULER --> NESTED_RESULT["nested Result in Store"]
+    NESTED_RESULT --> BRIDGE
+    BRIDGE --> PROGRAM_RESULT["root PTC Result"]
+    PROGRAM_RESULT --> CONTEXT["Full Context / next ModelAttempt"]
+```
+
+以下规则必须始终成立：
+
+- 只有明确支持 hosted PTC 的 Provider/Model 才暴露 `programmatic_tool_run`。不支持时不暴露该 Capability，也不实现本地 JavaScript、Sandbox 或 Worker fallback。
+- Lens 的稳定 Capability ID 是 `programmatic_tool_run`，概念输入为 `program` 和 Frozen `capabilityIds`。Provider Adapter 可以把它 lower 为 Provider-native `programmatic_tool_calling`；OpenAI wire input 使用 `code` 和 `fingerprint`，wire output 使用 `result` 和 `status`。Adapter 验证并丢弃 `fingerprint`，只把 `code` 归一化为 `program` 并注入 Frozen `capabilityIds`。Root program 与 nested bridge Call 在同一次 Provider 请求内完成；Lens 不保存 continuation，不把 `fingerprint` 写入 Call 或 Canonical State，也不在同一 ModelAttempt 内发起第二次 Provider 请求。该 lower 不改变 Kernel、Store、Call 或日志中的 Lens ID。
+- Root PTC Call 和每一个 nested Call 都必须先通过同一套 Schema、Policy、Effect、Concurrency、Call 持久化、Partition、Scheduler、Adapter 和 Result 路径。外层 PTC Policy 不继承给 nested Capability。
+- nested Call 可以绕过其仍在运行的直接 root PTC 父分区，因为父 Call 正在同步等待该 nested Result；它不得绕过其他更早分区、后续 nested 分区或 Instance Claim Coordinator。root PTC Call 在全部直接 nested Call 终态前不得完成。
+- 交互式 Policy 不能让 hosted program 长期停留在 `state=WAITING`；nested Call 必须以 `POLICY_REQUIRES_DIRECT_CALL` 失败，并保留规范化 Result。
+- `programmatic_tool_run` 不得递归调用自身。v1 program 不得动态调用 `capability_search` 扩大当前 Attempt；可用 Capability 只能来自冻结 Manifest 和 Provider Adapter 的 allowed-caller 配置。`maxToolCalls` 是硬上限。
+- nested Result 必须保留在 Store 供 PTC runtime 使用，不作为独立模型 Context item。只有根 `programmatic_tool_run` Call 的 Result 按 `call_ordinal` 参与 Yield；`parent_call_id IS NULL` 是根判断。所有 nested Call 仍必须完成后才允许 Step Yield。
+- Provider retry、fallback 和 Recovery 不得复用或恢复 hosted program 的执行状态。Provider retry 继续使用冻结 Manifest；Provider 结束而没有规范化 program result 时，根 PTC Call 以 `MODEL_STREAM_FAILED` 终结。

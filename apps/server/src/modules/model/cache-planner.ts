@@ -1,19 +1,11 @@
 import { canonicalJson, digestJson, utf8Length } from '../../shared/codec.js'
-import type { ProviderRequestValue } from './model-profile.js'
+import type { ProviderRequestValue } from '../../../../../packages/contracts/src/index.js'
+import { universalTelTokenizer } from '../context/universal-tel-tokenizer.js'
+import type { PromptFrame, PromptSegment, PromptSegmentContainer, PromptSegmentStability } from './prompt-frame.js'
 
-export type ProviderVisibleContainer = 'system' | 'messages' | 'tools'
-export type SegmentStability = 'stable' | 'dynamic' | 'unknown'
+export type ProviderVisibleContainer = PromptSegmentContainer
+export type SegmentStability = PromptSegmentStability
 export type CachePlanStatus = 'unsupported' | 'disabled' | 'indeterminate' | 'ineligible' | 'planned'
-
-export interface ProviderVisibleSegment {
-  readonly container: ProviderVisibleContainer
-  readonly segmentType: string
-  readonly sourceVersion: string
-  readonly content: ProviderRequestValue
-  readonly tokenCount: number | null
-  readonly cacheEligible: boolean
-  readonly stability: SegmentStability
-}
 
 export interface CachePlannerPolicy {
   readonly enabled: boolean
@@ -77,31 +69,35 @@ export interface PrefixDivergence {
 export const PROVIDER_VISIBLE_FINGERPRINT_VERSION = 'provider-visible-fingerprint-v1'
 
 export function planProviderPromptCache(
-  segments: readonly ProviderVisibleSegment[],
+  frame: PromptFrame,
   policy: CachePlannerPolicy
 ): CachePlan {
   validatePolicy(policy)
+  const segments = frame.segments
   segments.forEach(validateSegment)
 
   const visibleDescriptors: ProviderRequestValue[] = []
-  const manifestBase = segments.map((segment, index) => {
+  const manifestBase: PromptPrefixManifestEntry[] = segments.map((segment, index) => {
     const segmentOrdinal = index + 1
+    const content = contentText(segment.content)
+    const tokenCount = universalTelTokenizer.estimateTokens(content)?.expected ?? null
     visibleDescriptors.push({
       container: segment.container,
-      segment_type: segment.segmentType,
+      segment_type: segment.type,
+      source_digest: segment.sourceDigest,
       content: segment.content
     })
     return {
       segment_ordinal: segmentOrdinal,
       container: segment.container,
-      segment_type: segment.segmentType,
-      source_version: segment.sourceVersion,
-      byte_length: contentBytes(segment.content),
-      token_count: segment.tokenCount,
+      segment_type: segment.type,
+      source_version: segment.sourceDigest,
+      byte_length: utf8Length(content),
+      token_count: tokenCount,
       digest: digestJson({
         container: segment.container,
-        segment_type: segment.segmentType,
-        source_version: segment.sourceVersion,
+        segment_type: segment.type,
+        source_digest: segment.sourceDigest,
         content: segment.content
       }),
       fingerprint_version: PROVIDER_VISIBLE_FINGERPRINT_VERSION,
@@ -109,7 +105,8 @@ export function planProviderPromptCache(
         version: PROVIDER_VISIBLE_FINGERPRINT_VERSION,
         segments: visibleDescriptors
       }),
-      cache_eligible: segment.cacheEligible && segment.stability === 'stable',
+      cache_breakpoint: false,
+      cache_eligible: segment.stability === 'stable',
       segment_stability: segment.stability,
       prefix_barrier: segment.stability !== 'stable'
     }
@@ -253,12 +250,9 @@ function validatePolicy(policy: CachePlannerPolicy): void {
   }
 }
 
-function validateSegment(segment: ProviderVisibleSegment, index: number): void {
-  if (segment.segmentType.length === 0 || segment.sourceVersion.length === 0) {
+function validateSegment(segment: PromptSegment, index: number): void {
+  if (segment.type.length === 0 || segment.sourceDigest.length === 0) {
     throw new TypeError(`Segment ${index + 1} requires a type and source version.`)
-  }
-  if (segment.tokenCount !== null && (!Number.isInteger(segment.tokenCount) || segment.tokenCount < 0)) {
-    throw new RangeError(`Segment ${index + 1} tokenCount must be null or a non-negative integer.`)
   }
   const stability: unknown = segment.stability
   if (stability !== 'stable' && stability !== 'dynamic' && stability !== 'unknown') {
@@ -266,6 +260,6 @@ function validateSegment(segment: ProviderVisibleSegment, index: number): void {
   }
 }
 
-function contentBytes(content: ProviderRequestValue): number {
-  return utf8Length(typeof content === 'string' ? content : canonicalJson(content))
+function contentText(content: ProviderRequestValue): string {
+  return typeof content === 'string' ? content : canonicalJson(content)
 }

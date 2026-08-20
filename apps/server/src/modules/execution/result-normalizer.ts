@@ -20,7 +20,7 @@ export function normalizeAdapterResult(output: AdapterOutput, totalLimitBytes: n
     const outcome = output.outcome ?? 'success'
     const errorCode = outcome === 'failed' ? output.errorCode ?? 'INTERNAL_ERROR' : null
     let remaining = totalLimitBytes
-    let truncated = false
+    let truncated = output.truncated === true
     let structured: NormalizedResult['structured'] = null
     const artifacts: ArtifactCandidate[] = []
 

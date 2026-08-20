@@ -353,7 +353,10 @@ function validateInputRequests(inputRequests: Readonly<Record<string, unknown>>)
         throw lensError('MCP_PROTOCOL_ERROR', 'The MCP elicitation URL is invalid.', 502)
       }
       try {
-        new URL(params.url)
+        const url = new URL(params.url)
+        if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+          throw new TypeError('Unsupported MCP elicitation URL protocol.')
+        }
       } catch {
         throw lensError('MCP_PROTOCOL_ERROR', 'The MCP elicitation URL is invalid.', 502)
       }

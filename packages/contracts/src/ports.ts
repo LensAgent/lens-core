@@ -63,6 +63,17 @@ export type ProviderRequestValue =
   | readonly ProviderRequestValue[]
   | { readonly [key: string]: ProviderRequestValue }
 
+export interface FrozenProgrammaticToolCallingContract {
+  readonly enabled: boolean
+  readonly capabilityIds: readonly string[]
+  readonly schemaVersion: string
+  readonly maxToolCalls: number
+  readonly allowNested: false
+  readonly allowCapabilitySearch: false
+  readonly instruction: string
+  readonly digest: string
+}
+
 export interface FrozenProviderRequestContract {
   readonly system: string
   readonly prompt: ProviderRequestValue
@@ -70,6 +81,9 @@ export interface FrozenProviderRequestContract {
   readonly profile: unknown
   readonly reference: ModelReference
   readonly settings?: { readonly [key: string]: ProviderRequestValue }
+  readonly maxOutputTokens?: number | null
+  readonly structuredOutput?: StructuredModelOutput | null
+  readonly ptc?: FrozenProgrammaticToolCallingContract
   readonly requestFingerprint: string
 }
 
@@ -80,6 +94,7 @@ export interface ModelProviderConfig {
     readonly contextWindowTokens?: number
     readonly usageReliable?: boolean
     readonly cacheSupported?: boolean
+    readonly programmaticToolCallingSupported?: boolean
   }>>>
 }
 
@@ -95,6 +110,7 @@ export interface ModelDescriptor {
   readonly contextWindowTokens: number | null
   readonly usageReliable: boolean
   readonly cacheSupported: boolean
+  readonly programmaticToolCallingSupported: boolean
 }
 
 export interface ModelToolDefinition {
@@ -102,6 +118,7 @@ export interface ModelToolDefinition {
   readonly name: string
   readonly description: string
   readonly input_schema: ProviderRequestValue
+  readonly output_schema?: ProviderRequestValue
 }
 
 export interface StructuredModelOutput {
@@ -118,11 +135,23 @@ export interface ModelGatewayRequest {
   readonly config: ModelGatewayConfig
   readonly model: ModelReference
   readonly frozen: FrozenProviderRequestContract
-  readonly providerOptions?: ProviderReasoningOptions
-  readonly tools?: readonly ModelToolDefinition[]
-  readonly maxOutputTokens?: number
-  readonly output?: StructuredModelOutput
   readonly abortSignal?: AbortSignal
+  readonly ptcBridge?: ModelToolBridge
+}
+
+export interface ModelToolBridge {
+  execute(input: {
+    readonly capabilityId: string
+    readonly arguments: unknown
+    readonly providerCallId: string
+    readonly toolOrdinal: number
+    readonly parentProviderCallId?: string
+  }, signal: AbortSignal | undefined): Promise<ModelToolBridgeResult>
+}
+
+export interface ModelToolBridgeResult {
+  readonly callId: string
+  readonly output: ProviderRequestValue
 }
 
 export interface ProviderUsage {
@@ -142,15 +171,42 @@ export interface ModelStreamError {
 export type ModelStreamPayload =
   | { readonly kind: 'text_delta'; readonly text: string }
   | { readonly kind: 'thinking_delta'; readonly text: string }
-  | { readonly kind: 'tool_start'; readonly providerCallId: string; readonly toolOrdinal: number }
-  | { readonly kind: 'tool_delta'; readonly providerCallId: string; readonly toolOrdinal: number; readonly bytes: string }
-  | { readonly kind: 'tool_end'; readonly providerCallId: string; readonly toolOrdinal: number }
+  | {
+      readonly kind: 'tool_start'
+      readonly providerCallId: string
+      readonly toolOrdinal: number
+      readonly parentProviderCallId?: string
+      readonly providerExecuted?: boolean
+    }
+  | {
+      readonly kind: 'tool_delta'
+      readonly providerCallId: string
+      readonly toolOrdinal: number
+      readonly bytes: string
+    }
+  | {
+      readonly kind: 'tool_end'
+      readonly providerCallId: string
+      readonly toolOrdinal: number
+    }
   | {
       readonly kind: 'tool_call'
       readonly providerCallId: string
       readonly toolOrdinal: number
       readonly toolName: string
       readonly input: unknown
+      readonly parentProviderCallId?: string
+      readonly providerExecuted?: boolean
+      readonly programmaticCaller?: boolean
+    }
+  | {
+      readonly kind: 'tool_result'
+      readonly providerCallId: string
+      readonly toolOrdinal: number
+      readonly toolName: string
+      readonly output: unknown
+      readonly providerExecuted?: boolean
+      readonly programmaticCaller?: boolean
     }
   | { readonly kind: 'stream_end'; readonly usage?: ProviderUsage }
   | { readonly kind: 'stream_error'; readonly error: ModelStreamError }

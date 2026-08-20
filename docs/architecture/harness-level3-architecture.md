@@ -126,7 +126,7 @@ test/
 9. Runtime 按 Manifest canonical order 执行 Tool Materialization。Model Compiler 从 Agent IR、Processed Context、Tool Materialization、Profile 和 sampling settings 冻结 Provider Request。
 10. Cache Planner 生成 Prefix Manifest、Provider-visible fingerprint、stability/barrier/divergence 和 breakpoint 计划，并记录 `hints_applied=false`。
 11. Store 只保存 source kind/digest、Agent IR digest、Profile ID/version/digest、Full/Work Context digest、Projection、Budget、Strategy、Tool order、Request digest、Prefix 和 Cache metadata，并创建 `PREPARED` ModelAttempt。完整 Frozen Sampling Round、Agent IR、Profile、Work Context、Processed Context、Provider Request 和 Prepared Model Attempt 只保留在当前进程。
-12. Attempt 以 CAS 进入 `STREAMING` 后，Model Gateway 通过独立 Provider Adapter 启动流式请求。
+12. Attempt 以 CAS 进入 `state=RUNNING` 后，Model Gateway 通过独立 Provider Adapter 启动流式请求；SQLite 旧的 `STREAMING` 只作为兼容写列。
 
 ### 4.2 流式 Call
 
@@ -134,12 +134,12 @@ test/
 2. Call Coordinator 从 Attempt Schema Manifest 解析 Definition、Schema 和目标。
 3. Policy Engine 使用当前 Policy 判定。
 4. Concurrency Analyzer 生成读写资源集合。
-5. Store 使用 Tool choice ordinal 创建 Call 和有序分区。`auto_approve` Call 从 `WAITING_REVIEW` 开始。
+5. Store 使用 Tool choice ordinal 创建 Call 和有序分区。`auto_approve` Call 从 `state=WAITING`、`wait_reason=policy_review` 开始。
 6. Policy Runtime 完成 Auto Review 后，Store 只保存 `auto_review_passed`。明确批准的 Call 才进入 `QUEUED`。
 7. Partition Scheduler 按分区顺序选择 Call。
 8. Instance Claim Coordinator 检查全实例执行冲突。
 9. Result Pipeline 为成功或普通失败保存一个规范化 Result。单个 Call 失败不终结 Run。
-10. 本 Step 全部 Call 完成后，Store 按 `call_ordinal` 整批 Yield Result，并启动 Tool continuation Step。
+10. 本 Step 全部 Call 进入 `state=TERMINAL` 并拥有 Result 后，Store 按 `call_ordinal` 整批 Yield Result、设置 `yielded_at`，并启动 Tool continuation Step。
 
 ### 4.3 Subagent
 
@@ -156,9 +156,9 @@ test/
 | 用户消息 | Message、PendingMessage、顺序号 | 调度 Agent |
 | 准备模型请求 | ModelAttempt、Full/Work Context source、Round/source、Profile、Projection、Budget、Strategy、Tool order、Request、Prefix/Cache metadata、顺序号 | CAS 后派发 Provider |
 | 完整 Tool block | Call、Policy 结果、分区和顺序号 | 派发进程内 Auto Review 或尝试派发队首分区 |
-| 开始 Call | `QUEUED -> EXECUTING` | 调用 Adapter 或 Worker |
-| 完成 Call | Result、`COMPLETED`、outcome | 推进分区 |
-| Yield | Assistant/Result TurnGroup、`YIELDED`、Step 状态 | 启动下一次 Context preparation |
+| 开始 Call | `QUEUED -> RUNNING` | 调用 Adapter 或 Worker |
+| 完成 Call | Result、`TERMINAL`、outcome | 推进分区 |
+| Yield | Assistant/Result TurnGroup、`yielded_at`、Step 状态 | 启动下一次 Context preparation |
 | Broadcast | 每个目标的 Message 和 PendingMessage | 通知目标 Agent |
 | Compaction | Full Context 中的 Compaction、Preserved Segment 和 Context revision；失效旧 Work Context | 发布 Context 变化并重建 Work Context |
 | Reactive Compaction | Full Context 中的 Compaction、Preserved Segment、Attempt 终态和尝试标记 | 重建 Work Context 并创建新 ModelAttempt |

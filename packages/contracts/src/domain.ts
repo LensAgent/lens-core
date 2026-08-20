@@ -1,37 +1,40 @@
-export type RunStatus =
+export type RunState =
   | 'READY'
   | 'RUNNING'
   | 'WAITING'
-  | 'COMPLETED'
-  | 'FAILED'
-  | 'CANCELLED'
-  | 'INTERRUPTED'
+  | 'TERMINAL'
 
-export type StepStatus =
-  | 'MODEL_STREAMING'
-  | 'WAITING_CALLS'
-  | 'COMPLETED'
-  | 'FAILED'
-  | 'CANCELLED'
-  | 'INTERRUPTED'
+export type RunOutcome = 'success' | 'failed' | 'cancelled' | 'interrupted' | null
 
-export type ModelAttemptStatus =
+export type StepState =
+  | 'RUNNING'
+  | 'WAITING'
+  | 'TERMINAL'
+
+export type StepOutcome = RunOutcome
+
+export type ModelAttemptState =
   | 'PREPARED'
-  | 'STREAMING'
-  | 'COMPLETED'
-  | 'FAILED'
-  | 'CANCELLED'
-  | 'INTERRUPTED'
+  | 'RUNNING'
+  | 'TERMINAL'
+
+export type ModelAttemptOutcome = RunOutcome
 
 export type CallState =
-  | 'WAITING_REVIEW'
-  | 'WAITING_USER'
+  | 'WAITING'
   | 'QUEUED'
-  | 'EXECUTING'
-  | 'COMPLETED'
-  | 'YIELDED'
+  | 'RUNNING'
+  | 'TERMINAL'
 
-export type CallOutcome = 'success' | 'failed' | 'cancelled' | 'interrupted'
+export type CallWaitReason = 'user_input' | 'policy_review' | null
+export type CallOutcome = RunOutcome
+
+/** @deprecated Use RunState. The alias remains for adapter/source compatibility. */
+export type RunStatus = RunState
+/** @deprecated Use StepState. The alias remains for adapter/source compatibility. */
+export type StepStatus = StepState
+/** @deprecated Use ModelAttemptState. The alias remains for adapter/source compatibility. */
+export type ModelAttemptStatus = ModelAttemptState
 export type PolicyValue = 'read_only' | 'workspace_write' | 'external' | 'ask' | 'auto_approve'
 export type EffectScope = 'read_only' | 'workspace_write' | 'external' | 'full'
 export type ResourceAccess = 'read' | 'write' | 'exclusive'

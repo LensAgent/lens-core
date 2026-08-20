@@ -73,6 +73,65 @@ export class CapabilityRegistry implements ExecutionRegistryPort {
     this.register(definition, adapter, manifest)
   }
 
+  replaceDefinition(
+    definition: CapabilityDefinition,
+    adapter: CapabilityAdapter,
+    manifest: AdapterManifest
+  ): DefinitionSnapshot {
+    const replacement = this.#prepareDefinitionReplacement(definition, adapter, manifest)
+    this.#definitions.set(definition.id, replacement)
+    return snapshotOnly(replacement)
+  }
+
+  previewDefinitionReplacement(
+    definition: CapabilityDefinition,
+    adapter: CapabilityAdapter,
+    manifest: AdapterManifest
+  ): DefinitionSnapshot {
+    return snapshotOnly(this.#prepareDefinitionReplacement(definition, adapter, manifest))
+  }
+
+  #prepareDefinitionReplacement(
+    definition: CapabilityDefinition,
+    adapter: CapabilityAdapter,
+    manifest: AdapterManifest
+  ): RegisteredCapability {
+    const existing = this.#definitions.get(definition.id)
+    if (existing === undefined || existing.definition.kind !== definition.kind) {
+      throw lensError('CAPABILITY_CONFLICT', 'Only an existing Capability of the same kind can be refreshed.', 409)
+    }
+    validateDefinition(definition)
+    for (const effectScope of capabilityManifestEffectScopes(definition)) {
+      assertAdapterManifestCompatible(manifest, {
+        adapterId: definition.adapterId,
+        requiredPortVersions: { capability_adapter: PORT_CONTRACT_VERSIONS.capability_adapter },
+        capabilityId: definition.id,
+        effectScope
+      })
+    }
+    const definitionJson = canonicalJson(definition)
+    const definitionDigest = digestJson(definition)
+    const catalogEntry: CapabilityCatalogEntry = {
+      capability_id: definition.id,
+      kind: definition.kind,
+      name: definition.name,
+      short_description: definition.shortDescription,
+      search_hints: definition.searchHints,
+      load_mode: definition.loadMode,
+      model_surfaces: definition.modelSurfaces,
+      definition_version: definition.version,
+      definition_digest: definitionDigest
+    }
+    return {
+      definition,
+      definitionJson,
+      definitionDigest,
+      catalogEntry,
+      adapter,
+      manifest: structuredClone(manifest)
+    }
+  }
+
   resolve(capabilityId: string): RegisteredCapability {
     const item = this.#definitions.get(capabilityId)
     if (item === undefined) {
