@@ -545,7 +545,7 @@ export class LensStore {
 
   storageEntityCounts(): Readonly<Record<string, string>> {
     const tables = [
-      'tasks', 'agents', 'agent_sessions', 'messages', 'pending_messages', 'runs', 'steps',
+      'workspaces', 'sessions', 'tasks', 'agents', 'agent_sessions', 'messages', 'pending_messages', 'runs', 'steps',
       'model_attempts', 'call_partitions', 'calls', 'results', 'artifacts', 'context_turn_groups',
       'context_items', 'context_overrides', 'projection_decisions', 'agent_assigned_capabilities',
       'agent_loaded_capabilities', 'agent_plans', 'frontend_ingress_requests'
@@ -590,18 +590,468 @@ export class LensStore {
     }
   }
 
-  async createTask(title: string): Promise<Row> {
-    const taskId = createId('task')
+  async createWorkspace(name: string): Promise<Row> {
+    const workspaceId = createId('workspace')
     const timestamp = now()
     return this.#write(() => {
       this.database.prepare(`
-        INSERT INTO tasks(task_id, title, created_at, updated_at)
-        VALUES (?, ?, ?, ?)
-      `).run(taskId, title, timestamp, timestamp)
+        INSERT INTO workspaces(workspace_id, name, root, created_at, updated_at)
+        VALUES (?, ?, '.', ?, ?)
+      `).run(workspaceId, name, timestamp, timestamp)
+      return {
+        value: workspaceSummary(this.#requireWorkspace(workspaceId)),
+        changes: [entity('workspace', workspaceId, null, `/api/v1/workspaces/${workspaceId}`, 0, 'created')],
+        collectionKeys: ['workspaces']
+      }
+    })
+  }
+
+  workspacePage(
+    archive: 'active' | 'archived' | 'all' = 'active',
+    window?: StorePageWindow
+  ): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      const clauses = archive === 'active' ? ['archived_at IS NULL']
+        : archive === 'archived' ? ['archived_at IS NOT NULL'] : []
+      const parameters: Array<string | number> = []
+      const after = pairCursor(window?.after, 'string', 'string')
+      if (after !== null) {
+        clauses.push('(created_at > ? OR (created_at = ? AND workspace_id > ?))')
+        parameters.push(after[0], after[0], after[1])
+      }
+      const where = clauses.length === 0 ? '' : `WHERE ${clauses.join(' AND ')}`
+      const revision = this.#collectionRevision('workspaces')
+      assertPageRevision(revision, window)
+      const rows = this.database.prepare(`
+        SELECT * FROM workspaces ${where} ORDER BY created_at, workspace_id LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(rows, revision, window, workspaceSummary)
+    })
+    return transaction()
+  }
+
+  workspaceDetail(workspaceId: string): Row {
+    const workspace = this.#requireWorkspace(workspaceId)
+    const counts = this.database.prepare(`
+      SELECT count(*) AS task_count,
+        sum(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS active_task_count,
+        (SELECT count(*) FROM sessions WHERE workspace_id = ?) AS session_count
+      FROM tasks WHERE workspace_id = ?
+    `).get(workspaceId, workspaceId) as Row
+    return {
+      workspace: workspaceSummary(workspace),
+      task_count: numberField(counts, 'task_count'),
+      active_task_count: Number(counts.active_task_count ?? 0),
+      session_count: numberField(counts, 'session_count')
+    }
+  }
+
+  workspaceTasksPage(
+    workspaceId: string,
+    archive: 'active' | 'archived' | 'all' = 'active',
+    window?: StorePageWindow
+  ): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      this.#requireWorkspace(workspaceId)
+      const clauses = ['workspace_id = ?']
+      const parameters: Array<string | number> = [workspaceId]
+      if (archive === 'active') clauses.push('archived_at IS NULL')
+      if (archive === 'archived') clauses.push('archived_at IS NOT NULL')
+      const after = pairCursor(window?.after, 'string', 'string')
+      if (after !== null) {
+        clauses.push('(created_at > ? OR (created_at = ? AND task_id > ?))')
+        parameters.push(after[0], after[0], after[1])
+      }
+      const revision = this.#collectionRevision(`workspace:${workspaceId}:tasks`)
+      assertPageRevision(revision, window)
+      const rows = this.database.prepare(`
+        SELECT * FROM tasks WHERE ${clauses.join(' AND ')}
+        ORDER BY created_at, task_id LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(rows, revision, window, taskSummary)
+    })
+    return transaction()
+  }
+
+  async updateWorkspace(workspaceId: string, expectedRevision: number, name: string): Promise<Row> {
+    return this.#write(() => {
+      const workspace = this.#requireWorkspace(workspaceId)
+      this.#ensureWorkspaceActive(workspace)
+      this.#expectRevision(workspace, expectedRevision)
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE workspaces SET name = ?, updated_at = ?, revision = revision + 1
+        WHERE workspace_id = ?
+      `).run(name, timestamp, workspaceId)
+      return {
+        value: workspaceSummary(this.#requireWorkspace(workspaceId)),
+        changes: [entity('workspace', workspaceId, null, `/api/v1/workspaces/${workspaceId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: ['workspaces']
+      }
+    })
+  }
+
+  async archiveWorkspace(workspaceId: string, expectedRevision: number): Promise<Row> {
+    return this.#write(() => {
+      const workspace = this.#requireWorkspace(workspaceId)
+      this.#expectRevision(workspace, expectedRevision)
+      if (workspace.archived_at !== null) {
+        throw lensError('WORKSPACE_ARCHIVED', 'The Workspace is already archived.', 409)
+      }
+      const activeTask = this.database.prepare(`
+        SELECT 1 FROM tasks WHERE workspace_id = ? AND archived_at IS NULL LIMIT 1
+      `).get(workspaceId)
+      if (activeTask !== undefined) {
+        throw lensError('WORKSPACE_NOT_ARCHIVABLE', 'The Workspace has active Tasks.', 409)
+      }
+      const activeRuntime = this.database.prepare(`
+        SELECT 1
+        FROM agents AS a
+        JOIN agent_sessions AS runtime ON runtime.agent_id = a.agent_id
+        WHERE a.session_id IN (SELECT session_id FROM sessions WHERE workspace_id = ?)
+          AND (
+            EXISTS (SELECT 1 FROM runs WHERE session_id = runtime.session_id AND state IN ('READY','RUNNING','WAITING'))
+            OR EXISTS (SELECT 1 FROM model_attempts WHERE session_id = runtime.session_id AND state IN ('PREPARED','RUNNING'))
+            OR EXISTS (SELECT 1 FROM pending_messages WHERE session_id = runtime.session_id)
+            OR EXISTS (
+              SELECT 1 FROM calls AS c
+              JOIN steps AS st ON st.step_id = c.step_id
+              JOIN runs AS r ON r.run_id = st.run_id
+              WHERE r.session_id = runtime.session_id
+                AND c.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
+            )
+          )
+        LIMIT 1
+      `).get(workspaceId)
+      if (activeRuntime !== undefined) {
+        throw lensError('WORKSPACE_NOT_ARCHIVABLE', 'The Workspace still has active runtime objects.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE workspaces SET archived_at = ?, updated_at = ?, revision = revision + 1
+        WHERE workspace_id = ?
+      `).run(timestamp, timestamp, workspaceId)
+      return {
+        value: workspaceSummary(this.#requireWorkspace(workspaceId)),
+        changes: [entity('workspace', workspaceId, null, `/api/v1/workspaces/${workspaceId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: ['workspaces']
+      }
+    })
+  }
+
+  async restoreWorkspace(workspaceId: string, expectedRevision: number): Promise<Row> {
+    return this.#write(() => {
+      const workspace = this.#requireWorkspace(workspaceId)
+      this.#expectRevision(workspace, expectedRevision)
+      if (workspace.archived_at === null) {
+        throw lensError('REVISION_CONFLICT', 'The Workspace is not archived.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE workspaces SET archived_at = NULL, updated_at = ?, revision = revision + 1
+        WHERE workspace_id = ?
+      `).run(timestamp, workspaceId)
+      return {
+        value: workspaceSummary(this.#requireWorkspace(workspaceId)),
+        changes: [entity('workspace', workspaceId, null, `/api/v1/workspaces/${workspaceId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: ['workspaces']
+      }
+    })
+  }
+
+  async createSession(input: {
+    readonly taskId: string
+    readonly name: string
+    readonly initialPrompt?: string
+    readonly defaults: AgentDefaults
+    readonly definitions: readonly DefinitionSnapshot[]
+  }): Promise<Row> {
+    const agent = await this.createAgent({ ...input, createReadyRun: true })
+    const agentId = stringField(agent, 'agent_id')
+    const sessionId = stringField(agent, 'session_id')
+    const detail = this.agentDetail(agentId)
+    return {
+      session: this.#aggregateSessionSummary(sessionId),
+      agent: detail.agent,
+      assignment: this.#capabilityState(agentId),
+      runtime_session: detail.session,
+      run: detail.active_run
+    }
+  }
+
+  async updateSession(sessionId: string, expectedRevision: number, title: string): Promise<Row> {
+    return this.#write(() => {
+      const session = this.#requireAggregateSession(sessionId)
+      this.#ensureAggregateSessionActive(session)
+      const task = this.#requireTask(stringField(session, 'task_id'))
+      this.#ensureTaskActive(task)
+      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#expectRevision(session, expectedRevision)
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE sessions SET title = ?, updated_at = ?, revision = revision + 1
+        WHERE session_id = ?
+      `).run(title, timestamp, sessionId)
+      return {
+        value: this.#aggregateSessionSummary(sessionId),
+        changes: [entity('session', sessionId, stringField(session, 'task_id'), `/api/v1/sessions/${sessionId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: [`task:${stringField(session, 'task_id')}:sessions`]
+      }
+    })
+  }
+
+  sessionPage(
+    taskId: string,
+    archive: 'active' | 'archived' | 'all' = 'active',
+    window?: StorePageWindow
+  ): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      this.#requireTask(taskId)
+      const clauses = ['task_id = ?']
+      const parameters: Array<string | number> = [taskId]
+      if (archive === 'active') clauses.push('archived_at IS NULL')
+      if (archive === 'archived') clauses.push('archived_at IS NOT NULL')
+      const after = pairCursor(window?.after, 'string', 'string')
+      if (after !== null) {
+        clauses.push('(created_at > ? OR (created_at = ? AND session_id > ?))')
+        parameters.push(after[0], after[0], after[1])
+      }
+      const revision = this.#collectionRevision(`task:${taskId}:sessions`)
+      assertPageRevision(revision, window)
+      const rows = this.database.prepare(`
+        SELECT * FROM sessions WHERE ${clauses.join(' AND ')}
+        ORDER BY created_at, session_id LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(
+        rows,
+        revision,
+        window,
+        (row) => this.#aggregateSessionSummary(stringField(row, 'session_id'))
+      )
+    })
+    return transaction()
+  }
+
+  sessionDetail(sessionId: string): Row {
+    const aggregate = this.#aggregateSessionSummary(sessionId)
+    const rootAgentId = stringField(aggregate, 'root_agent_id')
+    const rootAgent = this.#agentSummary(rootAgentId)
+    const runtime = this.#requireSessionByAgent(rootAgentId)
+    const activeRun = this.#liveRun(stringField(runtime, 'session_id'))
+    return {
+      session: aggregate,
+      root_agent: rootAgent,
+      runtime: sessionSummary(runtime),
+      active_run: activeRun === undefined ? null : runSummary(activeRun),
+      state_revision: String(this.#stateRevision())
+    }
+  }
+
+  sessionAgents(sessionId: string, window?: StorePageWindow): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      this.#requireAggregateSession(sessionId)
+      const parameters: Array<string | number> = [sessionId]
+      const after = pairCursor(window?.after, 'number', 'string')
+      const keyset = after === null ? '' : 'AND (created_seq > ? OR (created_seq = ? AND agent_id > ?))'
+      if (after !== null) parameters.push(after[0], after[0], after[1])
+      const revision = this.#collectionRevision(`session:${sessionId}:agents`)
+      assertPageRevision(revision, window)
+      const rows = this.database.prepare(`
+        SELECT a.agent_id, a.created_seq FROM agents AS a
+        WHERE a.session_id = ? ${keyset}
+        ORDER BY a.created_seq, a.agent_id LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(
+        rows,
+        revision,
+        window,
+        (row) => this.#agentSummary(stringField(row, 'agent_id'))
+      )
+    })
+    return transaction()
+  }
+
+  async archiveSession(sessionId: string, expectedRevision: number): Promise<Row> {
+    return this.#write(() => {
+      const session = this.#requireAggregateSession(sessionId)
+      this.#expectRevision(session, expectedRevision)
+      if (session.archived_at !== null) {
+        throw lensError('SESSION_ARCHIVED', 'The Session is already archived.', 409)
+      }
+      const task = this.#requireTask(stringField(session, 'task_id'))
+      this.#ensureTaskActive(task)
+      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      const activeRuntime = this.database.prepare(`
+        SELECT 1
+        FROM agents AS a
+        JOIN agent_sessions AS runtime ON runtime.agent_id = a.agent_id
+        WHERE a.session_id = ?
+          AND (
+            EXISTS (SELECT 1 FROM runs WHERE session_id = runtime.session_id AND state IN ('READY','RUNNING','WAITING'))
+            OR EXISTS (SELECT 1 FROM model_attempts WHERE session_id = runtime.session_id AND state IN ('PREPARED','RUNNING'))
+            OR EXISTS (SELECT 1 FROM pending_messages WHERE session_id = runtime.session_id)
+            OR EXISTS (
+              SELECT 1 FROM calls AS c
+              JOIN steps AS st ON st.step_id = c.step_id
+              JOIN runs AS r ON r.run_id = st.run_id
+              WHERE r.session_id = runtime.session_id AND c.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
+            )
+          )
+        LIMIT 1
+      `).get(sessionId)
+      if (activeRuntime !== undefined) {
+        throw lensError('SESSION_NOT_ARCHIVABLE', 'The Session still has active runtime objects.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE sessions SET archived_at = ?, updated_at = ?, revision = revision + 1
+        WHERE session_id = ?
+      `).run(timestamp, timestamp, sessionId)
+      return {
+        value: this.#aggregateSessionSummary(sessionId),
+        changes: [entity('session', sessionId, stringField(session, 'task_id'), `/api/v1/sessions/${sessionId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: [`task:${stringField(session, 'task_id')}:sessions`, `session:${sessionId}:agents`]
+      }
+    })
+  }
+
+  async restoreSession(sessionId: string, expectedRevision: number): Promise<Row> {
+    return this.#write(() => {
+      const session = this.#requireAggregateSession(sessionId)
+      this.#expectRevision(session, expectedRevision)
+      if (session.archived_at === null) {
+        throw lensError('REVISION_CONFLICT', 'The Session is not archived.', 409)
+      }
+      const task = this.#requireTask(stringField(session, 'task_id'))
+      this.#ensureTaskActive(task)
+      const workspace = this.#requireWorkspace(stringField(task, 'workspace_id'))
+      this.#ensureWorkspaceActive(workspace)
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE sessions SET archived_at = NULL, updated_at = ?, revision = revision + 1
+        WHERE session_id = ?
+      `).run(timestamp, sessionId)
+      return {
+        value: this.#aggregateSessionSummary(sessionId),
+        changes: [entity('session', sessionId, stringField(session, 'task_id'), `/api/v1/sessions/${sessionId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: [`task:${stringField(session, 'task_id')}:sessions`, `session:${sessionId}:agents`]
+      }
+    })
+  }
+
+  sessionSnapshot(sessionId: string, maxEntities: number): Row {
+    const transaction = this.database.transaction(() => {
+      const session = this.#aggregateSessionSummary(sessionId)
+      const agents = this.database.prepare(`
+        SELECT a.agent_id FROM agents AS a WHERE a.session_id = ? ORDER BY a.created_seq, a.agent_id
+      `).pluck().all(sessionId) as string[]
+      const runtimeSessions = this.database.prepare(`
+        SELECT runtime.*
+        FROM agent_sessions AS runtime
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        WHERE a.session_id = ? ORDER BY a.created_at, runtime.session_id
+      `).all(sessionId) as Row[]
+      const pending = this.database.prepare(`
+        SELECT pending.*
+        FROM pending_messages AS pending
+        JOIN agent_sessions AS runtime ON runtime.session_id = pending.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        WHERE a.session_id = ? ORDER BY pending.session_id, pending.pending_seq
+      `).all(sessionId) as Row[]
+      const runs = this.database.prepare(`
+        SELECT runs.*
+        FROM runs
+        JOIN agent_sessions AS runtime ON runtime.session_id = runs.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        WHERE a.session_id = ? ORDER BY runs.created_at, runs.run_id
+      `).all(sessionId) as Row[]
+      const steps = this.database.prepare(`
+        SELECT steps.*
+        FROM steps JOIN runs ON runs.run_id = steps.run_id
+        JOIN agent_sessions AS runtime ON runtime.session_id = runs.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        WHERE a.session_id = ? ORDER BY steps.created_at, steps.step_id
+      `).all(sessionId) as Row[]
+      const attempts = this.database.prepare(`
+        SELECT attempts.*
+        FROM model_attempts AS attempts
+        JOIN agent_sessions AS runtime ON runtime.session_id = attempts.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        WHERE a.session_id = ? ORDER BY attempts.created_at, attempts.attempt_id
+      `).all(sessionId) as Row[]
+      const partitions = this.database.prepare(`
+        SELECT partitions.*
+        FROM call_partitions AS partitions JOIN steps ON steps.step_id = partitions.step_id
+        JOIN runs ON runs.run_id = steps.run_id
+        JOIN agent_sessions AS runtime ON runtime.session_id = runs.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        WHERE a.session_id = ? ORDER BY partitions.created_at, partitions.partition_id
+      `).all(sessionId) as Row[]
+      const calls = this.database.prepare(`
+        SELECT calls.*
+        FROM calls
+        JOIN steps ON steps.step_id = calls.step_id
+        JOIN runs ON runs.run_id = steps.run_id
+        JOIN agent_sessions AS runtime ON runtime.session_id = runs.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        WHERE a.session_id = ? ORDER BY calls.created_at, calls.call_id
+      `).all(sessionId) as Row[]
+      const messages = this.database.prepare(`
+        SELECT messages.* FROM messages
+        JOIN agents AS a ON a.agent_id = messages.agent_id
+        WHERE a.session_id = ? ORDER BY messages.created_at, messages.message_id
+      `).all(sessionId) as Row[]
+      const contextItems = this.database.prepare(`
+        SELECT context_items.*
+        FROM context_items
+        JOIN agent_sessions AS runtime ON runtime.session_id = context_items.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        WHERE a.session_id = ? ORDER BY context_items.session_id, context_items.ordinal
+      `).all(sessionId) as Row[]
+      const attention = calls
+        .filter((call) => stringField(call, 'lifecycle_state') === 'WAITING'
+          && nullableField(call, 'wait_reason') === 'user_input')
+        .map((call) => ({ code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: stringField(call, 'call_id') }))
+      const count = agents.length + runtimeSessions.length + pending.length + runs.length + steps.length
+        + attempts.length + partitions.length + calls.length + messages.length + contextItems.length
+      if (count > maxEntities) {
+        throw lensError('SNAPSHOT_TOO_LARGE', 'The Session Snapshot is too large.', 413, {
+          details: { entity_count: count, max_entities: maxEntities, session_id: sessionId }
+        })
+      }
+      return {
+        state_revision: String(this.#stateRevision()),
+        session,
+        agents: agents.map((agentId) => this.#agentSummary(agentId)),
+        agent_sessions: runtimeSessions.map(sessionSummary),
+        pending_messages: pending.map(pendingSummary),
+        runs: runs.map(runSummary),
+        steps: steps.map(stepSummary),
+        model_attempts: attempts.map(attemptSummary),
+        partitions: partitions.map(partitionSummary),
+        calls: calls.map(callSummary),
+        messages: messages.map(messageDocument),
+        context_items: contextItems.map((item) => this.#contextItemDetail(item)),
+        attention
+      }
+    })
+    return transaction()
+  }
+
+  async createTask(title: string, workspaceId = 'workspace:default'): Promise<Row> {
+    const taskId = createId('task')
+    const timestamp = now()
+    return this.#write(() => {
+      const workspace = this.#requireWorkspace(workspaceId)
+      this.#ensureWorkspaceActive(workspace)
+      this.database.prepare(`
+        INSERT INTO tasks(task_id, workspace_id, title, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(taskId, workspaceId, title, timestamp, timestamp)
       return {
         value: this.#taskSummary(taskId),
         changes: [entity('task', taskId, null, `/api/v1/tasks/${taskId}`, 0, 'created')],
-        collectionKeys: ['tasks']
+        collectionKeys: ['tasks', `workspace:${workspaceId}:tasks`]
       }
     })
   }
@@ -611,6 +1061,7 @@ export class LensStore {
     readonly parentAgentId?: string | null
     readonly name: string
     readonly initialPrompt?: string
+    readonly createReadyRun?: boolean
     readonly defaults: AgentDefaults
     readonly definitions: readonly DefinitionSnapshot[]
   }): Promise<Row> {
@@ -618,17 +1069,26 @@ export class LensStore {
       throw lensError('CONFIG_INVALID', 'The Agent model reference is invalid.', 422)
     }
     const agentId = createId('agent')
-    const sessionId = createId('session')
+    const runtimeSessionId = createId('session')
     const timestamp = now()
     return this.#write(() => {
       const task = this.#requireTask(input.taskId)
       this.#ensureTaskActive(task)
+      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
       const parentAgentId = input.parentAgentId ?? null
+      let aggregateSessionId: string | null = null
       if (parentAgentId !== null) {
         const parent = this.#requireAgent(parentAgentId)
         if (stringField(parent, 'task_id') !== input.taskId) {
           throw lensError('AGENT_PARENT_INVALID', 'Parent and child must belong to one Task.', 422)
         }
+        aggregateSessionId = nullableField(parent, 'session_id')
+        if (aggregateSessionId === null) {
+          throw lensError('STORE_CONSTRAINT_FAILED', 'The Parent Agent has no aggregate Session.', 503)
+        }
+        this.#ensureAggregateSessionActive(this.#requireAggregateSession(aggregateSessionId))
+      } else {
+        aggregateSessionId = createId('session')
       }
       this.database.prepare(`
         UPDATE tasks SET agent_seq_high_water = agent_seq_high_water + 1, updated_at = ?, revision = revision + 1
@@ -637,14 +1097,30 @@ export class LensStore {
       const createdSeq = this.database.prepare(
         'SELECT agent_seq_high_water FROM tasks WHERE task_id = ?'
       ).pluck().get(input.taskId) as number
+      if (parentAgentId === null) {
+        this.database.prepare(`
+          INSERT INTO sessions(
+            session_id, workspace_id, task_id, root_agent_id, title, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          aggregateSessionId,
+          stringField(task, 'workspace_id'),
+          input.taskId,
+          agentId,
+          input.name,
+          timestamp,
+          timestamp
+        )
+      }
       this.database.prepare(`
         INSERT INTO agents(
-          agent_id, task_id, parent_agent_id, name, model, model_reasoning_effort,
+          agent_id, task_id, session_id, parent_agent_id, name, model, model_reasoning_effort,
           policy_preset, created_seq, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         agentId,
         input.taskId,
+        aggregateSessionId,
         parentAgentId,
         input.name,
         input.defaults.model,
@@ -657,12 +1133,19 @@ export class LensStore {
       this.database.prepare(`
         INSERT INTO agent_sessions(session_id, agent_id, created_at, updated_at)
         VALUES (?, ?, ?, ?)
-      `).run(sessionId, agentId, timestamp, timestamp)
+      `).run(runtimeSessionId, agentId, timestamp, timestamp)
+      const readyRunId = input.createReadyRun === true ? createId('run') : null
+      if (readyRunId !== null) {
+        this.database.prepare(`
+          INSERT INTO runs(run_id, session_id, initial_step_pending, status, state, created_at)
+          VALUES (?, ?, 1, 'READY', 'READY', ?)
+        `).run(readyRunId, runtimeSessionId, timestamp)
+      }
       this.#replaceAssignments(agentId, input.definitions, timestamp, 'creation')
       if (input.initialPrompt !== undefined && input.initialPrompt.length > 0) {
         this.#appendMessageContext({
           agentId,
-          sessionId,
+          sessionId: runtimeSessionId,
           role: 'system',
           origin: 'system',
           bodyText: input.initialPrompt,
@@ -672,12 +1155,25 @@ export class LensStore {
       const changes: ChangedEntityRef[] = [
         entity('task', input.taskId, null, `/api/v1/tasks/${input.taskId}`, numberField(task, 'revision') + 1, 'updated'),
         entity('agent', agentId, input.taskId, `/api/v1/agents/${agentId}`, 0, 'created'),
-        entity('session', sessionId, agentId, `/api/v1/agents/${agentId}`, null, 'created')
+        entity('session', runtimeSessionId, agentId, `/api/v1/agents/${agentId}`, null, 'created'),
+        ...(readyRunId === null ? [] : [
+          entity('run', readyRunId, runtimeSessionId, `/api/v1/agents/${agentId}/runs`, 0, 'created')
+        ]),
+        ...(parentAgentId === null
+          ? [entity('session', aggregateSessionId, input.taskId, `/api/v1/sessions/${aggregateSessionId}`, 0, 'created')]
+          : [])
       ]
       return {
         value: this.#agentSummary(agentId),
         changes,
-        collectionKeys: ['tasks', `task:${input.taskId}:agents`]
+        collectionKeys: [
+          'tasks',
+          `workspace:${stringField(task, 'workspace_id')}:tasks`,
+          `task:${input.taskId}:agents`,
+          ...(readyRunId === null ? [] : [`agent:${agentId}:runs`]),
+          `task:${input.taskId}:sessions`,
+          `session:${aggregateSessionId}:agents`
+        ]
       }
     })
   }
@@ -709,6 +1205,7 @@ export class LensStore {
       }
       const agent = this.#requireAgent(input.agentId)
       this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
+      this.#ensureAggregateSessionActive(this.#requireAggregateSession(stringField(agent, 'session_id')))
       const session = this.#requireSessionByAgent(input.agentId)
       const sessionId = stringField(session, 'session_id')
       const timestamp = now()
@@ -776,8 +1273,10 @@ export class LensStore {
   }): Promise<Row> {
     return this.#write(() => {
       const source = this.#requireAgent(input.agentId)
+      this.#ensureAgentAggregateSessionActive(source)
       const taskId = stringField(source, 'task_id')
       this.#ensureTaskActive(this.#requireTask(taskId))
+      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(this.#requireTask(taskId), 'workspace_id')))
       const sourceSession = this.#requireSessionByAgent(input.agentId)
       if (numberField(sourceSession, 'context_revision') !== input.expectedContextRevision) {
         throw lensError('FORK_SOURCE_CHANGED', 'The source Context changed.', 409)
@@ -850,8 +1349,11 @@ export class LensStore {
       }
       const parent = this.#requireAgent(input.parentAgentId)
       const taskId = stringField(parent, 'task_id')
-      this.#ensureTaskActive(this.#requireTask(taskId))
+      const task = this.#requireTask(taskId)
+      this.#ensureTaskActive(task)
+      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
       const parentSession = this.#requireSessionByAgent(input.parentAgentId)
+      this.#ensureAggregateSessionActive(this.#requireAggregateSession(stringField(parent, 'session_id')))
       const timestamp = now()
       const created = this.#insertDerivedAgent({
         taskId,
@@ -1016,10 +1518,12 @@ export class LensStore {
       const source = this.#requireAgent(sourceAgentId)
       const target = this.#requireAgent(targetAgentId)
       if (stringField(source, 'task_id') !== stringField(target, 'task_id')
+        || stringField(source, 'session_id') !== stringField(target, 'session_id')
         || nullableField(target, 'parent_agent_id') === null) {
         throw lensError('SUBAGENT_TARGET_INVALID', 'The target must be a Subagent in the same Task.', 422)
       }
       this.#ensureTaskActive(this.#requireTask(stringField(source, 'task_id')))
+      this.#ensureAggregateSessionActive(this.#requireAggregateSession(stringField(source, 'session_id')))
       const created = this.#enqueueAgentMessage(sourceAgentId, targetAgentId, message, now())
       const value = {
         message: messageDocument(this.database.prepare(
@@ -1064,17 +1568,20 @@ export class LensStore {
       const source = this.#requireAgent(sourceAgentId)
       const taskId = stringField(source, 'task_id')
       this.#ensureTaskActive(this.#requireTask(taskId))
+      this.#ensureAggregateSessionActive(this.#requireAggregateSession(stringField(source, 'session_id')))
       const parentId = nullableField(source, 'parent_agent_id')
       const targetIds = parentId === null
         ? this.database.prepare(`
-            SELECT agent_id FROM agents WHERE task_id = ? AND parent_agent_id = ? ORDER BY created_seq
-          `).pluck().all(taskId, sourceAgentId) as string[]
+            SELECT agent_id FROM agents
+            WHERE task_id = ? AND session_id = ? AND parent_agent_id = ? ORDER BY created_seq
+          `).pluck().all(taskId, stringField(source, 'session_id'), sourceAgentId) as string[]
         : [
             parentId,
             ...(this.database.prepare(`
-              SELECT agent_id FROM agents WHERE task_id = ? AND parent_agent_id = ? AND agent_id <> ?
+              SELECT agent_id FROM agents
+              WHERE task_id = ? AND session_id = ? AND parent_agent_id = ? AND agent_id <> ?
               ORDER BY created_seq
-            `).pluck().all(taskId, parentId, sourceAgentId) as string[])
+            `).pluck().all(taskId, stringField(source, 'session_id'), parentId, sourceAgentId) as string[])
           ]
       const timestamp = now()
       const created = targetIds.map((targetId) => this.#enqueueAgentMessage(sourceAgentId, targetId, message, timestamp))
@@ -1105,6 +1612,7 @@ export class LensStore {
   ): Promise<Row> {
     return this.#write(() => {
       const agent = this.#requireAgent(agentId)
+      this.#ensureAgentAggregateSessionActive(agent)
       this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
       const timestamp = now()
       this.database.prepare(`
@@ -1188,6 +1696,7 @@ export class LensStore {
       const sessionId = stringField(run, 'session_id')
       const session = this.#requireSession(sessionId)
       const agent = this.#requireAgent(stringField(session, 'agent_id'))
+      this.#ensureAgentAggregateSessionActive(agent)
       const pending = this.database.prepare(`
         SELECT * FROM pending_messages WHERE session_id = ? ORDER BY pending_seq
       `).all(sessionId) as Row[]
@@ -1258,7 +1767,10 @@ export class LensStore {
       JOIN agent_sessions s ON s.agent_id = a.agent_id
       JOIN runs r ON r.session_id = s.session_id
       JOIN tasks t ON t.task_id = a.task_id
-      WHERE r.state = 'READY' AND t.archived_at IS NULL ORDER BY a.agent_id
+      JOIN sessions aggregate_session ON aggregate_session.session_id = a.session_id
+      WHERE r.state = 'READY' AND t.archived_at IS NULL
+        AND aggregate_session.archived_at IS NULL
+      ORDER BY a.agent_id
     `).pluck().all() as string[]
   }
 
@@ -1268,6 +1780,7 @@ export class LensStore {
   }
 
   async #withContextLock<T>(sessionId: string, work: () => Promise<T> | T): Promise<T> {
+    this.#ensureRuntimeSessionActive(sessionId)
     const lock = this.#contextLocks.get(sessionId) ?? new Mutex()
     this.#contextLocks.set(sessionId, lock)
     return lock.runExclusive(work)
@@ -1308,6 +1821,7 @@ export class LensStore {
       const run = this.#requireRun(stringField(step, 'run_id'))
       const session = this.#requireSession(stringField(run, 'session_id'))
       const agentId = stringField(session, 'agent_id')
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const timestamp = now()
       this.database.prepare(`
         UPDATE steps SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1 WHERE step_id = ?
@@ -1651,6 +2165,7 @@ export class LensStore {
       const run = this.#requireRun(stringField(step, 'run_id'))
       const session = this.#requireSession(stringField(run, 'session_id'))
       const agentId = stringField(session, 'agent_id')
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const copiesSourceView = input.reason === 'provider_retry' || input.reason === 'fallback'
       const copiesFrozenRequest = input.reason === 'provider_retry'
       let sourceAttempt: Row | undefined
@@ -1816,14 +2331,15 @@ export class LensStore {
         || this.database.prepare('SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1').get(attemptId) !== undefined) {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt cannot be retried.', 409)
       }
+      const stepId = stringField(attempt, 'step_id')
+      const session = this.#requireSession(stringField(attempt, 'session_id'))
+      const agentId = stringField(session, 'agent_id')
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const timestamp = now()
       this.database.prepare(`
         UPDATE model_attempts SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1
         WHERE attempt_id = ?
       `).run(timestamp, errorCode, attemptId)
-      const stepId = stringField(attempt, 'step_id')
-      const session = this.#requireSession(stringField(attempt, 'session_id'))
-      const agentId = stringField(session, 'agent_id')
       return {
         value: attemptSummary(this.#requireAttempt(attemptId)),
         changes: [entity(
@@ -1838,6 +2354,7 @@ export class LensStore {
   async startModelAttempt(attemptId: string, expectedRevision: number): Promise<Row> {
     return this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
+      this.#ensureRuntimeSessionActive(stringField(attempt, 'session_id'))
       this.#expectRevision(attempt, expectedRevision)
       if (stringField(attempt, 'state') !== 'PREPARED') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not prepared.', 409)
@@ -1855,6 +2372,7 @@ export class LensStore {
   async markAttemptContentStarted(attemptId: string): Promise<void> {
     await this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
+      this.#ensureRuntimeSessionActive(stringField(attempt, 'session_id'))
       if (stringField(attempt, 'state') !== 'RUNNING') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not streaming.', 409)
       }
@@ -1887,6 +2405,7 @@ export class LensStore {
   }): Promise<Row> {
     return this.#write(() => {
       const attempt = this.#requireAttempt(input.attemptId)
+      this.#ensureRuntimeSessionActive(stringField(attempt, 'session_id'))
       if (stringField(attempt, 'state') !== 'RUNNING' || stringField(attempt, 'attempt_kind') !== 'agent') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not active.', 409)
       }
@@ -2011,6 +2530,7 @@ export class LensStore {
   }): Promise<void> {
     await this.#write(() => {
       const attempt = this.#requireAttempt(input.attemptId)
+      this.#ensureRuntimeSessionActive(stringField(attempt, 'session_id'))
       if (stringField(attempt, 'state') !== 'RUNNING'
         || stringField(attempt, 'attempt_kind') !== 'agent') {
         throw lensError('MODEL_ATTEMPT_CONFLICT', 'The ModelAttempt is not active.', 409)
@@ -2127,6 +2647,7 @@ export class LensStore {
       const run = this.#requireRun(stringField(step, 'run_id'))
       const session = this.#requireSession(stringField(run, 'session_id'))
       const agentId = stringField(session, 'agent_id')
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const timestamp = now()
       this.database.prepare(`
         UPDATE call_partitions SET is_closed = 1 WHERE attempt_id = ? AND is_closed = 0
@@ -2230,6 +2751,7 @@ export class LensStore {
   async completeAutoReviewPolicy(callId: string, expectedRevision: number, passed: boolean): Promise<Row> {
     return this.#write(() => {
       const call = this.#requireCall(callId)
+      this.#ensureCallAggregateSessionActive(call)
       if (stringField(call, 'lifecycle_state') !== 'WAITING'
         || nullableField(call, 'wait_reason') !== 'policy_review'
         || numberField(call, 'revision') !== expectedRevision
@@ -2271,6 +2793,7 @@ export class LensStore {
       const run = this.#requireRun(stringField(step, 'run_id'))
       const session = this.#requireSession(stringField(run, 'session_id'))
       const agentId = stringField(session, 'agent_id')
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const sessionId = stringField(session, 'session_id')
       const timestamp = now()
       this.database.prepare(`
@@ -2347,6 +2870,7 @@ export class LensStore {
       const run = this.#requireRun(stringField(step, 'run_id'))
       const session = this.#requireSession(stringField(run, 'session_id'))
       const agentId = stringField(session, 'agent_id')
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       if (stringField(step, 'state') !== 'WAITING' || numberField(step, 'stream_closed') !== 1) {
         return { value: { yielded: false, agentId }, changes: [] }
       }
@@ -2478,6 +3002,7 @@ export class LensStore {
     return this.#write(() => {
       const task = this.#requireTask(taskId)
       this.#expectRevision(task, expectedRevision)
+      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
       const nonterminal = this.database.prepare(`
         SELECT 1 FROM agents a JOIN agent_sessions s ON s.agent_id = a.agent_id
         WHERE a.task_id = ? AND (
@@ -2519,6 +3044,7 @@ export class LensStore {
     return this.#write(() => {
       const task = this.#requireTask(taskId)
       this.#expectRevision(task, expectedRevision)
+      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
       if (task.archived_at === null) throw lensError('REVISION_CONFLICT', 'The Task is not archived.', 409)
       const timestamp = now()
       this.database.prepare(`
@@ -2569,6 +3095,7 @@ export class LensStore {
   async retryRun(agentId: string, failedRunId: string, expectedFailedRevision: number): Promise<Row> {
     return this.#write(() => {
       const session = this.#requireSessionByAgent(agentId)
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const sessionId = stringField(session, 'session_id')
       const failed = this.#requireRun(failedRunId)
       this.#expectRevision(failed, expectedFailedRevision)
@@ -2699,6 +3226,9 @@ export class LensStore {
       // on `DELETE FROM tasks` cascades.
       const agentIds = this.database.prepare(
         'SELECT agent_id FROM agents WHERE task_id = ?'
+      ).pluck().all(taskId) as string[]
+      const aggregateSessionIds = this.database.prepare(
+        'SELECT session_id FROM sessions WHERE task_id = ?'
       ).pluck().all(taskId) as string[]
       const runIds = this.database.prepare(`
         SELECT r.run_id FROM runs r
@@ -2904,6 +3434,10 @@ export class LensStore {
         ownerCollectionKeys.add(`step:${stepId}:partitions`)
         ownerCollectionKeys.add(`step:${stepId}:calls`)
       }
+      const deletedSessionCollectionKeys = [
+        `task:${taskId}:sessions`,
+        ...aggregateSessionIds.map((sessionId) => `session:${sessionId}:agents`)
+      ]
       const deleteCollectionRevision = this.database.prepare(
         'DELETE FROM collection_revisions WHERE collection_key = ?'
       )
@@ -2912,8 +3446,11 @@ export class LensStore {
       this.database.prepare('DELETE FROM tasks WHERE task_id = ?').run(taskId)
       return {
         value: { ok: true, artifact_paths: deletedArtifactPaths },
-        changes: [entity('task', taskId, null, `/api/v1/tasks/${taskId}`, expectedRevision, 'deleted')],
-        collectionKeys: ['tasks', 'calls']
+        changes: [entity(
+          'task', taskId, null, `/api/v1/tasks/${taskId}`, expectedRevision, 'deleted',
+          { workspace_id: stringField(task, 'workspace_id'), task_id: taskId }
+        )],
+        collectionKeys: ['tasks', 'calls', ...deletedSessionCollectionKeys]
       }
     })
   }
@@ -2924,6 +3461,7 @@ export class LensStore {
       this.#expectRevision(run, expectedRevision)
       const session = this.#requireSession(stringField(run, 'session_id'))
       if (stringField(session, 'agent_id') !== agentId) throw lensError('RUN_NOT_FOUND', 'Run not found.', 404)
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       if (!['READY', 'RUNNING', 'WAITING'].includes(stringField(run, 'state'))) {
         throw lensError('RUN_TERMINAL', 'The Run is already terminal.', 409)
       }
@@ -3108,6 +3646,7 @@ export class LensStore {
   async startCall(callId: string, expectedRevision: number): Promise<Row> {
     return this.#write(() => {
       const call = this.#requireCall(callId)
+      this.#ensureCallAggregateSessionActive(call)
       this.#expectRevision(call, expectedRevision)
       if (stringField(call, 'lifecycle_state') !== 'QUEUED') {
         throw lensError('CALL_STATE_CONFLICT', 'The Call is not queued.', 409)
@@ -3169,6 +3708,7 @@ export class LensStore {
   }): Promise<Row> {
     return this.#write<Row>(() => {
       const call = this.#requireCall(input.callId)
+      this.#ensureCallAggregateSessionActive(call)
       this.#expectRevision(call, input.expectedRevision)
       if (stringField(call, 'lifecycle_state') !== 'RUNNING') {
         throw lensError('CALL_STATE_CONFLICT', 'The Call is not executing.', 409)
@@ -3213,6 +3753,7 @@ export class LensStore {
   }): Promise<Row> {
     return this.#write(() => {
       const call = this.#requireCall(input.callId)
+      this.#ensureCallAggregateSessionActive(call)
       this.#expectRevision(call, input.expectedRevision)
       if (stringField(call, 'lifecycle_state') !== 'RUNNING') {
         throw lensError('CALL_STATE_CONFLICT', 'The Call is not executing.', 409)
@@ -3288,6 +3829,7 @@ export class LensStore {
   ): Promise<Row> {
     return this.#write<Row>(() => {
       const call = this.#requireCall(callId)
+      this.#ensureCallAggregateSessionActive(call)
       this.#expectRevision(call, expectedRevision)
       const state = stringField(call, 'lifecycle_state')
       const waitReason = nullableField(call, 'wait_reason')
@@ -3360,6 +3902,7 @@ export class LensStore {
       : null
     return this.#write<Row>(() => {
       const call = this.#requireCall(callId)
+      this.#ensureCallAggregateSessionActive(call)
       this.#expectRevision(call, expectedRevision)
       if (stringField(call, 'lifecycle_state') !== 'WAITING'
         || nullableField(call, 'wait_reason') !== 'user_input') {
@@ -3558,6 +4101,7 @@ export class LensStore {
     return this.withContextPreparationLock(agentId, () => this.#write(() => {
       this.resultDocument(resultId)
       const agent = this.#requireAgent(agentId)
+      this.#ensureAgentAggregateSessionActive(agent)
       this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
       const session = this.#requireSessionByAgent(agentId)
       if (numberField(session, 'context_revision') !== expectedContextRevision) {
@@ -4093,6 +4637,7 @@ export class LensStore {
     options?: ContextBuildSourceOptions
   ): Row {
     const session = this.#requireSessionByAgent(agentId)
+    this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
     if (numberField(session, 'context_revision') !== expectedContextRevision) {
       throw lensError('REVISION_CONFLICT', 'The Context revision changed.', 409)
     }
@@ -4225,6 +4770,7 @@ export class LensStore {
     options?: ContextBuildSourceOptions
   ): Row {
     const session = this.#requireSessionByAgent(parentAgentId)
+    this.#ensureAgentAggregateSessionActive(this.#requireAgent(parentAgentId))
     return this.#buildCompactionSource(
       parentAgentId, session, undefined, preservedSegmentBytes, options
     )
@@ -4237,6 +4783,7 @@ export class LensStore {
     options?: ContextBuildSourceOptions
   ): Row {
     const session = this.#requireSessionByAgent(agentId)
+    this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
     const sessionId = stringField(session, 'session_id')
     const run = this.#requireRun(runId)
     if (stringField(run, 'session_id') !== sessionId || stringField(run, 'state') !== 'READY') {
@@ -4288,6 +4835,7 @@ export class LensStore {
     options?: ContextBuildSourceOptions
   ): Row {
     const session = this.#requireSessionByAgent(agentId)
+    this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
     const run = this.#requireRun(runId)
     const step = this.#requireStep(stepId)
     if (stringField(run, 'session_id') !== stringField(session, 'session_id')
@@ -4324,6 +4872,7 @@ export class LensStore {
   }): Promise<Row> {
     return this.#write(() => {
       const session = this.#requireSessionByAgent(input.agentId)
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(input.agentId))
       const sessionId = stringField(session, 'session_id')
       if (this.database.prepare(
         'SELECT 1 FROM model_attempts WHERE attempt_kind = \'compaction\' AND operation_id = ? LIMIT 1'
@@ -4430,6 +4979,7 @@ export class LensStore {
   }): Promise<Row> {
     return this.#write(() => {
       const source = this.#requireAttempt(input.sourceAttemptId)
+      this.#ensureRuntimeSessionActive(stringField(source, 'session_id'))
       const attemptKind = stringField(source, 'attempt_kind')
       const operationId = nullableField(source, 'operation_id')
       if (attemptKind !== 'compaction'
@@ -4591,6 +5141,7 @@ export class LensStore {
   ): Promise<Row> {
     return this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
+      this.#ensureRuntimeSessionActive(stringField(attempt, 'session_id'))
       if (stringField(attempt, 'attempt_kind') !== 'compaction'
         || stringField(attempt, 'state') !== 'RUNNING'
         || summaryText.trim().length === 0
@@ -4619,6 +5170,7 @@ export class LensStore {
   async failCompactionAttempt(attemptId: string, errorCode: string): Promise<void> {
     await this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
+      this.#ensureRuntimeSessionActive(stringField(attempt, 'session_id'))
       if (!['PREPARED', 'RUNNING'].includes(stringField(attempt, 'state'))) {
         return { value: undefined, changes: [] }
       }
@@ -4640,6 +5192,7 @@ export class LensStore {
   ): Promise<Row> {
     return this.#write(() => {
       const attempt = this.#requireAttempt(attemptId)
+      this.#ensureRuntimeSessionActive(stringField(attempt, 'session_id'))
       const attemptKind = stringField(attempt, 'attempt_kind')
       const operationId = nullableField(attempt, 'operation_id')
       const priorFailure = parseOptionalJsonRecord(nullableField(attempt, 'output_json'))
@@ -4731,6 +5284,7 @@ export class LensStore {
   async failAutomaticCompaction(runId: string, attemptId?: string): Promise<void> {
     await this.#write(() => {
       const run = this.#requireRun(runId)
+      this.#ensureRuntimeSessionActive(stringField(run, 'session_id'))
       if (stringField(run, 'state') !== 'READY') return { value: undefined, changes: [] }
       const timestamp = now()
       const changes: ChangedEntityRef[] = []
@@ -4778,6 +5332,7 @@ export class LensStore {
     return this.#write(() => {
       const attempt = this.#requireAttempt(input.attemptId)
       const session = this.#requireSessionByAgent(input.agentId)
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(input.agentId))
       const sessionId = stringField(session, 'session_id')
       const purpose = input.purpose ?? 'manual'
       if (stringField(attempt, 'attempt_kind') !== 'compaction'
@@ -5076,6 +5631,7 @@ export class LensStore {
   ): Promise<{ readonly cached: number; readonly rejected: readonly string[] }> {
     return this.#writeMutex.runExclusive(() => {
       const session = this.#requireSessionByAgent(agentId)
+      this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const sessionId = stringField(session, 'session_id')
       const timestamp = now()
       const transaction = this.database.transaction(() => {
@@ -5260,6 +5816,10 @@ export class LensStore {
     }
   }
 
+  agentCapabilityState(agentId: string): Row {
+    return this.#capabilityState(agentId)
+  }
+
   runCallsPage(runId: string, window?: StorePageWindow): StoreWindowedPage<Row> {
     const transaction = this.database.transaction(() => {
       this.#requireRun(runId)
@@ -5295,6 +5855,7 @@ export class LensStore {
   ): Promise<Row> {
     return this.#write(() => {
       const agent = this.#requireAgent(agentId)
+      this.#ensureAgentAggregateSessionActive(agent)
       this.#expectRevision(agent, expectedRevision)
       const session = this.#requireSessionByAgent(agentId)
       if (this.#liveRun(stringField(session, 'session_id')) !== undefined) {
@@ -5333,6 +5894,7 @@ export class LensStore {
   ): Promise<Row> {
     return this.#write(() => {
       const agent = this.#requireAgent(agentId)
+      this.#ensureAgentAggregateSessionActive(agent)
       this.#expectRevision(agent, expectedRevision)
       this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
       const timestamp = now()
@@ -5381,6 +5943,7 @@ export class LensStore {
   }> {
     return this.#write(() => {
       const agent = this.#requireAgent(agentId)
+      this.#ensureAgentAggregateSessionActive(agent)
       if (capabilityIds.some((id) => !allowedCapabilityIds.includes(id))) {
         throw lensError('CALL_ARGUMENTS_INVALID', 'A requested Capability was not returned by this search.', 422)
       }
@@ -6172,6 +6735,7 @@ export class LensStore {
       if (attempt === undefined || attempt.output_json !== null) {
         return { value: undefined, changes: [] }
       }
+      this.#ensureRuntimeSessionActive(stringField(attempt, 'session_id'))
       const revision = numberField(attempt, 'revision') + 1
       this.database.prepare(`
         UPDATE model_attempts SET output_json = ?, revision = revision + 1 WHERE attempt_id = ?
@@ -6206,6 +6770,13 @@ export class LensStore {
     }
     const agentId = createId('agent')
     const sessionId = createId('session')
+    const source = this.#requireAgent(input.sourceAgentId)
+    const aggregateSessionId = input.parentAgentId === null
+      ? createId('session')
+      : nullableField(source, 'session_id')
+    if (aggregateSessionId === null) {
+      throw lensError('STORE_CONSTRAINT_FAILED', 'The source Agent has no aggregate Session.', 503)
+    }
     this.database.prepare(`
       UPDATE tasks SET agent_seq_high_water = agent_seq_high_water + 1,
         updated_at = ?, revision = revision + 1 WHERE task_id = ?
@@ -6213,14 +6784,31 @@ export class LensStore {
     const createdSeq = this.database.prepare(
       'SELECT agent_seq_high_water FROM tasks WHERE task_id = ?'
     ).pluck().get(input.taskId) as number
+    if (input.parentAgentId === null) {
+      const task = this.#requireTask(input.taskId)
+      this.database.prepare(`
+        INSERT INTO sessions(
+          session_id, workspace_id, task_id, root_agent_id, title, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        aggregateSessionId,
+        stringField(task, 'workspace_id'),
+        input.taskId,
+        agentId,
+        input.name,
+        input.timestamp,
+        input.timestamp
+      )
+    }
     this.database.prepare(`
       INSERT INTO agents(
-        agent_id, task_id, parent_agent_id, name, model, model_reasoning_effort,
+        agent_id, task_id, session_id, parent_agent_id, name, model, model_reasoning_effort,
         policy_preset, created_seq, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       agentId,
       input.taskId,
+      aggregateSessionId,
       input.parentAgentId,
       input.name,
       input.model,
@@ -6899,6 +7487,81 @@ export class LensStore {
     return row
   }
 
+  #requireWorkspace(workspaceId: string): Row {
+    const row = this.database.prepare('SELECT * FROM workspaces WHERE workspace_id = ?').get(workspaceId) as Row | undefined
+    if (row === undefined) throw lensError('WORKSPACE_NOT_FOUND', 'Workspace not found.', 404)
+    return row
+  }
+
+  #requireAggregateSession(sessionId: string): Row {
+    const row = this.database.prepare(`
+      SELECT * FROM sessions WHERE session_id = ?
+    `).get(sessionId) as Row | undefined
+    if (row === undefined) throw lensError('SESSION_NOT_FOUND', 'Session not found.', 404)
+    return row
+  }
+
+  #aggregateSessionSummary(sessionId: string): Row {
+    const row = this.database.prepare(`
+      SELECT s.*,
+        CASE
+          WHEN s.archived_at IS NOT NULL THEN 'archived'
+          WHEN EXISTS (
+            SELECT 1 FROM runs AS r
+            JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+            JOIN agents AS a ON a.agent_id = runtime.agent_id
+            WHERE a.session_id = s.session_id AND r.state = 'WAITING'
+          ) THEN 'waiting'
+          WHEN EXISTS (
+            SELECT 1 FROM runs AS r
+            JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+            JOIN agents AS a ON a.agent_id = runtime.agent_id
+            WHERE a.session_id = s.session_id AND r.state = 'RUNNING'
+          ) THEN 'running'
+          WHEN EXISTS (
+            SELECT 1 FROM runs AS r
+            JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+            JOIN agents AS a ON a.agent_id = runtime.agent_id
+            WHERE a.session_id = s.session_id AND r.state = 'READY'
+          ) THEN 'ready'
+          ELSE COALESCE((
+            SELECT CASE r.outcome
+              WHEN 'failed' THEN 'failed'
+              WHEN 'cancelled' THEN 'failed'
+              WHEN 'interrupted' THEN 'failed'
+              WHEN 'success' THEN 'completed'
+              ELSE 'ready'
+            END
+            FROM runs AS r
+            JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+            JOIN agents AS a ON a.agent_id = runtime.agent_id
+            WHERE a.session_id = s.session_id
+            ORDER BY r.created_at DESC, r.run_id DESC LIMIT 1
+          ), 'ready')
+        END AS status,
+        (
+          SELECT count(*) FROM runs AS r
+          JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          WHERE a.session_id = s.session_id
+            AND r.state IN ('READY','RUNNING','WAITING')
+        ) AS active_run_count,
+        max(
+          s.updated_at,
+          coalesce((
+            SELECT max(runtime.updated_at)
+            FROM agent_sessions AS runtime
+            JOIN agents AS a ON a.agent_id = runtime.agent_id
+            WHERE a.session_id = s.session_id
+          ), s.updated_at)
+        ) AS effective_updated_at
+      FROM sessions AS s
+      WHERE s.session_id = ?
+    `).get(sessionId) as Row | undefined
+    if (row === undefined) throw lensError('SESSION_NOT_FOUND', 'Session not found.', 404)
+    return aggregateSessionSummary(row)
+  }
+
   #requireAgent(agentId: string): Row {
     const row = this.database.prepare('SELECT * FROM agents WHERE agent_id = ?').get(agentId) as Row | undefined
     if (row === undefined) throw lensError('AGENT_NOT_FOUND', 'Agent not found.', 404)
@@ -7063,6 +7726,46 @@ export class LensStore {
     if (task.archived_at !== null) throw lensError('TASK_ARCHIVED', 'The Task is archived.', 409)
   }
 
+  #ensureWorkspaceActive(workspace: Row): void {
+    if (workspace.archived_at !== null) {
+      throw lensError('WORKSPACE_ARCHIVED', 'The Workspace is archived.', 409)
+    }
+  }
+
+  #ensureAggregateSessionActive(session: Row): void {
+    if (session.archived_at !== null) {
+      throw lensError('SESSION_ARCHIVED', 'The Session is archived.', 409)
+    }
+  }
+
+  #ensureAgentAggregateSessionActive(agent: Row): void {
+    const aggregateSessionId = nullableField(agent, 'session_id')
+    if (aggregateSessionId === null) {
+      throw lensError('STORE_CONSTRAINT_FAILED', 'The Agent has no aggregate Session.', 503)
+    }
+    this.#ensureAggregateSessionActive(this.#requireAggregateSession(aggregateSessionId))
+  }
+
+  #ensureRuntimeSessionActive(runtimeSessionId: string): void {
+    const runtime = this.#requireSession(runtimeSessionId)
+    const agent = this.#requireAgent(stringField(runtime, 'agent_id'))
+    this.#ensureAgentAggregateSessionActive(agent)
+  }
+
+  #ensureCallAggregateSessionActive(call: Row): void {
+    const stepId = nullableField(call, 'step_id')
+    if (stepId === null) return
+    const row = this.database.prepare(`
+      SELECT r.session_id
+      FROM steps AS step JOIN runs AS r ON r.run_id = step.run_id
+      WHERE step.step_id = ?
+    `).get(stepId) as Row | undefined
+    if (row === undefined) {
+      throw lensError('STORE_CONSTRAINT_FAILED', 'The Call has no runtime Session.', 503)
+    }
+    this.#ensureRuntimeSessionActive(stringField(row, 'session_id'))
+  }
+
   #expectRevision(row: Row, expected: number): void {
     if (numberField(row, 'revision') !== expected) {
       throw lensError('REVISION_CONFLICT', 'The object revision changed.', 409)
@@ -7074,7 +7777,13 @@ export class LensStore {
   }
 
   #agentSummary(agentId: string): Row {
-    const row = this.#requireAgent(agentId)
+    const row = this.database.prepare(`
+      SELECT a.*, t.workspace_id
+      FROM agents AS a
+      JOIN tasks AS t ON t.task_id = a.task_id
+      WHERE a.agent_id = ?
+    `).get(agentId) as Row | undefined
+    if (row === undefined) throw lensError('AGENT_NOT_FOUND', 'Agent not found.', 404)
     const children = this.database.prepare(`
       SELECT agent_id FROM agents WHERE task_id = ? AND parent_agent_id = ? ORDER BY created_seq
     `).pluck().all(stringField(row, 'task_id'), agentId) as string[]
@@ -7115,9 +7824,13 @@ export class LensStore {
       const transaction = this.database.transaction(() => {
         const result = work()
         if (result.changes.length === 0 && !allowEmpty) return { result, revision: null }
+        const scopedResult: WriteResult<T> = {
+          ...result,
+          changes: result.changes.map((change) => this.#changeWithOwnership(change))
+        }
         const timestamp = now()
-        const collectionKeys = new Set(result.collectionKeys ?? [])
-        for (const key of this.#collectionKeysForChanges(result.changes)) collectionKeys.add(key)
+        const collectionKeys = new Set(scopedResult.collectionKeys ?? [])
+        for (const key of this.#collectionKeysForChanges(scopedResult.changes)) collectionKeys.add(key)
         for (const key of collectionKeys) {
           this.database.prepare(`
             INSERT INTO collection_revisions(collection_key, revision, updated_at) VALUES (?, 1, ?)
@@ -7127,7 +7840,7 @@ export class LensStore {
         this.database.prepare(`
           UPDATE instance_state SET state_revision = state_revision + 1, updated_at = ? WHERE singleton_id = 1
         `).run(timestamp)
-        return { result, revision: BigInt(this.#stateRevision()) }
+        return { result: scopedResult, revision: BigInt(this.#stateRevision()) }
       })
       const committed = transaction()
       if (committed.revision !== null) {
@@ -7300,11 +8013,25 @@ export class LensStore {
   #collectionKeysForChanges(changes: readonly ChangedEntityRef[]): readonly string[] {
     const keys = new Set<string>()
     for (const change of changes) {
-      if (change.entity_type === 'task') {
+      if (change.entity_type === 'workspace') {
+        keys.add('workspaces')
+      } else if (change.entity_type === 'task') {
         keys.add('tasks')
+        if (change.workspace_id !== undefined) keys.add(`workspace:${change.workspace_id}:tasks`)
       } else if (change.entity_type === 'agent' && change.owner_id !== null) {
         keys.add(`task:${change.owner_id}:agents`)
-      } else if (change.entity_type === 'run') {
+      }
+      if (change.entity_type === 'agent' && change.session_id !== undefined) {
+        keys.add(`session:${change.session_id}:agents`)
+        if (change.task_id !== undefined) keys.add(`task:${change.task_id}:sessions`)
+      }
+      if (change.entity_type === 'session' && change.read_route.startsWith('/api/v1/sessions/')) {
+        if (change.task_id !== undefined) keys.add(`task:${change.task_id}:sessions`)
+      }
+      if (change.session_id !== undefined && change.task_id !== undefined) {
+        keys.add(`task:${change.task_id}:sessions`)
+      }
+      if (change.entity_type === 'run') {
         const match = /^\/api\/v1\/agents\/([^/]+)\/runs$/.exec(change.read_route)
         if (match?.[1] !== undefined) keys.add(`agent:${match[1]}:runs`)
       } else if (change.entity_type === 'step' && change.owner_id !== null) {
@@ -7336,11 +8063,213 @@ export class LensStore {
     }
     return [...keys]
   }
+
+  #changeWithOwnership(change: ChangedEntityRef): ChangedEntityRef {
+    const ownership = this.#changeOwnership(change)
+    return ownership === null ? change : { ...change, ...ownership }
+  }
+
+  #changeOwnership(change: ChangedEntityRef): Readonly<{
+    readonly workspace_id?: string
+    readonly task_id?: string
+    readonly session_id?: string
+    readonly agent_id?: string
+  }> | null {
+    let row: Row | undefined
+    switch (change.entity_type) {
+      case 'workspace':
+        row = this.database.prepare(
+          'SELECT workspace_id FROM workspaces WHERE workspace_id = ?'
+        ).get(change.entity_id) as Row | undefined
+        if (row === undefined) return null
+        return { workspace_id: stringField(row, 'workspace_id') }
+      case 'task':
+        row = this.database.prepare(
+          'SELECT workspace_id, task_id FROM tasks WHERE task_id = ?'
+        ).get(change.entity_id) as Row | undefined
+        if (row === undefined) return null
+        return {
+          workspace_id: stringField(row, 'workspace_id'),
+          task_id: stringField(row, 'task_id')
+        }
+      case 'agent':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM agents AS a JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE a.agent_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'session':
+        if (change.read_route.startsWith('/api/v1/sessions/')) {
+          row = this.database.prepare(`
+            SELECT workspace_id, task_id, session_id, root_agent_id AS agent_id
+            FROM sessions WHERE session_id = ?
+          `).get(change.entity_id) as Row | undefined
+        } else {
+          row = this.database.prepare(`
+            SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+            FROM agent_sessions AS runtime
+            JOIN agents AS a ON a.agent_id = runtime.agent_id
+            JOIN tasks AS t ON t.task_id = a.task_id
+            WHERE runtime.session_id = ?
+          `).get(change.entity_id) as Row | undefined
+        }
+        break
+      case 'pending_message':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM pending_messages AS p
+          JOIN agent_sessions AS runtime ON runtime.session_id = p.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE p.pending_message_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'run':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM runs AS r
+          JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE r.run_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'step':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM steps AS st
+          JOIN runs AS r ON r.run_id = st.run_id
+          JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE st.step_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'model_attempt':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM model_attempts AS attempt
+          JOIN agent_sessions AS runtime ON runtime.session_id = attempt.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE attempt.attempt_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'partition':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM call_partitions AS partition
+          JOIN steps AS st ON st.step_id = partition.step_id
+          JOIN runs AS r ON r.run_id = st.run_id
+          JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE partition.partition_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'call':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM calls AS c
+          LEFT JOIN steps AS st ON st.step_id = c.step_id
+          LEFT JOIN runs AS r ON r.run_id = st.run_id
+          LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+          LEFT JOIN agents AS a ON a.agent_id = runtime.agent_id
+          LEFT JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE c.call_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'message':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM messages AS m
+          JOIN agents AS a ON a.agent_id = m.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE m.message_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'context_item':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM context_items AS item
+          JOIN agent_sessions AS runtime ON runtime.session_id = item.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE item.context_item_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'context_override':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM context_overrides AS override
+          JOIN context_turn_groups AS group_row ON group_row.turn_group_id = override.turn_group_id
+          JOIN agent_sessions AS runtime ON runtime.session_id = group_row.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE override.context_override_id = ?
+        `).get(change.entity_id) as Row | undefined
+        if (row === undefined && change.change === 'deleted' && change.owner_id !== null) {
+          row = this.database.prepare(`
+            SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+            FROM agents AS a JOIN tasks AS t ON t.task_id = a.task_id
+            WHERE a.agent_id = ?
+          `).get(change.owner_id) as Row | undefined
+        }
+        break
+      case 'result':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM results AS result
+          JOIN calls AS c ON c.call_id = result.call_id
+          JOIN steps AS st ON st.step_id = c.step_id
+          JOIN runs AS r ON r.run_id = st.run_id
+          JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE result.result_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'artifact':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM artifacts AS artifact
+          LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
+          LEFT JOIN steps AS st ON st.step_id = c.step_id
+          LEFT JOIN runs AS r ON r.run_id = st.run_id
+          LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+          LEFT JOIN agents AS a ON a.agent_id = runtime.agent_id
+          LEFT JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE artifact.artifact_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
+      case 'capability_assignment':
+      case 'loaded_capability':
+        row = this.database.prepare(`
+          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          FROM agents AS a JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE a.agent_id = ?
+        `).get(change.agent_id ?? change.owner_id ?? '') as Row | undefined
+        break
+      default:
+        return null
+    }
+    if (row === undefined || row.workspace_id === null || row.workspace_id === undefined) {
+      return null
+    }
+    return {
+      workspace_id: stringField(row, 'workspace_id'),
+      ...(row.task_id === undefined || row.task_id === null ? {} : { task_id: stringField(row, 'task_id') }),
+      ...(row.session_id === undefined || row.session_id === null ? {} : { session_id: stringField(row, 'session_id') }),
+      ...(row.agent_id === undefined || row.agent_id === null ? {} : { agent_id: stringField(row, 'agent_id') })
+    }
+  }
 }
 
 function taskSummary(row: Row): Row {
   return {
     task_id: stringField(row, 'task_id'),
+    workspace_id: stringField(row, 'workspace_id'),
     title: stringField(row, 'title'),
     archived_at: nullableField(row, 'archived_at'),
     purge_after: nullableField(row, 'purge_after'),
@@ -7354,7 +8283,9 @@ function agentSummary(row: Row, children: readonly string[]): Row {
   const parent = nullableField(row, 'parent_agent_id')
   return {
     agent_id: stringField(row, 'agent_id'),
+    workspace_id: stringField(row, 'workspace_id'),
     task_id: stringField(row, 'task_id'),
+    session_id: stringField(row, 'session_id'),
     parent_agent_id: parent,
     is_subagent: parent !== null,
     subagent_list: children,
@@ -7376,6 +8307,34 @@ function sessionSummary(row: Row): Row {
     work_context_revision: null,
     work_context_digest: null,
     request_context_frame_digest: null
+  }
+}
+
+function workspaceSummary(row: Row): Row {
+  return {
+    workspace_id: stringField(row, 'workspace_id'),
+    name: stringField(row, 'name'),
+    root: stringField(row, 'root'),
+    archived_at: nullableField(row, 'archived_at'),
+    created_at: stringField(row, 'created_at'),
+    updated_at: stringField(row, 'updated_at'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function aggregateSessionSummary(row: Row): Row {
+  return {
+    session_id: stringField(row, 'session_id'),
+    workspace_id: stringField(row, 'workspace_id'),
+    task_id: stringField(row, 'task_id'),
+    title: stringField(row, 'title'),
+    root_agent_id: stringField(row, 'root_agent_id'),
+    status: stringField(row, 'status'),
+    active_run_count: numberField(row, 'active_run_count'),
+    archived_at: nullableField(row, 'archived_at'),
+    updated_at: stringField(row, 'effective_updated_at'),
+    created_at: stringField(row, 'created_at'),
+    revision: numberField(row, 'revision')
   }
 }
 
@@ -7751,9 +8710,15 @@ function entity(
   owner_id: string | null,
   read_route: string,
   revision: number | null,
-  change: ChangedEntityRef['change']
+  change: ChangedEntityRef['change'],
+  ownership?: Readonly<{
+    readonly workspace_id?: string
+    readonly task_id?: string
+    readonly session_id?: string
+    readonly agent_id?: string
+  }>
 ): ChangedEntityRef {
-  return { entity_type, entity_id, owner_id, read_route, revision, change }
+  return { entity_type, entity_id, owner_id, read_route, revision, change, ...(ownership ?? {}) }
 }
 
 function stringField(row: Row, key: string): string {

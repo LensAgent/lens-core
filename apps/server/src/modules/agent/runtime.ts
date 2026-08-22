@@ -113,6 +113,9 @@ const AUTO_REVIEW_OUTPUT = {
 interface AgentDetailLike {
   readonly agent: {
     readonly agent_id: string
+    readonly workspace_id: string
+    readonly task_id: string
+    readonly session_id: string
     readonly is_subagent: boolean
     readonly policy_preset: string
     readonly model_reference: string
@@ -1759,7 +1762,9 @@ export class AgentRuntime {
               }
               text += event.text
               this.events.publish({
-                kind: 'stream.delta', step_id: step.step_id, attempt_id: attempt.attempt_id,
+                kind: 'stream.delta', workspace_id: agent.agent.workspace_id, task_id: agent.agent.task_id,
+                session_id: agent.agent.session_id, agent_id: agent.agent.agent_id, run_id: run.run_id,
+                step_id: step.step_id, attempt_id: attempt.attempt_id,
                 stream_sequence: ++streamSequence, delta_type: 'text', text: event.text, occurred_at: now()
               })
             } else if (event.kind === 'thinking_delta') {
@@ -1769,7 +1774,9 @@ export class AgentRuntime {
               }
               thinking += event.text
               this.events.publish({
-                kind: 'stream.delta', step_id: step.step_id, attempt_id: attempt.attempt_id,
+                kind: 'stream.delta', workspace_id: agent.agent.workspace_id, task_id: agent.agent.task_id,
+                session_id: agent.agent.session_id, agent_id: agent.agent.agent_id, run_id: run.run_id,
+                step_id: step.step_id, attempt_id: attempt.attempt_id,
                 stream_sequence: ++streamSequence, delta_type: 'thinking', text: event.text, occurred_at: now()
               })
             } else if (event.kind === 'tool_delta') {
@@ -1780,7 +1787,9 @@ export class AgentRuntime {
               toolOrdinals.set(event.providerCallId, event.toolOrdinal)
               nextToolOrdinal = Math.max(nextToolOrdinal, event.toolOrdinal)
               this.events.publish({
-                kind: 'stream.delta', step_id: step.step_id, attempt_id: attempt.attempt_id,
+                kind: 'stream.delta', workspace_id: agent.agent.workspace_id, task_id: agent.agent.task_id,
+                session_id: agent.agent.session_id, agent_id: agent.agent.agent_id, run_id: run.run_id,
+                step_id: step.step_id, attempt_id: attempt.attempt_id,
                 stream_sequence: ++streamSequence, delta_type: 'tool', text: event.bytes,
                 provider_call_id: event.providerCallId, occurred_at: now()
               })

@@ -221,6 +221,10 @@ export interface TaskPageQuery extends PageQuery {
   readonly archive?: 'active' | 'archived' | 'all'
 }
 
+export interface WorkspacePageQuery extends PageQuery {
+  readonly archive?: 'active' | 'archived' | 'all'
+}
+
 export interface TaskAgentPageQuery extends PageQuery {
   readonly parent_agent_id?: string
 }
@@ -261,6 +265,10 @@ export interface ExpectedRevisionQuery {
   readonly expected_revision: number
 }
 
+export interface ExpectedRevisionRequest {
+  readonly expected_revision: number
+}
+
 export interface IdempotencyHeaders {
   readonly 'idempotency-key': string
 }
@@ -287,7 +295,7 @@ Run 查询优先使用 canonical `state`/`outcome`；全局 Call 查询优先使
 - Agent Context 使用 `AgentSession.context_revision`。
 - 已归档 Task 内的集合使用 `<task revision>:<archived_at>`。受控清理后，Route 返回 `TASK_NOT_FOUND`。
 - ContextOverride 集合使用所属 `AgentSession.context_revision`。
-- 其他 SQLite 活动集合使用 `collection_revisions` 中与 Route 和 owner 对应的 revision。任一返回 item 的 wire 字段、成员、排序或过滤结果变化都递增该值。
+- 其他 SQLite 活动集合使用 `collection_revisions` 中与 Route 和 owner 对应的 revision。Workspace 使用 `workspaces`。Workspace Task 使用 `workspace:<workspace_id>:tasks`。Task Session 使用 `task:<task_id>:sessions`。Session Agent 使用 `session:<session_id>:agents`。任一返回 item 的 wire 字段、成员、排序或过滤结果变化都递增该值。
 - Config 使用配置摘要。pair 文件使用 pair 文件摘要。Live Registry Capability 集合使用本册第 6 节定义的 `catalog_digest`。
 
 整数来源必须序列化为无前导零的规范十进制。归档组合值和 digest 保持上述稳定格式。所有来源都必须满足 `CollectionRevisionSchema`，但客户端只执行完全相等比较。
@@ -298,8 +306,12 @@ Run 查询优先使用 canonical `state`/`outcome`；全局 Call 查询优先使
 
 | 集合 | 排序 keyset |
 |---|---|
+| Workspace | `(created_at, workspace_id)` |
+| Workspace Task | `(created_at, task_id)` |
 | Task | `(created_at, task_id)` |
+| Task Session | `(created_at, session_id)` |
 | Task 内 Agent | `(created_seq, agent_id)` |
+| Session Agent | `(created_seq, agent_id)` |
 | Agent Run | `(created_at, run_id)` |
 | Agent 全部 ModelAttempt | `(created_at, attempt_id)` |
 | Run Step | `(step_ordinal, step_id)` |
@@ -320,8 +332,25 @@ export interface Revisioned {
   readonly revision: number
 }
 
+export interface WorkspaceSummary extends Revisioned {
+  readonly workspace_id: string
+  readonly name: string
+  readonly root: string
+  readonly archived_at: string | null
+  readonly created_at: string
+  readonly updated_at: string
+}
+
+export interface WorkspaceDetail {
+  readonly workspace: WorkspaceSummary
+  readonly task_count: number
+  readonly active_task_count: number
+  readonly session_count: number
+}
+
 export interface TaskSummary extends Revisioned {
   readonly task_id: string
+  readonly workspace_id: string
   readonly title: string
   readonly archived_at: string | null
   readonly purge_after: string | null
@@ -331,7 +360,9 @@ export interface TaskSummary extends Revisioned {
 
 export interface AgentSummary extends Revisioned {
   readonly agent_id: string
+  readonly workspace_id: string
   readonly task_id: string
+  readonly session_id: string
   readonly parent_agent_id: string | null
   readonly is_subagent: boolean
   readonly subagent_list: readonly string[]
@@ -339,6 +370,19 @@ export interface AgentSummary extends Revisioned {
   readonly model_reference: string
   readonly model_reasoning_effort: string
   readonly policy_preset: string
+}
+
+export interface SessionSummary extends Revisioned {
+  readonly session_id: string
+  readonly workspace_id: string
+  readonly task_id: string
+  readonly title: string
+  readonly root_agent_id: string
+  readonly status: 'ready' | 'running' | 'waiting' | 'completed' | 'failed' | 'archived'
+  readonly active_run_count: number
+  readonly archived_at: string | null
+  readonly created_at: string
+  readonly updated_at: string
 }
 
 export interface RunSummary extends Revisioned {
@@ -734,6 +778,76 @@ export interface AgentDetail {
   readonly active_run: RunSummary | null
 }
 
+export interface SessionDetail {
+  readonly session: SessionSummary
+  readonly root_agent: AgentSummary
+  readonly runtime: AgentSessionRuntimeSummary
+  readonly active_run: RunSummary | null
+  readonly state_revision: string
+}
+
+export interface SessionSnapshot {
+  readonly state_revision: string
+  readonly session: SessionSummary
+  readonly agents: readonly AgentSummary[]
+  readonly agent_sessions: readonly AgentSessionRuntimeSummary[]
+  readonly pending_messages: readonly PendingMessageSummary[]
+  readonly runs: readonly RunSummary[]
+  readonly steps: readonly StepRuntimeSummary[]
+  readonly model_attempts: readonly ModelAttemptSummary[]
+  readonly partitions: readonly PartitionRuntimeSummary[]
+  readonly calls: readonly CallSummary[]
+  readonly messages: readonly MessageDocument[]
+  readonly context_items: readonly ContextItemDetail[]
+  readonly attention: readonly AttentionItem[]
+}
+
+export interface CreateWorkspaceRequest {
+  readonly name: string
+}
+
+export interface UpdateWorkspaceRequest {
+  readonly name: string
+  readonly expected_revision: number
+}
+
+export interface UpdateSessionRequest {
+  readonly title: string
+  readonly expected_revision: number
+}
+
+export interface CreateSessionRequest {
+  readonly title: string
+  readonly model_reference?: string
+  readonly model_reasoning_effort?: string
+  readonly policy_preset?: string
+  readonly initial_prompt?: string
+}
+
+export interface CreateSessionAgentRequest {
+  readonly parent_agent_id: string
+  readonly name: string
+  readonly model_reference?: string
+  readonly model_reasoning_effort?: string
+  readonly policy_preset?: string
+  readonly initial_prompt?: string
+}
+
+export interface SessionCreateResponse {
+  readonly session: SessionSummary
+  readonly agent: AgentSummary
+  readonly assignment: AgentCapabilityState
+  readonly runtime_session: AgentSessionRuntimeSummary
+  readonly run: RunSummary | null
+}
+
+export interface SessionAgentCreateResponse {
+  readonly agent: AgentSummary
+  readonly session: SessionDetail
+  readonly assignment: AgentCapabilityState
+  readonly run: RunSummary | null
+}
+
 export interface EnqueueMessageResponse {
   readonly message_id: string
   readonly pending_seq: number
@@ -755,6 +869,23 @@ export interface MessageDocument extends Revisioned {
 
 | Method | Route | Request | Response |
 |---|---|---|---|
+| GET | `/api/v1/workspaces` | `WorkspacePageQuery` | `Page<WorkspaceSummary>` |
+| POST | `/api/v1/workspaces` | `CreateWorkspaceRequest` | `WorkspaceSummary`，状态 `201` |
+| GET | `/api/v1/workspaces/:workspace_id` | 无 | `WorkspaceDetail` |
+| PATCH | `/api/v1/workspaces/:workspace_id` | `UpdateWorkspaceRequest` | `WorkspaceSummary` |
+| POST | `/api/v1/workspaces/:workspace_id/archive` | `ExpectedRevisionRequest` | `WorkspaceSummary` |
+| POST | `/api/v1/workspaces/:workspace_id/restore` | `ExpectedRevisionRequest` | `WorkspaceSummary` |
+| GET | `/api/v1/workspaces/:workspace_id/tasks` | `WorkspacePageQuery` | `Page<TaskSummary>` |
+| POST | `/api/v1/workspaces/:workspace_id/tasks` | `CreateTaskRequest` | `TaskSummary`，状态 `201` |
+| GET | `/api/v1/tasks/:task_id/sessions` | `WorkspacePageQuery` | `Page<SessionSummary>` |
+| POST | `/api/v1/tasks/:task_id/sessions` | `CreateSessionRequest` | `SessionCreateResponse`，状态 `201` |
+| GET | `/api/v1/sessions/:session_id` | 无 | `SessionDetail` |
+| PATCH | `/api/v1/sessions/:session_id` | `UpdateSessionRequest` | `SessionSummary` |
+| POST | `/api/v1/sessions/:session_id/archive` | `ExpectedRevisionRequest` | `SessionSummary` |
+| POST | `/api/v1/sessions/:session_id/restore` | `ExpectedRevisionRequest` | `SessionSummary` |
+| GET | `/api/v1/sessions/:session_id/snapshot` | 无 | `SessionSnapshot` |
+| GET | `/api/v1/sessions/:session_id/agents` | `PageQuery` | `Page<AgentSummary>` |
+| POST | `/api/v1/sessions/:session_id/agents` | `CreateSessionAgentRequest` | `SessionAgentCreateResponse`，状态 `201` |
 | GET | `/api/v1/tasks` | `TaskPageQuery` | `Page<TaskSummary>` |
 | POST | `/api/v1/tasks` | `CreateTaskRequest` | `TaskSummary`，状态 `201` |
 | GET | `/api/v1/tasks/:task_id` | 无 | `TaskDetail` |
@@ -769,6 +900,12 @@ export interface MessageDocument extends Revisioned {
 | GET | `/api/v1/pending-messages/:pending_message_id` | 无 | `PendingMessageSummary` |
 | POST | `/api/v1/agents/:agent_id/cancel` | `CancelRunRequest` | `RunSummary` |
 | POST | `/api/v1/agents/:agent_id/retry` | `RetryRunRequest` | 新 `RunSummary`，状态 `202` |
+
+正式 Workspace 和 aggregate Session Route 使用同一套 Success/Error envelope。Workspace 列表默认 `archive=active`。Task Session 列表默认 `archive=active`。所有 cursor 绑定 Route、过滤条件和对应 collection revision。
+
+`POST /api/v1/tasks/:task_id/sessions` 在一个 Store 事务中创建 aggregate Session、Root Agent、AgentSession、Assignment、可选初始 Context 和设置 `initial_step_pending=true` 的 `READY` Run。`POST /api/v1/sessions/:session_id/agents` 当前要求 `parent_agent_id`，只创建复用该 aggregate Session 的 Subagent，并同样设置 `initial_step_pending=true`。两个创建响应都返回 Assignment 状态和 `READY` Run 关联；Server 在提交后 kick 对应 Agent。
+
+`Session` 是用户可见资源。`AgentSessionRuntimeSummary` 是每个 Agent 的内部运行资源。它们使用不同的查询和 ID 语义。`Workspace.root` 固定为 `.`，不接受客户端路径。
 
 归档冲突返回 `409 TASK_NOT_ARCHIVABLE`。归档 Task 的修改返回 `409 TASK_ARCHIVED`。清理引用冲突返回 `409 PURGE_REFERENCE_CONFLICT`。
 

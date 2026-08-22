@@ -3,6 +3,11 @@ import type { ChangedEntityRef } from './domain.js'
 export type RuntimeEventPublication =
   | {
       readonly kind: 'stream.delta'
+      readonly workspace_id: string
+      readonly task_id: string
+      readonly session_id: string
+      readonly agent_id: string
+      readonly run_id: string
       readonly step_id: string
       readonly attempt_id: string
       readonly stream_sequence: number
@@ -22,6 +27,13 @@ export type RuntimeEventPublication =
       readonly code: string
       readonly entity_type: string
       readonly entity_id: string
+      readonly workspace_id?: string
+      readonly task_id?: string
+      readonly session_id?: string
+      readonly agent_id?: string
+      readonly run_id?: string
+      readonly step_id?: string
+      readonly attempt_id?: string
       readonly occurred_at: string
     }
   | {

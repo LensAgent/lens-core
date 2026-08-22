@@ -36,7 +36,9 @@ export interface AgentRecord {
 
 ## 2. AgentSession
 
-每个 Agent 只有一个 AgentSession。Session 保存：
+`Session` 是用户可见的聚合资源。`AgentSession` 是每个 Agent 独有的内部运行资源。聚合 Session 连接 Workspace、Task、Root Agent 和同 Session 的全部 Agent。它不保存 Context 正文。
+
+每个 Agent 只有一个 AgentSession。AgentSession 保存：
 
 - PendingMessage 顺序号。
 - ContextItem 顺序号。
@@ -44,7 +46,7 @@ export interface AgentRecord {
 
 Session 不保存可变 `current_run_id`。Runtime 通过唯一索引查询该 Session 的非终态 Run。
 
-普通 Context Fork 创建新 Agent 和新 AgentSession。它不在同一个 Agent 下创建第二个 Session。
+普通 Context Fork 创建新 Agent 和新 AgentSession。它不在同一个 Agent 下创建第二个 AgentSession。Fork Agent 根据源 Agent 复用或创建对应的聚合 Session。
 
 源 Agent 是 Root 时，Fork Agent 也是 Root。源 Agent 是 Subagent 时，Fork Agent 使用相同 Parent。
 
