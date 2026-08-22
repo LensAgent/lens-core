@@ -19,6 +19,8 @@ Snapshot 使用独立只读连接。Snapshot 必须在一个只读事务中完�
 
 SQLite 已提交 Canonical State 是唯一业务事实源。数据库不保存 Event Store，也不从 RuntimeEvent、日志、Cache Plan、Provider-visible fingerprint 或 Provider cache usage 重建业务状态。
 
+默认使用 SQLite/WAL、单一 Store Actor、短事务和现有分页索引。可选 `persistence.eventLog` 在 Store transaction 成功提交后追加 hash-chained JSONL SQL record；该文件是派生兼容层，不进入 Store transaction，写入失败只记录诊断。启动只读取日志尾部 digest，完整 hash chain 由 `pnpm run storage:rebuild` 的日志读取阶段校验。Event Log 含有 SQL 参数正文，必须按敏感本地数据保护，默认关闭。`storage:rebuild` 在新 SQLite migration 基线上重放完整日志，适用于迁移期 projection/replay；日志必须覆盖目标状态的完整生命周期，不能用来替代缺失的历史数据库快照。可选 `persistence.contentStore.mode=content_addressed` 使用 `sha256/<prefix>/<digest>` 路径共享相同 Artifact bytes；Store 仍保存每个 Artifact 元数据和引用，清理只删除不再被任何 Artifact row 引用的路径。
+
 ## 2. PRAGMA
 
 Store 打开数据库后执行：

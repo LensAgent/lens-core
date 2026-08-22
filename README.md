@@ -36,6 +36,7 @@ pnpm run dev
 - 每个 Call 只保存一个规范化 Result。Context 可以引用 Result 和 Artifact。
 - Server 启动时把中断的执行标记为 `INTERRUPTED`。系统不自动重试。
 - Runtime Snapshot 只返回当前运行状态。终态历史使用分页 Route，终态 Task 可以归档和受控清理。
+- 持久化优先使用 SQLite WAL 和单一 Store Actor。可选 `persistence.eventLog` 只作为提交后 replay/rebuild 兼容日志；可选 `persistence.contentStore.mode=content_addressed` 复用相同 Artifact bytes。两者都不替代 SQLite Canonical State。
 
 ## 主路径
 
@@ -92,6 +93,7 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | v1 平台 | Windows、Linux、macOS；当前验收为 Windows 11 x64、Linux x64、`darwin-x64`、`darwin-arm64` |
 | HTTP | Fastify、TypeBox、Ajv |
 | 状态存储 | SQLite WAL、单连接 Store Actor |
+| 兼容存储 | 可选 hash-chained SQLite transaction log、可选 Artifact content-addressed layout；默认关闭/使用现有文件布局 |
 | Provider | AI SDK Provider 包、`provider/model` 和统一 Runtime Role |
 | Tokenizer | 永久本地 Universal TEL；expected/safe 近似，不用于 exact tokenizer 或 billing |
 | Worker | 普通 OS 子进程、超时、取消和输出限制 |
@@ -100,6 +102,8 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | 通知 | RuntimeEvent、`state_revision`、SSE 握手和有界进程内 AgentOps 诊断；外部日志接收器待定 |
 
 具体库是 v1 默认实现。替代实现必须遵守公开 Port 和 Level 2 不变量。
+
+启用完整 Event Log 后，可以用 `pnpm run storage:rebuild -- --event-log data/lens.events.jsonl --output data/rebuilt.db` 生成独立 SQLite projection。该日志是可选兼容层，不是运行时事实源；本地默认不引入 PostgreSQL 或 MySQL Server。
 
 ## 文档入口
 

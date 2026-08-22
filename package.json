@@ -11,6 +11,7 @@
     "build": "tsc -p tsconfig.build.json",
     "dev": "tsx apps/lens/src/entry/node.ts",
     "start": "node dist/apps/lens/src/entry/node.js",
+    "storage:rebuild": "tsx apps/lens/src/storage-rebuild.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "secret-scan": "node scripts/secret-scan.mjs"

@@ -2,10 +2,73 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import { lensError } from '../../../../../packages/contracts/src/index.js'
+import {
+  encodeSqlParameters,
+  type CapturedSqlStatement,
+} from './event-log.js'
 
 export type SqliteDatabase = Database.Database
 
-export function openDatabase(workspaceRoot: string, databasePath: string): SqliteDatabase {
+export interface OpenDatabaseOptions {
+  readonly captureMutations?: boolean
+}
+
+const mutationJournalKey = Symbol('lensMutationJournal')
+
+class MutationJournal {
+  #frames: CapturedSqlStatement[][] = []
+  #last: readonly CapturedSqlStatement[] | undefined
+  #suspended = 0
+
+  begin(): void {
+    this.#frames.push([])
+  }
+
+  finish(committed: boolean): void {
+    const frame = this.#frames.pop()
+    if (frame === undefined) return
+    if (!committed) return
+    const parent = this.#frames[this.#frames.length - 1]
+    if (parent !== undefined) parent.push(...frame)
+    else this.#last = frame
+  }
+
+  record(sql: string, parameters: readonly unknown[]): void {
+    if (this.#suspended > 0 || isTransactionControl(sql)) return
+    const statement: CapturedSqlStatement = {
+      sql,
+      parameters: encodeSqlParameters(parameters)
+    }
+    const frame = this.#frames[this.#frames.length - 1]
+    if (frame !== undefined) frame.push(statement)
+    else this.#last = [statement]
+  }
+
+  takeLast(): readonly CapturedSqlStatement[] {
+    const value = this.#last ?? []
+    this.#last = undefined
+    return value
+  }
+
+  suspend<T>(work: () => T): T {
+    this.#suspended += 1
+    try {
+      return work()
+    } finally {
+      this.#suspended -= 1
+    }
+  }
+}
+
+type InstrumentedDatabase = SqliteDatabase & {
+  [mutationJournalKey]?: MutationJournal
+}
+
+export function openDatabase(
+  workspaceRoot: string,
+  databasePath: string,
+  options: OpenDatabaseOptions = {}
+): SqliteDatabase {
   const absolutePath = resolve(workspaceRoot, databasePath)
   mkdirSync(dirname(absolutePath), { recursive: true })
   const database = new Database(absolutePath)
@@ -20,7 +83,7 @@ export function openDatabase(workspaceRoot: string, databasePath: string): Sqlit
       throw new Error('Required SQLite PRAGMA could not be enabled.')
     }
     migrate(database, resolve(workspaceRoot, 'migrations/001-core.sql'))
-    return database
+    return options.captureMutations === true ? instrumentDatabase(database) : database
   } catch (cause) {
     database.close()
     throw lensError('MIGRATION_FAILED', 'The database migration failed.', 503, { cause })
@@ -98,4 +161,65 @@ export function applySqlMigrationAtomically(
     database.exec(migrationSql)
     return true
   })()
+}
+
+export function takeCapturedMutations(database: SqliteDatabase): readonly CapturedSqlStatement[] {
+  return (database as InstrumentedDatabase)[mutationJournalKey]?.takeLast() ?? []
+}
+
+export function suspendMutationCapture<T>(database: SqliteDatabase, work: () => T): T {
+  const journal = (database as InstrumentedDatabase)[mutationJournalKey]
+  return journal === undefined ? work() : journal.suspend(work)
+}
+
+function instrumentDatabase(database: SqliteDatabase): SqliteDatabase {
+  const journal = new MutationJournal()
+  const originalPrepare = database.prepare.bind(database)
+  const originalTransaction = database.transaction.bind(database)
+  Object.defineProperty(database, mutationJournalKey, { configurable: false, value: journal })
+  Object.defineProperty(database, 'prepare', {
+    configurable: true,
+    value: (sql: string) => wrapStatement(originalPrepare(sql), sql, journal)
+  })
+  Object.defineProperty(database, 'transaction', {
+    configurable: true,
+    value: (work: (...args: unknown[]) => unknown) => originalTransaction((...args: unknown[]) => {
+      journal.begin()
+      try {
+        const result = work(...args)
+        journal.finish(true)
+        return result
+      } catch (error) {
+        journal.finish(false)
+        throw error
+      }
+    })
+  })
+  return database
+}
+
+function wrapStatement(statement: object, sql: string, journal: MutationJournal): object {
+  return new Proxy(statement, {
+    get(target, property, receiver) {
+      const member: unknown = Reflect.get(target, property, receiver) as unknown
+      if (typeof member !== 'function') return member
+      const callable = member as (...parameters: unknown[]) => unknown
+      if (property === 'run') {
+        return (...parameters: unknown[]) => {
+          const result = Reflect.apply(callable, target, parameters)
+          journal.record(sql, parameters)
+          return result
+        }
+      }
+      return (...parameters: unknown[]) => {
+        const result = Reflect.apply(callable, target, parameters)
+        const proxyReceiver: unknown = receiver as unknown
+        return result === target ? proxyReceiver : result
+      }
+    }
+  })
+}
+
+function isTransactionControl(sql: string): boolean {
+  return /^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA)\b/i.test(sql)
 }

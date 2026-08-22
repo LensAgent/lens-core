@@ -36,8 +36,10 @@ import { registerMcpCapabilities } from '../../server/src/modules/mcp/adapter.js
 import { MaintenanceController } from '../../server/src/modules/maintenance/controller.js'
 import { createModelGateway } from '../../server/src/modules/model/model-gateway.js'
 import { AgentOpsRecorder } from '../../server/src/modules/observability/agent-ops.js'
-import { StructuredLogRecorder } from '../../server/src/modules/observability/structured-log.js'
+import { StructuredLogRecorder, tryWriteLog } from '../../server/src/modules/observability/structured-log.js'
 import { openDatabase } from '../../server/src/modules/store/database.js'
+import { ContentAddressedStore } from '../../server/src/modules/store/content-store.js'
+import { SqliteEventLog } from '../../server/src/modules/store/event-log.js'
 import { LensStore } from '../../server/src/modules/store/store.js'
 
 export interface LaunchOptions {
@@ -194,9 +196,34 @@ async function buildComponents(input: {
     blocker = { code: 'PAIR_FILE_INVALID', message: 'The pair file is invalid.' }
   }
   if (blocker !== null) return { ok: false, blocker }
+  const eventLogSettings = input.config.current.persistence?.eventLog
+  let eventLog: SqliteEventLog | undefined
+  if (eventLogSettings?.enabled === true) {
+    const candidate = new SqliteEventLog({
+      path: resolve(
+        input.workspaceRoot,
+        eventLogSettings.path ?? 'data/lens.events.jsonl'
+      ),
+      fsync: eventLogSettings.fsync === true
+    })
+    try {
+      candidate.lastDigest()
+      eventLog = candidate
+    } catch (error) {
+      tryWriteLog(input.logs, {
+        level: 'warn',
+        class: 'diagnostic',
+        event: 'storage.event_log.disabled',
+        component: 'launch',
+        ...(error instanceof Error ? { errorCode: 'EVENT_LOG_INVALID' } : {})
+      })
+    }
+  }
   let database: ReturnType<typeof openDatabase>
   try {
-    database = openDatabase(input.workspaceRoot, input.config.current.database.path)
+    database = openDatabase(input.workspaceRoot, input.config.current.database.path, {
+      captureMutations: eventLog !== undefined
+    })
   } catch (error) {
     if (isLensError(error) && error.code === 'MIGRATION_FAILED') {
       return { ok: false, blocker: { code: error.code, message: error.safeMessage } }
@@ -208,7 +235,12 @@ async function buildComponents(input: {
   let recoveryCompleted = false
   try {
     const artifacts = new ArtifactCoordinator()
-    const runtimeStore = new LensStore(database, input.events, artifacts, input.logs)
+    const contentStore = new ContentAddressedStore({
+      root: resolve(input.workspaceRoot, input.config.current.artifacts.directory),
+      mode: input.config.current.persistence?.contentStore?.mode ?? 'filesystem',
+      coordinator: artifacts
+    })
+    const runtimeStore = new LensStore(database, input.events, artifacts, input.logs, eventLog)
     store = runtimeStore
     const registry = new CapabilityRegistry()
     const lspPool = new LspClientPool()
@@ -219,7 +251,7 @@ async function buildComponents(input: {
     }, resolve(input.workspaceRoot, input.config.current.artifacts.directory), artifacts, (definition) =>
       definition.adapterId === 'core.terminal-command-run'
         ? input.config.current.worker.outputLimitBytes
-        : definition.outputLimitBytes, input.logs)
+        : definition.outputLimitBytes, input.logs, contentStore)
     const agentRuntime = new AgentRuntime(
       store,
       input.config,

@@ -49,6 +49,8 @@ Lens 不实现同一实例目录的进程级单实例互斥。用户必须避免
 
 Lens 拒绝 Event Sourcing。RuntimeEvent、SSE、日志、Projection Decision、Cache Plan、Provider-visible fingerprint 和 Provider cache usage 都不能重建、推进或覆盖 Canonical State。
 
+SQLite-first 是 v1 的本地持久化方案：SQLite WAL、单一 Store Actor、短事务、分页索引和 Recovery 组成主路径。可选的 `persistence.eventLog` 只在 SQLite 提交后追加 SQL transaction record，用于迁移期 replay/rebuild、诊断和 Session Log 兼容；它不是业务事实源，追加失败不得回滚 SQLite。可选的 `persistence.contentStore.mode=content_addressed` 只按 Artifact 内容 digest 复用文件，Artifact 元数据、引用检查和清理仍由 Store 负责。PostgreSQL 和 MySQL Server 不属于本地 Harness 默认依赖。
+
 ### 1.3 不再提供的机制
 
 本架构不包含以下旧机制：
@@ -56,7 +58,7 @@ Lens 拒绝 Event Sourcing。RuntimeEvent、SSE、日志、Projection Decision�
 - Cookie Session、随机登录 Token、Pairing Token、CSRF 和 Origin 认证流程。
 - 独立 Review Route、独立 Review 实体、Review ModelAttempt 和 Approval 到期。`auto_approve` 使用 Policy Runtime 执行进程内 Auto Review。
 - Raw Result、PreparedResult 和 Content Store 三层结果处理。
-- Event Sourcing 和以事件日志重建 Canonical State。
+- Event Sourcing 和以事件日志作为运行时 Canonical State；可选兼容日志只能重建独立 SQLite projection。
 - 隐藏 Session Memory 或不带来源映射的 Context Object Store。
 - Root Agent 与 Subagent 之外的新 Agent 实体或专用执行状态机。
 - Windows Restricted Token、AppContainer、Linux namespaces、seccomp、cgroups 或强文件和网络隔离承诺。
@@ -873,7 +875,7 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | I8 | Call 判定使用 Policy Engine 实际读取的 Policy。`auto_approve` 必须先持久化 `state=WAITING`、`wait_reason=policy_review` 的 Call。Store 只保存 `auto_review_passed`。Auto Review 不创建 ModelAttempt，不保存模型调用记录。只有明确批准才能进入 `QUEUED`。完成判定后不因热加载重新检查 |
 | I9 | Call 必须先持久化再派发。连续 ordinal 立即进入在线分区，不能等待后续 block。分区严格按生成顺序执行。分类失败或冲突不明时必须降级为串行屏障。Execution admission 必须原子保留 Claim 和并发槽 |
 | I10 | 每个 Call 只保存一个规范化 Result。普通 Call 失败不自动终结 Run；模型流关闭后，全部 Call 必须先 `state=TERMINAL`，再按 `call_ordinal` 整批 Yield 并设置 `yielded_at`。Attempt 或所属 Step 非正常终结时，已创建 Call 必须形成可见副作用账本。每个 AgentSession 最多一个非终态 Run |
-| I11 | RuntimeEvent、日志、Agent IR、Evidence、Work Context、Projection Decision、Processed Context、Prepared Model Attempt、Cache Plan、Provider-visible fingerprint 和 Provider Cache 不代表业务事实。SQLite 已提交 Full Context 等 Canonical State 是唯一业务事实源，系统不得使用 Event Sourcing。业务提交递增 `state_revision`，可见运行 metadata 变化递增 `metadata_revision`。禁用 Strategy、Cache Planner 或缓存不得改变 Full Context、Policy、Call、Result、Recovery 或输出顺序 |
+| I11 | RuntimeEvent、日志、Agent IR、Evidence、Work Context、Projection Decision、Processed Context、Prepared Model Attempt、Cache Plan、Provider-visible fingerprint、Provider Cache 和可选 SQLite Event Log 不代表业务事实。SQLite 已提交 Full Context 等 Canonical State 是唯一业务事实源，系统不得使用 Event Sourcing。业务提交递增 `state_revision`，可见运行 metadata 变化递增 `metadata_revision`。禁用 Strategy、Cache Planner、缓存或兼容 Event Log 不得改变 Full Context、Policy、Call、Result、Recovery 或输出顺序 |
 | I12 | 执行中对象在启动时转为 `INTERRUPTED`，不得自动重试。迟到 Attempt 事件不得改变终态 |
 | I13 | 完整前端 HTTP 面必须复用 Canonical State、Runtime 和 Store 边界。Batch 与 Timeline 使用单一只读事务。HTTP Subagent mutation 使用持久化 replay。Projection Decision 只推进独立集合 revision。只读诊断不得泄露 Prompt、Secret、Pair 内容、日志正文或本地路径 |
 

@@ -197,6 +197,7 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - TLS 开关、证书和私钥。
 - SQLite 路径。
 - Artifact 目录。
+- `persistence.eventLog` 和 `persistence.contentStore`。
 - `mcpServers` endpoint、Header、timeout 和 output limit。
 - `lspServers` command、args、workspace、initialization options 和 frame/buffer limits。
 - 核心 migration。
@@ -609,8 +610,8 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 2. 读取并校验 `config/lens.jsonc`。
 3. 按已校验的 listener 和 TLS 配置绑定 HTTP 或 HTTPS，并进入 health-only 模式。启用 TLS 时不得回退到 HTTP。绑定失败使进程退出。
 4. 读取并校验 `pair.json`。
-5. 打开 SQLite。
-6. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7 和 `008-canonical-lifecycle-authority.sql` version 8。
+5. 打开 SQLite；默认只启用 SQLite/WAL 主路径。配置启用 `persistence.eventLog` 时，同时启用低开销 mutation capture，并在 SQLite 提交后追加兼容记录。启动只读取 Event Log 尾部 digest；尾部不可读时只禁用该兼容层，不阻断 SQLite readiness。完整 hash chain 在 `storage:rebuild` 读取日志时校验。
+6. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7、`008-canonical-lifecycle-authority.sql` version 8 和 `009-workspace-session-hierarchy.sql` version 9。
 7. 构造核心模块。
 8. 建立 Capability Registry。
 9. 执行 Recovery。
@@ -652,4 +653,4 @@ Workspace Skill loader 按 `skills`、`.agents/skills`、`.codex/skills` 的顺�
 
 `lsp_request` 的模型参数只有 `server_id`、可选 session ID、method 和 params。`lspServers` 是 restart-only executable authority；模型不能提供 command、args 或 cwd。`LspClientPool` 按 server/workspace/session 复用 stdio session，自动 initialize，并由 AbortSignal 发送取消。Pool close 对已初始化 session 发送 1 秒有界 `shutdown` 请求和 `exit` 通知，再对未退出进程执行有界 TERM/KILL；生命周期方法不经过模型输入。模型 method allowlist 不包含 initialize、shutdown、exit、`$/cancelRequest`、`workspace/applyEdit` 或 opaque execute-command；server-to-client request 返回 JSON-RPC `-32601`，不能被数字 ID 误判成 response。file URI、配置 workspace 和已存在祖先的真实路径必须留在 workspace；header、frame、buffer 和 notification queue 都有界。
 
-`007-lifecycle-state-outcome.sql` 增加 canonical lifecycle 列、历史 backfill 和 legacy-to-canonical 过渡 trigger。`008-canonical-lifecycle-authority.sql` 删除这些过渡 trigger，改为 canonical-to-legacy shadow trigger，并把唯一 live Run/Attempt 索引切到 canonical 字段。当前 Store 的 guard、查询和 mutation 以 canonical 字段为权威；legacy-only mutation 不反向投影。旧列和 CHECK 仍保留用于无损兼容，不是第二套业务状态机。
+`007-lifecycle-state-outcome.sql` 增加 canonical lifecycle 列、历史 backfill 和 legacy-to-canonical 过渡 trigger。`008-canonical-lifecycle-authority.sql` 删除这些过渡 trigger，改为 canonical-to-legacy shadow trigger，并把唯一 live Run/Attempt 索引切到 canonical 字段。`009-workspace-session-hierarchy.sql` 增加 Workspace、aggregate Session 和层级回填。当前 Store 的 guard、查询和 mutation 以 canonical 字段为权威；legacy-only mutation 不反向投影。旧列和 CHECK 仍保留用于无损兼容，不是第二套业务状态机。
