@@ -3,6 +3,14 @@
   "tls": { "enabled": false, "certFile": null, "keyFile": null },
   "database": { "path": "data/lens.db" },
   "artifacts": { "directory": "artifacts" },
+  "persistence": {
+    "eventLog": {
+      "enabled": false,
+      "path": "data/lens.events.jsonl",
+      "fsync": false
+    },
+    "contentStore": { "mode": "filesystem" }
+  },
   "providers": {
     "openai": {
       "adapter": "@ai-sdk/openai",

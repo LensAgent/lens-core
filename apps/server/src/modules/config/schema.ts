@@ -139,6 +139,20 @@ const PolicyValueSchema = Type.Union([
   Type.Literal('auto_approve')
 ])
 
+const PersistenceSchema = Type.Object({
+  eventLog: Type.Optional(Type.Object({
+    enabled: Type.Optional(Type.Boolean()),
+    path: Type.Optional(Type.String({ minLength: 1 })),
+    fsync: Type.Optional(Type.Boolean())
+  }, { additionalProperties: false })),
+  contentStore: Type.Optional(Type.Object({
+    mode: Type.Optional(Type.Union([
+      Type.Literal('filesystem'),
+      Type.Literal('content_addressed')
+    ]))
+  }, { additionalProperties: false }))
+}, { additionalProperties: false })
+
 export const HarnessConfigSchema = Type.Object(
   {
     listen: Type.Object(
@@ -151,6 +165,7 @@ export const HarnessConfigSchema = Type.Object(
     ),
     database: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
     artifacts: Type.Object({ directory: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+    persistence: Type.Optional(PersistenceSchema),
     mcpServers: Type.Optional(Type.Record(McpServerIdSchema, McpServerSchema)),
     lspServers: Type.Optional(Type.Record(LspServerIdSchema, LspServerSchema)),
     providers: Type.Record(Type.String({ minLength: 1 }), ProviderSchema),

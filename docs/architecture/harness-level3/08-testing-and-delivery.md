@@ -21,6 +21,16 @@
 
 一种测试不能替代另一种测试。
 
+## 1.1 SQLite-first 与兼容存储验证
+
+必须证明默认配置不创建 Event Log，且 Store 仍使用 SQLite/WAL、单连接写入、短事务、分页 revision 和 Recovery 路径。启用 `persistence.eventLog.enabled=true` 后，必须证明业务提交先成功，再追加 hash-chained JSONL record；关闭或写入失败不得改变 SQLite 结果。完整日志可以使用以下命令重建独立 projection：
+
+```bash
+pnpm run storage:rebuild -- --event-log data/lens.events.jsonl --output data/rebuilt.db
+```
+
+重建后必须比较 SQLite `state_revision`、关键实体计数、`PRAGMA foreign_key_check` 和 `PRAGMA quick_check`。该命令只接受完整生命周期日志；它不是 Event Sourcing 的业务运行路径。启用 `persistence.contentStore.mode=content_addressed` 时，验证相同 bytes 共享 digest 路径、不同 Artifact metadata 仍独立存在，并证明 purge 不会删除仍被其他 Artifact row 引用的文件。性能验证至少记录冷启动 migration 时间、首个 Snapshot、常用分页查询、Store mutation latency、数据库 page count/WAL size 和 Artifact bytes；兼容层关闭时不得把 Event Log I/O 纳入主路径。
+
 ## 2. Access 测试
 
 必须覆盖：
@@ -479,7 +489,7 @@ SQLite 集成测试必须执行完整 DDL，并启用 `PRAGMA foreign_keys=ON`�
 
 Preparation metadata 测试必须证明 Store 不能新增 format 1 行。新 Attempt 必须使用 format 2，并写齐全部必需字段，包括非 null `provider_cache_json`。DDL 中 format 1 的可空摘要必须保持可读，Route 必须返回 `null`。当前测试不得声称 `001-core.sql` 会把旧数据库转换为 format 1。
 
-`001-core.sql` 至 `008-canonical-lifecycle-authority.sql` 必须分别把 DDL/DML 和对应 `schema_migrations` 行原子提交。故障注入必须覆盖 DDL、DML 和写版本行失败。空库必须依次到达 version 8；已有 version 7 数据库必须保留原数据并原子升级到 version 8；version 8 失败时，version 7 schema 和数据保持不变，重新启动可以重试。验证必须证明八个 canonical-to-legacy trigger 存在、旧 trigger 已删除、legacy-only mutation 不改变 canonical 状态、唯一 live-object 索引使用 canonical 字段，以及 Call `QUEUED -> RUNNING -> TERMINAL/success -> yielded_at` 同时满足旧 CHECK 和 shadow projection。
+`001-core.sql` 至 `009-workspace-session-hierarchy.sql` 必须分别把 DDL/DML 和对应 `schema_migrations` 行原子提交。故障注入必须覆盖 DDL、DML 和写版本行失败。空库必须依次到达 version 9；已有 version 8 数据库必须保留原数据并原子升级到 version 9；version 9 失败时，version 8 schema 和数据保持不变，重新启动可以重试。验证必须证明八个 canonical-to-legacy trigger 存在、旧 trigger 已删除、legacy-only mutation 不改变 canonical 状态、唯一 live-object 索引使用 canonical 字段，以及 Call `QUEUED -> RUNNING -> TERMINAL/success -> yielded_at` 同时满足旧 CHECK 和 shadow projection。
 
 Cache Planner 不得把旧 `volatile` 或 Dynamic Tail metadata 转换或读取为 Segment stability。Format 2 Attempt 只能写显式 `stable|dynamic|unknown` 和 Prefix Barrier。
 
@@ -701,7 +711,7 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 
 发布前必须满足：
 
-- 空库按顺序原子应用 `001-core.sql` version 1 至 `008-canonical-lifecycle-authority.sql` version 8。已有 version 7 数据库原子升级到 version 8，并保留原数据、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。
+- 空库按顺序原子应用 `001-core.sql` version 1 至 `009-workspace-session-hierarchy.sql` version 9。已有 version 8 数据库原子升级到 version 9，并保留原数据、Workspace、aggregate Session、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。
 - Access 白名单合同通过。
 - 完整 HTTP Route Schema、Runtime Snapshot、历史分页和 SSE 握手合同通过。
 - Config 和 Adapter 合同通过。

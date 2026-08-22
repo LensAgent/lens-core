@@ -14,6 +14,7 @@ import { userQuestionFromArguments } from '../capability/core.js'
 import { analyzeCapabilityEffect, isAllowedLspMethod, isLspWriteMethod } from '../capability/effects.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
 import { analysesConflict, failClosedConcurrency, fileClaim } from '../scheduler/concurrency.js'
+import type { ContentAddressedStore } from '../store/content-store.js'
 import type { LensStore } from '../store/store.js'
 import { ArtifactCoordinator } from './artifact-coordinator.js'
 import { normalizeAdapterResult } from './result-normalizer.js'
@@ -64,7 +65,8 @@ export class DirectCallRuntime {
     artifactCoordinator = new ArtifactCoordinator(),
     private readonly outputLimitFor: (definition: CapabilityDefinition) => number =
       (definition) => definition.outputLimitBytes,
-    private readonly logs?: StructuredLogRecorder
+    private readonly logs?: StructuredLogRecorder,
+    private readonly contentStore?: ContentAddressedStore
   ) {
     this.#limits = limits
     this.artifactCoordinator = artifactCoordinator
@@ -279,7 +281,12 @@ export class DirectCallRuntime {
         return
       }
       const normalized = normalizeAdapterResult(output, this.outputLimitFor(registered.definition))
-      const artifacts = await persistArtifacts(this.artifactRoot, this.artifactCoordinator, normalized.artifacts)
+      const artifacts = await persistArtifacts(
+        this.artifactRoot,
+        this.artifactCoordinator,
+        normalized.artifacts,
+        this.contentStore
+      )
       try {
         await this.store.completeCall({
           callId: lease.callId,
@@ -293,8 +300,7 @@ export class DirectCallRuntime {
         })
       } catch (error) {
         await Promise.all(artifacts.map(async (artifact) => {
-          await rm(artifact.filePath, { force: true })
-          await this.artifactCoordinator.unregister(artifact.filePath)
+          await discardPersistedArtifact(artifact.filePath, this.artifactCoordinator, this.contentStore)
         }))
         throw error
       } finally {
@@ -413,7 +419,8 @@ function normalizeError(error: unknown): Pick<LensError, 'code' | 'safeMessage'>
 async function persistArtifacts(
   root: string,
   coordinator: ArtifactCoordinator,
-  candidates: NonNullable<AdapterOutput['artifacts']>
+  candidates: NonNullable<AdapterOutput['artifacts']>,
+  contentStore?: ContentAddressedStore
 ): Promise<readonly {
   readonly artifactId: string
   readonly filePath: string
@@ -422,6 +429,34 @@ async function persistArtifacts(
   readonly mediaType: string
 }[]> {
   if (candidates.length === 0) return []
+  if (contentStore !== undefined) {
+    const persisted: Array<{
+      artifactId: string
+      filePath: string
+      sha256: string
+      byteLength: number
+      mediaType: string
+    }> = []
+    try {
+      for (const candidate of candidates) {
+        const artifactId = createId('artifact')
+        const safeName = candidate.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || 'artifact.bin'
+        const stored = await contentStore.put(candidate.bytes, `${artifactId.replace(':', '_')}-${safeName}`)
+        persisted.push({
+          artifactId,
+          filePath: stored.path,
+          sha256: stored.sha256,
+          byteLength: stored.byteLength,
+          mediaType: candidate.mediaType
+        })
+      }
+      return persisted
+    } catch (error) {
+      await Promise.all(persisted.map((artifact) =>
+        discardPersistedArtifact(artifact.filePath, coordinator, contentStore)))
+      throw error
+    }
+  }
   await mkdir(root, { recursive: true })
   const persisted: Array<{
     artifactId: string
@@ -472,9 +507,18 @@ async function persistArtifacts(
     return persisted
   } catch (error) {
     await Promise.all(persisted.map(async (artifact) => {
-      await rm(artifact.filePath, { force: true })
-      await coordinator.unregister(artifact.filePath)
+      await discardPersistedArtifact(artifact.filePath, coordinator, contentStore)
     }))
     throw error
   }
+}
+
+async function discardPersistedArtifact(
+  path: string,
+  coordinator: ArtifactCoordinator,
+  contentStore?: ContentAddressedStore
+): Promise<void> {
+  if (contentStore === undefined) await rm(path, { force: true })
+  else await contentStore.discard(path)
+  await coordinator.unregister(path)
 }

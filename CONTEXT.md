@@ -74,7 +74,9 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **热加载**：Config Runtime 在完整文件通过 Schema 校验后原子替换当前配置。新 Policy 只影响尚未完成判定的 Call。
 
-**重启加载**：监听地址、TLS 文件、数据库位置、Artifact 目录、`mcpServers`、`lspServers` 和 migration 只能在重启时应用。
+**重启加载**：监听地址、TLS 文件、数据库位置、Artifact 目录、`persistence`、`mcpServers`、`lspServers` 和 migration 只能在重启时应用。
+
+**SQLite-first 持久化**：SQLite/WAL、Store Actor、短事务、分页索引和 Recovery 是 v1 默认主路径及业务事实源。`persistence.eventLog` 是可选的提交后 hash-chained SQL 兼容日志，只用于 replay/rebuild、迁移和诊断，不是 Event Sourcing；`persistence.contentStore.mode=content_addressed` 只复用相同 Artifact bytes，不改变 Artifact metadata、引用或清理所有权。PostgreSQL/MySQL Server 不是本地默认依赖。
 
 **v1 扩展边界**：v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 migration 或 `Context Build Hook`。v1 只加载仓库内注册的核心 Adapter 和 Capability。插件属于 v2+ 候选能力，不能作为当前配置或运行时合同。
 

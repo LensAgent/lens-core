@@ -43,7 +43,8 @@ import {
   type ProviderNeutralSegment
 } from '../context/builder.js'
 import type { ProjectionDecision } from '../context/projection.js'
-import type { SqliteDatabase } from './database.js'
+import { takeCapturedMutations, type SqliteDatabase } from './database.js'
+import type { CapturedSqlStatement, SqliteEventLog } from './event-log.js'
 
 type Row = Readonly<Record<string, unknown>>
 
@@ -179,15 +180,18 @@ export class LensStore {
   readonly #workContextProjectionCache = new Map<string, WorkContextProjectionCacheEntry[]>()
   readonly #artifacts: ArtifactCoordinator
   readonly #logs: StructuredLogRecorder | undefined
+  readonly #eventLog: SqliteEventLog | undefined
 
   constructor(
     readonly database: SqliteDatabase,
     readonly events: EventBus,
     artifacts?: ArtifactCoordinator,
-    logs?: StructuredLogRecorder
+    logs?: StructuredLogRecorder,
+    eventLog?: SqliteEventLog
   ) {
     this.#artifacts = artifacts ?? new ArtifactCoordinator()
     this.#logs = logs
+    this.#eventLog = eventLog
     const revision = this.database.prepare(
       'SELECT state_revision FROM instance_state WHERE singleton_id = 1'
     ).pluck().get() as number
@@ -466,29 +470,33 @@ export class LensStore {
 
   async saveFrontendReplay(input: FrontendIngress, response: unknown, taskId?: string): Promise<void> {
     await this.#writeMutex.runExclusive(() => {
-      const existing = this.database.prepare(`
-        SELECT request_digest FROM frontend_ingress_requests
-        WHERE client_id = ? AND route = ? AND request_id = ?
-      `).get(input.clientId, input.route, input.requestId) as Row | undefined
-      if (existing !== undefined) {
-        if (stringField(existing, 'request_digest') !== input.requestDigest) {
-          throw lensError('MESSAGE_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+      const transaction = this.database.transaction(() => {
+        const existing = this.database.prepare(`
+          SELECT request_digest FROM frontend_ingress_requests
+          WHERE client_id = ? AND route = ? AND request_id = ?
+        `).get(input.clientId, input.route, input.requestId) as Row | undefined
+        if (existing !== undefined) {
+          if (stringField(existing, 'request_digest') !== input.requestDigest) {
+            throw lensError('MESSAGE_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+          }
+          return false
         }
-        return
-      }
-      this.database.prepare(`
-        INSERT INTO frontend_ingress_requests(
-          client_id, route, request_id, request_digest, task_id, response_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        input.clientId,
-        input.route,
-        input.requestId,
-        input.requestDigest,
-        taskId ?? null,
-        canonicalJson(response),
-        now()
-      )
+        this.database.prepare(`
+          INSERT INTO frontend_ingress_requests(
+            client_id, route, request_id, request_digest, task_id, response_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          input.clientId,
+          input.route,
+          input.requestId,
+          input.requestDigest,
+          taskId ?? null,
+          canonicalJson(response),
+          now()
+        )
+        return true
+      })()
+      if (transaction) this.#appendEventLog(takeCapturedMutations(this.database), null)
     })
   }
 
@@ -3417,7 +3425,11 @@ export class LensStore {
         if (retained !== undefined) continue
         this.database.prepare('DELETE FROM artifacts WHERE artifact_id = ?').run(artifactId)
         const path = artifactPathByArtifact.get(artifactId)
-        if (path !== undefined) deletedArtifactPaths.push(path)
+        if (path !== undefined && this.database.prepare(
+          'SELECT 1 FROM artifacts WHERE file_path = ? LIMIT 1'
+        ).get(path) === undefined) {
+          deletedArtifactPaths.push(path)
+        }
       }
       // 9. Owner-scoped collection revisions; global `tasks` and `calls` bump via
       //    `#write` collection keys.
@@ -5620,6 +5632,7 @@ export class LensStore {
         return this.#contextRevisionResponse(sessionId)
       })
       const result = transaction()
+      this.#appendEventLog(takeCapturedMutations(this.database), null)
       this.#workContextProjectionCache.delete(agentId)
       return result
     }))
@@ -5693,7 +5706,9 @@ export class LensStore {
         }
         return { cached, rejected }
       })
-      return transaction()
+      const result = transaction()
+      this.#appendEventLog(takeCapturedMutations(this.database), null)
+      return result
     })
   }
 
@@ -7843,6 +7858,7 @@ export class LensStore {
         return { result: scopedResult, revision: BigInt(this.#stateRevision()) }
       })
       const committed = transaction()
+      const mutations = takeCapturedMutations(this.database)
       if (committed.revision !== null) {
         this.events.updateCommittedRevision(committed.revision)
         this.events.publish({
@@ -7862,8 +7878,28 @@ export class LensStore {
         })
         this.#logCommittedRuntimeChanges(committed.result.changes, String(committed.revision))
       }
+      this.#appendEventLog(mutations, committed.revision === null ? null : String(committed.revision))
       return committed.result.value
     })
+  }
+
+  #appendEventLog(statements: readonly CapturedSqlStatement[], stateRevision: string | null): void {
+    if (this.#eventLog === undefined || statements.length === 0) return
+    try {
+      this.#eventLog.append({
+        transactionId: createId('sqlite-tx'),
+        stateRevision,
+        statements
+      })
+    } catch (error) {
+      tryWriteLog(this.#logs, {
+        level: 'warn',
+        class: 'diagnostic',
+        event: 'storage.event_log.append_failed',
+        component: 'store',
+        ...(error instanceof Error ? { error: error.message } : {})
+      })
+    }
   }
 
   #logCommittedRuntimeChanges(changes: readonly ChangedEntityRef[], stateRevision: string): void {
