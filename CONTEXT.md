@@ -96,7 +96,11 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 ## Task 与 Agent
 
-**Task**：Agent 的容器。一个 Task 可以有多个 Root Agent。
+**Workspace**：用户可见的资源容器。它包含 Task，并保存服务端受控的 `root`。v1 的 `root` 固定为 `.`，客户端路径不能覆盖它。
+
+**Task**：Workspace 中的工作容器。一个 Task 可以有多个用户可见的聚合 Session 和多个 Root Agent。
+
+**Session**：用户可见的聚合资源。它连接一个 Workspace、一个 Task、一个 Root Agent 和同一 Session 中的全部 Agent。它不是 Agent 的 Context 存储。
 
 **Agent**：Lens 管理的执行主体。Root Agent 和 Subagent 使用同一个实体和状态机。
 
@@ -108,7 +112,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **`subagent_list`**：Snapshot 中按 `task_id + parent_agent_id` 查询生成的直接 Child 列表。
 
-**AgentSession**：每个 Agent 唯一的 Session。它保存 PendingMessage 顺序、Full Context 顺序和 Full Context revision。当前非终态 Run 通过 Session 上的唯一性查询取得。
+**AgentSession**：每个 Agent 唯一的内部运行 Session。它保存 PendingMessage 顺序、Full Context 顺序和 Full Context revision。当前非终态 Run 通过 AgentSession 上的唯一性查询取得。它不是用户可见的聚合 `Session`。
 
 **Run**：Agent 的一次连续执行。每个 AgentSession 最多有一个非终态 Run。Run 累计本次执行已经消费的目标 Message，并保存两个 Step pending 标记。
 
@@ -330,7 +334,10 @@ Migration 007 把旧 Run/Step/ModelAttempt `status` 和 Call `state` 投影为 c
 ## 核心关系
 
 ```text
-Task 1 -- N Agent
+Workspace 1 -- N Task
+Task 1 -- N Session
+Session 1 -- 1 Root Agent
+Session 1 -- N Agent
 Agent 0..1 parent -- N direct child Agent
 Agent 1 -- 1 AgentSession
 AgentSession 1 -- N Run
@@ -347,8 +354,8 @@ AgentSession 1 -- N PendingMessage
 
 ## 命名规则
 
-- 使用 `Task`，不要使用 `Thread`、`Plan` 或 `Conversation` 指代同一对象。
-- 使用 `AgentSession` 指代 Agent 的唯一 Session。Access 不存在登录 Session。
+- 使用 `Workspace`、`Task` 和 `Session` 指代用户可见的导航资源。
+- 使用 `AgentSession` 指代 Agent 的内部运行 Session。Access 不存在登录 Session。
 - 使用 `Root Agent` 和 `Subagent` 描述关系，不要把它们写成两种实体。
 - 使用 `ContextItem`，不要使用旧术语 `ContextEntry`。
 - 使用 `ModelAttempt` 表示一次 Provider 请求，不要把 retry 或 fallback 写成覆盖原 Step 输入。

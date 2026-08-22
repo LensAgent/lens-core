@@ -48,8 +48,21 @@ CREATE TABLE collection_revisions (
   updated_at TEXT NOT NULL
 ) STRICT;
 
+CREATE TABLE workspaces (
+  workspace_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  root TEXT NOT NULL,
+  archived_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  )
+) STRICT;
+
 CREATE TABLE tasks (
   task_id TEXT PRIMARY KEY,
+  workspace_id TEXT REFERENCES workspaces(workspace_id) ON DELETE RESTRICT,
   title TEXT NOT NULL,
   agent_seq_high_water INTEGER NOT NULL DEFAULT 0 CHECK (
     agent_seq_high_water BETWEEN 0 AND 9007199254740991
@@ -63,9 +76,24 @@ CREATE TABLE tasks (
   )
 ) STRICT;
 
+CREATE TABLE sessions (
+  session_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE RESTRICT,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  root_agent_id TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  archived_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  )
+) STRICT;
+
 CREATE TABLE agents (
   agent_id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+  session_id TEXT REFERENCES sessions(session_id) ON DELETE RESTRICT,
   parent_agent_id TEXT REFERENCES agents(agent_id) ON DELETE RESTRICT,
   is_subagent INTEGER GENERATED ALWAYS AS (
     CASE WHEN parent_agent_id IS NULL THEN 0 ELSE 1 END
@@ -102,13 +130,15 @@ CREATE TABLE agent_sessions (
 ) STRICT;
 ```
 
-Migration 必须插入唯一 `singleton_id=1` 行。每个客户端可见业务事务必须递增 `instance_state.state_revision`。事务只要改变某个 `Page<T>.items` 的任一 wire 字段、成员、排序或过滤结果，就必须在同一事务中递增对应 `collection_revisions` 行。`collection_key` 使用规范化 Route 集合和 owner ID，例如 `tasks`、`task:<id>:agents`、`agent:<id>:runs`、`agent:<id>:model-attempts`、`run:<id>:steps`、`step:<id>:attempts`、`step:<id>:partitions`、`step:<id>:calls`、`calls`、`agent:<id>:context-overrides` 和 `agent:<id>:projection-decisions`。无关集合不得递增。Projection Decision 只递增独立 Projection collection revision。它不得递增业务集合 revision、Context revision 或 `state_revision`。Provider Cache 诊断、日志和纯读取不得递增任何集合 revision。
+Migration 必须插入唯一 `singleton_id=1` 行。Migration 009 创建默认 Workspace `workspace:default`，并把 `root` 固定为 `.`。它把旧 Task 归属到该 Workspace，并从 Root Agent 的内部 AgentSession 回填 aggregate Session。每个客户端可见业务事务必须递增 `instance_state.state_revision`。事务只要改变某个 `Page<T>.items` 的任一 wire 字段、成员、排序或过滤结果，就必须在同一事务中递增对应 `collection_revisions` 行。`collection_key` 使用规范化 Route 集合和 owner ID，例如 `workspaces`、`workspace:<id>:tasks`、`task:<id>:sessions`、`session:<id>:agents`、`tasks`、`task:<id>:agents`、`agent:<id>:runs`、`agent:<id>:model-attempts`、`run:<id>:steps`、`step:<id>:attempts`、`step:<id>:partitions`、`step:<id>:calls`、`calls`、`agent:<id>:context-overrides` 和 `agent:<id>:projection-decisions`。无关集合不得递增。Projection Decision 只递增独立 Projection collection revision。它不得递增业务集合 revision、Context revision 或 `state_revision`。Provider Cache 诊断、日志和纯读取不得递增任何集合 revision。
 
 Store 必须验证 Parent 与 Child 属于同一 Task。Store 必须拒绝 Parent 环。
 
 `is_subagent` 是生成列。`subagent_list` 不是数据库字段。
 
-Task 只有在全部运行对象终态后才能设置 `archived_at`。归档后，Store 必须拒绝新 Message、Run、Step、Call、Context 修改和 Capability 刷新。恢复操作清除 `archived_at` 和 `purge_after`。受控清理只接受已归档 Task。
+`Session` 是用户可见的聚合资源。`AgentSession` 是每个 Agent 独有的内部运行资源。Root Agent 创建 Session 和自己的 AgentSession。Subagent 创建自己的 AgentSession，并复用 Parent Agent 的 aggregate Session。Session 归属由 `agents.session_id` 生成，不能由客户端单独提交。
+
+Task 只有在全部运行对象终态后才能设置 `archived_at`。归档后，Store 必须拒绝新 Message、Run、Step、Call、Context 修改和 Capability 刷新。aggregate Session 只有在其全部 AgentSession 没有非终态 Run、ModelAttempt、Call 或 PendingMessage 后才能归档。归档后的 Session 也拒绝 Agent、Assignment、Compaction 和标题修改。Workspace 只有在没有活动 Task 和运行对象后才能归档。恢复 Session 前，所属 Task 和 Workspace 必须活动。恢复操作清除对应资源的归档字段。受控清理只接受已归档 Task。
 
 ## 4. Message 与 PendingMessage
 
@@ -876,6 +906,18 @@ CREATE TABLE agent_plans (
 ## 10. 索引
 
 ```sql
+CREATE INDEX idx_tasks_workspace_archive
+  ON tasks(workspace_id, archived_at, updated_at, task_id);
+
+CREATE INDEX idx_sessions_task_order
+  ON sessions(task_id, created_at, session_id);
+
+CREATE INDEX idx_sessions_workspace_order
+  ON sessions(workspace_id, created_at, session_id);
+
+CREATE INDEX idx_agents_session_order
+  ON agents(session_id, created_seq, agent_id);
+
 CREATE INDEX idx_agents_task_parent
   ON agents(task_id, parent_agent_id, created_seq);
 
@@ -964,7 +1006,7 @@ Store 提交完整 Compaction 时，先追加 Compaction Message、TurnGroup 和
 
 Runtime 内部状态转换也必须匹配当前状态和 revision。CAS 失败时，协调器重新读取对象。它不得重复外部动作。
 
-每个客户端可见业务事务必须递增 `instance_state.state_revision`。Runtime Snapshot 在一个只读事务中读取该值和有界运行状态。它只读取未归档 Task、Agent 摘要、Session revision/高水位、PendingMessage、非终态 Run、当前 Step、关联 Attempt/Partition/Call、attention 和 Capability 摘要。Snapshot Query 可以计算 `subagent_list`、Capability Catalog 和 Partition 状态。
+每个客户端可见业务事务必须递增 `instance_state.state_revision`。Runtime Snapshot 在一个只读事务中读取该值和有界运行状态。它只读取未归档 Task、Agent 摘要、内部 AgentSession revision/高水位、PendingMessage、非终态 Run、当前 Step、关联 Attempt/Partition/Call、attention 和 Capability 摘要。Workspace、aggregate Session 和 Session Agent Tree 使用正式 Route。Snapshot Query 可以计算 `subagent_list`、Capability Catalog 和 Partition 状态。
 
 终态历史通过 keyset pagination Route 读取。opaque cursor 至少绑定 Route、过滤条件摘要、稳定排序键和集合 revision。归档 Task 的历史集合不可变，可以跨页复用 cursor。Agent Context 使用 `context_revision`。其他活动 SQLite 集合使用对应 `collection_revisions` 行。同一集合任一返回 item 的 wire 表示、成员、排序或过滤结果变化时，旧 cursor 失效并返回 `PAGE_REVISION_CONFLICT`。
 
@@ -1013,7 +1055,7 @@ Result normalizer 必须在写稳定路径前，持有 Artifact Coordinator 锁�
 6. 删除 Agent 的 Loaded、Assigned 和 Session 行。
 7. 按 `parent_agent_id` 从叶到根删除 Agent。
 8. 删除不再被 ContextItem 引用的候选 Artifact metadata。
-9. 删除该 Task 所有 owner-scoped `collection_revisions` 行，并递增 `tasks`、`calls` 等仍存在的受影响全局集合 revision。
+9. 删除该 Task 的内部 owner-scoped `collection_revisions` 行。对被删除的正式 Task Session 和 Session Agent 集合递增 collection revision，使已有 cursor 失效。然后递增 `tasks`、Workspace Task 和 `calls` 等仍存在的受影响集合 revision。
 10. 最后删除 Task 行。
 
 任一引用检查失败时，Command 返回 `PURGE_REFERENCE_CONFLICT`，并且不得部分删除。Artifact 文件删除失败时，数据库清理保持已提交。后续 Artifact 清理任务重试文件删除。
@@ -1030,9 +1072,11 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 ```
 
-v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库依次执行 version 1 至 version 8：`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql`、`005-mcp-mrtr.sql`、`006-ptc-parent-call.sql`、`007-lifecycle-state-outcome.sql` 和 `008-canonical-lifecycle-authority.sql`。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`；version 6 增加 `calls.parent_call_id` 和索引；version 7 增加 lifecycle 列、backfill、legacy-to-canonical trigger 和索引；version 8 反转 trigger 方向并把唯一 live-object 索引切到 canonical 字段。其他 `owner_id` 和任意未知历史版本不属于当前合同。
+v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库依次执行 version 1 至 version 9：`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql`、`005-mcp-mrtr.sql`、`006-ptc-parent-call.sql`、`007-lifecycle-state-outcome.sql`、`008-canonical-lifecycle-authority.sql` 和 `009-workspace-session-hierarchy.sql`。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`；version 6 增加 `calls.parent_call_id` 和索引；version 7 增加 lifecycle 列、backfill、legacy-to-canonical trigger 和索引；version 8 反转 trigger 方向并把唯一 live-object 索引切到 canonical 字段；version 9 创建 Workspace 和 aggregate Session，并回填旧 Task、Root Agent 和 Subagent 的归属。其他 `owner_id` 和任意未知历史版本不属于当前合同。
 
-每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 至 version 8 任一失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 至 version 9 任一失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+
+Migration 009 不能使用带非空默认值的 `ALTER TABLE ... ADD COLUMN ... REFERENCES`。SQLite 在启用 foreign key 时拒绝该形式。Migration 先添加 `tasks.workspace_id` 外键列，再回填 `workspace:default`。当前 Store 的所有 Task 写入口都显式写入 Workspace ID。
 
 DDL 中的 format 1 只用于无损读取兼容。当前 Runtime 没有导入或升级 format 1 的入口。Route 遇到 format 1 的可空字段时必须返回 `null`，不能把缺失摘要显示为已验证值。Format 2 Cache Plan 只写显式 Segment stability、Prefix Barrier 和 `prefix_reachable`。Cache Planner 不得读取旧 `volatile` 或 Dynamic Tail 字段作为 stability 输入。
 

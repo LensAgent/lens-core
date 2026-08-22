@@ -71,6 +71,12 @@ function migrate(database: SqliteDatabase, migrationPath: string): void {
     8,
     readFileSync(resolve(dirname(migrationPath), '008-canonical-lifecycle-authority.sql'), 'utf8')
   )
+  applySqlMigrationAtomically(
+    database,
+    'core',
+    9,
+    readFileSync(resolve(dirname(migrationPath), '009-workspace-session-hierarchy.sql'), 'utf8')
+  )
 }
 
 export function applySqlMigrationAtomically(

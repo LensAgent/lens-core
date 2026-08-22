@@ -43,7 +43,7 @@ Command Catalog 不固定数量。核心 Command 分为：
 
 | 分类 | Command |
 |---|---|
-| Task/Agent | `CreateTask`、`CreateAgent`、`CreateSubagent`、`ForkAgentContext`、`ArchiveTask`、`RestoreTask`、`PurgeArchivedTask`、`RetryFailedRun` |
+| Workspace/Task/Agent | `CreateWorkspace`、`CreateSession`、`CreateSessionAgent`、`CreateTask`、`CreateAgent`、`CreateSubagent`、`ForkAgentContext`、`ArchiveWorkspace`、`RestoreWorkspace`、`ArchiveSession`、`RestoreSession`、`ArchiveTask`、`RestoreTask`、`PurgeArchivedTask`、`RetryFailedRun` |
 | Message/Context | `EnqueueMessage`、`BroadcastMessage`、`EditContext`、`SetContextOverride`、`DeleteContextOverride`、`SetContextVisibility`、`ReorderContext`、`ResetProjectionDecisions`、`CacheProjectionDecisions`、`CommitCompaction`、`CommitReactiveCompaction` |
 | Capability | `RefreshAgentCapabilities`、`LoadAgentCapabilities`、`UnloadAgentCapabilities` |
 | Run/Step/Attempt | `BeginStep`、`PrepareModelAttempt`、`PrepareOperationModelAttempt`、`StartModelAttempt`、`MarkAttemptContentStarted`、`CompleteCompactionAttempt`、`CloseModelStream`、`FailModelStream`、`FailOperationModelAttempt`、`FailStepPreparation`、`FailAutomaticCompactionRun` |
@@ -60,20 +60,28 @@ v1 不允许替换 Store Port。核心 Store 不在事务内执行外部 callbac
 
 Command 同时修改多个对象时，按以下顺序读取：
 
-1. Task。
-2. Agent。
-3. AgentSession。
-4. Run。
-5. Step。
-6. ModelAttempt 和 Attempt Capability Schema。
-7. CallPartition。
-8. Call。
-9. Result 和 Artifact。
-10. Message、PendingMessage、TurnGroup、ContextItem、ContextOverride 和 Projection Decision。
+1. Workspace。
+2. Task。
+3. aggregate Session。
+4. Agent。
+5. AgentSession。
+6. Run。
+7. Step。
+8. ModelAttempt 和 Attempt Capability Schema。
+9. CallPartition。
+10. Call。
+11. Result 和 Artifact。
+12. Message、PendingMessage、TurnGroup、ContextItem、ContextOverride 和 Projection Decision。
 
 统一顺序减少逻辑死锁和状态遗漏。SQLite 仍只有一个写事务。
 
-## 4. Task 与 Agent Command
+## 4. Workspace、Task、Session 与 Agent Command
+
+`CreateWorkspace` 只接受名称。Store 生成 `workspace_id`，并把 `root` 固定为 `.`。客户端不能提交本地路径。
+
+`CreateSession` 接受已有 Task、标题、模型默认值、Policy 预设和可选初始 Prompt。Store 在一个事务中创建 aggregate Session、Root Agent、该 Agent 的 AgentSession、Assignment、可选初始 Context 和 `READY` Run，并设置 `initial_step_pending=true`。响应同时返回 aggregate Session、Root Agent、Assignment、内部 AgentSession 和 Run。
+
+`CreateSessionAgent` 当前要求 `parent_agent_id`。Store 验证 Parent 属于目标 aggregate Session，再在一个事务中创建 Subagent、独立 AgentSession、Assignment、可选初始 Context 和 `READY` Run。它复用 Parent 的 aggregate Session。
 
 ### 4.1 `CreateTask`
 
@@ -93,6 +101,7 @@ Command 同时修改多个对象时，按以下顺序读取：
 4. 创建唯一 AgentSession。
 5. 写 Assigned Capabilities 和 eager Loaded Capabilities。
 6. 创建初始 Message 和 ContextItem。
+7. 正式 Session 创建请求可以创建 `READY` Run，并在响应中返回 Run。
 
 空的可选初始内容不得创建空 Message。
 
@@ -108,7 +117,7 @@ Compaction 或 Context 复制计划必须在事务前准备。输入包含 Paren
 2. 验证 Parent revision。
 3. 验证 Context revision 和 high-water。
 4. 递增 Task Agent 顺序号。
-5. 创建 Subagent 和 Session。
+5. 创建 Subagent 和独立 AgentSession，并复用 Parent 的 aggregate Session。
 6. 写复制后的 Message、TurnGroup 和 ContextOverride。
 7. 写 Result 和 Artifact 引用 ContextItem。
 8. 写 Assigned 和 Loaded Capability 副本。
@@ -135,6 +144,10 @@ Message、TurnGroup 和适用 ContextOverride 必须复制并重映射。Result 
 `ArchiveTask` 输入包含 Task ID、`expected_revision` 和可选 `purge_after`。Store 必须验证 Task 中没有非终态 Run、Step、ModelAttempt 或 Call。事务设置归档字段，并递增 Task revision 和 `state_revision`。
 
 `RestoreTask` 只接受尚未清理的归档 Task。事务清除归档字段，并递增两个 revision。
+
+`ArchiveSession` 必须验证该 aggregate Session 下没有非终态 Run、ModelAttempt、Call 或 PendingMessage。事务设置 Session 归档字段，并递增 Session revision、Task Session collection revision 和 `state_revision`。归档后拒绝 Agent、Capability、Context、Run、Step、Attempt、Call、Compaction 和标题写入。`RestoreSession` 只允许所属 Task 和 Workspace 活动，并清除 Session 归档字段。
+
+`ArchiveWorkspace` 必须验证没有活动 Task 和运行对象。它只更新 Workspace 自身，不级联归档 Task 或 Session。`RestoreWorkspace` 只清除 Workspace 归档字段。
 
 `PurgeArchivedTask` 的文件扫描和引用计划在事务前准备。Store 在事务中重新验证 Task revision、终态条件、跨 Task Result/Artifact 引用和清理计划摘要。任一冲突返回 `PURGE_REFERENCE_CONFLICT`。成功事务必须按 03 分册第 14 节的叶到根顺序删除 Task 图、owner-scoped collection revision 和无引用 metadata。它不得依赖 Task 顶层 cascade 穿过自引用 `RESTRICT`。事务递增 `state_revision` 和仍存在的受影响全局集合 revision。提交后 Artifact 清理任务删除文件。文件删除失败不回滚数据库事务。
 

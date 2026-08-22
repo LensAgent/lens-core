@@ -113,6 +113,29 @@ function decimalInRange(value: string, maximum: bigint): boolean {
 const TaskBody = Type.Object({
   title: Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 })
 }, { additionalProperties: false })
+const WorkspaceBody = Type.Object({ name: ShortText }, { additionalProperties: false })
+const WorkspacePatchBody = Type.Object({ name: ShortText, expected_revision: Revision }, { additionalProperties: false })
+const SessionPatchBody = Type.Object({ title: ShortText, expected_revision: Revision }, { additionalProperties: false })
+const ArchiveQuery = Type.Union([Type.Literal('active'), Type.Literal('archived'), Type.Literal('all')])
+const WorkspacePageQuery = Type.Object({
+  ...PageQueryProperties,
+  archive: Type.Optional(ArchiveQuery)
+}, { additionalProperties: false })
+const SessionBody = Type.Object({
+  title: ShortText,
+  model_reference: Type.Optional(ModelRef),
+  model_reasoning_effort: Type.Optional(Identifier),
+  policy_preset: Type.Optional(ShortText),
+  initial_prompt: Type.Optional(Text)
+}, { additionalProperties: false })
+const SessionAgentBody = Type.Object({
+  parent_agent_id: Id,
+  name: ShortText,
+  model_reference: Type.Optional(ModelRef),
+  model_reasoning_effort: Type.Optional(Identifier),
+  policy_preset: Type.Optional(ShortText),
+  initial_prompt: Type.Optional(Text)
+}, { additionalProperties: false })
 const AgentBody = Type.Object({
   name: ShortText,
   model_reference: Type.Optional(ModelRef),
@@ -456,6 +479,57 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   }, '/api/v1/capabilities', { kind: request.query.kind ?? null, query: request.query.query ?? null }, request.query,
   dependencies, (item) => [item.kind, item.capability_id, item.definition_version]), request.id))
 
+  app.get('/api/v1/workspaces', { schema: { querystring: WorkspacePageQuery } }, async (request) => success(
+    paginateStorePage(
+      (window) => dependencies.store.workspacePage(request.query.archive ?? 'active', window),
+      '/api/v1/workspaces', { archive: request.query.archive ?? 'active' }, request.query, dependencies,
+      (item) => [String(item.created_at), String(item.workspace_id)]
+    ), request.id
+  ))
+  app.post('/api/v1/workspaces', { schema: { body: WorkspaceBody } }, async (request, reply) => reply.status(201).send(success(
+    await dependencies.store.createWorkspace(request.body.name), request.id
+  )))
+  app.get('/api/v1/workspaces/:workspace_id', { schema: {
+    params: IdParams('workspace_id'), querystring: Empty
+  } }, async (request) => success(
+    dependencies.store.workspaceDetail(request.params.workspace_id), request.id
+  ))
+  app.patch('/api/v1/workspaces/:workspace_id', { schema: {
+    params: IdParams('workspace_id'), body: WorkspacePatchBody
+  } }, async (request) => success(
+    await dependencies.store.updateWorkspace(
+      request.params.workspace_id, request.body.expected_revision, request.body.name
+    ), request.id
+  ))
+  app.post('/api/v1/workspaces/:workspace_id/archive', { schema: {
+    params: IdParams('workspace_id'), body: ExpectedRevisionBody
+  } }, async (request) => success(
+    await dependencies.store.archiveWorkspace(request.params.workspace_id, request.body.expected_revision), request.id
+  ))
+  app.post('/api/v1/workspaces/:workspace_id/restore', { schema: {
+    params: IdParams('workspace_id'), body: ExpectedRevisionBody
+  } }, async (request) => success(
+    await dependencies.store.restoreWorkspace(request.params.workspace_id, request.body.expected_revision), request.id
+  ))
+  app.get('/api/v1/workspaces/:workspace_id/tasks', { schema: {
+    params: IdParams('workspace_id'), querystring: WorkspacePageQuery
+  } }, async (request) => success(
+    paginateStorePage(
+      (window) => dependencies.store.workspaceTasksPage(
+        request.params.workspace_id, request.query.archive ?? 'active', window
+      ),
+      `/api/v1/workspaces/${request.params.workspace_id}/tasks`,
+      { archive: request.query.archive ?? 'active', workspace_id: request.params.workspace_id },
+      request.query, dependencies,
+      (item) => [String(item.created_at), String(item.task_id)]
+    ), request.id
+  ))
+  app.post('/api/v1/workspaces/:workspace_id/tasks', { schema: {
+    params: IdParams('workspace_id'), body: TaskBody
+  } }, async (request, reply) => reply.status(201).send(success(
+    await dependencies.store.createTask(request.body.title, request.params.workspace_id), request.id
+  )))
+
   app.get('/api/v1/tasks', { schema: { querystring: Type.Object({
     ...PageQueryProperties,
     archive: Type.Optional(Type.Union([Type.Literal('active'), Type.Literal('archived'), Type.Literal('all')]))
@@ -469,6 +543,118 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   app.post('/api/v1/tasks', { schema: { body: TaskBody } }, async (request, reply) => {
     const task = await dependencies.store.createTask(request.body.title)
     return reply.status(201).send(success(task, request.id))
+  })
+  app.get('/api/v1/tasks/:task_id/sessions', { schema: {
+    params: IdParams('task_id'), querystring: WorkspacePageQuery
+  } }, async (request) => success(
+    paginateStorePage(
+      (window) => dependencies.store.sessionPage(
+        request.params.task_id, request.query.archive ?? 'active', window
+      ),
+      `/api/v1/tasks/${request.params.task_id}/sessions`,
+      { archive: request.query.archive ?? 'active', task_id: request.params.task_id },
+      request.query, dependencies,
+      (item) => [String(item.created_at), String(item.session_id)]
+    ), request.id
+  ))
+  app.post('/api/v1/tasks/:task_id/sessions', { schema: {
+    params: IdParams('task_id'), body: SessionBody
+  } }, async (request, reply) => {
+    const current = dependencies.config.current
+    const role = current.roles.agent
+    const model = request.body.model_reference ?? role.model
+    const modelReasoningEffort = request.body.model_reasoning_effort ?? role.modelReasoningEffort
+    const policyPreset = request.body.policy_preset ?? role.policyPreset
+    if (policyPreset === null || current.policyPresets[policyPreset] === undefined) {
+      throw lensError('POLICY_PRESET_MISSING', 'The selected Policy preset does not exist.', 409)
+    }
+    assertModelSelection(current, model, modelReasoningEffort, role.providerRouting.fallback)
+    const session = await dependencies.store.createSession({
+      taskId: request.params.task_id,
+      name: request.body.title,
+      defaults: { model, modelReasoningEffort, policyPreset },
+      ...(request.body.initial_prompt === undefined ? {} : { initialPrompt: request.body.initial_prompt }),
+      definitions: dependencies.registry.snapshotsForNewAgent(role.capabilities, 'agent')
+    })
+    const rootAgent = session.agent as Readonly<Record<string, unknown>>
+    dependencies.agentRuntime.kick(String(rootAgent.agent_id))
+    return reply.status(201).send(success(session, request.id))
+  })
+  app.get('/api/v1/sessions/:session_id', { schema: {
+    params: IdParams('session_id'), querystring: Empty
+  } }, async (request) => success(
+    dependencies.store.sessionDetail(request.params.session_id), request.id
+  ))
+  app.patch('/api/v1/sessions/:session_id', { schema: {
+    params: IdParams('session_id'), body: SessionPatchBody
+  } }, async (request) => success(
+    await dependencies.store.updateSession(
+      request.params.session_id, request.body.expected_revision, request.body.title
+    ), request.id
+  ))
+  app.post('/api/v1/sessions/:session_id/archive', { schema: {
+    params: IdParams('session_id'), body: ExpectedRevisionBody
+  } }, async (request) => success(
+    await dependencies.store.archiveSession(request.params.session_id, request.body.expected_revision), request.id
+  ))
+  app.post('/api/v1/sessions/:session_id/restore', { schema: {
+    params: IdParams('session_id'), body: ExpectedRevisionBody
+  } }, async (request) => success(
+    await dependencies.store.restoreSession(request.params.session_id, request.body.expected_revision), request.id
+  ))
+  app.get('/api/v1/sessions/:session_id/snapshot', { schema: {
+    params: IdParams('session_id'), querystring: Empty
+  } }, async (request) => success(
+    dependencies.store.sessionSnapshot(
+      request.params.session_id, dependencies.config.current.snapshot.maxRuntimeEntities
+    ), request.id
+  ))
+  app.get('/api/v1/sessions/:session_id/agents', { schema: {
+    params: IdParams('session_id'), querystring: PageQuery
+  } }, async (request) => success(
+    paginateStorePage(
+      (window) => dependencies.store.sessionAgents(request.params.session_id, window),
+      `/api/v1/sessions/${request.params.session_id}/agents`,
+      { session_id: request.params.session_id }, request.query, dependencies,
+      (item) => dependencies.store.taskAgentCursorKey(String(item.agent_id))
+    ), request.id
+  ))
+  app.post('/api/v1/sessions/:session_id/agents', { schema: {
+    params: IdParams('session_id'), body: SessionAgentBody
+  } }, async (request, reply) => {
+    const sessionDetail = dependencies.store.sessionDetail(request.params.session_id)
+    const session = sessionDetail.session as Readonly<Record<string, unknown>>
+    const parent = dependencies.store.agentDetail(request.body.parent_agent_id).agent as Readonly<Record<string, unknown>>
+    if (parent.session_id !== request.params.session_id) {
+      throw lensError('AGENT_PARENT_INVALID', 'The Parent Agent does not belong to the Session.', 422)
+    }
+    const current = dependencies.config.current
+    const role = current.roles.subagent
+    const model = request.body.model_reference ?? role.model
+    const modelReasoningEffort = request.body.model_reasoning_effort ?? role.modelReasoningEffort
+    const policyPreset = request.body.policy_preset ?? role.policyPreset
+    if (policyPreset === null || current.policyPresets[policyPreset] === undefined) {
+      throw lensError('POLICY_PRESET_MISSING', 'The selected Policy preset does not exist.', 409)
+    }
+    assertModelSelection(current, model, modelReasoningEffort, role.providerRouting.fallback)
+    const agent = await dependencies.store.createAgent({
+      taskId: String(session.task_id),
+      parentAgentId: request.body.parent_agent_id,
+      name: request.body.name,
+      createReadyRun: true,
+      defaults: { model, modelReasoningEffort, policyPreset },
+      ...(request.body.initial_prompt === undefined ? {} : { initialPrompt: request.body.initial_prompt }),
+      definitions: dependencies.registry.snapshotsForNewAgent(role.capabilities, 'subagent')
+    })
+    const agentId = String(agent.agent_id)
+    dependencies.agentRuntime.kick(agentId)
+    const agentDetail = dependencies.store.agentDetail(agentId)
+    return reply.status(201).send(success({
+      agent: agentDetail.agent,
+      session: dependencies.store.sessionDetail(request.params.session_id),
+      assignment: dependencies.store.agentCapabilityState(agentId),
+      run: agentDetail.active_run
+    }, request.id))
   })
   app.get('/api/v1/tasks/:task_id', { schema: { params: IdParams('task_id'), querystring: Empty } }, async (request) => success(
     dependencies.store.taskDetail(request.params.task_id), request.id

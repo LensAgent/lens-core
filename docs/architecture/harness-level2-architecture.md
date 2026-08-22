@@ -125,6 +125,10 @@ Capability Virtualization、稳定 Proxy、按需 Schema 加载、Worktree 和 W
 ### 3.1 对象关系
 
 ```text
+Workspace 1 -- N Task
+Task 1 -- N aggregate Session
+aggregate Session 1 -- 1 Root Agent
+aggregate Session 1 -- N Agent
 Task 1 -- N Agent
 Agent 0..1 parent -- N direct child Agent
 Agent 1 -- 1 AgentSession
@@ -138,14 +142,19 @@ AgentSession 1 -- N ContextItem
 AgentSession 1 -- N PendingMessage
 ```
 
-Root Agent 和 Subagent 使用相同的 Agent、Session、Run、Step 和 Call 实现。系统只根据以下字段识别关系：
+这里的 aggregate `Session` 是 `sessions` 表中的用户可见资源。`AgentSession` 是 `agent_sessions` 表中的内部运行资源。一个 Agent 只有一个 AgentSession。Root Agent 和 Subagent 共享同一个 aggregate Session，但各自拥有独立的 AgentSession、Context、Run、Step、Attempt 和 Call。
+
+Root Agent 和 Subagent 使用相同的 Agent、AgentSession、Run、Step 和 Call 实现。系统只根据以下字段识别 Agent 关系：
 
 - `parent_agent_id IS NULL` 表示 Root Agent。
 - `parent_agent_id IS NOT NULL` 表示 Subagent。
 - `is_subagent` 必须从 `parent_agent_id` 生成，不能独立修改。
 - `subagent_list` 是 Snapshot 中的计算字段。Store 通过 `task_id + parent_agent_id` 查询生成，不重复持久化。
+- `agents.session_id` 是 aggregate Session 的外键。Root Agent 创建 aggregate Session。Subagent 创建时复用 Parent Agent 的 aggregate Session。
+- `sessions.root_agent_id` 标识该 aggregate Session 的 Root Agent。正式 Session Route 不接受客户端提交的 Root Agent ID。
+- Workspace 的 `root` 是 Server 受控值，v1 固定为 `.`。客户端不能用请求正文覆盖该值。
 
-一个 Task 可以包含多个 Root Agent。Parent 与 Child 必须属于同一 Task。Parent 关系不得形成环。
+一个 Task 可以包含多个 aggregate Session 和多个 Root Agent。每个 aggregate Session 只有一个 Root Agent。Parent 与 Child 必须属于同一 Task 和同一 aggregate Session。Parent 关系不得形成环。
 
 ### 3.2 状态
 
@@ -788,11 +797,17 @@ Worker 不得整体继承 Server 的 `process.env`。Supervisor 只复制跨平�
 
 Runtime Snapshot 不枚举全部终态 Run、Step、ModelAttempt、Call、Message、Result、Artifact 或完整 Context 历史。客户端必须通过带 opaque cursor 的历史 Route 分页读取这些对象。分页使用稳定键顺序。读取可变集合时，cursor 必须绑定该集合自己的 revision。该集合任一返回 item 的 wire 表示、成员、排序或过滤结果变化都必须使 cursor 失效。无关业务事务不得使 cursor 失效。revision 变化时，Server 返回 `PAGE_REVISION_CONFLICT`，客户端从第一页重新读取。
 
+全局 Runtime Snapshot 保留内部 AgentSession 运行摘要。Workspace、aggregate Session、Session Agent Tree 和 Session Snapshot 使用独立的正式 Route。它们不通过客户端从 AgentSession 的顺序推导。
+
 Batch Route 必须在一个 SQLite 只读事务中读取请求对象和实例 `state_revision`。请求包含 1 至 1,000 个唯一 ID。响应按请求 ID 顺序返回存在的对象，并按相同顺序返回 `missing_ids`。单个对象不存在时，不得使整批请求失败。
 
 Run Timeline 必须在一个 SQLite 只读事务中聚合 Run、Step detail、当前 Attempt 和可选 Call 页面。Step 使用 `(step_ordinal, step_id)` 排序。Call 的 `call_ordinal` 只在 Step 内有序，因此 Run 级 Call 页面必须使用 `(step_ordinal, call_ordinal, call_id)` 排序和 cursor。
 
 Task 只有在全部 Run、Step、ModelAttempt 和 Call 终态后才能归档。归档后的 Task 不接受新 Message、Run、Call、Context 修改或 Capability 刷新。用户可以恢复尚未清理的 Task。
+
+aggregate Session 只有在其全部 AgentSession 没有非终态 Run、ModelAttempt、Call 或 PendingMessage 后才能归档。归档后的 Session 不接受 Agent 创建、Capability 修改、Run、Step、Attempt、Call、Compaction 或 Context 修改。Session 标题修改也必须拒绝。恢复 Session 前，所属 Task 和 Workspace 必须处于活动状态。
+
+Workspace 只有在没有活动 Task 和运行对象后才能归档。Workspace 归档不级联修改 Task 或 Session。归档后的 Workspace 不接受名称修改或新 Task。恢复 Workspace 只清除 Workspace 的归档标记。
 
 受控清理只处理已归档 Task。请求必须携带 Task `expected_revision`。Store 必须拒绝存在非终态对象、跨 Task Result/Artifact 引用或未完成 Artifact 写入的清理。数据库删除在一个事务中完成。Artifact 文件在提交后由清理任务删除。失败的文件删除必须可重试。默认保留策略为 `manual`。用户可以显式配置按归档天数清理。
 
@@ -811,7 +826,9 @@ RuntimeEvent 和结构化日志采用暂定设计，详见 Level 3 的 07 分册
 
 RuntimeEvent 不持久化，也不补发。每个客户端可见 SQLite 事务必须按提交顺序发布一个列出全部变更引用的 `entity.changed` publication。客户端必须先建立 SSE 订阅并缓冲事件。Server 在订阅 admission 临界区生成 `subscription_id`，并把 `runtime.notice/subscription.ready` 作为该连接的 sequence 1。该事件包含 `instance_epoch`、`subscription_id`、`state_revision`、`metadata_revision`、已应用配置摘要、已验证 pair 授权摘要和 Runtime 合同摘要。客户端收到该事件后读取 Runtime Snapshot，再按对象 revision 幂等处理缓冲事件。
 
-SSE wire `sequence` 必须按订阅连接独立单调递增。`subscription.ready` 是该连接的 sequence 1。单播控制事件不得消耗其他连接的 sequence。每个事件必须携带 `subscription_id`。SSE 必须定期发送携带当前 `state_revision`、进程级 `metadata_revision` 和三个摘要的心跳。客户端可以按连续 `entity.changed` 读取引用对象并推进本地 `state_revision`。连接内 sequence gap、业务 revision gap、心跳发现未覆盖的业务 revision、`metadata_revision` 前进、摘要变化或 epoch 不一致时，客户端必须丢弃未确认增量并重新执行握手。无效配置候选文件、未验证 pair 记录或其他可见 metadata 变化必须递增 `metadata_revision`，即使三个摘要不变。
+SSE wire `sequence` 必须按订阅连接独立单调递增。`subscription.ready` 是该连接的 sequence 1。单播控制事件不得消耗其他连接的 sequence。每个事件必须携带 `subscription_id`。SSE 必须定期发送携带当前 `state_revision`、进程级 `metadata_revision` 和三个摘要的心跳。`stream.delta` 必须携带 Workspace、Task、aggregate Session、Agent、Run、Step 和 Attempt 归属。客户端可以按连续 `entity.changed` 读取引用对象并推进本地 `state_revision`。连接内 sequence gap、业务 revision gap、心跳发现未覆盖的业务 revision、`metadata_revision` 前进、摘要变化或 epoch 不一致时，客户端必须丢弃未确认增量并重新执行握手。无效配置候选文件、未验证 pair 记录或其他可见 metadata 变化必须递增 `metadata_revision`，即使三个摘要不变。
+
+Direct Call 当前使用全局 Route。它不属于 Workspace、Task、aggregate Session 或 Agent。Direct Call 的事件可以省略这些 ownership 字段，Server 不得伪造归属。
 
 结构化日志应记录组件、事件、Task/Agent/Run/Step/ModelAttempt/Call ID、Model Harness Profile、source kind/digest、Processed Context/Strategy/Tool order/Request/preparation digest、Provider-visible fingerprint、状态、耗时、配置摘要、预算、Segment stability、Prefix Barrier/divergence、cache usage、错误码和输出大小。正文默认不得进入日志。日志失败不得回滚业务事务。
 

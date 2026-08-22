@@ -61,6 +61,7 @@ export interface TrustedIngress {
 
 export interface ChangedEntityRef {
   readonly entity_type:
+    | 'workspace'
     | 'task'
     | 'agent'
     | 'session'
@@ -82,6 +83,10 @@ export interface ChangedEntityRef {
   readonly read_route: string
   readonly revision: number | null
   readonly change: 'created' | 'updated' | 'deleted'
+  readonly workspace_id?: string
+  readonly task_id?: string
+  readonly session_id?: string
+  readonly agent_id?: string
 }
 
 export interface ProviderNeutralPart {
