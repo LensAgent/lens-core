@@ -43,7 +43,7 @@ Command Catalog 不固定数量。核心 Command 分为：
 
 | 分类 | Command |
 |---|---|
-| Workspace/Task/Agent | `CreateWorkspace`、`CreateSession`、`CreateSessionAgent`、`CreateTask`、`CreateAgent`、`CreateSubagent`、`ForkAgentContext`、`ArchiveWorkspace`、`RestoreWorkspace`、`ArchiveSession`、`RestoreSession`、`ArchiveTask`、`RestoreTask`、`PurgeArchivedTask`、`RetryFailedRun` |
+| Project/Task/Agent | `CreateProject`、`CreateSession`、`CreateSessionAgent`、`CreateTask`、`CreateAgent`、`CreateSubagent`、`ForkAgentContext`、`ArchiveProject`、`RestoreProject`、`ArchiveSession`、`RestoreSession`、`ArchiveTask`、`RestoreTask`、`PurgeArchivedTask`、`RetryFailedRun` |
 | Message/Context | `EnqueueMessage`、`BroadcastMessage`、`EditContext`、`SetContextOverride`、`DeleteContextOverride`、`SetContextVisibility`、`ReorderContext`、`ResetProjectionDecisions`、`CacheProjectionDecisions`、`CommitCompaction`、`CommitReactiveCompaction` |
 | Capability | `RefreshAgentCapabilities`、`LoadAgentCapabilities`、`UnloadAgentCapabilities` |
 | Run/Step/Attempt | `BeginStep`、`PrepareModelAttempt`、`PrepareOperationModelAttempt`、`StartModelAttempt`、`MarkAttemptContentStarted`、`CompleteCompactionAttempt`、`CloseModelStream`、`FailModelStream`、`FailOperationModelAttempt`、`FailStepPreparation`、`FailAutomaticCompactionRun` |
@@ -60,7 +60,7 @@ v1 不允许替换 Store Port。核心 Store 不在事务内执行外部 callbac
 
 Command 同时修改多个对象时，按以下顺序读取：
 
-1. Workspace。
+1. Project。
 2. Task。
 3. aggregate Session。
 4. Agent。
@@ -75,9 +75,9 @@ Command 同时修改多个对象时，按以下顺序读取：
 
 统一顺序减少逻辑死锁和状态遗漏。SQLite 仍只有一个写事务。
 
-## 4. Workspace、Task、Session 与 Agent Command
+## 4. Project、Task、Session 与 Agent Command
 
-`CreateWorkspace` 只接受名称。Store 生成 `workspace_id`，并把 `root` 固定为 `.`。客户端不能提交本地路径。
+`CreateProject` 只接受名称。Store 生成 `project_id`，并把 `root` 固定为 `.`。客户端不能提交本地路径。
 
 `CreateSession` 接受已有 Task、标题、模型默认值、Policy 预设和可选初始 Prompt。Store 在一个事务中创建 aggregate Session、Root Agent、该 Agent 的 AgentSession、Assignment、可选初始 Context 和 `READY` Run，并设置 `initial_step_pending=true`。响应同时返回 aggregate Session、Root Agent、Assignment、内部 AgentSession 和 Run。
 
@@ -145,9 +145,9 @@ Message、TurnGroup 和适用 ContextOverride 必须复制并重映射。Result 
 
 `RestoreTask` 只接受尚未清理的归档 Task。事务清除归档字段，并递增两个 revision。
 
-`ArchiveSession` 必须验证该 aggregate Session 下没有非终态 Run、ModelAttempt、Call 或 PendingMessage。事务设置 Session 归档字段，并递增 Session revision、Task Session collection revision 和 `state_revision`。归档后拒绝 Agent、Capability、Context、Run、Step、Attempt、Call、Compaction 和标题写入。`RestoreSession` 只允许所属 Task 和 Workspace 活动，并清除 Session 归档字段。
+`ArchiveSession` 必须验证该 aggregate Session 下没有非终态 Run、ModelAttempt、Call 或 PendingMessage。事务设置 Session 归档字段，并递增 Session revision、Task Session collection revision 和 `state_revision`。归档后拒绝 Agent、Capability、Context、Run、Step、Attempt、Call、Compaction 和标题写入。`RestoreSession` 只允许所属 Task 和 Project 活动，并清除 Session 归档字段。
 
-`ArchiveWorkspace` 必须验证没有活动 Task 和运行对象。它只更新 Workspace 自身，不级联归档 Task 或 Session。`RestoreWorkspace` 只清除 Workspace 归档字段。
+`ArchiveProject` 必须验证没有活动 Task 和运行对象。它只更新 Project 自身，不级联归档 Task 或 Session。`RestoreProject` 只清除 Project 归档字段。
 
 `PurgeArchivedTask` 的文件扫描和引用计划在事务前准备。Store 在事务中重新验证 Task revision、终态条件、跨 Task Result/Artifact 引用和清理计划摘要。任一冲突返回 `PURGE_REFERENCE_CONFLICT`。成功事务必须按 03 分册第 14 节的叶到根顺序删除 Task 图、owner-scoped collection revision 和无引用 metadata。它不得依赖 Task 顶层 cascade 穿过自引用 `RESTRICT`。事务递增 `state_revision` 和仍存在的受影响全局集合 revision。提交后 Artifact 清理任务删除文件。文件删除失败不回滚数据库事务。
 
@@ -165,7 +165,7 @@ Automatic Compaction 的 `COMPACTION_FAILED` 必须保留原 Run、PendingMessag
 
 ### 4.8 `UpdateTask` 与 `UpdateAgent`
 
-`UpdateTask` 验证 Task revision、Task 活动状态和 Workspace 活动状态，再修改标题并递增 Task revision。`UpdateAgent` 验证 Agent revision、Task/Workspace/aggregate Session 活动状态和不存在非终态 Run，再原子写入最终 name、Model Reference、reasoning effort 与 Policy preset。配置、Profile 和 Policy preset 校验在 Store transaction 前完成；Store 仍验证最终字段非空和运行状态。
+`UpdateTask` 验证 Task revision、Task 活动状态和 Project 活动状态，再修改标题并递增 Task revision。`UpdateAgent` 验证 Agent revision、Task/Project/aggregate Session 活动状态和不存在非终态 Run，再原子写入最终 name、Model Reference、reasoning effort 与 Policy preset。配置、Profile 和 Policy preset 校验在 Store transaction 前完成；Store 仍验证最终字段非空和运行状态。
 
 ## 5. Message 与 Context Command
 

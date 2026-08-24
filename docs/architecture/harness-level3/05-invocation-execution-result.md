@@ -58,13 +58,13 @@ Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 
 | ID | kind | model surface | load mode | 静态 Effect Scope | 默认 Assignment |
 |---|---|---|---|---|---|
 | `read_file` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
-| `write_file` | `tool` | `callable_schema` | `deferred` | `workspace_write` | `all_new_agents` |
+| `write_file` | `tool` | `callable_schema` | `deferred` | `project_write` | `all_new_agents` |
 | `terminal_command_run` | `tool` | `callable_schema` | `deferred` | `full` | `configured` |
-| `edit_file` | `tool` | `callable_schema` | `deferred` | `workspace_write` | `all_new_agents` |
+| `edit_file` | `tool` | `callable_schema` | `deferred` | `project_write` | `all_new_agents` |
 | `glob` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
 | `grep` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
-| `update_plan` | `tool` | `callable_schema` | `eager` | `workspace_write` | `all_new_agents` |
-| `update_todo` | `tool` | `callable_schema` | `eager` | `workspace_write` | `all_new_agents` |
+| `update_plan` | `tool` | `callable_schema` | `eager` | `project_write` | `all_new_agents` |
+| `update_todo` | `tool` | `callable_schema` | `eager` | `project_write` | `all_new_agents` |
 | `ask_user` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
 | `slash_command_list` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
 | `slash_command_run` | `tool` | `callable_schema` | `eager` | `full` | `all_new_agents` |
@@ -100,21 +100,21 @@ export interface CapabilitySearchInput {
 
 `limit` 的核心范围为 1-20。`load` 中的 ID 必须来自本次查询结果并仍位于 Assignment；成功后写入 Loaded 集合。Result 返回匹配 Entry、已加载 ID 和 `effective_from=next_eligible_model_attempt`。该值表示下一次 `reason=initial|reactive_compaction` preparation；`provider_retry|fallback` 继续使用固定 Manifest。搜索不得调用外部模型或把 Definition 加入当前流。
 
-`capability_search` 只查询时 Effect Scope 为 `read_only`；携带非空 `load` 时按 Harness 内部状态写入处理，核心默认 Scope 为 `workspace_write`。这两个范围都必须经过 Agent 当前 Policy。Assignment 表示可加载上限，不等于自动批准加载 Call。
+`capability_search` 只查询时 Effect Scope 为 `read_only`；携带非空 `load` 时按 Harness 内部状态写入处理，核心默认 Scope 为 `project_write`。这两个范围都必须经过 Agent 当前 Policy。Assignment 表示可加载上限，不等于自动批准加载 Call。
 
-### 2.1 Workspace Skill instruction surface
+### 2.1 Project Skill instruction surface
 
-Workspace Skill 只来自 workspace 的 `skills`、`.agents/skills`、`.codex/skills`，按该顺序确定冲突优先级。每个 root 只发现直接子目录内的 `SKILL.md`；目录名规范化为 `skill:<name>`。Discovery 最多读取前 8192 byte 以取得首个 H1 metadata，不读取正文或 resource。重复 ID 保留优先来源并记录 `capability.skill_conflict`，不得覆盖。
+Project Skill 只来自 project 的 `skills`、`.agents/skills`、`.codex/skills`，按该顺序确定冲突优先级。每个 root 只发现直接子目录内的 `SKILL.md`；目录名规范化为 `skill:<name>`。Discovery 最多读取前 8192 byte 以取得首个 H1 metadata，不读取正文或 resource。重复 ID 保留优先来源并记录 `capability.skill_conflict`，不得覆盖。
 
-`capability_search.load` 必须先基于该 Agent 已提交的 Assigned Catalog 排序搜索，并确认每个 requested ID 位于本次有界搜索结果且属于 Assignment，再读取完整正文。Loader 每次加载重新解析真实路径并验证仍在 workspace，拒绝 symlink/junction escape；正文按 SHA-256 digest 复用本地 immutable cache。全部 Skill Definition 必须先完成 Registry replacement validation；该 Agent 的 Assigned Definition refresh 和 Loaded 写入必须在同一个 Store 事务中提交，随后在返回 Call Result 前同步替换 Registry。任一步失败不得提交部分 Agent refresh/load。历史 Manifest 不变，新正文只进入下一 eligible ModelAttempt。`SKILL.md` 中的 resource reference 只是指令正文；读取 resource 必须另走普通 workspace Capability。
+`capability_search.load` 必须先基于该 Agent 已提交的 Assigned Catalog 排序搜索，并确认每个 requested ID 位于本次有界搜索结果且属于 Assignment，再读取完整正文。Loader 每次加载重新解析真实路径并验证仍在 project，拒绝 symlink/junction escape；正文按 SHA-256 digest 复用本地 immutable cache。全部 Skill Definition 必须先完成 Registry replacement validation；该 Agent 的 Assigned Definition refresh 和 Loaded 写入必须在同一个 Store 事务中提交，随后在返回 Call Result 前同步替换 Registry。任一步失败不得提交部分 Agent refresh/load。历史 Manifest 不变，新正文只进入下一 eligible ModelAttempt。`SKILL.md` 中的 resource reference 只是指令正文；读取 resource 必须另走普通 project Capability。
 
 ### 2.2 LSP stdio Adapter
 
-`lsp_request` 使用 `kind=lsp`、`adapterId=core.lsp.stdio` 和 deferred/configured Assignment。模型输入仅包含 `server_id`、可选 `session_id`、method 和 params；command、args、workspace、initialization options、frame limit 和 buffer limit 只能来自 restart-only `lspServers`。Pool 按 `server_id + workspace + session_id` 复用普通 OS 子进程；子进程环境只包含固定启动 allowlist，不继承 Provider key 或其他 Server Secret。同一 key 的首次 initialize 进入进程内临界区，之后允许协议 request 并发。Pool 最多保留 32 个 session，按最近使用顺序淘汰并关闭最旧 session。AbortSignal 发送 `$/cancelRequest`，进程关闭、stdin 写失败或 protocol failure 后下一次调用创建新 session。Pool closing 后拒绝新请求。Pool close 对已初始化 session 先发送 1 秒有界 `shutdown` 请求，再发送 `exit` 通知；协议关闭失败、无效 frame/header/JSON 或进程未退出时执行有界 TERM/KILL，不能无限阻塞 Server shutdown。
+`lsp_request` 使用 `kind=lsp`、`adapterId=core.lsp.stdio` 和 deferred/configured Assignment。模型输入仅包含 `server_id`、可选 `session_id`、method 和 params；command、args、project、initialization options、frame limit 和 buffer limit 只能来自 restart-only `lspServers`。Pool 按 `server_id + project + session_id` 复用普通 OS 子进程；子进程环境只包含固定启动 allowlist，不继承 Provider key 或其他 Server Secret。同一 key 的首次 initialize 进入进程内临界区，之后允许协议 request 并发。Pool 最多保留 32 个 session，按最近使用顺序淘汰并关闭最旧 session。AbortSignal 发送 `$/cancelRequest`，进程关闭、stdin 写失败或 protocol failure 后下一次调用创建新 session。Pool closing 后拒绝新请求。Pool close 对已初始化 session 先发送 1 秒有界 `shutdown` 请求，再发送 `exit` 通知；协议关闭失败、无效 frame/header/JSON 或进程未退出时执行有界 TERM/KILL，不能无限阻塞 Server shutdown。
 
-模型 method allowlist 只包含 document sync、diagnostics、hover、definition、references、rename、code action、completion、workspace diagnostics 和 workspace symbol。initialize、initialized、shutdown、exit、`$/cancelRequest`、server `workspace/applyEdit` 和 opaque execute-command 不对模型开放。带 method 和 ID 的 server-to-client request 返回 JSON-RPC `-32601`，不能命中 Lens pending response map；无 ID notification 最多保留 128 条，累计正文不得超过 session buffer limit。Abort 发送 cancel 失败时仍必须拒绝本地 pending request，不能使 Call 永久等待。
+模型 method allowlist 只包含 document sync、diagnostics、hover、definition、references、rename、code action、completion、project diagnostics 和 project symbol。initialize、initialized、shutdown、exit、`$/cancelRequest`、server `project/applyEdit` 和 opaque execute-command 不对模型开放。带 method 和 ID 的 server-to-client request 返回 JSON-RPC `-32601`，不能命中 Lens pending response map；无 ID notification 最多保留 128 条，累计正文不得超过 session buffer limit。Abort 发送 cancel 失败时仍必须拒绝本地 pending request，不能使 Call 永久等待。
 
-配置 workspace、所有 `file:` URI 和 URI 已存在祖先的真实路径必须位于 workspace root。Header 上限为 8192 byte，默认 frame/buffer 上限为 8/16 MiB，且 buffer 必须容纳 frame 加 header。rename/code action 保守使用 `workspace_write` Effect；其余允许方法使用 `read_only`。该 Adapter 与 Server 使用同一 OS 用户，不构成 Sandbox。
+配置 project、所有 `file:` URI 和 URI 已存在祖先的真实路径必须位于 project root。Header 上限为 8192 byte，默认 frame/buffer 上限为 8/16 MiB，且 buffer 必须容纳 frame 加 header。rename/code action 保守使用 `project_write` Effect；其余允许方法使用 `read_only`。该 Adapter 与 Server 使用同一 OS 用户，不构成 Sandbox。
 
 ### 2.3 MCP Capability Adapter
 
@@ -149,7 +149,7 @@ Adapter 在执行前已经不存在时，Call 使用 `CAPABILITY_UNAVAILABLE` �
 ```ts
 export type EffectScope =
   | 'read_only'
-  | 'workspace_write'
+  | 'project_write'
   | 'external'
   | 'full'
 ```
@@ -194,8 +194,8 @@ Call Coordinator 在完整 Tool block 到达时：
 | policy | 自动通过范围 |
 |---|---|
 | `read_only` | `read_only` |
-| `workspace_write` | `read_only`、`workspace_write` |
-| `external` | `read_only`、`workspace_write`、`external` |
+| `project_write` | `read_only`、`project_write` |
+| `external` | `read_only`、`project_write`、`external` |
 | `ask` | 无 |
 | `auto_approve` | 不直接通过；进入 Auto Review |
 
@@ -272,7 +272,7 @@ Concurrency Analyzer 必须使用完整参数和已解析目标。它不能只�
 ```text
 file:<canonical path>
 directory:<canonical path>
-workspace:<workspace id>
+project:<project id>
 url:<canonical URL or authority>
 process:<logical process id>
 adapter:<adapter id>:<resource>

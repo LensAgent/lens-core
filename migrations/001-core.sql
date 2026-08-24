@@ -265,10 +265,10 @@ CREATE TABLE calls (
   capability_definition_digest TEXT,
   arguments_json TEXT,
   policy_value TEXT CHECK (policy_value IS NULL OR policy_value IN (
-    'read_only', 'workspace_write', 'external', 'ask', 'auto_approve'
+    'read_only', 'project_write', 'external', 'ask', 'auto_approve'
   )),
   effect_scope TEXT CHECK (effect_scope IS NULL OR effect_scope IN (
-    'read_only', 'workspace_write', 'external', 'full'
+    'read_only', 'project_write', 'external', 'full'
   )),
   concurrency_json TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN (

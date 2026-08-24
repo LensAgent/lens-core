@@ -12,7 +12,7 @@ export interface ExplicitVerificationDefinition {
   readonly description: string
 }
 
-export type SupplementalEvidenceKind = 'ModelAttempt' | 'WorkspaceReceipt'
+export type SupplementalEvidenceKind = 'ModelAttempt' | 'ProjectReceipt'
 
 export interface SupplementalEvidenceInput {
   readonly id: string

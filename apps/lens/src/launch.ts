@@ -49,7 +49,7 @@ import { SqliteEventLog } from '../../server/src/modules/store/event-log.js'
 import { LensStore } from '../../server/src/modules/store/store.js'
 
 export interface LaunchOptions {
-  readonly workspaceRoot?: string
+  readonly projectRoot?: string
   readonly configPath?: string
   readonly pairPath?: string
   readonly runtime?: AdapterRuntime
@@ -57,15 +57,15 @@ export interface LaunchOptions {
 }
 
 export async function launch(options: LaunchOptions = {}): Promise<{ close(): Promise<void>; url: string }> {
-  const workspaceRoot = resolve(options.workspaceRoot ?? process.cwd())
-  const config = new ConfigRuntime(resolve(workspaceRoot, options.configPath ?? 'config/lens.jsonc'))
+  const projectRoot = resolve(options.projectRoot ?? process.cwd())
+  const config = new ConfigRuntime(resolve(projectRoot, options.configPath ?? 'config/lens.jsonc'))
   await config.loadInitial()
   const adapterTarget: AdapterRuntimeTarget = {
     platform: hostPlatform(),
     runtime: options.runtime ?? 'node'
   }
   assertAdapterManifestSet(coreRuntimeAdapterManifests(config.current), adapterTarget)
-  const tls = await loadTls(config.current.tls, workspaceRoot)
+  const tls = await loadTls(config.current.tls, projectRoot)
   const readiness = createReadinessState()
   const logs = options.logs ?? new StructuredLogRecorder()
   const agentOps = new AgentOpsRecorder()
@@ -74,14 +74,14 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
   const logSettings = config.current.observability?.logs
   const rotatingLogSink = logSettings?.enabled === false
     ? null
-    : new RotatingJsonlSink(workspaceRoot, {
+    : new RotatingJsonlSink(projectRoot, {
         path: logSettings?.path ?? DEFAULT_ROTATING_JSONL_SETTINGS.path,
         maxFileBytes: logSettings?.maxFileBytes ?? DEFAULT_ROTATING_JSONL_SETTINGS.maxFileBytes,
         maxFiles: logSettings?.maxFiles ?? DEFAULT_ROTATING_JSONL_SETTINGS.maxFiles,
         retentionDays: logSettings?.retentionDays ?? DEFAULT_ROTATING_JSONL_SETTINGS.retentionDays
       })
   const unsubscribeLogSink = rotatingLogSink === null ? undefined : logs.subscribe(rotatingLogSink.write)
-  const pair = new PairStore(resolve(workspaceRoot, options.pairPath ?? 'config/pair.json'))
+  const pair = new PairStore(resolve(projectRoot, options.pairPath ?? 'config/pair.json'))
   const events = new EventBus({
     configDigest: config.activeDigest,
     pairDigest: pair.pairDigest,
@@ -89,7 +89,7 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
   }, config.current.sse)
   const slots: { components: BuiltComponents | null } = { components: null }
   const server: FastifyInstance = createServer({
-    workspaceRoot,
+    projectRoot,
     config,
     pair,
     get store() { return requireComponent(slots, 'store') },
@@ -107,7 +107,7 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
   events.start()
   await server.listen({ host: config.current.listen.host, port: config.current.listen.port })
   const built = await buildComponents({
-    workspaceRoot, config, pair, events, adapterTarget, agentOps, logs, metrics
+    projectRoot, config, pair, events, adapterTarget, agentOps, logs, metrics
   })
   const components = built.ok ? built.components : null
   slots.components = components
@@ -205,7 +205,7 @@ type BuildResult =
   | { readonly ok: false; readonly blocker: ReadinessBlocker }
 
 async function buildComponents(input: {
-  readonly workspaceRoot: string
+  readonly projectRoot: string
   readonly config: ConfigRuntime
   readonly pair: PairStore
   readonly events: EventBus
@@ -226,7 +226,7 @@ async function buildComponents(input: {
   if (eventLogSettings?.enabled === true) {
     const candidate = new SqliteEventLog({
       path: resolve(
-        input.workspaceRoot,
+        input.projectRoot,
         eventLogSettings.path ?? 'data/lens.events.jsonl'
       ),
       fsync: eventLogSettings.fsync === true
@@ -246,7 +246,7 @@ async function buildComponents(input: {
   }
   let database: ReturnType<typeof openDatabase>
   try {
-    database = openDatabase(input.workspaceRoot, input.config.current.database.path, {
+    database = openDatabase(input.projectRoot, input.config.current.database.path, {
       captureMutations: eventLog !== undefined
     })
   } catch (error) {
@@ -261,7 +261,7 @@ async function buildComponents(input: {
   try {
     const artifacts = new ArtifactCoordinator()
     const contentStore = new ContentAddressedStore({
-      root: resolve(input.workspaceRoot, input.config.current.artifacts.directory),
+      root: resolve(input.projectRoot, input.config.current.artifacts.directory),
       mode: input.config.current.persistence?.contentStore?.mode ?? 'filesystem',
       coordinator: artifacts
     })
@@ -271,11 +271,11 @@ async function buildComponents(input: {
     store = runtimeStore
     const registry = new CapabilityRegistry()
     const lspPool = new LspClientPool()
-    const directCalls = new DirectCallRuntime(store, registry, input.workspaceRoot, {
+    const directCalls = new DirectCallRuntime(store, registry, input.projectRoot, {
       instanceMax: input.config.current.concurrency.instanceMax,
       perAdapterMax: input.config.current.concurrency.perAdapterMax,
       perStepMax: input.config.current.concurrency.perStepMax
-    }, resolve(input.workspaceRoot, input.config.current.artifacts.directory), artifacts, (definition) =>
+    }, resolve(input.projectRoot, input.config.current.artifacts.directory), artifacts, (definition) =>
       definition.adapterId === 'core.terminal-command-run'
         ? input.config.current.worker.outputLimitBytes
         : definition.outputLimitBytes, input.logs, contentStore)
@@ -285,7 +285,7 @@ async function buildComponents(input: {
       registry,
       directCalls,
       input.events,
-      input.workspaceRoot,
+      input.projectRoot,
       createModelGateway(),
       undefined,
       input.agentOps,
@@ -294,14 +294,14 @@ async function buildComponents(input: {
     const maintenance = new MaintenanceController({
       store,
       artifactCoordinator: artifacts,
-      workspaceRoot: input.workspaceRoot,
+      projectRoot: input.projectRoot,
       artifactDirectory: input.config.current.artifacts.directory,
       historyRetention: () => input.config.current.historyRetention,
       events: input.events
     })
     registerCoreCapabilities(registry, {
       store,
-      workspaceRoot: input.workspaceRoot,
+      projectRoot: input.projectRoot,
       workerSettings: () => input.config.current.worker,
       capabilityInputSettings: () => ({
         searchResultMaxTokens: input.config.current.capabilityInput?.searchResultMaxTokens
@@ -403,12 +403,12 @@ function hostPlatform(): AdapterPlatform {
 
 async function loadTls(
   tls: { readonly enabled: boolean; readonly certFile: string | null; readonly keyFile: string | null },
-  workspaceRoot: string
+  projectRoot: string
 ): Promise<ServerOptions | undefined> {
   if (!tls.enabled) return undefined
   if (tls.certFile === null || tls.keyFile === null) throw new Error('TLS files are required.')
   return {
-    cert: await readFile(resolve(workspaceRoot, tls.certFile)),
-    key: await readFile(resolve(workspaceRoot, tls.keyFile))
+    cert: await readFile(resolve(projectRoot, tls.certFile)),
+    key: await readFile(resolve(projectRoot, tls.keyFile))
   }
 }

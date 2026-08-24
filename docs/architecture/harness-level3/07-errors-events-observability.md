@@ -59,9 +59,9 @@ export interface LensError {
 
 | Code | HTTP | 含义 |
 |---|---:|---|
-| `WORKSPACE_NOT_FOUND` | 404 | Workspace 不存在 |
-| `WORKSPACE_ARCHIVED` | 409 | 归档 Workspace 不接受该修改 |
-| `WORKSPACE_NOT_ARCHIVABLE` | 409 | Workspace 仍有活动 Task 或运行对象 |
+| `PROJECT_NOT_FOUND` | 404 | Project 不存在 |
+| `PROJECT_ARCHIVED` | 409 | 归档 Project 不接受该修改 |
+| `PROJECT_NOT_ARCHIVABLE` | 409 | Project 仍有活动 Task 或运行对象 |
 | `SESSION_NOT_FOUND` | 404 | aggregate Session 不存在 |
 | `SESSION_ARCHIVED` | 409 | 归档 Session 不接受该修改 |
 | `SESSION_NOT_ARCHIVABLE` | 409 | aggregate Session 仍有活动运行对象或 PendingMessage |
@@ -153,7 +153,7 @@ export interface LensError {
 
 Runtime Snapshot 是客户端建立当前运行视图的入口。它不是完整历史导出。
 
-Store 在一个 SQLite 只读事务中读取有界运行状态和十进制 `state_revision`。全局 Snapshot 只包含 02A 定义的未归档 Task、Agent、内部 AgentSession、PendingMessage、非终态运行对象、attention 和 Capability 摘要。Workspace、aggregate Session 和 Session Agent Tree 使用正式 Route，Session Snapshot 读取 Session 范围内的有界对象。Config、pair 和核心运行时合同分别使用 `config_digest`、`pair_digest` 和 `runtime_contract_digest`。
+Store 在一个 SQLite 只读事务中读取有界运行状态和十进制 `state_revision`。全局 Snapshot 只包含 02A 定义的未归档 Task、Agent、内部 AgentSession、PendingMessage、非终态运行对象、attention 和 Capability 摘要。Project、aggregate Session 和 Session Agent Tree 使用正式 Route，Session Snapshot 读取 Session 范围内的有界对象。Config、pair 和核心运行时合同分别使用 `config_digest`、`pair_digest` 和 `runtime_contract_digest`。
 
 终态 Run、Step、ModelAttempt、Partition、Call、Message、Context、Result 和 Artifact 通过 02A 的对象或分页 Route 读取。客户端不得假定 Snapshot 能替代历史 Route。
 
@@ -213,7 +213,7 @@ Store 创建 `entity.changed` publication，并提供该事务提交的 `state_r
 ```ts
 export interface StreamDeltaEvent extends RuntimeEventBase {
   readonly kind: 'stream.delta'
-  readonly workspace_id: string
+  readonly project_id: string
   readonly task_id: string
   readonly session_id: string
   readonly agent_id: string
@@ -233,13 +233,13 @@ export interface StreamDeltaEvent extends RuntimeEventBase {
 
 ```ts
 export interface ChangedEntityRef {
-  readonly entity_type: 'workspace' | 'task' | 'agent' | 'session' | 'pending_message' | 'run' | 'step' | 'model_attempt' | 'partition' | 'call' | 'message' | 'context_item' | 'context_override' | 'result' | 'artifact' | 'capability_assignment' | 'loaded_capability'
+  readonly entity_type: 'project' | 'task' | 'agent' | 'session' | 'pending_message' | 'run' | 'step' | 'model_attempt' | 'partition' | 'call' | 'message' | 'context_item' | 'context_override' | 'result' | 'artifact' | 'capability_assignment' | 'loaded_capability'
   readonly entity_id: string
   readonly owner_id: string | null
   readonly read_route: string
   readonly revision: number | null
   readonly change: 'created' | 'updated' | 'deleted'
-  readonly workspace_id?: string
+  readonly project_id?: string
   readonly task_id?: string
   readonly session_id?: string
   readonly agent_id?: string
@@ -259,7 +259,7 @@ Projection Decision cache 的写入和重置不是业务提交。它们只推进
 
 `read_route` 是已替换 path 参数的相对核心 Route。aggregate Session 指向 `/api/v1/sessions/:session_id`。内部 AgentSession 事件继续指向 Agent 运行 Route。PendingMessage 指向 `/api/v1/pending-messages/:pending_message_id` 对象 Route，并携带对象 revision；对象已经被消费时返回 `404 PENDING_MESSAGE_NOT_FOUND`。Partition 指向 Step partition page，且 `revision=null`。Capability 指向 Agent capability page。ContextItem 指向 Agent Context page。ContextOverride 指向其对象 Route。删除事件的 Route 可以返回 `404`，客户端仍须使本地项失效。
 
-Store 从 Canonical State 推导 `workspace_id`、`task_id`、aggregate `session_id` 和 `agent_id`。这些字段只表示失效范围，不替代对象读取。Direct Call 没有 Agent、Task 或 Workspace 归属。Direct Call 的事件可以省略 ownership 字段，Server 不得伪造归属。
+Store 从 Canonical State 推导 `project_id`、`task_id`、aggregate `session_id` 和 `agent_id`。这些字段只表示失效范围，不替代对象读取。Direct Call 没有 Agent、Task 或 Project 归属。Direct Call 的事件可以省略 ownership 字段，Server 不得伪造归属。
 
 ### 4.3 `attention.required`
 
@@ -271,7 +271,7 @@ export interface AttentionRequiredEvent extends RuntimeEventBase {
   readonly code: string
   readonly entity_type: string
   readonly entity_id: string
-  readonly workspace_id?: string
+  readonly project_id?: string
   readonly task_id?: string
   readonly session_id?: string
   readonly agent_id?: string
@@ -477,7 +477,7 @@ HTTP 必须在响应完成后记录成功或失败。成功的 `POST|PUT|PATCH|D
 
 AgentOps attributes 只能包含 digest、计数、状态、版本和兼容诊断。Recorder 对 secret/token、Prompt、program、arguments、result、content、message、request/response、路径、cwd、环境等字段做 `[REDACTED]` 处理；调用方不得把这些正文作为诊断输入。`GET /api/v1/runtime/logs` 同样只返回 `LogFields` 白名单字段，缺省 100 条、最大 200 条。
 
-默认文件 sink 写入 `<workspace>/data/logs/lens.jsonl`。配置固定 `enabled`、相对路径、单文件 byte 上限、总文件数和保留天数。达到 byte 上限时，sink 在自己的串行异步队列中把现有文件轮转为 `.1`，依次向更大序号移动，并删除超过文件数或保留天数的旧文件。每条记录使用单行 UTF-8 JSON 和 LF。启动、轮转或写入失败只增加 sink drop 诊断；不得改变业务结果。
+默认文件 sink 写入 `<project>/data/logs/lens.jsonl`。配置固定 `enabled`、相对路径、单文件 byte 上限、总文件数和保留天数。达到 byte 上限时，sink 在自己的串行异步队列中把现有文件轮转为 `.1`，依次向更大序号移动，并删除超过文件数或保留天数的旧文件。每条记录使用单行 UTF-8 JSON 和 LF。启动、轮转或写入失败只增加 sink drop 诊断；不得改变业务结果。
 
 文件 sink 的路径和容量配置是 restart-only。日志文件不通过 HTTP 下载，Route 只读取 `StructuredLogRecorder` 的有界内存窗口。外部日志接收器合同仍不属于 v1。
 

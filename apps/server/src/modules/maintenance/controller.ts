@@ -18,7 +18,7 @@ export interface MaintenanceRunResult {
 export interface MaintenanceControllerDependencies {
   readonly store: LensStore
   readonly artifactCoordinator: ArtifactCoordinator
-  readonly workspaceRoot: string
+  readonly projectRoot: string
   readonly artifactDirectory: string
   readonly historyRetention: () => HistoryRetentionSettings
   readonly events: EventBus
@@ -64,7 +64,7 @@ export class MaintenanceController {
     try {
       const retention = this.dependencies.historyRetention()
       const afterDays = retention.purgeMode === 'after_days' ? retention.purgeArchivedAfterDays : null
-      const artifactRoot = resolve(this.dependencies.workspaceRoot, this.dependencies.artifactDirectory)
+      const artifactRoot = resolve(this.dependencies.projectRoot, this.dependencies.artifactDirectory)
       let purgedTasks = 0
       for (const task of this.dependencies.store.duePurgeTasks({ now: now(), afterDays })) {
         try {

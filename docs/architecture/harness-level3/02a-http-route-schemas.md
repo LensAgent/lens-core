@@ -221,7 +221,7 @@ export interface TaskPageQuery extends PageQuery {
   readonly archive?: 'active' | 'archived' | 'all'
 }
 
-export interface WorkspacePageQuery extends PageQuery {
+export interface ProjectPageQuery extends PageQuery {
   readonly archive?: 'active' | 'archived' | 'all'
 }
 
@@ -295,7 +295,7 @@ Run 查询优先使用 canonical `state`/`outcome`；全局 Call 查询优先使
 - Agent Context 使用 `AgentSession.context_revision`。
 - 已归档 Task 内的集合使用 `<task revision>:<archived_at>`。受控清理后，Route 返回 `TASK_NOT_FOUND`。
 - ContextOverride 集合使用所属 `AgentSession.context_revision`。
-- 其他 SQLite 活动集合使用 `collection_revisions` 中与 Route 和 owner 对应的 revision。Workspace 使用 `workspaces`。Workspace Task 使用 `workspace:<workspace_id>:tasks`。Task Session 使用 `task:<task_id>:sessions`。Session Agent 使用 `session:<session_id>:agents`。任一返回 item 的 wire 字段、成员、排序或过滤结果变化都递增该值。
+- 其他 SQLite 活动集合使用 `collection_revisions` 中与 Route 和 owner 对应的 revision。Project 使用 `projects`。Project Task 使用 `project:<project_id>:tasks`。Task Session 使用 `task:<task_id>:sessions`。Session Agent 使用 `session:<session_id>:agents`。任一返回 item 的 wire 字段、成员、排序或过滤结果变化都递增该值。
 - Config 使用配置摘要。pair 文件使用 pair 文件摘要。Live Registry Capability 集合使用本册第 6 节定义的 `catalog_digest`。
 
 整数来源必须序列化为无前导零的规范十进制。归档组合值和 digest 保持上述稳定格式。所有来源都必须满足 `CollectionRevisionSchema`，但客户端只执行完全相等比较。
@@ -306,8 +306,8 @@ Run 查询优先使用 canonical `state`/`outcome`；全局 Call 查询优先使
 
 | 集合 | 排序 keyset |
 |---|---|
-| Workspace | `(created_at, workspace_id)` |
-| Workspace Task | `(created_at, task_id)` |
+| Project | `(created_at, project_id)` |
+| Project Task | `(created_at, task_id)` |
 | Task | `(created_at, task_id)` |
 | Task Session | `(created_at, session_id)` |
 | Task 内 Agent | `(created_seq, agent_id)` |
@@ -332,8 +332,8 @@ export interface Revisioned {
   readonly revision: number
 }
 
-export interface WorkspaceSummary extends Revisioned {
-  readonly workspace_id: string
+export interface ProjectSummary extends Revisioned {
+  readonly project_id: string
   readonly name: string
   readonly root: string
   readonly archived_at: string | null
@@ -341,8 +341,8 @@ export interface WorkspaceSummary extends Revisioned {
   readonly updated_at: string
 }
 
-export interface WorkspaceDetail {
-  readonly workspace: WorkspaceSummary
+export interface ProjectDetail {
+  readonly project: ProjectSummary
   readonly task_count: number
   readonly active_task_count: number
   readonly session_count: number
@@ -350,7 +350,7 @@ export interface WorkspaceDetail {
 
 export interface TaskSummary extends Revisioned {
   readonly task_id: string
-  readonly workspace_id: string
+  readonly project_id: string
   readonly title: string
   readonly archived_at: string | null
   readonly purge_after: string | null
@@ -360,7 +360,7 @@ export interface TaskSummary extends Revisioned {
 
 export interface AgentSummary extends Revisioned {
   readonly agent_id: string
-  readonly workspace_id: string
+  readonly project_id: string
   readonly task_id: string
   readonly session_id: string
   readonly parent_agent_id: string | null
@@ -374,7 +374,7 @@ export interface AgentSummary extends Revisioned {
 
 export interface SessionSummary extends Revisioned {
   readonly session_id: string
-  readonly workspace_id: string
+  readonly project_id: string
   readonly task_id: string
   readonly title: string
   readonly root_agent_id: string
@@ -446,8 +446,8 @@ export interface CallSummary extends Revisioned {
   readonly call_ordinal: number | null
   readonly requested_capability: string
   readonly capability_id: string | null
-  readonly policy_value: 'read_only' | 'workspace_write' | 'external' | 'ask' | 'auto_approve' | null
-  readonly effect_scope: 'read_only' | 'workspace_write' | 'external' | 'full' | null
+  readonly policy_value: 'read_only' | 'project_write' | 'external' | 'ask' | 'auto_approve' | null
+  readonly effect_scope: 'read_only' | 'project_write' | 'external' | 'full' | null
   readonly parent_call_id: string | null
   readonly state: 'WAITING' | 'QUEUED' | 'RUNNING' | 'TERMINAL'
   readonly wait_reason: 'user_input' | 'policy_review' | null
@@ -837,11 +837,11 @@ export interface SessionSnapshot {
   readonly attention: readonly AttentionItem[]
 }
 
-export interface CreateWorkspaceRequest {
+export interface CreateProjectRequest {
   readonly name: string
 }
 
-export interface UpdateWorkspaceRequest {
+export interface UpdateProjectRequest {
   readonly name: string
   readonly expected_revision: number
 }
@@ -904,15 +904,15 @@ export interface MessageDocument extends Revisioned {
 
 | Method | Route | Request | Response |
 |---|---|---|---|
-| GET | `/api/v1/workspaces` | `WorkspacePageQuery` | `Page<WorkspaceSummary>` |
-| POST | `/api/v1/workspaces` | `CreateWorkspaceRequest` | `WorkspaceSummary`，状态 `201` |
-| GET | `/api/v1/workspaces/:workspace_id` | 无 | `WorkspaceDetail` |
-| PATCH | `/api/v1/workspaces/:workspace_id` | `UpdateWorkspaceRequest` | `WorkspaceSummary` |
-| POST | `/api/v1/workspaces/:workspace_id/archive` | `ExpectedRevisionRequest` | `WorkspaceSummary` |
-| POST | `/api/v1/workspaces/:workspace_id/restore` | `ExpectedRevisionRequest` | `WorkspaceSummary` |
-| GET | `/api/v1/workspaces/:workspace_id/tasks` | `WorkspacePageQuery` | `Page<TaskSummary>` |
-| POST | `/api/v1/workspaces/:workspace_id/tasks` | `CreateTaskRequest` | `TaskSummary`，状态 `201` |
-| GET | `/api/v1/tasks/:task_id/sessions` | `WorkspacePageQuery` | `Page<SessionSummary>` |
+| GET | `/api/v1/projects` | `ProjectPageQuery` | `Page<ProjectSummary>` |
+| POST | `/api/v1/projects` | `CreateProjectRequest` | `ProjectSummary`，状态 `201` |
+| GET | `/api/v1/projects/:project_id` | 无 | `ProjectDetail` |
+| PATCH | `/api/v1/projects/:project_id` | `UpdateProjectRequest` | `ProjectSummary` |
+| POST | `/api/v1/projects/:project_id/archive` | `ExpectedRevisionRequest` | `ProjectSummary` |
+| POST | `/api/v1/projects/:project_id/restore` | `ExpectedRevisionRequest` | `ProjectSummary` |
+| GET | `/api/v1/projects/:project_id/tasks` | `ProjectPageQuery` | `Page<TaskSummary>` |
+| POST | `/api/v1/projects/:project_id/tasks` | `CreateTaskRequest` | `TaskSummary`，状态 `201` |
+| GET | `/api/v1/tasks/:task_id/sessions` | `ProjectPageQuery` | `Page<SessionSummary>` |
 | POST | `/api/v1/tasks/:task_id/sessions` | `CreateSessionRequest` | `SessionCreateResponse`，状态 `201` |
 | GET | `/api/v1/sessions/:session_id` | 无 | `SessionDetail` |
 | PATCH | `/api/v1/sessions/:session_id` | `UpdateSessionRequest` | `SessionSummary` |
@@ -943,13 +943,13 @@ export interface MessageDocument extends Revisioned {
 | POST | `/api/v1/agents/:agent_id/cancel` | `CancelRunRequest` | `RunSummary` |
 | POST | `/api/v1/agents/:agent_id/retry` | `RetryRunRequest` | 新 `RunSummary`，状态 `202` |
 
-正式 Workspace 和 aggregate Session Route 使用同一套 Success/Error envelope。Workspace 列表默认 `archive=active`。Task Session 列表默认 `archive=active`。所有 cursor 绑定 Route、过滤条件和对应 collection revision。
+正式 Project 和 aggregate Session Route 使用同一套 Success/Error envelope。Project 列表默认 `archive=active`。Task Session 列表默认 `archive=active`。所有 cursor 绑定 Route、过滤条件和对应 collection revision。
 
 `POST /api/v1/tasks/:task_id/sessions` 在一个 Store 事务中创建 aggregate Session、Root Agent、AgentSession、Assignment、可选初始 Context 和设置 `initial_step_pending=true` 的 `READY` Run。`POST /api/v1/sessions/:session_id/agents` 当前要求 `parent_agent_id`，只创建复用该 aggregate Session 的 Subagent，并同样设置 `initial_step_pending=true`。两个创建响应都返回 Assignment 状态和 `READY` Run 关联；Server 在提交后 kick 对应 Agent。
 
-`Session` 是用户可见资源。`AgentSessionRuntimeSummary` 是每个 Agent 的内部运行资源。它们使用不同的查询和 ID 语义。`Workspace.root` 固定为 `.`，不接受客户端路径。
+`Session` 是用户可见资源。`AgentSessionRuntimeSummary` 是每个 Agent 的内部运行资源。它们使用不同的查询和 ID 语义。`Project.root` 固定为 `.`，不接受客户端路径。
 
-Task 标题修改要求 Task、Workspace 均处于活动状态。Agent 修改要求 Task、aggregate Session 和 Workspace 均处于活动状态，且目标 Agent 没有非终态 Run。Server 使用最终 Model Reference 和 reasoning effort 执行 Profile 校验，并验证最终 Policy preset；成功值只影响后续新 Step 和 ModelAttempt。
+Task 标题修改要求 Task、Project 均处于活动状态。Agent 修改要求 Task、aggregate Session 和 Project 均处于活动状态，且目标 Agent 没有非终态 Run。Server 使用最终 Model Reference 和 reasoning effort 执行 Profile 校验，并验证最终 Policy preset；成功值只影响后续新 Step 和 ModelAttempt。
 
 PendingMessage 入队、编辑、撤回、重排和 `BeginStep` 消费都递增 AgentSession `pending_revision`。编辑只接受 `origin=user` 的 Message。重排请求必须恰好包含当前 AgentSession 的完整 PendingMessage ID 集合，不能跨 AgentSession、遗漏、重复或增加 ID。所有操作与 `BeginStep` 共享 Store 串行写入边界；对象已经消费时返回 `404 PENDING_MESSAGE_NOT_FOUND`，revision 或集合变化返回 `409 REVISION_CONFLICT` 或 `409 PENDING_MESSAGE_SET_CONFLICT`。
 
@@ -1278,7 +1278,7 @@ export interface ResultDocument {
 export interface ArtifactMetadata {
   readonly artifact_id: string
   readonly producer_call_id: string | null
-  readonly workspace_id: string | null
+  readonly project_id: string | null
   readonly task_id: string | null
   readonly session_id: string | null
   readonly agent_id: string | null
@@ -1289,7 +1289,7 @@ export interface ArtifactMetadata {
 }
 
 export interface ArtifactPageQuery extends PageQuery {
-  readonly workspace_id?: string
+  readonly project_id?: string
   readonly task_id?: string
   readonly session_id?: string
   readonly agent_id?: string
@@ -1449,14 +1449,14 @@ export interface CapabilityAdapterDetail {
   readonly adapter_version: string
   readonly platforms: readonly string[]
   readonly runtimes: readonly string[]
-  readonly effect_scopes: readonly ('read_only' | 'workspace_write' | 'external' | 'full')[]
+  readonly effect_scopes: readonly ('read_only' | 'project_write' | 'external' | 'full')[]
   readonly contract_versions: Readonly<Record<string, string>>
 }
 
 export interface CapabilityDetail extends CapabilityCatalogEntry {
   readonly input_schema: Readonly<Record<string, unknown>> | null
   readonly output_schema: Readonly<Record<string, unknown>> | null
-  readonly static_effect_scope: 'read_only' | 'workspace_write' | 'external' | 'full' | null
+  readonly static_effect_scope: 'read_only' | 'project_write' | 'external' | 'full' | null
   readonly timeout_ms: number
   readonly output_limit_bytes: number
   readonly adapter: CapabilityAdapterDetail

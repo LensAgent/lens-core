@@ -3,41 +3,41 @@ import { relative, resolve, sep } from 'node:path'
 import { lensError } from '../../../../../packages/contracts/src/index.js'
 import { digestBytes, digestJson } from '../../shared/codec.js'
 
-export interface WorkspaceSkill {
+export interface ProjectSkill {
   readonly id: string
   readonly name: string
-  readonly workspaceRoot: string
+  readonly projectRoot: string
   readonly sourcePath: string
   readonly relativePath: string
   readonly version: string
   readonly discoveryDigest: string
 }
 
-export interface LoadedWorkspaceSkill extends WorkspaceSkill {
+export interface LoadedProjectSkill extends ProjectSkill {
   readonly digest: string
   readonly promptText: string
 }
 
-export interface WorkspaceSkillConflict {
+export interface ProjectSkillConflict {
   readonly id: string
   readonly selectedRelativePath: string
   readonly selectedDiscoveryDigest: string
   readonly ignoredRelativePath: string
 }
 
-export interface WorkspaceSkillDiscovery {
-  readonly skills: readonly WorkspaceSkill[]
-  readonly conflicts: readonly WorkspaceSkillConflict[]
+export interface ProjectSkillDiscovery {
+  readonly skills: readonly ProjectSkill[]
+  readonly conflicts: readonly ProjectSkillConflict[]
 }
 
 const SKILL_ROOTS = Object.freeze(['skills', '.agents/skills', '.codex/skills'])
 const METADATA_READ_BYTES = 8192
-const CONTENT_CACHE = new Map<string, { readonly identity: string; readonly skill: LoadedWorkspaceSkill }>()
+const CONTENT_CACHE = new Map<string, { readonly identity: string; readonly skill: LoadedProjectSkill }>()
 
-export function discoverWorkspaceSkills(workspaceRoot: string): WorkspaceSkillDiscovery {
-  const root = realpathSync(resolve(workspaceRoot))
-  const selected = new Map<string, WorkspaceSkill>()
-  const conflicts: WorkspaceSkillConflict[] = []
+export function discoverProjectSkills(projectRoot: string): ProjectSkillDiscovery {
+  const root = realpathSync(resolve(projectRoot))
+  const selected = new Map<string, ProjectSkill>()
+  const conflicts: ProjectSkillConflict[] = []
   for (const relativeRoot of SKILL_ROOTS) {
     const absoluteRoot = resolve(root, relativeRoot)
     if (!isDirectoryWithoutLinks(absoluteRoot)) continue
@@ -67,11 +67,11 @@ export function discoverWorkspaceSkills(workspaceRoot: string): WorkspaceSkillDi
       selected.set(id, {
         id,
         name,
-        workspaceRoot: root,
+        projectRoot: root,
         sourcePath,
         relativePath,
         version: '1.0.0',
-        discoveryDigest: digestJson({ version: 'workspace-skill-discovery-v1', id, relative_path: relativePath, name })
+        discoveryDigest: digestJson({ version: 'project-skill-discovery-v1', id, relative_path: relativePath, name })
       })
     }
   }
@@ -81,7 +81,7 @@ export function discoverWorkspaceSkills(workspaceRoot: string): WorkspaceSkillDi
   }
 }
 
-export function loadWorkspaceSkill(skill: WorkspaceSkill): LoadedWorkspaceSkill {
+export function loadProjectSkill(skill: ProjectSkill): LoadedProjectSkill {
   const sourcePath = resolveSkillSource(skill)
   const content = readFileSync(sourcePath)
   const digest = digestBytes(content)
@@ -147,11 +147,11 @@ function isFileWithoutLinks(path: string): boolean {
   }
 }
 
-function resolveSkillSource(skill: WorkspaceSkill): string {
+function resolveSkillSource(skill: ProjectSkill): string {
   try {
     const sourcePath = realpathSync(skill.sourcePath)
-    if (!isWithin(skill.workspaceRoot, sourcePath) || !statSync(sourcePath).isFile()) {
-      throw new TypeError('The Skill source is outside the workspace.')
+    if (!isWithin(skill.projectRoot, sourcePath) || !statSync(sourcePath).isFile()) {
+      throw new TypeError('The Skill source is outside the project.')
     }
     return sourcePath
   } catch (cause) {

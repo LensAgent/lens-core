@@ -287,7 +287,7 @@ Subagent 创建的 `READY` Run 必须设置 `initial_step_pending`。即使没�
 必须验证：
 
 - `read_only` 只自动通过只读。
-- `workspace_write` 自动通过工作区读写及以下范围。
+- `project_write` 自动通过工作区读写及以下范围。
 - `external` 自动通过外部及以下范围。
 - `ask` 始终等待用户。
 - `auto_approve` 在同一事务中只创建 `state=WAITING`、`wait_reason=policy_review` 的 Call，并使 `auto_review_passed=null`。事务不得创建 ModelAttempt、operation、Profile、Cache 或 Review 实体。Policy Runtime 只能在该事务提交后解析 Auto Review 模型并派发 Provider。模型解析、Provider 初始化或 API key 初始化失败必须提交 `auto_review_passed=false`，并把 Call 改为 `state=WAITING`、`wait_reason=user_input`。
@@ -489,7 +489,7 @@ SQLite 集成测试必须执行完整 DDL，并启用 `PRAGMA foreign_keys=ON`�
 
 Preparation metadata 测试必须证明 Store 不能新增 format 1 行。新 Attempt 必须使用 format 2，并写齐全部必需字段，包括非 null `provider_cache_json`。DDL 中 format 1 的可空摘要必须保持可读，Route 必须返回 `null`。当前测试不得声称 `001-core.sql` 会把旧数据库转换为 format 1。
 
-`001-core.sql` 至 `009-workspace-session-hierarchy.sql` 必须分别把 DDL/DML 和对应 `schema_migrations` 行原子提交。故障注入必须覆盖 DDL、DML 和写版本行失败。空库必须依次到达 version 9；已有 version 8 数据库必须保留原数据并原子升级到 version 9；version 9 失败时，version 8 schema 和数据保持不变，重新启动可以重试。验证必须证明八个 canonical-to-legacy trigger 存在、旧 trigger 已删除、legacy-only mutation 不改变 canonical 状态、唯一 live-object 索引使用 canonical 字段，以及 Call `QUEUED -> RUNNING -> TERMINAL/success -> yielded_at` 同时满足旧 CHECK 和 shadow projection。
+`001-core.sql` 至 `009-project-session-hierarchy.sql` 必须分别把 DDL/DML 和对应 `schema_migrations` 行原子提交。故障注入必须覆盖 DDL、DML 和写版本行失败。空库必须依次到达 version 9；已有 version 8 数据库必须保留原数据并原子升级到 version 9；version 9 失败时，version 8 schema 和数据保持不变，重新启动可以重试。验证必须证明八个 canonical-to-legacy trigger 存在、旧 trigger 已删除、legacy-only mutation 不改变 canonical 状态、唯一 live-object 索引使用 canonical 字段，以及 Call `QUEUED -> RUNNING -> TERMINAL/success -> yielded_at` 同时满足旧 CHECK 和 shadow projection。
 
 Cache Planner 不得把旧 `volatile` 或 Dynamic Tail metadata 转换或读取为 Segment stability。Format 2 Attempt 只能写显式 `stable|dynamic|unknown` 和 Prefix Barrier。
 
@@ -711,7 +711,7 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 
 发布前必须满足：
 
-- 空库按顺序原子应用 `001-core.sql` version 1 至 `009-workspace-session-hierarchy.sql` version 9。已有 version 8 数据库原子升级到 version 9，并保留原数据、Workspace、aggregate Session、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。
+- 空库按顺序原子应用 `001-core.sql` version 1 至 `009-project-session-hierarchy.sql` version 9。已有 version 8 数据库原子升级到 version 9，并保留原数据、Project、aggregate Session、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。
 - Access 白名单合同通过。
 - 完整 HTTP Route Schema、Runtime Snapshot、历史分页和 SSE 握手合同通过。
 - Config 和 Adapter 合同通过。

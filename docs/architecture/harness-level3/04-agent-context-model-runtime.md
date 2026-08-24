@@ -36,7 +36,7 @@ export interface AgentRecord {
 
 ## 2. AgentSession
 
-`Session` 是用户可见的聚合资源。`AgentSession` 是每个 Agent 独有的内部运行资源。聚合 Session 连接 Workspace、Task、Root Agent 和同 Session 的全部 Agent。它不保存 Context 正文。
+`Session` 是用户可见的聚合资源。`AgentSession` 是每个 Agent 独有的内部运行资源。聚合 Session 连接 Project、Task、Root Agent 和同 Session 的全部 Agent。它不保存 Context 正文。
 
 每个 Agent 只有一个 AgentSession。AgentSession 保存：
 

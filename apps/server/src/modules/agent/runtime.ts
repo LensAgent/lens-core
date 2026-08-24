@@ -113,7 +113,7 @@ const AUTO_REVIEW_OUTPUT = {
 interface AgentDetailLike {
   readonly agent: {
     readonly agent_id: string
-    readonly workspace_id: string
+    readonly project_id: string
     readonly task_id: string
     readonly session_id: string
     readonly is_subagent: boolean
@@ -217,7 +217,7 @@ export class AgentRuntime {
     private readonly registry: CapabilityRegistry,
     private readonly execution: DirectCallRuntime,
     private readonly events: EventBus,
-    private readonly workspaceRoot: string,
+    private readonly projectRoot: string,
     private readonly modelGateway: ModelGatewayPort,
     private readonly planPromptCache: typeof planProviderPromptCache = planProviderPromptCache,
     readonly agentOps: AgentOpsRecorder = new AgentOpsRecorder(),
@@ -1762,7 +1762,7 @@ export class AgentRuntime {
               }
               text += event.text
               this.events.publish({
-                kind: 'stream.delta', workspace_id: agent.agent.workspace_id, task_id: agent.agent.task_id,
+                kind: 'stream.delta', project_id: agent.agent.project_id, task_id: agent.agent.task_id,
                 session_id: agent.agent.session_id, agent_id: agent.agent.agent_id, run_id: run.run_id,
                 step_id: step.step_id, attempt_id: attempt.attempt_id,
                 stream_sequence: ++streamSequence, delta_type: 'text', text: event.text, occurred_at: now()
@@ -1774,7 +1774,7 @@ export class AgentRuntime {
               }
               thinking += event.text
               this.events.publish({
-                kind: 'stream.delta', workspace_id: agent.agent.workspace_id, task_id: agent.agent.task_id,
+                kind: 'stream.delta', project_id: agent.agent.project_id, task_id: agent.agent.task_id,
                 session_id: agent.agent.session_id, agent_id: agent.agent.agent_id, run_id: run.run_id,
                 step_id: step.step_id, attempt_id: attempt.attempt_id,
                 stream_sequence: ++streamSequence, delta_type: 'thinking', text: event.text, occurred_at: now()
@@ -1787,7 +1787,7 @@ export class AgentRuntime {
               toolOrdinals.set(event.providerCallId, event.toolOrdinal)
               nextToolOrdinal = Math.max(nextToolOrdinal, event.toolOrdinal)
               this.events.publish({
-                kind: 'stream.delta', workspace_id: agent.agent.workspace_id, task_id: agent.agent.task_id,
+                kind: 'stream.delta', project_id: agent.agent.project_id, task_id: agent.agent.task_id,
                 session_id: agent.agent.session_id, agent_id: agent.agent.agent_id, run_id: run.run_id,
                 step_id: step.step_id, attempt_id: attempt.attempt_id,
                 stream_sequence: ++streamSequence, delta_type: 'tool', text: event.bytes,
@@ -2105,7 +2105,7 @@ export class AgentRuntime {
     const policy: PolicyValue | undefined = definition === null ? undefined : preset?.capabilities[definition.id]
     const concurrency: ConcurrencyAnalysis = definition === null || argumentsValue === null
       ? failClosedConcurrency('validation error')
-      : analyzeCapabilityConcurrency(definition.concurrencyAnalyzerId, argumentsValue, this.workspaceRoot)
+      : analyzeCapabilityConcurrency(definition.concurrencyAnalyzerId, argumentsValue, this.projectRoot)
     const policyState = errorCode !== null ? 'QUEUED'
       : definition?.id === 'ask_user' ? 'WAITING_USER'
         : decidePolicy(policy, scope ?? 'full')

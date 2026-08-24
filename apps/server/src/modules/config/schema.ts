@@ -44,7 +44,7 @@ const LspServerIdSchema = Type.String({
 const LspServerSchema = Type.Object({
   command: Type.String({ minLength: 1, maxLength: 4096 }),
   args: Type.Optional(Type.Array(Type.String({ maxLength: 4096 }), { maxItems: 64 })),
-  workspace: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
+  project: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
   initializationOptions: Type.Optional(Type.Unknown()),
   maxFrameBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: 67108864 })),
   maxBufferBytes: Type.Optional(Type.Integer({ minimum: 4096, maximum: 134217728 }))
@@ -143,7 +143,7 @@ const ProviderSchema = Type.Object(
 
 const PolicyValueSchema = Type.Union([
   Type.Literal('read_only'),
-  Type.Literal('workspace_write'),
+  Type.Literal('project_write'),
   Type.Literal('external'),
   Type.Literal('ask'),
   Type.Literal('auto_approve')
