@@ -36,6 +36,12 @@ import { registerMcpCapabilities } from '../../server/src/modules/mcp/adapter.js
 import { MaintenanceController } from '../../server/src/modules/maintenance/controller.js'
 import { createModelGateway } from '../../server/src/modules/model/model-gateway.js'
 import { AgentOpsRecorder } from '../../server/src/modules/observability/agent-ops.js'
+import { HttpTraceRecorder } from '../../server/src/modules/observability/http-trace.js'
+import { MetricsRegistry } from '../../server/src/modules/observability/metrics.js'
+import {
+  DEFAULT_ROTATING_JSONL_SETTINGS,
+  RotatingJsonlSink
+} from '../../server/src/modules/observability/rotating-jsonl-sink.js'
 import { StructuredLogRecorder, tryWriteLog } from '../../server/src/modules/observability/structured-log.js'
 import { openDatabase } from '../../server/src/modules/store/database.js'
 import { ContentAddressedStore } from '../../server/src/modules/store/content-store.js'
@@ -63,6 +69,18 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
   const readiness = createReadinessState()
   const logs = options.logs ?? new StructuredLogRecorder()
   const agentOps = new AgentOpsRecorder()
+  const metrics = new MetricsRegistry()
+  const traces = new HttpTraceRecorder(config.current.observability?.traces?.capacity ?? 4096)
+  const logSettings = config.current.observability?.logs
+  const rotatingLogSink = logSettings?.enabled === false
+    ? null
+    : new RotatingJsonlSink(workspaceRoot, {
+        path: logSettings?.path ?? DEFAULT_ROTATING_JSONL_SETTINGS.path,
+        maxFileBytes: logSettings?.maxFileBytes ?? DEFAULT_ROTATING_JSONL_SETTINGS.maxFileBytes,
+        maxFiles: logSettings?.maxFiles ?? DEFAULT_ROTATING_JSONL_SETTINGS.maxFiles,
+        retentionDays: logSettings?.retentionDays ?? DEFAULT_ROTATING_JSONL_SETTINGS.retentionDays
+      })
+  const unsubscribeLogSink = rotatingLogSink === null ? undefined : logs.subscribe(rotatingLogSink.write)
   const pair = new PairStore(resolve(workspaceRoot, options.pairPath ?? 'config/pair.json'))
   const events = new EventBus({
     configDigest: config.activeDigest,
@@ -82,11 +100,15 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
     readiness,
     agentOps,
     logs,
+    metrics,
+    traces,
     ...(tls === undefined ? {} : { tls })
   })
   events.start()
   await server.listen({ host: config.current.listen.host, port: config.current.listen.port })
-  const built = await buildComponents({ workspaceRoot, config, pair, events, adapterTarget, agentOps, logs })
+  const built = await buildComponents({
+    workspaceRoot, config, pair, events, adapterTarget, agentOps, logs, metrics
+  })
   const components = built.ok ? built.components : null
   slots.components = components
   readiness.blocker = built.ok ? null : built.blocker
@@ -163,6 +185,8 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
       }
       await serverClosing
       if (components !== null) components.store.close()
+      unsubscribeLogSink?.()
+      await rotatingLogSink?.close()
     }
   }
 }
@@ -188,6 +212,7 @@ async function buildComponents(input: {
   readonly adapterTarget: AdapterRuntimeTarget
   readonly agentOps: AgentOpsRecorder
   readonly logs: StructuredLogRecorder
+  readonly metrics: MetricsRegistry
 }): Promise<BuildResult> {
   let blocker: ReadinessBlocker | null = null
   try {
@@ -240,7 +265,9 @@ async function buildComponents(input: {
       mode: input.config.current.persistence?.contentStore?.mode ?? 'filesystem',
       coordinator: artifacts
     })
-    const runtimeStore = new LensStore(database, input.events, artifacts, input.logs, eventLog)
+    const runtimeStore = new LensStore(
+      database, input.events, artifacts, input.logs, eventLog, input.metrics
+    )
     store = runtimeStore
     const registry = new CapabilityRegistry()
     const lspPool = new LspClientPool()

@@ -201,10 +201,12 @@ Direct Call、用户 Message 入队和 CORE-10 至 CORE-12 的 HTTP Subagent mut
 | Health | `/health/live`、`/health/ready` |
 | Runtime 状态 | `/api/v1/snapshot`、`/api/v1/events` |
 | 配置和 Capability | `/api/v1/config`、`/api/v1/capabilities` |
-| Task 和 Agent | `/api/v1/tasks/*`、`/api/v1/agents/*`、`/api/v1/messages/*`、`/api/v1/pending-messages/*` |
+| Workspace、Task、Session 和 Agent | `/api/v1/workspaces/*`、`/api/v1/tasks/*`、`/api/v1/sessions/*`、`/api/v1/agents/*`、`/api/v1/messages/*`、`/api/v1/pending-messages/*` |
 | Context | `/api/v1/agents/:agent_id/context/*`、`/api/v1/context/*`、`/api/v1/context-overrides/*` |
 | Call 和历史 | `/api/v1/calls/*`、`/api/v1/model-attempts/*`、`/api/v1/results/*`、`/api/v1/artifacts/*` |
 | Runtime diagnostics | `/api/v1/runtime/diagnostics`、`/api/v1/runtime/operations`、`/api/v1/runtime/storage`、`/api/v1/runtime/logs`、`/api/v1/runtime/agent-ops` |
+| API description | `/api/v1/openapi.json` |
+| Metrics 与 Trace | `/api/v1/runtime/metrics`、`/api/v1/runtime/traces` |
 
 ### 6.1 Runtime diagnostics window
 

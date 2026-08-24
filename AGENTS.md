@@ -62,7 +62,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 migration 或 `Context Build Hook`。插件属于 v2+ 候选能力。
 - Worker 使用普通 OS 子进程。实现不得声称它提供 OS Sandbox。
 - Server shutdown 先停止 ingress 和新派发，再发送取消并等待宽限期，最后提交可确认终态。无法确认的对象留给 Recovery。v1 不实现进程级单实例互斥。
-- Level 2 的 I1-I12 和 A1-A12 是实现与验收边界。
+- Level 2 的 I1-I14 和 A1-A14 是实现与验收边界。
 
 ## 工作步骤
 

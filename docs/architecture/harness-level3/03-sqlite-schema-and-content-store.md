@@ -121,6 +121,9 @@ CREATE TABLE agent_sessions (
   pending_seq_high_water INTEGER NOT NULL DEFAULT 0 CHECK (
     pending_seq_high_water BETWEEN 0 AND 9007199254740991
   ),
+  pending_revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    pending_revision BETWEEN 0 AND 9007199254740991
+  ),
   context_ordinal_high_water INTEGER NOT NULL DEFAULT 0 CHECK (
     context_ordinal_high_water BETWEEN 0 AND 9007199254740991
   ),
@@ -178,11 +181,16 @@ CREATE TABLE pending_messages (
     pending_seq BETWEEN 1 AND 9007199254740991
   ),
   created_at TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
   UNIQUE (session_id, pending_seq)
 ) STRICT;
 ```
 
 Store 不能使用 `MAX(pending_seq)+1`。它必须递增 `agent_sessions.pending_seq_high_water`。
+
+PendingMessage 入队、编辑、撤回、重排和 `BeginStep` 消费都必须递增 `agent_sessions.pending_revision`。编辑还递增 PendingMessage 和原用户 Message revision。重排按请求顺序分配大于旧 high water 的新 `pending_seq`，递增每个对象 revision，并禁止跨 AgentSession、遗漏、重复或增加当前集合以外的 ID。
 
 Store 必须验证 Message 的 `agent_id` 与目标 Session 的 Agent 相同。跨 Agent send 和 broadcast 必须先为每个目标创建独立 Message。
 
@@ -691,6 +699,8 @@ CREATE TABLE result_artifacts (
 
 Artifact 文件采用应用管理的稳定路径。数据库保存 SHA-256 和字节长度。读取时可以验证文件。
 
+Artifact metadata 索引只返回 `artifact_id`、producer Call、可推导的 Workspace/Task/aggregate Session/Agent 归属、SHA-256、byte 长度、media type 和创建时间。它不得返回 `file_path`。`ownership=owned` 只匹配有 Step 的 Agent Call Artifact；`ownership=direct` 只匹配仍有 producer Call 且没有 Step 的 Direct Call Artifact。Direct Call Artifact 的归属字段为 `null`。索引按 `(created_at, artifact_id)` 分页，并绑定 `artifacts` collection revision。
+
 本架构不使用 Content Store，也不按正文摘要合并 Message 或 Result。
 
 ## 8. ContextItem、Full Context 与 Work Context
@@ -1010,6 +1020,8 @@ Runtime 内部状态转换也必须匹配当前状态和 revision。CAS 失败�
 
 每个客户端可见业务事务必须递增 `instance_state.state_revision`。Runtime Snapshot 在一个只读事务中读取该值和有界运行状态。它只读取未归档 Task、Agent 摘要、内部 AgentSession revision/高水位、PendingMessage、非终态 Run、当前 Step、关联 Attempt/Partition/Call、attention 和 Capability 摘要。Workspace、aggregate Session 和 Session Agent Tree 使用正式 Route。Snapshot Query 可以计算 `subagent_list`、Capability Catalog 和 Partition 状态。
 
+Task 标题、Agent 默认运行字段和 PendingMessage mutation 都使用 Store 串行写入边界与 revision CAS。Session timeline 在一个只读事务中连接 `messages` 和 `agents`，按 `(created_at, message_id)` 分页，并绑定 `session:<session_id>:timeline` collection revision。任何改变该 Session Message wire 表示或成员的 Store mutation 都必须推进该 revision。Artifact insert 或受控清理必须推进 `artifacts` collection revision。
+
 终态历史通过 keyset pagination Route 读取。opaque cursor 至少绑定 Route、过滤条件摘要、稳定排序键和集合 revision。归档 Task 的历史集合不可变，可以跨页复用 cursor。Agent Context 使用 `context_revision`。其他活动 SQLite 集合使用对应 `collection_revisions` 行。同一集合任一返回 item 的 wire 表示、成员、排序或过滤结果变化时，旧 cursor 失效并返回 `PAGE_REVISION_CONFLICT`。
 
 ## 13. Artifact 清理
@@ -1074,9 +1086,9 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 ```
 
-v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库依次执行 version 1 至 version 9：`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql`、`005-mcp-mrtr.sql`、`006-ptc-parent-call.sql`、`007-lifecycle-state-outcome.sql`、`008-canonical-lifecycle-authority.sql` 和 `009-workspace-session-hierarchy.sql`。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`；version 6 增加 `calls.parent_call_id` 和索引；version 7 增加 lifecycle 列、backfill、legacy-to-canonical trigger 和索引；version 8 反转 trigger 方向并把唯一 live-object 索引切到 canonical 字段；version 9 创建 Workspace 和 aggregate Session，并回填旧 Task、Root Agent 和 Subagent 的归属。其他 `owner_id` 和任意未知历史版本不属于当前合同。
+v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库依次执行 version 1 至 version 10：`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql`、`005-mcp-mrtr.sql`、`006-ptc-parent-call.sql`、`007-lifecycle-state-outcome.sql`、`008-canonical-lifecycle-authority.sql`、`009-workspace-session-hierarchy.sql` 和 `010-control-surface.sql`。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`；version 6 增加 `calls.parent_call_id` 和索引；version 7 增加 lifecycle 列、backfill、legacy-to-canonical trigger 和索引；version 8 反转 trigger 方向并把唯一 live-object 索引切到 canonical 字段；version 9 创建 Workspace 和 aggregate Session，并回填旧 Task、Root Agent 和 Subagent 的归属；version 10 增加 PendingMessage 对象/集合 revision 和 Artifact 分页索引。其他 `owner_id` 和任意未知历史版本不属于当前合同。
 
-每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 至 version 9 任一失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 至 version 10 任一失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
 
 Migration 009 不能使用带非空默认值的 `ALTER TABLE ... ADD COLUMN ... REFERENCES`。SQLite 在启用 foreign key 时拒绝该形式。Migration 先添加 `tasks.workspace_id` 外键列，再回填 `workspace:default`。当前 Store 的所有 Task 写入口都显式写入 Workspace ID。
 

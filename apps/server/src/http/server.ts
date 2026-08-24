@@ -9,6 +9,7 @@ import Fastify, {
 import type AjvCompiler from '@fastify/ajv-compiler'
 import { Type } from '@sinclair/typebox'
 import type { TypeBoxTypeProvider } from '@fastify/type-provider-typebox'
+import { OpenApiRouteRegistry } from './openapi.js'
 import {
   isLensError,
   isModelReference,
@@ -31,6 +32,8 @@ import {
 import type { DirectCallRuntime } from '../modules/execution/direct-call-runtime.js'
 import type { EventBus } from '../modules/events/event-bus.js'
 import type { AgentOpsRecorder } from '../modules/observability/agent-ops.js'
+import type { HttpTraceRecorder, HttpTraceStart } from '../modules/observability/http-trace.js'
+import type { MetricsRegistry } from '../modules/observability/metrics.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../modules/observability/structured-log.js'
 import { resolveConfiguredModelHarnessProfile } from '../modules/model/model-profile.js'
 import type {
@@ -46,6 +49,7 @@ declare module 'fastify' {
   interface FastifyRequest {
     trustedIngress?: TrustedIngress
     correlationId: string
+    stableErrorCode: ErrorCode | null
   }
 }
 
@@ -113,6 +117,10 @@ function decimalInRange(value: string, maximum: bigint): boolean {
 const TaskBody = Type.Object({
   title: Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 })
 }, { additionalProperties: false })
+const TaskPatchBody = Type.Object({
+  title: Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 }),
+  expected_revision: Revision
+}, { additionalProperties: false })
 const WorkspaceBody = Type.Object({ name: ShortText }, { additionalProperties: false })
 const WorkspacePatchBody = Type.Object({ name: ShortText, expected_revision: Revision }, { additionalProperties: false })
 const SessionPatchBody = Type.Object({ title: ShortText, expected_revision: Revision }, { additionalProperties: false })
@@ -143,7 +151,22 @@ const AgentBody = Type.Object({
   policy_preset: Type.Optional(ShortText),
   initial_prompt: Type.Optional(Text)
 }, { additionalProperties: false })
+const AgentPatchBody = Type.Object({
+  expected_revision: Revision,
+  name: Type.Optional(ShortText),
+  model_reference: Type.Optional(ModelRef),
+  model_reasoning_effort: Type.Optional(Identifier),
+  policy_preset: Type.Optional(ShortText)
+}, { additionalProperties: false, minProperties: 2 })
 const MessageBody = Type.Object({ text: Text }, { additionalProperties: false })
+const PendingMessagePatchBody = Type.Object({
+  text: Text,
+  expected_revision: Revision
+}, { additionalProperties: false })
+const PendingMessageReorderBody = Type.Object({
+  expected_pending_revision: Revision,
+  ordered_pending_message_ids: Type.Array(Id, { maxItems: 10000, uniqueItems: true })
+}, { additionalProperties: false })
 const ExpectedRevisionBody = Type.Object({ expected_revision: Revision }, { additionalProperties: false })
 const ExpectedRevisionQuery = Type.Object({
   expected_revision: Type.String({ pattern: '^(0|[1-9][0-9]*)$', maxLength: 16 })
@@ -186,6 +209,26 @@ const TimelineQuery = Type.Object({
 const TurnGroupQuery = Type.Object({
   ...PageQueryProperties,
   direction: Type.Optional(Type.Union([Type.Literal('forward'), Type.Literal('backward')]))
+}, { additionalProperties: false })
+const SessionTimelineQuery = Type.Object({
+  ...PageQueryProperties,
+  agent_id: Type.Optional(Id),
+  role: Type.Optional(Type.Union([
+    Type.Literal('system'), Type.Literal('user'), Type.Literal('assistant'), Type.Literal('tool')
+  ])),
+  query: Type.Optional(Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 }))
+}, { additionalProperties: false })
+const ArtifactPageQuery = Type.Object({
+  ...PageQueryProperties,
+  workspace_id: Type.Optional(Id),
+  task_id: Type.Optional(Id),
+  session_id: Type.Optional(Id),
+  agent_id: Type.Optional(Id),
+  producer_call_id: Type.Optional(Id),
+  media_type: Type.Optional(Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 })),
+  ownership: Type.Optional(Type.Union([
+    Type.Literal('owned'), Type.Literal('direct'), Type.Literal('all')
+  ]))
 }, { additionalProperties: false })
 const RunLifecycleStateQuery = Type.Union([
   Type.Literal('READY'), Type.Literal('RUNNING'), Type.Literal('WAITING'), Type.Literal('TERMINAL')
@@ -312,6 +355,8 @@ export interface ServerDependencies {
   readonly readiness: ReadinessState
   readonly agentOps: AgentOpsRecorder
   readonly logs?: StructuredLogRecorder
+  readonly metrics: MetricsRegistry
+  readonly traces: HttpTraceRecorder
   readonly tls?: ServerOptions
 }
 
@@ -340,8 +385,11 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     }
   }).withTypeProvider<TypeBoxTypeProvider>()
 
+  const openApi = new OpenApiRouteRegistry()
+  app.addHook('onRoute', (route) => openApi.record(route))
   app.decorateRequest('correlationId', '')
-  registerHttpLogging(app, dependencies.logs)
+  app.decorateRequest('stableErrorCode', null)
+  registerHttpLogging(app, dependencies.logs, dependencies.metrics, dependencies.traces)
   app.addHook('onRequest', async (request) => {
     request.correlationId = request.id
     if (dependencies.readiness.mode === 'health_only') {
@@ -445,6 +493,10 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     dependencies.events,
     requireIngress(request).clientId
   ))
+
+  app.get('/api/v1/openapi.json', { schema: { querystring: Empty } }, async (_request, reply) =>
+    reply.type('application/json').send(openApi.document())
+  )
 
   app.get('/api/v1/config', { schema: { querystring: Empty } }, async (request) => success(dependencies.config.document, request.id))
   app.post('/api/v1/config/validate', {
@@ -585,6 +637,27 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   } }, async (request) => success(
     dependencies.store.sessionDetail(request.params.session_id), request.id
   ))
+  app.get('/api/v1/sessions/:session_id/timeline', { schema: {
+    params: IdParams('session_id'), querystring: SessionTimelineQuery
+  } }, async (request) => success(
+    paginateStorePage(
+      (window) => dependencies.store.sessionTimelinePage(request.params.session_id, {
+        ...(request.query.agent_id === undefined ? {} : { agentId: request.query.agent_id }),
+        ...(request.query.role === undefined ? {} : { role: request.query.role }),
+        ...(request.query.query === undefined ? {} : { query: request.query.query })
+      }, window),
+      `/api/v1/sessions/${request.params.session_id}/timeline`,
+      {
+        session_id: request.params.session_id,
+        agent_id: request.query.agent_id ?? null,
+        role: request.query.role ?? null,
+        query: request.query.query ?? null
+      },
+      request.query,
+      dependencies,
+      (item) => [String(item.created_at), String(item.message_id)]
+    ), request.id
+  ))
   app.patch('/api/v1/sessions/:session_id', { schema: {
     params: IdParams('session_id'), body: SessionPatchBody
   } }, async (request) => success(
@@ -659,6 +732,13 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   app.get('/api/v1/tasks/:task_id', { schema: { params: IdParams('task_id'), querystring: Empty } }, async (request) => success(
     dependencies.store.taskDetail(request.params.task_id), request.id
   ))
+  app.patch('/api/v1/tasks/:task_id', { schema: {
+    params: IdParams('task_id'), body: TaskPatchBody
+  } }, async (request) => success(
+    await dependencies.store.updateTask(
+      request.params.task_id, request.body.expected_revision, request.body.title
+    ), request.id
+  ))
   app.get('/api/v1/tasks/:task_id/agents', { schema: {
     params: IdParams('task_id'),
     querystring: Type.Object({ ...PageQueryProperties, parent_agent_id: Type.Optional(Id) }, { additionalProperties: false })
@@ -719,6 +799,35 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   app.get('/api/v1/agents/:agent_id', { schema: { params: IdParams('agent_id'), querystring: Empty } }, async (request) => success(
     dependencies.store.agentDetail(request.params.agent_id), request.id
   ))
+  app.patch('/api/v1/agents/:agent_id', { schema: {
+    params: IdParams('agent_id'), body: AgentPatchBody
+  } }, async (request) => {
+    const detail = dependencies.store.agentDetail(request.params.agent_id)
+    const agent = detail.agent as Readonly<Record<string, unknown>>
+    const roleName = agent.is_subagent === true ? 'subagent' : 'agent'
+    const role = dependencies.config.current.roles[roleName]
+    const model = request.body.model_reference ?? String(agent.model_reference)
+    const modelReasoningEffort = request.body.model_reasoning_effort
+      ?? String(agent.model_reasoning_effort)
+    const policyPreset = request.body.policy_preset ?? String(agent.policy_preset)
+    if (dependencies.config.current.policyPresets[policyPreset] === undefined) {
+      throw lensError('POLICY_PRESET_MISSING', 'The selected Policy preset does not exist.', 409)
+    }
+    assertModelSelection(
+      dependencies.config.current,
+      model,
+      modelReasoningEffort,
+      role.providerRouting.fallback
+    )
+    return success(await dependencies.store.updateAgent({
+      agentId: request.params.agent_id,
+      expectedRevision: request.body.expected_revision,
+      name: request.body.name ?? String(agent.name),
+      model,
+      modelReasoningEffort,
+      policyPreset
+    }), request.id)
+  })
   app.post('/api/v1/agents/:agent_id/messages', { schema: { params: IdParams('agent_id'), body: MessageBody } }, async (request, reply) => {
     const key = idempotencyKey(request, 'MESSAGE_REQUEST_KEY_REQUIRED')
     const ingress = requireIngress(request)
@@ -766,6 +875,44 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   ))
   app.get('/api/v1/pending-messages/:pending_message_id', { schema: { params: IdParams('pending_message_id'), querystring: Empty } }, async (request) => success(
     dependencies.store.pendingMessage(request.params.pending_message_id), request.id
+  ))
+  app.get('/api/v1/agents/:agent_id/pending-messages', { schema: {
+    params: IdParams('agent_id'), querystring: PageQuery
+  } }, async (request) => success(
+    paginateStorePage(
+      (window) => dependencies.store.pendingMessagesPage(request.params.agent_id, window),
+      `/api/v1/agents/${request.params.agent_id}/pending-messages`,
+      { agent_id: request.params.agent_id },
+      request.query,
+      dependencies,
+      (item) => [Number(item.pending_seq), String(item.pending_message_id)]
+    ), request.id
+  ))
+  app.patch('/api/v1/pending-messages/:pending_message_id', { schema: {
+    params: IdParams('pending_message_id'), body: PendingMessagePatchBody
+  } }, async (request) => success(
+    await dependencies.store.updatePendingMessage(
+      request.params.pending_message_id,
+      request.body.expected_revision,
+      request.body.text
+    ), request.id
+  ))
+  app.delete('/api/v1/pending-messages/:pending_message_id', { schema: {
+    params: IdParams('pending_message_id'), querystring: ExpectedRevisionQuery
+  } }, async (request) => success(
+    await dependencies.store.cancelPendingMessage(
+      request.params.pending_message_id,
+      parseRevision(request.query.expected_revision)
+    ), request.id
+  ))
+  app.post('/api/v1/agents/:agent_id/pending-messages/reorder', { schema: {
+    params: IdParams('agent_id'), body: PendingMessageReorderBody
+  } }, async (request) => success(
+    await dependencies.store.reorderPendingMessages(
+      request.params.agent_id,
+      request.body.expected_pending_revision,
+      request.body.ordered_pending_message_ids
+    ), request.id
   ))
 
   app.get('/api/v1/agents/:agent_id/capabilities', { schema: {
@@ -1104,6 +1251,38 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   } }, async (request, reply) => reply.status(201).send(success(await dependencies.store.includeResult(
     request.params.result_id, request.body.agent_id, request.body.expected_context_revision
   ), request.id)))
+  app.get('/api/v1/artifacts', { schema: { querystring: ArtifactPageQuery } }, async (request) => success(
+    paginateStorePage(
+      (window) => dependencies.store.artifactsPage({
+        ...(request.query.workspace_id === undefined ? {} : { workspaceId: request.query.workspace_id }),
+        ...(request.query.task_id === undefined ? {} : { taskId: request.query.task_id }),
+        ...(request.query.session_id === undefined ? {} : { sessionId: request.query.session_id }),
+        ...(request.query.agent_id === undefined ? {} : { agentId: request.query.agent_id }),
+        ...(request.query.producer_call_id === undefined
+          ? {} : { producerCallId: request.query.producer_call_id }),
+        ...(request.query.media_type === undefined ? {} : { mediaType: request.query.media_type }),
+        ownership: request.query.ownership ?? 'all'
+      }, window),
+      '/api/v1/artifacts',
+      {
+        workspace_id: request.query.workspace_id ?? null,
+        task_id: request.query.task_id ?? null,
+        session_id: request.query.session_id ?? null,
+        agent_id: request.query.agent_id ?? null,
+        producer_call_id: request.query.producer_call_id ?? null,
+        media_type: request.query.media_type ?? null,
+        ownership: request.query.ownership ?? 'all'
+      },
+      request.query,
+      dependencies,
+      (item) => [String(item.created_at), String(item.artifact_id)]
+    ), request.id
+  ))
+  app.get('/api/v1/artifacts/:artifact_id/metadata', { schema: {
+    params: IdParams('artifact_id'), querystring: Empty
+  } }, async (request) => success(
+    dependencies.store.artifactMetadata(request.params.artifact_id), request.id
+  ))
   app.get('/api/v1/artifacts/:artifact_id', { schema: {
     params: IdParams('artifact_id'), querystring: Empty
   } }, async (request, reply) => {
@@ -1406,6 +1585,18 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   app.get('/api/v1/runtime/agent-ops', { schema: { querystring: RuntimeRecordQuery } }, async (request) =>
     success(runtimeRecordPage(dependencies.agentOps.records(), request.query), request.id)
   )
+  app.get('/api/v1/runtime/metrics', { schema: { querystring: Empty } }, async (_request, reply) => {
+    const summary = dependencies.store.runtimeOperationSummary()
+    return reply.type('text/plain; version=0.0.4; charset=utf-8').send(dependencies.metrics.render({
+      activeModelAttempts: arrayLength(summary.active_attempt_ids),
+      activeCalls: arrayLength(summary.active_call_ids),
+      logSinkDroppedWrites: dependencies.logs?.droppedSinkWrites ?? 0,
+      traceDroppedRecords: dependencies.traces.droppedRecords
+    }))
+  })
+  app.get('/api/v1/runtime/traces', { schema: { querystring: RuntimeRecordQuery } }, async (request) =>
+    success(runtimeRecordPage(dependencies.traces.records(), request.query), request.id)
+  )
   app.get('/api/v1/runtime/operations', { schema: { querystring: Empty } }, async (request) => {
     const summary = dependencies.store.runtimeOperationSummary()
     return success({
@@ -1459,6 +1650,7 @@ export function createHealthOnlyServer(dependencies: {
     }
   }).withTypeProvider<TypeBoxTypeProvider>()
   app.decorateRequest('correlationId', '')
+  app.decorateRequest('stableErrorCode', null)
   registerHttpLogging(app, dependencies.logs)
   app.addHook('onRequest', async (request) => {
     request.correlationId = request.id
@@ -1517,12 +1709,14 @@ function assertModelSelection(
 function registerErrorHandler(app: FastifyInstance): void {
   app.setErrorHandler((error, request, reply) => {
     if (isLensError(error)) {
+      request.stableErrorCode = error.code
       void reply.status(error.httpStatus).send(errorEnvelope(error.code, error.safeMessage, error.retryable, error.details ?? {}, request.id))
       return
     }
     if (typeof error === 'object' && error !== null && 'validation' in error
       && Array.isArray((error as { readonly validation?: unknown }).validation)) {
       const validation = (error as { readonly validation: readonly unknown[] }).validation
+      request.stableErrorCode = 'SCHEMA_INVALID'
       void reply.status(400).send(errorEnvelope('SCHEMA_INVALID', 'The request does not match the Route schema.', false, {
         issue_count: validation.length
       }, request.id))
@@ -1530,11 +1724,13 @@ function registerErrorHandler(app: FastifyInstance): void {
     }
     if (typeof error === 'object' && error !== null
       && 'code' in error && error.code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
+      request.stableErrorCode = 'REQUEST_TOO_LARGE'
       void reply.status(413).send(errorEnvelope(
         'REQUEST_TOO_LARGE', 'The request body exceeds the configured limit.', false, {}, request.id
       ))
       return
     }
+    request.stableErrorCode = 'INTERNAL_ERROR'
     void reply.status(500).send(errorEnvelope('INTERNAL_ERROR', 'An internal error occurred.', false, {}, request.id))
   })
 }
@@ -1545,6 +1741,7 @@ function registerNotFoundHandler(app: FastifyInstance): void {
     const allowed = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
       .filter((method) => app.hasRoute({ method, url: pathname }))
     if (allowed.length > 0) {
+      request.stableErrorCode = 'METHOD_NOT_ALLOWED'
       reply.header('Allow', allowed.join(', '))
       void reply.status(405).send(errorEnvelope(
         'METHOD_NOT_ALLOWED', 'The HTTP method is not allowed for this Route.', false,
@@ -1552,22 +1749,43 @@ function registerNotFoundHandler(app: FastifyInstance): void {
       ))
       return
     }
+    request.stableErrorCode = 'ROUTE_NOT_FOUND'
     void reply.status(404).send(errorEnvelope(
       'ROUTE_NOT_FOUND', 'The requested Route does not exist.', false, {}, request.id
     ))
   })
 }
 
-function registerHttpLogging(app: FastifyInstance, logs: StructuredLogRecorder | undefined): void {
+function registerHttpLogging(
+  app: FastifyInstance,
+  logs: StructuredLogRecorder | undefined,
+  metrics?: MetricsRegistry,
+  traces?: HttpTraceRecorder
+): void {
   const startedAt = new WeakMap<object, number>()
+  const traceStarts = new WeakMap<object, HttpTraceStart>()
   app.addHook('onRequest', async (request) => {
     startedAt.set(request, Date.now())
+    try {
+      if (traces !== undefined) traceStarts.set(request, traces.start(request.method))
+    } catch {
+      // Trace capture is best-effort and cannot reject the request.
+    }
   })
   app.addHook('onResponse', async (request, reply) => {
     const durationMs = Date.now() - (startedAt.get(request) ?? Date.now())
     const failed = reply.statusCode >= 400
     const clientId = request.trustedIngress?.clientId
     const route: string = request.routeOptions.url ?? '<unmatched>'
+    try {
+      metrics?.recordHttp(request.method, route, reply.statusCode, durationMs)
+      const traceStart = traceStarts.get(request)
+      if (traceStart !== undefined) {
+        traces?.finish(traceStart, route, reply.statusCode, request.stableErrorCode)
+      }
+    } catch {
+      // Observability cannot change the completed HTTP result.
+    }
     tryWriteLog(logs, {
       level: failed ? 'warn' : 'info',
       class: 'operation',
@@ -1855,6 +2073,10 @@ function frontendIngress(
 function arrayRecords(value: unknown): readonly Readonly<Record<string, unknown>>[] {
   if (!Array.isArray(value)) return []
   return value.filter(isRecord)
+}
+
+function arrayLength(value: unknown): number {
+  return Array.isArray(value) ? value.length : 0
 }
 
 function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<string, unknown>> {

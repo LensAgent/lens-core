@@ -116,6 +116,8 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **AgentSession**：每个 Agent 唯一的内部运行 Session。它保存 PendingMessage 顺序、Full Context 顺序和 Full Context revision。当前非终态 Run 通过 AgentSession 上的唯一性查询取得。它不是用户可见的聚合 `Session`。
 
+**`pending_revision`**：AgentSession 的 PendingMessage 集合 revision。入队、编辑、撤回、重排和 `BeginStep` 消费都会递增。分页 cursor 和重排 CAS 使用该值，不使用 Full Context `context_revision`。
+
 **Run**：Agent 的一次连续执行。每个 AgentSession 最多有一个非终态 Run。Run 累计本次执行已经消费的目标 Message，并保存两个 Step pending 标记。
 
 **Step**：Run 中的一次逻辑模型轮次及其 Call。Provider retry、fallback 或 Reactive Compaction retry 分别创建独立 ModelAttempt。
@@ -143,6 +145,8 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 **Worktree / Write Lease**：Capability 执行使用的工作区与写入占用语义。Write Lease 必须映射为 Resource Claim，并复用 Instance Claim Coordinator 的 admission 与 CAS，不建立第二套锁。
 
 **PendingMessage**：下一次 `BeginStep` 按 FIFO 消费的消息。所有入队路径都会复用目标 Agent 的唯一非终态 Run；只有不存在非终态 Run 时才创建 `READY` Run。入队不得改变既有 Run 的状态。普通 Run 终结时，如果仍有尚未消费的 PendingMessage，Store 在同一事务中创建只承接这些消息的新 `READY` Run；它不恢复旧 Run。`COMPACTION_FAILED` 例外，必须等待显式 retry。
+
+**PendingMessage 管理**：用户可以在消费前编辑 `origin=user` 的 Message 正文、撤回 PendingMessage，或原子替换同一 AgentSession 的完整待处理顺序。操作使用对象 revision 和 AgentSession `pending_revision`；消费后不得改写已经进入 Full Context 的事实。
 
 **`initial_step_pending`**：新 Subagent 需要从初始或复制 Context 开始首个 Step 时的持久化 Run 标记。
 
@@ -328,6 +332,8 @@ Migration 007 把旧 Run/Step/ModelAttempt `status` 和 Call `state` 投影为 c
 **RuntimeEvent**：内存中的临时通知。它不持久化，也不补发。客户端先建立 SSE 并缓冲事件，收到 `subscription.ready` 后读取 Runtime Snapshot。每个 SQLite 业务事务最多产生一个列出全部变更引用的 `entity.changed`。客户端使用 `state_revision` 检测遗漏并重新读取 Snapshot。
 
 **结构化日志**：记录组件、对象 ID、状态、耗时、配置摘要、错误码和输出大小的诊断记录。日志不是业务事实。
+
+**本地可观测性基线**：有界轮转 JSONL 结构化日志、低基数 Prometheus 文本指标和有界进程内 Trace。它们都是派生诊断，不得包含正文、Secret、Pair 内容或本地路径，也不得驱动 Canonical State。
 
 **Canonical State**：SQLite 已提交的业务状态。它是唯一业务事实源。RuntimeEvent、SSE、日志、Projection Decision、Cache Plan、Provider-visible fingerprint 和 Provider cache usage 都不能驱动业务状态。Lens 不使用 Event Sourcing 重建 Canonical State。
 
