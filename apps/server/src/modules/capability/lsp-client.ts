@@ -306,7 +306,7 @@ export class LspClientPool {
   async execute(input: LspCallInput, signal: AbortSignal): Promise<LspCallOutput> {
     if (this.#closing) throw lensError('LSP_SERVER_UNAVAILABLE', 'The LSP client pool is closing.', 503)
     validateMethod(input.method)
-    assertLspParamsWithinWorkspace(input.cwd, input.params)
+    assertLspParamsWithinProject(input.cwd, input.params)
     const maxFrameBytes = boundedLimit(input.maxFrameBytes, 8 * 1024 * 1024)
     const maxBufferBytes = boundedLimit(input.maxBufferBytes, 16 * 1024 * 1024)
     if (maxBufferBytes < maxFrameBytes + 8192) {
@@ -403,12 +403,12 @@ export class LspClientPool {
   }
 }
 
-export function lspWorkspacePath(workspaceRoot: string, value: string): string {
-  const root = realpathSync(resolve(workspaceRoot))
+export function lspProjectPath(projectRoot: string, value: string): string {
+  const root = realpathSync(resolve(projectRoot))
   const target = resolve(root, value)
   const relation = relative(root, target)
   if (relation === '..' || relation.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) {
-    throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP workspace path is outside the configured root.', 422)
+    throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP project path is outside the configured root.', 422)
   }
   let existing = target
   while (!existsSync(existing)) {
@@ -419,7 +419,7 @@ export function lspWorkspacePath(workspaceRoot: string, value: string): string {
   const resolvedExisting = realpathSync(existing)
   const resolvedRelation = relative(root, resolvedExisting)
   if (resolvedRelation === '..' || resolvedRelation.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) {
-    throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP workspace path resolves outside the configured root.', 422)
+    throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP project path resolves outside the configured root.', 422)
   }
   return target
 }
@@ -434,7 +434,7 @@ function isNotificationMethod(method: string): boolean {
   return method.startsWith('textDocument/did')
 }
 
-function assertLspParamsWithinWorkspace(workspaceRoot: string, value: unknown, seen = new Set<object>()): void {
+function assertLspParamsWithinProject(projectRoot: string, value: unknown, seen = new Set<object>()): void {
   if (typeof value === 'string') {
     if (/^file:/iu.test(value)) {
       let path: string
@@ -443,17 +443,17 @@ function assertLspParamsWithinWorkspace(workspaceRoot: string, value: unknown, s
       } catch (cause) {
         throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP request contains an invalid file URI.', 422, { cause })
       }
-      lspWorkspacePath(workspaceRoot, path)
+      lspProjectPath(projectRoot, path)
     }
     return
   }
   if (typeof value !== 'object' || value === null || seen.has(value)) return
   seen.add(value)
   if (Array.isArray(value)) {
-    for (const item of value) assertLspParamsWithinWorkspace(workspaceRoot, item, seen)
+    for (const item of value) assertLspParamsWithinProject(projectRoot, item, seen)
     return
   }
-  for (const item of Object.values(value)) assertLspParamsWithinWorkspace(workspaceRoot, item, seen)
+  for (const item of Object.values(value)) assertLspParamsWithinProject(projectRoot, item, seen)
 }
 
 function boundedLimit(value: number | undefined, fallback: number): number {
@@ -494,6 +494,6 @@ async function waitForChildClose(child: ChildProcessWithoutNullStreams, timeoutM
   })
 }
 
-export function lspEffectScope(method: string): 'read_only' | 'workspace_write' {
-  return isLspWriteMethod(method) ? 'workspace_write' : 'read_only'
+export function lspEffectScope(method: string): 'read_only' | 'project_write' {
+  return isLspWriteMethod(method) ? 'project_write' : 'read_only'
 }

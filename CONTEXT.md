@@ -94,17 +94,17 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Attempt Schema Manifest**：一次 ModelAttempt 真正发送给 Provider 的有序 Capability Definition 输入清单。每项声明 `callable_schema`、`prompt_instruction` 或两种 model surface；Callable surface 提供 Schema，Skill 等 instruction surface 提供完整指令正文。它必须在该 Attempt 创建时来自当时的 Loaded Capabilities 快照，创建后不随当前 Loaded 或 Assigned 集合变化。
 
-**Workspace Skill**：从 workspace 内按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级发现的 `SKILL.md` instruction surface。Discovery 只读取有界 metadata 前缀；完整正文只在合法 `capability_search.load` 时读取。正文 digest 变化会刷新对应 Agent 的 Definition，并只影响下一次 eligible ModelAttempt。Skill 路径和加载时重新解析的真实路径都必须留在 workspace 内。
+**Project Skill**：从 project 内按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级发现的 `SKILL.md` instruction surface。Discovery 只读取有界 metadata 前缀；完整正文只在合法 `capability_search.load` 时读取。正文 digest 变化会刷新对应 Agent 的 Definition，并只影响下一次 eligible ModelAttempt。Skill 路径和加载时重新解析的真实路径都必须留在 project 内。
 
-**LSP Server Definition**：`lspServers.<server_id>` 中由用户配置的 command、args、workspace、initialization options 和 frame/buffer limits。该配置为 restart-only。模型只能选择 `server_id`、受允许的方法和参数，不能提供 executable、args 或 cwd；initialize、shutdown、exit 和 cancellation 由 Adapter 管理。Pool 关闭已初始化 session 时先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。
+**LSP Server Definition**：`lspServers.<server_id>` 中由用户配置的 command、args、project、initialization options 和 frame/buffer limits。该配置为 restart-only。模型只能选择 `server_id`、受允许的方法和参数，不能提供 executable、args 或 cwd；initialize、shutdown、exit 和 cancellation 由 Adapter 管理。Pool 关闭已初始化 session 时先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。
 
 ## Task 与 Agent
 
-**Workspace**：用户可见的资源容器。它包含 Task，并保存服务端受控的 `root`。v1 的 `root` 固定为 `.`，客户端路径不能覆盖它。
+**Project**：用户可见的资源容器。它包含 Task，并保存服务端受控的 `root`。v1 的 `root` 固定为 `.`，客户端路径不能覆盖它。
 
-**Task**：Workspace 中的工作容器。一个 Task 可以有多个用户可见的聚合 Session 和多个 Root Agent。
+**Task**：Project 中的工作容器。一个 Task 可以有多个用户可见的聚合 Session 和多个 Root Agent。
 
-**Session**：用户可见的聚合资源。它连接一个 Workspace、一个 Task、一个 Root Agent 和同一 Session 中的全部 Agent。它不是 Agent 的 Context 存储。
+**Session**：用户可见的聚合资源。它连接一个 Project、一个 Task、一个 Root Agent 和同一 Session 中的全部 Agent。它不是 Agent 的 Context 存储。
 
 **Agent**：Lens 管理的执行主体。Root Agent 和 Subagent 使用同一个实体和状态机。
 
@@ -128,11 +128,11 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Agent IR**：Kernel 在进程内使用的 Provider-neutral Agent 语义表示。它可以表达 UserIntent、TaskConstraint、Decision、Observation、ArtifactReference、ToolInvocation、ToolReceipt、Mutation、Verification、Checkpoint、Failure、AgentSpawn、AgentMessage 和 AgentResult。Agent IR 是带来源映射的派生视图，不替代 Canonical State，也不是外部 DSL。
 
-**Executive Runtime**：从带来源的输入派生 Intent、Evidence、Progress、Checkpoint 和 Verification 诊断的 Kernel Runtime。User Intent Ledger 只来自用户 Message；v1 Verification Contract 只来自显式 `executive.verification` 配置。Result、Artifact、ModelAttempt 与 Workspace Receipt 只能补充 Evidence、Progress、Checkpoint 或诊断，不能增加用户要求或验收条件。
+**Executive Runtime**：从带来源的输入派生 Intent、Evidence、Progress、Checkpoint 和 Verification 诊断的 Kernel Runtime。User Intent Ledger 只来自用户 Message；v1 Verification Contract 只来自显式 `executive.verification` 配置。Result、Artifact、ModelAttempt 与 Project Receipt 只能补充 Evidence、Progress、Checkpoint 或诊断，不能增加用户要求或验收条件。
 
-**Evidence Receipt**：Executive Runtime 从已提交 Result、Artifact、ModelAttempt 或 Workspace Receipt 派生的证据记录。它必须携带来源 ID/version/digest，不能成为隐藏事实或驱动 Canonical State。
+**Evidence Receipt**：Executive Runtime 从已提交 Result、Artifact、ModelAttempt 或 Project Receipt 派生的证据记录。它必须携带来源 ID/version/digest，不能成为隐藏事实或驱动 Canonical State。
 
-**Workspace Receipt**：由 `effect_scope=workspace_write|full` 的终态 Call、Result 和 Artifact 派生的 Evidence Receipt。它只记录来源和 digest，不建立第二份工作区事实。
+**Project Receipt**：由 `effect_scope=project_write|full` 的终态 Call、Result 和 Artifact 派生的 Evidence Receipt。它只记录来源和 digest，不建立第二份工作区事实。
 
 **Working Checkpoint**：Executive Runtime 对当前 Evidence Receipt 来源和 digest 的派生汇总。它不是 Message、ContextItem 或持久化业务状态。
 
@@ -256,13 +256,13 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Policy preset**：`Capability ID -> policy` 的映射。预设名称不代表权限，用户可以修改或新建预设。
 
-**Policy**：每个 Capability 保存的单值。可选值为 `read_only`、`workspace_write`、`external`、`ask` 或 `auto_approve`。
+**Policy**：每个 Capability 保存的单值。可选值为 `read_only`、`project_write`、`external`、`ask` 或 `auto_approve`。
 
 **Auto Review**：`auto_approve` Policy 使用的模型判定。Store 只持久化 Call 和 `auto_review_passed`。Policy Runtime 在进程内调用配置的模型。它不创建 ModelAttempt，不保存 Prompt、响应、usage、Cache、Profile、retry 或 fallback 记录。只有结构化 `approve` 使 `auto_review_passed=true` 并让 Call 进入 `QUEUED`。其他结果使 `auto_review_passed=false` 并让 Call 进入 `state=WAITING`、`wait_reason=user_input`；旧 Call `state=WAITING_USER` 只作为兼容写列。
 
 **CurrentGoalView**：Policy Runtime 从当前 Step 固定的 Run 目标 Message 快照构造的本地确定性视图。Tool continuation Step 继承该 Run 已消费的目标 Message。该视图使用 byte 预算。它只存在于当前进程，不写入 Store。
 
-**Effect scope**：调用的实际影响范围。顺序为 `read_only < workspace_write < external < full`。无法可靠判断时使用 `full`。
+**Effect scope**：调用的实际影响范围。顺序为 `read_only < project_write < external < full`。无法可靠判断时使用 `full`。
 
 **Call**：一次持久化的 Capability 调用。Call 必须先提交，再派发 Adapter。
 
@@ -344,7 +344,7 @@ Migration 007 把旧 Run/Step/ModelAttempt `status` 和 Call `state` 投影为 c
 ## 核心关系
 
 ```text
-Workspace 1 -- N Task
+Project 1 -- N Task
 Task 1 -- N Session
 Session 1 -- 1 Root Agent
 Session 1 -- N Agent
@@ -364,7 +364,7 @@ AgentSession 1 -- N PendingMessage
 
 ## 命名规则
 
-- 使用 `Workspace`、`Task` 和 `Session` 指代用户可见的导航资源。
+- 使用 `Project`、`Task` 和 `Session` 指代用户可见的导航资源。
 - 使用 `AgentSession` 指代 Agent 的内部运行 Session。Access 不存在登录 Session。
 - 使用 `Root Agent` 和 `Subagent` 描述关系，不要把它们写成两种实体。
 - 使用 `ContextItem`，不要使用旧术语 `ContextEntry`。

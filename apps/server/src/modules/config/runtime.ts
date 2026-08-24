@@ -539,11 +539,11 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
     issues.push({ path: '/historyRetention', code: 'purge_days', message: 'after_days requires a positive day count.' })
   }
   const logPath = config.observability?.logs?.path
-  if (logPath !== undefined && !isWorkspaceRelativeFile(logPath)) {
+  if (logPath !== undefined && !isProjectRelativeFile(logPath)) {
     issues.push({
       path: '/observability/logs/path',
       code: 'observability_log_path',
-      message: 'The observability log path must be a workspace-relative file without parent traversal.'
+      message: 'The observability log path must be a project-relative file without parent traversal.'
     })
   }
   for (const presetName of Object.keys(config.policyPresets)) {
@@ -604,7 +604,7 @@ function hasAsciiControlCharacter(value: string): boolean {
   return false
 }
 
-function isWorkspaceRelativeFile(value: string): boolean {
+function isProjectRelativeFile(value: string): boolean {
   if (isAbsolute(value) || /^[A-Za-z]:[\\/]/u.test(value) || value.startsWith('\\\\')) return false
   if (value.split(/[\\/]+/u).includes('..')) return false
   const normalized = normalize(value)
@@ -628,6 +628,6 @@ async function measureFile(path: string): Promise<{ readonly byteLength: number;
   return { byteLength, digest: `sha256:${hash.digest('hex')}` }
 }
 
-export function resolveConfigPath(workspaceRoot: string, configPath: string): string {
-  return resolve(dirname(resolve(workspaceRoot, configPath)), configPath.split(/[\\/]/).at(-1) ?? configPath)
+export function resolveConfigPath(projectRoot: string, configPath: string): string {
+  return resolve(dirname(resolve(projectRoot, configPath)), configPath.split(/[\\/]/).at(-1) ?? configPath)
 }

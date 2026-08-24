@@ -90,13 +90,13 @@ export function coreRuntimeAdapterManifests(config: Readonly<HarnessConfig>): re
     manifest({
       id: 'core.config.jsonc',
       portVersions: { config: PORT_CONTRACT_VERSIONS.config },
-      effectScopes: ['workspace_write'],
+      effectScopes: ['project_write'],
       configSchemaDigest: digestJson(HarnessConfigSchema)
     }),
     manifest({
       id: 'core.store.sqlite',
       portVersions: { store: PORT_CONTRACT_VERSIONS.store },
-      effectScopes: ['workspace_write'],
+      effectScopes: ['project_write'],
       configSchemaDigest: digestJson(properties.database)
     }),
     manifest({
@@ -114,7 +114,7 @@ export function coreRuntimeAdapterManifests(config: Readonly<HarnessConfig>): re
     manifest({
       id: 'core.result.normalizer',
       portVersions: { result: PORT_CONTRACT_VERSIONS.result },
-      effectScopes: ['workspace_write'],
+      effectScopes: ['project_write'],
       configSchemaDigest: digestJson({ version: 'result-normalizer-config-v1', inline_limit_bytes: 65536 })
     }),
     manifest({

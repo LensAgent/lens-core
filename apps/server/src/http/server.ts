@@ -123,11 +123,11 @@ const TaskPatchBody = Type.Object({
   title: Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 }),
   expected_revision: Revision
 }, { additionalProperties: false })
-const WorkspaceBody = Type.Object({ name: ShortText }, { additionalProperties: false })
-const WorkspacePatchBody = Type.Object({ name: ShortText, expected_revision: Revision }, { additionalProperties: false })
+const ProjectBody = Type.Object({ name: ShortText }, { additionalProperties: false })
+const ProjectPatchBody = Type.Object({ name: ShortText, expected_revision: Revision }, { additionalProperties: false })
 const SessionPatchBody = Type.Object({ title: ShortText, expected_revision: Revision }, { additionalProperties: false })
 const ArchiveQuery = Type.Union([Type.Literal('active'), Type.Literal('archived'), Type.Literal('all')])
-const WorkspacePageQuery = Type.Object({
+const ProjectPageQuery = Type.Object({
   ...PageQueryProperties,
   archive: Type.Optional(ArchiveQuery)
 }, { additionalProperties: false })
@@ -225,7 +225,7 @@ const SessionTimelineQuery = Type.Object({
 }, { additionalProperties: false })
 const ArtifactPageQuery = Type.Object({
   ...PageQueryProperties,
-  workspace_id: Type.Optional(Id),
+  project_id: Type.Optional(Id),
   task_id: Type.Optional(Id),
   session_id: Type.Optional(Id),
   agent_id: Type.Optional(Id),
@@ -349,7 +349,7 @@ function normalizeCallPageFilter(query: CallPageQueryInput): CallPageFilter {
 }
 
 export interface ServerDependencies {
-  readonly workspaceRoot: string
+  readonly projectRoot: string
   readonly config: ConfigRuntime
   readonly pair: PairStore
   readonly store: LensStore
@@ -528,55 +528,55 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   }, '/api/v1/capabilities', { kind: request.query.kind ?? null, query: request.query.query ?? null }, request.query,
   dependencies, (item) => [item.kind, item.capability_id, item.definition_version]), request.id))
 
-  app.get('/api/v1/workspaces', { schema: { querystring: WorkspacePageQuery } }, async (request) => success(
+  app.get('/api/v1/projects', { schema: { querystring: ProjectPageQuery } }, async (request) => success(
     paginateStorePage(
-      (window) => dependencies.store.workspacePage(request.query.archive ?? 'active', window),
-      '/api/v1/workspaces', { archive: request.query.archive ?? 'active' }, request.query, dependencies,
-      (item) => [String(item.created_at), String(item.workspace_id)]
+      (window) => dependencies.store.projectPage(request.query.archive ?? 'active', window),
+      '/api/v1/projects', { archive: request.query.archive ?? 'active' }, request.query, dependencies,
+      (item) => [String(item.created_at), String(item.project_id)]
     ), request.id
   ))
-  app.post('/api/v1/workspaces', { schema: { body: WorkspaceBody } }, async (request, reply) => reply.status(201).send(success(
-    await dependencies.store.createWorkspace(request.body.name), request.id
+  app.post('/api/v1/projects', { schema: { body: ProjectBody } }, async (request, reply) => reply.status(201).send(success(
+    await dependencies.store.createProject(request.body.name), request.id
   )))
-  app.get('/api/v1/workspaces/:workspace_id', { schema: {
-    params: IdParams('workspace_id'), querystring: Empty
+  app.get('/api/v1/projects/:project_id', { schema: {
+    params: IdParams('project_id'), querystring: Empty
   } }, async (request) => success(
-    dependencies.store.workspaceDetail(request.params.workspace_id), request.id
+    dependencies.store.projectDetail(request.params.project_id), request.id
   ))
-  app.patch('/api/v1/workspaces/:workspace_id', { schema: {
-    params: IdParams('workspace_id'), body: WorkspacePatchBody
+  app.patch('/api/v1/projects/:project_id', { schema: {
+    params: IdParams('project_id'), body: ProjectPatchBody
   } }, async (request) => success(
-    await dependencies.store.updateWorkspace(
-      request.params.workspace_id, request.body.expected_revision, request.body.name
+    await dependencies.store.updateProject(
+      request.params.project_id, request.body.expected_revision, request.body.name
     ), request.id
   ))
-  app.post('/api/v1/workspaces/:workspace_id/archive', { schema: {
-    params: IdParams('workspace_id'), body: ExpectedRevisionBody
+  app.post('/api/v1/projects/:project_id/archive', { schema: {
+    params: IdParams('project_id'), body: ExpectedRevisionBody
   } }, async (request) => success(
-    await dependencies.store.archiveWorkspace(request.params.workspace_id, request.body.expected_revision), request.id
+    await dependencies.store.archiveProject(request.params.project_id, request.body.expected_revision), request.id
   ))
-  app.post('/api/v1/workspaces/:workspace_id/restore', { schema: {
-    params: IdParams('workspace_id'), body: ExpectedRevisionBody
+  app.post('/api/v1/projects/:project_id/restore', { schema: {
+    params: IdParams('project_id'), body: ExpectedRevisionBody
   } }, async (request) => success(
-    await dependencies.store.restoreWorkspace(request.params.workspace_id, request.body.expected_revision), request.id
+    await dependencies.store.restoreProject(request.params.project_id, request.body.expected_revision), request.id
   ))
-  app.get('/api/v1/workspaces/:workspace_id/tasks', { schema: {
-    params: IdParams('workspace_id'), querystring: WorkspacePageQuery
+  app.get('/api/v1/projects/:project_id/tasks', { schema: {
+    params: IdParams('project_id'), querystring: ProjectPageQuery
   } }, async (request) => success(
     paginateStorePage(
-      (window) => dependencies.store.workspaceTasksPage(
-        request.params.workspace_id, request.query.archive ?? 'active', window
+      (window) => dependencies.store.projectTasksPage(
+        request.params.project_id, request.query.archive ?? 'active', window
       ),
-      `/api/v1/workspaces/${request.params.workspace_id}/tasks`,
-      { archive: request.query.archive ?? 'active', workspace_id: request.params.workspace_id },
+      `/api/v1/projects/${request.params.project_id}/tasks`,
+      { archive: request.query.archive ?? 'active', project_id: request.params.project_id },
       request.query, dependencies,
       (item) => [String(item.created_at), String(item.task_id)]
     ), request.id
   ))
-  app.post('/api/v1/workspaces/:workspace_id/tasks', { schema: {
-    params: IdParams('workspace_id'), body: TaskBody
+  app.post('/api/v1/projects/:project_id/tasks', { schema: {
+    params: IdParams('project_id'), body: TaskBody
   } }, async (request, reply) => reply.status(201).send(success(
-    await dependencies.store.createTask(request.body.title, request.params.workspace_id), request.id
+    await dependencies.store.createTask(request.body.title, request.params.project_id), request.id
   )))
 
   app.get('/api/v1/tasks', { schema: { querystring: Type.Object({
@@ -594,7 +594,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     return reply.status(201).send(success(task, request.id))
   })
   app.get('/api/v1/tasks/:task_id/sessions', { schema: {
-    params: IdParams('task_id'), querystring: WorkspacePageQuery
+    params: IdParams('task_id'), querystring: ProjectPageQuery
   } }, async (request) => success(
     paginateStorePage(
       (window) => dependencies.store.sessionPage(
@@ -787,7 +787,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       parseRevision(request.query.expected_revision)
     )
     await dependencies.directCalls.artifactCoordinator.purgeFiles(
-      resolve(dependencies.workspaceRoot, dependencies.config.current.artifacts.directory),
+      resolve(dependencies.projectRoot, dependencies.config.current.artifacts.directory),
       purged.artifact_paths
     )
     return success({ ok: true }, request.id)
@@ -1251,7 +1251,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   app.get('/api/v1/artifacts', { schema: { querystring: ArtifactPageQuery } }, async (request) => success(
     paginateStorePage(
       (window) => dependencies.store.artifactsPage({
-        ...(request.query.workspace_id === undefined ? {} : { workspaceId: request.query.workspace_id }),
+        ...(request.query.project_id === undefined ? {} : { projectId: request.query.project_id }),
         ...(request.query.task_id === undefined ? {} : { taskId: request.query.task_id }),
         ...(request.query.session_id === undefined ? {} : { sessionId: request.query.session_id }),
         ...(request.query.agent_id === undefined ? {} : { agentId: request.query.agent_id }),
@@ -1262,7 +1262,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       }, window),
       '/api/v1/artifacts',
       {
-        workspace_id: request.query.workspace_id ?? null,
+        project_id: request.query.project_id ?? null,
         task_id: request.query.task_id ?? null,
         session_id: request.query.session_id ?? null,
         agent_id: request.query.agent_id ?? null,
@@ -1608,7 +1608,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   })
   app.get('/api/v1/runtime/storage', { schema: { querystring: Empty } }, async (request) => {
     const raw = await dependencies.store.storageStats(
-      resolve(dependencies.workspaceRoot, dependencies.config.current.artifacts.directory)
+      resolve(dependencies.projectRoot, dependencies.config.current.artifacts.directory)
     )
     return success({
       database: {
@@ -2143,14 +2143,14 @@ function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<s
   })
   const valueDescriptions = {
     read_only: 'Allow only capabilities whose effect scope is read_only.',
-    workspace_write: 'Allow read_only and workspace_write capabilities.',
-    external: 'Allow read_only, workspace_write and external capabilities.',
+    project_write: 'Allow read_only and project_write capabilities.',
+    external: 'Allow read_only, project_write and external capabilities.',
     ask: 'Require explicit user approval before execution.',
     auto_approve: 'Run policy auto-review before execution; approval is still persisted.'
   }
   const effectScopeDescriptions = {
-    read_only: 'Read-only access with no workspace or external side effects.',
-    workspace_write: 'May create or modify files and other local workspace state.',
+    read_only: 'Read-only access with no project or external side effects.',
+    project_write: 'May create or modify files and other local project state.',
     external: 'May communicate with or mutate external services or systems.',
     full: 'Effect scope is not safely classified and is handled as a serial full-scope operation.'
   }

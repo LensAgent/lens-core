@@ -94,7 +94,7 @@ export interface ContextBuildSourceOptions {
 export interface ExecutiveSourceSnapshot {
   readonly supplementalEvidence: readonly {
     readonly id: string
-    readonly kind: 'ModelAttempt' | 'WorkspaceReceipt'
+    readonly kind: 'ModelAttempt' | 'ProjectReceipt'
     readonly source: {
       readonly id: string
       readonly ids: readonly string[]
@@ -152,7 +152,7 @@ export interface SessionTimelineFilter {
 }
 
 export interface ArtifactPageFilter {
-  readonly workspaceId?: string
+  readonly projectId?: string
   readonly taskId?: string
   readonly sessionId?: string
   readonly agentId?: string
@@ -573,7 +573,7 @@ export class LensStore {
 
   storageEntityCounts(): Readonly<Record<string, string>> {
     const tables = [
-      'workspaces', 'sessions', 'tasks', 'agents', 'agent_sessions', 'messages', 'pending_messages', 'runs', 'steps',
+      'projects', 'sessions', 'tasks', 'agents', 'agent_sessions', 'messages', 'pending_messages', 'runs', 'steps',
       'model_attempts', 'call_partitions', 'calls', 'results', 'artifacts', 'context_turn_groups',
       'context_items', 'context_overrides', 'projection_decisions', 'agent_assigned_capabilities',
       'agent_loaded_capabilities', 'agent_plans', 'frontend_ingress_requests'
@@ -618,23 +618,23 @@ export class LensStore {
     }
   }
 
-  async createWorkspace(name: string): Promise<Row> {
-    const workspaceId = createId('workspace')
+  async createProject(name: string): Promise<Row> {
+    const projectId = createId('project')
     const timestamp = now()
     return this.#write(() => {
       this.database.prepare(`
-        INSERT INTO workspaces(workspace_id, name, root, created_at, updated_at)
+        INSERT INTO projects(project_id, name, root, created_at, updated_at)
         VALUES (?, ?, '.', ?, ?)
-      `).run(workspaceId, name, timestamp, timestamp)
+      `).run(projectId, name, timestamp, timestamp)
       return {
-        value: workspaceSummary(this.#requireWorkspace(workspaceId)),
-        changes: [entity('workspace', workspaceId, null, `/api/v1/workspaces/${workspaceId}`, 0, 'created')],
-        collectionKeys: ['workspaces']
+        value: projectSummary(this.#requireProject(projectId)),
+        changes: [entity('project', projectId, null, `/api/v1/projects/${projectId}`, 0, 'created')],
+        collectionKeys: ['projects']
       }
     })
   }
 
-  workspacePage(
+  projectPage(
     archive: 'active' | 'archived' | 'all' = 'active',
     window?: StorePageWindow
   ): StoreWindowedPage<Row> {
@@ -644,45 +644,45 @@ export class LensStore {
       const parameters: Array<string | number> = []
       const after = pairCursor(window?.after, 'string', 'string')
       if (after !== null) {
-        clauses.push('(created_at > ? OR (created_at = ? AND workspace_id > ?))')
+        clauses.push('(created_at > ? OR (created_at = ? AND project_id > ?))')
         parameters.push(after[0], after[0], after[1])
       }
       const where = clauses.length === 0 ? '' : `WHERE ${clauses.join(' AND ')}`
-      const revision = this.#collectionRevision('workspaces')
+      const revision = this.#collectionRevision('projects')
       assertPageRevision(revision, window)
       const rows = this.database.prepare(`
-        SELECT * FROM workspaces ${where} ORDER BY created_at, workspace_id LIMIT ?
+        SELECT * FROM projects ${where} ORDER BY created_at, project_id LIMIT ?
       `).all(...parameters, sqlPageLimit(window)) as Row[]
-      return finishWindowedPage(rows, revision, window, workspaceSummary)
+      return finishWindowedPage(rows, revision, window, projectSummary)
     })
     return transaction()
   }
 
-  workspaceDetail(workspaceId: string): Row {
-    const workspace = this.#requireWorkspace(workspaceId)
+  projectDetail(projectId: string): Row {
+    const project = this.#requireProject(projectId)
     const counts = this.database.prepare(`
       SELECT count(*) AS task_count,
         sum(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS active_task_count,
-        (SELECT count(*) FROM sessions WHERE workspace_id = ?) AS session_count
-      FROM tasks WHERE workspace_id = ?
-    `).get(workspaceId, workspaceId) as Row
+        (SELECT count(*) FROM sessions WHERE project_id = ?) AS session_count
+      FROM tasks WHERE project_id = ?
+    `).get(projectId, projectId) as Row
     return {
-      workspace: workspaceSummary(workspace),
+      project: projectSummary(project),
       task_count: numberField(counts, 'task_count'),
       active_task_count: Number(counts.active_task_count ?? 0),
       session_count: numberField(counts, 'session_count')
     }
   }
 
-  workspaceTasksPage(
-    workspaceId: string,
+  projectTasksPage(
+    projectId: string,
     archive: 'active' | 'archived' | 'all' = 'active',
     window?: StorePageWindow
   ): StoreWindowedPage<Row> {
     const transaction = this.database.transaction(() => {
-      this.#requireWorkspace(workspaceId)
-      const clauses = ['workspace_id = ?']
-      const parameters: Array<string | number> = [workspaceId]
+      this.#requireProject(projectId)
+      const clauses = ['project_id = ?']
+      const parameters: Array<string | number> = [projectId]
       if (archive === 'active') clauses.push('archived_at IS NULL')
       if (archive === 'archived') clauses.push('archived_at IS NOT NULL')
       const after = pairCursor(window?.after, 'string', 'string')
@@ -690,7 +690,7 @@ export class LensStore {
         clauses.push('(created_at > ? OR (created_at = ? AND task_id > ?))')
         parameters.push(after[0], after[0], after[1])
       }
-      const revision = this.#collectionRevision(`workspace:${workspaceId}:tasks`)
+      const revision = this.#collectionRevision(`project:${projectId}:tasks`)
       assertPageRevision(revision, window)
       const rows = this.database.prepare(`
         SELECT * FROM tasks WHERE ${clauses.join(' AND ')}
@@ -701,42 +701,42 @@ export class LensStore {
     return transaction()
   }
 
-  async updateWorkspace(workspaceId: string, expectedRevision: number, name: string): Promise<Row> {
+  async updateProject(projectId: string, expectedRevision: number, name: string): Promise<Row> {
     return this.#write(() => {
-      const workspace = this.#requireWorkspace(workspaceId)
-      this.#ensureWorkspaceActive(workspace)
-      this.#expectRevision(workspace, expectedRevision)
+      const project = this.#requireProject(projectId)
+      this.#ensureProjectActive(project)
+      this.#expectRevision(project, expectedRevision)
       const timestamp = now()
       this.database.prepare(`
-        UPDATE workspaces SET name = ?, updated_at = ?, revision = revision + 1
-        WHERE workspace_id = ?
-      `).run(name, timestamp, workspaceId)
+        UPDATE projects SET name = ?, updated_at = ?, revision = revision + 1
+        WHERE project_id = ?
+      `).run(name, timestamp, projectId)
       return {
-        value: workspaceSummary(this.#requireWorkspace(workspaceId)),
-        changes: [entity('workspace', workspaceId, null, `/api/v1/workspaces/${workspaceId}`, expectedRevision + 1, 'updated')],
-        collectionKeys: ['workspaces']
+        value: projectSummary(this.#requireProject(projectId)),
+        changes: [entity('project', projectId, null, `/api/v1/projects/${projectId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: ['projects']
       }
     })
   }
 
-  async archiveWorkspace(workspaceId: string, expectedRevision: number): Promise<Row> {
+  async archiveProject(projectId: string, expectedRevision: number): Promise<Row> {
     return this.#write(() => {
-      const workspace = this.#requireWorkspace(workspaceId)
-      this.#expectRevision(workspace, expectedRevision)
-      if (workspace.archived_at !== null) {
-        throw lensError('WORKSPACE_ARCHIVED', 'The Workspace is already archived.', 409)
+      const project = this.#requireProject(projectId)
+      this.#expectRevision(project, expectedRevision)
+      if (project.archived_at !== null) {
+        throw lensError('PROJECT_ARCHIVED', 'The Project is already archived.', 409)
       }
       const activeTask = this.database.prepare(`
-        SELECT 1 FROM tasks WHERE workspace_id = ? AND archived_at IS NULL LIMIT 1
-      `).get(workspaceId)
+        SELECT 1 FROM tasks WHERE project_id = ? AND archived_at IS NULL LIMIT 1
+      `).get(projectId)
       if (activeTask !== undefined) {
-        throw lensError('WORKSPACE_NOT_ARCHIVABLE', 'The Workspace has active Tasks.', 409)
+        throw lensError('PROJECT_NOT_ARCHIVABLE', 'The Project has active Tasks.', 409)
       }
       const activeRuntime = this.database.prepare(`
         SELECT 1
         FROM agents AS a
         JOIN agent_sessions AS runtime ON runtime.agent_id = a.agent_id
-        WHERE a.session_id IN (SELECT session_id FROM sessions WHERE workspace_id = ?)
+        WHERE a.session_id IN (SELECT session_id FROM sessions WHERE project_id = ?)
           AND (
             EXISTS (SELECT 1 FROM runs WHERE session_id = runtime.session_id AND state IN ('READY','RUNNING','WAITING'))
             OR EXISTS (SELECT 1 FROM model_attempts WHERE session_id = runtime.session_id AND state IN ('PREPARED','RUNNING'))
@@ -750,39 +750,39 @@ export class LensStore {
             )
           )
         LIMIT 1
-      `).get(workspaceId)
+      `).get(projectId)
       if (activeRuntime !== undefined) {
-        throw lensError('WORKSPACE_NOT_ARCHIVABLE', 'The Workspace still has active runtime objects.', 409)
+        throw lensError('PROJECT_NOT_ARCHIVABLE', 'The Project still has active runtime objects.', 409)
       }
       const timestamp = now()
       this.database.prepare(`
-        UPDATE workspaces SET archived_at = ?, updated_at = ?, revision = revision + 1
-        WHERE workspace_id = ?
-      `).run(timestamp, timestamp, workspaceId)
+        UPDATE projects SET archived_at = ?, updated_at = ?, revision = revision + 1
+        WHERE project_id = ?
+      `).run(timestamp, timestamp, projectId)
       return {
-        value: workspaceSummary(this.#requireWorkspace(workspaceId)),
-        changes: [entity('workspace', workspaceId, null, `/api/v1/workspaces/${workspaceId}`, expectedRevision + 1, 'updated')],
-        collectionKeys: ['workspaces']
+        value: projectSummary(this.#requireProject(projectId)),
+        changes: [entity('project', projectId, null, `/api/v1/projects/${projectId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: ['projects']
       }
     })
   }
 
-  async restoreWorkspace(workspaceId: string, expectedRevision: number): Promise<Row> {
+  async restoreProject(projectId: string, expectedRevision: number): Promise<Row> {
     return this.#write(() => {
-      const workspace = this.#requireWorkspace(workspaceId)
-      this.#expectRevision(workspace, expectedRevision)
-      if (workspace.archived_at === null) {
-        throw lensError('REVISION_CONFLICT', 'The Workspace is not archived.', 409)
+      const project = this.#requireProject(projectId)
+      this.#expectRevision(project, expectedRevision)
+      if (project.archived_at === null) {
+        throw lensError('REVISION_CONFLICT', 'The Project is not archived.', 409)
       }
       const timestamp = now()
       this.database.prepare(`
-        UPDATE workspaces SET archived_at = NULL, updated_at = ?, revision = revision + 1
-        WHERE workspace_id = ?
-      `).run(timestamp, workspaceId)
+        UPDATE projects SET archived_at = NULL, updated_at = ?, revision = revision + 1
+        WHERE project_id = ?
+      `).run(timestamp, projectId)
       return {
-        value: workspaceSummary(this.#requireWorkspace(workspaceId)),
-        changes: [entity('workspace', workspaceId, null, `/api/v1/workspaces/${workspaceId}`, expectedRevision + 1, 'updated')],
-        collectionKeys: ['workspaces']
+        value: projectSummary(this.#requireProject(projectId)),
+        changes: [entity('project', projectId, null, `/api/v1/projects/${projectId}`, expectedRevision + 1, 'updated')],
+        collectionKeys: ['projects']
       }
     })
   }
@@ -813,7 +813,7 @@ export class LensStore {
       this.#ensureAggregateSessionActive(session)
       const task = this.#requireTask(stringField(session, 'task_id'))
       this.#ensureTaskActive(task)
-      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       this.#expectRevision(session, expectedRevision)
       const timestamp = now()
       this.database.prepare(`
@@ -908,7 +908,7 @@ export class LensStore {
       }
       const task = this.#requireTask(stringField(session, 'task_id'))
       this.#ensureTaskActive(task)
-      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       const activeRuntime = this.database.prepare(`
         SELECT 1
         FROM agents AS a
@@ -952,8 +952,8 @@ export class LensStore {
       }
       const task = this.#requireTask(stringField(session, 'task_id'))
       this.#ensureTaskActive(task)
-      const workspace = this.#requireWorkspace(stringField(task, 'workspace_id'))
-      this.#ensureWorkspaceActive(workspace)
+      const project = this.#requireProject(stringField(task, 'project_id'))
+      this.#ensureProjectActive(project)
       const timestamp = now()
       this.database.prepare(`
         UPDATE sessions SET archived_at = NULL, updated_at = ?, revision = revision + 1
@@ -1066,20 +1066,20 @@ export class LensStore {
     return transaction()
   }
 
-  async createTask(title: string, workspaceId = 'workspace:default'): Promise<Row> {
+  async createTask(title: string, projectId = 'project:default'): Promise<Row> {
     const taskId = createId('task')
     const timestamp = now()
     return this.#write(() => {
-      const workspace = this.#requireWorkspace(workspaceId)
-      this.#ensureWorkspaceActive(workspace)
+      const project = this.#requireProject(projectId)
+      this.#ensureProjectActive(project)
       this.database.prepare(`
-        INSERT INTO tasks(task_id, workspace_id, title, created_at, updated_at)
+        INSERT INTO tasks(task_id, project_id, title, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?)
-      `).run(taskId, workspaceId, title, timestamp, timestamp)
+      `).run(taskId, projectId, title, timestamp, timestamp)
       return {
         value: this.#taskSummary(taskId),
         changes: [entity('task', taskId, null, `/api/v1/tasks/${taskId}`, 0, 'created')],
-        collectionKeys: ['tasks', `workspace:${workspaceId}:tasks`]
+        collectionKeys: ['tasks', `project:${projectId}:tasks`]
       }
     })
   }
@@ -1090,7 +1090,7 @@ export class LensStore {
       const task = this.#requireTask(taskId)
       this.#expectRevision(task, expectedRevision)
       this.#ensureTaskActive(task)
-      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       const timestamp = now()
       this.database.prepare(`
         UPDATE tasks SET title = ?, updated_at = ?, revision = revision + 1 WHERE task_id = ?
@@ -1122,7 +1122,7 @@ export class LensStore {
     return this.#write(() => {
       const task = this.#requireTask(input.taskId)
       this.#ensureTaskActive(task)
-      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       const parentAgentId = input.parentAgentId ?? null
       let aggregateSessionId: string | null = null
       if (parentAgentId !== null) {
@@ -1148,11 +1148,11 @@ export class LensStore {
       if (parentAgentId === null) {
         this.database.prepare(`
           INSERT INTO sessions(
-            session_id, workspace_id, task_id, root_agent_id, title, created_at, updated_at
+            session_id, project_id, task_id, root_agent_id, title, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?)
         `).run(
           aggregateSessionId,
-          stringField(task, 'workspace_id'),
+          stringField(task, 'project_id'),
           input.taskId,
           agentId,
           input.name,
@@ -1216,7 +1216,7 @@ export class LensStore {
         changes,
         collectionKeys: [
           'tasks',
-          `workspace:${stringField(task, 'workspace_id')}:tasks`,
+          `project:${stringField(task, 'project_id')}:tasks`,
           `task:${input.taskId}:agents`,
           ...(readyRunId === null ? [] : [`agent:${agentId}:runs`]),
           `task:${input.taskId}:sessions`,
@@ -1245,7 +1245,7 @@ export class LensStore {
       this.#expectRevision(agent, input.expectedRevision)
       const task = this.#requireTask(stringField(agent, 'task_id'))
       this.#ensureTaskActive(task)
-      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       this.#ensureAgentAggregateSessionActive(agent)
       const runtime = this.#requireSessionByAgent(input.agentId)
       if (this.#liveRun(stringField(runtime, 'session_id')) !== undefined) {
@@ -1372,7 +1372,7 @@ export class LensStore {
       this.#ensureAgentAggregateSessionActive(source)
       const taskId = stringField(source, 'task_id')
       this.#ensureTaskActive(this.#requireTask(taskId))
-      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(this.#requireTask(taskId), 'workspace_id')))
+      this.#ensureProjectActive(this.#requireProject(stringField(this.#requireTask(taskId), 'project_id')))
       const sourceSession = this.#requireSessionByAgent(input.agentId)
       if (numberField(sourceSession, 'context_revision') !== input.expectedContextRevision) {
         throw lensError('FORK_SOURCE_CHANGED', 'The source Context changed.', 409)
@@ -1447,7 +1447,7 @@ export class LensStore {
       const taskId = stringField(parent, 'task_id')
       const task = this.#requireTask(taskId)
       this.#ensureTaskActive(task)
-      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       const parentSession = this.#requireSessionByAgent(input.parentAgentId)
       this.#ensureAggregateSessionActive(this.#requireAggregateSession(stringField(parent, 'session_id')))
       const timestamp = now()
@@ -1854,7 +1854,7 @@ export class LensStore {
             `/api/v1/pending-messages/${stringField(item, 'pending_message_id')}`,
             numberField(item, 'revision'), 'deleted',
             {
-              workspace_id: stringField(task, 'workspace_id'),
+              project_id: stringField(task, 'project_id'),
               task_id: stringField(agent, 'task_id'),
               ...(aggregateSessionId === null ? {} : { session_id: aggregateSessionId }),
               agent_id: stringField(agent, 'agent_id')
@@ -2083,7 +2083,7 @@ export class LensStore {
         digest: digestJson({ version: 'model-attempt-evidence-v1', source_digest: sourceDigest })
       }
     })
-    const workspaceEvidence = (this.database.prepare(`
+    const projectEvidence = (this.database.prepare(`
       SELECT c.*, re.result_id AS receipt_result_id
       FROM calls c
       JOIN steps st ON st.step_id = c.step_id
@@ -2091,7 +2091,7 @@ export class LensStore {
       JOIN results re ON re.call_id = c.call_id
       WHERE ru.session_id = ?
         AND c.lifecycle_state = 'TERMINAL'
-        AND c.effect_scope IN ('workspace_write','full')
+        AND c.effect_scope IN ('project_write','full')
       ORDER BY c.created_at, c.call_id
     `).all(sessionId) as Row[]).map((call) => {
       const callId = stringField(call, 'call_id')
@@ -2099,13 +2099,13 @@ export class LensStore {
       const result = this.resultDocument(resultId)
       const sourceIds = [callId, resultId, ...((result.artifact_ids as readonly string[] | undefined) ?? [])]
       const sourceDigest = digestJson({
-        version: 'workspace-receipt-source-v1',
+        version: 'project-receipt-source-v1',
         call: callSummary(call),
         result
       })
       return {
-        id: `workspace-receipt:${resultId}`,
-        kind: 'WorkspaceReceipt' as const,
+        id: `project-receipt:${resultId}`,
+        kind: 'ProjectReceipt' as const,
         source: {
           id: resultId,
           ids: sourceIds,
@@ -2113,7 +2113,7 @@ export class LensStore {
           digest: sourceDigest
         },
         outcomeUnknown: numberField(call, 'outcome_unknown') === 1,
-        digest: digestJson({ version: 'workspace-receipt-v1', source_digest: sourceDigest })
+        digest: digestJson({ version: 'project-receipt-v1', source_digest: sourceDigest })
       }
     })
     const subagents = (this.database.prepare(`
@@ -2150,7 +2150,7 @@ export class LensStore {
     })
     const previousProgress = this.#previousExecutiveProgress(sessionId)
     return {
-      supplementalEvidence: [...attemptEvidence, ...workspaceEvidence],
+      supplementalEvidence: [...attemptEvidence, ...projectEvidence],
       subagents,
       previousProgress
     }
@@ -3115,7 +3115,7 @@ export class LensStore {
     return this.#write(() => {
       const task = this.#requireTask(taskId)
       this.#expectRevision(task, expectedRevision)
-      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       const nonterminal = this.database.prepare(`
         SELECT 1 FROM agents a JOIN agent_sessions s ON s.agent_id = a.agent_id
         WHERE a.task_id = ? AND (
@@ -3157,7 +3157,7 @@ export class LensStore {
     return this.#write(() => {
       const task = this.#requireTask(taskId)
       this.#expectRevision(task, expectedRevision)
-      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       if (task.archived_at === null) throw lensError('REVISION_CONFLICT', 'The Task is not archived.', 409)
       const timestamp = now()
       this.database.prepare(`
@@ -3567,7 +3567,7 @@ export class LensStore {
         value: { ok: true, artifact_paths: deletedArtifactPaths },
         changes: [entity(
           'task', taskId, null, `/api/v1/tasks/${taskId}`, expectedRevision, 'deleted',
-          { workspace_id: stringField(task, 'workspace_id'), task_id: taskId }
+          { project_id: stringField(task, 'project_id'), task_id: taskId }
         )],
         collectionKeys: [
           'tasks',
@@ -4223,9 +4223,9 @@ export class LensStore {
       assertPageRevision(revision, window)
       const clauses = ['1 = 1']
       const parameters: Array<string | number> = []
-      if (filter.workspaceId !== undefined) {
-        clauses.push('t.workspace_id = ?')
-        parameters.push(filter.workspaceId)
+      if (filter.projectId !== undefined) {
+        clauses.push('t.project_id = ?')
+        parameters.push(filter.projectId)
       }
       if (filter.taskId !== undefined) { clauses.push('a.task_id = ?'); parameters.push(filter.taskId) }
       if (filter.sessionId !== undefined) {
@@ -4251,7 +4251,7 @@ export class LensStore {
         parameters.push(after[0], after[0], after[1])
       }
       const rows = this.database.prepare(`
-        SELECT artifact.*, t.workspace_id, a.task_id, a.session_id, a.agent_id
+        SELECT artifact.*, t.project_id, a.task_id, a.session_id, a.agent_id
         FROM artifacts AS artifact
         LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
         LEFT JOIN steps AS st ON st.step_id = c.step_id
@@ -6428,7 +6428,7 @@ export class LensStore {
         'pending_message', pendingMessageId, sessionId,
         `/api/v1/pending-messages/${pendingMessageId}`, expectedRevision, 'deleted',
         {
-          workspace_id: stringField(task, 'workspace_id'),
+          project_id: stringField(task, 'project_id'),
           task_id: stringField(agent, 'task_id'),
           ...(aggregateSessionId === null ? {} : { session_id: aggregateSessionId }),
           agent_id: agentId
@@ -7203,11 +7203,11 @@ export class LensStore {
       const task = this.#requireTask(input.taskId)
       this.database.prepare(`
         INSERT INTO sessions(
-          session_id, workspace_id, task_id, root_agent_id, title, created_at, updated_at
+          session_id, project_id, task_id, root_agent_id, title, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(
         aggregateSessionId,
-        stringField(task, 'workspace_id'),
+        stringField(task, 'project_id'),
         input.taskId,
         agentId,
         input.name,
@@ -7902,9 +7902,9 @@ export class LensStore {
     return row
   }
 
-  #requireWorkspace(workspaceId: string): Row {
-    const row = this.database.prepare('SELECT * FROM workspaces WHERE workspace_id = ?').get(workspaceId) as Row | undefined
-    if (row === undefined) throw lensError('WORKSPACE_NOT_FOUND', 'Workspace not found.', 404)
+  #requireProject(projectId: string): Row {
+    const row = this.database.prepare('SELECT * FROM projects WHERE project_id = ?').get(projectId) as Row | undefined
+    if (row === undefined) throw lensError('PROJECT_NOT_FOUND', 'Project not found.', 404)
     return row
   }
 
@@ -8027,7 +8027,7 @@ export class LensStore {
 
   #artifactMetadataRow(artifactId: string): Row {
     const row = this.database.prepare(`
-      SELECT artifact.*, t.workspace_id, a.task_id, a.session_id, a.agent_id
+      SELECT artifact.*, t.project_id, a.task_id, a.session_id, a.agent_id
       FROM artifacts AS artifact
       LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
       LEFT JOIN steps AS st ON st.step_id = c.step_id
@@ -8171,9 +8171,9 @@ export class LensStore {
     if (task.archived_at !== null) throw lensError('TASK_ARCHIVED', 'The Task is archived.', 409)
   }
 
-  #ensureWorkspaceActive(workspace: Row): void {
-    if (workspace.archived_at !== null) {
-      throw lensError('WORKSPACE_ARCHIVED', 'The Workspace is archived.', 409)
+  #ensureProjectActive(project: Row): void {
+    if (project.archived_at !== null) {
+      throw lensError('PROJECT_ARCHIVED', 'The Project is archived.', 409)
     }
   }
 
@@ -8223,7 +8223,7 @@ export class LensStore {
 
   #agentSummary(agentId: string): Row {
     const row = this.database.prepare(`
-      SELECT a.*, t.workspace_id
+      SELECT a.*, t.project_id
       FROM agents AS a
       JOIN tasks AS t ON t.task_id = a.task_id
       WHERE a.agent_id = ?
@@ -8500,11 +8500,11 @@ export class LensStore {
   #collectionKeysForChanges(changes: readonly ChangedEntityRef[]): readonly string[] {
     const keys = new Set<string>()
     for (const change of changes) {
-      if (change.entity_type === 'workspace') {
-        keys.add('workspaces')
+      if (change.entity_type === 'project') {
+        keys.add('projects')
       } else if (change.entity_type === 'task') {
         keys.add('tasks')
-        if (change.workspace_id !== undefined) keys.add(`workspace:${change.workspace_id}:tasks`)
+        if (change.project_id !== undefined) keys.add(`project:${change.project_id}:tasks`)
       } else if (change.entity_type === 'agent' && change.owner_id !== null) {
         keys.add(`task:${change.owner_id}:agents`)
       }
@@ -8562,31 +8562,31 @@ export class LensStore {
   }
 
   #changeOwnership(change: ChangedEntityRef): Readonly<{
-    readonly workspace_id?: string
+    readonly project_id?: string
     readonly task_id?: string
     readonly session_id?: string
     readonly agent_id?: string
   }> | null {
     let row: Row | undefined
     switch (change.entity_type) {
-      case 'workspace':
+      case 'project':
         row = this.database.prepare(
-          'SELECT workspace_id FROM workspaces WHERE workspace_id = ?'
+          'SELECT project_id FROM projects WHERE project_id = ?'
         ).get(change.entity_id) as Row | undefined
         if (row === undefined) return null
-        return { workspace_id: stringField(row, 'workspace_id') }
+        return { project_id: stringField(row, 'project_id') }
       case 'task':
         row = this.database.prepare(
-          'SELECT workspace_id, task_id FROM tasks WHERE task_id = ?'
+          'SELECT project_id, task_id FROM tasks WHERE task_id = ?'
         ).get(change.entity_id) as Row | undefined
         if (row === undefined) return null
         return {
-          workspace_id: stringField(row, 'workspace_id'),
+          project_id: stringField(row, 'project_id'),
           task_id: stringField(row, 'task_id')
         }
       case 'agent':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM agents AS a JOIN tasks AS t ON t.task_id = a.task_id
           WHERE a.agent_id = ?
         `).get(change.entity_id) as Row | undefined
@@ -8594,12 +8594,12 @@ export class LensStore {
       case 'session':
         if (change.read_route.startsWith('/api/v1/sessions/')) {
           row = this.database.prepare(`
-            SELECT workspace_id, task_id, session_id, root_agent_id AS agent_id
+            SELECT project_id, task_id, session_id, root_agent_id AS agent_id
             FROM sessions WHERE session_id = ?
           `).get(change.entity_id) as Row | undefined
         } else {
           row = this.database.prepare(`
-            SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+            SELECT t.project_id, a.task_id, a.session_id, a.agent_id
             FROM agent_sessions AS runtime
             JOIN agents AS a ON a.agent_id = runtime.agent_id
             JOIN tasks AS t ON t.task_id = a.task_id
@@ -8609,7 +8609,7 @@ export class LensStore {
         break
       case 'pending_message':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM pending_messages AS p
           JOIN agent_sessions AS runtime ON runtime.session_id = p.session_id
           JOIN agents AS a ON a.agent_id = runtime.agent_id
@@ -8619,7 +8619,7 @@ export class LensStore {
         break
       case 'run':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM runs AS r
           JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
           JOIN agents AS a ON a.agent_id = runtime.agent_id
@@ -8629,7 +8629,7 @@ export class LensStore {
         break
       case 'step':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM steps AS st
           JOIN runs AS r ON r.run_id = st.run_id
           JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
@@ -8640,7 +8640,7 @@ export class LensStore {
         break
       case 'model_attempt':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM model_attempts AS attempt
           JOIN agent_sessions AS runtime ON runtime.session_id = attempt.session_id
           JOIN agents AS a ON a.agent_id = runtime.agent_id
@@ -8650,7 +8650,7 @@ export class LensStore {
         break
       case 'partition':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM call_partitions AS partition
           JOIN steps AS st ON st.step_id = partition.step_id
           JOIN runs AS r ON r.run_id = st.run_id
@@ -8662,7 +8662,7 @@ export class LensStore {
         break
       case 'call':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM calls AS c
           LEFT JOIN steps AS st ON st.step_id = c.step_id
           LEFT JOIN runs AS r ON r.run_id = st.run_id
@@ -8674,7 +8674,7 @@ export class LensStore {
         break
       case 'message':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM messages AS m
           JOIN agents AS a ON a.agent_id = m.agent_id
           JOIN tasks AS t ON t.task_id = a.task_id
@@ -8683,7 +8683,7 @@ export class LensStore {
         break
       case 'context_item':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM context_items AS item
           JOIN agent_sessions AS runtime ON runtime.session_id = item.session_id
           JOIN agents AS a ON a.agent_id = runtime.agent_id
@@ -8693,7 +8693,7 @@ export class LensStore {
         break
       case 'context_override':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM context_overrides AS override
           JOIN context_turn_groups AS group_row ON group_row.turn_group_id = override.turn_group_id
           JOIN agent_sessions AS runtime ON runtime.session_id = group_row.session_id
@@ -8703,7 +8703,7 @@ export class LensStore {
         `).get(change.entity_id) as Row | undefined
         if (row === undefined && change.change === 'deleted' && change.owner_id !== null) {
           row = this.database.prepare(`
-            SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+            SELECT t.project_id, a.task_id, a.session_id, a.agent_id
             FROM agents AS a JOIN tasks AS t ON t.task_id = a.task_id
             WHERE a.agent_id = ?
           `).get(change.owner_id) as Row | undefined
@@ -8711,7 +8711,7 @@ export class LensStore {
         break
       case 'result':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM results AS result
           JOIN calls AS c ON c.call_id = result.call_id
           JOIN steps AS st ON st.step_id = c.step_id
@@ -8724,7 +8724,7 @@ export class LensStore {
         break
       case 'artifact':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM artifacts AS artifact
           LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
           LEFT JOIN steps AS st ON st.step_id = c.step_id
@@ -8738,7 +8738,7 @@ export class LensStore {
       case 'capability_assignment':
       case 'loaded_capability':
         row = this.database.prepare(`
-          SELECT t.workspace_id, a.task_id, a.session_id, a.agent_id
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
           FROM agents AS a JOIN tasks AS t ON t.task_id = a.task_id
           WHERE a.agent_id = ?
         `).get(change.agent_id ?? change.owner_id ?? '') as Row | undefined
@@ -8746,11 +8746,11 @@ export class LensStore {
       default:
         return null
     }
-    if (row === undefined || row.workspace_id === null || row.workspace_id === undefined) {
+    if (row === undefined || row.project_id === null || row.project_id === undefined) {
       return null
     }
     return {
-      workspace_id: stringField(row, 'workspace_id'),
+      project_id: stringField(row, 'project_id'),
       ...(row.task_id === undefined || row.task_id === null ? {} : { task_id: stringField(row, 'task_id') }),
       ...(row.session_id === undefined || row.session_id === null ? {} : { session_id: stringField(row, 'session_id') }),
       ...(row.agent_id === undefined || row.agent_id === null ? {} : { agent_id: stringField(row, 'agent_id') })
@@ -8761,7 +8761,7 @@ export class LensStore {
 function taskSummary(row: Row): Row {
   return {
     task_id: stringField(row, 'task_id'),
-    workspace_id: stringField(row, 'workspace_id'),
+    project_id: stringField(row, 'project_id'),
     title: stringField(row, 'title'),
     archived_at: nullableField(row, 'archived_at'),
     purge_after: nullableField(row, 'purge_after'),
@@ -8775,7 +8775,7 @@ function agentSummary(row: Row, children: readonly string[]): Row {
   const parent = nullableField(row, 'parent_agent_id')
   return {
     agent_id: stringField(row, 'agent_id'),
-    workspace_id: stringField(row, 'workspace_id'),
+    project_id: stringField(row, 'project_id'),
     task_id: stringField(row, 'task_id'),
     session_id: stringField(row, 'session_id'),
     parent_agent_id: parent,
@@ -8803,9 +8803,9 @@ function sessionSummary(row: Row): Row {
   }
 }
 
-function workspaceSummary(row: Row): Row {
+function projectSummary(row: Row): Row {
   return {
-    workspace_id: stringField(row, 'workspace_id'),
+    project_id: stringField(row, 'project_id'),
     name: stringField(row, 'name'),
     root: stringField(row, 'root'),
     archived_at: nullableField(row, 'archived_at'),
@@ -8818,7 +8818,7 @@ function workspaceSummary(row: Row): Row {
 function aggregateSessionSummary(row: Row): Row {
   return {
     session_id: stringField(row, 'session_id'),
-    workspace_id: stringField(row, 'workspace_id'),
+    project_id: stringField(row, 'project_id'),
     task_id: stringField(row, 'task_id'),
     title: stringField(row, 'title'),
     root_agent_id: stringField(row, 'root_agent_id'),
@@ -9186,7 +9186,7 @@ function artifactDocument(row: Row): Row {
 function artifactMetadata(row: Row): Row {
   return {
     ...artifactDocument(row),
-    workspace_id: nullableField(row, 'workspace_id'),
+    project_id: nullableField(row, 'project_id'),
     task_id: nullableField(row, 'task_id'),
     session_id: nullableField(row, 'session_id'),
     agent_id: nullableField(row, 'agent_id')
@@ -9239,7 +9239,7 @@ function entity(
   revision: number | null,
   change: ChangedEntityRef['change'],
   ownership?: Readonly<{
-    readonly workspace_id?: string
+    readonly project_id?: string
     readonly task_id?: string
     readonly session_id?: string
     readonly agent_id?: string

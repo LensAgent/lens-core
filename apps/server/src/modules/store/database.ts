@@ -65,11 +65,11 @@ type InstrumentedDatabase = SqliteDatabase & {
 }
 
 export function openDatabase(
-  workspaceRoot: string,
+  projectRoot: string,
   databasePath: string,
   options: OpenDatabaseOptions = {}
 ): SqliteDatabase {
-  const absolutePath = resolve(workspaceRoot, databasePath)
+  const absolutePath = resolve(projectRoot, databasePath)
   mkdirSync(dirname(absolutePath), { recursive: true })
   const database = new Database(absolutePath)
   try {
@@ -83,7 +83,8 @@ export function openDatabase(
     if (String(journalMode).toLowerCase() !== 'wal' || Number(foreignKeys) !== 1) {
       throw new Error('Required SQLite PRAGMA could not be enabled.')
     }
-    migrate(database, resolve(workspaceRoot, 'migrations/001-core.sql'))
+    migrate(database, resolve(projectRoot, 'migrations/001-core.sql'))
+    assertProjectSchema(database)
     return options.captureMutations === true ? instrumentDatabase(database) : database
   } catch (cause) {
     database.close()
@@ -139,7 +140,7 @@ function migrate(database: SqliteDatabase, migrationPath: string): void {
     database,
     'core',
     9,
-    readFileSync(resolve(dirname(migrationPath), '009-workspace-session-hierarchy.sql'), 'utf8')
+    readFileSync(resolve(dirname(migrationPath), '009-project-session-hierarchy.sql'), 'utf8')
   )
   applySqlMigrationAtomically(
     database,
@@ -147,6 +148,16 @@ function migrate(database: SqliteDatabase, migrationPath: string): void {
     10,
     readFileSync(resolve(dirname(migrationPath), '010-control-surface.sql'), 'utf8')
   )
+}
+
+function assertProjectSchema(database: SqliteDatabase): void {
+  try {
+    database.prepare('SELECT project_id FROM projects LIMIT 0').all()
+    database.prepare('SELECT project_id FROM tasks LIMIT 0').all()
+    database.prepare('SELECT project_id FROM sessions LIMIT 0').all()
+  } catch (cause) {
+    throw new Error('The database does not contain the current Project schema.', { cause })
+  }
 }
 
 export function applySqlMigrationAtomically(

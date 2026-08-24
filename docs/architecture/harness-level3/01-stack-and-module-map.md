@@ -71,7 +71,7 @@ export interface AdapterManifest {
   readonly modelReferences: readonly ModelReference[]
   readonly platforms: readonly ('windows-x64' | 'linux-x64' | 'darwin-x64' | 'darwin-arm64')[]
   readonly runtimes: readonly ('node' | 'bun')[]
-  readonly effectScopes: readonly ('read_only' | 'workspace_write' | 'external' | 'full')[]
+  readonly effectScopes: readonly ('read_only' | 'project_write' | 'external' | 'full')[]
   readonly concurrencyContractVersion: string
   readonly errorContractVersion: string
   readonly cancellationContractVersion: string
@@ -155,7 +155,7 @@ Policy 预设使用单值映射。例如：
 }
 ```
 
-每个 Capability 只能保存 `read_only`、`workspace_write`、`external`、`ask` 或 `auto_approve` 中的一个值。UI 使用单选控件编辑该值。预设名称不改变映射含义。
+每个 Capability 只能保存 `read_only`、`project_write`、`external`、`ask` 或 `auto_approve` 中的一个值。UI 使用单选控件编辑该值。预设名称不改变映射含义。
 
 Config Runtime 使用完整文件替换：
 
@@ -201,7 +201,7 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - `persistence.eventLog` 和 `persistence.contentStore`。
 - `observability.logs` 文件 sink 和 `observability.traces` 容量。
 - `mcpServers` endpoint、Header、timeout 和 output limit。
-- `lspServers` command、args、workspace、initialization options 和 frame/buffer limits。
+- `lspServers` command、args、project、initialization options 和 frame/buffer limits。
 - 核心 migration。
 
 Config Runtime 必须报告 `applied_hot` 和 `pending_restart`。它不得假装已应用需要重启的字段。
@@ -227,7 +227,7 @@ Config Runtime 必须报告 `applied_hot` 和 `pending_restart`。它不得假�
 }
 ```
 
-`observability.logs.path` 必须是 workspace 内的相对路径。文件 sink 的轮转、保留、失败隔离和敏感字段边界见 07 分册。Prometheus Route 始终可用，不增加 endpoint、认证或 exporter 配置。Trace 只保存 HTTP 安全字段，不提供 OTLP 或外部 Collector。
+`observability.logs.path` 必须是 project 内的相对路径。文件 sink 的轮转、保留、失败隔离和敏感字段边界见 07 分册。Prometheus Route 始终可用，不增加 endpoint、认证或 exporter 配置。Trace 只保存 HTTP 安全字段，不提供 OTLP 或外部 Collector。
 
 Agent Runtime 在创建 Agent Frozen Sampling Round 时固定 Full Context source、Pending 输入、Manifest、token estimator、配置和 Routing/Fallback Plan。Work Context Snapshot、Profile、Projection、Budget、Strategy 和 Request 属于每个 target-specific Prepared Model Attempt。手动、Automatic、Reactive 和 Compact Fork Compaction 在创建初始 Frozen Compaction Operation Source 前固定 operation purpose、Full Context revision/high-water、Full/Work source digest、RequestContextFrame/Projection/Prefix digest、Preserved Segment selection、有效 `roles.compactor`、配置与 Routing/Fallback Plan。热加载只影响之后创建的 Agent Round 或 Compaction operation source。既有 Prepared Model Attempt 不得改读新配置。Policy Runtime 在派发 Auto Review 前固定进程内输入和有效配置。该快照不写入 Store。
 
@@ -563,7 +563,7 @@ v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 
 
 Capability Resolver 可以为大型 Capability Definition 提供稳定 Proxy、Catalog 搜索和按需 Schema 加载。Proxy 只能解析到 Agent Assigned Capabilities。加载只影响下一次 eligible Frozen Sampling Round，不能修改当前 Manifest、绕过 Policy 或直接执行 Adapter。
 
-MCP、LSP、Skill、Browser、Computer、Shell、Git、Filesystem 和 Remote Service 都是 Capability Adapter。ACP、A2A、AG-UI 和 Remote Execution 都是 Protocol 或 Execution Adapter。它们不得成为 Kernel，也不得引入 Workspace Federation、Dashboard 控制平面或第三方 Harness 生命周期统一接口。
+MCP、LSP、Skill、Browser、Computer、Shell、Git、Filesystem 和 Remote Service 都是 Capability Adapter。ACP、A2A、AG-UI 和 Remote Execution 都是 Protocol 或 Execution Adapter。它们不得成为 Kernel，也不得引入 Project Federation、Dashboard 控制平面或第三方 Harness 生命周期统一接口。
 
 MCP Client Adapter 位于 `apps/server/src/modules/mcp/`，通过 `packages/contracts/src/mcp.ts` 的 `McpClientPort` 与 Kernel 边界通信。`McpHttpClient` 只发送每请求 `POST`，支持 JSON 或 request-scoped SSE response，跟随 `tools/list` opaque cursor，并按 `ttlMs`/`cacheScope` 保存有界工具目录缓存。它不执行 `initialize`、不创建 `Mcp-Session-Id`，也不回退到 stdio 或旧 HTTP+SSE。`McpToolAdapter` 把已发现工具映射为 `kind=mcp`，使用 JSON Schema/Ajv 校验参数和输出，并把 `x-mcp-header` 的静态可达 primitive 参数镜像到 `Mcp-Param-*`。
 
@@ -575,9 +575,9 @@ v1 使用 `capability_search` 作为稳定 Proxy。它只解析 Agent 的 Assign
 
 ### 7.2 Executive Runtime 与 AgentOps
 
-Executive Runtime 从用户 Message 构造 User Intent Ledger，并从显式 `executive.verification` 配置构造 Verification Contract。Result、Artifact、ModelAttempt 与 Workspace Receipt 只能构造 Evidence Receipt、Evidence Gain、Zero-Gain Streak、Progress Guard、Working Checkpoint、Checkpoint、Completion Gate、Subagent Barrier 和诊断；它们不得生成或改写 Intent/Verification。所有派生对象携带来源 ID/version/digest，且不得成为 Canonical State 的替代来源。
+Executive Runtime 从用户 Message 构造 User Intent Ledger，并从显式 `executive.verification` 配置构造 Verification Contract。Result、Artifact、ModelAttempt 与 Project Receipt 只能构造 Evidence Receipt、Evidence Gain、Zero-Gain Streak、Progress Guard、Working Checkpoint、Checkpoint、Completion Gate、Subagent Barrier 和诊断；它们不得生成或改写 Intent/Verification。所有派生对象携带来源 ID/version/digest，且不得成为 Canonical State 的替代来源。
 
-v1 把终态 ModelAttempt 记录为 ModelAttempt Evidence。`state=TERMINAL`、`outcome=interrupted` 的 ModelAttempt 的 `outcomeUnknown` 为 `true`。v1 把 `effect_scope=workspace_write|full` 的终态 Call 及其 Result 和 Artifact 记录为 Workspace Receipt。Working Checkpoint 汇总当前 Evidence Receipt 的来源和 digest。Progress Guard 比较当前 Frozen Sampling Round 与该 Round 之前最近一次 Executive Snapshot 的 Evidence Set digest。digest 不变时，`evidenceGain=0`，并递增 `zeroGainStreak`。digest 变化时，`evidenceGain=1`，并把 `zeroGainStreak` 重置为 `0`。首次派生的 `evidenceGain` 等于当前 Evidence Receipt 数量。同一 Frozen Sampling Round 的 `provider_retry|fallback` 必须复用固定的 Executive 来源和 Progress Guard，不得重读 live 状态。
+v1 把终态 ModelAttempt 记录为 ModelAttempt Evidence。`state=TERMINAL`、`outcome=interrupted` 的 ModelAttempt 的 `outcomeUnknown` 为 `true`。v1 把 `effect_scope=project_write|full` 的终态 Call 及其 Result 和 Artifact 记录为 Project Receipt。Working Checkpoint 汇总当前 Evidence Receipt 的来源和 digest。Progress Guard 比较当前 Frozen Sampling Round 与该 Round 之前最近一次 Executive Snapshot 的 Evidence Set digest。digest 不变时，`evidenceGain=0`，并递增 `zeroGainStreak`。digest 变化时，`evidenceGain=1`，并把 `zeroGainStreak` 重置为 `0`。首次派生的 `evidenceGain` 等于当前 Evidence Receipt 数量。同一 Frozen Sampling Round 的 `provider_retry|fallback` 必须复用固定的 Executive 来源和 Progress Guard，不得重读 live 状态。
 
 v1 Subagent Barrier 读取当前 Agent 的直接 Child Agent 和这些 Child 的非终态 Run。存在 `READY|RUNNING|WAITING` Child Run 时，状态为 `waiting`。否则状态为 `clear`。该 Barrier 只记录来源、digest 和诊断，`blocking=false`。它不得阻止 Parent Agent 完成，也不得创建新的持久状态。
 
@@ -637,7 +637,7 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 4. 读取并校验 `pair.json`。
 5. 打开 restart-only 轮转日志 sink，并构造进程内指标与 Trace recorder。日志 sink 失败只记录 drop，不阻断 readiness。
 6. 打开 SQLite；默认只启用 SQLite/WAL 主路径。配置启用 `persistence.eventLog` 时，同时启用低开销 mutation capture，并在 SQLite 提交后追加兼容记录。启动只读取 Event Log 尾部 digest；尾部不可读时只禁用该兼容层，不阻断 SQLite readiness。完整 hash chain 在 `storage:rebuild` 读取日志时校验。
-7. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7、`008-canonical-lifecycle-authority.sql` version 8、`009-workspace-session-hierarchy.sql` version 9 和 `010-control-surface.sql` version 10。
+7. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7、`008-canonical-lifecycle-authority.sql` version 8、`009-project-session-hierarchy.sql` version 9 和 `010-control-surface.sql` version 10。
 8. 构造核心模块。
 9. 建立 Capability Registry。
 10. 执行 Recovery。
@@ -675,8 +675,8 @@ shutdown 开始后，Runtime 禁止 retry、fallback、Reactive Compaction、Aut
 
 Provider Adapter 要求 Provider program input 同时包含 string `code` 和 `fingerprint`，随后丢弃 `fingerprint`、把 `code` 归一化为 Lens Call 的 `program`，并注入当前 Frozen Attempt 的 `capabilityIds`。Provider-native program Call 仍由 normalized `tool-call` 事件进入 `AgentRuntime`，再由 Store 创建根 Call。Provider-native `program-output` 进入 normalized `tool-result`，并完成同一根 Call。Provider caller metadata 的 `caller.type=program` 和 `caller.callerId` 只用于建立 `parent_call_id`，不作为业务状态来源。Root program 与全部 nested bridge Call 必须在这一次 Provider request 内结束；Lens 不保存或恢复 Provider continuation，也不在同一 ModelAttempt 中发送后续请求。
 
-Workspace Skill loader 按 `skills`、`.agents/skills`、`.codex/skills` 的顺序发现直接子目录中的 `SKILL.md`。Discovery 只读取 8 KiB metadata prefix；同一 `skill:<normalized-directory>` ID 由优先 root 胜出。合法 `capability_search.load` 在确认 ID 属于本次预算后搜索结果后才读取正文，按正文 digest 复用或替换 Registry Definition，并通过 Store 刷新该 Agent 的 Assignment digest。正文变更只影响下一 eligible Attempt。Discovery 和每次 load 都重新验证真实路径位于 workspace，禁止 symlink/junction escape；正文中的 resource reference 仍由普通 workspace Capability 读取，不形成隐藏 I/O。
+Project Skill loader 按 `skills`、`.agents/skills`、`.codex/skills` 的顺序发现直接子目录中的 `SKILL.md`。Discovery 只读取 8 KiB metadata prefix；同一 `skill:<normalized-directory>` ID 由优先 root 胜出。合法 `capability_search.load` 在确认 ID 属于本次预算后搜索结果后才读取正文，按正文 digest 复用或替换 Registry Definition，并通过 Store 刷新该 Agent 的 Assignment digest。正文变更只影响下一 eligible Attempt。Discovery 和每次 load 都重新验证真实路径位于 project，禁止 symlink/junction escape；正文中的 resource reference 仍由普通 project Capability 读取，不形成隐藏 I/O。
 
-`lsp_request` 的模型参数只有 `server_id`、可选 session ID、method 和 params。`lspServers` 是 restart-only executable authority；模型不能提供 command、args 或 cwd。`LspClientPool` 按 server/workspace/session 复用 stdio session，自动 initialize，并由 AbortSignal 发送取消。Pool close 对已初始化 session 发送 1 秒有界 `shutdown` 请求和 `exit` 通知，再对未退出进程执行有界 TERM/KILL；生命周期方法不经过模型输入。模型 method allowlist 不包含 initialize、shutdown、exit、`$/cancelRequest`、`workspace/applyEdit` 或 opaque execute-command；server-to-client request 返回 JSON-RPC `-32601`，不能被数字 ID 误判成 response。file URI、配置 workspace 和已存在祖先的真实路径必须留在 workspace；header、frame、buffer 和 notification queue 都有界。
+`lsp_request` 的模型参数只有 `server_id`、可选 session ID、method 和 params。`lspServers` 是 restart-only executable authority；模型不能提供 command、args 或 cwd。`LspClientPool` 按 server/project/session 复用 stdio session，自动 initialize，并由 AbortSignal 发送取消。Pool close 对已初始化 session 发送 1 秒有界 `shutdown` 请求和 `exit` 通知，再对未退出进程执行有界 TERM/KILL；生命周期方法不经过模型输入。模型 method allowlist 不包含 initialize、shutdown、exit、`$/cancelRequest`、`project/applyEdit` 或 opaque execute-command；server-to-client request 返回 JSON-RPC `-32601`，不能被数字 ID 误判成 response。file URI、配置 project 和已存在祖先的真实路径必须留在 project；header、frame、buffer 和 notification queue 都有界。
 
-`007-lifecycle-state-outcome.sql` 增加 canonical lifecycle 列、历史 backfill 和 legacy-to-canonical 过渡 trigger。`008-canonical-lifecycle-authority.sql` 删除这些过渡 trigger，改为 canonical-to-legacy shadow trigger，并把唯一 live Run/Attempt 索引切到 canonical 字段。`009-workspace-session-hierarchy.sql` 增加 Workspace、aggregate Session 和层级回填。当前 Store 的 guard、查询和 mutation 以 canonical 字段为权威；legacy-only mutation 不反向投影。旧列和 CHECK 仍保留用于无损兼容，不是第二套业务状态机。
+`007-lifecycle-state-outcome.sql` 增加 canonical lifecycle 列、历史 backfill 和 legacy-to-canonical 过渡 trigger。`008-canonical-lifecycle-authority.sql` 删除这些过渡 trigger，改为 canonical-to-legacy shadow trigger，并把唯一 live Run/Attempt 索引切到 canonical 字段。`009-project-session-hierarchy.sql` 增加 Project、aggregate Session 和层级回填。当前 Store 的 guard、查询和 mutation 以 canonical 字段为权威；legacy-only mutation 不反向投影。旧列和 CHECK 仍保留用于无损兼容，不是第二套业务状态机。

@@ -77,19 +77,19 @@ v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 
 
 `mcpServers` 是 restart-only 配置。启动时，MCP Client Adapter 对每个 Server 使用 `POST` Streamable HTTP 请求 `tools/list`，跟随 opaque `nextCursor`，按 `ttlMs`/`cacheScope` 处理工具目录，并把每个有效工具注册为 `kind=mcp` Capability。发现或单个工具校验失败只跳过对应 Server 或工具，并写诊断，不阻断整个 Lens readiness。当前只实现 MCP `2026-07-28` 的 `tools/list`、`tools/call`、JSON Schema、`x-mcp-header` 和 MRTR；不实现 initialize、Session、stdio、旧 HTTP+SSE、Resources、Prompts、Tasks 或 OAuth。
 
-## 3. Workspace、Task、Session 与 Agent
+## 3. Project、Task、Session 与 Agent
 
-用户可见的资源关系是 `Workspace -> Task -> Session -> Root Agent -> Subagent`。左侧导航只展示 Workspace、Task 和 Session。Agent 和 Subagent 在当前 Session 内管理。
+用户可见的资源关系是 `Project -> Task -> Session -> Root Agent -> Subagent`。左侧导航只展示 Project、Task 和 Session。Agent 和 Subagent 在当前 Session 内管理。
 
-一个 Workspace 可以包含多个 Task。一个 Task 可以包含多个聚合 Session。一个聚合 Session 只有一个 Root Agent，但可以包含多个 Subagent。
+一个 Project 可以包含多个 Task。一个 Task 可以包含多个聚合 Session。一个聚合 Session 只有一个 Root Agent，但可以包含多个 Subagent。
 
 聚合 `Session` 与内部 `AgentSession` 不同。聚合 Session 保存用户导航、Agent Tree 和归属关系。每个 Agent 独立拥有一个 AgentSession，用于保存 Context、PendingMessage 和 Run。Root Agent 与 Subagent 共享聚合 Session，但不共享 AgentSession。
 
-Workspace 的 `root` 由 Server 固定为 `.`。客户端不能提交本地路径来改变 Server 的操作根目录。
+Project 的 `root` 由 Server 固定为 `.`。客户端不能提交本地路径来改变 Server 的操作根目录。
 
 ```mermaid
 flowchart TD
-    WORKSPACE["Workspace"] --> TASK["Task"]
+    PROJECT["Project"] --> TASK["Task"]
     TASK --> SESSION["Session"]
     SESSION --> ROOT["Root Agent<br/>parent_agent_id = null"]
     ROOT --> CHILD_A["Subagent C<br/>parent_agent_id = Root"]
@@ -100,11 +100,11 @@ Root Agent 和 Subagent 使用相同的 Agent、AgentSession、Run、Step 和 Ca
 
 Kernel 可以把 Canonical State 投影为进程内 Agent IR。Agent IR 表达 Intent、Constraint、Decision、Observation、Artifact、Tool、Mutation、Verification、Checkpoint、Failure 和 Agent 协作语义。不同 Model Harness Profile 可以把同一 Agent IR 编译为不同 Provider-neutral Request。Agent IR 不替代 SQLite，也不建立新的 Agent 实体。
 
-Executive Runtime 从用户 Message、显式配置、已提交 Result、Artifact、ModelAttempt 和 Workspace Receipt 派生 User Intent Ledger、Evidence、Progress Guard、Checkpoint 和 Verification 诊断。User Intent Ledger 只来自用户 Message；v1 Verification Contract 只来自 `executive.verification` 配置。Result、Artifact、ModelAttempt 和 Workspace Receipt 只能补充 Evidence、Progress、Checkpoint 或诊断。当前 Completion Gate 只记录诊断且不阻止完成。所有派生项必须有来源和 digest。系统不得依赖隐藏 Memory 或旁路状态机。
+Executive Runtime 从用户 Message、显式配置、已提交 Result、Artifact、ModelAttempt 和 Project Receipt 派生 User Intent Ledger、Evidence、Progress Guard、Checkpoint 和 Verification 诊断。User Intent Ledger 只来自用户 Message；v1 Verification Contract 只来自 `executive.verification` 配置。Result、Artifact、ModelAttempt 和 Project Receipt 只能补充 Evidence、Progress、Checkpoint 或诊断。当前 Completion Gate 只记录诊断且不阻止完成。所有派生项必须有来源和 digest。系统不得依赖隐藏 Memory 或旁路状态机。
 
 `subagent_list` 是查询结果。数据库不重复保存该列表。
 
-每个 Agent 独立管理 Run。Parent 的完成、失败或取消不会自动结束 Child。Direct Call 是全局入口，不属于 Workspace、Task、聚合 Session 或 Agent。
+每个 Agent 独立管理 Run。Parent 的完成、失败或取消不会自动结束 Child。Direct Call 是全局入口，不属于 Project、Task、聚合 Session 或 Agent。
 
 ## 4. Subagent Tool
 
@@ -223,7 +223,7 @@ Authorization、临时凭据、request/trace ID、deadline、连接头和 AbortS
 Policy 使用一个互斥值：
 
 - `read_only`
-- `workspace_write`
+- `project_write`
 - `external`
 - `ask`
 - `auto_approve`
@@ -309,8 +309,8 @@ Server shutdown 先停止 ingress 和新派发，再发送取消并等待宽限�
 ```mermaid
 flowchart LR
     CLIENT["Client"] --> ACCESS["Access + pair file"]
-    ACCESS --> WORKSPACE["Workspace / Task / Session"]
-    WORKSPACE --> AGENT["Root Agent / Subagent"]
+    ACCESS --> PROJECT["Project / Task / Session"]
+    PROJECT --> AGENT["Root Agent / Subagent"]
     AGENT --> PENDING["PendingMessage"]
     PENDING --> CONTEXT["Override + Context Build"]
     CONTEXT --> ROUND["Frozen Sampling Round"]

@@ -45,7 +45,7 @@ export interface AdapterInput {
   readonly capability: CapabilityDefinition
   readonly arguments: Readonly<Record<string, unknown>>
   readonly agentId: string | null
-  readonly workspaceRoot: string
+  readonly projectRoot: string
   readonly continuation?: Readonly<Record<string, unknown>>
 }
 

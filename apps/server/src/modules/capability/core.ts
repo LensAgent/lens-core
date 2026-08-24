@@ -18,12 +18,12 @@ import { tryWriteLog, type StructuredLogRecorder } from '../observability/struct
 import type { LspServerConfig } from '../config/schema.js'
 import { budgetCapabilityEntries, searchCatalog, type CapabilityRegistry } from './registry.js'
 import {
-  discoverWorkspaceSkills,
-  loadWorkspaceSkill,
-  type LoadedWorkspaceSkill,
-  type WorkspaceSkill
+  discoverProjectSkills,
+  loadProjectSkill,
+  type LoadedProjectSkill,
+  type ProjectSkill
 } from './skill-loader.js'
-import { LspClientPool, lspWorkspacePath } from './lsp-client.js'
+import { LspClientPool, lspProjectPath } from './lsp-client.js'
 import { Mutex } from '../../shared/mutex.js'
 
 export interface CoreSubagentCreateInput {
@@ -78,7 +78,7 @@ export function registerCoreCapabilities(
   registry: CapabilityRegistry,
   dependencies: {
     readonly store: LensStore
-    readonly workspaceRoot: string
+    readonly projectRoot: string
     readonly workerSettings?: () => { readonly timeoutMs: number; readonly outputLimitBytes: number }
     readonly capabilityInputSettings?: () => { readonly searchResultMaxTokens: number }
     readonly lspSettings?: () => Readonly<Record<string, Readonly<LspServerConfig>>>
@@ -89,7 +89,7 @@ export function registerCoreCapabilities(
     readonly lspPool?: LspClientPool
   }
 ): void {
-  const skillDiscovery = discoverWorkspaceSkills(dependencies.workspaceRoot)
+  const skillDiscovery = discoverProjectSkills(dependencies.projectRoot)
   const skillsById = new Map(skillDiscovery.skills.map((skill) => [skill.id, skill]))
   for (const conflict of skillDiscovery.conflicts) {
     tryWriteLog(dependencies.logs, {
@@ -121,22 +121,22 @@ export function registerCoreCapabilities(
   registry.register(echoDefinition, new EchoAdapter(), createCapabilityAdapterManifest(echoDefinition))
   registry.register(
     fileReadDefinition,
-    new FileReadAdapter(dependencies.workspaceRoot),
+    new FileReadAdapter(dependencies.projectRoot),
     createCapabilityAdapterManifest(fileReadDefinition)
   )
   registry.register(
     fileWriteDefinition,
-    new FileWriteAdapter(dependencies.workspaceRoot),
+    new FileWriteAdapter(dependencies.projectRoot),
     createCapabilityAdapterManifest(fileWriteDefinition)
   )
   registry.register(
     terminalCommandRunDefinition,
-    new TerminalCommandRunAdapter(dependencies.workspaceRoot, dependencies.workerSettings, dependencies.logs),
+    new TerminalCommandRunAdapter(dependencies.projectRoot, dependencies.workerSettings, dependencies.logs),
     createCapabilityAdapterManifest(terminalCommandRunDefinition, HarnessConfigSchema.properties.worker)
   )
-  registry.register(editFileDefinition, new EditFileAdapter(dependencies.workspaceRoot), createCapabilityAdapterManifest(editFileDefinition))
-  registry.register(globDefinition, new GlobAdapter(dependencies.workspaceRoot), createCapabilityAdapterManifest(globDefinition))
-  registry.register(grepDefinition, new GrepAdapter(dependencies.workspaceRoot), createCapabilityAdapterManifest(grepDefinition))
+  registry.register(editFileDefinition, new EditFileAdapter(dependencies.projectRoot), createCapabilityAdapterManifest(editFileDefinition))
+  registry.register(globDefinition, new GlobAdapter(dependencies.projectRoot), createCapabilityAdapterManifest(globDefinition))
+  registry.register(grepDefinition, new GrepAdapter(dependencies.projectRoot), createCapabilityAdapterManifest(grepDefinition))
   registry.register(updatePlanDefinition, new UpdatePlanAdapter(dependencies.store), createCapabilityAdapterManifest(updatePlanDefinition))
   registry.register(updateTodoDefinition, new UpdatePlanAdapter(dependencies.store), createCapabilityAdapterManifest(updateTodoDefinition))
   registry.register(askUserDefinition, new AskUserAdapter(), createCapabilityAdapterManifest(askUserDefinition))
@@ -183,7 +183,7 @@ export function registerCoreCapabilities(
   }
   registry.register(
     lspRequestDefinition,
-    new LspRequestAdapter(dependencies.workspaceRoot, dependencies.lspSettings, dependencies.lspPool),
+    new LspRequestAdapter(dependencies.projectRoot, dependencies.lspSettings, dependencies.lspPool),
     createCapabilityAdapterManifest(lspRequestDefinition, HarnessConfigSchema.properties.lspServers)
   )
 }
@@ -268,8 +268,8 @@ const fileReadDefinition: CapabilityDefinition = {
   version: '1.0.0',
   name: 'Read File',
   kind: 'tool',
-  shortDescription: 'Read a UTF-8 file under the configured workspace.',
-  searchHints: ['file', 'read', 'workspace'],
+  shortDescription: 'Read a UTF-8 file under the configured project.',
+  searchHints: ['file', 'read', 'project'],
   loadMode: 'deferred',
   modelSurfaces: ['callable_schema'],
   inputSchema: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
@@ -286,8 +286,8 @@ const fileWriteDefinition: CapabilityDefinition = {
   version: '1.0.0',
   name: 'Write File',
   kind: 'tool',
-  shortDescription: 'Write a UTF-8 file under the configured workspace.',
-  searchHints: ['file', 'write', 'workspace'],
+  shortDescription: 'Write a UTF-8 file under the configured project.',
+  searchHints: ['file', 'write', 'project'],
   loadMode: 'deferred',
   modelSurfaces: ['callable_schema'],
   inputSchema: Type.Object(
@@ -295,7 +295,7 @@ const fileWriteDefinition: CapabilityDefinition = {
     { additionalProperties: false }
   ),
   adapterId: 'core.write-file',
-  staticEffectScope: 'workspace_write',
+  staticEffectScope: 'project_write',
   concurrencyAnalyzerId: 'core.file',
   defaultAssignment: 'all_new_agents',
   timeoutMs: 30000,
@@ -334,7 +334,7 @@ const editFileDefinition: CapabilityDefinition = {
   version: '1.0.0',
   name: 'Edit File',
   kind: 'tool',
-  shortDescription: 'Replace an exact string in a UTF-8 workspace file.',
+  shortDescription: 'Replace an exact string in a UTF-8 project file.',
   searchHints: ['file', 'edit', 'replace', 'patch'],
   loadMode: 'deferred',
   modelSurfaces: ['callable_schema'],
@@ -345,7 +345,7 @@ const editFileDefinition: CapabilityDefinition = {
     replace_all: Type.Optional(Type.Boolean())
   }, { additionalProperties: false }),
   adapterId: 'core.edit-file',
-  staticEffectScope: 'workspace_write',
+  staticEffectScope: 'project_write',
   concurrencyAnalyzerId: 'core.file',
   defaultAssignment: 'all_new_agents',
   timeoutMs: 30000,
@@ -357,7 +357,7 @@ const globDefinition: CapabilityDefinition = {
   version: '1.0.0',
   name: 'Glob',
   kind: 'tool',
-  shortDescription: 'Find workspace files matching a glob pattern.',
+  shortDescription: 'Find project files matching a glob pattern.',
   searchHints: ['file', 'find', 'glob', 'list'],
   loadMode: 'deferred',
   modelSurfaces: ['callable_schema'],
@@ -380,7 +380,7 @@ const grepDefinition: CapabilityDefinition = {
   version: '1.0.0',
   name: 'Grep',
   kind: 'tool',
-  shortDescription: 'Search UTF-8 workspace files for a text or regular expression.',
+  shortDescription: 'Search UTF-8 project files for a text or regular expression.',
   searchHints: ['file', 'search', 'grep', 'text'],
   loadMode: 'deferred',
   modelSurfaces: ['callable_schema'],
@@ -423,7 +423,7 @@ const updatePlanDefinition: CapabilityDefinition = {
   modelSurfaces: ['callable_schema'],
   inputSchema: planInputSchema,
   adapterId: 'core.update-plan',
-  staticEffectScope: 'workspace_write',
+  staticEffectScope: 'project_write',
   concurrencyAnalyzerId: 'core.agent-capabilities',
   defaultAssignment: 'all_new_agents',
   timeoutMs: 5000,
@@ -516,7 +516,7 @@ const subagentCreateDefinition: CapabilityDefinition = {
     initialPrompt: Type.Optional(Type.String({ minLength: 1 })),
     initialMessage: Type.Optional(Type.String({ minLength: 1 }))
   }, { additionalProperties: false }),
-  adapterId: 'core.subagent-create', staticEffectScope: 'workspace_write',
+  adapterId: 'core.subagent-create', staticEffectScope: 'project_write',
   concurrencyAnalyzerId: 'core.agent-capabilities', defaultAssignment: 'all_new_agents',
   timeoutMs: 30000, outputLimitBytes: 262144
 }
@@ -529,7 +529,7 @@ const subagentMessageDefinition: CapabilityDefinition = {
   inputSchema: Type.Object({
     targetAgentId: Type.String({ minLength: 1 }), message: Type.String({ minLength: 1 })
   }, { additionalProperties: false }),
-  adapterId: 'core.subagent-message', staticEffectScope: 'workspace_write',
+  adapterId: 'core.subagent-message', staticEffectScope: 'project_write',
   concurrencyAnalyzerId: 'core.agent-capabilities', defaultAssignment: 'all_new_agents',
   timeoutMs: 30000, outputLimitBytes: 262144
 }
@@ -540,7 +540,7 @@ const subagentBroadcastDefinition: CapabilityDefinition = {
   searchHints: ['agent', 'message', 'broadcast'], loadMode: 'eager',
   modelSurfaces: ['callable_schema'],
   inputSchema: Type.Object({ message: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
-  adapterId: 'core.subagent-broadcast', staticEffectScope: 'workspace_write',
+  adapterId: 'core.subagent-broadcast', staticEffectScope: 'project_write',
   concurrencyAnalyzerId: 'core.agent-capabilities', defaultAssignment: 'all_new_agents',
   timeoutMs: 30000, outputLimitBytes: 262144
 }
@@ -579,7 +579,7 @@ class CapabilitySearchAdapter implements CapabilityAdapter {
     private readonly store: LensStore,
     private readonly settings: (() => { readonly searchResultMaxTokens: number }) | undefined,
     private readonly policyForCapability?: (agentId: string, capabilityId: string) => PolicyValue | undefined,
-    private readonly skills: ReadonlyMap<string, WorkspaceSkill> = new Map(),
+    private readonly skills: ReadonlyMap<string, ProjectSkill> = new Map(),
     private readonly logs?: StructuredLogRecorder
   ) {}
 
@@ -617,7 +617,7 @@ class CapabilitySearchAdapter implements CapabilityAdapter {
           const preparedSkills = requested.flatMap((capabilityId) => {
             const skill = this.skills.get(capabilityId)
             if (skill === undefined) return []
-            const loadedSkill = loadWorkspaceSkill(skill)
+            const loadedSkill = loadProjectSkill(skill)
             const definition = skillDefinition(loadedSkill)
             const adapter = new SkillInstructionAdapter(skill)
             const manifest = createCapabilityAdapterManifest(definition)
@@ -708,7 +708,7 @@ class FileReadAdapter implements CapabilityAdapter {
   constructor(private readonly root: string) {}
 
   async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const path = await withinWorkspace(this.root, String(input.arguments.path), false)
+    const path = await withinProject(this.root, String(input.arguments.path), false)
     return { text: await readFile(path, 'utf8') }
   }
 }
@@ -717,7 +717,7 @@ class FileWriteAdapter implements CapabilityAdapter {
   constructor(private readonly root: string) {}
 
   async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const path = await withinWorkspace(this.root, String(input.arguments.path), true)
+    const path = await withinProject(this.root, String(input.arguments.path), true)
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, String(input.arguments.content), 'utf8')
     return { structured: { path: relative(this.root, path), bytes: Buffer.byteLength(String(input.arguments.content)) } }
@@ -733,7 +733,7 @@ class TerminalCommandRunAdapter implements CapabilityAdapter {
 
   async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const cwdValue = typeof input.arguments.cwd === 'string' ? input.arguments.cwd : '.'
-    const cwd = await withinWorkspace(this.root, cwdValue, false)
+    const cwd = await withinProject(this.root, cwdValue, false)
     const settings = this.settings?.() ?? {
       timeoutMs: input.capability.timeoutMs,
       outputLimitBytes: input.capability.outputLimitBytes
@@ -748,7 +748,7 @@ class TerminalCommandRunAdapter implements CapabilityAdapter {
       cwd,
       env: restrictedProcessEnvironment(explicitEnvironment),
       artifactPaths: Array.isArray(input.arguments.artifact_paths)
-        ? await Promise.all(input.arguments.artifact_paths.map((path) => withinWorkspace(this.root, String(path), false)))
+        ? await Promise.all(input.arguments.artifact_paths.map((path) => withinProject(this.root, String(path), false)))
         : [],
       timeoutMs: settings.timeoutMs,
       stdoutLimitBytes: settings.outputLimitBytes,
@@ -759,7 +759,7 @@ class TerminalCommandRunAdapter implements CapabilityAdapter {
     let artifactTruncated = false
     let remainingArtifactBytes = settings.outputLimitBytes
     for (const artifact of output.artifacts) {
-      const path = await withinWorkspace(this.root, artifact.path, false)
+      const path = await withinProject(this.root, artifact.path, false)
       if (artifact.byteLength > remainingArtifactBytes) {
         artifactTruncated = true
         continue
@@ -823,7 +823,7 @@ class EditFileAdapter implements CapabilityAdapter {
   constructor(private readonly root: string) {}
 
   async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const path = await withinWorkspace(this.root, String(input.arguments.path), false)
+    const path = await withinProject(this.root, String(input.arguments.path), false)
     const oldString = String(input.arguments.old_string)
     const newString = String(input.arguments.new_string)
     const content = await readFile(path, 'utf8')
@@ -854,7 +854,7 @@ class GlobAdapter implements CapabilityAdapter {
   async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const pattern = String(input.arguments.pattern)
     const matcher = globMatcher(pattern)
-    const files = await workspaceFiles(
+    const files = await projectFiles(
       this.root,
       typeof input.arguments.path === 'string' ? input.arguments.path : '.',
       input.arguments.include_hidden === true,
@@ -881,7 +881,7 @@ class GrepAdapter implements CapabilityAdapter {
     const fileMatcher = typeof input.arguments.glob === 'string'
       ? globMatcher(input.arguments.glob)
       : null
-    const files = await workspaceFiles(
+    const files = await projectFiles(
       this.root,
       typeof input.arguments.path === 'string' ? input.arguments.path : '.',
       input.arguments.include_hidden === true,
@@ -988,7 +988,7 @@ class SlashCommandRunAdapter implements CapabilityAdapter {
       capability: registered.definition,
       arguments: argumentsValue,
       agentId: input.agentId,
-      workspaceRoot: input.workspaceRoot
+      projectRoot: input.projectRoot
     }, signal)
   }
 }
@@ -1004,13 +1004,13 @@ class CompactCommandAdapter implements CapabilityAdapter {
   }
 }
 
-function skillDefinition(skill: WorkspaceSkill | LoadedWorkspaceSkill): CapabilityDefinition {
+function skillDefinition(skill: ProjectSkill | LoadedProjectSkill): CapabilityDefinition {
   return {
     id: skill.id,
     version: skill.version,
     name: skill.name,
     kind: 'skill',
-    shortDescription: `Workspace instruction Skill from ${skill.relativePath}.`,
+    shortDescription: `Project instruction Skill from ${skill.relativePath}.`,
     searchHints: ['skill', 'instruction', skill.name],
     loadMode: 'deferred',
     modelSurfaces: ['prompt_instruction'],
@@ -1028,10 +1028,10 @@ function skillDefinition(skill: WorkspaceSkill | LoadedWorkspaceSkill): Capabili
 }
 
 class SkillInstructionAdapter implements CapabilityAdapter {
-  constructor(private readonly skill: WorkspaceSkill) {}
+  constructor(private readonly skill: ProjectSkill) {}
 
   execute(): Promise<AdapterOutput> {
-    const loaded = loadWorkspaceSkill(this.skill)
+    const loaded = loadProjectSkill(this.skill)
     return Promise.resolve({
       text: loaded.promptText,
       structured: {
@@ -1070,7 +1070,7 @@ class LspRequestAdapter implements CapabilityAdapter {
   private readonly pool: LspClientPool
 
   constructor(
-    private readonly workspaceRoot: string,
+    private readonly projectRoot: string,
     private readonly settings?: () => Readonly<Record<string, Readonly<LspServerConfig>>>,
     pool?: LspClientPool
   ) {
@@ -1083,7 +1083,7 @@ class LspRequestAdapter implements CapabilityAdapter {
     if (server === undefined) {
       throw lensError('LSP_SERVER_UNAVAILABLE', 'The configured LSP server is unavailable.', 422)
     }
-    const cwd = lspWorkspacePath(this.workspaceRoot, server.workspace ?? '.')
+    const cwd = lspProjectPath(this.projectRoot, server.project ?? '.')
     const method = String(input.arguments.method)
     const result = await this.pool.execute({
       serverId,
@@ -1175,13 +1175,13 @@ class SubagentWaitAdapter implements CapabilityAdapter {
   }
 }
 
-async function workspaceFiles(
+async function projectFiles(
   root: string,
   startPath: string,
   includeHidden: boolean,
   signal: AbortSignal
 ): Promise<readonly { readonly absolutePath: string; readonly relativePath: string }[]> {
-  const start = await withinWorkspace(root, startPath, false)
+  const start = await withinProject(root, startPath, false)
   const startInfo = await lstat(start)
   const result: Array<{ readonly absolutePath: string; readonly relativePath: string }> = []
   const visit = async (absolutePath: string, relativePath: string): Promise<void> => {
@@ -1222,7 +1222,7 @@ function createSearchRegExp(pattern: string, argumentsValue: Readonly<Record<str
 
 function globMatcher(pattern: string): RegExp {
   const normalized = pattern.replaceAll('\\', '/')
-  if (normalized.startsWith('/')) throw lensError('CALL_ARGUMENTS_INVALID', 'The glob pattern must be workspace-relative.', 422)
+  if (normalized.startsWith('/')) throw lensError('CALL_ARGUMENTS_INVALID', 'The glob pattern must be project-relative.', 422)
   const hasSlash = normalized.includes('/')
   let source = '^'
   if (!hasSlash) source += '(?:.*/)?'
@@ -1268,11 +1268,11 @@ function compareCodePoint(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0
 }
 
-async function withinWorkspace(root: string, path: string, allowMissing: boolean): Promise<string> {
+async function withinProject(root: string, path: string, allowMissing: boolean): Promise<string> {
   const absoluteRoot = await realpath(resolve(root))
   const target = resolve(absoluteRoot, path)
   if (!isWithin(absoluteRoot, target)) {
-    throw lensError('CALL_ARGUMENTS_INVALID', 'The path is outside the workspace.', 422)
+    throw lensError('CALL_ARGUMENTS_INVALID', 'The path is outside the project.', 422)
   }
   let existing = target
   for (;;) {
@@ -1288,7 +1288,7 @@ async function withinWorkspace(root: string, path: string, allowMissing: boolean
   }
   const resolvedExisting = await realpath(existing)
   if (!isWithin(absoluteRoot, resolvedExisting)) {
-    throw lensError('CALL_ARGUMENTS_INVALID', 'The path resolves outside the workspace.', 422)
+    throw lensError('CALL_ARGUMENTS_INVALID', 'The path resolves outside the project.', 422)
   }
   return target
 }

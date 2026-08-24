@@ -2,7 +2,7 @@ import type { EffectScope, PolicyValue } from '../../../../../packages/contracts
 
 const SCOPE_ORDER: Readonly<Record<EffectScope, number>> = {
   read_only: 0,
-  workspace_write: 1,
+  project_write: 1,
   external: 2,
   full: 3
 }

@@ -35,8 +35,8 @@ export type RunStatus = RunState
 export type StepStatus = StepState
 /** @deprecated Use ModelAttemptState. The alias remains for adapter/source compatibility. */
 export type ModelAttemptStatus = ModelAttemptState
-export type PolicyValue = 'read_only' | 'workspace_write' | 'external' | 'ask' | 'auto_approve'
-export type EffectScope = 'read_only' | 'workspace_write' | 'external' | 'full'
+export type PolicyValue = 'read_only' | 'project_write' | 'external' | 'ask' | 'auto_approve'
+export type EffectScope = 'read_only' | 'project_write' | 'external' | 'full'
 export type ResourceAccess = 'read' | 'write' | 'exclusive'
 
 export interface ResourceClaim {
@@ -61,7 +61,7 @@ export interface TrustedIngress {
 
 export interface ChangedEntityRef {
   readonly entity_type:
-    | 'workspace'
+    | 'project'
     | 'task'
     | 'agent'
     | 'session'
@@ -83,7 +83,7 @@ export interface ChangedEntityRef {
   readonly read_route: string
   readonly revision: number | null
   readonly change: 'created' | 'updated' | 'deleted'
-  readonly workspace_id?: string
+  readonly project_id?: string
   readonly task_id?: string
   readonly session_id?: string
   readonly agent_id?: string

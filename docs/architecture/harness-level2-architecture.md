@@ -68,7 +68,7 @@ SQLite-first 是 v1 的本地持久化方案：SQLite WAL、单一 Store Actor�
 - JSON、Log、Diff、Code、pytest、grep、HTML、CSV 或 YAML 专用内容类型压缩器。
 - 基于正文正则、启发式或历史命中率的 `Volatility Detector`。
 - Provider wire cache hint 和 in-flight Model sampling exact resume。
-- Agent/Harness 集合器、Workspace Federation、Dashboard 控制平面或第三方 Harness 生命周期统一接口。
+- Agent/Harness 集合器、Project Federation、Dashboard 控制平面或第三方 Harness 生命周期统一接口。
 - 外部 Provider 的统一万能 Prompt，以及没有副作用、幂等性和 Recovery 合同的 speculative execution。
 - Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 migration 和 `Context Build Hook`。插件属于 v2+ 候选能力。
 
@@ -90,7 +90,7 @@ Context Object、Evidence、Intent、Checkpoint、Verification Contract、Comple
 | Capability Resolver | 注册和解析 Skill、LSP、Tool、Function、MCP、Command，生成 Catalog、固定 Manifest 和 canonical tool order |
 | Policy Engine | 解析 Capability 范围并应用当前 Policy |
 | Execution Runtime | Adapter、普通子进程、超时、取消和输出限制 |
-| Executive Runtime | 从用户可见输入与显式配置派生 Intent/Verification；从已提交 Result、Artifact、ModelAttempt 和 Workspace Receipt 派生 Evidence、Checkpoint 与诊断 |
+| Executive Runtime | 从用户可见输入与显式配置派生 Intent/Verification；从已提交 Result、Artifact、ModelAttempt 和 Project Receipt 派生 Evidence、Checkpoint 与诊断 |
 | Result Pipeline | 规范化一次 Result，并管理 Artifact 引用 |
 | Store | SQLite、事务、顺序号、Snapshot 查询和 Recovery 写入 |
 | Event Bus | 发送临时 RuntimeEvent |
@@ -116,7 +116,7 @@ Model Harness Profile 是版本化行为合同，不是 Strategy。Profile resol
 
 Kernel 可以从 Canonical State 构造进程内 Agent IR。Agent IR 至少可以表达 UserIntent、TaskConstraint、Decision、Observation、ArtifactReference、ToolInvocation、ToolReceipt、Mutation、Verification、Checkpoint、Failure、AgentSpawn、AgentMessage 和 AgentResult。每个 IR 单元必须携带来源 ID、版本和 digest。Agent IR 不替代 SQLite，不建立外部 DSL，也不能成为隐藏事实层。
 
-Executive Runtime 的 User Intent Ledger 只能从用户可见输入推导。v1 Verification Contract 只能来自显式 `executive.verification` 配置；普通用户 Message 不得通过自由文本推断为 Verification。Result、Artifact、ModelAttempt 和 Workspace Receipt 只能贡献 Evidence Receipt、Evidence Gain、Zero-Gain Streak、Progress Guard、Working Checkpoint、Checkpoint、诊断和其他证据性派生，不得反向生成或修改 Intent/Verification。它必须先只记录派生诊断，再通过显式 Context 输入向模型提供 Intent、Checkpoint 或 Verification。当前 Completion Gate 只记录 `not_configured|pending_explicit_verification` 且不阻止完成；未来增加阻断行为时只能检查已经声明的 Verification Contract。它不得依赖模型隐藏记忆，也不得创建新的 Agent 实体或专用执行状态机。
+Executive Runtime 的 User Intent Ledger 只能从用户可见输入推导。v1 Verification Contract 只能来自显式 `executive.verification` 配置；普通用户 Message 不得通过自由文本推断为 Verification。Result、Artifact、ModelAttempt 和 Project Receipt 只能贡献 Evidence Receipt、Evidence Gain、Zero-Gain Streak、Progress Guard、Working Checkpoint、Checkpoint、诊断和其他证据性派生，不得反向生成或修改 Intent/Verification。它必须先只记录派生诊断，再通过显式 Context 输入向模型提供 Intent、Checkpoint 或 Verification。当前 Completion Gate 只记录 `not_configured|pending_explicit_verification` 且不阻止完成；未来增加阻断行为时只能检查已经声明的 Verification Contract。它不得依赖模型隐藏记忆，也不得创建新的 Agent 实体或专用执行状态机。
 
 v1 Working Checkpoint 汇总当前 Evidence Receipt。Progress Guard 比较当前 Frozen Sampling Round 与该 Round 之前最近一次 Executive Snapshot 的 Evidence Set digest。同一 Round 的 retry/fallback 复用固定 Executive 来源。v1 Subagent Barrier 只观察直接 Child Agent 的 `READY|RUNNING|WAITING` Run，并保持 `blocking=false`。这些对象不得写回来源事实。
 
@@ -127,7 +127,7 @@ Capability Virtualization、稳定 Proxy、按需 Schema 加载、Worktree 和 W
 ### 3.1 对象关系
 
 ```text
-Workspace 1 -- N Task
+Project 1 -- N Task
 Task 1 -- N aggregate Session
 aggregate Session 1 -- 1 Root Agent
 aggregate Session 1 -- N Agent
@@ -154,7 +154,7 @@ Root Agent 和 Subagent 使用相同的 Agent、AgentSession、Run、Step 和 Ca
 - `subagent_list` 是 Snapshot 中的计算字段。Store 通过 `task_id + parent_agent_id` 查询生成，不重复持久化。
 - `agents.session_id` 是 aggregate Session 的外键。Root Agent 创建 aggregate Session。Subagent 创建时复用 Parent Agent 的 aggregate Session。
 - `sessions.root_agent_id` 标识该 aggregate Session 的 Root Agent。正式 Session Route 不接受客户端提交的 Root Agent ID。
-- Workspace 的 `root` 是 Server 受控值，v1 固定为 `.`。客户端不能用请求正文覆盖该值。
+- Project 的 `root` 是 Server 受控值，v1 固定为 `.`。客户端不能用请求正文覆盖该值。
 
 一个 Task 可以包含多个 aggregate Session 和多个 Root Agent。每个 aggregate Session 只有一个 Root Agent。Parent 与 Child 必须属于同一 Task 和同一 aggregate Session。Parent 关系不得形成环。
 
@@ -294,9 +294,9 @@ AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities
 
 Root Agent 必须取得 Registry 中全部 `defaultAssignment=all_new_agents` Definition，以及 `roles.agent.capabilities` 选中的 `defaultAssignment=configured` Definition。Role 不得选择未知 Definition、`all_new_agents` Definition 或 `defaultAssignment=none` Definition。v1 不提供把 `none` Definition 加入 Agent Assignment 的 Route。Subagent 使用 `roles.subagent` 的相同选择，再与 Parent 当前 Assigned 集合取交集。创建或刷新 Subagent 都不得扩大 Parent Assignment。Capability Registry 必须从最终集合生成轻量、确定性的 Capability Catalog。Catalog 只包含发现所需的名称、类型、短描述、搜索提示、加载模式和 Definition 摘要；完整 Skill 正文、Tool/MCP/Function Schema、LSP 说明和 Command 说明只在加载后进入候选输入。
 
-Workspace Skill discovery 按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级扫描直接子目录，并以 `skill:<normalized-directory>` 形成全局 ID。冲突时第一来源胜出并记录诊断，不按注册顺序覆盖。Discovery 只读取有界 metadata 前缀；合法搜索 load 才读取完整 `SKILL.md`、计算正文 digest，并在一个 Store 事务中刷新该 Agent 的 Assigned/Loaded Definition。搜索排序必须使用该 Agent 已提交的 Assigned Catalog，不能因另一 Agent 刷新全局 Registry 而提前看见新 Definition。相同 ID 未出现在本次有界搜索结果时必须在任何刷新前拒绝。正文变化只影响下一 eligible ModelAttempt；Skill 文件、目录和重新解析的真实路径不得通过 symlink/junction 越出 workspace。
+Project Skill discovery 按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级扫描直接子目录，并以 `skill:<normalized-directory>` 形成全局 ID。冲突时第一来源胜出并记录诊断，不按注册顺序覆盖。Discovery 只读取有界 metadata 前缀；合法搜索 load 才读取完整 `SKILL.md`、计算正文 digest，并在一个 Store 事务中刷新该 Agent 的 Assigned/Loaded Definition。搜索排序必须使用该 Agent 已提交的 Assigned Catalog，不能因另一 Agent 刷新全局 Registry 而提前看见新 Definition。相同 ID 未出现在本次有界搜索结果时必须在任何刷新前拒绝。正文变化只影响下一 eligible ModelAttempt；Skill 文件、目录和重新解析的真实路径不得通过 symlink/junction 越出 project。
 
-`lsp_request` 只能选择 restart-only `lspServers.<server_id>`。command、args、workspace 和 initialization options 由用户配置，不能来自模型参数。LSP 子进程只继承固定启动环境 allowlist，不得取得完整 Server `process.env`。Adapter 自主管理 initialize、shutdown、cancel 和 crash replacement；模型只允许 document sync、diagnostics、hover、definition、references、rename、code action、completion、workspace diagnostics 和 symbol 方法。Pool 关闭已初始化 session 时必须先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。所有 file URI 必须在配置 workspace 内，并检查已存在祖先的真实路径；frame/header/buffer 以及待返回 notification 的累计字节数都有界。server-to-client request 不得被误认成 Lens request 的 response，且 v1 不接受 server 发起的 workspace edit。rename/code action 使用 `workspace_write` Effect，其余允许方法使用 `read_only`；这仍不是 OS Sandbox。
+`lsp_request` 只能选择 restart-only `lspServers.<server_id>`。command、args、project 和 initialization options 由用户配置，不能来自模型参数。LSP 子进程只继承固定启动环境 allowlist，不得取得完整 Server `process.env`。Adapter 自主管理 initialize、shutdown、cancel 和 crash replacement；模型只允许 document sync、diagnostics、hover、definition、references、rename、code action、completion、project diagnostics 和 symbol 方法。Pool 关闭已初始化 session 时必须先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。所有 file URI 必须在配置 project 内，并检查已存在祖先的真实路径；frame/header/buffer 以及待返回 notification 的累计字节数都有界。server-to-client request 不得被误认成 Lens request 的 response，且 v1 不接受 server 发起的 project edit。rename/code action 使用 `project_write` Effect，其余允许方法使用 `read_only`；这仍不是 OS Sandbox。
 
 `capability_search` 是核心 eager Capability，始终进入 Attempt Schema Manifest。它只能搜索当前 Agent 的 Catalog。搜索或加载不得发现、注入或调用 Assignment 之外的 Definition。Deferred Capability 被选中并成功加载后，只能从下一次 eligible `initial|reactive_compaction` ModelAttempt 开始进入 Manifest；`provider_retry|fallback` 必须继续使用原 Attempt 的固定 Manifest。系统不得在正在流式执行的 Attempt 中改变输入。
 
@@ -320,19 +320,19 @@ Policy 预设是 `Capability ID -> policy` 的映射。预设名称只是名称�
 
 配置界面必须把每个 Capability 的五个值显示为一组互斥选项：
 
-| Capability | Read-Only | Workspace-Write | External | Ask | Auto-Approve |
+| Capability | Read-Only | Project-Write | External | Ask | Auto-Approve |
 |---|---|---|---|---|---|
 | `subagent_create` | selected |  |  |  |  |
 
-界面中的一行只能选中一列。配置文件也只保存一个 `policy` 值，不保存五个布尔值。初始预设可以使用 `Read`、`Workspace`、`Auto-Approve` 和 `Full-Access` 等名称。名称不决定内容。用户可以修改这些预设，也可以创建新预设。
+界面中的一行只能选中一列。配置文件也只保存一个 `policy` 值，不保存五个布尔值。初始预设可以使用 `Read`、`Project`、`Auto-Approve` 和 `Full-Access` 等名称。名称不决定内容。用户可以修改这些预设，也可以创建新预设。
 
 每个 Capability 只保存一个 `policy`：
 
 | policy | 行为 |
 |---|---|
 | `read_only` | `read_only` 调用自动通过，其他范围进入 `state=WAITING`、`wait_reason=user_input` |
-| `workspace_write` | `read_only` 和 `workspace_write` 自动通过，更高范围等待用户 |
-| `external` | `read_only`、`workspace_write` 和 `external` 自动通过，`full` 等待用户 |
+| `project_write` | `read_only` 和 `project_write` 自动通过，更高范围等待用户 |
+| `external` | `read_only`、`project_write` 和 `external` 自动通过，`full` 等待用户 |
 | `ask` | 每个 Call 都等待用户 |
 | `auto_approve` | 创建 `state=WAITING`、`wait_reason=policy_review` 的 Call，并由 Policy Runtime 复核；只有明确批准才自动进入 `QUEUED` |
 
@@ -341,7 +341,7 @@ Policy 预设是 `Capability ID -> policy` 的映射。预设名称只是名称�
 内部范围顺序为：
 
 ```text
-read_only < workspace_write < external < full
+read_only < project_write < external < full
 ```
 
 Capability Definition 或 Adapter 可以根据完整参数返回实际范围。无法可靠判断范围时必须使用 `full`。Policy 的选择权和执行风险由用户承担。
@@ -808,9 +808,9 @@ Worker 不得整体继承 Server 的 `process.env`。Supervisor 只复制跨平�
 
 Runtime Snapshot 不枚举全部终态 Run、Step、ModelAttempt、Call、Message、Result、Artifact 或完整 Context 历史。客户端必须通过带 opaque cursor 的历史 Route 分页读取这些对象。分页使用稳定键顺序。读取可变集合时，cursor 必须绑定该集合自己的 revision。该集合任一返回 item 的 wire 表示、成员、排序或过滤结果变化都必须使 cursor 失效。无关业务事务不得使 cursor 失效。revision 变化时，Server 返回 `PAGE_REVISION_CONFLICT`，客户端从第一页重新读取。
 
-aggregate Session 必须提供按 `created_at + message_id` 排序的分页聚合 Message timeline，并允许按 Agent、role 和正文 query 过滤。该 timeline 使用 Session 自己的 collection revision，不得一次加载完整 Session 历史。Artifact 必须提供安全 metadata detail 和分页索引；索引可以按 Workspace、Task、aggregate Session、Agent、producer Call 和 media type 过滤，不返回文件路径。
+aggregate Session 必须提供按 `created_at + message_id` 排序的分页聚合 Message timeline，并允许按 Agent、role 和正文 query 过滤。该 timeline 使用 Session 自己的 collection revision，不得一次加载完整 Session 历史。Artifact 必须提供安全 metadata detail 和分页索引；索引可以按 Project、Task、aggregate Session、Agent、producer Call 和 media type 过滤，不返回文件路径。
 
-全局 Runtime Snapshot 保留内部 AgentSession 运行摘要。Workspace、aggregate Session、Session Agent Tree 和 Session Snapshot 使用独立的正式 Route。它们不通过客户端从 AgentSession 的顺序推导。
+全局 Runtime Snapshot 保留内部 AgentSession 运行摘要。Project、aggregate Session、Session Agent Tree 和 Session Snapshot 使用独立的正式 Route。它们不通过客户端从 AgentSession 的顺序推导。
 
 Batch Route 必须在一个 SQLite 只读事务中读取请求对象和实例 `state_revision`。请求包含 1 至 1,000 个唯一 ID。响应按请求 ID 顺序返回存在的对象，并按相同顺序返回 `missing_ids`。单个对象不存在时，不得使整批请求失败。
 
@@ -818,9 +818,9 @@ Run Timeline 必须在一个 SQLite 只读事务中聚合 Run、Step detail、�
 
 Task 只有在全部 Run、Step、ModelAttempt 和 Call 终态后才能归档。归档后的 Task 不接受新 Message、Run、Call、Context 修改或 Capability 刷新。用户可以恢复尚未清理的 Task。
 
-aggregate Session 只有在其全部 AgentSession 没有非终态 Run、ModelAttempt、Call 或 PendingMessage 后才能归档。归档后的 Session 不接受 Agent 创建、Capability 修改、Run、Step、Attempt、Call、Compaction 或 Context 修改。Session 标题修改也必须拒绝。恢复 Session 前，所属 Task 和 Workspace 必须处于活动状态。
+aggregate Session 只有在其全部 AgentSession 没有非终态 Run、ModelAttempt、Call 或 PendingMessage 后才能归档。归档后的 Session 不接受 Agent 创建、Capability 修改、Run、Step、Attempt、Call、Compaction 或 Context 修改。Session 标题修改也必须拒绝。恢复 Session 前，所属 Task 和 Project 必须处于活动状态。
 
-Workspace 只有在没有活动 Task 和运行对象后才能归档。Workspace 归档不级联修改 Task 或 Session。归档后的 Workspace 不接受名称修改或新 Task。恢复 Workspace 只清除 Workspace 的归档标记。
+Project 只有在没有活动 Task 和运行对象后才能归档。Project 归档不级联修改 Task 或 Session。归档后的 Project 不接受名称修改或新 Task。恢复 Project 只清除 Project 的归档标记。
 
 受控清理只处理已归档 Task。请求必须携带 Task `expected_revision`。Store 必须拒绝存在非终态对象、跨 Task Result/Artifact 引用或未完成 Artifact 写入的清理。数据库删除在一个事务中完成。Artifact 文件在提交后由清理任务删除。失败的文件删除必须可重试。默认保留策略为 `manual`。用户可以显式配置按归档天数清理。
 
@@ -839,9 +839,9 @@ RuntimeEvent 和结构化日志采用暂定设计，详见 Level 3 的 07 分册
 
 RuntimeEvent 不持久化，也不补发。每个客户端可见 SQLite 事务必须按提交顺序发布一个列出全部变更引用的 `entity.changed` publication。客户端必须先建立 SSE 订阅并缓冲事件。Server 在订阅 admission 临界区生成 `subscription_id`，并把 `runtime.notice/subscription.ready` 作为该连接的 sequence 1。该事件包含 `instance_epoch`、`subscription_id`、`state_revision`、`metadata_revision`、已应用配置摘要、已验证 pair 授权摘要和 Runtime 合同摘要。客户端收到该事件后读取 Runtime Snapshot，再按对象 revision 幂等处理缓冲事件。
 
-SSE wire `sequence` 必须按订阅连接独立单调递增。`subscription.ready` 是该连接的 sequence 1。单播控制事件不得消耗其他连接的 sequence。每个事件必须携带 `subscription_id`。SSE 必须定期发送携带当前 `state_revision`、进程级 `metadata_revision` 和三个摘要的心跳。`stream.delta` 必须携带 Workspace、Task、aggregate Session、Agent、Run、Step 和 Attempt 归属。客户端可以按连续 `entity.changed` 读取引用对象并推进本地 `state_revision`。连接内 sequence gap、业务 revision gap、心跳发现未覆盖的业务 revision、`metadata_revision` 前进、摘要变化或 epoch 不一致时，客户端必须丢弃未确认增量并重新执行握手。无效配置候选文件、未验证 pair 记录或其他可见 metadata 变化必须递增 `metadata_revision`，即使三个摘要不变。
+SSE wire `sequence` 必须按订阅连接独立单调递增。`subscription.ready` 是该连接的 sequence 1。单播控制事件不得消耗其他连接的 sequence。每个事件必须携带 `subscription_id`。SSE 必须定期发送携带当前 `state_revision`、进程级 `metadata_revision` 和三个摘要的心跳。`stream.delta` 必须携带 Project、Task、aggregate Session、Agent、Run、Step 和 Attempt 归属。客户端可以按连续 `entity.changed` 读取引用对象并推进本地 `state_revision`。连接内 sequence gap、业务 revision gap、心跳发现未覆盖的业务 revision、`metadata_revision` 前进、摘要变化或 epoch 不一致时，客户端必须丢弃未确认增量并重新执行握手。无效配置候选文件、未验证 pair 记录或其他可见 metadata 变化必须递增 `metadata_revision`，即使三个摘要不变。
 
-Direct Call 当前使用全局 Route。它不属于 Workspace、Task、aggregate Session 或 Agent。Direct Call 的事件可以省略这些 ownership 字段，Server 不得伪造归属。
+Direct Call 当前使用全局 Route。它不属于 Project、Task、aggregate Session 或 Agent。Direct Call 的事件可以省略这些 ownership 字段，Server 不得伪造归属。
 
 结构化日志应记录组件、事件、Task/Agent/Run/Step/ModelAttempt/Call ID、Model Harness Profile、source kind/digest、Processed Context/Strategy/Tool order/Request/preparation digest、Provider-visible fingerprint、状态、耗时、配置摘要、预算、Segment stability、Prefix Barrier/divergence、cache usage、错误码和输出大小。正文默认不得进入日志。日志失败不得回滚业务事务。
 
