@@ -59,14 +59,24 @@ const ProviderRoutingSchema = Type.Object({
   fallback: Type.Array(ModelReferenceSchema, { maxItems: 16, uniqueItems: true })
 }, { additionalProperties: false })
 
-const RoleSchema = Type.Object({
+const RoleProperties = {
   model: ModelReferenceSchema,
   modelReasoningEffort: ReasoningEffortSchema,
   policyPreset: Type.Union([PolicyPresetNameSchema, Type.Null()]),
   capabilities: Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true }),
   contextStrategy: NullableString,
   providerRouting: ProviderRoutingSchema
+} as const
+
+const RoleSchema = Type.Object(RoleProperties, { additionalProperties: false })
+
+const AgentProfileSchema = Type.Object({
+  role: Type.Union([Type.Literal('agent'), Type.Literal('subagent')]),
+  ...RoleProperties
 }, { additionalProperties: false })
+
+export type RuntimeRoleConfig = Static<typeof RoleSchema>
+export type AgentProfileConfig = Static<typeof AgentProfileSchema>
 
 const ContextProjectionSchema = Type.Object({
   toolResultMaxTokens: Type.Optional(PositiveInt),
@@ -241,6 +251,10 @@ export const HarnessConfigSchema = Type.Object(
       },
       { additionalProperties: false }
     ),
+    agentProfiles: Type.Optional(Type.Record(
+      Type.String({ minLength: 1, maxLength: 128, pattern: '^[a-z0-9][a-z0-9._-]{0,127}$' }),
+      AgentProfileSchema
+    )),
     tokenizer: Type.Union([UniversalTokenizerSchema, LegacyTokenizerSchema]),
     policyPresets: Type.Record(
       PolicyPresetNameSchema,

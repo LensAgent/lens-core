@@ -66,6 +66,8 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Runtime Role**：配置中的完整角色模板。`roles.agent`、`roles.subagent`、`roles.compactor` 和 `roles.auto-review` 使用同一 Schema。模板包含 Model Reference、reasoning effort、Policy preset、Capability、Context Strategy 和 Provider Routing。Root Agent 从 `roles.agent` 取得创建默认值。Subagent 从 `roles.subagent` 取得创建默认值。v1 的 Agent、Subagent 和 Compactor 只接受 `contextStrategy=default`。Compactor 和 Auto Review 必须把不适用字段设为 `null` 或空数组。空字段不得授予权限。Auto Review 仍属于 Policy，不创建 Agent、Session、Run、Step 或 ModelAttempt。
 
+**Agent Profile**：`agentProfiles` 中可由用户命名的 `agent|subagent` 创建模板。它复用 Runtime Role 的 Model Reference、reasoning effort、Policy preset、Capability、Context Strategy 和 Provider Routing 合同；创建时可通过 `agent_profile` 选择，修改只影响后续新 Agent，不是持久化 Agent 实体或运行时状态。
+
 **Model Harness Profile**：版本化的 Provider-neutral 模型行为合同。它包含 System Prompt Policy、Context 段顺序、Reasoning Codec、Tool Dialect、Model Effort Policy、Context Policy、Cache Policy 和 Model-visible Semantic Policy。具体字段覆盖 Segment stability、reasoning state、Tool Result 顺序、thinking continuation、Structured Output、effort 和 recovery constraints。Profile 作为完整结构进入 Frozen Provider Request，并以 ID、版本和 digest 进入 ModelAttempt 诊断快照。Profile 不包含 Provider 凭据、Policy、Capability 权限、执行权限或 retry/fallback 规则。Provider Adapter 兼容只说明 wire 映射能力；Profile resolver 按 Model Reference 单独选择模型行为合同。没有显式 `harnessProfile` 时，resolver 使用核心内置、版本化的 `generic` Profile；显式引用不存在或不通过 Schema 时，配置无效。
 
 **Universal TEL**：v1 永久使用的零依赖、Unicode-aware、按 run 分类的本地 token length estimator。它同时返回 `expected` 和 `safe`：前者用于 UI/诊断，后者用于预算、裁剪、chunking 和 Compaction。它是模型无关的近似算法，不是任何 Provider 的 exact tokenizer，不能用于 billing accuracy。

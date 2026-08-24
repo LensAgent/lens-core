@@ -491,6 +491,47 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
       }
     }
   }
+  for (const [profileId, profile] of Object.entries(config.agentProfiles ?? {})) {
+    const basePath = `/agentProfiles/${profileId}`
+    if (profile.policyPreset === null || config.policyPresets[profile.policyPreset] === undefined) {
+      issues.push({
+        path: `${basePath}/policyPreset`,
+        code: 'agent_profile_policy_preset_not_found',
+        message: 'Agent Profiles must reference an existing Policy preset.'
+      })
+    }
+    if (profile.contextStrategy !== 'default') {
+      issues.push({
+        path: `${basePath}/contextStrategy`,
+        code: 'agent_profile_context_strategy',
+        message: 'The v1 Agent Profile Context Strategy must be default.'
+      })
+    }
+    const refs: readonly (readonly [string, string])[] = [
+      ['model', profile.model],
+      ...profile.providerRouting.fallback.map((ref, index) => [`providerRouting/fallback/${index}`, ref] as const)
+    ]
+    if (new Set(profile.providerRouting.fallback).size !== profile.providerRouting.fallback.length) {
+      issues.push({
+        path: `${basePath}/providerRouting/fallback`,
+        code: 'agent_profile_fallback_duplicate',
+        message: 'Agent Profile fallback model references must be unique.'
+      })
+    }
+    for (const [field, ref] of refs) {
+      if (!isModelReference(ref)) {
+        issues.push({ path: `${basePath}/${field}`, code: 'agent_profile_model_ref', message: `Invalid model reference: ${ref}` })
+      } else if (configuredModelForReference(config, ref) === undefined) {
+        issues.push({ path: `${basePath}/${field}`, code: 'agent_profile_model_not_found', message: `Unknown model reference: ${ref}` })
+      } else if (!allowedEffortsForModel(config, ref).includes(profile.modelReasoningEffort)) {
+        issues.push({
+          path: `${basePath}/modelReasoningEffort`,
+          code: 'agent_profile_reasoning_effort',
+          message: `The reasoning effort is not allowed for ${ref}.`
+        })
+      }
+    }
+  }
   if (config.tls.enabled && (config.tls.certFile === null || config.tls.keyFile === null)) {
     issues.push({ path: '/tls', code: 'tls_files', message: 'TLS requires certFile and keyFile.' })
   }
