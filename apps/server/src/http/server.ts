@@ -26,6 +26,7 @@ import type { AgentRuntime } from '../modules/agent/runtime.js'
 import type { CapabilityRegistry } from '../modules/capability/registry.js'
 import type { ConfigRuntime } from '../modules/config/runtime.js'
 import {
+  DEFAULT_CONTEXT_BUDGET,
   modelReferenceForProviderModel,
   type HarnessConfig
 } from '../modules/config/schema.js'
@@ -57,6 +58,7 @@ const Id = Type.String({ minLength: 1, maxLength: 128, maxUtf8Bytes: 128, patter
 const Text = Type.String({ minLength: 1, maxLength: 1048576, maxUtf8Bytes: 1048576 })
 const ModelRef = Type.String({ minLength: 3, maxLength: 512, maxUtf8Bytes: 512, format: 'lens-model-ref' })
 const Identifier = Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:-]+$' })
+const AgentProfileId = Type.String({ minLength: 1, maxLength: 128, pattern: '^[a-z0-9][a-z0-9._-]{0,127}$' })
 const ShortText = Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 })
 const Rfc3339Utc = Type.String({ format: 'rfc3339-utc' })
 const Revision = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })
@@ -131,6 +133,7 @@ const WorkspacePageQuery = Type.Object({
 }, { additionalProperties: false })
 const SessionBody = Type.Object({
   title: ShortText,
+  agent_profile: Type.Optional(AgentProfileId),
   model_reference: Type.Optional(ModelRef),
   model_reasoning_effort: Type.Optional(Identifier),
   policy_preset: Type.Optional(ShortText),
@@ -139,6 +142,7 @@ const SessionBody = Type.Object({
 const SessionAgentBody = Type.Object({
   parent_agent_id: Id,
   name: ShortText,
+  agent_profile: Type.Optional(AgentProfileId),
   model_reference: Type.Optional(ModelRef),
   model_reasoning_effort: Type.Optional(Identifier),
   policy_preset: Type.Optional(ShortText),
@@ -146,6 +150,7 @@ const SessionAgentBody = Type.Object({
 }, { additionalProperties: false })
 const AgentBody = Type.Object({
   name: ShortText,
+  agent_profile: Type.Optional(AgentProfileId),
   model_reference: Type.Optional(ModelRef),
   model_reasoning_effort: Type.Optional(Identifier),
   policy_preset: Type.Optional(ShortText),
@@ -499,14 +504,6 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   )
 
   app.get('/api/v1/config', { schema: { querystring: Empty } }, async (request) => success(dependencies.config.document, request.id))
-  app.post('/api/v1/config/validate', {
-    schema: { body: Type.Object({
-      content: Type.String({ maxLength: 2097152, maxUtf8Bytes: 2097152 })
-    }, { additionalProperties: false }) }
-  }, async (request) => {
-    const result = dependencies.config.validate(request.body.content)
-    return success({ valid: result.valid, normalized_digest: result.normalizedDigest, errors: result.errors }, request.id)
-  })
   app.put('/api/v1/config', {
     schema: { body: Type.Object({
       content: Type.String({ maxLength: 2097152, maxUtf8Bytes: 2097152 }),
@@ -613,7 +610,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     params: IdParams('task_id'), body: SessionBody
   } }, async (request, reply) => {
     const current = dependencies.config.current
-    const role = current.roles.agent
+    const role = resolveCreationRole(current, 'agent', request.body.agent_profile)
     const model = request.body.model_reference ?? role.model
     const modelReasoningEffort = request.body.model_reasoning_effort ?? role.modelReasoningEffort
     const policyPreset = request.body.policy_preset ?? role.policyPreset
@@ -702,7 +699,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       throw lensError('AGENT_PARENT_INVALID', 'The Parent Agent does not belong to the Session.', 422)
     }
     const current = dependencies.config.current
-    const role = current.roles.subagent
+    const role = resolveCreationRole(current, 'subagent', request.body.agent_profile)
     const model = request.body.model_reference ?? role.model
     const modelReasoningEffort = request.body.model_reasoning_effort ?? role.modelReasoningEffort
     const policyPreset = request.body.policy_preset ?? role.policyPreset
@@ -752,7 +749,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   ))
   app.post('/api/v1/tasks/:task_id/agents', { schema: { params: IdParams('task_id'), body: AgentBody } }, async (request, reply) => {
     const current = dependencies.config.current
-    const role = current.roles.agent
+    const role = resolveCreationRole(current, 'agent', request.body.agent_profile)
     const model = request.body.model_reference ?? role.model
     const modelReasoningEffort = request.body.model_reasoning_effort ?? role.modelReasoningEffort
     const policyPreset = request.body.policy_preset ?? role.policyPreset
@@ -1706,6 +1703,22 @@ function assertModelSelection(
   }
 }
 
+function resolveCreationRole(
+  config: Readonly<HarnessConfig>,
+  roleName: 'agent' | 'subagent',
+  profileId: string | undefined
+): Readonly<HarnessConfig['roles']['agent'] | NonNullable<HarnessConfig['agentProfiles']>[string]> {
+  if (profileId === undefined) return config.roles[roleName]
+  const profile = config.agentProfiles?.[profileId]
+  if (profile === undefined) {
+    throw lensError('CONFIG_INVALID', `The Agent Profile "${profileId}" does not exist.`, 422)
+  }
+  if (profile.role !== roleName) {
+    throw lensError('CONFIG_INVALID', `The Agent Profile "${profileId}" is for ${profile.role} Agents.`, 422)
+  }
+  return profile
+}
+
 function registerErrorHandler(app: FastifyInstance): void {
   app.setErrorHandler((error, request, reply) => {
     if (isLensError(error)) {
@@ -2081,6 +2094,7 @@ function arrayLength(value: unknown): number {
 
 function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<string, unknown>> {
   const config = dependencies.config.current
+  const contextBudget = { ...DEFAULT_CONTEXT_BUDGET, ...(config.contextBudget ?? {}) }
   const models = Object.entries(config.providers).flatMap(([providerId, provider]) =>
     Object.entries(provider.models).map(([modelId, model]) => {
       const modelReference = modelReferenceForProviderModel(providerId, modelId)
@@ -2092,8 +2106,12 @@ function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<s
         harness_profile_id: model.harnessProfile ?? profile.id,
         harness_profile_version: profile.version,
         context_window_tokens: model.contextWindowTokens ?? null,
+        automatic_compaction_threshold_tokens: model.contextWindowTokens === undefined
+          ? null
+          : Math.max(1, model.contextWindowTokens - contextBudget.outputReserveTokens - contextBudget.safetyMarginTokens),
         usage_reliable: model.usageReliable ?? null,
-        cache_supported: model.cacheSupported ?? null
+        cache_supported: model.cacheSupported ?? null,
+        programmatic_tool_calling_supported: model.programmaticToolCallingSupported ?? null
       }
     })
   )
@@ -2140,6 +2158,17 @@ function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<s
     config_digest: dependencies.config.activeDigest,
     catalog_revision: dependencies.registry.digest,
     models,
+    agent_profiles: Object.entries(config.agentProfiles ?? {}).map(([id, profile]) => ({
+      id,
+      role: profile.role,
+      model_reference: profile.model,
+      model_reasoning_effort: profile.modelReasoningEffort,
+      policy_preset: profile.policyPreset,
+      capabilities: [...profile.capabilities],
+      context_strategy: profile.contextStrategy,
+      retry_max_attempts: profile.providerRouting.retryMaxAttempts,
+      fallback_model_references: [...profile.providerRouting.fallback]
+    })),
     model_profiles: [...profiles.values()],
     roles,
     policy_presets: Object.entries(config.policyPresets).map(([name, preset]) => ({
