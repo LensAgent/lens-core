@@ -27,7 +27,7 @@ Lens 是在单台设备上为一个用户运行的可编辑 Agent 执行系统�
 - loopback 和 LAN 都可以使用 HTTP 或 HTTPS。是否启用 TLS 由用户配置。
 - v1 声明支持 Windows、Linux 和 macOS。当前验收架构是 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
 - Node.js 是优先运行时。Bun 必须运行同一份业务代码。
-- Task、Agent、Context 编辑、Compaction、Capability、并行 Call 和恢复属于核心架构。
+- Task、Agent、PendingMessage、Context 编辑、Compaction、Capability、并行 Call 和恢复属于核心架构。
 - 多用户隔离、多机调度、分布式事务和执行中 Call 的自动重试不属于当前架构。
 - Task 逻辑归档属于核心架构。受控清理只允许删除已归档且没有运行对象或跨 Task 引用的 Task 历史。
 - Lens 由一个 Kernel 和一组外围 Adapter 组成。Kernel 持有状态、事务、调度、Policy、Recovery 和一致性。Adapter 只连接模型、Capability、执行环境、协议、持久化和观测系统。
@@ -363,6 +363,10 @@ Direct Call、用户 Message 和 HTTP Subagent 三个入口必须使用持久化
 Harness 不定义 Direct Call 与 Agent Call 的公平调度。用户在 Agent 非静态期间发起 Direct Call 时，接受两类 Call 竞争实例和 Adapter 并发槽。
 
 ## 7. Task、Agent 和 Subagent
+
+Task 标题可以在 Task 活动时通过 revision CAS 修改。Agent 名称、Model Reference、reasoning effort 和 Policy preset 只能在 Agent 没有非终态 Run 时通过 revision CAS 修改；修改只影响后续新 Step 和 ModelAttempt，不改写已有 Run、Step、ModelAttempt 或历史 Context。最终模型、effort 和 Policy 必须在同一事务前完成当前配置校验。
+
+PendingMessage 使用 AgentSession 级 `pending_revision` 和对象级 revision。用户可以在 Message 尚未被 `BeginStep` 消费时编辑用户 Message 正文、撤回 PendingMessage，或原子替换同一 AgentSession 的完整 PendingMessage 顺序。编辑、撤回、重排和 `BeginStep` 消费必须复用 Store 串行写入边界；CAS 失败或对象已经消费时返回冲突，不得修改已经进入 Full Context 的 Message。重排不得跨 AgentSession，也不得遗漏或添加当前 PendingMessage 集合中的对象。
 
 ### 7.1 `subagent_create`
 
@@ -799,6 +803,8 @@ Worker 不得整体继承 Server 的 `process.env`。Supervisor 只复制跨平�
 
 Runtime Snapshot 不枚举全部终态 Run、Step、ModelAttempt、Call、Message、Result、Artifact 或完整 Context 历史。客户端必须通过带 opaque cursor 的历史 Route 分页读取这些对象。分页使用稳定键顺序。读取可变集合时，cursor 必须绑定该集合自己的 revision。该集合任一返回 item 的 wire 表示、成员、排序或过滤结果变化都必须使 cursor 失效。无关业务事务不得使 cursor 失效。revision 变化时，Server 返回 `PAGE_REVISION_CONFLICT`，客户端从第一页重新读取。
 
+aggregate Session 必须提供按 `created_at + message_id` 排序的分页聚合 Message timeline，并允许按 Agent、role 和正文 query 过滤。该 timeline 使用 Session 自己的 collection revision，不得一次加载完整 Session 历史。Artifact 必须提供安全 metadata detail 和分页索引；索引可以按 Workspace、Task、aggregate Session、Agent、producer Call 和 media type 过滤，不返回文件路径。
+
 全局 Runtime Snapshot 保留内部 AgentSession 运行摘要。Workspace、aggregate Session、Session Agent Tree 和 Session Snapshot 使用独立的正式 Route。它们不通过客户端从 AgentSession 的顺序推导。
 
 Batch Route 必须在一个 SQLite 只读事务中读取请求对象和实例 `state_revision`。请求包含 1 至 1,000 个唯一 ID。响应按请求 ID 顺序返回存在的对象，并按相同顺序返回 `missing_ids`。单个对象不存在时，不得使整批请求失败。
@@ -834,12 +840,7 @@ Direct Call 当前使用全局 Route。它不属于 Workspace、Task、aggregate
 
 结构化日志应记录组件、事件、Task/Agent/Run/Step/ModelAttempt/Call ID、Model Harness Profile、source kind/digest、Processed Context/Strategy/Tool order/Request/preparation digest、Provider-visible fingerprint、状态、耗时、配置摘要、预算、Segment stability、Prefix Barrier/divergence、cache usage、错误码和输出大小。正文默认不得进入日志。日志失败不得回滚业务事务。
 
-以下事项仍待定：
-
-- RuntimeEvent 是否继续拆分。
-- 日志接收器、轮转和保留期。
-- 指标与 Trace 的首发范围。
-- 是否允许显式诊断模式记录正文。
+默认可观测性采用单机本地基线：结构化日志可以写入有界轮转 JSONL 文件；Prometheus 文本 Route 暴露低基数 HTTP、Store、模型、Call、日志和进程指标；Trace 默认只保留有界进程内 HTTP span，并通过安全诊断 Route 分页读取。三者都不得成为业务事实、阻塞 Store transaction 或泄露正文、Secret、Pair 内容和本地路径。外部 Collector、OTLP exporter、诊断正文和 RuntimeEvent 新 kind 仍属于后续候选。
 
 ### 10.5 Cancel、关闭与 Recovery
 
@@ -877,7 +878,8 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | I10 | 每个 Call 只保存一个规范化 Result。普通 Call 失败不自动终结 Run；模型流关闭后，全部 Call 必须先 `state=TERMINAL`，再按 `call_ordinal` 整批 Yield 并设置 `yielded_at`。Attempt 或所属 Step 非正常终结时，已创建 Call 必须形成可见副作用账本。每个 AgentSession 最多一个非终态 Run |
 | I11 | RuntimeEvent、日志、Agent IR、Evidence、Work Context、Projection Decision、Processed Context、Prepared Model Attempt、Cache Plan、Provider-visible fingerprint、Provider Cache 和可选 SQLite Event Log 不代表业务事实。SQLite 已提交 Full Context 等 Canonical State 是唯一业务事实源，系统不得使用 Event Sourcing。业务提交递增 `state_revision`，可见运行 metadata 变化递增 `metadata_revision`。禁用 Strategy、Cache Planner、缓存或兼容 Event Log 不得改变 Full Context、Policy、Call、Result、Recovery 或输出顺序 |
 | I12 | 执行中对象在启动时转为 `INTERRUPTED`，不得自动重试。迟到 Attempt 事件不得改变终态 |
-| I13 | 完整前端 HTTP 面必须复用 Canonical State、Runtime 和 Store 边界。Batch 与 Timeline 使用单一只读事务。HTTP Subagent mutation 使用持久化 replay。Projection Decision 只推进独立集合 revision。只读诊断不得泄露 Prompt、Secret、Pair 内容、日志正文或本地路径 |
+| I13 | 完整前端 HTTP 面必须复用 Canonical State、Runtime 和 Store 边界。Batch、Run Timeline、Session Timeline 和 Artifact 索引使用单一只读事务。HTTP Subagent mutation 使用持久化 replay。Task、Agent 和 PendingMessage mutation 使用 revision CAS。Projection Decision 只推进独立集合 revision。只读诊断不得泄露 Prompt、Secret、Pair 内容、日志正文或本地路径 |
+| I14 | OpenAPI 描述必须从实际注册 Route 和请求 Schema 派生。日志文件、指标和 Trace 是有界派生观测，不得驱动业务状态、阻塞 Store transaction 或使用高基数和敏感正文标签 |
 
 ## 12. 验收条件
 
@@ -895,7 +897,8 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | A10 Recovery | 覆盖 ModelAttempt、Worker 和 Server 中断、迟到事件、失败副作用账本、`outcome_unknown`、无自动重试和新对象重试 |
 | A11 Events | 覆盖 `state_revision`、`metadata_revision`、每订阅 sequence、双订阅单播隔离、先订阅后 Snapshot、缓冲事件、`subscription.ready`、心跳发现遗漏、epoch 变化、RuntimeEvent 可丢失、集合级历史分页和暂定事件合同 |
 | A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Universal TEL 配置、MCP `mcpServers` 的 restart-only 配置与脱敏、重启字段和 UI/Agent 并发修改提示 |
-| A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-23 和 CALL-07、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、HTTP Subagent replay、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail，以及 Runtime 诊断窗口敏感字段边界 |
+| A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-35 和 CALL-07、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、Session Timeline、Artifact 索引、HTTP Subagent replay、Task/Agent/PendingMessage CAS、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail、派生 OpenAPI，以及 Runtime 诊断窗口敏感字段边界 |
+| A14 Observability | 覆盖轮转 JSONL 的容量与保留、sink 失败隔离、低基数 Prometheus 文本、进程内 Trace 容量和分页，以及正文、Secret、Pair 内容、本地路径和高基数标签禁止项 |
 
 ## 13. Provider-hosted Programmatic Tool Calling
 

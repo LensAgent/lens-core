@@ -194,9 +194,11 @@ test/
 | I10 Result、整批 Yield、Side-Effect Ledger 与单 Run | 03、04、05、06、08 |
 | I11 Canonical State、Agent IR/Evidence、Processed Context、事件与 Cache | 01、02、03、04、06、07、08 |
 | I12 Attempt fencing 与 Recovery | 03、04、06、07、08 |
+| I13 完整前端 HTTP、CAS、分页与诊断安全边界 | 02、02A、03、06、07、08 |
+| I14 派生 OpenAPI 与有界本地可观测性 | 01、02、02A、07、08 |
 
 ## 8. 扩展准入
 
-扩展 RuntimeEvent、日志接收器、日志保留、指标、Trace 和诊断正文仍是待定项。RuntimeEvent 基础字段和 Snapshot/SSE 握手已经固定。07 分册定义当前实现基线。
+扩展 RuntimeEvent、外部日志接收器、外部指标协议、Trace Exporter、采样、OTLP 和诊断正文仍是待定项。RuntimeEvent 基础字段、Snapshot/SSE 握手、轮转 JSONL、Prometheus 0.0.4 Route 和有界进程内 HTTP Trace 已经固定。07 分册定义当前实现基线。
 
-Agent IR、Context Object、User Intent Ledger、Evidence、Progress Guard、Checkpoint、Verification Contract、Completion Gate、Capability Virtualization、Worktree/Write Lease、AgentOps、ACP/A2A/AG-UI Adapter 和 Remote Execution 都使用统一架构，不按发布版本分组。08 分册定义它们的 Conformance Test 和 Differential Benchmark 门槛。扩展不得破坏 I1-I12，也不得建立隐藏 Memory、集中控制平面、新 Agent 实体或第二套状态机。
+Agent IR、Context Object、User Intent Ledger、Evidence、Progress Guard、Checkpoint、Verification Contract、Completion Gate、Capability Virtualization、Worktree/Write Lease、AgentOps、ACP/A2A/AG-UI Adapter 和 Remote Execution 都使用统一架构，不按发布版本分组。08 分册定义它们的 Conformance Test 和 Differential Benchmark 门槛。扩展不得破坏 I1-I14，也不得建立隐藏 Memory、集中控制平面、新 Agent 实体或第二套状态机。

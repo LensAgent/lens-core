@@ -2,7 +2,7 @@
 
 # 07 错误、事件和监控
 
-状态：RuntimeEvent 基础字段、Snapshot/SSE 握手、漏失检测和进程内结构化日志管线是稳定合同。扩展事件、默认日志接收器、指标和 Trace 设计暂定。
+状态：RuntimeEvent 基础字段、Snapshot/SSE 握手、漏失检测、轮转 JSONL 结构化日志、Prometheus 文本指标和有界进程内 HTTP Trace 是稳定合同。扩展事件、外部 Collector 和诊断正文设计暂定。
 
 本册定义当前错误合同、Snapshot、RuntimeEvent、结构化日志目标和健康检查。SQLite 已提交 Canonical State 仍是唯一业务事实源。Lens 不使用 Event Sourcing；事件与日志不能重建或推进业务状态。
 
@@ -72,6 +72,7 @@ export interface LensError {
 | `MODEL_ATTEMPT_NOT_FOUND` | 404 | ModelAttempt 不存在 |
 | `MESSAGE_NOT_FOUND` | 404 | Message 不存在 |
 | `PENDING_MESSAGE_NOT_FOUND` | 404 | PendingMessage 不存在或已经被消费 |
+| `PENDING_MESSAGE_SET_CONFLICT` | 409 | PendingMessage 重排没有提交当前完整集合 |
 | `CONTEXT_ITEM_NOT_FOUND` | 404 | ContextItem 不存在 |
 | `AGENT_PARENT_INVALID` | 422 | Parent 不存在、跨 Task 或形成环 |
 | `AGENT_BUSY` | 409 | Agent 有非终态 Run，不能刷新 Capability |
@@ -256,7 +257,7 @@ Projection Decision cache 的写入和重置不是业务提交。它们只推进
 
 `entity_id` 是实体自己的主 ID。Capability Assignment 和 Loaded Capability 使用 `capability_id`，并把 `agent_id` 放入 `owner_id`。Session 使用 `session_id`，并把 `agent_id` 放入 `owner_id`。PendingMessage 使用 `pending_message_id`，并把 `session_id` 放入 `owner_id`。Partition 使用 `partition_id`，并把 `step_id` 放入 `owner_id`。ContextItem 和 ContextOverride 使用自己的 ID，并把 `agent_id` 放入 `owner_id`。其他实体的 `owner_id` 可以为空。
 
-`read_route` 是已替换 path 参数的相对核心 Route。aggregate Session 指向 `/api/v1/sessions/:session_id`。内部 AgentSession 事件继续指向 Agent 运行 Route。PendingMessage 指向 `/api/v1/pending-messages/:pending_message_id` 对象 Route，且 `revision=null`；对象已经被消费时返回 `404 PENDING_MESSAGE_NOT_FOUND`。Partition 指向 Step partition page，且 `revision=null`。Capability 指向 Agent capability page。ContextItem 指向 Agent Context page。ContextOverride 指向其对象 Route。删除事件的 Route 可以返回 `404`，客户端仍须使本地项失效。
+`read_route` 是已替换 path 参数的相对核心 Route。aggregate Session 指向 `/api/v1/sessions/:session_id`。内部 AgentSession 事件继续指向 Agent 运行 Route。PendingMessage 指向 `/api/v1/pending-messages/:pending_message_id` 对象 Route，并携带对象 revision；对象已经被消费时返回 `404 PENDING_MESSAGE_NOT_FOUND`。Partition 指向 Step partition page，且 `revision=null`。Capability 指向 Agent capability page。ContextItem 指向 Agent Context page。ContextOverride 指向其对象 Route。删除事件的 Route 可以返回 `404`，客户端仍须使本地项失效。
 
 Store 从 Canonical State 推导 `workspace_id`、`task_id`、aggregate `session_id` 和 `agent_id`。这些字段只表示失效范围，不替代对象读取。Direct Call 没有 Agent、Task 或 Workspace 归属。Direct Call 的事件可以省略 ownership 字段，Server 不得伪造归属。
 
@@ -476,19 +477,15 @@ HTTP 必须在响应完成后记录成功或失败。成功的 `POST|PUT|PATCH|D
 
 AgentOps attributes 只能包含 digest、计数、状态、版本和兼容诊断。Recorder 对 secret/token、Prompt、program、arguments、result、content、message、request/response、路径、cwd、环境等字段做 `[REDACTED]` 处理；调用方不得把这些正文作为诊断输入。`GET /api/v1/runtime/logs` 同样只返回 `LogFields` 白名单字段，缺省 100 条、最大 200 条。
 
-以下内容尚未固定：
+默认文件 sink 写入 `<workspace>/data/logs/lens.jsonl`。配置固定 `enabled`、相对路径、单文件 byte 上限、总文件数和保留天数。达到 byte 上限时，sink 在自己的串行异步队列中把现有文件轮转为 `.1`，依次向更大序号移动，并删除超过文件数或保留天数的旧文件。每条记录使用单行 UTF-8 JSON 和 LF。启动、轮转或写入失败只增加 sink drop 诊断；不得改变业务结果。
 
-- stdout 或文件是否为默认接收器。
-- 文件轮转方式。
-- 保留期和磁盘配额。
-- 慢接收器的背压和丢弃策略。当前异步 sink 没有持久队列。
-- 外部日志接收器合同。
+文件 sink 的路径和容量配置是 restart-only。日志文件不通过 HTTP 下载，Route 只读取 `StructuredLogRecorder` 的有界内存窗口。外部日志接收器合同仍不属于 v1。
 
 无论采用哪种接收器，日志 I/O 都不得阻塞 Store transaction 或 Result 终结。
 
 ## 8. 指标与 Trace
 
-指标和 Trace 不属于当前稳定合同。首发实现可以记录以下类别：
+Prometheus Route 使用 0.0.4 文本格式。首发实现记录以下类别：
 
 - HTTP 延迟和错误。
 - Store 队列深度和事务耗时。
@@ -515,11 +512,13 @@ AgentOps attributes 只能包含 digest、计数、状态、版本和兼容诊�
 
 指标标签不得使用正文、路径、URL、Agent ID 或 Call ID 等高基数字段。
 
-Trace 默认关闭。启用时，它只记录模块、状态、耗时和错误码。
+指标名称和 label 集合必须固定。HTTP 指标只使用 method、注册 route pattern 和 status class；不得使用 URL 原文、ID、路径、正文、client ID 或 correlation ID。进程 gauge 可以在 scrape 时读取 uptime、活动 ModelAttempt、活动 Call、日志 sink drop 和 Trace drop。指标没有 replay 或 Canonical State 语义。
+
+Trace 使用有界进程内 recorder。它只记录 HTTP span 的 sequence、trace/span ID、注册 route pattern、method、status、开始/结束时间、耗时和稳定错误码。Trace Route 使用 `after_sequence` 窗口读取，不提供 replay。Trace 不记录 URL 原文、query、headers、body、client ID、correlation ID 或本地路径。v1 不提供 Trace Exporter、采样或 OTLP。
 
 ## 9. Health
 
-CORE-19 `/api/v1/runtime/diagnostics`、CORE-20 `/api/v1/runtime/operations` 和 CORE-21 `/api/v1/runtime/storage` 是只读安全摘要。diagnostics 可以返回 readiness、revision、digest、pending restart 和 Access contract。operations 可以返回活动或未确认对象 ID 与组件状态。storage 可以返回实体计数和十进制 byte 数。CORE-22 `/api/v1/runtime/logs` 和 CORE-23 `/api/v1/runtime/agent-ops` 是有界进程内诊断窗口。五条 Route 都不得返回日志正文、Prompt、Provider 请求、Secret、Pair 文件内容、数据库路径、Artifact 根路径或维护写操作；logs/AgentOps 也不得返回完整参数、结果、program 或环境。
+CORE-19 `/api/v1/runtime/diagnostics`、CORE-20 `/api/v1/runtime/operations` 和 CORE-21 `/api/v1/runtime/storage` 是只读安全摘要。diagnostics 可以返回 readiness、revision、digest、pending restart 和 Access contract。operations 可以返回活动或未确认对象 ID 与组件状态。storage 可以返回实体计数和十进制 byte 数。CORE-22 `/api/v1/runtime/logs`、CORE-23 `/api/v1/runtime/agent-ops` 和 CORE-35 `/api/v1/runtime/traces` 是有界进程内诊断窗口。CORE-33 `/api/v1/openapi.json` 返回派生 API 描述，CORE-34 `/api/v1/runtime/metrics` 返回 Prometheus 0.0.4 文本。以上 Route 都要求普通 API Access，且不得返回日志正文、Prompt、Provider 请求、Secret、Pair 文件内容、数据库路径、Artifact 根路径或维护写操作；logs/AgentOps 也不得返回完整参数、结果、program 或环境。
 
 | Route | 条件 |
 |---|---|
@@ -532,11 +531,9 @@ Provider、MCP、LSP 或单个 Capability 故障不自动使整个 Server 未就
 
 - RuntimeEvent 是否增加更多专用 kind。新增 kind 不得改变现有四个 kind 的语义。
 - `stream.delta` 是否发送 Tool 参数正文。
-- 日志默认接收器。
-- 日志轮转、保留和磁盘配额。
 - 诊断正文开关。
-- 指标名称、Bucket 和导出协议。
-- Trace Exporter 和采样策略。
+- Histogram bucket 的扩展集合。
+- 外部指标协议、Trace Exporter 和采样策略。
 
 Snapshot/SSE 握手、`state_revision`、四个现有 kind、`subscription.ready`、`heartbeat` 和 `snapshot_required` 不属于待定项。
 

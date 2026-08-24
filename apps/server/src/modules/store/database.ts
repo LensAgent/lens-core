@@ -78,6 +78,7 @@ export function openDatabase(
     database.pragma('synchronous = NORMAL')
     database.pragma('busy_timeout = 5000')
     database.pragma('temp_store = MEMORY')
+    database.function('lens_unicode_lower', { deterministic: true }, (value: string) => value.toLowerCase())
     const foreignKeys = database.pragma('foreign_keys', { simple: true })
     if (String(journalMode).toLowerCase() !== 'wal' || Number(foreignKeys) !== 1) {
       throw new Error('Required SQLite PRAGMA could not be enabled.')
@@ -139,6 +140,12 @@ function migrate(database: SqliteDatabase, migrationPath: string): void {
     'core',
     9,
     readFileSync(resolve(dirname(migrationPath), '009-workspace-session-hierarchy.sql'), 'utf8')
+  )
+  applySqlMigrationAtomically(
+    database,
+    'core',
+    10,
+    readFileSync(resolve(dirname(migrationPath), '010-control-surface.sql'), 'utf8')
   )
 }
 

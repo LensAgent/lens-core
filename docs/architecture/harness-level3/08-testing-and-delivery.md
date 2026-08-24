@@ -534,7 +534,7 @@ Runtime Snapshot 测试必须覆盖未归档 Task、Agent、AgentSession、Pendi
 
 HTTP Contract test 必须为 02A 的每个核心 Route 验证 TypeBox Params、Query、Headers、Body、success、error、保留字段、状态码和 Content-Type。测试必须覆盖默认值、未知或重复 query、严格 integer/boolean 转换、共享 ID/digest/RFC 3339/UTF-8 文本/Model Reference Schema、Provider ID 小写与首字符规则、数组唯一性和上限、超过 1000 个 Group 的完整 Context 重排、Projection stage 枚举、缺失或重复 Idempotency-Key 和稳定 wire digest。空的响应正文和空配置候选必须可编码，普通 Message/Context 请求空正文必须拒绝。外部配置文件超过 2 MiB 时，Config GET 必须返回完整文件摘要、`content=null`、`content_omitted=true` 和规范 uint64 十进制 byte 大小，不返回超限正文。外部 `provider_call_id` 可以包含 Opaque ID 禁止但 Provider Schema 允许的 Unicode 或空格，ASCII control 和超过 byte 上限的值必须在 Provider ingress 和 Store 两层拒绝，并按 `MODEL_TOOL_BLOCK_INVALID` 终结流。Message 和 Direct Call 缺少 Header 必须分别在通用 Schema 错误前返回 `428 MESSAGE_REQUEST_KEY_REQUIRED` 和 `428 DIRECT_REQUEST_KEY_REQUIRED`。Artifact 下载必须单独覆盖 `200`、单 Range `206`、`ETag`、`Content-Range` 和 `416`。
 
-CORE-01 至 CORE-23 和 CALL-07 的 Contract test 还必须覆盖：detail 关联引用和敏感字段排除；四条 Batch Route 的 1 至 1,000 个唯一 ID、请求顺序、`missing_ids` 和同一 `state_revision`；CORE-09 的 Step/Call 独立 cursor 及 `(step_ordinal, call_ordinal, call_id)` 跨 Step 顺序；CORE-10 至 CORE-12 的持久化 replay、摘要冲突、目标校验和广播拓扑；TurnGroup 的真实多页和 Context revision 冲突；Projection Decision 的真实多页和独立 collection revision 冲突；Projection 写入和 reset 不改变 Context revision 或 `state_revision`；Step Output 的 `none|partial_attempt|assistant_message`；Capability assignment；Goal 截断与 source digest；Config options、Runtime diagnostics/storage 和 CORE-22/23 诊断窗口的敏感字段边界、`limit` 上限与 `after_sequence` 读取；CALL-07 的 user question、policy approval 与 MCP form/url answer 校验。CORE-10 至 CORE-12 缺少、重复或非法 `Idempotency-Key` 必须返回 `400 IDEMPOTENCY_KEY_INVALID`。
+CORE-01 至 CORE-35 和 CALL-07 的 Contract test 还必须覆盖：detail 关联引用和敏感字段排除；四条 Batch Route 的 1 至 1,000 个唯一 ID、请求顺序、`missing_ids` 和同一 `state_revision`；CORE-09 的 Step/Call 独立 cursor 及 `(step_ordinal, call_ordinal, call_id)` 跨 Step 顺序；CORE-10 至 CORE-12 的持久化 replay、摘要冲突、目标校验和广播拓扑；TurnGroup 的真实多页和 Context revision 冲突；Projection Decision 的真实多页和独立 collection revision 冲突；Projection 写入和 reset 不改变 Context revision 或 `state_revision`；Step Output 的 `none|partial_attempt|assistant_message`；Capability assignment；Goal 截断与 source digest；Config options 和 Runtime diagnostics/storage；Task/Agent/PendingMessage CAS、Agent busy、完整 Pending 集合冲突；Session Timeline 过滤、分页与 revision；Artifact metadata 的路径排除、Direct Call 空归属和索引过滤；CORE-22、CORE-23 和 CORE-35 诊断窗口的敏感字段边界、`limit` 上限与 `after_sequence` 读取；实际 Route/Schema 派生的 OpenAPI 与 Access 安全描述；Prometheus 0.0.4 格式与低基数 label；CALL-07 的 user question、policy approval 与 MCP form/url answer 校验。CORE-10 至 CORE-12 缺少、重复或非法 `Idempotency-Key` 必须返回 `400 IDEMPOTENCY_KEY_INVALID`。
 
 Revision wire 测试必须覆盖 `0`、JavaScript safe integer 边界以上的合法值、SQLite int64 最大值、前导零、负数、20 位溢出和非数字。`state_revision` 和 `metadata_revision` 必须使用精确整数比较；测试必须包含字符串字典序与数值顺序相反的值。`collection_revision` 必须分别覆盖规范十进制、`<task revision>:<archived_at>` 和 digest，并且只能执行完整字符串相等比较。
 
@@ -553,7 +553,7 @@ SSE Integration test 必须覆盖：
 - 握手期间正常提交时，Snapshot revision 可以大于 ready 水位。Snapshot 覆盖的业务和 metadata 事件被幂等丢弃，不得形成重握手活锁。
 - Snapshot revision 小于 ready、相同 metadata revision 对应不同摘要、sequence gap 或业务 revision gap 触发重新握手。连续 `entity.changed` 只读取引用对象，不触发完整握手。
 - `entity.changed` 对每个提交只发一个完整 change 集合。
-- PendingMessage 创建和消费必须分别产生 `revision=null` 的可读取或可失效 `pending_message` 引用。创建事件的对象 Route 返回完整 `PendingMessageSummary`；消费竞态和删除事件返回 `404 PENDING_MESSAGE_NOT_FOUND`，客户端据此移除本地项。
+- PendingMessage 创建事件必须携带对象 revision `0`；编辑和重排事件携带提交后的 revision；消费和撤回事件携带删除前的最后 revision。创建或修改事件的对象 Route 返回完整 `PendingMessageSummary`；消费竞态和删除事件返回 `404 PENDING_MESSAGE_NOT_FOUND`，客户端据此移除本地项。
 - state revision gap、`metadata_revision` 前进、heartbeat、三个 digest 变化和 `instance_epoch` 变化触发重新握手。
 - 缓冲区满时发送 `snapshot_required` 或直接断开。
 - B 建立订阅并收到自己的 `subscription.ready` 时，A 的下一业务事件或 heartbeat sequence 仍连续。A 或 B 的单独 `snapshot_required` 不能在另一订阅中产生 sequence gap。
@@ -688,7 +688,7 @@ Capability Virtualization 和 stable Proxy 必须复用 Assignment、Loaded、At
 3. 非确定性模型使用多次独立 Sampling Round。报告必须保留原始样本、失败样本和不确定性，不能只展示最佳结果。
 4. 至少比较 Task Success Rate、Tool block/Call 正确性、Policy 越界、普通 Call 失败隔离、`outcome_unknown`、Duplicate Side Effect Rate、Recovery Success Rate、input/output token、Cache Eligible/Hit Tokens、Cache Coverage、Processed Context/Planner/Provider latency、成本和存储增长。
 5. Cache Planner、Context Strategy 或 Provider 差异必须通过固定 Frozen Sampling Round 隔离。候选不得借不同 Profile、Prompt、Schema 或 sampling 参数获得不可归因的结果。
-6. 候选不得破坏 I1-I12。出现不变量回退时，报告必须单独列出，不能用平均质量或性能收益抵消。
+6. 候选不得破坏 I1-I14。出现不变量回退时，报告必须单独列出，不能用平均质量或性能收益抵消。
 7. 新 Adapter 必须通过 Contract、Error/Cancellation、Conformance、Golden IR/Request、Recovery 和 Runtime Compatibility Test。新 Strategy 必须通过来源保真、确定性、mutation、有效基线降级和 Differential Benchmark。
 8. 维护者必须根据 benchmark 结果作出显式 Level 2 决策，并同步受影响 Level 3 与测试，扩展才可以成为默认实现。
 
@@ -726,12 +726,12 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 - MCP Client Port、Streamable HTTP、tools/list 分页/缓存提示、tools/call Header 镜像、JSON Schema、MRTR elicitation、`adapter_state_json` 和 Server 级失败隔离测试通过。
 - shutdown 和 Recovery 故障注入通过。
 - `pnpm run secret-scan` 通过；扫描覆盖工作树、暂存区和最近提交，并确认运行态数据库、日志、Artifact、构建物和测试输出路径不会被提交。
-- 07 分册定义的结构化日志管线和关键 ModelAttempt/Call 记录合同通过；接收器、轮转和保留策略可以继续待定。
+- 07 分册定义的结构化日志管线、轮转 JSONL 容量与保留、sink 失败隔离、Prometheus 低基数指标、有界 HTTP Trace 和关键 ModelAttempt/Call 记录合同通过。
 - Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64` 的 Node.js 测试通过。
 - 声明支持 Bun 时，已声明平台和架构上的 Bun 测试通过。
 - 文档链接、术语、DDL 和状态值一致。
 
-扩展 RuntimeEvent、默认日志接收器、轮转、保留、指标和 Trace 的待定项不阻止实现原型。Fastify 的 `logger: false` 不得关闭 07 分册定义的独立 `StructuredLogRecorder`。发布说明必须列出尚未固定的接收器合同。Snapshot/SSE 握手和进程内结构化日志管线不属于待定项。未通过 Differential Benchmark、Conformance Test 和显式 Level 2 决策的扩展不得作为默认或已支持机制发布。
+扩展 RuntimeEvent、外部日志接收器、外部指标协议、Trace Exporter、采样和 OTLP 的待定项不阻止实现原型。Fastify 的 `logger: false` 不得关闭 07 分册定义的独立 `StructuredLogRecorder`。发布说明必须列出尚未固定的外部接收器合同。Snapshot/SSE 握手、进程内结构化日志管线、轮转 JSONL、Prometheus 0.0.4 Route 和有界进程内 HTTP Trace 不属于待定项。未通过 Differential Benchmark、Conformance Test 和显式 Level 2 决策的扩展不得作为默认或已支持机制发布。
 
 ## 17. Provider-hosted PTC delivery boundary
 

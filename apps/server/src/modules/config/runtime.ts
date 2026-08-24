@@ -1,7 +1,7 @@
 import { createReadStream, watch, type FSWatcher } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { readFile, rename, stat, writeFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { dirname, isAbsolute, normalize, resolve } from 'node:path'
 import { applyEdits, modify, parse, printParseErrorCode, type ParseError } from 'jsonc-parser'
 import { Value } from '@sinclair/typebox/value'
 import { isModelReference, lensError } from '../../../../../packages/contracts/src/index.js'
@@ -35,7 +35,7 @@ export type ConfigSemanticValidator = (config: Readonly<HarnessConfig>) => reado
 
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024
 const RESTART_FIELDS = [
-  'listen', 'tls', 'database', 'artifacts', 'persistence', 'mcpServers', 'lspServers'
+  'listen', 'tls', 'database', 'artifacts', 'persistence', 'observability', 'mcpServers', 'lspServers'
 ] as const
 const REDACTED_SECRET = '<redacted>'
 const CONFIG_FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' } as const
@@ -497,6 +497,14 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
   if (config.historyRetention.purgeMode === 'after_days' && config.historyRetention.purgeArchivedAfterDays === null) {
     issues.push({ path: '/historyRetention', code: 'purge_days', message: 'after_days requires a positive day count.' })
   }
+  const logPath = config.observability?.logs?.path
+  if (logPath !== undefined && !isWorkspaceRelativeFile(logPath)) {
+    issues.push({
+      path: '/observability/logs/path',
+      code: 'observability_log_path',
+      message: 'The observability log path must be a workspace-relative file without parent traversal.'
+    })
+  }
   for (const presetName of Object.keys(config.policyPresets)) {
     if (Buffer.byteLength(presetName, 'utf8') > 1024) {
       issues.push({
@@ -553,6 +561,13 @@ function hasAsciiControlCharacter(value: string): boolean {
     if (code <= 0x1f || code === 0x7f) return true
   }
   return false
+}
+
+function isWorkspaceRelativeFile(value: string): boolean {
+  if (isAbsolute(value) || /^[A-Za-z]:[\\/]/u.test(value) || value.startsWith('\\\\')) return false
+  if (value.split(/[\\/]+/u).includes('..')) return false
+  const normalized = normalize(value)
+  return normalized !== '.' && normalized.length > 0
 }
 
 function allowedEffortsForModel(config: HarnessConfig, reference: string): readonly string[] {

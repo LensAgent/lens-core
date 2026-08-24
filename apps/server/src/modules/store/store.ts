@@ -25,6 +25,7 @@ import { compileJsonSchema } from '../../shared/json-schema.js'
 import { Mutex } from '../../shared/mutex.js'
 import type { EventBus } from '../events/event-bus.js'
 import { ArtifactCoordinator } from '../execution/artifact-coordinator.js'
+import type { MetricsRegistry } from '../observability/metrics.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
 import {
   buildContextSource,
@@ -144,6 +145,22 @@ export interface CallPageFilter {
   readonly yielded?: boolean
 }
 
+export interface SessionTimelineFilter {
+  readonly agentId?: string
+  readonly role?: 'system' | 'user' | 'assistant' | 'tool'
+  readonly query?: string
+}
+
+export interface ArtifactPageFilter {
+  readonly workspaceId?: string
+  readonly taskId?: string
+  readonly sessionId?: string
+  readonly agentId?: string
+  readonly producerCallId?: string
+  readonly mediaType?: string
+  readonly ownership?: 'owned' | 'direct' | 'all'
+}
+
 export interface StoreWindowedPage<T> extends Page<T> {
   readonly has_more: boolean
 }
@@ -181,17 +198,20 @@ export class LensStore {
   readonly #artifacts: ArtifactCoordinator
   readonly #logs: StructuredLogRecorder | undefined
   readonly #eventLog: SqliteEventLog | undefined
+  readonly #metrics: MetricsRegistry | undefined
 
   constructor(
     readonly database: SqliteDatabase,
     readonly events: EventBus,
     artifacts?: ArtifactCoordinator,
     logs?: StructuredLogRecorder,
-    eventLog?: SqliteEventLog
+    eventLog?: SqliteEventLog,
+    metrics?: MetricsRegistry
   ) {
     this.#artifacts = artifacts ?? new ArtifactCoordinator()
     this.#logs = logs
     this.#eventLog = eventLog
+    this.#metrics = metrics
     const revision = this.database.prepare(
       'SELECT state_revision FROM instance_state WHERE singleton_id = 1'
     ).pluck().get() as number
@@ -1064,6 +1084,26 @@ export class LensStore {
     })
   }
 
+  async updateTask(taskId: string, expectedRevision: number, title: string): Promise<Row> {
+    assertNonEmptyMutationField(title, 'Task title')
+    return this.#write(() => {
+      const task = this.#requireTask(taskId)
+      this.#expectRevision(task, expectedRevision)
+      this.#ensureTaskActive(task)
+      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE tasks SET title = ?, updated_at = ?, revision = revision + 1 WHERE task_id = ?
+      `).run(title, timestamp, taskId)
+      return {
+        value: this.#taskSummary(taskId),
+        changes: [entity(
+          'task', taskId, null, `/api/v1/tasks/${taskId}`, expectedRevision + 1, 'updated'
+        )]
+      }
+    })
+  }
+
   async createAgent(input: {
     readonly taskId: string
     readonly parentAgentId?: string | null
@@ -1186,6 +1226,53 @@ export class LensStore {
     })
   }
 
+  async updateAgent(input: {
+    readonly agentId: string
+    readonly expectedRevision: number
+    readonly name: string
+    readonly model: string
+    readonly modelReasoningEffort: string
+    readonly policyPreset: string
+  }): Promise<Row> {
+    assertNonEmptyMutationField(input.name, 'Agent name')
+    assertNonEmptyMutationField(input.modelReasoningEffort, 'Agent model reasoning effort')
+    assertNonEmptyMutationField(input.policyPreset, 'Agent Policy preset')
+    if (!isModelReference(input.model)) {
+      throw lensError('CONFIG_INVALID', 'The Agent model reference is invalid.', 422)
+    }
+    return this.#write(() => {
+      const agent = this.#requireAgent(input.agentId)
+      this.#expectRevision(agent, input.expectedRevision)
+      const task = this.#requireTask(stringField(agent, 'task_id'))
+      this.#ensureTaskActive(task)
+      this.#ensureWorkspaceActive(this.#requireWorkspace(stringField(task, 'workspace_id')))
+      this.#ensureAgentAggregateSessionActive(agent)
+      const runtime = this.#requireSessionByAgent(input.agentId)
+      if (this.#liveRun(stringField(runtime, 'session_id')) !== undefined) {
+        throw lensError('AGENT_BUSY', 'The Agent can only be updated while idle.', 409)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE agents SET name = ?, model = ?, model_reasoning_effort = ?, policy_preset = ?,
+          updated_at = ?, revision = revision + 1 WHERE agent_id = ?
+      `).run(
+        input.name,
+        input.model,
+        input.modelReasoningEffort,
+        input.policyPreset,
+        timestamp,
+        input.agentId
+      )
+      return {
+        value: this.#agentSummary(input.agentId),
+        changes: [entity(
+          'agent', input.agentId, stringField(agent, 'task_id'),
+          `/api/v1/agents/${input.agentId}`, input.expectedRevision + 1, 'updated'
+        )]
+      }
+    })
+  }
+
   async enqueueMessage(input: {
     readonly agentId: string
     readonly clientId: string
@@ -1230,7 +1317,8 @@ export class LensStore {
       )
       this.database.prepare(`
         UPDATE agent_sessions
-        SET pending_seq_high_water = pending_seq_high_water + 1, updated_at = ?
+        SET pending_seq_high_water = pending_seq_high_water + 1,
+          pending_revision = pending_revision + 1, updated_at = ?
         WHERE session_id = ?
       `).run(timestamp, sessionId)
       const pendingSeq = this.database.prepare(
@@ -1263,7 +1351,7 @@ export class LensStore {
         value: { message_id: messageId, pending_seq: pendingSeq, run_id: runId },
         changes: [
           entity('message', messageId, input.agentId, `/api/v1/messages/${messageId}`, 0, 'created'),
-          entity('pending_message', pendingMessageId, sessionId, `/api/v1/pending-messages/${pendingMessageId}`, null, 'created'),
+          entity('pending_message', pendingMessageId, sessionId, `/api/v1/pending-messages/${pendingMessageId}`, 0, 'created'),
           entity('run', runId, sessionId, `/api/v1/agents/${input.agentId}/runs`, numberField(run, 'revision'), 'created')
         ],
         collectionKeys: [`agent:${input.agentId}:runs`]
@@ -1549,7 +1637,7 @@ export class LensStore {
         value,
         changes: [
           entity('message', stringField(created, 'message_id'), targetAgentId, `/api/v1/messages/${stringField(created, 'message_id')}`, 0, 'created'),
-          entity('pending_message', stringField(created, 'pending_message_id'), stringField(created, 'session_id'), `/api/v1/pending-messages/${stringField(created, 'pending_message_id')}`, null, 'created')
+          entity('pending_message', stringField(created, 'pending_message_id'), stringField(created, 'session_id'), `/api/v1/pending-messages/${stringField(created, 'pending_message_id')}`, 0, 'created')
         ],
         collectionKeys: [`agent:${targetAgentId}:runs`]
       }
@@ -1606,7 +1694,7 @@ export class LensStore {
         value,
         changes: created.flatMap((item) => [
           entity('message', stringField(item, 'message_id'), stringField(item, 'agent_id'), `/api/v1/messages/${stringField(item, 'message_id')}`, 0, 'created'),
-          entity('pending_message', stringField(item, 'pending_message_id'), stringField(item, 'session_id'), `/api/v1/pending-messages/${stringField(item, 'pending_message_id')}`, null, 'created')
+          entity('pending_message', stringField(item, 'pending_message_id'), stringField(item, 'session_id'), `/api/v1/pending-messages/${stringField(item, 'pending_message_id')}`, 0, 'created')
         ]),
         collectionKeys: targetIds.map((targetId) => `agent:${targetId}:runs`)
       }
@@ -1704,6 +1792,8 @@ export class LensStore {
       const sessionId = stringField(run, 'session_id')
       const session = this.#requireSession(sessionId)
       const agent = this.#requireAgent(stringField(session, 'agent_id'))
+      const task = this.#requireTask(stringField(agent, 'task_id'))
+      const aggregateSessionId = nullableField(agent, 'session_id')
       this.#ensureAgentAggregateSessionActive(agent)
       const pending = this.database.prepare(`
         SELECT * FROM pending_messages WHERE session_id = ? ORDER BY pending_seq
@@ -1722,6 +1812,10 @@ export class LensStore {
       }
       if (pending.length > 0) {
         this.database.prepare('DELETE FROM pending_messages WHERE session_id = ?').run(sessionId)
+        this.database.prepare(`
+          UPDATE agent_sessions SET pending_revision = pending_revision + 1, updated_at = ?
+          WHERE session_id = ?
+        `).run(timestamp, sessionId)
       }
       const goals = [
         ...parseStringArray(stringField(run, 'goal_message_ids_json')),
@@ -1754,7 +1848,18 @@ export class LensStore {
         value: this.#stepSummary(stepId),
         changes: [
           entity('step', stepId, runId, `/api/v1/runs/${runId}/steps`, 0, 'created'),
-          entity('run', runId, sessionId, `/api/v1/agents/${stringField(session, 'agent_id')}/runs`, numberField(run, 'revision') + 1, 'updated')
+          entity('run', runId, sessionId, `/api/v1/agents/${stringField(session, 'agent_id')}/runs`, numberField(run, 'revision') + 1, 'updated'),
+          ...pending.map((item) => entity(
+            'pending_message', stringField(item, 'pending_message_id'), sessionId,
+            `/api/v1/pending-messages/${stringField(item, 'pending_message_id')}`,
+            numberField(item, 'revision'), 'deleted',
+            {
+              workspace_id: stringField(task, 'workspace_id'),
+              task_id: stringField(agent, 'task_id'),
+              ...(aggregateSessionId === null ? {} : { session_id: aggregateSessionId }),
+              agent_id: stringField(agent, 'agent_id')
+            }
+          ))
         ],
         collectionKeys: [`run:${runId}:steps`, `agent:${stringField(session, 'agent_id')}:runs`]
       }
@@ -3415,6 +3520,7 @@ export class LensStore {
         stringField(row, 'file_path')
       ]))
       const deletedArtifactPaths: string[] = []
+      const deletedArtifactIds: string[] = []
       for (const artifactId of artifactIds) {
         const retained = this.database.prepare(`
           SELECT 1 FROM result_artifacts WHERE artifact_id = ?
@@ -3423,7 +3529,8 @@ export class LensStore {
           LIMIT 1
         `).get(artifactId, artifactId)
         if (retained !== undefined) continue
-        this.database.prepare('DELETE FROM artifacts WHERE artifact_id = ?').run(artifactId)
+        const deleted = this.database.prepare('DELETE FROM artifacts WHERE artifact_id = ?').run(artifactId)
+        if (deleted.changes > 0) deletedArtifactIds.push(artifactId)
         const path = artifactPathByArtifact.get(artifactId)
         if (path !== undefined && this.database.prepare(
           'SELECT 1 FROM artifacts WHERE file_path = ? LIMIT 1'
@@ -3462,7 +3569,12 @@ export class LensStore {
           'task', taskId, null, `/api/v1/tasks/${taskId}`, expectedRevision, 'deleted',
           { workspace_id: stringField(task, 'workspace_id'), task_id: taskId }
         )],
-        collectionKeys: ['tasks', 'calls', ...deletedSessionCollectionKeys]
+        collectionKeys: [
+          'tasks',
+          'calls',
+          ...(deletedArtifactIds.length === 0 ? [] : ['artifacts']),
+          ...deletedSessionCollectionKeys
+        ]
       }
     })
   }
@@ -3827,7 +3939,11 @@ export class LensStore {
         value: this.resultDocument(resultId),
         changes: [
           entity('call', input.callId, nullableField(call, 'step_id'), `/api/v1/calls/${input.callId}`, input.expectedRevision + 1, 'updated'),
-          entity('result', resultId, input.callId, `/api/v1/results/${resultId}`, null, 'created')
+          entity('result', resultId, input.callId, `/api/v1/results/${resultId}`, null, 'created'),
+          ...(input.artifacts ?? []).map((artifact) => entity(
+            'artifact', artifact.artifactId, input.callId,
+            `/api/v1/artifacts/${artifact.artifactId}/metadata`, null, 'created'
+          ))
         ],
         collectionKeys: ['calls']
       }
@@ -4092,6 +4208,63 @@ export class LensStore {
 
   artifactDocument(artifactId: string): Row {
     return artifactDocument(this.#requireArtifact(artifactId))
+  }
+
+  artifactMetadata(artifactId: string): Row {
+    return artifactMetadata(this.#artifactMetadataRow(artifactId))
+  }
+
+  artifactsPage(
+    filter: ArtifactPageFilter = {},
+    window?: StorePageWindow
+  ): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      const revision = this.#collectionRevision('artifacts')
+      assertPageRevision(revision, window)
+      const clauses = ['1 = 1']
+      const parameters: Array<string | number> = []
+      if (filter.workspaceId !== undefined) {
+        clauses.push('t.workspace_id = ?')
+        parameters.push(filter.workspaceId)
+      }
+      if (filter.taskId !== undefined) { clauses.push('a.task_id = ?'); parameters.push(filter.taskId) }
+      if (filter.sessionId !== undefined) {
+        clauses.push('a.session_id = ?')
+        parameters.push(filter.sessionId)
+      }
+      if (filter.agentId !== undefined) { clauses.push('a.agent_id = ?'); parameters.push(filter.agentId) }
+      if (filter.producerCallId !== undefined) {
+        clauses.push('artifact.producer_call_id = ?')
+        parameters.push(filter.producerCallId)
+      }
+      if (filter.mediaType !== undefined) {
+        clauses.push('artifact.media_type = ?')
+        parameters.push(filter.mediaType)
+      }
+      if (filter.ownership === 'owned') clauses.push('st.step_id IS NOT NULL')
+      if (filter.ownership === 'direct') {
+        clauses.push('artifact.producer_call_id IS NOT NULL AND st.step_id IS NULL')
+      }
+      const after = pairCursor(window?.after, 'string', 'string')
+      if (after !== null) {
+        clauses.push('(artifact.created_at > ? OR (artifact.created_at = ? AND artifact.artifact_id > ?))')
+        parameters.push(after[0], after[0], after[1])
+      }
+      const rows = this.database.prepare(`
+        SELECT artifact.*, t.workspace_id, a.task_id, a.session_id, a.agent_id
+        FROM artifacts AS artifact
+        LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
+        LEFT JOIN steps AS st ON st.step_id = c.step_id
+        LEFT JOIN runs AS r ON r.run_id = st.run_id
+        LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+        LEFT JOIN agents AS a ON a.agent_id = runtime.agent_id
+        LEFT JOIN tasks AS t ON t.task_id = a.task_id
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY artifact.created_at, artifact.artifact_id LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(rows, revision, window, artifactMetadata)
+    })
+    return transaction()
   }
 
   artifactFile(artifactId: string): {
@@ -6165,6 +6338,233 @@ export class LensStore {
     return pendingSummary(row)
   }
 
+  pendingMessagesPage(agentId: string, window?: StorePageWindow): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      const session = this.#requireSessionByAgent(agentId)
+      const sessionId = stringField(session, 'session_id')
+      const revision = String(numberField(session, 'pending_revision'))
+      assertPageRevision(revision, window)
+      const after = pairCursor(window?.after, 'number', 'string')
+      const keyset = after === null
+        ? ''
+        : 'AND (pending_seq > ? OR (pending_seq = ? AND pending_message_id > ?))'
+      const parameters: Array<string | number> = [sessionId]
+      if (after !== null) parameters.push(after[0], after[0], after[1])
+      const rows = this.database.prepare(`
+        SELECT * FROM pending_messages WHERE session_id = ? ${keyset}
+        ORDER BY pending_seq, pending_message_id LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(rows, revision, window, pendingSummary)
+    })
+    return transaction()
+  }
+
+  async updatePendingMessage(
+    pendingMessageId: string,
+    expectedRevision: number,
+    bodyText: string
+  ): Promise<Row> {
+    return this.#write(() => {
+      const pending = this.#requirePendingMessage(pendingMessageId)
+      this.#expectRevision(pending, expectedRevision)
+      const sessionId = stringField(pending, 'session_id')
+      this.#ensureRuntimeSessionActive(sessionId)
+      const messageId = stringField(pending, 'message_id')
+      const message = this.#requireMessage(messageId)
+      if (stringField(message, 'origin') !== 'user') {
+        throw lensError('CONTEXT_GROUP_INVALID', 'Only user Pending Messages can be edited.', 422)
+      }
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE messages SET body_text = ?, updated_at = ?, revision = revision + 1
+        WHERE message_id = ?
+      `).run(bodyText, timestamp, messageId)
+      this.database.prepare(`
+        UPDATE pending_messages SET revision = revision + 1 WHERE pending_message_id = ?
+      `).run(pendingMessageId)
+      this.database.prepare(`
+        UPDATE agent_sessions SET pending_revision = pending_revision + 1, updated_at = ?
+        WHERE session_id = ?
+      `).run(timestamp, sessionId)
+      const currentSession = this.#requireSession(sessionId)
+      return {
+        value: {
+          pending_revision: numberField(currentSession, 'pending_revision'),
+          pending_message: pendingSummary(this.#requirePendingMessage(pendingMessageId)),
+          message: messageDocument(this.#requireMessage(messageId))
+        },
+        changes: [
+          entity(
+            'pending_message', pendingMessageId, sessionId,
+            `/api/v1/pending-messages/${pendingMessageId}`, expectedRevision + 1, 'updated'
+          ),
+          entity(
+            'message', messageId, stringField(message, 'agent_id'),
+            `/api/v1/messages/${messageId}`, numberField(message, 'revision') + 1, 'updated'
+          )
+        ]
+      }
+    })
+  }
+
+  async cancelPendingMessage(pendingMessageId: string, expectedRevision: number): Promise<Row> {
+    return this.#write(() => {
+      const pending = this.#requirePendingMessage(pendingMessageId)
+      this.#expectRevision(pending, expectedRevision)
+      const sessionId = stringField(pending, 'session_id')
+      const session = this.#requireSession(sessionId)
+      const agentId = stringField(session, 'agent_id')
+      const agent = this.#requireAgent(agentId)
+      this.#ensureRuntimeSessionActive(sessionId)
+      const task = this.#requireTask(stringField(agent, 'task_id'))
+      const aggregateSessionId = nullableField(agent, 'session_id')
+      const timestamp = now()
+      this.database.prepare('DELETE FROM pending_messages WHERE pending_message_id = ?').run(pendingMessageId)
+      this.database.prepare(`
+        UPDATE agent_sessions SET pending_revision = pending_revision + 1, updated_at = ?
+        WHERE session_id = ?
+      `).run(timestamp, sessionId)
+      const changes: ChangedEntityRef[] = [entity(
+        'pending_message', pendingMessageId, sessionId,
+        `/api/v1/pending-messages/${pendingMessageId}`, expectedRevision, 'deleted',
+        {
+          workspace_id: stringField(task, 'workspace_id'),
+          task_id: stringField(agent, 'task_id'),
+          ...(aggregateSessionId === null ? {} : { session_id: aggregateSessionId }),
+          agent_id: agentId
+        }
+      )]
+      const run = this.#liveRun(sessionId)
+      if (run !== undefined
+        && stringField(run, 'state') === 'READY'
+        && numberField(run, 'initial_step_pending') === 0
+        && numberField(run, 'tool_continuation_pending') === 0
+        && this.database.prepare(
+          'SELECT 1 FROM pending_messages WHERE session_id = ? LIMIT 1'
+        ).get(sessionId) === undefined) {
+        const runId = stringField(run, 'run_id')
+        this.database.prepare(`
+          UPDATE runs SET state = 'TERMINAL', outcome = 'cancelled', ended_at = ?,
+            revision = revision + 1 WHERE run_id = ?
+        `).run(timestamp, runId)
+        changes.push(entity(
+          'run', runId, sessionId, `/api/v1/agents/${agentId}/runs`,
+          numberField(run, 'revision') + 1, 'updated'
+        ))
+      }
+      return {
+        value: {
+          ok: true,
+          pending_revision: numberField(this.#requireSession(sessionId), 'pending_revision')
+        },
+        changes
+      }
+    })
+  }
+
+  async reorderPendingMessages(
+    agentId: string,
+    expectedPendingRevision: number,
+    orderedPendingMessageIds: readonly string[]
+  ): Promise<Row> {
+    return this.#write(() => {
+      const session = this.#requireSessionByAgent(agentId)
+      const sessionId = stringField(session, 'session_id')
+      this.#ensureRuntimeSessionActive(sessionId)
+      if (numberField(session, 'pending_revision') !== expectedPendingRevision) {
+        throw lensError('REVISION_CONFLICT', 'The Pending Message collection changed.', 409)
+      }
+      const current = this.database.prepare(`
+        SELECT * FROM pending_messages WHERE session_id = ? ORDER BY pending_seq, pending_message_id
+      `).all(sessionId) as Row[]
+      const currentIds = current.map((item) => stringField(item, 'pending_message_id'))
+      const requested = new Set(orderedPendingMessageIds)
+      if (requested.size !== orderedPendingMessageIds.length
+        || currentIds.length !== orderedPendingMessageIds.length
+        || currentIds.some((id) => !requested.has(id))) {
+        throw lensError(
+          'PENDING_MESSAGE_SET_CONFLICT',
+          'The requested Pending Message set is not the complete current collection.',
+          409
+        )
+      }
+      const highWater = numberField(session, 'pending_seq_high_water')
+      if (highWater + orderedPendingMessageIds.length > Number.MAX_SAFE_INTEGER) {
+        throw lensError('STORE_CONSTRAINT_FAILED', 'The Pending Message sequence is exhausted.', 503)
+      }
+      const timestamp = now()
+      const update = this.database.prepare(`
+        UPDATE pending_messages SET pending_seq = ?, revision = revision + 1
+        WHERE pending_message_id = ? AND session_id = ?
+      `)
+      for (const [index, id] of orderedPendingMessageIds.entries()) {
+        update.run(highWater + index + 1, id, sessionId)
+      }
+      this.database.prepare(`
+        UPDATE agent_sessions SET pending_seq_high_water = ?, pending_revision = pending_revision + 1,
+          updated_at = ? WHERE session_id = ?
+      `).run(highWater + orderedPendingMessageIds.length, timestamp, sessionId)
+      const items = this.database.prepare(`
+        SELECT * FROM pending_messages WHERE session_id = ? ORDER BY pending_seq, pending_message_id
+      `).all(sessionId) as Row[]
+      const sessionChange = entity(
+        'session', sessionId, agentId, `/api/v1/agents/${agentId}`, null, 'updated'
+      )
+      return {
+        value: {
+          pending_revision: numberField(this.#requireSession(sessionId), 'pending_revision'),
+          items: items.map(pendingSummary)
+        },
+        changes: items.length === 0
+          ? [sessionChange]
+          : items.map((item) => entity(
+              'pending_message', stringField(item, 'pending_message_id'), sessionId,
+              `/api/v1/pending-messages/${stringField(item, 'pending_message_id')}`,
+              numberField(item, 'revision'), 'updated'
+            ))
+      }
+    })
+  }
+
+  sessionTimelinePage(
+    sessionId: string,
+    filter: SessionTimelineFilter = {},
+    window?: StorePageWindow
+  ): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      this.#requireAggregateSession(sessionId)
+      const revision = this.#collectionRevision(`session:${sessionId}:timeline`)
+      assertPageRevision(revision, window)
+      const clauses = ['a.session_id = ?']
+      const parameters: Array<string | number> = [sessionId]
+      if (filter.agentId !== undefined) {
+        clauses.push('m.agent_id = ?')
+        parameters.push(filter.agentId)
+      }
+      if (filter.role !== undefined) {
+        clauses.push('m.role = ?')
+        parameters.push(filter.role)
+      }
+      if (filter.query !== undefined) {
+        clauses.push('instr(lens_unicode_lower(m.body_text), ?) > 0')
+        parameters.push(filter.query.toLowerCase())
+      }
+      const after = pairCursor(window?.after, 'string', 'string')
+      if (after !== null) {
+        clauses.push('(m.created_at > ? OR (m.created_at = ? AND m.message_id > ?))')
+        parameters.push(after[0], after[0], after[1])
+      }
+      const rows = this.database.prepare(`
+        SELECT m.*, a.name AS agent_name, a.parent_agent_id
+        FROM messages AS m JOIN agents AS a ON a.agent_id = m.agent_id
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY m.created_at, m.message_id LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(rows, revision, window, sessionTimelineEntry)
+    })
+    return transaction()
+  }
+
   contextPage(
     agentId: string,
     direction: 'forward' | 'backward' = 'backward',
@@ -7017,7 +7417,7 @@ export class LensStore {
     `).run(messageId, targetAgentId, sourceAgentId, bodyText, timestamp, timestamp)
     this.database.prepare(`
       UPDATE agent_sessions SET pending_seq_high_water = pending_seq_high_water + 1,
-        updated_at = ? WHERE session_id = ?
+        pending_revision = pending_revision + 1, updated_at = ? WHERE session_id = ?
     `).run(timestamp, sessionId)
     const pendingSeq = this.database.prepare(`
       SELECT pending_seq_high_water FROM agent_sessions WHERE session_id = ?
@@ -7625,6 +8025,36 @@ export class LensStore {
     return row
   }
 
+  #artifactMetadataRow(artifactId: string): Row {
+    const row = this.database.prepare(`
+      SELECT artifact.*, t.workspace_id, a.task_id, a.session_id, a.agent_id
+      FROM artifacts AS artifact
+      LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
+      LEFT JOIN steps AS st ON st.step_id = c.step_id
+      LEFT JOIN runs AS r ON r.run_id = st.run_id
+      LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+      LEFT JOIN agents AS a ON a.agent_id = runtime.agent_id
+      LEFT JOIN tasks AS t ON t.task_id = a.task_id
+      WHERE artifact.artifact_id = ?
+    `).get(artifactId) as Row | undefined
+    if (row === undefined) throw lensError('ARTIFACT_NOT_FOUND', 'Artifact not found.', 404)
+    return row
+  }
+
+  #requireMessage(messageId: string): Row {
+    const row = this.database.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId) as Row | undefined
+    if (row === undefined) throw lensError('MESSAGE_NOT_FOUND', 'Message not found.', 404)
+    return row
+  }
+
+  #requirePendingMessage(pendingMessageId: string): Row {
+    const row = this.database.prepare(`
+      SELECT * FROM pending_messages WHERE pending_message_id = ?
+    `).get(pendingMessageId) as Row | undefined
+    if (row === undefined) throw lensError('PENDING_MESSAGE_NOT_FOUND', 'Pending Message not found.', 404)
+    return row
+  }
+
   #contextItemDetail(row: Row): Row {
     const messageId = nullableField(row, 'message_id')
     const message = messageId === null
@@ -7835,52 +8265,69 @@ export class LensStore {
 
   async #write<T>(work: () => WriteResult<T>, allowEmpty = false): Promise<T> {
     const startedAt = Date.now()
-    return this.#writeMutex.runExclusive(() => {
-      const transaction = this.database.transaction(() => {
-        const result = work()
-        if (result.changes.length === 0 && !allowEmpty) return { result, revision: null }
-        const scopedResult: WriteResult<T> = {
-          ...result,
-          changes: result.changes.map((change) => this.#changeWithOwnership(change))
-        }
-        const timestamp = now()
-        const collectionKeys = new Set(scopedResult.collectionKeys ?? [])
-        for (const key of this.#collectionKeysForChanges(scopedResult.changes)) collectionKeys.add(key)
-        for (const key of collectionKeys) {
+    tryRecordMetric(this.#metrics, (metrics) => metrics.storeWriteQueued())
+    try {
+      return await this.#writeMutex.runExclusive(() => {
+        const transactionStartedAt = Date.now()
+        let outcome: 'committed' | 'empty' | 'failed' = 'failed'
+        const transaction = this.database.transaction(() => {
+          const result = work()
+          if (result.changes.length === 0 && !allowEmpty) return { result, revision: null }
+          const scopedResult: WriteResult<T> = {
+            ...result,
+            changes: result.changes.map((change) => this.#changeWithOwnership(change))
+          }
+          const timestamp = now()
+          const collectionKeys = new Set(scopedResult.collectionKeys ?? [])
+          for (const key of this.#collectionKeysForChanges(scopedResult.changes)) collectionKeys.add(key)
+          for (const key of collectionKeys) {
+            this.database.prepare(`
+              INSERT INTO collection_revisions(collection_key, revision, updated_at) VALUES (?, 1, ?)
+              ON CONFLICT(collection_key) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at
+            `).run(key, timestamp)
+          }
           this.database.prepare(`
-            INSERT INTO collection_revisions(collection_key, revision, updated_at) VALUES (?, 1, ?)
-            ON CONFLICT(collection_key) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at
-          `).run(key, timestamp)
+            UPDATE instance_state SET state_revision = state_revision + 1, updated_at = ? WHERE singleton_id = 1
+          `).run(timestamp)
+          return { result: scopedResult, revision: BigInt(this.#stateRevision()) }
+        })
+        const committed = (() => {
+          try {
+            const result = transaction()
+            outcome = result.revision === null ? 'empty' : 'committed'
+            return result
+          } finally {
+            tryRecordMetric(this.#metrics, (metrics) => {
+              metrics.recordStoreTransaction(outcome, Date.now() - transactionStartedAt)
+            })
+          }
+        })()
+        const mutations = takeCapturedMutations(this.database)
+        if (committed.revision !== null) {
+          this.events.updateCommittedRevision(committed.revision)
+          this.events.publish({
+            kind: 'entity.changed',
+            state_revision: String(committed.revision),
+            changes: committed.result.changes,
+            occurred_at: now()
+          })
+          tryWriteLog(this.#logs, {
+            level: 'info',
+            class: 'operation',
+            event: 'store.transaction.committed',
+            component: 'store',
+            stateRevision: String(committed.revision),
+            changeCount: committed.result.changes.length,
+            durationMs: Date.now() - startedAt
+          })
+          this.#logCommittedRuntimeChanges(committed.result.changes, String(committed.revision))
         }
-        this.database.prepare(`
-          UPDATE instance_state SET state_revision = state_revision + 1, updated_at = ? WHERE singleton_id = 1
-        `).run(timestamp)
-        return { result: scopedResult, revision: BigInt(this.#stateRevision()) }
+        this.#appendEventLog(mutations, committed.revision === null ? null : String(committed.revision))
+        return committed.result.value
       })
-      const committed = transaction()
-      const mutations = takeCapturedMutations(this.database)
-      if (committed.revision !== null) {
-        this.events.updateCommittedRevision(committed.revision)
-        this.events.publish({
-          kind: 'entity.changed',
-          state_revision: String(committed.revision),
-          changes: committed.result.changes,
-          occurred_at: now()
-        })
-        tryWriteLog(this.#logs, {
-          level: 'info',
-          class: 'operation',
-          event: 'store.transaction.committed',
-          component: 'store',
-          stateRevision: String(committed.revision),
-          changeCount: committed.result.changes.length,
-          durationMs: Date.now() - startedAt
-        })
-        this.#logCommittedRuntimeChanges(committed.result.changes, String(committed.revision))
-      }
-      this.#appendEventLog(mutations, committed.revision === null ? null : String(committed.revision))
-      return committed.result.value
-    })
+    } finally {
+      tryRecordMetric(this.#metrics, (metrics) => metrics.storeWriteFinished())
+    }
   }
 
   #appendEventLog(statements: readonly CapturedSqlStatement[], stateRevision: string | null): void {
@@ -7911,6 +8358,9 @@ export class LensStore {
           if (row === undefined) continue
           const state = stringField(row, 'state')
           const outcome = nullableField(row, 'outcome')
+          tryRecordMetric(this.#metrics, (metrics) => {
+            metrics.recordModelAttemptTransition(state, outcome)
+          })
           const revision = numberField(row, 'revision')
           const kind = stringField(row, 'attempt_kind')
           const eventPrefix = kind === 'compaction' ? 'context.compaction' : 'model_attempt'
@@ -8001,6 +8451,7 @@ export class LensStore {
           const state = stringField(row, 'lifecycle_state')
           const waitReason = nullableField(row, 'wait_reason')
           const outcome = nullableField(row, 'outcome')
+          tryRecordMetric(this.#metrics, (metrics) => metrics.recordCallTransition(state, outcome))
           const autoReviewPassed = nullableNumber(row, 'auto_review_passed')
           const event = row.yielded_at !== null
             ? 'call.result.yielded'
@@ -8059,6 +8510,7 @@ export class LensStore {
       }
       if (change.entity_type === 'agent' && change.session_id !== undefined) {
         keys.add(`session:${change.session_id}:agents`)
+        keys.add(`session:${change.session_id}:timeline`)
         if (change.task_id !== undefined) keys.add(`task:${change.task_id}:sessions`)
       }
       if (change.entity_type === 'session' && change.read_route.startsWith('/api/v1/sessions/')) {
@@ -8095,6 +8547,10 @@ export class LensStore {
         if (stepId !== null) keys.add(`step:${stepId}:calls`)
         const runId = call === undefined ? null : nullableField(call, 'run_id')
         if (runId !== null) keys.add(`run:${runId}:calls`)
+      } else if (change.entity_type === 'message' && change.session_id !== undefined) {
+        keys.add(`session:${change.session_id}:timeline`)
+      } else if (change.entity_type === 'artifact') {
+        keys.add('artifacts')
       }
     }
     return [...keys]
@@ -8340,6 +8796,7 @@ function sessionSummary(row: Row): Row {
     context_revision: numberField(row, 'context_revision'),
     context_high_water: numberField(row, 'context_ordinal_high_water'),
     pending_seq_high_water: numberField(row, 'pending_seq_high_water'),
+    pending_revision: numberField(row, 'pending_revision'),
     work_context_revision: null,
     work_context_digest: null,
     request_context_frame_digest: null
@@ -8671,7 +9128,16 @@ function pendingSummary(row: Row): Row {
     session_id: stringField(row, 'session_id'),
     message_id: stringField(row, 'message_id'),
     pending_seq: numberField(row, 'pending_seq'),
-    created_at: stringField(row, 'created_at')
+    created_at: stringField(row, 'created_at'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function sessionTimelineEntry(row: Row): Row {
+  return {
+    ...messageDocument(row),
+    agent_name: stringField(row, 'agent_name'),
+    parent_agent_id: nullableField(row, 'parent_agent_id')
   }
 }
 
@@ -8714,6 +9180,31 @@ function artifactDocument(row: Row): Row {
     byte_length: numberField(row, 'byte_length'),
     media_type: stringField(row, 'media_type'),
     created_at: stringField(row, 'created_at')
+  }
+}
+
+function artifactMetadata(row: Row): Row {
+  return {
+    ...artifactDocument(row),
+    workspace_id: nullableField(row, 'workspace_id'),
+    task_id: nullableField(row, 'task_id'),
+    session_id: nullableField(row, 'session_id'),
+    agent_id: nullableField(row, 'agent_id')
+  }
+}
+
+function assertNonEmptyMutationField(value: string, label: string): void {
+  if (value.length === 0) throw lensError('SCHEMA_INVALID', `${label} must not be empty.`, 400)
+}
+
+function tryRecordMetric(
+  metrics: MetricsRegistry | undefined,
+  record: (registry: MetricsRegistry) => void
+): void {
+  try {
+    if (metrics !== undefined) record(metrics)
+  } catch {
+    // Metrics are derived observability and cannot change a business result.
   }
 }
 

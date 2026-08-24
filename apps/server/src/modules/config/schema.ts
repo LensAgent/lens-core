@@ -153,6 +153,19 @@ const PersistenceSchema = Type.Object({
   }, { additionalProperties: false }))
 }, { additionalProperties: false })
 
+const ObservabilitySchema = Type.Object({
+  logs: Type.Optional(Type.Object({
+    enabled: Type.Optional(Type.Boolean()),
+    path: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
+    maxFileBytes: Type.Optional(Type.Integer({ minimum: 65536, maximum: 1073741824 })),
+    maxFiles: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+    retentionDays: Type.Optional(Type.Integer({ minimum: 1, maximum: 3650 }))
+  }, { additionalProperties: false })),
+  traces: Type.Optional(Type.Object({
+    capacity: Type.Optional(Type.Integer({ minimum: 1, maximum: 100000 }))
+  }, { additionalProperties: false }))
+}, { additionalProperties: false })
+
 export const HarnessConfigSchema = Type.Object(
   {
     listen: Type.Object(
@@ -166,6 +179,7 @@ export const HarnessConfigSchema = Type.Object(
     database: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
     artifacts: Type.Object({ directory: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
     persistence: Type.Optional(PersistenceSchema),
+    observability: Type.Optional(ObservabilitySchema),
     mcpServers: Type.Optional(Type.Record(McpServerIdSchema, McpServerSchema)),
     lspServers: Type.Optional(Type.Record(LspServerIdSchema, LspServerSchema)),
     providers: Type.Record(Type.String({ minLength: 1 }), ProviderSchema),

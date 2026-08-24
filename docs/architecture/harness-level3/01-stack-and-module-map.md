@@ -17,7 +17,8 @@
 | 模型 | AI SDK Provider Adapter；`provider/model` 引用；版本化 Model Harness Profile |
 | MCP | MCP `2026-07-28` Stateless Streamable HTTP Client；JSON Schema/Ajv；MRTR |
 | Worker | 普通 OS 子进程 |
-| 日志 | 结构化日志，接收器暂定 |
+| 日志 | 有界进程内结构化日志与轮转 JSONL 文件 sink |
+| 指标与 Trace | Prometheus 0.0.4 文本 Route；有界进程内 HTTP Trace |
 
 仓库加入实现后，`package.json` 和锁文件固定准确版本。架构文档不得编造尚不存在的安装命令。
 
@@ -198,15 +199,39 @@ UI 写入配置时，应使用临时文件和原子 rename。UI 应比较读取�
 - SQLite 路径。
 - Artifact 目录。
 - `persistence.eventLog` 和 `persistence.contentStore`。
+- `observability.logs` 文件 sink 和 `observability.traces` 容量。
 - `mcpServers` endpoint、Header、timeout 和 output limit。
 - `lspServers` command、args、workspace、initialization options 和 frame/buffer limits。
 - 核心 migration。
 
 Config Runtime 必须报告 `applied_hot` 和 `pending_restart`。它不得假装已应用需要重启的字段。
 
+### 6.2 Observability 默认值
+
+`observability` 可以省略。省略字段时，Runtime 使用以下 restart-only 默认值：
+
+```json
+{
+  "observability": {
+    "logs": {
+      "enabled": true,
+      "path": "data/logs/lens.jsonl",
+      "maxFileBytes": 16777216,
+      "maxFiles": 5,
+      "retentionDays": 14
+    },
+    "traces": {
+      "capacity": 4096
+    }
+  }
+}
+```
+
+`observability.logs.path` 必须是 workspace 内的相对路径。文件 sink 的轮转、保留、失败隔离和敏感字段边界见 07 分册。Prometheus Route 始终可用，不增加 endpoint、认证或 exporter 配置。Trace 只保存 HTTP 安全字段，不提供 OTLP 或外部 Collector。
+
 Agent Runtime 在创建 Agent Frozen Sampling Round 时固定 Full Context source、Pending 输入、Manifest、token estimator、配置和 Routing/Fallback Plan。Work Context Snapshot、Profile、Projection、Budget、Strategy 和 Request 属于每个 target-specific Prepared Model Attempt。手动、Automatic、Reactive 和 Compact Fork Compaction 在创建初始 Frozen Compaction Operation Source 前固定 operation purpose、Full Context revision/high-water、Full/Work source digest、RequestContextFrame/Projection/Prefix digest、Preserved Segment selection、有效 `roles.compactor`、配置与 Routing/Fallback Plan。热加载只影响之后创建的 Agent Round 或 Compaction operation source。既有 Prepared Model Attempt 不得改读新配置。Policy Runtime 在派发 Auto Review 前固定进程内输入和有效配置。该快照不写入 Store。
 
-### 6.2 Context 预算默认值
+### 6.3 Context 预算默认值
 
 `config/lens.jsonc` 可以覆盖以下字段。任一字段缺失时，Config Runtime 使用对应核心默认值。
 
@@ -271,7 +296,7 @@ Cache Planner 必须使用版本化 JCS 规则读取固定 Provider-visible 段�
 
 手动、Automatic、Reactive 和 Compact Fork Compaction 都使用 Frozen Compaction Operation Source 中固定的 `roles.compactor`。Child Model Reference 和 reasoning effort 只控制新 Child Agent，不控制 Compact Fork 的 Compactor。
 
-### 6.3 Provider 与 Runtime Role
+### 6.4 Provider 与 Runtime Role
 
 Model Harness Profile 使用受约束只读结构：
 
@@ -499,7 +524,7 @@ Role 选择运行参数。Profile resolver 再对 Role 的 Model Reference 选�
 
 `TokenizerPort` 是本地估算输入和输出合同。输入包含 Provider-neutral 内容和稳定序列化版本；输出包含 `expected`、面向预算的 `safe`、tokenizer ID/version 和可靠性。v1 默认实现是永久的 Universal TEL，不启动外部程序。`tokenizer.mode=universal_tel` 且 `version=1` 是规范配置；旧的 `mode=unavailable` 只作为本地配置兼容读取，运行时仍使用 Universal TEL。
 
-### 6.4 历史保留
+### 6.5 历史保留
 
 ```json
 {
@@ -610,12 +635,13 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 2. 读取并校验 `config/lens.jsonc`。
 3. 按已校验的 listener 和 TLS 配置绑定 HTTP 或 HTTPS，并进入 health-only 模式。启用 TLS 时不得回退到 HTTP。绑定失败使进程退出。
 4. 读取并校验 `pair.json`。
-5. 打开 SQLite；默认只启用 SQLite/WAL 主路径。配置启用 `persistence.eventLog` 时，同时启用低开销 mutation capture，并在 SQLite 提交后追加兼容记录。启动只读取 Event Log 尾部 digest；尾部不可读时只禁用该兼容层，不阻断 SQLite readiness。完整 hash chain 在 `storage:rebuild` 读取日志时校验。
-6. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7、`008-canonical-lifecycle-authority.sql` version 8 和 `009-workspace-session-hierarchy.sql` version 9。
-7. 构造核心模块。
-8. 建立 Capability Registry。
-9. 执行 Recovery。
-10. 启动 Scheduler，并把已绑定 listener 原子切换到 full-ingress 模式。
+5. 打开 restart-only 轮转日志 sink，并构造进程内指标与 Trace recorder。日志 sink 失败只记录 drop，不阻断 readiness。
+6. 打开 SQLite；默认只启用 SQLite/WAL 主路径。配置启用 `persistence.eventLog` 时，同时启用低开销 mutation capture，并在 SQLite 提交后追加兼容记录。启动只读取 Event Log 尾部 digest；尾部不可读时只禁用该兼容层，不阻断 SQLite readiness。完整 hash chain 在 `storage:rebuild` 读取日志时校验。
+7. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7、`008-canonical-lifecycle-authority.sql` version 8、`009-workspace-session-hierarchy.sql` version 9 和 `010-control-surface.sql` version 10。
+8. 构造核心模块。
+9. 建立 Capability Registry。
+10. 执行 Recovery。
+11. 启动 Scheduler，并把已绑定 listener 原子切换到 full-ingress 模式。
 
 health-only 模式只处理 `/health/live` 和 `/health/ready`。其他请求在 Access、Schema 或 Handler 之前返回当前 readiness 的 `503 ErrorEnvelope`，不得创建 `TrustedIngress`。步骤 4-9 失败时，不启动 Scheduler，也不开放业务 ingress；进程保留 health-only listener，让 `/health/ready` 暴露稳定阻断 code。配置在 listener 绑定前无效、TLS 初始化失败或端口绑定失败时，进程直接退出，此时不能承诺 Health Route 可达。
 

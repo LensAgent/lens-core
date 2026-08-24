@@ -163,6 +163,10 @@ Message、TurnGroup 和适用 ContextOverride 必须复制并重映射。Result 
 
 Automatic Compaction 的 `COMPACTION_FAILED` 必须保留原 Run、PendingMessage、目标和两个标记，并等待 `RetryFailedRun`。Store 不得为它自动创建后继 Run。
 
+### 4.8 `UpdateTask` 与 `UpdateAgent`
+
+`UpdateTask` 验证 Task revision、Task 活动状态和 Workspace 活动状态，再修改标题并递增 Task revision。`UpdateAgent` 验证 Agent revision、Task/Workspace/aggregate Session 活动状态和不存在非终态 Run，再原子写入最终 name、Model Reference、reasoning effort 与 Policy preset。配置、Profile 和 Policy preset 校验在 Store transaction 前完成；Store 仍验证最终字段非空和运行状态。
+
 ## 5. Message 与 Context Command
 
 ### 5.1 `EnqueueMessage`
@@ -180,13 +184,19 @@ Automatic Compaction 的 `COMPACTION_FAILED` 必须保留原 Run、PendingMessag
 
 以上步骤位于同一事务。该入口不使用 Agent revision CAS。Store 仍须验证目标存在且 Task 未归档。响应和 `message_ingress_requests.run_id` 表示消息入队时复用或创建的 Run；如果该 Run 后来在消费消息前终结，幂等重放仍返回原响应，实际消费可以发生在 4.7 节创建的后继 Run。
 
-### 5.2 `BroadcastMessage`
+### 5.2 PendingMessage control
+
+`UpdatePendingMessage` 验证 PendingMessage revision 和 Message `origin=user`，再修改 Message 正文和 revision、PendingMessage revision、AgentSession `pending_revision`。`CancelPendingMessage` 删除尚未消费的 PendingMessage、递增 `pending_revision`，并保留原 Message 作为审计事实；如果它使没有 Step pending 标记的 `READY` Run 失去全部工作，Store 同时把该 Run 终结为 `outcome=cancelled`。
+
+`ReorderPendingMessages` 验证 `expected_pending_revision`，并要求请求 ID 集合与当前 AgentSession PendingMessage 集合完全相同。Store 按请求顺序分配大于旧 `pending_seq_high_water` 的新序号，递增每个 PendingMessage revision、AgentSession `pending_revision` 和 high water。以上命令与 `BeginStep` 使用同一 Store 写入队列，因此消费、编辑、撤回和重排只有一个事务能够成功。
+
+### 5.3 `BroadcastMessage`
 
 Runtime 在事务前计算候选目标。Store 在事务中重新验证目标关系。
 
 Store 为每个目标创建独立 Message 和 PendingMessage。Store 按目标 Session 查询并复用唯一非终态 Run。没有非终态 Run 时，Store 创建 `READY` Run。任一目标失败时，整个 Command 回滚。
 
-### 5.3 `EditContext`
+### 5.4 `EditContext`
 
 Store 查询最近 Compaction ordinal。目标位于该 ordinal 之前时，返回 `CONTEXT_LOCKED`。
 
@@ -196,13 +206,13 @@ Store 只能直接更新普通 Message 正文。结构化 Tool part、Compaction
 
 更新只能修改 mode 和正文，改变 selector 必须删除后重建。Store 验证 Override revision，并把当前来源摘要与该 Override 保存的 `source_digest` 比较。来源已经变化时返回 `CONTEXT_OVERRIDE_CONFLICT`。`DeleteContextOverride` 按 Override ID 和 revision 删除目标。`SetContextVisibility` 必须对完整 TurnGroup 原子更新，且不得隐藏 Compaction Group。三个 Command 都拒绝锁定或 `OPEN` Group。任何校验失败都不得写入或递增 Context revision。成功提交才递增 Context revision。
 
-### 5.4 `ReorderContext`
+### 5.5 `ReorderContext`
 
 Store 验证完整 TurnGroup ID 集、Group 内部顺序和最近 Compaction 边界。它使用临时 ordinal 处理唯一约束，再按 Group 写最终顺序。
 
 `ResetProjectionDecisions` 删除指定未锁定 ContextItem 或整个 Session 的 Work Context Projection Decision，并递增 `agent:<agent_id>:projection-decisions` collection revision。它不得修改 Full Context item、ContextOverride 或 Compaction，也不得递增 Full Context `context_revision` 或 `state_revision`。
 
-### 5.5 `CommitCompaction`
+### 5.6 `CommitCompaction`
 
 Compactor 在事务外返回摘要。
 
@@ -219,7 +229,7 @@ Command 输入包含已完成的 Compaction `attempt_id`、源 Full Context revi
 
 冲突时，Store 不保存摘要。
 
-### 5.6 `CommitReactiveCompaction`
+### 5.7 `CommitReactiveCompaction`
 
 Runtime 必须先取得 Context preparation lock 和当前 Model stream coordinator gate。Coordinator 在持有 gate 时验证 Provider 尚未返回任何内容事件。它持有 gate，直到 Command 提交或失败。
 

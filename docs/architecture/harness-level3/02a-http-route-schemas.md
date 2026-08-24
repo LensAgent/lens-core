@@ -467,13 +467,14 @@ export interface AgentSessionRuntimeSummary {
   readonly context_revision: number
   readonly context_high_water: number
   readonly pending_seq_high_water: number
+  readonly pending_revision: number
   readonly work_context_revision: number | null
   readonly work_context_digest: string | null
   readonly request_context_frame_digest: string | null
   readonly token_estimate: TokenEstimateDocument | null
 }
 
-export interface PendingMessageSummary {
+export interface PendingMessageSummary extends Revisioned {
   readonly pending_message_id: string
   readonly session_id: string
   readonly message_id: string
@@ -734,6 +735,11 @@ export interface CreateTaskRequest {
   readonly title: string
 }
 
+export interface UpdateTaskRequest {
+  readonly title: string
+  readonly expected_revision: number
+}
+
 export interface CreateAgentRequest {
   readonly name: string
   readonly model_reference?: string
@@ -742,8 +748,48 @@ export interface CreateAgentRequest {
   readonly initial_prompt?: string
 }
 
+export interface UpdateAgentRequest {
+  readonly expected_revision: number
+  readonly name?: string
+  readonly model_reference?: string
+  readonly model_reasoning_effort?: string
+  readonly policy_preset?: string
+}
+
 export interface EnqueueMessageRequest {
   readonly text: string
+}
+
+export interface UpdatePendingMessageRequest {
+  readonly text: string
+  readonly expected_revision: number
+}
+
+export interface ReorderPendingMessagesRequest {
+  readonly expected_pending_revision: number
+  readonly ordered_pending_message_ids: readonly string[]
+}
+
+export interface PendingMessageMutationResponse {
+  readonly pending_revision: number
+  readonly pending_message: PendingMessageSummary
+  readonly message: MessageDocument
+}
+
+export interface PendingMessageReorderResponse {
+  readonly pending_revision: number
+  readonly items: readonly PendingMessageSummary[]
+}
+
+export interface SessionTimelineQuery extends PageQuery {
+  readonly agent_id?: string
+  readonly role?: 'system' | 'user' | 'assistant' | 'tool'
+  readonly query?: string
+}
+
+export interface SessionTimelineEntry extends MessageDocument {
+  readonly agent_name: string
+  readonly parent_agent_id: string | null
 }
 
 export interface ArchiveTaskRequest {
@@ -884,20 +930,27 @@ export interface MessageDocument extends Revisioned {
 | POST | `/api/v1/sessions/:session_id/archive` | `ExpectedRevisionRequest` | `SessionSummary` |
 | POST | `/api/v1/sessions/:session_id/restore` | `ExpectedRevisionRequest` | `SessionSummary` |
 | GET | `/api/v1/sessions/:session_id/snapshot` | 无 | `SessionSnapshot` |
+| GET | `/api/v1/sessions/:session_id/timeline` | `SessionTimelineQuery` | `Page<SessionTimelineEntry>` |
 | GET | `/api/v1/sessions/:session_id/agents` | `PageQuery` | `Page<AgentSummary>` |
 | POST | `/api/v1/sessions/:session_id/agents` | `CreateSessionAgentRequest` | `SessionAgentCreateResponse`，状态 `201` |
 | GET | `/api/v1/tasks` | `TaskPageQuery` | `Page<TaskSummary>` |
 | POST | `/api/v1/tasks` | `CreateTaskRequest` | `TaskSummary`，状态 `201` |
 | GET | `/api/v1/tasks/:task_id` | 无 | `TaskDetail` |
+| PATCH | `/api/v1/tasks/:task_id` | `UpdateTaskRequest` | `TaskSummary` |
 | GET | `/api/v1/tasks/:task_id/agents` | `TaskAgentPageQuery` | `Page<AgentSummary>` |
 | POST | `/api/v1/tasks/:task_id/archive` | `ArchiveTaskRequest` | `TaskSummary` |
 | POST | `/api/v1/tasks/:task_id/restore` | `RestoreTaskRequest` | `TaskSummary` |
 | DELETE | `/api/v1/tasks/:task_id` | `ExpectedRevisionQuery` | `{ ok: true }`；只执行受控清理 |
 | POST | `/api/v1/tasks/:task_id/agents` | `CreateAgentRequest` | `AgentSummary`，状态 `201` |
 | GET | `/api/v1/agents/:agent_id` | 无 | `AgentDetail` |
+| PATCH | `/api/v1/agents/:agent_id` | `UpdateAgentRequest` | `AgentSummary` |
 | POST | `/api/v1/agents/:agent_id/messages` | `EnqueueMessageRequest` + `IdempotencyHeaders` | `EnqueueMessageResponse`，状态 `202` |
 | GET | `/api/v1/messages/:message_id` | 无 | `MessageDocument` |
 | GET | `/api/v1/pending-messages/:pending_message_id` | 无 | `PendingMessageSummary` |
+| GET | `/api/v1/agents/:agent_id/pending-messages` | `PageQuery` | `Page<PendingMessageSummary>` |
+| PATCH | `/api/v1/pending-messages/:pending_message_id` | `UpdatePendingMessageRequest` | `PendingMessageMutationResponse` |
+| DELETE | `/api/v1/pending-messages/:pending_message_id` | `ExpectedRevisionQuery` | `{ ok: true; pending_revision: number }` |
+| POST | `/api/v1/agents/:agent_id/pending-messages/reorder` | `ReorderPendingMessagesRequest` | `PendingMessageReorderResponse` |
 | POST | `/api/v1/agents/:agent_id/cancel` | `CancelRunRequest` | `RunSummary` |
 | POST | `/api/v1/agents/:agent_id/retry` | `RetryRunRequest` | 新 `RunSummary`，状态 `202` |
 
@@ -906,6 +959,12 @@ export interface MessageDocument extends Revisioned {
 `POST /api/v1/tasks/:task_id/sessions` 在一个 Store 事务中创建 aggregate Session、Root Agent、AgentSession、Assignment、可选初始 Context 和设置 `initial_step_pending=true` 的 `READY` Run。`POST /api/v1/sessions/:session_id/agents` 当前要求 `parent_agent_id`，只创建复用该 aggregate Session 的 Subagent，并同样设置 `initial_step_pending=true`。两个创建响应都返回 Assignment 状态和 `READY` Run 关联；Server 在提交后 kick 对应 Agent。
 
 `Session` 是用户可见资源。`AgentSessionRuntimeSummary` 是每个 Agent 的内部运行资源。它们使用不同的查询和 ID 语义。`Workspace.root` 固定为 `.`，不接受客户端路径。
+
+Task 标题修改要求 Task、Workspace 均处于活动状态。Agent 修改要求 Task、aggregate Session 和 Workspace 均处于活动状态，且目标 Agent 没有非终态 Run。Server 使用最终 Model Reference 和 reasoning effort 执行 Profile 校验，并验证最终 Policy preset；成功值只影响后续新 Step 和 ModelAttempt。
+
+PendingMessage 入队、编辑、撤回、重排和 `BeginStep` 消费都递增 AgentSession `pending_revision`。编辑只接受 `origin=user` 的 Message。重排请求必须恰好包含当前 AgentSession 的完整 PendingMessage ID 集合，不能跨 AgentSession、遗漏、重复或增加 ID。所有操作与 `BeginStep` 共享 Store 串行写入边界；对象已经消费时返回 `404 PENDING_MESSAGE_NOT_FOUND`，revision 或集合变化返回 `409 REVISION_CONFLICT` 或 `409 PENDING_MESSAGE_SET_CONFLICT`。
+
+Session timeline 按 `(created_at, message_id)` 排序，使用 `session:<session_id>:timeline` collection revision。`query` 使用确定性的 Unicode lowercase substring 匹配，不执行 locale collation。分页只返回 Message 和 Agent 安全摘要，不内联 Context、Result 或 Artifact bytes。
 
 归档冲突返回 `409 TASK_NOT_ARCHIVABLE`。归档 Task 的修改返回 `409 TASK_ARCHIVED`。清理引用冲突返回 `409 PURGE_REFERENCE_CONFLICT`。
 
@@ -1226,6 +1285,29 @@ export interface ResultDocument {
   readonly truncated: boolean
   readonly created_at: string
 }
+
+export interface ArtifactMetadata {
+  readonly artifact_id: string
+  readonly producer_call_id: string | null
+  readonly workspace_id: string | null
+  readonly task_id: string | null
+  readonly session_id: string | null
+  readonly agent_id: string | null
+  readonly sha256: string
+  readonly byte_length: number
+  readonly media_type: string
+  readonly created_at: string
+}
+
+export interface ArtifactPageQuery extends PageQuery {
+  readonly workspace_id?: string
+  readonly task_id?: string
+  readonly session_id?: string
+  readonly agent_id?: string
+  readonly producer_call_id?: string
+  readonly media_type?: string
+  readonly ownership?: 'owned' | 'direct' | 'all'
+}
 ```
 
 | Method | Route | Request | Response |
@@ -1239,17 +1321,19 @@ export interface ResultDocument {
 | POST | `/api/v1/calls/:call_id/answer` | `AnswerCallRequest` | `CallDecisionResponse` |
 | GET | `/api/v1/results/:result_id` | 无 | `ResultDocument` |
 | POST | `/api/v1/results/:result_id/include` | `IncludeResultRequest` | `ContextItemSummary`，状态 `201` |
+| GET | `/api/v1/artifacts` | `ArtifactPageQuery` | `Page<ArtifactMetadata>` |
+| GET | `/api/v1/artifacts/:artifact_id/metadata` | 无 | `ArtifactMetadata` |
 | GET | `/api/v1/artifacts/:artifact_id` | `ArtifactHeaders` | Artifact bytes、`ETag=sha256`；Range 成功返回 `206` |
 
 approve/reject 只接受 `state=WAITING` 且 `wait_reason=user_input` 的 Call。`ask_user` Call 必须使用 `answer`，不能使用 approve。`answer` 同时处理 `ask_user`、Policy `ask` 和 Auto Review 未通过后的 `policy_approval`，要求 `expected_revision` 匹配；答案无效返回 `422 USER_INPUT_INVALID`。批准 Policy Call 后重新进入 `QUEUED`，回答 `ask_user` 后创建 Result 并进入 `TERMINAL`。`state=WAITING` 且 `wait_reason=policy_review` 的 Call 必须等待 Policy Auto Review 完成或被取消。Direct Call 请求键冲突返回 `409 DIRECT_REQUEST_KEY_CONFLICT`。
 
 当前架构不提供 Direct Call、其 Result 或 Artifact 的删除 Route。这些对象永久保留，以保证相同 Idempotency-Key 可以返回原 Call。Task 的受控清理不得删除它们。存储增长限制见 01 和 Level 2。
 
-除 SSE 外，Artifact 下载是 SuccessEnvelope 的唯一核心例外。完整响应返回 `200`、`Content-Type`、`Content-Length`、`Accept-Ranges: bytes` 和带引号的 SHA-256 `ETag`。合法单区间请求返回 `206` 和 `Content-Range`。无效或多区间请求返回 `416 RANGE_NOT_SATISFIABLE`。错误仍使用 `ErrorEnvelope`。
+SSE、Artifact 下载、CORE-33 OpenAPI document 和 CORE-34 Prometheus text 不使用 `SuccessEnvelope`。Artifact 完整响应返回 `200`、`Content-Type`、`Content-Length`、`Accept-Ranges: bytes` 和带引号的 SHA-256 `ETag`。合法单区间请求返回 `206` 和 `Content-Range`。无效或多区间请求返回 `416 RANGE_NOT_SATISFIABLE`。错误仍使用 `ErrorEnvelope`。
 
 ## 12. 完整前端 HTTP Route
 
-本节定义 CORE-01 至 CORE-23，并补充 Call 领域的 CALL-07。所有响应使用 `SuccessEnvelope<T>`。所有读取 Route 都是只读操作。它们不得创建业务对象、推进 `state_revision` 或发布 `entity.changed`。
+本节定义 CORE-01 至 CORE-35，并补充 Call 领域的 CALL-07。除上文明确的 wire 例外外，响应使用 `SuccessEnvelope<T>`。所有读取 Route 都是只读操作。它们不得创建业务对象、推进 `state_revision` 或发布 `entity.changed`。
 
 ```ts
 export interface ContextItemDetail extends ContextItemSummary {
@@ -1484,6 +1568,20 @@ export interface GoalDocument {
   }
 }
 
+export interface TraceRecord {
+  readonly sequence: number
+  readonly trace_id: string
+  readonly span_id: string
+  readonly component: 'http'
+  readonly method: string
+  readonly route: string
+  readonly status: number
+  readonly started_at: string
+  readonly ended_at: string
+  readonly duration_ms: number
+  readonly error_code: string | null
+}
+
 export interface RuntimeDiagnostics {
   readonly instance_epoch: string
   readonly state_revision: string
@@ -1553,6 +1651,18 @@ export interface RuntimeStorageStats {
 | CALL-07 | POST | `/api/v1/calls/:call_id/answer` | `AnswerCallRequest` | `CallDecisionResponse` |
 | CORE-22 | GET | `/api/v1/runtime/logs` | `RuntimeRecordQuery` | `RuntimeRecordWindow<StructuredLogRecord>` |
 | CORE-23 | GET | `/api/v1/runtime/agent-ops` | `RuntimeRecordQuery` | `RuntimeRecordWindow<AgentOpsRecord>` |
+| CORE-24 | PATCH | `/api/v1/tasks/:task_id` | `UpdateTaskRequest` | `TaskSummary` |
+| CORE-25 | PATCH | `/api/v1/agents/:agent_id` | `UpdateAgentRequest` | `AgentSummary` |
+| CORE-26 | GET | `/api/v1/agents/:agent_id/pending-messages` | `PageQuery` | `Page<PendingMessageSummary>` |
+| CORE-27 | PATCH | `/api/v1/pending-messages/:pending_message_id` | `UpdatePendingMessageRequest` | `PendingMessageMutationResponse` |
+| CORE-28 | DELETE | `/api/v1/pending-messages/:pending_message_id` | `ExpectedRevisionQuery` | `{ ok: true; pending_revision: number }` |
+| CORE-29 | POST | `/api/v1/agents/:agent_id/pending-messages/reorder` | `ReorderPendingMessagesRequest` | `PendingMessageReorderResponse` |
+| CORE-30 | GET | `/api/v1/sessions/:session_id/timeline` | `SessionTimelineQuery` | `Page<SessionTimelineEntry>` |
+| CORE-31 | GET | `/api/v1/artifacts` | `ArtifactPageQuery` | `Page<ArtifactMetadata>` |
+| CORE-32 | GET | `/api/v1/artifacts/:artifact_id/metadata` | 无 | `ArtifactMetadata` |
+| CORE-33 | GET | `/api/v1/openapi.json` | 无 | OpenAPI 3.1 document；不是 `SuccessEnvelope` |
+| CORE-34 | GET | `/api/v1/runtime/metrics` | 无 | Prometheus 0.0.4 text；不是 `SuccessEnvelope` |
+| CORE-35 | GET | `/api/v1/runtime/traces` | `RuntimeRecordQuery` | `RuntimeRecordWindow<TraceRecord>` |
 
 CORE-05 至 CORE-08 的 ID 数组必须包含 1 至 1,000 个唯一值。Store 在一个 SQLite 只读事务中读取全部对象和 `state_revision`。`items` 按请求 ID 顺序返回。不存在的 ID 按请求顺序进入 `missing_ids`。
 
@@ -1562,7 +1672,9 @@ CORE-10 至 CORE-12 使用 `frontend_ingress_requests` 持久化 replay。账本
 
 CORE-16 的 `collection_revision` 使用 Session `context_revision`。CORE-17 使用独立 `agent:<agent_id>:projection-decisions` collection revision。Projection Decision 写入或重置不得改变 Context revision 或实例 `state_revision`，也不得发布业务 `entity.changed`。
 
-CORE-19 至 CORE-21 只返回安全摘要。CORE-22 和 CORE-23 返回有界进程内诊断窗口，不返回 Prompt、Provider 请求、Secret、Pair 文件内容、SQLite 路径、Artifact 根路径、完整参数/结果正文或维护写操作。CORE-22 使用 `StructuredLogRecord` 的白名单字段；CORE-23 使用 `AgentOpsRecord` 的 `sequence`、`event`、`occurredAt`、脱敏 `attributes` 和 `digest`。两条窗口 Route 都不提供 replay 或 `state_revision` 语义。
+CORE-19 至 CORE-21 只返回安全摘要。CORE-22、CORE-23 和 CORE-35 返回有界进程内诊断窗口，不返回 Prompt、Provider 请求、Secret、Pair 文件内容、SQLite 路径、Artifact 根路径、完整参数/结果正文或维护写操作。CORE-22 使用 `StructuredLogRecord` 的白名单字段；CORE-23 使用 `AgentOpsRecord` 的 `sequence`、`event`、`occurredAt`、脱敏 `attributes` 和 `digest`；CORE-35 只返回 HTTP span 的模块、route pattern、method、status、耗时和错误码。三条窗口 Route 都不提供 replay 或 `state_revision` 语义。
+
+CORE-33 必须从当前进程实际注册的非 `HEAD` Route 和请求 Schema 派生 path、method、params、query、headers 和 body；不得维护第二份手写 Route 清单。文档必须把 `/api/v1/*` 标记为普通设备白名单 Access，并把两个 Health Route 标记为无白名单探针；安全描述必须明确客户端 Header 不是强身份认证 secret。CORE-34 只使用固定低基数 label，不得使用 URL 原文、路径、正文、Agent ID、Call ID、client ID 或 correlation ID。
 
 ## 13. 状态码与错误
 
@@ -1576,6 +1688,7 @@ CORE-19 至 CORE-21 只返回安全摘要。CORE-22 和 CORE-23 返回有界进�
 | 客户端未验证 | 403 | `CLIENT_UNVERIFIED` |
 | 对象不存在 | 404 | 对应领域的 `*_NOT_FOUND` |
 | revision、cursor 或请求键冲突 | 409 | 对应稳定错误码 |
+| PendingMessage 完整集合不匹配 | 409 | `PENDING_MESSAGE_SET_CONFLICT` |
 | 请求或 Snapshot 过大 | 413 | `REQUEST_TOO_LARGE`、`SNAPSHOT_TOO_LARGE` |
 | 同步手动 Compaction 失败 | 502 | `COMPACTION_FAILED` |
 | health-only 启动阻断 | 503 | `PAIR_FILE_INVALID`、`MIGRATION_FAILED`、`STORE_UNAVAILABLE`、`RECOVERY_INCOMPLETE` |
