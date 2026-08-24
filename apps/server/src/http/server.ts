@@ -1,6 +1,5 @@
 import type { ServerOptions } from 'node:https'
 import { createReadStream } from 'node:fs'
-import { resolve } from 'node:path'
 import Fastify, {
   type FastifyInstance,
   type FastifyReply,
@@ -26,7 +25,6 @@ import type { AgentRuntime } from '../modules/agent/runtime.js'
 import type { CapabilityRegistry } from '../modules/capability/registry.js'
 import type { ConfigRuntime } from '../modules/config/runtime.js'
 import {
-  DEFAULT_CONTEXT_BUDGET,
   modelReferenceForProviderModel,
   type HarnessConfig
 } from '../modules/config/schema.js'
@@ -37,6 +35,11 @@ import type { HttpTraceRecorder, HttpTraceStart } from '../modules/observability
 import type { MetricsRegistry } from '../modules/observability/metrics.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../modules/observability/structured-log.js'
 import { resolveConfiguredModelHarnessProfile } from '../modules/model/model-profile.js'
+import { WorkspaceRegistry, type WorkspaceRegistryRecord } from '../modules/workspace/registry.js'
+import { WorkspaceRuntimeManager } from '../modules/workspace/runtime-manager.js'
+import { currentWorkspaceComponents, workspaceComponentsContext } from '../modules/workspace/context.js'
+import type { BuiltComponents } from '../modules/workspace/types.js'
+import type { ExecutorClient } from '../modules/executor/client.js'
 import type {
   CallPageFilter,
   FrontendIngress,
@@ -58,7 +61,6 @@ const Id = Type.String({ minLength: 1, maxLength: 128, maxUtf8Bytes: 128, patter
 const Text = Type.String({ minLength: 1, maxLength: 1048576, maxUtf8Bytes: 1048576 })
 const ModelRef = Type.String({ minLength: 3, maxLength: 512, maxUtf8Bytes: 512, format: 'lens-model-ref' })
 const Identifier = Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:-]+$' })
-const AgentProfileId = Type.String({ minLength: 1, maxLength: 128, pattern: '^[a-z0-9][a-z0-9._-]{0,127}$' })
 const ShortText = Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 })
 const Rfc3339Utc = Type.String({ format: 'rfc3339-utc' })
 const Revision = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })
@@ -123,17 +125,23 @@ const TaskPatchBody = Type.Object({
   title: Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 }),
   expected_revision: Revision
 }, { additionalProperties: false })
-const WorkspaceBody = Type.Object({ name: ShortText }, { additionalProperties: false })
-const WorkspacePatchBody = Type.Object({ name: ShortText, expected_revision: Revision }, { additionalProperties: false })
-const SessionPatchBody = Type.Object({ title: ShortText, expected_revision: Revision }, { additionalProperties: false })
+const WorkspaceCreateBody = Type.Object({
+  name: ShortText,
+  root: Type.String({ minLength: 1, maxLength: 4096 }),
+  create_if_missing: Type.Optional(Type.Boolean())
+}, { additionalProperties: false })
+const WorkspaceRenameBody = Type.Object({ name: ShortText }, { additionalProperties: false })
 const ArchiveQuery = Type.Union([Type.Literal('active'), Type.Literal('archived'), Type.Literal('all')])
+const WorkspaceListQuery = Type.Object({
+  archive: Type.Optional(ArchiveQuery)
+}, { additionalProperties: false })
 const WorkspacePageQuery = Type.Object({
   ...PageQueryProperties,
   archive: Type.Optional(ArchiveQuery)
 }, { additionalProperties: false })
+const SessionPatchBody = Type.Object({ title: ShortText, expected_revision: Revision }, { additionalProperties: false })
 const SessionBody = Type.Object({
   title: ShortText,
-  agent_profile: Type.Optional(AgentProfileId),
   model_reference: Type.Optional(ModelRef),
   model_reasoning_effort: Type.Optional(Identifier),
   policy_preset: Type.Optional(ShortText),
@@ -142,7 +150,6 @@ const SessionBody = Type.Object({
 const SessionAgentBody = Type.Object({
   parent_agent_id: Id,
   name: ShortText,
-  agent_profile: Type.Optional(AgentProfileId),
   model_reference: Type.Optional(ModelRef),
   model_reasoning_effort: Type.Optional(Identifier),
   policy_preset: Type.Optional(ShortText),
@@ -150,7 +157,6 @@ const SessionAgentBody = Type.Object({
 }, { additionalProperties: false })
 const AgentBody = Type.Object({
   name: ShortText,
-  agent_profile: Type.Optional(AgentProfileId),
   model_reference: Type.Optional(ModelRef),
   model_reasoning_effort: Type.Optional(Identifier),
   policy_preset: Type.Optional(ShortText),
@@ -348,21 +354,40 @@ function normalizeCallPageFilter(query: CallPageQueryInput): CallPageFilter {
   }
 }
 
-export interface ServerDependencies {
-  readonly workspaceRoot: string
+export interface ServerConstructorDependencies {
+  readonly installRoot: string
+  readonly workspaceStorageRoot: string
   readonly config: ConfigRuntime
   readonly pair: PairStore
-  readonly store: LensStore
-  readonly registry: CapabilityRegistry
   readonly events: EventBus
-  readonly directCalls: DirectCallRuntime
-  readonly agentRuntime: AgentRuntime
+  readonly workspaceRegistry: WorkspaceRegistry
+  readonly workspaceRuntimeManager: WorkspaceRuntimeManager
   readonly readiness: ReadinessState
   readonly agentOps: AgentOpsRecorder
   readonly logs?: StructuredLogRecorder
   readonly metrics: MetricsRegistry
   readonly traces: HttpTraceRecorder
   readonly tls?: ServerOptions
+}
+
+export interface ServerDependencies extends ServerConstructorDependencies {
+  // Resolved per-request from the active Workspace (see workspace/context.ts)
+  // rather than being fixed values — every existing route handler below
+  // reads these fresh off `dependencies` each time rather than destructuring
+  // once, so this is the only change needed to make ~100 call sites
+  // Workspace-aware without touching each one individually.
+  readonly store: LensStore
+  readonly registry: CapabilityRegistry
+  readonly directCalls: DirectCallRuntime
+  readonly agentRuntime: AgentRuntime
+  readonly workspaceRoot: string
+  readonly artifactsDir: string
+  // The Executor gRPC connection is shared across all workspaces (see
+  // workspace/runtime-manager.ts), so reading it off whichever workspace
+  // happens to be resolved for this request is safe even for
+  // workspace-management routes (e.g. workspace creation) that aren't
+  // conceptually "about" any one workspace.
+  readonly executor: ExecutorClient
 }
 
 export interface ReadinessBlocker {
@@ -379,7 +404,17 @@ export function createReadinessState(): ReadinessState {
   return { mode: 'health_only', blocker: null }
 }
 
-export function createServer(dependencies: ServerDependencies): FastifyInstance {
+export function createServer(input: ServerConstructorDependencies): FastifyInstance {
+  const dependencies: ServerDependencies = {
+    ...input,
+    get store() { return currentWorkspaceComponents().store },
+    get registry() { return currentWorkspaceComponents().registry },
+    get directCalls() { return currentWorkspaceComponents().directCalls },
+    get agentRuntime() { return currentWorkspaceComponents().agentRuntime },
+    get workspaceRoot() { return currentWorkspaceComponents().workspaceRoot },
+    get artifactsDir() { return currentWorkspaceComponents().artifactsDir },
+    get executor() { return currentWorkspaceComponents().executor }
+  }
   const app = Fastify({
     logger: false,
     bodyLimit: 4 * 1024 * 1024,
@@ -395,31 +430,70 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   app.decorateRequest('correlationId', '')
   app.decorateRequest('stableErrorCode', null)
   registerHttpLogging(app, dependencies.logs, dependencies.metrics, dependencies.traces)
-  app.addHook('onRequest', async (request) => {
-    request.correlationId = request.id
-    if (dependencies.readiness.mode === 'health_only') {
-      const pathname = request.url.split('?')[0] ?? ''
-      if (pathname !== '/health/live' && pathname !== '/health/ready') {
-        const blocker = dependencies.readiness.blocker
-        throw lensError(
-          blocker?.code ?? 'STARTUP_PENDING',
-          blocker?.message ?? 'The server has not finished starting.',
-          503,
-          { details: { readiness: 'health_only' } }
-        )
+  app.addHook('onRequest', (request, _reply, done) => {
+    // Node's AsyncLocalStorage#enterWith does NOT reliably survive across
+    // Fastify's onRequest -> preValidation -> handler boundary (Fastify's
+    // hook runner does not causally chain those phases from this hook's own
+    // promise the way a plain `await` chain would) — confirmed empirically:
+    // route handlers saw "no Workspace context active" despite enterWith()
+    // being called here. The standard fix is to do all async prep first,
+    // then call `done()` *synchronously inside* AsyncLocalStorage#run(),
+    // so the rest of the request pipeline is causally nested inside that
+    // call frame instead of merely following it.
+    void (async () => {
+      request.correlationId = request.id
+      if (dependencies.readiness.mode === 'health_only') {
+        const pathname = request.url.split('?')[0] ?? ''
+        if (pathname !== '/health/live' && pathname !== '/health/ready') {
+          const blocker = dependencies.readiness.blocker
+          done(lensError(
+            blocker?.code ?? 'STARTUP_PENDING',
+            blocker?.message ?? 'The server has not finished starting.',
+            503,
+            { details: { readiness: 'health_only' } }
+          ))
+          return
+        }
       }
-    }
-    if (!request.url.startsWith('/api/v1/')) return
-    const identity = identifyClient(request.headers)
-    await dependencies.pair.authorize(identity)
-    request.trustedIngress = {
-      source: 'user',
-      clientId: identity.clientId,
-      clientKind: identity.clientKind,
-      correlationId: request.id,
-      transport: dependencies.config.current.tls.enabled ? 'https' : 'http',
-      remoteAddress: request.ip
-    }
+      let components: BuiltComponents | undefined
+      if (dependencies.readiness.mode === 'full') {
+        // The header is preferred (every fetch-based request can set it);
+        // the query param exists only because native browser EventSource
+        // (used for /api/v1/events) cannot send custom headers at all.
+        const queryWorkspaceId = new URL(request.url, 'http://internal').searchParams.get('workspace_id')
+        const requestedWorkspaceId = oneHeaderValue(request.headers['x-lens-workspace-id'])
+          ?? (queryWorkspaceId ?? undefined)
+          ?? 'workspace:default'
+        try {
+          components = await dependencies.workspaceRuntimeManager.get(requestedWorkspaceId)
+        } catch (error) {
+          done(error instanceof Error ? error : new Error(String(error)))
+          return
+        }
+      }
+      if (request.url.startsWith('/api/v1/')) {
+        try {
+          const identity = identifyClient(request.headers)
+          await dependencies.pair.authorize(identity)
+          request.trustedIngress = {
+            source: 'user',
+            clientId: identity.clientId,
+            clientKind: identity.clientKind,
+            correlationId: request.id,
+            transport: dependencies.config.current.tls.enabled ? 'https' : 'http',
+            remoteAddress: request.ip
+          }
+        } catch (error) {
+          done(error instanceof Error ? error : new Error(String(error)))
+          return
+        }
+      }
+      if (components === undefined) {
+        done()
+        return
+      }
+      workspaceComponentsContext.run(components, () => done())
+    })()
   })
 
   app.addHook('preValidation', async (request) => {
@@ -492,11 +566,15 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     })
   )
 
-  app.get('/api/v1/events', { schema: { querystring: Empty, headers: EventHeaders } }, async (request, reply) => streamEvents(
+  app.get('/api/v1/events', { schema: {
+    querystring: Type.Object({ workspace_id: Type.Optional(Id) }, { additionalProperties: false }),
+    headers: EventHeaders
+  } }, async (request, reply) => streamEvents(
     request,
     reply,
     dependencies.events,
-    requireIngress(request).clientId
+    requireIngress(request).clientId,
+    currentWorkspaceComponents().workspaceId
   ))
 
   app.get('/api/v1/openapi.json', { schema: { querystring: Empty } }, async (_request, reply) =>
@@ -504,6 +582,14 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   )
 
   app.get('/api/v1/config', { schema: { querystring: Empty } }, async (request) => success(dependencies.config.document, request.id))
+  app.post('/api/v1/config/validate', {
+    schema: { body: Type.Object({
+      content: Type.String({ maxLength: 2097152, maxUtf8Bytes: 2097152 })
+    }, { additionalProperties: false }) }
+  }, async (request) => {
+    const result = dependencies.config.validate(request.body.content)
+    return success({ valid: result.valid, normalized_digest: result.normalizedDigest, errors: result.errors }, request.id)
+  })
   app.put('/api/v1/config', {
     schema: { body: Type.Object({
       content: Type.String({ maxLength: 2097152, maxUtf8Bytes: 2097152 }),
@@ -528,56 +614,79 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   }, '/api/v1/capabilities', { kind: request.query.kind ?? null, query: request.query.query ?? null }, request.query,
   dependencies, (item) => [item.kind, item.capability_id, item.definition_version]), request.id))
 
-  app.get('/api/v1/workspaces', { schema: { querystring: WorkspacePageQuery } }, async (request) => success(
-    paginateStorePage(
-      (window) => dependencies.store.workspacePage(request.query.archive ?? 'active', window),
-      '/api/v1/workspaces', { archive: request.query.archive ?? 'active' }, request.query, dependencies,
-      (item) => [String(item.created_at), String(item.workspace_id)]
-    ), request.id
-  ))
-  app.post('/api/v1/workspaces', { schema: { body: WorkspaceBody } }, async (request, reply) => reply.status(201).send(success(
-    await dependencies.store.createWorkspace(request.body.name), request.id
-  )))
+  app.get('/api/v1/workspaces', { schema: { querystring: WorkspaceListQuery } }, async (request) => success({
+    items: dependencies.workspaceRegistry.list(request.query.archive === 'all' || request.query.archive === 'archived')
+      .filter((record) => request.query.archive === 'archived' ? record.archived_at !== null : true)
+      .map(workspaceRegistryRecordToApi),
+    next_cursor: null
+  }, request.id))
+  // Browses the Executor's allowed-parent directory (independent of any
+  // already-registered Workspace) so the frontend's "Create Workspace"
+  // folder picker can navigate before a Workspace exists — see
+  // ListAllowedParent in proto/executor.proto.
+  app.get('/api/v1/workspaces/browse', { schema: {
+    querystring: Type.Object({ path: Type.Optional(Type.String({ maxLength: 4096 })) }, { additionalProperties: false })
+  } }, async (request) => {
+    const result = await dependencies.executor.listAllowedParent(request.query.path ?? '')
+    return success({
+      allowed_parent_dir: result.allowedParentDir,
+      relative_path: result.relativePath,
+      entries: result.entries.map((entry) => ({ name: entry.name, is_directory: entry.isDirectory }))
+    }, request.id)
+  })
+  app.post('/api/v1/workspaces', { schema: { body: WorkspaceCreateBody } }, async (request, reply) => {
+    const validated = await dependencies.executor.validateRoot(
+      request.body.root, request.body.create_if_missing === true
+    )
+    const record = await dependencies.workspaceRegistry.create(
+      request.body.name, validated.resolvedRoot, dependencies.workspaceStorageRoot
+    )
+    return reply.status(201).send(success(workspaceRegistryRecordToApi(record), request.id))
+  })
   app.get('/api/v1/workspaces/:workspace_id', { schema: {
     params: IdParams('workspace_id'), querystring: Empty
   } }, async (request) => success(
-    dependencies.store.workspaceDetail(request.params.workspace_id), request.id
+    workspaceRegistryRecordToApi(dependencies.workspaceRegistry.get(request.params.workspace_id)), request.id
   ))
   app.patch('/api/v1/workspaces/:workspace_id', { schema: {
-    params: IdParams('workspace_id'), body: WorkspacePatchBody
+    params: IdParams('workspace_id'), body: WorkspaceRenameBody
   } }, async (request) => success(
-    await dependencies.store.updateWorkspace(
-      request.params.workspace_id, request.body.expected_revision, request.body.name
-    ), request.id
+    workspaceRegistryRecordToApi(await dependencies.workspaceRegistry.rename(request.params.workspace_id, request.body.name)),
+    request.id
   ))
   app.post('/api/v1/workspaces/:workspace_id/archive', { schema: {
-    params: IdParams('workspace_id'), body: ExpectedRevisionBody
+    params: IdParams('workspace_id'), body: Empty
   } }, async (request) => success(
-    await dependencies.store.archiveWorkspace(request.params.workspace_id, request.body.expected_revision), request.id
+    workspaceRegistryRecordToApi(await dependencies.workspaceRegistry.setArchived(request.params.workspace_id, true)),
+    request.id
   ))
   app.post('/api/v1/workspaces/:workspace_id/restore', { schema: {
-    params: IdParams('workspace_id'), body: ExpectedRevisionBody
+    params: IdParams('workspace_id'), body: Empty
   } }, async (request) => success(
-    await dependencies.store.restoreWorkspace(request.params.workspace_id, request.body.expected_revision), request.id
+    workspaceRegistryRecordToApi(await dependencies.workspaceRegistry.setArchived(request.params.workspace_id, false)),
+    request.id
   ))
   app.get('/api/v1/workspaces/:workspace_id/tasks', { schema: {
     params: IdParams('workspace_id'), querystring: WorkspacePageQuery
-  } }, async (request) => success(
-    paginateStorePage(
-      (window) => dependencies.store.workspaceTasksPage(
-        request.params.workspace_id, request.query.archive ?? 'active', window
-      ),
-      `/api/v1/workspaces/${request.params.workspace_id}/tasks`,
-      { archive: request.query.archive ?? 'active', workspace_id: request.params.workspace_id },
-      request.query, dependencies,
-      (item) => [String(item.created_at), String(item.task_id)]
-    ), request.id
-  ))
+  } }, async (request) => {
+    const scoped = await dependencies.workspaceRuntimeManager.get(request.params.workspace_id)
+    return success(
+      paginateStorePage(
+        (window) => scoped.store.taskPage(request.query.archive ?? 'active', window),
+        `/api/v1/workspaces/${request.params.workspace_id}/tasks`,
+        { archive: request.query.archive ?? 'active', workspace_id: request.params.workspace_id },
+        request.query, dependencies,
+        (item) => [String(item.created_at), String(item.task_id)]
+      ), request.id
+    )
+  })
   app.post('/api/v1/workspaces/:workspace_id/tasks', { schema: {
     params: IdParams('workspace_id'), body: TaskBody
-  } }, async (request, reply) => reply.status(201).send(success(
-    await dependencies.store.createTask(request.body.title, request.params.workspace_id), request.id
-  )))
+  } }, async (request, reply) => {
+    const scoped = await dependencies.workspaceRuntimeManager.get(request.params.workspace_id)
+    return reply.status(201).send(success(await scoped.store.createTask(request.body.title), request.id))
+  })
+
 
   app.get('/api/v1/tasks', { schema: { querystring: Type.Object({
     ...PageQueryProperties,
@@ -610,7 +719,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
     params: IdParams('task_id'), body: SessionBody
   } }, async (request, reply) => {
     const current = dependencies.config.current
-    const role = resolveCreationRole(current, 'agent', request.body.agent_profile)
+    const role = current.roles.agent
     const model = request.body.model_reference ?? role.model
     const modelReasoningEffort = request.body.model_reasoning_effort ?? role.modelReasoningEffort
     const policyPreset = request.body.policy_preset ?? role.policyPreset
@@ -699,7 +808,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       throw lensError('AGENT_PARENT_INVALID', 'The Parent Agent does not belong to the Session.', 422)
     }
     const current = dependencies.config.current
-    const role = resolveCreationRole(current, 'subagent', request.body.agent_profile)
+    const role = current.roles.subagent
     const model = request.body.model_reference ?? role.model
     const modelReasoningEffort = request.body.model_reasoning_effort ?? role.modelReasoningEffort
     const policyPreset = request.body.policy_preset ?? role.policyPreset
@@ -749,7 +858,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   ))
   app.post('/api/v1/tasks/:task_id/agents', { schema: { params: IdParams('task_id'), body: AgentBody } }, async (request, reply) => {
     const current = dependencies.config.current
-    const role = resolveCreationRole(current, 'agent', request.body.agent_profile)
+    const role = current.roles.agent
     const model = request.body.model_reference ?? role.model
     const modelReasoningEffort = request.body.model_reasoning_effort ?? role.modelReasoningEffort
     const policyPreset = request.body.policy_preset ?? role.policyPreset
@@ -787,7 +896,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
       parseRevision(request.query.expected_revision)
     )
     await dependencies.directCalls.artifactCoordinator.purgeFiles(
-      resolve(dependencies.workspaceRoot, dependencies.config.current.artifacts.directory),
+      dependencies.artifactsDir,
       purged.artifact_paths
     )
     return success({ ok: true }, request.id)
@@ -1608,7 +1717,7 @@ export function createServer(dependencies: ServerDependencies): FastifyInstance 
   })
   app.get('/api/v1/runtime/storage', { schema: { querystring: Empty } }, async (request) => {
     const raw = await dependencies.store.storageStats(
-      resolve(dependencies.workspaceRoot, dependencies.config.current.artifacts.directory)
+      dependencies.artifactsDir
     )
     return success({
       database: {
@@ -1703,24 +1812,11 @@ function assertModelSelection(
   }
 }
 
-function resolveCreationRole(
-  config: Readonly<HarnessConfig>,
-  roleName: 'agent' | 'subagent',
-  profileId: string | undefined
-): Readonly<HarnessConfig['roles']['agent'] | NonNullable<HarnessConfig['agentProfiles']>[string]> {
-  if (profileId === undefined) return config.roles[roleName]
-  const profile = config.agentProfiles?.[profileId]
-  if (profile === undefined) {
-    throw lensError('CONFIG_INVALID', `The Agent Profile "${profileId}" does not exist.`, 422)
-  }
-  if (profile.role !== roleName) {
-    throw lensError('CONFIG_INVALID', `The Agent Profile "${profileId}" is for ${profile.role} Agents.`, 422)
-  }
-  return profile
-}
-
 function registerErrorHandler(app: FastifyInstance): void {
   app.setErrorHandler((error, request, reply) => {
+    if (process.env.LENS_DEBUG_ERRORS === 'true') {
+      console.error('[debug-error]', request.method, request.url, error)
+    }
     if (isLensError(error)) {
       request.stableErrorCode = error.code
       void reply.status(error.httpStatus).send(errorEnvelope(error.code, error.safeMessage, error.retryable, error.details ?? {}, request.id))
@@ -2094,7 +2190,6 @@ function arrayLength(value: unknown): number {
 
 function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<string, unknown>> {
   const config = dependencies.config.current
-  const contextBudget = { ...DEFAULT_CONTEXT_BUDGET, ...(config.contextBudget ?? {}) }
   const models = Object.entries(config.providers).flatMap(([providerId, provider]) =>
     Object.entries(provider.models).map(([modelId, model]) => {
       const modelReference = modelReferenceForProviderModel(providerId, modelId)
@@ -2106,12 +2201,8 @@ function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<s
         harness_profile_id: model.harnessProfile ?? profile.id,
         harness_profile_version: profile.version,
         context_window_tokens: model.contextWindowTokens ?? null,
-        automatic_compaction_threshold_tokens: model.contextWindowTokens === undefined
-          ? null
-          : Math.max(1, model.contextWindowTokens - contextBudget.outputReserveTokens - contextBudget.safetyMarginTokens),
         usage_reliable: model.usageReliable ?? null,
-        cache_supported: model.cacheSupported ?? null,
-        programmatic_tool_calling_supported: model.programmaticToolCallingSupported ?? null
+        cache_supported: model.cacheSupported ?? null
       }
     })
   )
@@ -2158,17 +2249,6 @@ function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<s
     config_digest: dependencies.config.activeDigest,
     catalog_revision: dependencies.registry.digest,
     models,
-    agent_profiles: Object.entries(config.agentProfiles ?? {}).map(([id, profile]) => ({
-      id,
-      role: profile.role,
-      model_reference: profile.model,
-      model_reasoning_effort: profile.modelReasoningEffort,
-      policy_preset: profile.policyPreset,
-      capabilities: [...profile.capabilities],
-      context_strategy: profile.contextStrategy,
-      retry_max_attempts: profile.providerRouting.retryMaxAttempts,
-      fallback_model_references: [...profile.providerRouting.fallback]
-    })),
     model_profiles: [...profiles.values()],
     roles,
     policy_presets: Object.entries(config.policyPresets).map(([name, preset]) => ({
@@ -2213,13 +2293,34 @@ function duplicateHeader(request: FastifyRequest, name: string): boolean {
   return count > 1
 }
 
+function oneHeaderValue(value: string | string[] | undefined): string | undefined {
+  if (value === undefined) return undefined
+  if (Array.isArray(value)) {
+    throw lensError('SCHEMA_INVALID', 'X-Lens-Workspace-Id must appear once.', 400)
+  }
+  return value
+}
+
+function workspaceRegistryRecordToApi(record: WorkspaceRegistryRecord): Readonly<Record<string, unknown>> {
+  return {
+    workspace_id: record.workspace_id,
+    name: record.name,
+    root: record.root,
+    archived_at: record.archived_at,
+    created_at: record.created_at,
+    updated_at: record.updated_at
+  }
+}
+
+
 async function streamEvents(
   request: FastifyRequest,
   reply: FastifyReply,
   bus: EventBus,
-  clientId: string
+  clientId: string,
+  workspaceId: string
 ): Promise<void> {
-  const subscription = await bus.subscribe(clientId)
+  const subscription = await bus.subscribe(clientId, workspaceId)
   reply.hijack()
   reply.raw.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',

@@ -25,6 +25,12 @@ export interface EventSubscription {
 interface Subscriber {
   readonly id: string
   readonly clientId: string | null
+  // If set, only publications tagged with this same workspaceId (via
+  // publish()'s second argument) are delivered to this subscriber; untagged
+  // publications (heartbeats, config/pair reload notices, subscription.ready)
+  // are always delivered regardless of this filter, since they're
+  // process-wide rather than about any one Workspace's activity.
+  readonly workspaceId: string | null
   sequence: number
   readonly queue: RuntimeEvent[]
   readonly waiters: Array<(event: RuntimeEvent | null) => void>
@@ -32,7 +38,12 @@ interface Subscriber {
   bufferedBytes: number
 }
 
-export class EventBus {
+export interface EventPublisher {
+  updateCommittedRevision(revision: bigint): void
+  publish(publication: RuntimeEventPublication): void
+}
+
+export class EventBus implements EventPublisher {
   readonly instanceEpoch = createId('epoch')
   readonly #mutex = new Mutex()
   readonly #subscribers = new Map<string, Subscriber>()
@@ -98,12 +109,13 @@ export class EventBus {
     }))
   }
 
-  async subscribe(clientId?: string): Promise<EventSubscription> {
+  async subscribe(clientId?: string, workspaceId?: string): Promise<EventSubscription> {
     return this.#mutex.runExclusive(() => {
       const id = createId('subscription')
       const subscriber: Subscriber = {
         id,
         clientId: clientId ?? null,
+        workspaceId: workspaceId ?? null,
         sequence: 0,
         queue: [],
         waiters: [],
@@ -138,11 +150,19 @@ export class EventBus {
     }
   }
 
-  publish(publication: RuntimeEventPublication): void {
+  // `workspaceId`, when provided, tags this publication as belonging to one
+  // specific Workspace's activity — subscribers filtering on a *different*
+  // workspaceId will not receive it. Omit it (as the heartbeat/notice
+  // publishers already do) for process-wide events that every subscriber
+  // should see regardless of which Workspace they're viewing.
+  publish(publication: RuntimeEventPublication, workspaceId?: string): void {
     if (publication.kind === 'entity.changed') {
       this.#stateRevision = BigInt(publication.state_revision)
     }
-    for (const subscriber of this.#subscribers.values()) this.#enqueue(subscriber, publication)
+    for (const subscriber of this.#subscribers.values()) {
+      if (subscriber.workspaceId !== null && workspaceId !== undefined && subscriber.workspaceId !== workspaceId) continue
+      this.#enqueue(subscriber, publication)
+    }
   }
 
   #enqueue(subscriber: Subscriber, publication: RuntimeEventPublication): void {
