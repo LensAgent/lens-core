@@ -262,15 +262,12 @@ Model–Harness ABI 必须覆盖 reasoning/thinking 保存与回填、Tool Call/
 - Secret 的环境变量引用或 OpenCode 风格的 Provider 内联值。内联值只在服务端调用 Adapter 时使用；Config HTTP 响应必须脱敏，不能返回值。
 - `agent`、`subagent`、`compactor` 和 `auto-review` 的完整 Runtime Role。
 - 每个 Role 的 Model Reference、reasoning effort、Policy preset、Capability、Context Strategy 和 Provider Routing。
-- 可选的 `agentProfiles` 配置 map。每个 Profile 有稳定 ID、`role=agent|subagent`、同一组模型/effort/Policy/Capability/Context/Provider Routing 字段；它是创建时模板，不是新的 Agent 实体或运行时状态。
 - Auto Review Policy 的超时和输入 byte 预算。
 - Provider retry 和 fallback 顺序。
 - Provider 声明的上下文窗口、缓存能力和可靠 usage 能力。
 - 版本化 Model Harness Profile 和 Model Reference 匹配规则。
 
 四个 Runtime Role 必须使用同一种完整 Schema。Agent 和 Subagent 的 `policyPreset` 必须引用现有预设。Agent、Subagent 和 Compactor 在 v1 必须使用 `contextStrategy=default`。Config Runtime 必须拒绝未知 Context Strategy、Role 模型不支持的 reasoning effort、未知 Policy 预设和不合法的 Capability 选择，并保留最后一次有效配置。Compactor 和 Auto Review 必须把不适用的 Policy、Capability 或 Context 字段设为 `null` 或空数组。Kernel 不得从这些字段授予权限。Compactor 必须通过普通 Model Gateway 和 Provider Adapter 发起 `provider/model` 请求。Auto Review 由 Policy Runtime 调用配置的 Provider Adapter。它只接收固定 Policy 输入，只接受结构化 `approve|escalate`，不得取得 Capability Schema，也不得从输出创建 Call。
-
-`agentProfiles` 使用 Agent/Subagent 的相同创建合同。Profile 的 Policy 必须引用现有预设，模型和 fallback 必须存在且允许该 reasoning effort，Capability 必须通过 Registry 的可配置性校验。创建 Session、Root Agent 或 Subagent 时可以按 `agent_profile` 选择匹配 role 的 Profile；请求显式模型、effort 或 Policy 字段仍可覆盖 Profile 对应的创建默认值。Profile 修改只影响后续创建，不回写既有 Agent。
 
 Harness 使用永久本地 Universal TEL `TokenizerPort`。它是零依赖、Unicode-aware、按 run 分类的模型无关近似估算器，同时提供 `expected` 和 `safe`；`expected` 只用于 UI/诊断，`safe` 用于 context budget、chunking、truncation 和 Compaction。每次请求前仍必须计算带可信度标记的 token estimate；Universal TEL 不是 Provider exact tokenizer，estimate 必须标记为 `estimated`，本地预算必须保持 `budget_verified=false`。不得把字符数、byte 数或 TEL 估算声称为 billing accuracy。Automatic Compaction 由本次 preflight estimate 触发，Provider usage 只用于 postflight 诊断和校准。Provider 拒绝过长输入时，系统仍可以进入 Reactive Compaction。
 
@@ -372,8 +369,6 @@ Task 标题可以在 Task 活动时通过 revision CAS 修改。Agent 名称、M
 PendingMessage 使用 AgentSession 级 `pending_revision` 和对象级 revision。用户可以在 Message 尚未被 `BeginStep` 消费时编辑用户 Message 正文、撤回 PendingMessage，或原子替换同一 AgentSession 的完整 PendingMessage 顺序。编辑、撤回、重排和 `BeginStep` 消费必须复用 Store 串行写入边界；CAS 失败或对象已经消费时返回冲突，不得修改已经进入 Full Context 的 Message。重排不得跨 AgentSession，也不得遗漏或添加当前 PendingMessage 集合中的对象。
 
 ### 7.1 `subagent_create`
-
-HTTP 创建入口可以使用 `agent_profile` 选择匹配 `subagent` role 的 Agent Profile；未选择时使用 `roles.subagent`。该选择只确定创建时的模型、effort、Policy 和 Capability 默认值。
 
 `subagent_create` 至少接受：
 

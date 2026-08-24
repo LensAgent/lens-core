@@ -2,6 +2,7 @@
   "listen": { "host": "127.0.0.1", "port": 4317 },
   "tls": { "enabled": false, "certFile": null, "keyFile": null },
   "database": { "path": "data/lens.db" },
+  "executor": { "address": "executor:50051" },
   "artifacts": { "directory": "artifacts" },
   "persistence": {
     "eventLog": {
@@ -72,6 +73,8 @@
       "read_file": "read_only",
       "glob": "read_only",
       "grep": "read_only",
+      "git_run": "read_only",
+      "internet_search": "read_only",
       "update_plan": "workspace_write",
       "update_todo": "workspace_write",
       "slash_command_list": "read_only",
@@ -89,6 +92,8 @@
       "glob": "read_only",
       "grep": "read_only",
       "terminal_command_run": "external",
+      "git_run": "workspace_write",
+      "internet_search": "read_only",
       "update_plan": "workspace_write",
       "update_todo": "workspace_write",
       "ask_user": "ask",

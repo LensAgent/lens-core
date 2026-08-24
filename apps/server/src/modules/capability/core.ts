@@ -1,17 +1,12 @@
-import { lstat, mkdir, open, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
-import { dirname, relative, resolve, sep } from 'node:path'
 import { Type } from '@sinclair/typebox'
 import type {
   AdapterInput,
   AdapterOutput,
-  ArtifactCandidate,
   CapabilityAdapter,
   CapabilityDefinition
 } from '../../../../../packages/contracts/src/index.js'
 import { lensError, type PolicyValue } from '../../../../../packages/contracts/src/index.js'
 import type { FrontendIngress, LensStore } from '../store/store.js'
-import { restrictedProcessEnvironment } from '../execution/process-environment.js'
-import { runWorker } from '../execution/worker.js'
 import { createCapabilityAdapterManifest } from '../adapters/manifests.js'
 import { HarnessConfigSchema } from '../config/schema.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
@@ -25,6 +20,25 @@ import {
 } from './skill-loader.js'
 import { LspClientPool, lspWorkspacePath } from './lsp-client.js'
 import { Mutex } from '../../shared/mutex.js'
+import type { ExecutorClient } from '../executor/client.js'
+import {
+  executorEditFileDefinition,
+  executorFileReadDefinition,
+  executorFileWriteDefinition,
+  executorGlobDefinition,
+  executorGrepDefinition,
+  executorTerminalCommandRunDefinition,
+  gitRunDefinition,
+  internetSearchDefinition,
+  ExecutorEditFileAdapter,
+  ExecutorFileReadAdapter,
+  ExecutorFileWriteAdapter,
+  ExecutorGlobAdapter,
+  ExecutorGrepAdapter,
+  ExecutorTerminalCommandRunAdapter,
+  GitRunAdapter,
+  InternetSearchAdapter
+} from './executor-adapters.js'
 
 export interface CoreSubagentCreateInput {
   readonly parentAgentId: string
@@ -79,6 +93,7 @@ export function registerCoreCapabilities(
   dependencies: {
     readonly store: LensStore
     readonly workspaceRoot: string
+    readonly executor: ExecutorClient
     readonly workerSettings?: () => { readonly timeoutMs: number; readonly outputLimitBytes: number }
     readonly capabilityInputSettings?: () => { readonly searchResultMaxTokens: number }
     readonly lspSettings?: () => Readonly<Record<string, Readonly<LspServerConfig>>>
@@ -120,23 +135,45 @@ export function registerCoreCapabilities(
   )
   registry.register(echoDefinition, new EchoAdapter(), createCapabilityAdapterManifest(echoDefinition))
   registry.register(
-    fileReadDefinition,
-    new FileReadAdapter(dependencies.workspaceRoot),
-    createCapabilityAdapterManifest(fileReadDefinition)
+    executorFileReadDefinition,
+    new ExecutorFileReadAdapter(dependencies.executor),
+    createCapabilityAdapterManifest(executorFileReadDefinition)
   )
   registry.register(
-    fileWriteDefinition,
-    new FileWriteAdapter(dependencies.workspaceRoot),
-    createCapabilityAdapterManifest(fileWriteDefinition)
+    executorFileWriteDefinition,
+    new ExecutorFileWriteAdapter(dependencies.executor),
+    createCapabilityAdapterManifest(executorFileWriteDefinition)
   )
   registry.register(
-    terminalCommandRunDefinition,
-    new TerminalCommandRunAdapter(dependencies.workspaceRoot, dependencies.workerSettings, dependencies.logs),
-    createCapabilityAdapterManifest(terminalCommandRunDefinition, HarnessConfigSchema.properties.worker)
+    executorTerminalCommandRunDefinition,
+    new ExecutorTerminalCommandRunAdapter(dependencies.executor, dependencies.workerSettings),
+    createCapabilityAdapterManifest(executorTerminalCommandRunDefinition, HarnessConfigSchema.properties.worker)
   )
-  registry.register(editFileDefinition, new EditFileAdapter(dependencies.workspaceRoot), createCapabilityAdapterManifest(editFileDefinition))
-  registry.register(globDefinition, new GlobAdapter(dependencies.workspaceRoot), createCapabilityAdapterManifest(globDefinition))
-  registry.register(grepDefinition, new GrepAdapter(dependencies.workspaceRoot), createCapabilityAdapterManifest(grepDefinition))
+  registry.register(
+    executorEditFileDefinition,
+    new ExecutorEditFileAdapter(dependencies.executor),
+    createCapabilityAdapterManifest(executorEditFileDefinition)
+  )
+  registry.register(
+    executorGlobDefinition,
+    new ExecutorGlobAdapter(dependencies.executor),
+    createCapabilityAdapterManifest(executorGlobDefinition)
+  )
+  registry.register(
+    executorGrepDefinition,
+    new ExecutorGrepAdapter(dependencies.executor),
+    createCapabilityAdapterManifest(executorGrepDefinition)
+  )
+  registry.register(
+    gitRunDefinition,
+    new GitRunAdapter(dependencies.executor),
+    createCapabilityAdapterManifest(gitRunDefinition)
+  )
+  registry.register(
+    internetSearchDefinition,
+    new InternetSearchAdapter(dependencies.executor),
+    createCapabilityAdapterManifest(internetSearchDefinition)
+  )
   registry.register(updatePlanDefinition, new UpdatePlanAdapter(dependencies.store), createCapabilityAdapterManifest(updatePlanDefinition))
   registry.register(updateTodoDefinition, new UpdatePlanAdapter(dependencies.store), createCapabilityAdapterManifest(updateTodoDefinition))
   registry.register(askUserDefinition, new AskUserAdapter(), createCapabilityAdapterManifest(askUserDefinition))
@@ -261,145 +298,6 @@ const echoDefinition: CapabilityDefinition = {
   defaultAssignment: 'all_new_agents',
   timeoutMs: 5000,
   outputLimitBytes: 1048576
-}
-
-const fileReadDefinition: CapabilityDefinition = {
-  id: 'read_file',
-  version: '1.0.0',
-  name: 'Read File',
-  kind: 'tool',
-  shortDescription: 'Read a UTF-8 file under the configured workspace.',
-  searchHints: ['file', 'read', 'workspace'],
-  loadMode: 'deferred',
-  modelSurfaces: ['callable_schema'],
-  inputSchema: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
-  adapterId: 'core.read-file',
-  staticEffectScope: 'read_only',
-  concurrencyAnalyzerId: 'core.file',
-  defaultAssignment: 'all_new_agents',
-  timeoutMs: 30000,
-  outputLimitBytes: 1048576
-}
-
-const fileWriteDefinition: CapabilityDefinition = {
-  id: 'write_file',
-  version: '1.0.0',
-  name: 'Write File',
-  kind: 'tool',
-  shortDescription: 'Write a UTF-8 file under the configured workspace.',
-  searchHints: ['file', 'write', 'workspace'],
-  loadMode: 'deferred',
-  modelSurfaces: ['callable_schema'],
-  inputSchema: Type.Object(
-    { path: Type.String({ minLength: 1 }), content: Type.String() },
-    { additionalProperties: false }
-  ),
-  adapterId: 'core.write-file',
-  staticEffectScope: 'workspace_write',
-  concurrencyAnalyzerId: 'core.file',
-  defaultAssignment: 'all_new_agents',
-  timeoutMs: 30000,
-  outputLimitBytes: 1048576
-}
-
-const terminalCommandRunDefinition: CapabilityDefinition = {
-  id: 'terminal_command_run',
-  version: '1.0.0',
-  name: 'Terminal Command Run',
-  kind: 'tool',
-  shortDescription: 'Run a process with explicit arguments and environment.',
-  searchHints: ['process', 'shell', 'command'],
-  loadMode: 'deferred',
-  modelSurfaces: ['callable_schema'],
-  inputSchema: Type.Object(
-    {
-      command: Type.String({ minLength: 1 }),
-      args: Type.Optional(Type.Array(Type.String())),
-      cwd: Type.Optional(Type.String({ minLength: 1 })),
-      env: Type.Optional(Type.Record(Type.String(), Type.String())),
-      artifact_paths: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 128 }))
-    },
-    { additionalProperties: false }
-  ),
-  adapterId: 'core.terminal-command-run',
-  staticEffectScope: 'full',
-  concurrencyAnalyzerId: 'core.process',
-  defaultAssignment: 'configured',
-  timeoutMs: 120000,
-  outputLimitBytes: 1048576
-}
-
-const editFileDefinition: CapabilityDefinition = {
-  id: 'edit_file',
-  version: '1.0.0',
-  name: 'Edit File',
-  kind: 'tool',
-  shortDescription: 'Replace an exact string in a UTF-8 workspace file.',
-  searchHints: ['file', 'edit', 'replace', 'patch'],
-  loadMode: 'deferred',
-  modelSurfaces: ['callable_schema'],
-  inputSchema: Type.Object({
-    path: Type.String({ minLength: 1 }),
-    old_string: Type.String({ minLength: 1 }),
-    new_string: Type.String(),
-    replace_all: Type.Optional(Type.Boolean())
-  }, { additionalProperties: false }),
-  adapterId: 'core.edit-file',
-  staticEffectScope: 'workspace_write',
-  concurrencyAnalyzerId: 'core.file',
-  defaultAssignment: 'all_new_agents',
-  timeoutMs: 30000,
-  outputLimitBytes: 262144
-}
-
-const globDefinition: CapabilityDefinition = {
-  id: 'glob',
-  version: '1.0.0',
-  name: 'Glob',
-  kind: 'tool',
-  shortDescription: 'Find workspace files matching a glob pattern.',
-  searchHints: ['file', 'find', 'glob', 'list'],
-  loadMode: 'deferred',
-  modelSurfaces: ['callable_schema'],
-  inputSchema: Type.Object({
-    pattern: Type.String({ minLength: 1 }),
-    path: Type.Optional(Type.String({ minLength: 1 })),
-    include_hidden: Type.Optional(Type.Boolean()),
-    max_results: Type.Optional(Type.Integer({ minimum: 1, maximum: 10000 }))
-  }, { additionalProperties: false }),
-  adapterId: 'core.glob',
-  staticEffectScope: 'read_only',
-  concurrencyAnalyzerId: 'core.file-search',
-  defaultAssignment: 'all_new_agents',
-  timeoutMs: 30000,
-  outputLimitBytes: 1048576
-}
-
-const grepDefinition: CapabilityDefinition = {
-  id: 'grep',
-  version: '1.0.0',
-  name: 'Grep',
-  kind: 'tool',
-  shortDescription: 'Search UTF-8 workspace files for a text or regular expression.',
-  searchHints: ['file', 'search', 'grep', 'text'],
-  loadMode: 'deferred',
-  modelSurfaces: ['callable_schema'],
-  inputSchema: Type.Object({
-    pattern: Type.String({ minLength: 1 }),
-    path: Type.Optional(Type.String({ minLength: 1 })),
-    glob: Type.Optional(Type.String({ minLength: 1 })),
-    literal: Type.Optional(Type.Boolean()),
-    case_sensitive: Type.Optional(Type.Boolean()),
-    include_hidden: Type.Optional(Type.Boolean()),
-    max_results: Type.Optional(Type.Integer({ minimum: 1, maximum: 10000 })),
-    max_bytes_per_file: Type.Optional(Type.Integer({ minimum: 1, maximum: 10485760 }))
-  }, { additionalProperties: false }),
-  adapterId: 'core.grep',
-  staticEffectScope: 'read_only',
-  concurrencyAnalyzerId: 'core.file-search',
-  defaultAssignment: 'all_new_agents',
-  timeoutMs: 30000,
-  outputLimitBytes: 2097152
 }
 
 const planInputSchema = Type.Object({
@@ -704,219 +602,6 @@ class ProgrammaticToolRunAdapter implements CapabilityAdapter {
   }
 }
 
-class FileReadAdapter implements CapabilityAdapter {
-  constructor(private readonly root: string) {}
-
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const path = await withinWorkspace(this.root, String(input.arguments.path), false)
-    return { text: await readFile(path, 'utf8') }
-  }
-}
-
-class FileWriteAdapter implements CapabilityAdapter {
-  constructor(private readonly root: string) {}
-
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const path = await withinWorkspace(this.root, String(input.arguments.path), true)
-    await mkdir(dirname(path), { recursive: true })
-    await writeFile(path, String(input.arguments.content), 'utf8')
-    return { structured: { path: relative(this.root, path), bytes: Buffer.byteLength(String(input.arguments.content)) } }
-  }
-}
-
-class TerminalCommandRunAdapter implements CapabilityAdapter {
-  constructor(
-    private readonly root: string,
-    private readonly settings: (() => { readonly timeoutMs: number; readonly outputLimitBytes: number }) | undefined,
-    private readonly logs: StructuredLogRecorder | undefined
-  ) {}
-
-  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
-    const cwdValue = typeof input.arguments.cwd === 'string' ? input.arguments.cwd : '.'
-    const cwd = await withinWorkspace(this.root, cwdValue, false)
-    const settings = this.settings?.() ?? {
-      timeoutMs: input.capability.timeoutMs,
-      outputLimitBytes: input.capability.outputLimitBytes
-    }
-    const explicitEnvironment = typeof input.arguments.env === 'object' && input.arguments.env !== null
-      ? input.arguments.env as Readonly<Record<string, string>>
-      : {}
-    const output = await runWorker({
-      callId: input.callId,
-      command: String(input.arguments.command),
-      args: Array.isArray(input.arguments.args) ? input.arguments.args.map(String) : [],
-      cwd,
-      env: restrictedProcessEnvironment(explicitEnvironment),
-      artifactPaths: Array.isArray(input.arguments.artifact_paths)
-        ? await Promise.all(input.arguments.artifact_paths.map((path) => withinWorkspace(this.root, String(path), false)))
-        : [],
-      timeoutMs: settings.timeoutMs,
-      stdoutLimitBytes: settings.outputLimitBytes,
-      stderrLimitBytes: settings.outputLimitBytes,
-      outputLimitBytes: settings.outputLimitBytes
-    }, signal, this.logs)
-    const artifactCandidates: ArtifactCandidate[] = []
-    let artifactTruncated = false
-    let remainingArtifactBytes = settings.outputLimitBytes
-    for (const artifact of output.artifacts) {
-      const path = await withinWorkspace(this.root, artifact.path, false)
-      if (artifact.byteLength > remainingArtifactBytes) {
-        artifactTruncated = true
-        continue
-      }
-      const bytes = await readWorkerArtifact(path, artifact.byteLength)
-      artifactCandidates.push({
-        name: relative(this.root, path),
-        mediaType: artifact.mediaType,
-        bytes
-      })
-      remainingArtifactBytes -= bytes.byteLength
-    }
-    return {
-      outcome: output.exitCode === 0 && output.signal === null ? 'success' : 'failed',
-      ...(output.exitCode === 0 && output.signal === null ? {} : { errorCode: 'WORKER_EXIT_NONZERO' as const }),
-      text: output.stdout,
-      structured: {
-        exit_code: output.exitCode,
-        signal: output.signal,
-        stderr: output.stderr,
-        duration_ms: output.durationMs,
-        artifacts: output.artifacts.map((artifact) => ({
-          media_type: artifact.mediaType,
-          byte_length: artifact.byteLength
-        })),
-        stdout_truncated: output.stdoutTruncated,
-        stderr_truncated: output.stderrTruncated,
-        artifact_truncated: artifactTruncated
-      },
-      artifacts: artifactCandidates,
-      ...(artifactTruncated ? { truncated: true } : {})
-    }
-  }
-}
-
-async function readWorkerArtifact(path: string, expectedByteLength: number): Promise<Buffer> {
-  const handle = await open(path, 'r')
-  try {
-    const before = await handle.stat()
-    if (!before.isFile() || before.size !== expectedByteLength) {
-      throw lensError('RESULT_NORMALIZATION_FAILED', 'The Worker Artifact changed before it was collected.', 422)
-    }
-    const bytes = Buffer.alloc(expectedByteLength)
-    let offset = 0
-    while (offset < expectedByteLength) {
-      const read = await handle.read(bytes, offset, expectedByteLength - offset, offset)
-      if (read.bytesRead === 0) break
-      offset += read.bytesRead
-    }
-    const after = await handle.stat()
-    if (offset !== expectedByteLength || after.size !== expectedByteLength) {
-      throw lensError('RESULT_NORMALIZATION_FAILED', 'The Worker Artifact changed before it was collected.', 422)
-    }
-    return bytes
-  } finally {
-    await handle.close()
-  }
-}
-
-class EditFileAdapter implements CapabilityAdapter {
-  constructor(private readonly root: string) {}
-
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const path = await withinWorkspace(this.root, String(input.arguments.path), false)
-    const oldString = String(input.arguments.old_string)
-    const newString = String(input.arguments.new_string)
-    const content = await readFile(path, 'utf8')
-    const occurrences = content.split(oldString).length - 1
-    if (occurrences === 0) {
-      throw lensError('CALL_ARGUMENTS_INVALID', 'The old_string was not found in the file.', 422)
-    }
-    if (occurrences > 1 && input.arguments.replace_all !== true) {
-      throw lensError('CALL_ARGUMENTS_INVALID', 'The old_string occurs more than once; set replace_all to edit all matches.', 422)
-    }
-    const updated = input.arguments.replace_all === true
-      ? content.split(oldString).join(newString)
-      : content.replace(oldString, newString)
-    await writeFile(path, updated, 'utf8')
-    return {
-      structured: {
-        path: relative(this.root, path),
-        replacements: input.arguments.replace_all === true ? occurrences : 1,
-        bytes: Buffer.byteLength(updated)
-      }
-    }
-  }
-}
-
-class GlobAdapter implements CapabilityAdapter {
-  constructor(private readonly root: string) {}
-
-  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
-    const pattern = String(input.arguments.pattern)
-    const matcher = globMatcher(pattern)
-    const files = await workspaceFiles(
-      this.root,
-      typeof input.arguments.path === 'string' ? input.arguments.path : '.',
-      input.arguments.include_hidden === true,
-      signal
-    )
-    const maximum = positiveLimit(input.arguments.max_results, 1000)
-    const matches = files
-      .map((file) => file.relativePath)
-      .filter((path) => matcher.test(path))
-      .sort(compareCodePoint)
-    const selected = matches.slice(0, maximum)
-    return {
-      text: selected.join('\n'),
-      structured: { matches: selected, count: selected.length, truncated: matches.length > selected.length }
-    }
-  }
-}
-
-class GrepAdapter implements CapabilityAdapter {
-  constructor(private readonly root: string) {}
-
-  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
-    const pattern = createSearchRegExp(String(input.arguments.pattern), input.arguments)
-    const fileMatcher = typeof input.arguments.glob === 'string'
-      ? globMatcher(input.arguments.glob)
-      : null
-    const files = await workspaceFiles(
-      this.root,
-      typeof input.arguments.path === 'string' ? input.arguments.path : '.',
-      input.arguments.include_hidden === true,
-      signal
-    )
-    const maximum = positiveLimit(input.arguments.max_results, 1000)
-    const maxBytes = positiveLimit(input.arguments.max_bytes_per_file, 1048576)
-    const matches: Array<Readonly<Record<string, unknown>>> = []
-    let truncated = false
-    for (const file of files) {
-      if (fileMatcher !== null && !fileMatcher.test(file.relativePath)) continue
-      if (signal.aborted) throw new DOMException('The search was cancelled.', 'AbortError')
-      const bytes = await readFile(file.absolutePath)
-      if (bytes.includes(0)) continue
-      const text = bytes.subarray(0, maxBytes).toString('utf8')
-      const lines = text.split(/\r?\n/u)
-      for (let index = 0; index < lines.length; index += 1) {
-        const line = lines[index] ?? ''
-        pattern.lastIndex = 0
-        if (!pattern.test(line)) continue
-        if (matches.length >= maximum) {
-          truncated = true
-          break
-        }
-        matches.push({ path: file.relativePath, line: index + 1, text: line })
-      }
-      if (truncated) break
-    }
-    return {
-      text: matches.map((match) => `${String(match.path)}:${String(match.line)}:${String(match.text)}`).join('\n'),
-      structured: { matches, count: matches.length, truncated }
-    }
-  }
-}
-
 class UpdatePlanAdapter implements CapabilityAdapter {
   constructor(private readonly store: LensStore) {}
 
@@ -1175,79 +860,6 @@ class SubagentWaitAdapter implements CapabilityAdapter {
   }
 }
 
-async function workspaceFiles(
-  root: string,
-  startPath: string,
-  includeHidden: boolean,
-  signal: AbortSignal
-): Promise<readonly { readonly absolutePath: string; readonly relativePath: string }[]> {
-  const start = await withinWorkspace(root, startPath, false)
-  const startInfo = await lstat(start)
-  const result: Array<{ readonly absolutePath: string; readonly relativePath: string }> = []
-  const visit = async (absolutePath: string, relativePath: string): Promise<void> => {
-    if (signal.aborted) throw new DOMException('The file operation was cancelled.', 'AbortError')
-    const info = await lstat(absolutePath)
-    if (info.isFile()) {
-      result.push({ absolutePath, relativePath })
-      return
-    }
-    if (!info.isDirectory()) return
-    const entries = await readdir(absolutePath, { withFileTypes: true })
-    for (const entry of entries) {
-      if (!includeHidden && entry.name.startsWith('.')) continue
-      if (entry.isSymbolicLink()) continue
-      const childAbsolute = resolve(absolutePath, entry.name)
-      const childRelative = relativePath === '' ? entry.name : `${relativePath}/${entry.name}`
-      if (!isWithin(await realpath(resolve(root)), childAbsolute)) continue
-      await visit(childAbsolute, childRelative.replaceAll(sep, '/'))
-    }
-  }
-  const relativeStart = relative(root, start).replaceAll(sep, '/')
-  if (!includeHidden && relativeStart.split('/').some((part) => part.startsWith('.'))) return []
-  if (startInfo.isFile()) {
-    return [{ absolutePath: start, relativePath: relativeStart }]
-  }
-  await visit(start, relativeStart)
-  return result.sort((left, right) => compareCodePoint(left.relativePath, right.relativePath))
-}
-
-function createSearchRegExp(pattern: string, argumentsValue: Readonly<Record<string, unknown>>): RegExp {
-  const source = argumentsValue.literal === true ? escapeRegExp(pattern) : pattern
-  try {
-    return new RegExp(source, argumentsValue.case_sensitive === false ? 'iu' : 'u')
-  } catch (error) {
-    throw lensError('CALL_ARGUMENTS_INVALID', 'The grep pattern is not a valid regular expression.', 422, { cause: error })
-  }
-}
-
-function globMatcher(pattern: string): RegExp {
-  const normalized = pattern.replaceAll('\\', '/')
-  if (normalized.startsWith('/')) throw lensError('CALL_ARGUMENTS_INVALID', 'The glob pattern must be workspace-relative.', 422)
-  const hasSlash = normalized.includes('/')
-  let source = '^'
-  if (!hasSlash) source += '(?:.*/)?'
-  for (let index = 0; index < normalized.length; index += 1) {
-    const character = normalized[index]
-    if (character === undefined) continue
-    if (character === '*' && normalized[index + 1] === '*') {
-      index += 1
-      if (normalized[index + 1] === '/') {
-        index += 1
-        source += '(?:.*/)?'
-      } else {
-        source += '.*'
-      }
-    } else if (character === '*') {
-      source += '[^/]*'
-    } else if (character === '?') {
-      source += '[^/]'
-    } else {
-      source += escapeRegExp(character)
-    }
-  }
-  return new RegExp(`${source}$`, 'u')
-}
-
 function normalizeSlashCommand(value: string): string {
   const normalized = value.trim().replace(/^\/+/, '')
   if (!/^[A-Za-z0-9._:-]{1,128}$/u.test(normalized)) {
@@ -1256,44 +868,6 @@ function normalizeSlashCommand(value: string): string {
   return normalized
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-}
-
 function positiveLimit(value: unknown, fallback: number): number {
   return Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : fallback
-}
-
-function compareCodePoint(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0
-}
-
-async function withinWorkspace(root: string, path: string, allowMissing: boolean): Promise<string> {
-  const absoluteRoot = await realpath(resolve(root))
-  const target = resolve(absoluteRoot, path)
-  if (!isWithin(absoluteRoot, target)) {
-    throw lensError('CALL_ARGUMENTS_INVALID', 'The path is outside the workspace.', 422)
-  }
-  let existing = target
-  for (;;) {
-    try {
-      await lstat(existing)
-      break
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !allowMissing) throw error
-      const parent = resolve(existing, '..')
-      if (parent === existing) throw error
-      existing = parent
-    }
-  }
-  const resolvedExisting = await realpath(existing)
-  if (!isWithin(absoluteRoot, resolvedExisting)) {
-    throw lensError('CALL_ARGUMENTS_INVALID', 'The path resolves outside the workspace.', 422)
-  }
-  return target
-}
-
-function isWithin(root: string, target: string): boolean {
-  const relation = relative(root, target)
-  return relation === '' || (relation !== '..' && !relation.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`))
 }

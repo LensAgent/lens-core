@@ -79,3 +79,4 @@ Thumbs.db
 !.vscode/extensions.json
 
 # Note: source, architecture, migration, and waste history documents remain tracked.
+Dockerfile

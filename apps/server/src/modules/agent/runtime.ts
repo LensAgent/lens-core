@@ -21,7 +21,7 @@ import type { ConfigRuntime } from '../config/runtime.js'
 import { DEFAULT_CONTEXT_BUDGET, type HarnessConfig } from '../config/schema.js'
 import { analyzeCapabilityConcurrency } from '../execution/direct-call-runtime.js'
 import type { DirectCallRuntime } from '../execution/direct-call-runtime.js'
-import type { EventBus } from '../events/event-bus.js'
+import type { EventPublisher } from '../events/event-bus.js'
 import { compileAgentIr, type AgentIr, type AgentIrInputUnit } from './ir.js'
 import {
   deriveExecutiveSnapshot,
@@ -216,7 +216,7 @@ export class AgentRuntime {
     private readonly config: ConfigRuntime,
     private readonly registry: CapabilityRegistry,
     private readonly execution: DirectCallRuntime,
-    private readonly events: EventBus,
+    private readonly events: EventPublisher,
     private readonly workspaceRoot: string,
     private readonly modelGateway: ModelGatewayPort,
     private readonly planPromptCache: typeof planProviderPromptCache = planProviderPromptCache,

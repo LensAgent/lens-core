@@ -23,7 +23,7 @@ import {
 } from '../../shared/codec.js'
 import { compileJsonSchema } from '../../shared/json-schema.js'
 import { Mutex } from '../../shared/mutex.js'
-import type { EventBus } from '../events/event-bus.js'
+import type { EventPublisher } from '../events/event-bus.js'
 import { ArtifactCoordinator } from '../execution/artifact-coordinator.js'
 import type { MetricsRegistry } from '../observability/metrics.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../observability/structured-log.js'
@@ -202,7 +202,7 @@ export class LensStore {
 
   constructor(
     readonly database: SqliteDatabase,
-    readonly events: EventBus,
+    readonly events: EventPublisher,
     artifacts?: ArtifactCoordinator,
     logs?: StructuredLogRecorder,
     eventLog?: SqliteEventLog,
