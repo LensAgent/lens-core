@@ -177,15 +177,6 @@ export class CapabilityRegistry implements ExecutionRegistryPort {
       ...this.#roleSelectionIssues('agent', config.roles.agent.capabilities),
       ...this.#roleSelectionIssues('subagent', config.roles.subagent.capabilities)
     ]
-    for (const [profileId, profile] of Object.entries(config.agentProfiles ?? {})) {
-      issues.push(...this.#roleSelectionIssues(profile.role, profile.capabilities).map((issue) => ({
-        ...issue,
-        path: issue.path.replace(
-          `/roles/${profile.role}/capabilities`,
-          `/agentProfiles/${profileId}/capabilities`
-        )
-      })))
-    }
     for (const [presetName, preset] of Object.entries(config.policyPresets)) {
       for (const capabilityId of Object.keys(preset.capabilities)) {
         if (!this.#definitions.has(capabilityId)) {

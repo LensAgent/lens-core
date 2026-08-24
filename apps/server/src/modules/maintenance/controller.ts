@@ -1,7 +1,7 @@
 import { resolve } from 'node:path'
 import { isLensError } from '../../../../../packages/contracts/src/index.js'
 import { now } from '../../shared/codec.js'
-import type { EventBus } from '../events/event-bus.js'
+import type { EventPublisher } from '../events/event-bus.js'
 import type { ArtifactCoordinator } from '../execution/artifact-coordinator.js'
 import type { LensStore } from '../store/store.js'
 
@@ -21,7 +21,7 @@ export interface MaintenanceControllerDependencies {
   readonly projectRoot: string
   readonly artifactDirectory: string
   readonly historyRetention: () => HistoryRetentionSettings
-  readonly events: EventBus
+  readonly events: EventPublisher
   readonly intervalMs?: number
 }
 
