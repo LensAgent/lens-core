@@ -699,21 +699,32 @@ export interface PutConfigRequest {
   readonly content: string
   readonly expected_file_digest: string
 }
+
+export interface ValidateConfigRequest {
+  readonly content: string
+}
+
+export interface ValidateConfigResponse {
+  readonly valid: boolean
+  readonly normalized_digest: string | null
+  readonly errors: readonly SchemaIssue[]
+}
 ```
 
-PUT 请求的 `content` 最多为 2 MiB。Config Runtime 发现外部写入文件超过 2 MiB 时，必须流式计算完整原文的 `file_digest` 和 byte 大小，把候选标记为无效，并添加 `SchemaIssue.code=config_file_too_large`；它不得把文件整体读入常驻内存。`GET /api/v1/config` 对该候选返回 `content=null`、`content_omitted=true` 和实际 `file_size_bytes`。文件不超过上限时返回完整 `content`，包括空字符串，并设置 `content_omitted=false`。`file_size_bytes` 使用 `DecimalByteCountSchema` 的规范 uint64 十进制字符串，客户端不得转为可能丢失精度的 JavaScript `Number`。
+PUT 和 validate 请求的 `content` 最多为 2 MiB。Config Runtime 发现外部写入文件超过 2 MiB 时，必须流式计算完整原文的 `file_digest` 和 byte 大小，把候选标记为无效，并添加 `SchemaIssue.code=config_file_too_large`；它不得把文件整体读入常驻内存。`GET /api/v1/config` 对该候选返回 `content=null`、`content_omitted=true` 和实际 `file_size_bytes`。文件不超过上限时返回完整 `content`，包括空字符串，并设置 `content_omitted=false`。`file_size_bytes` 使用 `DecimalByteCountSchema` 的规范 uint64 十进制字符串，客户端不得转为可能丢失精度的 JavaScript `Number`。
 
 | Method | Route | Request | Response |
 |---|---|---|---|
 | GET | `/api/v1/config` | 无 | `ConfigDocument`；环境变量只返回引用，内联 secret 返回 `<redacted>` 占位符 |
 | PUT | `/api/v1/config` | `PutConfigRequest` | `ConfigDocument` |
+| POST | `/api/v1/config/validate` | `ValidateConfigRequest` | `ValidateConfigResponse`；校验不写文件 |
 | GET | `/api/v1/capabilities` | `CapabilityCatalogPageQuery` | `Page<CapabilityCatalogEntry>` |
 
 `GET /api/v1/capabilities` 读取当前进程的 live Registry Catalog。`kind` 执行精确枚举匹配。`query` 使用 05 分册第 2 节定义的 ASCII 大小写转换、token 匹配和 rank，但不执行加载。存在 `query` 时按 `rank + kind + capability_id + definition_version` 排序，否则按 `kind + capability_id + definition_version` 排序。字符串不使用 locale collation。`catalog_digest` 是对过滤前完整 Catalog Entry wire 数组按无 query 顺序执行 RFC 8785 序列化后计算的 `sha256:` digest。`collection_revision` 使用该 digest。核心 Registry 的任一可见 Catalog 字段变化都会生成新 digest，并使旧 cursor 失效。
 
 `file_digest` 覆盖当前磁盘原文。`active_config_digest` 覆盖当前进程实际使用的 effective config。合法文件中的新 hot 值立即进入 effective config。restart-only 新值只进入 `pending_restart`，直到下次启动成功加载。Runtime Snapshot、SSE 和 ModelAttempt 使用 `active_config_digest`，文中简称 `config_digest`。无效候选文件只改变 `file_digest` 和校验状态，不改变 `active_config_digest`。
 
-`PUT /api/v1/config` 是唯一的配置修改 Route。它必须先在内存中解析并全量校验 `content`。校验失败时返回 `422 CONFIG_INVALID`，不得写文件，不得改变 `file_digest`、effective config、`active_config_digest`、`pending_restart` 或 `metadata_revision`。合法内容才使用临时文件和原子 rename 写入，再按 01 的 hot/restart 规则更新状态。
+`PUT /api/v1/config` 必须先在内存中解析并全量校验 `content`。校验失败时返回 `422 CONFIG_INVALID`，不得写文件，不得改变 `file_digest`、effective config、`active_config_digest`、`pending_restart` 或 `metadata_revision`。合法内容才使用临时文件和原子 rename 写入，再按 01 的 hot/restart 规则更新状态。`POST /api/v1/config/validate` 只验证草稿，始终不写文件。
 
 文件摘要冲突返回 `409 CONFIG_CONFLICT`。无效配置返回 `422 CONFIG_INVALID`。Provider、Runtime Role 或 `provider/model` 无法解析时也返回 `CONFIG_INVALID`。
 
@@ -1474,22 +1485,8 @@ export interface ConfigModelOption {
   readonly harness_profile_id: string
   readonly harness_profile_version: number
   readonly context_window_tokens: number | null
-  readonly automatic_compaction_threshold_tokens: number | null
   readonly usage_reliable: boolean | null
   readonly cache_supported: boolean | null
-  readonly programmatic_tool_calling_supported: boolean | null
-}
-
-export interface ConfigAgentProfileOption {
-  readonly id: string
-  readonly role: 'agent' | 'subagent'
-  readonly model_reference: string
-  readonly model_reasoning_effort: string
-  readonly policy_preset: string | null
-  readonly capabilities: readonly string[]
-  readonly context_strategy: string | null
-  readonly retry_max_attempts: number
-  readonly fallback_model_references: readonly string[]
 }
 
 export interface ConfigRoleOption {
@@ -1504,7 +1501,6 @@ export interface ConfigOptions {
   readonly config_digest: string
   readonly catalog_revision: string
   readonly models: readonly ConfigModelOption[]
-  readonly agent_profiles: readonly ConfigAgentProfileOption[]
   readonly model_profiles: readonly Readonly<Record<string, unknown>>[]
   readonly roles: readonly ConfigRoleOption[]
   readonly policy_presets: readonly Readonly<Record<string, unknown>>[]

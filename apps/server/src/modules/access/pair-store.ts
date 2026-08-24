@@ -90,6 +90,28 @@ export class PairStore {
     return this.#records.get(clientId)?.isVerified === true
   }
 
+  // Marks a previously-seen (but unverified) client as verified in-place and
+  // persists the change. Used by the Executor's optional EXECUTOR_AUTO_VERIFY
+  // flag so machine-to-machine callers don't need a manual approval step on
+  // every rebuild; a no-op if the client is already verified or unknown.
+  async approve(clientId: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const diskContent = await readFile(this.#path, 'utf8')
+      const document = parsePairDocument(diskContent)
+      const index = document.clients.findIndex((record) => record.client_id === clientId)
+      if (index === -1 || document.clients[index]?.isVerified === true) return
+      const updatedClients = document.clients.map((record, position) =>
+        position === index ? { ...record, isVerified: true, last_seen_at: now() } : record
+      )
+      const updatedDocument: PairDocument = { clients: updatedClients }
+      const content = `${JSON.stringify(updatedDocument, null, 2)}\n`
+      const temporary = `${this.#path}.${process.pid}.tmp`
+      await writeFile(temporary, content, 'utf8')
+      await rename(temporary, this.#path)
+      this.#replace(updatedDocument, content)
+    })
+  }
+
   subscribe(listener: (change: {
     readonly pairDigest: string
     readonly revokedClientIds: readonly string[]
