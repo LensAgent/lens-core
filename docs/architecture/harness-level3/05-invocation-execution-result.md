@@ -6,6 +6,12 @@
 
 本册使用 canonical lifecycle 字段描述运行时状态：Run 使用 `state=READY|RUNNING|WAITING|TERMINAL` 和独立 `outcome`；Step 使用 `state=RUNNING|WAITING|TERMINAL` 和独立 `outcome`；ModelAttempt 使用 `state=PREPARED|RUNNING|TERMINAL` 和独立 `outcome`；Call 使用 `state=WAITING|QUEUED|RUNNING|TERMINAL`、`wait_reason`、独立 `outcome` 和可空的 `yielded_at`。Migration 007 添加并 backfill canonical 列；migration 008 起 Store 只以 canonical 字段作为 guard、query 和 mutation authority，canonical-to-legacy trigger 维护 `runs.status`、`steps.status`、`model_attempts.status` 和旧 `calls.state` shadow。API、Snapshot、RuntimeEvent 和新实现不得以旧列驱动状态。
 
+## 0. Workspace path input
+
+每个需要本地工作目录的 Adapter Input 都携带绑定 Agent 的 ordered `workspacePaths`。Root Agent 和 Subagent 通过 Store 的 Agent Workspace 解析取得路径；没有 Agent 的 Direct Call 使用 Project 默认 Workspace。第一个路径是相对路径的 primary path，绝对路径可以命中 Workspace 中的任一目录。Workspace 路径必须来自同一 Project，且已由 Executor 校验为真实、允许范围内的目录。
+
+文件读写、编辑、glob、grep、终端命令和 Git 统一通过 Executor 使用 `workspacePaths`；LSP 的配置 `project`、file URI 和已存在祖先的真实路径也必须位于本次 Agent Workspace。并发分析使用相同的 Workspace paths 生成 Resource Claim。Executor 的检查包含 realpath/symlink/junction 边界，但不提供 OS Sandbox；Store 不在事务中执行这些 I/O。
+
 ## 1. Capability Registry
 
 Registry 只包含核心装配代码显式注册的 Capability Definition 和 Adapter。
@@ -104,9 +110,9 @@ export interface CapabilitySearchInput {
 
 ### 2.1 Project Skill instruction surface
 
-Project Skill 只来自 project 的 `skills`、`.agents/skills`、`.codex/skills`，按该顺序确定冲突优先级。每个 root 只发现直接子目录内的 `SKILL.md`；目录名规范化为 `skill:<name>`。Discovery 最多读取前 8192 byte 以取得首个 H1 metadata，不读取正文或 resource。重复 ID 保留优先来源并记录 `capability.skill_conflict`，不得覆盖。
+Project Skill 只来自 Project 默认 Workspace 的 `skills`、`.agents/skills`、`.codex/skills`，按 Workspace path 顺序和该目录顺序确定冲突优先级。每个 root 只发现直接子目录内的 `SKILL.md`；目录名规范化为 `skill:<name>`。Discovery 最多读取前 8192 byte 以取得首个 H1 metadata，不读取正文或 resource。重复 ID 保留优先来源并记录 `capability.skill_conflict`，不得覆盖。
 
-`capability_search.load` 必须先基于该 Agent 已提交的 Assigned Catalog 排序搜索，并确认每个 requested ID 位于本次有界搜索结果且属于 Assignment，再读取完整正文。Loader 每次加载重新解析真实路径并验证仍在 project，拒绝 symlink/junction escape；正文按 SHA-256 digest 复用本地 immutable cache。全部 Skill Definition 必须先完成 Registry replacement validation；该 Agent 的 Assigned Definition refresh 和 Loaded 写入必须在同一个 Store 事务中提交，随后在返回 Call Result 前同步替换 Registry。任一步失败不得提交部分 Agent refresh/load。历史 Manifest 不变，新正文只进入下一 eligible ModelAttempt。`SKILL.md` 中的 resource reference 只是指令正文；读取 resource 必须另走普通 project Capability。
+`capability_search.load` 必须先基于该 Agent 已提交的 Assigned Catalog 排序搜索，并确认每个 requested ID 位于本次有界搜索结果且属于 Assignment，再读取完整正文。Loader 每次加载重新解析真实路径并验证仍在其发现 Workspace，拒绝 symlink/junction escape；正文按 SHA-256 digest 复用本地 immutable cache。全部 Skill Definition 必须先完成 Registry replacement validation；该 Agent 的 Assigned Definition refresh 和 Loaded 写入必须在同一个 Store 事务中提交，随后在返回 Call Result 前同步替换 Registry。任一步失败不得提交部分 Agent refresh/load。历史 Manifest 不变，新正文只进入下一 eligible ModelAttempt。`SKILL.md` 中的 resource reference 只是指令正文；读取 resource 必须另走普通 Workspace Capability。
 
 ### 2.2 LSP stdio Adapter
 
@@ -114,7 +120,7 @@ Project Skill 只来自 project 的 `skills`、`.agents/skills`、`.codex/skills
 
 模型 method allowlist 只包含 document sync、diagnostics、hover、definition、references、rename、code action、completion、project diagnostics 和 project symbol。initialize、initialized、shutdown、exit、`$/cancelRequest`、server `project/applyEdit` 和 opaque execute-command 不对模型开放。带 method 和 ID 的 server-to-client request 返回 JSON-RPC `-32601`，不能命中 Lens pending response map；无 ID notification 最多保留 128 条，累计正文不得超过 session buffer limit。Abort 发送 cancel 失败时仍必须拒绝本地 pending request，不能使 Call 永久等待。
 
-配置 project、所有 `file:` URI 和 URI 已存在祖先的真实路径必须位于 project root。Header 上限为 8192 byte，默认 frame/buffer 上限为 8/16 MiB，且 buffer 必须容纳 frame 加 header。rename/code action 保守使用 `project_write` Effect；其余允许方法使用 `read_only`。该 Adapter 与 Server 使用同一 OS 用户，不构成 Sandbox。
+配置 project、所有 `file:` URI 和 URI 已存在祖先的真实路径必须位于本次 Agent Workspace。Header 上限为 8192 byte，默认 frame/buffer 上限为 8/16 MiB，且 buffer 必须容纳 frame 加 header。rename/code action 保守使用 `project_write` Effect；其余允许方法使用 `read_only`。该 Adapter 与 Server 使用同一 OS 用户，不构成 Sandbox。
 
 ### 2.3 MCP Capability Adapter
 

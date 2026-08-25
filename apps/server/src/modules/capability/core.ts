@@ -13,7 +13,7 @@ import { tryWriteLog, type StructuredLogRecorder } from '../observability/struct
 import type { LspServerConfig } from '../config/schema.js'
 import { budgetCapabilityEntries, searchCatalog, type CapabilityRegistry } from './registry.js'
 import {
-  discoverProjectSkills,
+  discoverWorkspaceSkills,
   loadProjectSkill,
   type LoadedProjectSkill,
   type ProjectSkill
@@ -92,7 +92,7 @@ export function registerCoreCapabilities(
   registry: CapabilityRegistry,
   dependencies: {
     readonly store: LensStore
-    readonly projectRoot: string
+    readonly workspacePaths: () => readonly string[]
     readonly executor: ExecutorClient
     readonly workerSettings?: () => { readonly timeoutMs: number; readonly outputLimitBytes: number }
     readonly capabilityInputSettings?: () => { readonly searchResultMaxTokens: number }
@@ -104,7 +104,7 @@ export function registerCoreCapabilities(
     readonly lspPool?: LspClientPool
   }
 ): void {
-  const skillDiscovery = discoverProjectSkills(dependencies.projectRoot)
+  const skillDiscovery = discoverWorkspaceSkills(dependencies.workspacePaths())
   const skillsById = new Map(skillDiscovery.skills.map((skill) => [skill.id, skill]))
   for (const conflict of skillDiscovery.conflicts) {
     tryWriteLog(dependencies.logs, {
@@ -220,7 +220,7 @@ export function registerCoreCapabilities(
   }
   registry.register(
     lspRequestDefinition,
-    new LspRequestAdapter(dependencies.projectRoot, dependencies.lspSettings, dependencies.lspPool),
+    new LspRequestAdapter(dependencies.lspSettings, dependencies.lspPool),
     createCapabilityAdapterManifest(lspRequestDefinition, HarnessConfigSchema.properties.lspServers)
   )
 }
@@ -673,7 +673,7 @@ class SlashCommandRunAdapter implements CapabilityAdapter {
       capability: registered.definition,
       arguments: argumentsValue,
       agentId: input.agentId,
-      projectRoot: input.projectRoot
+      workspacePaths: input.workspacePaths
     }, signal)
   }
 }
@@ -755,7 +755,6 @@ class LspRequestAdapter implements CapabilityAdapter {
   private readonly pool: LspClientPool
 
   constructor(
-    private readonly projectRoot: string,
     private readonly settings?: () => Readonly<Record<string, Readonly<LspServerConfig>>>,
     pool?: LspClientPool
   ) {
@@ -768,12 +767,13 @@ class LspRequestAdapter implements CapabilityAdapter {
     if (server === undefined) {
       throw lensError('LSP_SERVER_UNAVAILABLE', 'The configured LSP server is unavailable.', 422)
     }
-    const cwd = lspProjectPath(this.projectRoot, server.project ?? '.')
+    const cwd = lspProjectPath(input.workspacePaths, server.project ?? '.')
     const method = String(input.arguments.method)
     const result = await this.pool.execute({
       serverId,
       command: server.command,
       args: server.args ?? [],
+      workspacePaths: input.workspacePaths,
       cwd,
       sessionId: typeof input.arguments.session_id === 'string' ? input.arguments.session_id : 'default',
       method,

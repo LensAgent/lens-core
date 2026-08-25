@@ -7,13 +7,13 @@ syntax = "proto3";
 // docs/design/multi-project-support-plan.md).
 //
 // Every RPC that touches the filesystem/a subprocess now carries an explicit
-// `project_root` (an absolute path). The Executor does NOT trust this
-// blindly: it validates that the path resolves under
+// `workspace_paths` (absolute paths). The Executor does NOT trust these
+// blindly: it validates that every path resolves under
 // EXECUTOR_ALLOWED_PARENT_DIR (an env var configured at Executor startup)
 // before doing anything with it — this is the security boundary that keeps
-// "multiple projects on this machine" from becoming "arbitrary filesystem
-// access to this machine". `ListAllowedParent` and `ValidateRoot` support the
-// in-app project-creation folder browser (ProjectModal in the frontend).
+// "multiple Workspaces on this machine" from becoming "arbitrary filesystem
+// access to this machine". `ListAllowedParent` and `ValidateWorkspacePaths` support the
+// in-app Workspace folder browser (ProjectModal in the frontend).
 //
 // Every RPC is authenticated using lens-core's existing pairing/device-
 // allowlist model (see apps/server/src/modules/access/pair-store.ts):
@@ -41,7 +41,7 @@ service Executor {
   // Project-creation support: browse/validate paths under the allowed
   // parent directory, independent of any already-registered Project root.
   rpc ListAllowedParent(ListAllowedParentRequest) returns (ListAllowedParentResponse);
-  rpc ValidateRoot(ValidateRootRequest) returns (ValidateRootResponse);
+  rpc ValidateWorkspacePaths(ValidateWorkspacePathsRequest) returns (ValidateWorkspacePathsResponse);
 }
 
 message HealthRequest {}
@@ -51,7 +51,7 @@ message HealthResponse {
 }
 
 message ReadFileRequest {
-  string project_root = 1;
+  repeated string workspace_paths = 1;
   string path = 2;
 }
 message ReadFileResponse {
@@ -59,7 +59,7 @@ message ReadFileResponse {
 }
 
 message WriteFileRequest {
-  string project_root = 1;
+  repeated string workspace_paths = 1;
   string path = 2;
   string content = 3;
 }
@@ -69,7 +69,7 @@ message WriteFileResponse {
 }
 
 message EditFileRequest {
-  string project_root = 1;
+  repeated string workspace_paths = 1;
   string path = 2;
   string old_string = 3;
   string new_string = 4;
@@ -82,7 +82,7 @@ message EditFileResponse {
 }
 
 message GlobRequest {
-  string project_root = 1;
+  repeated string workspace_paths = 1;
   string pattern = 2;
   string path = 3;
   bool include_hidden = 4;
@@ -95,7 +95,7 @@ message GlobResponse {
 }
 
 message GrepRequest {
-  string project_root = 1;
+  repeated string workspace_paths = 1;
   string pattern = 2;
   string path = 3;
   string glob = 4;
@@ -117,7 +117,7 @@ message GrepResponse {
 }
 
 message BrowseProjectRequest {
-  string project_root = 1;
+  repeated string workspace_paths = 1;
   string path = 2;
 }
 message BrowseEntry {
@@ -130,7 +130,7 @@ message BrowseProjectResponse {
 }
 
 message RunCommandRequest {
-  string project_root = 1;
+  repeated string workspace_paths = 1;
   string command = 2;
   repeated string args = 3;
   string cwd = 4;
@@ -148,12 +148,12 @@ message RunCommandResponse {
   bool stderr_truncated = 7;
 }
 
-// Runs `git <args...>` inside the project root (or a subdirectory of it).
+// Runs `git <args...>` inside the primary Workspace path (or a subdirectory of it).
 // Deliberately generic rather than one RPC per git subcommand — mirrors how
 // `terminal_command_run` already works, just scoped to the `git` binary so
 // policy presets can grant it independently of arbitrary shell access.
 message GitRunRequest {
-  string project_root = 1;
+  repeated string workspace_paths = 1;
   repeated string args = 2;
   string cwd = 3;
   int32 timeout_ms = 4;
@@ -185,7 +185,7 @@ message InternetSearchResponse {
 // Lists subdirectories under EXECUTOR_ALLOWED_PARENT_DIR (or a subdirectory
 // of it, given `path` relative to that parent) — used by the "create
 // project" folder browser before any Project exists yet, so it can't be
-// scoped to a `project_root` the way the RPCs above are.
+// scoped to Workspace paths the way the RPCs above are.
 message ListAllowedParentRequest {
   string path = 1;
 }
@@ -195,14 +195,13 @@ message ListAllowedParentResponse {
   repeated BrowseEntry entries = 3;
 }
 
-// Validates that `root` (an absolute path, or one relative to
-// EXECUTOR_ALLOWED_PARENT_DIR) resolves under the allowed parent directory,
-// and optionally creates it if it doesn't exist yet (`create_if_missing`).
-message ValidateRootRequest {
-  string root = 1;
+// Validates each Workspace path (an absolute path, or one relative to
+// EXECUTOR_ALLOWED_PARENT_DIR) and optionally creates missing folders.
+message ValidateWorkspacePathsRequest {
+  repeated string workspace_paths = 1;
   bool create_if_missing = 2;
 }
-message ValidateRootResponse {
-  string resolved_root = 1;
+message ValidateWorkspacePathsResponse {
+  repeated string resolved_paths = 1;
   bool created = 2;
 }

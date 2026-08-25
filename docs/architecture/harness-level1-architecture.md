@@ -77,21 +77,23 @@ v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 
 
 `mcpServers` 是 restart-only 配置。启动时，MCP Client Adapter 对每个 Server 使用 `POST` Streamable HTTP 请求 `tools/list`，跟随 opaque `nextCursor`，按 `ttlMs`/`cacheScope` 处理工具目录，并把每个有效工具注册为 `kind=mcp` Capability。发现或单个工具校验失败只跳过对应 Server 或工具，并写诊断，不阻断整个 Lens readiness。当前只实现 MCP `2026-07-28` 的 `tools/list`、`tools/call`、JSON Schema、`x-mcp-header` 和 MRTR；不实现 initialize、Session、stdio、旧 HTTP+SSE、Resources、Prompts、Tasks 或 OAuth。
 
-## 3. Project、Task、Session 与 Agent
+## 3. Project、Workspace、Task、Session 与 Agent
 
 用户可见的资源关系是 `Project -> Task -> Session -> Root Agent -> Subagent`。左侧导航只展示 Project、Task 和 Session。Agent 和 Subagent 在当前 Session 内管理。
 
-一个 Project 可以包含多个 Task。一个 Task 可以包含多个聚合 Session。一个聚合 Session 只有一个 Root Agent，但可以包含多个 Subagent。
+一个 Project 可以包含多个 Task 和一个或多个 Workspace。每个 Project 有一个默认 Workspace；Workspace 保存一个或多个实际操作系统文件夹路径。一个 Task 可以包含多个聚合 Session。一个聚合 Session 只有一个 Root Agent，但可以包含多个 Subagent。
 
 聚合 `Session` 与内部 `AgentSession` 不同。聚合 Session 保存用户导航、Agent Tree 和归属关系。每个 Agent 独立拥有一个 AgentSession，用于保存 Context、PendingMessage 和 Run。Root Agent 与 Subagent 共享聚合 Session，但不共享 AgentSession。
 
-Project 的 `root` 由 Server 固定为 `.`。客户端不能提交本地路径来改变 Server 的操作根目录。
+Root Agent 默认使用 Project 默认 Workspace。Subagent 和 Fork 继承来源 Agent 的 Workspace；空闲 Agent 可以切换到同一 Project 的其他 Workspace。文件、命令、Git、LSP 和 Skill discovery 都通过 Workspace 路径执行。`projects.root` 只保留为迁移兼容列，固定为 `.`，不代表文件系统工作目录；Workspace 也不是 OS Sandbox。
 
 ```mermaid
 flowchart TD
     PROJECT["Project"] --> TASK["Task"]
+    PROJECT --> WORKSPACE["Workspace\n1..N OS folders"]
     TASK --> SESSION["Session"]
     SESSION --> ROOT["Root Agent<br/>parent_agent_id = null"]
+    WORKSPACE --> ROOT
     ROOT --> CHILD_A["Subagent C<br/>parent_agent_id = Root"]
     ROOT --> CHILD_B["Subagent D<br/>parent_agent_id = Root"]
 ```
@@ -104,7 +106,7 @@ Executive Runtime 从用户 Message、显式配置、已提交 Result、Artifact
 
 `subagent_list` 是查询结果。数据库不重复保存该列表。
 
-每个 Agent 独立管理 Run。Parent 的完成、失败或取消不会自动结束 Child。Direct Call 是全局入口，不属于 Project、Task、聚合 Session 或 Agent。
+每个 Agent 独立管理 Run。Parent 的完成、失败或取消不会自动结束 Child。Direct Call 是全局入口，不属于 Project、Task、聚合 Session 或 Agent，但其文件系统执行使用当前 Project 的默认 Workspace。
 
 ## 4. Subagent Tool
 

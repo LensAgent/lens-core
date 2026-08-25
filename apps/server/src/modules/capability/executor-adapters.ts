@@ -189,7 +189,7 @@ export const internetSearchDefinition: CapabilityDefinition = {
 export class ExecutorFileReadAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
   async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const result = await this.executor.readFile(input.projectRoot, String(input.arguments.path))
+    const result = await this.executor.readFile(input.workspacePaths, String(input.arguments.path))
     return { text: result.content }
   }
 }
@@ -197,7 +197,7 @@ export class ExecutorFileReadAdapter implements CapabilityAdapter {
 export class ExecutorFileWriteAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
   async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const result = await this.executor.writeFile(input.projectRoot, String(input.arguments.path), String(input.arguments.content))
+    const result = await this.executor.writeFile(input.workspacePaths, String(input.arguments.path), String(input.arguments.content))
     return { structured: { path: result.relativePath, bytes: result.bytes } }
   }
 }
@@ -206,7 +206,7 @@ export class ExecutorEditFileAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
   async execute(input: AdapterInput): Promise<AdapterOutput> {
     const result = await this.executor.editFile(
-      input.projectRoot,
+      input.workspacePaths,
       String(input.arguments.path),
       String(input.arguments.old_string),
       String(input.arguments.new_string),
@@ -220,7 +220,7 @@ export class ExecutorGlobAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
   async execute(input: AdapterInput): Promise<AdapterOutput> {
     const result = await this.executor.glob(
-      input.projectRoot,
+      input.workspacePaths,
       String(input.arguments.pattern),
       typeof input.arguments.path === 'string' ? input.arguments.path : '.',
       input.arguments.include_hidden === true,
@@ -237,7 +237,7 @@ export class ExecutorGrepAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
   async execute(input: AdapterInput): Promise<AdapterOutput> {
     const result = await this.executor.grep({
-      projectRoot: input.projectRoot,
+      workspacePaths: input.workspacePaths,
       pattern: String(input.arguments.pattern),
       path: typeof input.arguments.path === 'string' ? input.arguments.path : '.',
       glob: typeof input.arguments.glob === 'string' ? input.arguments.glob : '',
@@ -266,7 +266,7 @@ export class ExecutorTerminalCommandRunAdapter implements CapabilityAdapter {
       ? input.arguments.env as Readonly<Record<string, string>>
       : {}
     const result = await this.executor.runCommand({
-      projectRoot: input.projectRoot,
+      workspacePaths: input.workspacePaths,
       command: String(input.arguments.command),
       args: Array.isArray(input.arguments.args) ? input.arguments.args.map(String) : [],
       cwd: typeof input.arguments.cwd === 'string' ? input.arguments.cwd : '.',
@@ -295,7 +295,7 @@ export class GitRunAdapter implements CapabilityAdapter {
   async execute(input: AdapterInput): Promise<AdapterOutput> {
     const args = Array.isArray(input.arguments.args) ? input.arguments.args.map(String) : []
     const result = await this.executor.gitRun({
-      projectRoot: input.projectRoot,
+      workspacePaths: input.workspacePaths,
       args,
       cwd: typeof input.arguments.cwd === 'string' ? input.arguments.cwd : '.',
       timeoutMs: 120000

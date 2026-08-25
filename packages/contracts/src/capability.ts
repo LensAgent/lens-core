@@ -45,7 +45,8 @@ export interface AdapterInput {
   readonly capability: CapabilityDefinition
   readonly arguments: Readonly<Record<string, unknown>>
   readonly agentId: string | null
-  readonly projectRoot: string
+  /** Ordered physical folders owned by the Agent's Workspace. */
+  readonly workspacePaths: readonly string[]
   readonly continuation?: Readonly<Record<string, unknown>>
 }
 

@@ -62,6 +62,7 @@ export interface TrustedIngress {
 export interface ChangedEntityRef {
   readonly entity_type:
     | 'project'
+    | 'workspace'
     | 'task'
     | 'agent'
     | 'session'

@@ -10,15 +10,16 @@
 // metadata instead of HTTP headers), and must already be a verified entry
 // in the Executor's own config/pair.json before any RPC will run.
 //
-// Multi-project: every filesystem/terminal/git RPC now carries an explicit
-// `project_root` instead of relying on one process-wide constant. Every
-// requested root is validated (via resolveProjectRoot()) to resolve under
+// Multi-project: every filesystem/terminal/git RPC now carries explicit
+// Workspace paths instead of relying on one process-wide constant. Every
+// requested path is validated (via resolveWorkspacePaths()) to resolve under
 // EXECUTOR_ALLOWED_PARENT_DIR before use — this is the actual security
 // boundary; without it, "multiple projects" would mean "arbitrary
 // filesystem access to this machine" from any lens-core instance that can
 // reach this Executor.
 
 import { existsSync } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import { mkdir, readdir, realpath } from 'node:fs/promises'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
@@ -27,13 +28,13 @@ import { dirname, relative, resolve, sep } from 'node:path'
 import { PairStore } from '../../server/src/modules/access/pair-store.js'
 import { identifyClient, type ClientIdentity } from '../../server/src/modules/access/client-identity.js'
 import {
-  browseProject,
+  browseWorkspace,
   createSearchRegExp,
   editProjectFile,
   globMatcher,
   positiveLimit,
-  readProjectFile,
-  projectFiles,
+  readWorkspaceFile,
+  workspaceFiles,
   writeProjectFile,
   ExecutorError
 } from './project-fs.js'
@@ -58,7 +59,7 @@ function findProtoPath(startDir: string): string {
 const here = dirname(fileURLToPath(import.meta.url))
 const PROTO_PATH = findProtoPath(here)
 
-// Every Project root a caller sends must resolve under this directory,
+// Every Workspace path a caller sends must resolve under this directory,
 // with one exception: EMBEDDED_DEFAULT_ROOT (see below) is always trusted
 // regardless of this setting. Falls back to the Executor's own cwd if unset,
 // so existing single-project deployments keep working with zero config.
@@ -85,17 +86,22 @@ function isWithin(root: string, target: string): boolean {
   return relation === '' || (relation !== '..' && !relation.startsWith(`..${sep}`))
 }
 
-// Validates that a caller-supplied project_root resolves under
+// Validates that caller-supplied Workspace paths resolve under
 // ALLOWED_PARENT_DIR. Does NOT require the path to already exist (project
 // creation calls ValidateRoot separately, with create_if_missing) — but every
 // other RPC's target root must already exist since it operates on it.
-function resolveProjectRoot(requestedRoot: string): string {
-  const candidate = resolve(ALLOWED_PARENT_DIR, requestedRoot)
-  if (isWithin(EMBEDDED_DEFAULT_ROOT, candidate)) return candidate
-  if (!isWithin(ALLOWED_PARENT_DIR, candidate)) {
-    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The project root is outside the allowed parent directory.')
+function resolveWorkspacePaths(requestedPaths: readonly string[]): readonly string[] {
+  if (requestedPaths.length === 0) {
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The Workspace has no paths.')
   }
-  return candidate
+  return requestedPaths.map((requestedPath) => {
+    const candidate = resolve(ALLOWED_PARENT_DIR, requestedPath)
+    if (isWithin(EMBEDDED_DEFAULT_ROOT, candidate)) return candidate
+    if (!isWithin(ALLOWED_PARENT_DIR, candidate)) {
+      throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path is outside the allowed parent directory.')
+    }
+    return candidate
+  })
 }
 
 function headersFromMetadata(metadata: grpc.Metadata): Record<string, string | string[] | undefined> {
@@ -188,61 +194,63 @@ async function main(): Promise<void> {
       allowedParentDir: ALLOWED_PARENT_DIR
     })),
 
-    readFile: authenticated(pairStore, async (call: grpc.ServerUnaryCall<{ projectRoot: string; path: string }, unknown>) => ({
-      content: await readProjectFile(resolveProjectRoot(call.request.projectRoot), call.request.path)
+    readFile: authenticated(pairStore, async (call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; path: string }, unknown>) => ({
+      content: await readWorkspaceFile(resolveWorkspacePaths(call.request.workspacePaths), call.request.path)
     })),
 
     writeFile: authenticated(pairStore, async (
-      call: grpc.ServerUnaryCall<{ projectRoot: string; path: string; content: string }, unknown>
+      call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; path: string; content: string }, unknown>
     ) => {
-      const root = resolveProjectRoot(call.request.projectRoot)
-      const result = await writeProjectFile(root, call.request.path, call.request.content)
+      const paths = resolveWorkspacePaths(call.request.workspacePaths)
+      const result = await writeProjectFile(paths, call.request.path, call.request.content)
       return { relativePath: result.relativePath, bytes: result.bytes }
     }),
 
     editFile: authenticated(pairStore, async (
       call: grpc.ServerUnaryCall<{
-        projectRoot: string; path: string; oldString: string; newString: string; replaceAll: boolean
+        workspacePaths: readonly string[]; path: string; oldString: string; newString: string; replaceAll: boolean
       }, unknown>
     ) => {
-      const root = resolveProjectRoot(call.request.projectRoot)
+      const paths = resolveWorkspacePaths(call.request.workspacePaths)
       const result = await editProjectFile(
-        root, call.request.path, call.request.oldString, call.request.newString, call.request.replaceAll
+        paths, call.request.path, call.request.oldString, call.request.newString, call.request.replaceAll
       )
       return { relativePath: result.relativePath, replacements: result.replacements, bytes: result.bytes }
     }),
 
     glob: authenticated(pairStore, async (
       call: grpc.ServerUnaryCall<{
-        projectRoot: string; pattern: string; path: string; includeHidden: boolean; maxResults: number
+        workspacePaths: readonly string[]; pattern: string; path: string; includeHidden: boolean; maxResults: number
       }, unknown>
     ) => {
-      const root = resolveProjectRoot(call.request.projectRoot)
+      const paths = resolveWorkspacePaths(call.request.workspacePaths)
       const controller = new AbortController()
       call.on('cancelled', () => controller.abort())
       const matcher = globMatcher(call.request.pattern)
-      const files = await projectFiles(
-        root, call.request.path === '' ? '.' : call.request.path, call.request.includeHidden, controller.signal
+      const files = await workspaceFiles(
+        paths, call.request.path === '' ? '.' : call.request.path, call.request.includeHidden, controller.signal
       )
       const maximum = positiveLimit(call.request.maxResults, 1000)
-      const matches = files.map((file) => file.relativePath).filter((path) => matcher.test(path)).sort()
+      const matches = files.map((file) => ({ absolutePath: file.absolutePath, searchPath: file.searchPath }))
+        .filter((file) => matcher.test(file.searchPath))
+        .sort((left, right) => left.absolutePath < right.absolutePath ? -1 : 1)
       const selected = matches.slice(0, maximum)
-      return { matches: selected, count: selected.length, truncated: matches.length > selected.length }
+      return { matches: selected.map((file) => file.absolutePath), count: selected.length, truncated: matches.length > selected.length }
     }),
 
     grep: authenticated(pairStore, async (
       call: grpc.ServerUnaryCall<{
-        projectRoot: string; pattern: string; path: string; glob: string; includeHidden: boolean
+        workspacePaths: readonly string[]; pattern: string; path: string; glob: string; includeHidden: boolean
         literal: boolean; caseInsensitive: boolean; maxResults: number; maxBytesPerFile: number
       }, unknown>
     ) => {
-      const root = resolveProjectRoot(call.request.projectRoot)
+      const paths = resolveWorkspacePaths(call.request.workspacePaths)
       const controller = new AbortController()
       call.on('cancelled', () => controller.abort())
       const pattern = createSearchRegExp(call.request.pattern, call.request.literal, call.request.caseInsensitive)
       const fileMatcher = call.request.glob !== '' ? globMatcher(call.request.glob) : null
-      const files = await projectFiles(
-        root, call.request.path === '' ? '.' : call.request.path, call.request.includeHidden, controller.signal
+      const files = await workspaceFiles(
+        paths, call.request.path === '' ? '.' : call.request.path, call.request.includeHidden, controller.signal
       )
       const maximum = positiveLimit(call.request.maxResults, 1000)
       const maxBytes = positiveLimit(call.request.maxBytesPerFile, 1048576)
@@ -250,7 +258,7 @@ async function main(): Promise<void> {
       let truncated = false
       const { readFile } = await import('node:fs/promises')
       for (const file of files) {
-        if (fileMatcher !== null && !fileMatcher.test(file.relativePath)) continue
+        if (fileMatcher !== null && !fileMatcher.test(file.searchPath)) continue
         const bytes = await readFile(file.absolutePath)
         if (bytes.includes(0)) continue
         const text = bytes.subarray(0, maxBytes).toString('utf8')
@@ -263,7 +271,7 @@ async function main(): Promise<void> {
             truncated = true
             break
           }
-          matches.push({ path: file.relativePath, line: index + 1, text: line })
+          matches.push({ path: file.absolutePath, line: index + 1, text: line })
         }
         if (truncated) break
       }
@@ -271,10 +279,9 @@ async function main(): Promise<void> {
     }),
 
     browseProject: authenticated(pairStore, async (
-      call: grpc.ServerUnaryCall<{ projectRoot: string; path: string }, unknown>
+      call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; path: string }, unknown>
     ) => {
-      const root = resolveProjectRoot(call.request.projectRoot)
-      const result = await browseProject(root, call.request.path)
+      const result = await browseWorkspace(resolveWorkspacePaths(call.request.workspacePaths), call.request.path)
       return {
         relativePath: result.relativePath,
         entries: result.entries.map((entry) => ({ name: entry.name, isDirectory: entry.isDirectory }))
@@ -283,15 +290,15 @@ async function main(): Promise<void> {
 
     runCommand: authenticated(pairStore, async (
       call: grpc.ServerUnaryCall<{
-        projectRoot: string; command: string; args: readonly string[]; cwd: string
+        workspacePaths: readonly string[]; command: string; args: readonly string[]; cwd: string
         env: Readonly<Record<string, string>>; timeoutMs: number; outputLimitBytes: number
       }, unknown>
     ) => {
-      const root = resolveProjectRoot(call.request.projectRoot)
+      const paths = resolveWorkspacePaths(call.request.workspacePaths)
       const controller = new AbortController()
       call.on('cancelled', () => controller.abort())
       const result = await runCommand({
-        projectRoot: root,
+        workspacePaths: paths,
         command: call.request.command,
         args: call.request.args,
         cwd: call.request.cwd,
@@ -312,13 +319,13 @@ async function main(): Promise<void> {
     }),
 
     gitRun: authenticated(pairStore, async (
-      call: grpc.ServerUnaryCall<{ projectRoot: string; args: readonly string[]; cwd: string; timeoutMs: number }, unknown>
+      call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; args: readonly string[]; cwd: string; timeoutMs: number }, unknown>
     ) => {
-      const root = resolveProjectRoot(call.request.projectRoot)
+      const paths = resolveWorkspacePaths(call.request.workspacePaths)
       const controller = new AbortController()
       call.on('cancelled', () => controller.abort())
       const result = await runGit({
-        projectRoot: root,
+        workspacePaths: paths,
         args: call.request.args,
         cwd: call.request.cwd,
         timeoutMs: positiveLimit(call.request.timeoutMs, 120000),
@@ -349,24 +356,45 @@ async function main(): Promise<void> {
       }
     }),
 
-    validateRoot: authenticated(pairStore, async (call: grpc.ServerUnaryCall<{ root: string; createIfMissing: boolean }, unknown>) => {
-      const target = resolve(ALLOWED_PARENT_DIR, call.request.root)
-      if (!isWithin(ALLOWED_PARENT_DIR, target)) {
-        throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is outside the allowed parent directory.')
+    validateWorkspacePaths: authenticated(pairStore, async (
+      call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; createIfMissing: boolean }, unknown>
+    ) => {
+      if (call.request.workspacePaths.length === 0) {
+        throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The Workspace has no paths.')
       }
-      let created = false
-      if (!existsSync(target)) {
-        if (!call.request.createIfMissing) {
-          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path does not exist.')
+      const paths = call.request.workspacePaths.map((path) => resolve(ALLOWED_PARENT_DIR, path))
+      paths.forEach((target) => {
+        if (!isWithin(ALLOWED_PARENT_DIR, target) && !isWithin(EMBEDDED_DEFAULT_ROOT, target)) {
+          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path is outside the allowed parent directory.')
         }
-        await mkdir(target, { recursive: true })
-        created = true
+      })
+      let created = false
+      for (const target of paths) {
+        if (!existsSync(target)) {
+          if (!call.request.createIfMissing) {
+            throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path does not exist.')
+          }
+          await mkdir(target, { recursive: true })
+          created = true
+        }
       }
-      const resolved = await realpath(target)
-      if (!isWithin(await realpath(ALLOWED_PARENT_DIR), resolved)) {
-        throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path resolves outside the allowed parent directory.')
+      const resolvedPaths: string[] = []
+      for (const target of paths) {
+        if (!(await stat(target)).isDirectory()) {
+          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path must be a directory.')
+        }
+        const resolved = await realpath(target)
+        if (!isWithin(await realpath(ALLOWED_PARENT_DIR), resolved)
+          && !isWithin(await realpath(EMBEDDED_DEFAULT_ROOT), resolved)) {
+          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path resolves outside the allowed parent directory.')
+        }
+        resolvedPaths.push(resolved)
       }
-      return { resolvedRoot: resolved, created }
+      const normalized = new Set(resolvedPaths.map((path) => process.platform === 'win32' ? path.toLowerCase() : path))
+      if (normalized.size !== resolvedPaths.length) {
+        throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'Workspace paths must resolve to unique directories.')
+      }
+      return { resolvedPaths, created }
     })
   })
 

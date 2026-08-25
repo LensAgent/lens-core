@@ -55,13 +55,13 @@ export class DirectCallRuntime {
   constructor(
     private readonly store: LensStore,
     private readonly registry: CapabilityRegistry,
-    private readonly projectRoot: string,
+    private readonly projectId: string,
     limits: {
       readonly instanceMax: number
       readonly perAdapterMax: number
       readonly perStepMax: number
     },
-    private readonly artifactRoot: string = resolve(projectRoot, 'artifacts'),
+    private readonly artifactRoot: string = resolve('.'),
     artifactCoordinator = new ArtifactCoordinator(),
     private readonly outputLimitFor: (definition: CapabilityDefinition) => number =
       (definition) => definition.outputLimitBytes,
@@ -111,7 +111,9 @@ export class DirectCallRuntime {
     const registered = this.registry.resolve(input.capabilityId)
     const args = this.registry.validateArguments(input.capabilityId, input.arguments)
     const scope = analyzeCapabilityEffect(registered.definition, args)
-    const analysis = analyzeCapabilityConcurrency(registered.definition.concurrencyAnalyzerId, args, this.projectRoot)
+    const analysis = analyzeCapabilityConcurrency(
+      registered.definition.concurrencyAnalyzerId, args, this.store.workspacePathsForProject(this.projectId)
+    )
     const initialState = registered.definition.id === 'ask_user' ? 'WAITING_USER' as const : 'QUEUED' as const
     const call = await this.store.createDirectCall({
       clientId: input.clientId,
@@ -206,12 +208,15 @@ export class DirectCallRuntime {
         adapterId: registered.definition.adapterId,
         ...(detail.agent_id === null ? {} : { agentId: detail.agent_id })
       })
+      const workspacePaths = detail.agent_id === null
+        ? this.store.workspacePathsForProject(this.projectId)
+        : this.store.workspacePathsForAgent(detail.agent_id)
       const execution = Promise.resolve().then(() => registered.adapter.execute({
         callId: lease.callId,
         capability: registered.definition,
         arguments: adapterArguments,
         agentId: detail.agent_id,
-        projectRoot: this.projectRoot,
+        workspacePaths,
         ...(detail.continuation === undefined ? {} : { continuation: detail.continuation })
       }, lease.controller.signal)).then(
         (output) => {
@@ -365,25 +370,25 @@ async function waitForAdapter(
 export function analyzeCapabilityConcurrency(
   analyzerId: string | undefined,
   args: Readonly<Record<string, unknown>>,
-  projectRoot: string
+  workspacePaths: readonly string[]
 ): ConcurrencyAnalysis {
   if (analyzerId === 'core.read-only') {
     return { safe: true, claims: [{ key: 'global:echo', access: 'read' }], reason: 'read-only function' }
   }
   if (analyzerId === 'core.file' && typeof args.path === 'string') {
-    return fileClaim(projectRoot, args.path, 'content' in args ? 'write' : 'read')
+    return fileClaim(workspacePaths, args.path, 'content' in args ? 'write' : 'read')
   }
   if (analyzerId === 'core.file-search') {
     return {
       safe: true,
-      claims: [{ key: 'project:filesystem', access: 'read' }],
+      claims: workspacePaths.map((path) => ({ key: `project:dir:${normalizePath(path)}`, access: 'read' as const })),
       reason: 'project file search'
     }
   }
   if (analyzerId === 'core.skill') {
     return {
       safe: true,
-      claims: [{ key: 'project:filesystem', access: 'read' }],
+      claims: workspacePaths.map((path) => ({ key: `project:dir:${normalizePath(path)}`, access: 'read' as const })),
       reason: 'project Skill instruction read'
     }
   }
@@ -392,7 +397,10 @@ export function analyzeCapabilityConcurrency(
     if (!isAllowedLspMethod(method)) return failClosedConcurrency('unknown LSP method')
     return {
       safe: !isLspWriteMethod(method),
-      claims: [{ key: 'project:filesystem', access: isLspWriteMethod(method) ? 'exclusive' : 'read' }],
+      claims: workspacePaths.map((path) => ({
+        key: `project:dir:${normalizePath(path)}`,
+        access: isLspWriteMethod(method) ? 'exclusive' as const : 'read' as const
+      })),
       reason: isLspWriteMethod(method) ? 'LSP project mutation' : 'LSP project query'
     }
   }
@@ -408,6 +416,11 @@ export function analyzeCapabilityConcurrency(
   }
   if (analyzerId === 'core.process') return failClosedConcurrency('arbitrary process')
   return failClosedConcurrency('missing concurrency analyzer')
+}
+
+function normalizePath(path: string): string {
+  const normalized = resolve(path)
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
 }
 
 function normalizeError(error: unknown): Pick<LensError, 'code' | 'safeMessage'> {

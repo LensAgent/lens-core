@@ -128,11 +128,14 @@ Capability Virtualization、稳定 Proxy、按需 Schema 加载、Worktree 和 W
 
 ```text
 Project 1 -- N Task
+Project 1 -- 1..N Workspace
+Workspace 1 -- N WorkspacePath
 Task 1 -- N aggregate Session
 aggregate Session 1 -- 1 Root Agent
 aggregate Session 1 -- N Agent
 Task 1 -- N Agent
 Agent 0..1 parent -- N direct child Agent
+Workspace 1 -- N Agent
 Agent 1 -- 1 AgentSession
 AgentSession 1 -- N Run
 Run 1 -- N Step
@@ -154,7 +157,11 @@ Root Agent 和 Subagent 使用相同的 Agent、AgentSession、Run、Step 和 Ca
 - `subagent_list` 是 Snapshot 中的计算字段。Store 通过 `task_id + parent_agent_id` 查询生成，不重复持久化。
 - `agents.session_id` 是 aggregate Session 的外键。Root Agent 创建 aggregate Session。Subagent 创建时复用 Parent Agent 的 aggregate Session。
 - `sessions.root_agent_id` 标识该 aggregate Session 的 Root Agent。正式 Session Route 不接受客户端提交的 Root Agent ID。
-- Project 的 `root` 是 Server 受控值，v1 固定为 `.`。客户端不能用请求正文覆盖该值。
+- Project 至少拥有一个 Workspace，且恰有一个 `is_default=1` 的默认 Workspace。Workspace 由一个或多个按 ordinal 排序的实际 OS 文件夹绝对路径组成；第一个路径是相对路径操作使用的 primary path。
+- `agents.workspace_id` 必须指向同一 Project 的 Workspace。Root Agent 创建时未指定 Workspace 使用 Project 默认 Workspace；Subagent 和 Fork 继承来源 Agent Workspace。Agent 空闲时可以通过 metadata mutation 切换到同一 Project 的其他 Workspace；提交 `null` 表示恢复 Project 默认 Workspace。
+- Project Registry 的 `initial_workspace_paths` 只用于数据库首次 bootstrap；Workspace 后续修改以 SQLite `workspaces` 和 `workspace_paths` 为准。`projects.root` 是迁移兼容列，固定为 `.`，不再定义文件系统操作根目录。
+- Workspace 路径由 Executor 在写入前校验为允许范围内的实际目录。文件、命令、Git、LSP 和 Skill discovery 不得绕过 Workspace 路径；Executor 的路径约束不是 OS Sandbox。
+- 创建并切换 Project 默认 Workspace 前，旧默认 Workspace 必须没有活动 Agent 或 Direct Call；既有 Agent 不因默认值变化而自动改绑。
 
 一个 Task 可以包含多个 aggregate Session 和多个 Root Agent。每个 aggregate Session 只有一个 Root Agent。Parent 与 Child 必须属于同一 Task 和同一 aggregate Session。Parent 关系不得形成环。
 
@@ -291,9 +298,9 @@ AttemptSchemaManifest ⊆ LoadedCapabilities ⊆ AssignedCapabilities
 
 Root Agent 必须取得 Registry 中全部 `defaultAssignment=all_new_agents` Definition，以及 `roles.agent.capabilities` 选中的 `defaultAssignment=configured` Definition。Role 不得选择未知 Definition、`all_new_agents` Definition 或 `defaultAssignment=none` Definition。v1 不提供把 `none` Definition 加入 Agent Assignment 的 Route。Subagent 使用 `roles.subagent` 的相同选择，再与 Parent 当前 Assigned 集合取交集。创建或刷新 Subagent 都不得扩大 Parent Assignment。Capability Registry 必须从最终集合生成轻量、确定性的 Capability Catalog。Catalog 只包含发现所需的名称、类型、短描述、搜索提示、加载模式和 Definition 摘要；完整 Skill 正文、Tool/MCP/Function Schema、LSP 说明和 Command 说明只在加载后进入候选输入。
 
-Project Skill discovery 按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级扫描直接子目录，并以 `skill:<normalized-directory>` 形成全局 ID。冲突时第一来源胜出并记录诊断，不按注册顺序覆盖。Discovery 只读取有界 metadata 前缀；合法搜索 load 才读取完整 `SKILL.md`、计算正文 digest，并在一个 Store 事务中刷新该 Agent 的 Assigned/Loaded Definition。搜索排序必须使用该 Agent 已提交的 Assigned Catalog，不能因另一 Agent 刷新全局 Registry 而提前看见新 Definition。相同 ID 未出现在本次有界搜索结果时必须在任何刷新前拒绝。正文变化只影响下一 eligible ModelAttempt；Skill 文件、目录和重新解析的真实路径不得通过 symlink/junction 越出 project。
+Project Skill discovery 按 Project 默认 Workspace 的路径顺序，在每个路径内按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级扫描直接子目录，并以 `skill:<normalized-directory>` 形成全局 ID。冲突时第一来源胜出并记录诊断，不按注册顺序覆盖。Discovery 只读取有界 metadata 前缀；合法搜索 load 才读取完整 `SKILL.md`、计算正文 digest，并在一个 Store 事务中刷新该 Agent 的 Assigned/Loaded Definition。搜索排序必须使用该 Agent 已提交的 Assigned Catalog，不能因另一 Agent 刷新全局 Registry 而提前看见新 Definition。相同 ID 未出现在本次有界搜索结果时必须在任何刷新前拒绝。正文变化只影响下一 eligible ModelAttempt；Skill 文件、目录和重新解析的真实路径不得通过 symlink/junction 越出 Workspace 路径。
 
-`lsp_request` 只能选择 restart-only `lspServers.<server_id>`。command、args、project 和 initialization options 由用户配置，不能来自模型参数。LSP 子进程只继承固定启动环境 allowlist，不得取得完整 Server `process.env`。Adapter 自主管理 initialize、shutdown、cancel 和 crash replacement；模型只允许 document sync、diagnostics、hover、definition、references、rename、code action、completion、project diagnostics 和 symbol 方法。Pool 关闭已初始化 session 时必须先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。所有 file URI 必须在配置 project 内，并检查已存在祖先的真实路径；frame/header/buffer 以及待返回 notification 的累计字节数都有界。server-to-client request 不得被误认成 Lens request 的 response，且 v1 不接受 server 发起的 project edit。rename/code action 使用 `project_write` Effect，其余允许方法使用 `read_only`；这仍不是 OS Sandbox。
+`lsp_request` 只能选择 restart-only `lspServers.<server_id>`。command、args、project 和 initialization options 由用户配置，不能来自模型参数。LSP 子进程只继承固定启动环境 allowlist，不得取得完整 Server `process.env`。Adapter 自主管理 initialize、shutdown、cancel 和 crash replacement；模型只允许 document sync、diagnostics、hover、definition、references、rename、code action、completion、project diagnostics 和 symbol 方法。每次 Agent LSP 调用使用该 Agent Workspace 的路径解析 `project`；Direct Call 使用 Project 默认 Workspace。Pool 关闭已初始化 session 时必须先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。所有 file URI 必须在本次调用的 Workspace/project 内，并检查已存在祖先的真实路径；frame/header/buffer 以及待返回 notification 的累计字节数都有界。server-to-client request 不得被误认成 Lens request 的 response，且 v1 不接受 server 发起的 project edit。rename/code action 使用 `project_write` Effect，其余允许方法使用 `read_only`；这仍不是 OS Sandbox。
 
 `capability_search` 是核心 eager Capability，始终进入 Attempt Schema Manifest。它只能搜索当前 Agent 的 Catalog。搜索或加载不得发现、注入或调用 Assignment 之外的 Definition。Deferred Capability 被选中并成功加载后，只能从下一次 eligible `initial|reactive_compaction` ModelAttempt 开始进入 Manifest；`provider_retry|fallback` 必须继续使用原 Attempt 的固定 Manifest。系统不得在正在流式执行的 Attempt 中改变输入。
 

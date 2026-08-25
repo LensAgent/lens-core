@@ -1,4 +1,4 @@
-import { relative, resolve, sep } from 'node:path'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type {
   ConcurrencyAnalysis,
   ResourceClaim
@@ -28,22 +28,30 @@ export function analysesConflict(
 }
 
 export function fileClaim(
-  projectRoot: string,
+  workspacePaths: readonly string[],
   path: string,
   access: 'read' | 'write'
 ): ConcurrencyAnalysis {
-  const root = resolve(projectRoot)
-  const target = resolve(root, path)
-  const relation = relative(root, target)
-  if (relation === '..' || relation.startsWith(`..${sep}`)) {
+  const roots = workspacePaths.map((path) => resolve(path))
+  const root = isAbsolute(path)
+    ? roots.find((candidate) => isWithin(candidate, path))
+    : roots[0]
+  if (root === undefined) {
     return failClosedConcurrency('project path escapes the configured root')
   }
+  const target = resolve(root, path)
+  if (!isWithin(root, target)) return failClosedConcurrency('project path escapes the configured root')
   const normalized = process.platform === 'win32' ? target.toLowerCase() : target
   return {
     safe: true,
     claims: [{ key: `project:file:${normalized}`, access }],
     reason: 'canonical project file target'
   }
+}
+
+function isWithin(root: string, target: string): boolean {
+  const relation = relative(root, target)
+  return relation === '' || (relation !== '..' && !relation.startsWith(`..${sep}`))
 }
 
 function resourceOverlap(left: string, right: string): boolean {

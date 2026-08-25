@@ -217,7 +217,7 @@ export class AgentRuntime {
     private readonly registry: CapabilityRegistry,
     private readonly execution: DirectCallRuntime,
     private readonly events: EventPublisher,
-    private readonly projectRoot: string,
+    private readonly projectId: string,
     private readonly modelGateway: ModelGatewayPort,
     private readonly planPromptCache: typeof planProviderPromptCache = planProviderPromptCache,
     readonly agentOps: AgentOpsRecorder = new AgentOpsRecorder(),
@@ -2105,7 +2105,11 @@ export class AgentRuntime {
     const policy: PolicyValue | undefined = definition === null ? undefined : preset?.capabilities[definition.id]
     const concurrency: ConcurrencyAnalysis = definition === null || argumentsValue === null
       ? failClosedConcurrency('validation error')
-      : analyzeCapabilityConcurrency(definition.concurrencyAnalyzerId, argumentsValue, this.projectRoot)
+      : analyzeCapabilityConcurrency(
+        definition.concurrencyAnalyzerId,
+        argumentsValue,
+        this.store.workspacePathsForAgent(agent.agent.agent_id)
+      )
     const policyState = errorCode !== null ? 'QUEUED'
       : definition?.id === 'ask_user' ? 'WAITING_USER'
         : decidePolicy(policy, scope ?? 'full')

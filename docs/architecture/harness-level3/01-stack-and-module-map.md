@@ -114,6 +114,14 @@ Strategy 是 Kernel 内部的可替换算法接口，不是 Port 或 Adapter 替
 
 Port 返回只读数据，不返回数据库句柄、Fastify 对象或运行时 SDK 对象。Store Fake 只用于 Contract Test。它不授权替换 SQLite authoritative backend。
 
+### 4.1 Project-owned Workspace boundary
+
+`Project` 是持久化领域容器，`Workspace` 是 Project 拥有的工作环境属性。一个 Project 至少有一个 Workspace；Workspace 保存一个或多个按 ordinal 排序的真实 OS 文件夹绝对路径，第一个路径是相对路径操作使用的 primary path。Project Registry 的 `initial_workspace_paths` 只参与数据库首次 bootstrap，之后 SQLite 的 `workspaces` 和 `workspace_paths` 是事实来源。
+
+Executor 是 Workspace 路径的唯一校验边界。Project 创建和 Workspace 创建/更新先由 Executor 校验目录存在性、允许父目录、真实路径和去重，再把已解析路径交给 Registry 或 Store；Store transaction 不调用 Executor。文件、命令、Git、glob、grep、LSP 和并发 Resource Claim 都必须接收绑定 Agent 的 ordered Workspace paths。Root Agent 默认绑定 Project 默认 Workspace，Subagent/Fork 继承来源 Agent Workspace，空闲 Agent 才能切换到同一 Project 的其他 Workspace。Direct Call 没有 Agent 时使用 Project 默认 Workspace。
+
+`projects.root` 和安装根目录不是同一概念。前者只是迁移兼容列并固定为 `.`；后者用于配置、migration、SQLite 和进程级共享资源。Workspace 路径边界由 Executor 的真实路径检查提供，不构成 OS Sandbox。
+
 ## 5. 依赖方向
 
 - `contracts` 不依赖其他业务包。
@@ -637,7 +645,7 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 4. 读取并校验 `pair.json`。
 5. 打开 restart-only 轮转日志 sink，并构造进程内指标与 Trace recorder。日志 sink 失败只记录 drop，不阻断 readiness。
 6. 打开 SQLite；默认只启用 SQLite/WAL 主路径。配置启用 `persistence.eventLog` 时，同时启用低开销 mutation capture，并在 SQLite 提交后追加兼容记录。启动只读取 Event Log 尾部 digest；尾部不可读时只禁用该兼容层，不阻断 SQLite readiness。完整 hash chain 在 `storage:rebuild` 读取日志时校验。
-7. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7、`008-canonical-lifecycle-authority.sql` version 8、`009-project-session-hierarchy.sql` version 9 和 `010-control-surface.sql` version 10。
+7. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7、`008-canonical-lifecycle-authority.sql` version 8、`009-project-session-hierarchy.sql` version 9、`010-control-surface.sql` version 10 和 `011-workspaces.sql` version 11。Migration 011 创建 Project-owned Workspace、WorkspacePath 和 Agent 的 `workspace_id` 绑定，并从旧 `projects.root` 回填默认 Workspace。
 8. 构造核心模块。
 9. 建立 Capability Registry。
 10. 执行 Recovery。
@@ -675,8 +683,8 @@ shutdown 开始后，Runtime 禁止 retry、fallback、Reactive Compaction、Aut
 
 Provider Adapter 要求 Provider program input 同时包含 string `code` 和 `fingerprint`，随后丢弃 `fingerprint`、把 `code` 归一化为 Lens Call 的 `program`，并注入当前 Frozen Attempt 的 `capabilityIds`。Provider-native program Call 仍由 normalized `tool-call` 事件进入 `AgentRuntime`，再由 Store 创建根 Call。Provider-native `program-output` 进入 normalized `tool-result`，并完成同一根 Call。Provider caller metadata 的 `caller.type=program` 和 `caller.callerId` 只用于建立 `parent_call_id`，不作为业务状态来源。Root program 与全部 nested bridge Call 必须在这一次 Provider request 内结束；Lens 不保存或恢复 Provider continuation，也不在同一 ModelAttempt 中发送后续请求。
 
-Project Skill loader 按 `skills`、`.agents/skills`、`.codex/skills` 的顺序发现直接子目录中的 `SKILL.md`。Discovery 只读取 8 KiB metadata prefix；同一 `skill:<normalized-directory>` ID 由优先 root 胜出。合法 `capability_search.load` 在确认 ID 属于本次预算后搜索结果后才读取正文，按正文 digest 复用或替换 Registry Definition，并通过 Store 刷新该 Agent 的 Assignment digest。正文变更只影响下一 eligible Attempt。Discovery 和每次 load 都重新验证真实路径位于 project，禁止 symlink/junction escape；正文中的 resource reference 仍由普通 project Capability 读取，不形成隐藏 I/O。
+Project Skill loader 在 Project runtime 初始化时使用 Project 默认 Workspace 的路径顺序，按 `skills`、`.agents/skills`、`.codex/skills` 的顺序发现直接子目录中的 `SKILL.md`。Discovery 只读取 8 KiB metadata prefix；同一 `skill:<normalized-directory>` ID 由优先 root 胜出。合法 `capability_search.load` 在确认 ID 属于本次预算后搜索结果后才读取正文，按正文 digest 复用或替换 Registry Definition，并通过 Store 刷新该 Agent 的 Assignment digest。正文变更只影响下一 eligible Attempt。Discovery 和每次 load 都重新验证真实路径位于 Workspace，禁止 symlink/junction escape；正文中的 resource reference 仍由普通 Workspace Capability 读取，不形成隐藏 I/O。当前 Workspace 切换不会热刷新全局 Project Registry；需要显式加载或后续 runtime 初始化才能获得新的 Skill Definition。
 
-`lsp_request` 的模型参数只有 `server_id`、可选 session ID、method 和 params。`lspServers` 是 restart-only executable authority；模型不能提供 command、args 或 cwd。`LspClientPool` 按 server/project/session 复用 stdio session，自动 initialize，并由 AbortSignal 发送取消。Pool close 对已初始化 session 发送 1 秒有界 `shutdown` 请求和 `exit` 通知，再对未退出进程执行有界 TERM/KILL；生命周期方法不经过模型输入。模型 method allowlist 不包含 initialize、shutdown、exit、`$/cancelRequest`、`project/applyEdit` 或 opaque execute-command；server-to-client request 返回 JSON-RPC `-32601`，不能被数字 ID 误判成 response。file URI、配置 project 和已存在祖先的真实路径必须留在 project；header、frame、buffer 和 notification queue 都有界。
+`lsp_request` 的模型参数只有 `server_id`、可选 session ID、method 和 params。`lspServers` 是 restart-only executable authority；模型不能提供 command、args 或 cwd。`LspClientPool` 按 server/Workspace/session 复用 stdio session，自动 initialize，并由 AbortSignal 发送取消。Pool close 对已初始化 session 发送 1 秒有界 `shutdown` 请求和 `exit` 通知，再对未退出进程执行有界 TERM/KILL；生命周期方法不经过模型输入。模型 method allowlist 不包含 initialize、shutdown、exit、`$/cancelRequest`、`project/applyEdit` 或 opaque execute-command；server-to-client request 返回 JSON-RPC `-32601`，不能被数字 ID 误判成 response。file URI、配置 project 和已存在祖先的真实路径必须留在本次 Agent Workspace；header、frame、buffer 和 notification queue 都有界。
 
 `007-lifecycle-state-outcome.sql` 增加 canonical lifecycle 列、历史 backfill 和 legacy-to-canonical 过渡 trigger。`008-canonical-lifecycle-authority.sql` 删除这些过渡 trigger，改为 canonical-to-legacy shadow trigger，并把唯一 live Run/Attempt 索引切到 canonical 字段。`009-project-session-hierarchy.sql` 增加 Project、aggregate Session 和层级回填。当前 Store 的 guard、查询和 mutation 以 canonical 字段为权威；legacy-only mutation 不反向投影。旧列和 CHECK 仍保留用于无损兼容，不是第二套业务状态机。

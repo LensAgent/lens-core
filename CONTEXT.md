@@ -92,13 +92,17 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 **Attempt Schema Manifest**：一次 ModelAttempt 真正发送给 Provider 的有序 Capability Definition 输入清单。每项声明 `callable_schema`、`prompt_instruction` 或两种 model surface；Callable surface 提供 Schema，Skill 等 instruction surface 提供完整指令正文。它必须在该 Attempt 创建时来自当时的 Loaded Capabilities 快照，创建后不随当前 Loaded 或 Assigned 集合变化。
 
-**Project Skill**：从 project 内按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级发现的 `SKILL.md` instruction surface。Discovery 只读取有界 metadata 前缀；完整正文只在合法 `capability_search.load` 时读取。正文 digest 变化会刷新对应 Agent 的 Definition，并只影响下一次 eligible ModelAttempt。Skill 路径和加载时重新解析的真实路径都必须留在 project 内。
+**Project Skill**：从 Project 默认 Workspace 的有序路径中，按每个路径内 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级发现的 `SKILL.md` instruction surface。Discovery 只读取有界 metadata 前缀；完整正文只在合法 `capability_search.load` 时读取。正文 digest 变化会刷新对应 Agent 的 Definition，并只影响下一次 eligible ModelAttempt。Skill 路径和加载时重新解析的真实路径都必须留在对应 Workspace 路径内。Workspace 切换不会热刷新已构造的 Registry；需要显式重建运行时或后续的 Workspace-scoped Skill 合同。
 
 **LSP Server Definition**：`lspServers.<server_id>` 中由用户配置的 command、args、project、initialization options 和 frame/buffer limits。该配置为 restart-only。模型只能选择 `server_id`、受允许的方法和参数，不能提供 executable、args 或 cwd；initialize、shutdown、exit 和 cancellation 由 Adapter 管理。Pool 关闭已初始化 session 时先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。
 
 ## Task 与 Agent
 
-**Project**：用户可见的资源容器。它包含 Task，并保存服务端受控的 `root`。v1 的 `root` 固定为 `.`，客户端路径不能覆盖它。
+**Project**：用户可见的资源容器。它包含 Task，并拥有一个或多个 Workspace。每个 Project 恰有一个不可删除的默认 Workspace；Project Registry 只保存初始 Workspace 路径、数据库和 Artifact 存储位置，初始路径导入 SQLite 后以 Workspace 记录为准。`projects.root` 仅是迁移兼容列，固定为 `.`，不是 HTTP API 的文件系统工作目录。
+
+**Workspace**：Project 拥有的工作环境资源。它保存一个或多个按 ordinal 排序的、由 Executor 校验过的实际操作系统目录绝对路径。第一个路径是相对路径操作的 primary path。Agent 通过 `workspace_id` 绑定 Project 内 Workspace；Root Agent 默认绑定 Project 默认 Workspace，Subagent 和 Fork 继承来源 Agent 的 Workspace。Workspace 不是 OS Sandbox，也不改变 Project、Task 或 Session 的持久化归属。
+
+**Project 默认 Workspace**：Project 创建时由 `workspace_paths` 初始化的 Workspace。新 Root Agent、Direct Call、Project-scoped Capability discovery 和没有 Agent 归属的执行使用它。Agent 可以在空闲时通过 Agent metadata Route 绑定 Project 内的其他 Workspace；`workspace_id=null` 表示恢复绑定 Project 默认 Workspace。
 
 **Task**：Project 中的工作容器。一个 Task 可以有多个用户可见的聚合 Session 和多个 Root Agent。
 

@@ -335,8 +335,17 @@ export interface Revisioned {
 export interface ProjectSummary extends Revisioned {
   readonly project_id: string
   readonly name: string
-  readonly root: string
   readonly archived_at: string | null
+  readonly created_at: string
+  readonly updated_at: string
+}
+
+export interface WorkspaceSummary extends Revisioned {
+  readonly workspace_id: string
+  readonly project_id: string
+  readonly name: string
+  readonly is_default: boolean
+  readonly paths: readonly string[]
   readonly created_at: string
   readonly updated_at: string
 }
@@ -363,6 +372,7 @@ export interface AgentSummary extends Revisioned {
   readonly project_id: string
   readonly task_id: string
   readonly session_id: string
+  readonly workspace_id: string | null
   readonly parent_agent_id: string | null
   readonly is_subagent: boolean
   readonly subagent_list: readonly string[]
@@ -850,6 +860,22 @@ export interface SessionSnapshot {
 
 export interface CreateProjectRequest {
   readonly name: string
+  readonly workspace_paths: readonly string[]
+  readonly create_if_missing?: boolean
+}
+
+export interface CreateWorkspaceRequest {
+  readonly name: string
+  readonly paths: readonly string[]
+  readonly is_default?: boolean
+  readonly create_if_missing?: boolean
+}
+
+export interface UpdateWorkspaceRequest {
+  readonly name: string
+  readonly paths: readonly string[]
+  readonly expected_revision: number
+  readonly create_if_missing?: boolean
 }
 
 export interface UpdateProjectRequest {
@@ -867,6 +893,7 @@ export interface CreateSessionRequest {
   readonly model_reference?: string
   readonly model_reasoning_effort?: string
   readonly policy_preset?: string
+  readonly workspace_id?: string
   readonly initial_prompt?: string
 }
 
@@ -916,13 +943,18 @@ export interface MessageDocument extends Revisioned {
 | Method | Route | Request | Response |
 |---|---|---|---|
 | GET | `/api/v1/projects` | `ProjectPageQuery` | `Page<ProjectSummary>` |
-| POST | `/api/v1/projects` | `CreateProjectRequest` | `ProjectSummary`，状态 `201` |
+| POST | `/api/v1/projects` | `CreateProjectRequest` | `ProjectSummary`，状态 `201`。创建 Project 的默认 Workspace 并导入一个或多个实际目录 |
 | GET | `/api/v1/projects/:project_id` | 无 | `ProjectDetail` |
 | PATCH | `/api/v1/projects/:project_id` | `UpdateProjectRequest` | `ProjectSummary` |
 | POST | `/api/v1/projects/:project_id/archive` | `ExpectedRevisionRequest` | `ProjectSummary` |
 | POST | `/api/v1/projects/:project_id/restore` | `ExpectedRevisionRequest` | `ProjectSummary` |
 | GET | `/api/v1/projects/:project_id/tasks` | `ProjectPageQuery` | `Page<TaskSummary>` |
 | POST | `/api/v1/projects/:project_id/tasks` | `CreateTaskRequest` | `TaskSummary`，状态 `201` |
+| GET | `/api/v1/projects/:project_id/workspaces` | `PageQuery` | `Page<WorkspaceSummary>` |
+| POST | `/api/v1/projects/:project_id/workspaces` | `CreateWorkspaceRequest` | `WorkspaceSummary`，状态 `201` |
+| GET | `/api/v1/projects/:project_id/workspaces/:workspace_id` | 无 | `WorkspaceSummary` |
+| PATCH | `/api/v1/projects/:project_id/workspaces/:workspace_id` | `UpdateWorkspaceRequest` | `WorkspaceSummary` |
+| DELETE | `/api/v1/projects/:project_id/workspaces/:workspace_id` | `expected_revision` query | `{workspace_id; project_id; deleted:true}`。只能删除空闲的非默认 Workspace |
 | GET | `/api/v1/tasks/:task_id/sessions` | `ProjectPageQuery` | `Page<SessionSummary>` |
 | POST | `/api/v1/tasks/:task_id/sessions` | `CreateSessionRequest` | `SessionCreateResponse`，状态 `201` |
 | GET | `/api/v1/sessions/:session_id` | 无 | `SessionDetail` |
@@ -958,7 +990,7 @@ export interface MessageDocument extends Revisioned {
 
 `POST /api/v1/tasks/:task_id/sessions` 在一个 Store 事务中创建 aggregate Session、Root Agent、AgentSession、Assignment、可选初始 Context 和设置 `initial_step_pending=true` 的 `READY` Run。`POST /api/v1/sessions/:session_id/agents` 当前要求 `parent_agent_id`，只创建复用该 aggregate Session 的 Subagent，并同样设置 `initial_step_pending=true`。两个创建响应都返回 Assignment 状态和 `READY` Run 关联；Server 在提交后 kick 对应 Agent。
 
-`Session` 是用户可见资源。`AgentSessionRuntimeSummary` 是每个 Agent 的内部运行资源。它们使用不同的查询和 ID 语义。`Project.root` 固定为 `.`，不接受客户端路径。
+`Session` 是用户可见资源。`AgentSessionRuntimeSummary` 是每个 Agent 的内部运行资源。它们使用不同的查询和 ID 语义。`Project` 通过 Project-scoped Workspace 拥有实际工作目录；`Project.root` 不是当前 wire 字段，也不接受客户端作为路径提交。Root Agent 默认使用 Project 默认 Workspace，Subagent/Fork 继承来源 Agent Workspace；Agent metadata mutation 可以在空闲时切换同 Project Workspace。
 
 Task 标题修改要求 Task、Project 均处于活动状态。Agent 修改要求 Task、aggregate Session 和 Project 均处于活动状态，且目标 Agent 没有非终态 Run。Server 使用最终 Model Reference 和 reasoning effort 执行 Profile 校验，并验证最终 Policy preset；成功值只影响后续新 Step 和 ModelAttempt。
 

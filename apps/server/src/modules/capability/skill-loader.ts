@@ -6,7 +6,7 @@ import { digestBytes, digestJson } from '../../shared/codec.js'
 export interface ProjectSkill {
   readonly id: string
   readonly name: string
-  readonly projectRoot: string
+  readonly workspacePath: string
   readonly sourcePath: string
   readonly relativePath: string
   readonly version: string
@@ -34,45 +34,47 @@ const SKILL_ROOTS = Object.freeze(['skills', '.agents/skills', '.codex/skills'])
 const METADATA_READ_BYTES = 8192
 const CONTENT_CACHE = new Map<string, { readonly identity: string; readonly skill: LoadedProjectSkill }>()
 
-export function discoverProjectSkills(projectRoot: string): ProjectSkillDiscovery {
-  const root = realpathSync(resolve(projectRoot))
+export function discoverWorkspaceSkills(workspacePaths: readonly string[]): ProjectSkillDiscovery {
   const selected = new Map<string, ProjectSkill>()
   const conflicts: ProjectSkillConflict[] = []
-  for (const relativeRoot of SKILL_ROOTS) {
-    const absoluteRoot = resolve(root, relativeRoot)
-    if (!isDirectoryWithoutLinks(absoluteRoot)) continue
-    const entries = readdirSync(absoluteRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-      .sort((left, right) => compareCodePoint(left.name, right.name))
-    for (const entry of entries) {
-      const skillPath = resolve(absoluteRoot, entry.name, 'SKILL.md')
-      if (!isFileWithoutLinks(skillPath)) continue
-      const sourcePath = realpathSync(skillPath)
-      if (!isWithin(root, sourcePath)) continue
-      const normalizedName = normalizeSkillName(entry.name)
-      if (normalizedName.length === 0) continue
-      const id = `skill:${normalizedName}`
-      const relativePath = relative(root, skillPath).replaceAll(sep, '/')
-      const existing = selected.get(id)
-      if (existing !== undefined) {
-        conflicts.push({
+  for (const workspacePath of workspacePaths) {
+    const root = realpathSync(resolve(workspacePath))
+    for (const relativeRoot of SKILL_ROOTS) {
+      const absoluteRoot = resolve(root, relativeRoot)
+      if (!isDirectoryWithoutLinks(absoluteRoot)) continue
+      const entries = readdirSync(absoluteRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+        .sort((left, right) => compareCodePoint(left.name, right.name))
+      for (const entry of entries) {
+        const skillPath = resolve(absoluteRoot, entry.name, 'SKILL.md')
+        if (!isFileWithoutLinks(skillPath)) continue
+        const sourcePath = realpathSync(skillPath)
+        if (!isWithin(root, sourcePath)) continue
+        const normalizedName = normalizeSkillName(entry.name)
+        if (normalizedName.length === 0) continue
+        const id = `skill:${normalizedName}`
+        const relativePath = relative(root, skillPath).replaceAll(sep, '/')
+        const existing = selected.get(id)
+        if (existing !== undefined) {
+          conflicts.push({
+            id,
+            selectedRelativePath: existing.relativePath,
+            selectedDiscoveryDigest: existing.discoveryDigest,
+            ignoredRelativePath: relativePath
+          })
+          continue
+        }
+        const name = firstHeading(readMetadataPrefix(skillPath)) ?? normalizedName
+        selected.set(id, {
           id,
-          selectedRelativePath: existing.relativePath,
-          selectedDiscoveryDigest: existing.discoveryDigest,
-          ignoredRelativePath: relativePath
+          name,
+          workspacePath: root,
+          sourcePath,
+          relativePath,
+          version: '1.0.0',
+          discoveryDigest: digestJson({ version: 'workspace-skill-discovery-v1', id, relative_path: relativePath, name })
         })
-        continue
       }
-      const name = firstHeading(readMetadataPrefix(skillPath)) ?? normalizedName
-      selected.set(id, {
-        id,
-        name,
-        projectRoot: root,
-        sourcePath,
-        relativePath,
-        version: '1.0.0',
-        discoveryDigest: digestJson({ version: 'project-skill-discovery-v1', id, relative_path: relativePath, name })
-      })
     }
   }
   return {
@@ -150,7 +152,7 @@ function isFileWithoutLinks(path: string): boolean {
 function resolveSkillSource(skill: ProjectSkill): string {
   try {
     const sourcePath = realpathSync(skill.sourcePath)
-    if (!isWithin(skill.projectRoot, sourcePath) || !statSync(sourcePath).isFile()) {
+    if (!isWithin(skill.workspacePath, sourcePath) || !statSync(sourcePath).isFile()) {
       throw new TypeError('The Skill source is outside the project.')
     }
     return sourcePath
