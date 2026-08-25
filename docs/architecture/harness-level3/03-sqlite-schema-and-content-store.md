@@ -62,6 +62,31 @@ CREATE TABLE projects (
   )
 ) STRICT;
 
+CREATE TABLE workspaces (
+  workspace_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (
+    revision BETWEEN 0 AND 9007199254740991
+  ),
+  UNIQUE (project_id, name)
+) STRICT;
+
+CREATE TABLE workspace_paths (
+  workspace_path_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  path_ordinal INTEGER NOT NULL CHECK (
+    path_ordinal BETWEEN 0 AND 9007199254740991
+  ),
+  created_at TEXT NOT NULL,
+  UNIQUE (workspace_id, path),
+  UNIQUE (workspace_id, path_ordinal)
+) STRICT;
+
 CREATE TABLE tasks (
   task_id TEXT PRIMARY KEY,
   project_id TEXT REFERENCES projects(project_id) ON DELETE RESTRICT,
@@ -135,13 +160,17 @@ CREATE TABLE agent_sessions (
 ) STRICT;
 ```
 
-Migration 必须插入唯一 `singleton_id=1` 行。Migration 009 创建默认 Project `project:default`，并把 `root` 固定为 `.`。它把旧 Task 归属到该 Project，并从 Root Agent 的内部 AgentSession 回填 aggregate Session。每个客户端可见业务事务必须递增 `instance_state.state_revision`。事务只要改变某个 `Page<T>.items` 的任一 wire 字段、成员、排序或过滤结果，就必须在同一事务中递增对应 `collection_revisions` 行。`collection_key` 使用规范化 Route 集合和 owner ID，例如 `projects`、`project:<id>:tasks`、`task:<id>:sessions`、`session:<id>:agents`、`tasks`、`task:<id>:agents`、`agent:<id>:runs`、`agent:<id>:model-attempts`、`run:<id>:steps`、`step:<id>:attempts`、`step:<id>:partitions`、`step:<id>:calls`、`calls`、`agent:<id>:context-overrides` 和 `agent:<id>:projection-decisions`。无关集合不得递增。Projection Decision 只递增独立 Projection collection revision。它不得递增业务集合 revision、Context revision 或 `state_revision`。Provider Cache 诊断、日志和纯读取不得递增任何集合 revision。
+Migration 必须插入唯一 `singleton_id=1` 行。Migration 009 创建默认 Project `project:default`，并把 `root` 固定为 `.`。它把旧 Task 归属到该 Project，并从 Root Agent 的内部 AgentSession 回填 aggregate Session。每个客户端可见业务事务必须递增 `instance_state.state_revision`。事务只要改变某个 `Page<T>.items` 的任一 wire 字段、成员、排序或过滤结果，就必须在同一事务中递增对应 `collection_revisions` 行。`collection_key` 使用规范化 Route 集合和 owner ID，例如 `projects`、`project:<id>:tasks`、`project:<id>:workspaces`、`task:<id>:sessions`、`session:<id>:agents`、`tasks`、`task:<id>:agents`、`agent:<id>:runs`、`agent:<id>:model-attempts`、`run:<id>:steps`、`step:<id>:attempts`、`step:<id>:partitions`、`step:<id>:calls`、`calls`、`agent:<id>:context-overrides` 和 `agent:<id>:projection-decisions`。无关集合不得递增。Projection Decision 只递增独立 Projection collection revision。它不得递增业务集合 revision、Context revision 或 `state_revision`。Provider Cache 诊断、日志和纯读取不得递增任何集合 revision。
 
 Store 必须验证 Parent 与 Child 属于同一 Task。Store 必须拒绝 Parent 环。
 
 `is_subagent` 是生成列。`subagent_list` 不是数据库字段。
 
 `Session` 是用户可见的聚合资源。`AgentSession` 是每个 Agent 独有的内部运行资源。Root Agent 创建 Session 和自己的 AgentSession。Subagent 创建自己的 AgentSession，并复用 Parent Agent 的 aggregate Session。Session 归属由 `agents.session_id` 生成，不能由客户端单独提交。
+
+Migration 011 为 `agents` 增加可空的 `workspace_id` 外键（`ON DELETE RESTRICT`）。当前新建 Agent 总是保存同一 Project 的 Workspace ID；`null` 只保留旧数据的兼容语义，并在读取时回退到 Project 默认 Workspace。Root Agent 未指定 Workspace 时绑定默认 Workspace；Subagent 和 Fork 复制来源 Agent 的 Workspace。Workspace 至少有一个路径，按 `path_ordinal` 返回，第一个路径用于相对路径；同一 Project 必须恰有一个 `is_default=1` 的 Workspace。
+
+Workspace CRUD 使用 `project:<project_id>:workspaces` collection revision。更新需要 Workspace revision CAS，并且目标 Workspace 没有活动 Agent；删除还要求目标不是默认 Workspace、没有活动 Agent 且没有任何 Agent 绑定。创建并切换 Project 默认 Workspace 前，旧默认 Workspace 也必须没有活动 Agent 或 Direct Call，以免默认路径在排队和派发之间改变。Workspace 路径在 Store transaction 之前由 Executor 解析为允许范围内的实际目录，因此 Store 只保存已解析绝对路径。
 
 Task 只有在全部运行对象终态后才能设置 `archived_at`。归档后，Store 必须拒绝新 Message、Run、Step、Call、Context 修改和 Capability 刷新。aggregate Session 只有在其全部 AgentSession 没有非终态 Run、ModelAttempt、Call 或 PendingMessage 后才能归档。归档后的 Session 也拒绝 Agent、Assignment、Compaction 和标题修改。Project 只有在没有活动 Task 和运行对象后才能归档。恢复 Session 前，所属 Task 和 Project 必须活动。恢复操作清除对应资源的归档字段。受控清理只接受已归档 Task。
 
@@ -933,6 +962,16 @@ CREATE INDEX idx_agents_session_order
 CREATE INDEX idx_agents_task_parent
   ON agents(task_id, parent_agent_id, created_seq);
 
+CREATE UNIQUE INDEX idx_workspaces_one_default
+  ON workspaces(project_id)
+  WHERE is_default = 1;
+
+CREATE INDEX idx_workspaces_project_order
+  ON workspaces(project_id, created_at, workspace_id);
+
+CREATE INDEX idx_workspace_paths_workspace_order
+  ON workspace_paths(workspace_id, path_ordinal, workspace_path_id);
+
 CREATE INDEX idx_tasks_archive
   ON tasks(archived_at, updated_at, task_id);
 
@@ -1086,9 +1125,9 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 ```
 
-v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库依次执行 version 1 至 version 10：`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql`、`005-mcp-mrtr.sql`、`006-ptc-parent-call.sql`、`007-lifecycle-state-outcome.sql`、`008-canonical-lifecycle-authority.sql`、`009-project-session-hierarchy.sql` 和 `010-control-surface.sql`。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`；version 6 增加 `calls.parent_call_id` 和索引；version 7 增加 lifecycle 列、backfill、legacy-to-canonical trigger 和索引；version 8 反转 trigger 方向并把唯一 live-object 索引切到 canonical 字段；version 9 创建 Project 和 aggregate Session，并回填旧 Task、Root Agent 和 Subagent 的归属；version 10 增加 PendingMessage 对象/集合 revision 和 Artifact 分页索引。其他 `owner_id` 和任意未知历史版本不属于当前合同。
+v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库依次执行 version 1 至 version 11：`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql`、`005-mcp-mrtr.sql`、`006-ptc-parent-call.sql`、`007-lifecycle-state-outcome.sql`、`008-canonical-lifecycle-authority.sql`、`009-project-session-hierarchy.sql`、`010-control-surface.sql` 和 `011-workspaces.sql`。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`；version 6 增加 `calls.parent_call_id` 和索引；version 7 增加 lifecycle 列、backfill、legacy-to-canonical trigger 和索引；version 8 反转 trigger 方向并把唯一 live-object 索引切到 canonical 字段；version 9 创建 Project 和 aggregate Session，并回填旧 Task、Root Agent 和 Subagent 的归属；version 10 增加 PendingMessage 对象/集合 revision 和 Artifact 分页索引；version 11 创建 Project-owned Workspace、WorkspacePath、`agents.workspace_id` 和默认 Workspace 回填。其他 `owner_id` 和任意未知历史版本不属于当前合同。
 
-每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 至 version 10 任一失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 至 version 11 任一失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
 
 Migration 009 不能使用带非空默认值的 `ALTER TABLE ... ADD COLUMN ... REFERENCES`。SQLite 在启用 foreign key 时拒绝该形式。Migration 先添加 `tasks.project_id` 外键列，再回填 `project:default`。当前 Store 的所有 Task 写入口都显式写入 Project ID。
 

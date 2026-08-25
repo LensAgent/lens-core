@@ -11,7 +11,7 @@
 // deliberate duplication, not a divergence.
 
 import { lstat, mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
-import { dirname, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 export class ExecutorError extends Error {
   constructor(readonly code: string, message: string) {
@@ -20,11 +20,22 @@ export class ExecutorError extends Error {
   }
 }
 
-export async function withinProject(root: string, path: string, allowMissing: boolean): Promise<string> {
-  const absoluteRoot = await realpath(resolve(root))
+export interface WorkspaceFile {
+  readonly absolutePath: string
+  readonly relativePath: string
+  readonly searchPath: string
+}
+
+export async function withinWorkspace(
+  workspacePaths: readonly string[],
+  path: string,
+  allowMissing: boolean
+): Promise<string> {
+  const roots = await workspaceRoots(workspacePaths)
+  const absoluteRoot = selectWorkspaceRoot(roots, path)
   const target = resolve(absoluteRoot, path)
   if (!isWithin(absoluteRoot, target)) {
-    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is outside the project.')
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is outside the Workspace.')
   }
   let existing = target
   for (;;) {
@@ -34,7 +45,7 @@ export async function withinProject(root: string, path: string, allowMissing: bo
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !allowMissing) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path does not exist under the project.')
+          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path does not exist under the Workspace.')
         }
         throw error
       }
@@ -45,7 +56,7 @@ export async function withinProject(root: string, path: string, allowMissing: bo
   }
   const resolvedExisting = await realpath(existing)
   if (!isWithin(absoluteRoot, resolvedExisting)) {
-    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path resolves outside the project.')
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path resolves outside the Workspace.')
   }
   return target
 }
@@ -55,30 +66,30 @@ function isWithin(root: string, target: string): boolean {
   return relation === '' || (relation !== '..' && !relation.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`))
 }
 
-export async function readProjectFile(root: string, path: string): Promise<string> {
-  const resolved = await withinProject(root, path, false)
+export async function readWorkspaceFile(workspacePaths: readonly string[], path: string): Promise<string> {
+  const resolved = await withinWorkspace(workspacePaths, path, false)
   return readFile(resolved, 'utf8')
 }
 
 export async function writeProjectFile(
-  root: string,
+  workspacePaths: readonly string[],
   path: string,
   content: string
 ): Promise<{ readonly relativePath: string; readonly bytes: number }> {
-  const resolved = await withinProject(root, path, true)
+  const resolved = await withinWorkspace(workspacePaths, path, true)
   await mkdir(dirname(resolved), { recursive: true })
   await writeFile(resolved, content, 'utf8')
-  return { relativePath: relative(root, resolved), bytes: Buffer.byteLength(content) }
+  return { relativePath: resolved, bytes: Buffer.byteLength(content) }
 }
 
 export async function editProjectFile(
-  root: string,
+  workspacePaths: readonly string[],
   path: string,
   oldString: string,
   newString: string,
   replaceAll: boolean
 ): Promise<{ readonly relativePath: string; readonly replacements: number; readonly bytes: number }> {
-  const resolved = await withinProject(root, path, false)
+  const resolved = await withinWorkspace(workspacePaths, path, false)
   const content = await readFile(resolved, 'utf8')
   const occurrences = content.split(oldString).length - 1
   if (occurrences === 0) {
@@ -90,26 +101,28 @@ export async function editProjectFile(
   const updated = replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, newString)
   await writeFile(resolved, updated, 'utf8')
   return {
-    relativePath: relative(root, resolved),
+    relativePath: resolved,
     replacements: replaceAll ? occurrences : 1,
     bytes: Buffer.byteLength(updated)
   }
 }
 
-export async function projectFiles(
-  root: string,
+export async function workspaceFiles(
+  workspacePaths: readonly string[],
   startPath: string,
   includeHidden: boolean,
   signal: AbortSignal
-): Promise<readonly { readonly absolutePath: string; readonly relativePath: string }[]> {
-  const start = await withinProject(root, startPath, false)
-  const startInfo = await lstat(start)
-  const result: Array<{ readonly absolutePath: string; readonly relativePath: string }> = []
-  const visit = async (absolutePath: string, relativePath: string): Promise<void> => {
+): Promise<readonly WorkspaceFile[]> {
+  const roots = await workspaceRoots(workspacePaths)
+  const selectedRoots = isAbsolute(startPath)
+    ? roots.filter((root) => isWithin(root, resolve(startPath)))
+    : roots
+  const result: WorkspaceFile[] = []
+  const visit = async (rootForVisit: string, absolutePath: string, relativePath: string): Promise<void> => {
     if (signal.aborted) throw new DOMException('The file operation was cancelled.', 'AbortError')
     const info = await lstat(absolutePath)
     if (info.isFile()) {
-      result.push({ absolutePath, relativePath })
+      result.push({ absolutePath, relativePath, searchPath: relativePath })
       return
     }
     if (!info.isDirectory()) return
@@ -119,24 +132,29 @@ export async function projectFiles(
       if (entry.isSymbolicLink()) continue
       const childAbsolute = resolve(absolutePath, entry.name)
       const childRelative = relativePath === '' ? entry.name : `${relativePath}/${entry.name}`
-      if (!isWithin(await realpath(resolve(root)), childAbsolute)) continue
-      await visit(childAbsolute, childRelative.replaceAll(sep, '/'))
+      if (!isWithin(await realpath(resolve(rootForVisit)), childAbsolute)) continue
+      await visit(rootForVisit, childAbsolute, childRelative.replaceAll(sep, '/'))
     }
   }
-  const relativeStart = relative(root, start).replaceAll(sep, '/')
-  if (!includeHidden && relativeStart.split('/').some((part) => part.startsWith('.'))) return []
-  if (startInfo.isFile()) {
-    return [{ absolutePath: start, relativePath: relativeStart }]
+  for (const root of selectedRoots) {
+    const start = await withinWorkspace([root], startPath, false)
+    const startInfo = await lstat(start)
+    const relativeStart = relative(root, start).replaceAll(sep, '/')
+    if (!includeHidden && relativeStart.split('/').some((part) => part.startsWith('.'))) continue
+    if (startInfo.isFile()) {
+      result.push({ absolutePath: start, relativePath: relativeStart, searchPath: relativeStart })
+      continue
+    }
+    await visit(root, start, relativeStart)
   }
-  await visit(start, relativeStart)
-  return result.sort((left, right) => compareCodePoint(left.relativePath, right.relativePath))
+  return result.sort((left, right) => compareCodePoint(left.absolutePath, right.absolutePath))
 }
 
-export async function browseProject(
-  root: string,
+export async function browseWorkspace(
+  workspacePaths: readonly string[],
   path: string
 ): Promise<{ readonly relativePath: string; readonly entries: readonly { readonly name: string; readonly isDirectory: boolean }[] }> {
-  const resolved = await withinProject(root, path === '' ? '.' : path, false)
+  const resolved = await withinWorkspace(workspacePaths, path === '' ? '.' : path, false)
   const info = await lstat(resolved)
   if (!info.isDirectory()) {
     throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is not a directory.')
@@ -146,7 +164,26 @@ export async function browseProject(
     .filter((entry) => !entry.name.startsWith('.'))
     .map((entry) => ({ name: entry.name, isDirectory: entry.isDirectory() }))
     .sort((left, right) => compareCodePoint(left.name, right.name))
-  return { relativePath: relative(root, resolved).replaceAll(sep, '/'), entries: listed }
+  return { relativePath: resolved, entries: listed }
+}
+
+async function workspaceRoots(workspacePaths: readonly string[]): Promise<readonly string[]> {
+  if (workspacePaths.length === 0) {
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The Workspace has no paths.')
+  }
+  return Promise.all(workspacePaths.map(async (path) => realpath(resolve(path))))
+}
+
+function selectWorkspaceRoot(roots: readonly string[], path: string): string {
+  if (!isAbsolute(path)) {
+    const primary = roots[0]
+    if (primary === undefined) throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The Workspace has no primary path.')
+    return primary
+  }
+  const target = resolve(path)
+  const root = roots.find((candidate) => isWithin(candidate, target))
+  if (root === undefined) throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is outside the Workspace.')
+  return root
 }
 
 export function globMatcher(pattern: string): RegExp {

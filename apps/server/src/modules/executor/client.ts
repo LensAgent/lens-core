@@ -62,8 +62,8 @@ export interface ExecutorListAllowedParentResult {
   readonly relativePath: string
   readonly entries: readonly ExecutorBrowseEntry[]
 }
-export interface ExecutorValidateRootResult {
-  readonly resolvedRoot: string
+export interface ExecutorValidateWorkspacePathsResult {
+  readonly resolvedPaths: readonly string[]
   readonly created: boolean
 }
 
@@ -79,7 +79,7 @@ interface RawExecutorClient extends grpc.Client {
   gitRun(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
   internetSearch(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
   listAllowedParent(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  validateRoot(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
+  validateWorkspacePaths(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
 }
 
 export class ExecutorClient {
@@ -135,26 +135,26 @@ export class ExecutorClient {
     return this.#call('health', {})
   }
 
-  readFile(projectRoot: string, path: string): Promise<ExecutorReadFileResult> {
-    return this.#call('readFile', { projectRoot, path })
+  readFile(workspacePaths: readonly string[], path: string): Promise<ExecutorReadFileResult> {
+    return this.#call('readFile', { workspacePaths, path })
   }
 
-  writeFile(projectRoot: string, path: string, content: string): Promise<ExecutorWriteFileResult> {
-    return this.#call('writeFile', { projectRoot, path, content })
+  writeFile(workspacePaths: readonly string[], path: string, content: string): Promise<ExecutorWriteFileResult> {
+    return this.#call('writeFile', { workspacePaths, path, content })
   }
 
   editFile(
-    projectRoot: string, path: string, oldString: string, newString: string, replaceAll: boolean
+    workspacePaths: readonly string[], path: string, oldString: string, newString: string, replaceAll: boolean
   ): Promise<ExecutorEditFileResult> {
-    return this.#call('editFile', { projectRoot, path, oldString, newString, replaceAll })
+    return this.#call('editFile', { workspacePaths, path, oldString, newString, replaceAll })
   }
 
-  glob(projectRoot: string, pattern: string, path: string, includeHidden: boolean, maxResults: number): Promise<ExecutorGlobResult> {
-    return this.#call('glob', { projectRoot, pattern, path, includeHidden, maxResults })
+  glob(workspacePaths: readonly string[], pattern: string, path: string, includeHidden: boolean, maxResults: number): Promise<ExecutorGlobResult> {
+    return this.#call('glob', { workspacePaths, pattern, path, includeHidden, maxResults })
   }
 
   grep(input: {
-    readonly projectRoot: string
+    readonly workspacePaths: readonly string[]
     readonly pattern: string
     readonly path: string
     readonly glob: string
@@ -167,12 +167,12 @@ export class ExecutorClient {
     return this.#call('grep', input)
   }
 
-  browseProject(projectRoot: string, path: string): Promise<ExecutorBrowseResult> {
-    return this.#call('browseProject', { projectRoot, path })
+  browseProject(workspacePaths: readonly string[], path: string): Promise<ExecutorBrowseResult> {
+    return this.#call('browseProject', { workspacePaths, path })
   }
 
   runCommand(input: {
-    readonly projectRoot: string
+    readonly workspacePaths: readonly string[]
     readonly command: string
     readonly args: readonly string[]
     readonly cwd: string
@@ -184,7 +184,7 @@ export class ExecutorClient {
   }
 
   gitRun(input: {
-    readonly projectRoot: string; readonly args: readonly string[]; readonly cwd: string; readonly timeoutMs: number
+    readonly workspacePaths: readonly string[]; readonly args: readonly string[]; readonly cwd: string; readonly timeoutMs: number
   }): Promise<ExecutorGitResult> {
     return this.#call('gitRun', input)
   }
@@ -200,8 +200,8 @@ export class ExecutorClient {
     return this.#call('listAllowedParent', { path })
   }
 
-  validateRoot(root: string, createIfMissing: boolean): Promise<ExecutorValidateRootResult> {
-    return this.#call('validateRoot', { root, createIfMissing })
+  validateWorkspacePaths(paths: readonly string[], createIfMissing: boolean): Promise<ExecutorValidateWorkspacePathsResult> {
+    return this.#call('validateWorkspacePaths', { workspacePaths: paths, createIfMissing })
   }
 
   close(): void {

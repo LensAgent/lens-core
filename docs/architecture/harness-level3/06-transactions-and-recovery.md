@@ -43,7 +43,7 @@ Command Catalog 不固定数量。核心 Command 分为：
 
 | 分类 | Command |
 |---|---|
-| Project/Task/Agent | `CreateProject`、`CreateSession`、`CreateSessionAgent`、`CreateTask`、`CreateAgent`、`CreateSubagent`、`ForkAgentContext`、`ArchiveProject`、`RestoreProject`、`ArchiveSession`、`RestoreSession`、`ArchiveTask`、`RestoreTask`、`PurgeArchivedTask`、`RetryFailedRun` |
+| Project/Workspace/Task/Agent | `CreateProject`、`CreateWorkspace`、`UpdateWorkspace`、`DeleteWorkspace`、`CreateSession`、`CreateSessionAgent`、`CreateTask`、`CreateAgent`、`CreateSubagent`、`ForkAgentContext`、`ArchiveProject`、`RestoreProject`、`ArchiveSession`、`RestoreSession`、`ArchiveTask`、`RestoreTask`、`PurgeArchivedTask`、`RetryFailedRun` |
 | Message/Context | `EnqueueMessage`、`BroadcastMessage`、`EditContext`、`SetContextOverride`、`DeleteContextOverride`、`SetContextVisibility`、`ReorderContext`、`ResetProjectionDecisions`、`CacheProjectionDecisions`、`CommitCompaction`、`CommitReactiveCompaction` |
 | Capability | `RefreshAgentCapabilities`、`LoadAgentCapabilities`、`UnloadAgentCapabilities` |
 | Run/Step/Attempt | `BeginStep`、`PrepareModelAttempt`、`PrepareOperationModelAttempt`、`StartModelAttempt`、`MarkAttemptContentStarted`、`CompleteCompactionAttempt`、`CloseModelStream`、`FailModelStream`、`FailOperationModelAttempt`、`FailStepPreparation`、`FailAutomaticCompactionRun` |
@@ -60,7 +60,7 @@ v1 不允许替换 Store Port。核心 Store 不在事务内执行外部 callbac
 
 Command 同时修改多个对象时，按以下顺序读取：
 
-1. Project。
+1. Project 和其 Workspace。
 2. Task。
 3. aggregate Session。
 4. Agent。
@@ -77,9 +77,11 @@ Command 同时修改多个对象时，按以下顺序读取：
 
 ## 4. Project、Task、Session 与 Agent Command
 
-`CreateProject` 只接受名称。Store 生成 `project_id`，并把 `root` 固定为 `.`。客户端不能提交本地路径。
+`CreateProject` 接受名称和一个或多个初始 Workspace 路径。HTTP 入口先调用 Executor 校验路径，并由 Project Registry 保存 `initial_workspace_paths`；Store bootstrap 在数据库首次初始化时创建 Project 默认 Workspace 和 `workspace_paths`，之后 SQLite Workspace 记录是事实来源。Store 生成 `project_id`，并把 `root` 固定为 `.`；客户端不能把 `Project.root` 当作工作目录。`create_if_missing` 发生在 Store transaction 之前，因此后续 Registry 或 Store 失败时已创建的空目录可能保留。
 
-`CreateSession` 接受已有 Task、标题、模型默认值、Policy 预设和可选初始 Prompt。Store 在一个事务中创建 aggregate Session、Root Agent、该 Agent 的 AgentSession、Assignment、可选初始 Context 和 `READY` Run，并设置 `initial_step_pending=true`。响应同时返回 aggregate Session、Root Agent、Assignment、内部 AgentSession 和 Run。
+`CreateWorkspace`、`UpdateWorkspace` 和 `DeleteWorkspace` 都是 Project-scoped Store Command。创建/更新只接受 Executor 已解析的绝对目录；更新使用 Workspace revision CAS 并要求没有活动 Agent；删除还要求 Workspace 非默认、空闲且没有 Agent 绑定。创建新 Workspace 可以在同一事务中把 Project 默认 Workspace 切换为该 Workspace，但切换前旧默认 Workspace 必须没有活动 Agent 或 Direct Call；既有 Agent 不因默认值变化而自动改绑。
+
+`CreateSession` 接受已有 Task、标题、模型默认值、Policy 预设、可选 Workspace 和可选初始 Prompt。Store 在一个事务中创建 aggregate Session、Root Agent、该 Agent 的 AgentSession、Assignment、可选初始 Context 和 `READY` Run，并设置 `initial_step_pending=true`。未指定 Workspace 时 Root Agent 绑定 Project 默认 Workspace。响应同时返回 aggregate Session、Root Agent、Assignment、内部 AgentSession 和 Run。
 
 `CreateSessionAgent` 当前要求 `parent_agent_id`。Store 验证 Parent 属于目标 aggregate Session，再在一个事务中创建 Subagent、独立 AgentSession、Assignment、可选初始 Context 和 `READY` Run。它复用 Parent 的 aggregate Session。
 
@@ -91,7 +93,7 @@ Command 同时修改多个对象时，按以下顺序读取：
 
 ### 4.2 `CreateAgent`
 
-输入：Task、名称、模型、推理强度、Policy 预设和已解析 Assigned/Loaded Capability 集合。
+输入：Task、名称、模型、推理强度、Policy 预设、可选同 Project Workspace 和已解析 Assigned/Loaded Capability 集合。
 
 事务必须：
 
@@ -99,9 +101,10 @@ Command 同时修改多个对象时，按以下顺序读取：
 2. 递增 `agent_seq_high_water`。
 3. 创建 Root Agent。
 4. 创建唯一 AgentSession。
-5. 写 Assigned Capabilities 和 eager Loaded Capabilities。
-6. 创建初始 Message 和 ContextItem。
-7. 正式 Session 创建请求可以创建 `READY` Run，并在响应中返回 Run。
+5. 验证或选择 Project Workspace，并写入 Agent 的 `workspace_id`。
+6. 写 Assigned Capabilities 和 eager Loaded Capabilities。
+7. 创建初始 Message 和 ContextItem。
+8. 正式 Session 创建请求可以创建 `READY` Run，并在响应中返回 Run。
 
 空的可选初始内容不得创建空 Message。
 
@@ -118,12 +121,13 @@ Compaction 或 Context 复制计划必须在事务前准备。输入包含 Paren
 3. 验证 Context revision 和 high-water。
 4. 递增 Task Agent 顺序号。
 5. 创建 Subagent 和独立 AgentSession，并复用 Parent 的 aggregate Session。
-6. 写复制后的 Message、TurnGroup 和 ContextOverride。
-7. 写 Result 和 Artifact 引用 ContextItem。
-8. 写 Assigned 和 Loaded Capability 副本。
-9. 把 `initial_prompt` 写入初始 Context。
-10. 把非空 `initial_message` 写入 PendingMessage。
-11. 创建 `READY` Run，并设置 `initial_step_pending=true`。
+6. 从 Parent 解析并写入相同的 Workspace ID；请求不得覆盖。
+7. 写复制后的 Message、TurnGroup 和 ContextOverride。
+8. 写 Result 和 Artifact 引用 ContextItem。
+9. 写 Assigned 和 Loaded Capability 副本。
+10. 把 `initial_prompt` 写入初始 Context。
+11. 把非空 `initial_message` 写入 PendingMessage。
+12. 创建 `READY` Run，并设置 `initial_step_pending=true`。
 
 Compact Fork 的缓存输出只作为输入。Store 不写 Parent Compaction。
 
@@ -165,7 +169,7 @@ Automatic Compaction 的 `COMPACTION_FAILED` 必须保留原 Run、PendingMessag
 
 ### 4.8 `UpdateTask` 与 `UpdateAgent`
 
-`UpdateTask` 验证 Task revision、Task 活动状态和 Project 活动状态，再修改标题并递增 Task revision。`UpdateAgent` 验证 Agent revision、Task/Project/aggregate Session 活动状态和不存在非终态 Run，再原子写入最终 name、Model Reference、reasoning effort 与 Policy preset。配置、Profile 和 Policy preset 校验在 Store transaction 前完成；Store 仍验证最终字段非空和运行状态。
+`UpdateTask` 验证 Task revision、Task 活动状态和 Project 活动状态，再修改标题并递增 Task revision。`UpdateAgent` 验证 Agent revision、Task/Project/aggregate Session 活动状态和不存在非终态 Run，再原子写入最终 name、Model Reference、reasoning effort、Policy preset 与可选 Workspace。Workspace 必须属于同一 Project；显式 `null` 恢复 Project 默认 Workspace。配置、Profile、Policy preset 和 Workspace 路径校验在 Store transaction 前完成；Store 仍验证最终字段非空和运行状态。
 
 ## 5. Message 与 Context Command
 

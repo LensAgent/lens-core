@@ -125,12 +125,29 @@ const TaskPatchBody = Type.Object({
   title: Type.String({ minLength: 1, maxLength: 256, maxUtf8Bytes: 1024 }),
   expected_revision: Revision
 }, { additionalProperties: false })
+const WorkspacePath = Type.String({ minLength: 1, maxLength: 32768, maxUtf8Bytes: 131072 })
+const WorkspacePaths = Type.Array(WorkspacePath, { minItems: 1, maxItems: 128, uniqueItems: true })
 const ProjectCreateBody = Type.Object({
   name: ShortText,
-  root: Type.String({ minLength: 1, maxLength: 4096 }),
+  workspace_paths: WorkspacePaths,
   create_if_missing: Type.Optional(Type.Boolean())
 }, { additionalProperties: false })
 const ProjectRenameBody = Type.Object({ name: ShortText }, { additionalProperties: false })
+const WorkspaceCreateBody = Type.Object({
+  name: ShortText,
+  paths: WorkspacePaths,
+  is_default: Type.Optional(Type.Boolean()),
+  create_if_missing: Type.Optional(Type.Boolean())
+}, { additionalProperties: false })
+const WorkspacePatchBody = Type.Object({
+  name: ShortText,
+  paths: WorkspacePaths,
+  expected_revision: Revision,
+  create_if_missing: Type.Optional(Type.Boolean())
+}, { additionalProperties: false })
+const WorkspaceRevisionQuery = Type.Object({
+  expected_revision: Type.String({ pattern: '^(0|[1-9][0-9]*)$', maxLength: 16 })
+}, { additionalProperties: false })
 const ArchiveQuery = Type.Union([Type.Literal('active'), Type.Literal('archived'), Type.Literal('all')])
 const ProjectListQuery = Type.Object({
   archive: Type.Optional(ArchiveQuery)
@@ -145,6 +162,7 @@ const SessionBody = Type.Object({
   model_reference: Type.Optional(ModelRef),
   model_reasoning_effort: Type.Optional(Identifier),
   policy_preset: Type.Optional(ShortText),
+  workspace_id: Type.Optional(Id),
   initial_prompt: Type.Optional(Text)
 }, { additionalProperties: false })
 const SessionAgentBody = Type.Object({
@@ -160,6 +178,7 @@ const AgentBody = Type.Object({
   model_reference: Type.Optional(ModelRef),
   model_reasoning_effort: Type.Optional(Identifier),
   policy_preset: Type.Optional(ShortText),
+  workspace_id: Type.Optional(Id),
   initial_prompt: Type.Optional(Text)
 }, { additionalProperties: false })
 const AgentPatchBody = Type.Object({
@@ -167,7 +186,8 @@ const AgentPatchBody = Type.Object({
   name: Type.Optional(ShortText),
   model_reference: Type.Optional(ModelRef),
   model_reasoning_effort: Type.Optional(Identifier),
-  policy_preset: Type.Optional(ShortText)
+  policy_preset: Type.Optional(ShortText),
+  workspace_id: Type.Optional(Type.Union([Id, Type.Null()]))
 }, { additionalProperties: false, minProperties: 2 })
 const MessageBody = Type.Object({ text: Text }, { additionalProperties: false })
 const PendingMessagePatchBody = Type.Object({
@@ -380,7 +400,6 @@ export interface ServerDependencies extends ServerConstructorDependencies {
   readonly registry: CapabilityRegistry
   readonly directCalls: DirectCallRuntime
   readonly agentRuntime: AgentRuntime
-  readonly projectRoot: string
   readonly artifactsDir: string
   // The Executor gRPC connection is shared across all projects (see
   // project/runtime-manager.ts), so reading it off whichever project
@@ -411,7 +430,6 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     get registry() { return currentProjectComponents().registry },
     get directCalls() { return currentProjectComponents().directCalls },
     get agentRuntime() { return currentProjectComponents().agentRuntime },
-    get projectRoot() { return currentProjectComponents().projectRoot },
     get artifactsDir() { return currentProjectComponents().artifactsDir },
     get executor() { return currentProjectComponents().executor }
   }
@@ -635,13 +653,77 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     }, request.id)
   })
   app.post('/api/v1/projects', { schema: { body: ProjectCreateBody } }, async (request, reply) => {
-    const validated = await dependencies.executor.validateRoot(
-      request.body.root, request.body.create_if_missing === true
+    const validated = await dependencies.executor.validateWorkspacePaths(
+      request.body.workspace_paths, request.body.create_if_missing === true
     )
     const record = await dependencies.projectRegistry.create(
-      request.body.name, validated.resolvedRoot, dependencies.projectStorageRoot
+      request.body.name, validated.resolvedPaths, dependencies.projectStorageRoot
     )
     return reply.status(201).send(success(projectRegistryRecordToApi(record), request.id))
+  })
+  app.get('/api/v1/projects/:project_id/workspaces', { schema: {
+    params: IdParams('project_id'), querystring: PageQuery
+  } }, async (request) => {
+    const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
+    return success(
+      paginateStorePage(
+        (window) => scoped.store.workspacePage(request.params.project_id, window),
+        `/api/v1/projects/${request.params.project_id}/workspaces`,
+        { project_id: request.params.project_id },
+        request.query,
+        dependencies,
+        (item) => [String(item.created_at), String(item.workspace_id)]
+      ), request.id
+    )
+  })
+  app.post('/api/v1/projects/:project_id/workspaces', { schema: {
+    params: IdParams('project_id'), body: WorkspaceCreateBody
+  } }, async (request, reply) => {
+    const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
+    const validated = await dependencies.executor.validateWorkspacePaths(
+      request.body.paths, request.body.create_if_missing === true
+    )
+    const workspace = await scoped.store.createWorkspace({
+      projectId: request.params.project_id,
+      name: request.body.name,
+      paths: validated.resolvedPaths,
+      ...(request.body.is_default === undefined ? {} : { isDefault: request.body.is_default })
+    })
+    return reply.status(201).send(success(workspace, request.id))
+  })
+  app.get('/api/v1/projects/:project_id/workspaces/:workspace_id', { schema: {
+    params: Type.Object({ project_id: Id, workspace_id: Id }, { additionalProperties: false }),
+    querystring: Empty
+  } }, async (request) => {
+    const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
+    return success(scoped.store.workspaceDetail(request.params.project_id, request.params.workspace_id), request.id)
+  })
+  app.patch('/api/v1/projects/:project_id/workspaces/:workspace_id', { schema: {
+    params: Type.Object({ project_id: Id, workspace_id: Id }, { additionalProperties: false }),
+    body: WorkspacePatchBody
+  } }, async (request) => {
+    const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
+    const validated = await dependencies.executor.validateWorkspacePaths(
+      request.body.paths, request.body.create_if_missing === true
+    )
+    return success(await scoped.store.updateWorkspace({
+      projectId: request.params.project_id,
+      workspaceId: request.params.workspace_id,
+      expectedRevision: request.body.expected_revision,
+      name: request.body.name,
+      paths: validated.resolvedPaths
+    }), request.id)
+  })
+  app.delete('/api/v1/projects/:project_id/workspaces/:workspace_id', { schema: {
+    params: Type.Object({ project_id: Id, workspace_id: Id }, { additionalProperties: false }),
+    querystring: WorkspaceRevisionQuery
+  } }, async (request) => {
+    const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
+    return success(await scoped.store.deleteWorkspace({
+      projectId: request.params.project_id,
+      workspaceId: request.params.workspace_id,
+      expectedRevision: parseRevision(request.query.expected_revision)
+    }), request.id)
   })
   app.get('/api/v1/projects/:project_id', { schema: {
     params: IdParams('project_id'), querystring: Empty
@@ -731,6 +813,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       taskId: request.params.task_id,
       name: request.body.title,
       defaults: { model, modelReasoningEffort, policyPreset },
+      ...(request.body.workspace_id === undefined ? {} : { workspaceId: request.body.workspace_id }),
       ...(request.body.initial_prompt === undefined ? {} : { initialPrompt: request.body.initial_prompt }),
       definitions: dependencies.registry.snapshotsForNewAgent(role.capabilities, 'agent')
     })
@@ -869,6 +952,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     const agent = await dependencies.store.createAgent({
       taskId: request.params.task_id,
       name: request.body.name,
+      ...(request.body.workspace_id === undefined ? {} : { workspaceId: request.body.workspace_id }),
       defaults: {
         model,
         modelReasoningEffort,
@@ -931,7 +1015,8 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       name: request.body.name ?? String(agent.name),
       model,
       modelReasoningEffort,
-      policyPreset
+      policyPreset,
+      ...(request.body.workspace_id === undefined ? {} : { workspaceId: request.body.workspace_id })
     }), request.id)
   })
   app.post('/api/v1/agents/:agent_id/messages', { schema: { params: IdParams('agent_id'), body: MessageBody } }, async (request, reply) => {
@@ -2305,7 +2390,6 @@ function projectRegistryRecordToApi(record: ProjectRegistryRecord): Readonly<Rec
   return {
     project_id: record.project_id,
     name: record.name,
-    root: record.root,
     archived_at: record.archived_at,
     created_at: record.created_at,
     updated_at: record.updated_at

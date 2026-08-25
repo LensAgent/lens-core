@@ -50,8 +50,8 @@ export interface LaunchOptions {
 export async function launch(options: LaunchOptions = {}): Promise<{ close(): Promise<void>; url: string }> {
   // "installRoot" is where lens-core itself runs from (config/, migrations/,
   // the process's own package.json) — distinct from any individual
-  // Project's `root`, which is an arbitrary directory a user picks/creates
-  // to point a Project's file/terminal/git operations at. Every Project
+  // Project Workspace, whose paths are arbitrary directories a user picks or
+  // creates for file/terminal/git operations. Every Project
   // still gets its own database + artifacts directory (project/registry.ts),
   // but migrations/TLS/config/pair files always resolve from installRoot.
   const installRoot = resolve(options.projectRoot ?? process.cwd())
@@ -99,7 +99,7 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
     try {
       await projectRegistry.loadInitial()
       await projectRegistry.seedDefaultIfEmpty({
-        root: installRoot,
+        initialWorkspacePaths: [installRoot],
         dbPath: resolve(installRoot, config.current.database.path),
         artifactsDir: resolve(installRoot, config.current.artifacts.directory)
       })

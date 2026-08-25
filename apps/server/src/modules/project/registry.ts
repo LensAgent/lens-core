@@ -1,5 +1,5 @@
 // Top-level control-plane registry of Projects: which ones exist, their
-// display name, their real filesystem root, and where their per-project
+// display name, the initial Workspace paths, and where their per-project
 // SQLite database + artifacts directory live. This is deliberately separate
 // from (and the source of truth ahead of) the `projects` DB table that
 // migrations/009-project-session-hierarchy.sql introduced — that table's
@@ -22,7 +22,8 @@ import { Mutex } from '../../shared/mutex.js'
 export interface ProjectRegistryRecord {
   readonly project_id: string
   readonly name: string
-  readonly root: string
+  /** Bootstrap-only paths imported into the Project's default Workspace. */
+  readonly initial_workspace_paths: readonly string[]
   readonly db_path: string
   readonly artifacts_dir: string
   readonly archived_at: string | null
@@ -87,15 +88,16 @@ export class ProjectRegistry {
     return this.#records.get(projectId)
   }
 
-  async create(name: string, root: string, storageRoot: string): Promise<ProjectRegistryRecord> {
+  async create(name: string, initialWorkspacePaths: readonly string[], storageRoot: string): Promise<ProjectRegistryRecord> {
     if (utf8Length(name) === 0 || utf8Length(name) > 256) {
       throw lensError('PROJECT_NAME_INVALID', 'The project name must be 1-256 bytes.', 422)
     }
     return this.#mutex.runExclusive(async () => {
       const latestContent = await readFile(this.#path, 'utf8')
       const latest = parseRegistryDocument(latestContent)
-      if (latest.projects.some((record) => record.root === root && record.archived_at === null)) {
-        throw lensError('PROJECT_ROOT_ALREADY_REGISTERED', 'A Project already exists for this path.', 409)
+      if (latest.projects.some((record) => record.archived_at === null
+        && initialWorkspacePaths.some((path) => record.initial_workspace_paths.includes(path)))) {
+        throw lensError('PROJECT_ROOT_ALREADY_REGISTERED', 'A Project already exists for this Workspace path.', 409)
       }
       if (latest.projects.length >= MAX_PROJECTS) {
         throw lensError('PROJECT_REGISTRY_CAPACITY', 'The project registry is at capacity.', 503)
@@ -105,7 +107,7 @@ export class ProjectRegistry {
       const record: ProjectRegistryRecord = {
         project_id: projectId,
         name,
-        root,
+        initial_workspace_paths: [...initialWorkspacePaths],
         db_path: resolve(storageRoot, projectId, 'lens.db'),
         artifacts_dir: resolve(storageRoot, projectId, 'artifacts'),
         archived_at: null,
@@ -122,7 +124,7 @@ export class ProjectRegistry {
   // database/artifacts locations as project:default rather than moving or
   // recreating them — preserves all existing history with zero data loss.
   async seedDefaultIfEmpty(input: {
-    readonly root: string
+    readonly initialWorkspacePaths: readonly string[]
     readonly dbPath: string
     readonly artifactsDir: string
   }): Promise<void> {
@@ -134,7 +136,7 @@ export class ProjectRegistry {
       const record: ProjectRegistryRecord = {
         project_id: 'project:default',
         name: 'Project',
-        root: input.root,
+        initial_workspace_paths: [...input.initialWorkspacePaths],
         db_path: input.dbPath,
         artifacts_dir: input.artifactsDir,
         archived_at: null,
@@ -235,7 +237,11 @@ function parseRegistryDocument(content: string): RegistryDocument {
     return {
       project_id: id,
       name: requireString(record.name),
-      root: requireString(record.root),
+      initial_workspace_paths: Array.isArray(record.initial_workspace_paths)
+        ? requireStringArray(record.initial_workspace_paths)
+        : [typeof record.initial_workspace_path === 'string'
+            ? requireString(record.initial_workspace_path)
+            : requireString(record.root)],
       db_path: requireString(record.db_path),
       artifacts_dir: requireString(record.artifacts_dir),
       archived_at: record.archived_at === null ? null : requireString(record.archived_at),
@@ -251,4 +257,15 @@ function requireString(value: unknown): string {
     throw lensError('PROJECT_REGISTRY_INVALID', 'A project record field is invalid.', 503)
   }
   return value
+}
+
+function requireStringArray(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw lensError('PROJECT_REGISTRY_INVALID', 'A Project Workspace path list is invalid.', 503)
+  }
+  const paths = value.map(requireString)
+  if (new Set(paths).size !== paths.length) {
+    throw lensError('PROJECT_REGISTRY_INVALID', 'A Project Workspace path list contains duplicates.', 503)
+  }
+  return paths
 }

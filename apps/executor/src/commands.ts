@@ -5,7 +5,7 @@
 // the isolation boundary once it runs as a separate service/machine.
 
 import { spawn } from 'node:child_process'
-import { withinProject } from './project-fs.js'
+import { withinWorkspace } from './project-fs.js'
 
 export interface CommandResult {
   readonly exitCode: number
@@ -90,7 +90,7 @@ async function runProcess(
 }
 
 export async function runCommand(input: {
-  readonly projectRoot: string
+  readonly workspacePaths: readonly string[]
   readonly command: string
   readonly args: readonly string[]
   readonly cwd: string
@@ -99,7 +99,7 @@ export async function runCommand(input: {
   readonly outputLimitBytes: number
   readonly signal: AbortSignal
 }): Promise<CommandResult> {
-  const cwd = await withinProject(input.projectRoot, input.cwd === '' ? '.' : input.cwd, false)
+  const cwd = await withinWorkspace(input.workspacePaths, input.cwd === '' ? '.' : input.cwd, false)
   return runProcess(input.command, input.args, cwd, input.env, input.timeoutMs, input.outputLimitBytes, input.signal)
 }
 
@@ -110,7 +110,7 @@ const ALLOWED_GIT_SUBCOMMANDS = new Set([
 ])
 
 export async function runGit(input: {
-  readonly projectRoot: string
+  readonly workspacePaths: readonly string[]
   readonly args: readonly string[]
   readonly cwd: string
   readonly timeoutMs: number
@@ -120,6 +120,6 @@ export async function runGit(input: {
   if (subcommand === undefined || !ALLOWED_GIT_SUBCOMMANDS.has(subcommand)) {
     throw new Error(`git subcommand '${String(subcommand)}' is not allowed.`)
   }
-  const cwd = await withinProject(input.projectRoot, input.cwd === '' ? '.' : input.cwd, false)
+  const cwd = await withinWorkspace(input.workspacePaths, input.cwd === '' ? '.' : input.cwd, false)
   return runProcess('git', input.args, cwd, {}, input.timeoutMs, 1048576, input.signal)
 }

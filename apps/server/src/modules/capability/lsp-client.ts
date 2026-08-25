@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
-import { dirname, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { lensError, type ProviderRequestValue } from '../../../../../packages/contracts/src/index.js'
 import { Mutex } from '../../shared/mutex.js'
@@ -11,6 +11,7 @@ export interface LspCallInput {
   readonly serverId: string
   readonly command: string
   readonly args: readonly string[]
+  readonly workspacePaths: readonly string[]
   readonly cwd: string
   readonly sessionId: string
   readonly method: string
@@ -306,7 +307,7 @@ export class LspClientPool {
   async execute(input: LspCallInput, signal: AbortSignal): Promise<LspCallOutput> {
     if (this.#closing) throw lensError('LSP_SERVER_UNAVAILABLE', 'The LSP client pool is closing.', 503)
     validateMethod(input.method)
-    assertLspParamsWithinProject(input.cwd, input.params)
+    assertLspParamsWithinProject(input.workspacePaths, input.params)
     const maxFrameBytes = boundedLimit(input.maxFrameBytes, 8 * 1024 * 1024)
     const maxBufferBytes = boundedLimit(input.maxBufferBytes, 16 * 1024 * 1024)
     if (maxBufferBytes < maxFrameBytes + 8192) {
@@ -403,12 +404,16 @@ export class LspClientPool {
   }
 }
 
-export function lspProjectPath(projectRoot: string, value: string): string {
-  const root = realpathSync(resolve(projectRoot))
+export function lspProjectPath(workspacePaths: string | readonly string[], value: string): string {
+  const roots = (typeof workspacePaths === 'string' ? [workspacePaths] : workspacePaths)
+    .map((path) => realpathSync(resolve(path)))
+  const root = roots.find((candidate) => !isAbsolute(value) || isWithin(candidate, value))
+  if (root === undefined) {
+    throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP project path is outside the configured Workspace.', 422)
+  }
   const target = resolve(root, value)
-  const relation = relative(root, target)
-  if (relation === '..' || relation.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) {
-    throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP project path is outside the configured root.', 422)
+  if (!isWithin(root, target)) {
+    throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP project path is outside the configured Workspace.', 422)
   }
   let existing = target
   while (!existsSync(existing)) {
@@ -419,9 +424,14 @@ export function lspProjectPath(projectRoot: string, value: string): string {
   const resolvedExisting = realpathSync(existing)
   const resolvedRelation = relative(root, resolvedExisting)
   if (resolvedRelation === '..' || resolvedRelation.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`)) {
-    throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP project path resolves outside the configured root.', 422)
+    throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP project path resolves outside the configured Workspace.', 422)
   }
   return target
+}
+
+function isWithin(root: string, target: string): boolean {
+  const relation = relative(root, target)
+  return relation === '' || (relation !== '..' && !relation.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`))
 }
 
 function validateMethod(method: string): void {
@@ -434,7 +444,7 @@ function isNotificationMethod(method: string): boolean {
   return method.startsWith('textDocument/did')
 }
 
-function assertLspParamsWithinProject(projectRoot: string, value: unknown, seen = new Set<object>()): void {
+function assertLspParamsWithinProject(workspacePaths: readonly string[], value: unknown, seen = new Set<object>()): void {
   if (typeof value === 'string') {
     if (/^file:/iu.test(value)) {
       let path: string
@@ -443,17 +453,17 @@ function assertLspParamsWithinProject(projectRoot: string, value: unknown, seen 
       } catch (cause) {
         throw lensError('CALL_ARGUMENTS_INVALID', 'The LSP request contains an invalid file URI.', 422, { cause })
       }
-      lspProjectPath(projectRoot, path)
+      lspProjectPath(workspacePaths, path)
     }
     return
   }
   if (typeof value !== 'object' || value === null || seen.has(value)) return
   seen.add(value)
   if (Array.isArray(value)) {
-    for (const item of value) assertLspParamsWithinProject(projectRoot, item, seen)
+    for (const item of value) assertLspParamsWithinProject(workspacePaths, item, seen)
     return
   }
-  for (const item of Object.values(value)) assertLspParamsWithinProject(projectRoot, item, seen)
+  for (const item of Object.values(value)) assertLspParamsWithinProject(workspacePaths, item, seen)
 }
 
 function boundedLimit(value: number | undefined, fallback: number): number {

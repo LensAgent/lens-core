@@ -85,12 +85,12 @@ export async function buildProjectComponents(
   record: ProjectRegistryRecord,
   shared: ProjectRuntimeSharedDeps
 ): Promise<BuildResult> {
-  const projectRoot = record.root
+  const initialWorkspacePaths = record.initial_workspace_paths
   const eventLogSettings = shared.config.current.persistence?.eventLog
   let eventLog: SqliteEventLog | undefined
   if (eventLogSettings?.enabled === true) {
     const candidate = new SqliteEventLog({
-      path: resolve(projectRoot, eventLogSettings.path ?? 'data/lens.events.jsonl'),
+      path: resolve(shared.installRoot, eventLogSettings.path ?? 'data/lens.events.jsonl'),
       fsync: eventLogSettings.fsync === true
     })
     try {
@@ -129,9 +129,14 @@ export async function buildProjectComponents(
       database, new ProjectScopedEventBus(shared.events, record.project_id), artifacts, shared.logs, eventLog, shared.metrics
     )
     store = runtimeStore
+    await runtimeStore.bootstrapProject({
+      projectId: record.project_id,
+      name: record.name,
+      initialWorkspacePaths
+    })
     const registry = new CapabilityRegistry()
     const lspPool = new LspClientPool()
-    const directCalls = new DirectCallRuntime(store, registry, projectRoot, {
+    const directCalls = new DirectCallRuntime(store, registry, record.project_id, {
       instanceMax: shared.config.current.concurrency.instanceMax,
       perAdapterMax: shared.config.current.concurrency.perAdapterMax,
       perStepMax: shared.config.current.concurrency.perStepMax
@@ -140,20 +145,20 @@ export async function buildProjectComponents(
         ? shared.config.current.worker.outputLimitBytes
         : definition.outputLimitBytes, shared.logs, contentStore)
     const agentRuntime = new AgentRuntime(
-      store, shared.config, registry, directCalls, new ProjectScopedEventBus(shared.events, record.project_id), projectRoot,
+      store, shared.config, registry, directCalls, new ProjectScopedEventBus(shared.events, record.project_id), record.project_id,
       createModelGateway(), undefined, shared.agentOps, shared.logs
     )
     const maintenance = new MaintenanceController({
       store,
       artifactCoordinator: artifacts,
-      projectRoot,
+      projectRoot: shared.installRoot,
       artifactDirectory: record.artifacts_dir,
       historyRetention: () => shared.config.current.historyRetention,
       events: new ProjectScopedEventBus(shared.events, record.project_id)
     })
     registerCoreCapabilities(registry, {
       store,
-      projectRoot,
+      workspacePaths: () => runtimeStore.workspacePathsForProject(record.project_id),
       executor: shared.executor,
       workerSettings: () => shared.config.current.worker,
       capabilityInputSettings: () => ({
@@ -191,7 +196,8 @@ export async function buildProjectComponents(
       unregisterValidator,
       components: {
         maintenance, store, registry, directCalls, agentRuntime, lspPool,
-        executor: shared.executor, projectId: record.project_id, projectRoot,
+        executor: shared.executor, projectId: record.project_id,
+        workspacePaths: store.workspacePathsForProject(record.project_id),
         artifactsDir: record.artifacts_dir
       }
     }

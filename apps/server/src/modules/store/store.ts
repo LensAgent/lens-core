@@ -1,4 +1,4 @@
-import { resolve } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 import {
   isModelReference,
   lensError,
@@ -66,6 +66,29 @@ export interface AgentDefaults {
   readonly modelReasoningEffort: string
   readonly policyPreset: string
 }
+
+export interface WorkspaceCreateInput {
+  readonly projectId: string
+  readonly name: string
+  readonly paths: readonly string[]
+  readonly isDefault?: boolean
+}
+
+export interface WorkspaceUpdateInput {
+  readonly projectId: string
+  readonly workspaceId: string
+  readonly expectedRevision: number
+  readonly name: string
+  readonly paths: readonly string[]
+}
+
+export interface ProjectBootstrapInput {
+  readonly projectId: string
+  readonly name: string
+  readonly initialWorkspacePaths: readonly string[]
+}
+
+export type WorkspacePageWindow = StorePageWindow
 
 export interface DefinitionSnapshot {
   readonly definition: CapabilityDefinition
@@ -225,6 +248,178 @@ export class LensStore {
 
   get stateRevision(): string {
     return String(this.#stateRevision())
+  }
+
+  async bootstrapProject(input: ProjectBootstrapInput): Promise<void> {
+    assertWorkspacePaths(input.initialWorkspacePaths)
+    await this.#write(() => {
+      const current = this.database.prepare('SELECT * FROM projects ORDER BY created_at, project_id LIMIT 1').get() as Row | undefined
+      if (current === undefined) throw lensError('PROJECT_NOT_FOUND', 'The Project database is not initialized.', 503)
+      const currentId = stringField(current, 'project_id')
+      let project = current
+      if (currentId !== input.projectId) {
+        const existing = this.database.prepare('SELECT 1 FROM projects WHERE project_id = ?').get(input.projectId)
+        if (existing !== undefined) {
+          throw lensError('STORE_CONSTRAINT_FAILED', 'The Project database is bound to another Project.', 503)
+        }
+        this.database.prepare(`
+          INSERT INTO projects(project_id, name, root, archived_at, created_at, updated_at, revision)
+          SELECT ?, ?, root, archived_at, created_at, updated_at, revision
+          FROM projects WHERE project_id = ?
+        `).run(input.projectId, input.name, currentId)
+        this.database.prepare('UPDATE tasks SET project_id = ? WHERE project_id = ?').run(input.projectId, currentId)
+        this.database.prepare('UPDATE sessions SET project_id = ? WHERE project_id = ?').run(input.projectId, currentId)
+        this.database.prepare('UPDATE workspaces SET project_id = ? WHERE project_id = ?').run(input.projectId, currentId)
+        this.database.prepare('DELETE FROM projects WHERE project_id = ?').run(currentId)
+        project = this.#requireProject(input.projectId)
+      }
+      const defaultWorkspace = this.database.prepare(`
+        SELECT * FROM workspaces WHERE project_id = ? AND is_default = 1
+      `).get(input.projectId) as Row | undefined
+      if (defaultWorkspace === undefined) {
+        throw lensError('STORE_CONSTRAINT_FAILED', 'The Project has no default Workspace.', 503)
+      }
+      const defaultWorkspaceId = stringField(defaultWorkspace, 'workspace_id')
+      const paths = this.database.prepare(`
+        SELECT path FROM workspace_paths WHERE workspace_id = ? ORDER BY path_ordinal
+      `).pluck().all(defaultWorkspaceId) as string[]
+      if (paths.length === 0 || (paths.length === 1 && paths[0] === '.')) {
+        this.#replaceWorkspacePaths(defaultWorkspaceId, input.initialWorkspacePaths, now())
+      }
+      this.database.prepare(`
+        UPDATE projects SET name = ?, root = '.', updated_at = ? WHERE project_id = ?
+      `).run(input.name, now(), input.projectId)
+      this.database.prepare(`
+        UPDATE agents SET workspace_id = ? WHERE workspace_id IS NULL
+      `).run(defaultWorkspaceId)
+      project = this.#requireProject(input.projectId)
+      return {
+        value: undefined,
+        changes: [entity('project', input.projectId, null, `/api/v1/projects/${input.projectId}`, numberField(project, 'revision'), 'updated')]
+      }
+    })
+  }
+
+  workspacePage(
+    projectId: string,
+    window?: WorkspacePageWindow
+  ): StoreWindowedPage<Row> {
+    const transaction = this.database.transaction(() => {
+      this.#requireProject(projectId)
+      const after = pairCursor(window?.after, 'string', 'string')
+      const keyset = after === null ? '' : 'AND (created_at > ? OR (created_at = ? AND workspace_id > ?))'
+      const parameters: Array<string | number> = [projectId]
+      if (after !== null) parameters.push(after[0], after[0], after[1])
+      const revision = this.#collectionRevision(`project:${projectId}:workspaces`)
+      assertPageRevision(revision, window)
+      const rows = this.database.prepare(`
+        SELECT * FROM workspaces WHERE project_id = ? ${keyset}
+        ORDER BY created_at, workspace_id LIMIT ?
+      `).all(...parameters, sqlPageLimit(window)) as Row[]
+      return finishWindowedPage(rows, revision, window, (row) => this.#workspaceDocument(row))
+    })
+    return transaction()
+  }
+
+  workspaceDetail(projectId: string, workspaceId: string): Row {
+    return this.#workspaceDocument(this.#requireWorkspaceInProject(projectId, workspaceId))
+  }
+
+  async createWorkspace(input: WorkspaceCreateInput): Promise<Row> {
+    assertWorkspaceName(input.name)
+    assertWorkspacePaths(input.paths)
+    return this.#write(() => {
+      const project = this.#requireProject(input.projectId)
+      this.#ensureProjectActive(project)
+      const workspaceId = createId('workspace')
+      const timestamp = now()
+      const isDefault = input.isDefault === true
+      const previousDefault = isDefault ? this.#defaultWorkspace(input.projectId) : null
+      if (previousDefault !== null) this.#ensureWorkspaceIdle(stringField(previousDefault, 'workspace_id'))
+      if (isDefault) {
+        this.database.prepare('UPDATE workspaces SET is_default = 0 WHERE project_id = ?').run(input.projectId)
+      }
+      this.database.prepare(`
+        INSERT INTO workspaces(workspace_id, project_id, name, is_default, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(workspaceId, input.projectId, input.name, isDefault ? 1 : 0, timestamp, timestamp)
+      this.#replaceWorkspacePaths(workspaceId, input.paths, timestamp)
+      return {
+        value: this.#workspaceDocument(this.#requireWorkspace(workspaceId)),
+        changes: [entity('workspace', workspaceId, input.projectId, `/api/v1/projects/${input.projectId}/workspaces/${workspaceId}`, 0, 'created')],
+        collectionKeys: [`project:${input.projectId}:workspaces`]
+      }
+    })
+  }
+
+  async updateWorkspace(input: WorkspaceUpdateInput): Promise<Row> {
+    assertWorkspaceName(input.name)
+    assertWorkspacePaths(input.paths)
+    return this.#write(() => {
+      const workspace = this.#requireWorkspaceInProject(input.projectId, input.workspaceId)
+      this.#expectRevision(workspace, input.expectedRevision)
+      const project = this.#requireProject(input.projectId)
+      this.#ensureProjectActive(project)
+      this.#ensureWorkspaceIdle(input.workspaceId)
+      const timestamp = now()
+      this.database.prepare(`
+        UPDATE workspaces SET name = ?, updated_at = ?, revision = revision + 1
+        WHERE workspace_id = ?
+      `).run(input.name, timestamp, input.workspaceId)
+      this.#replaceWorkspacePaths(input.workspaceId, input.paths, timestamp)
+      const updated = this.#requireWorkspace(input.workspaceId)
+      return {
+        value: this.#workspaceDocument(updated),
+        changes: [entity('workspace', input.workspaceId, input.projectId,
+          `/api/v1/projects/${input.projectId}/workspaces/${input.workspaceId}`,
+          numberField(updated, 'revision'), 'updated')],
+        collectionKeys: [`project:${input.projectId}:workspaces`]
+      }
+    })
+  }
+
+  async deleteWorkspace(input: {
+    readonly projectId: string
+    readonly workspaceId: string
+    readonly expectedRevision: number
+  }): Promise<Row> {
+    return this.#write(() => {
+      const workspace = this.#requireWorkspaceInProject(input.projectId, input.workspaceId)
+      this.#expectRevision(workspace, input.expectedRevision)
+      const project = this.#requireProject(input.projectId)
+      this.#ensureProjectActive(project)
+      if (numberField(workspace, 'is_default') === 1) {
+        throw lensError('WORKSPACE_NOT_DELETABLE', 'The Project default Workspace cannot be deleted.', 409)
+      }
+      this.#ensureWorkspaceIdle(input.workspaceId)
+      const assigned = this.database.prepare('SELECT 1 FROM agents WHERE workspace_id = ? LIMIT 1').get(input.workspaceId)
+      if (assigned !== undefined) {
+        throw lensError('WORKSPACE_NOT_DELETABLE', 'The Workspace is assigned to an Agent.', 409)
+      }
+      this.database.prepare('DELETE FROM workspaces WHERE workspace_id = ?').run(input.workspaceId)
+      return {
+        value: { workspace_id: input.workspaceId, project_id: input.projectId, deleted: true },
+        changes: [entity('workspace', input.workspaceId, input.projectId,
+          `/api/v1/projects/${input.projectId}/workspaces/${input.workspaceId}`, input.expectedRevision + 1, 'deleted')],
+        collectionKeys: [`project:${input.projectId}:workspaces`]
+      }
+    })
+  }
+
+  workspacePathsForProject(projectId: string): readonly string[] {
+    const workspace = this.#defaultWorkspace(projectId)
+    return this.#workspacePaths(stringField(workspace, 'workspace_id'))
+  }
+
+  workspacePathsForAgent(agentId: string): readonly string[] {
+    const agent = this.#requireAgent(agentId)
+    const projectId = stringField(this.#requireTask(stringField(agent, 'task_id')), 'project_id')
+    const workspaceId = nullableField(agent, 'workspace_id')
+    if (workspaceId !== null) {
+      const workspace = this.#requireWorkspaceInProject(projectId, workspaceId)
+      return this.#workspacePaths(stringField(workspace, 'workspace_id'))
+    }
+    return this.workspacePathsForProject(projectId)
   }
 
   contextItemDetail(contextItemId: string): Row {
@@ -573,7 +768,7 @@ export class LensStore {
 
   storageEntityCounts(): Readonly<Record<string, string>> {
     const tables = [
-      'projects', 'sessions', 'tasks', 'agents', 'agent_sessions', 'messages', 'pending_messages', 'runs', 'steps',
+      'projects', 'workspaces', 'workspace_paths', 'sessions', 'tasks', 'agents', 'agent_sessions', 'messages', 'pending_messages', 'runs', 'steps',
       'model_attempts', 'call_partitions', 'calls', 'results', 'artifacts', 'context_turn_groups',
       'context_items', 'context_overrides', 'projection_decisions', 'agent_assigned_capabilities',
       'agent_loaded_capabilities', 'agent_plans', 'frontend_ingress_requests'
@@ -790,6 +985,7 @@ export class LensStore {
   async createSession(input: {
     readonly taskId: string
     readonly name: string
+    readonly workspaceId?: string | null
     readonly initialPrompt?: string
     readonly defaults: AgentDefaults
     readonly definitions: readonly DefinitionSnapshot[]
@@ -1107,6 +1303,7 @@ export class LensStore {
   async createAgent(input: {
     readonly taskId: string
     readonly parentAgentId?: string | null
+    readonly workspaceId?: string | null
     readonly name: string
     readonly initialPrompt?: string
     readonly createReadyRun?: boolean
@@ -1125,7 +1322,11 @@ export class LensStore {
       this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       const parentAgentId = input.parentAgentId ?? null
       let aggregateSessionId: string | null = null
+      let workspaceId: string
       if (parentAgentId !== null) {
+        if (input.workspaceId !== undefined) {
+          throw lensError('AGENT_PARENT_INVALID', 'A Subagent inherits its parent Workspace.', 422)
+        }
         const parent = this.#requireAgent(parentAgentId)
         if (stringField(parent, 'task_id') !== input.taskId) {
           throw lensError('AGENT_PARENT_INVALID', 'Parent and child must belong to one Task.', 422)
@@ -1134,9 +1335,13 @@ export class LensStore {
         if (aggregateSessionId === null) {
           throw lensError('STORE_CONSTRAINT_FAILED', 'The Parent Agent has no aggregate Session.', 503)
         }
+        workspaceId = this.#workspaceIdForAgent(parent, stringField(task, 'project_id'))
         this.#ensureAggregateSessionActive(this.#requireAggregateSession(aggregateSessionId))
       } else {
         aggregateSessionId = createId('session')
+        workspaceId = input.workspaceId === undefined || input.workspaceId === null
+          ? stringField(this.#defaultWorkspace(stringField(task, 'project_id')), 'workspace_id')
+          : stringField(this.#requireWorkspaceInProject(stringField(task, 'project_id'), input.workspaceId), 'workspace_id')
       }
       this.database.prepare(`
         UPDATE tasks SET agent_seq_high_water = agent_seq_high_water + 1, updated_at = ?, revision = revision + 1
@@ -1162,14 +1367,15 @@ export class LensStore {
       }
       this.database.prepare(`
         INSERT INTO agents(
-          agent_id, task_id, session_id, parent_agent_id, name, model, model_reasoning_effort,
+          agent_id, task_id, session_id, parent_agent_id, workspace_id, name, model, model_reasoning_effort,
           policy_preset, created_seq, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         agentId,
         input.taskId,
         aggregateSessionId,
         parentAgentId,
+        workspaceId,
         input.name,
         input.defaults.model,
         input.defaults.modelReasoningEffort,
@@ -1233,6 +1439,7 @@ export class LensStore {
     readonly model: string
     readonly modelReasoningEffort: string
     readonly policyPreset: string
+    readonly workspaceId?: string | null
   }): Promise<Row> {
     assertNonEmptyMutationField(input.name, 'Agent name')
     assertNonEmptyMutationField(input.modelReasoningEffort, 'Agent model reasoning effort')
@@ -1251,11 +1458,18 @@ export class LensStore {
       if (this.#liveRun(stringField(runtime, 'session_id')) !== undefined) {
         throw lensError('AGENT_BUSY', 'The Agent can only be updated while idle.', 409)
       }
+      const projectId = stringField(task, 'project_id')
+      const workspaceId = input.workspaceId === undefined
+        ? nullableField(agent, 'workspace_id')
+        : input.workspaceId === null
+          ? stringField(this.#defaultWorkspace(projectId), 'workspace_id')
+          : stringField(this.#requireWorkspaceInProject(projectId, input.workspaceId), 'workspace_id')
       const timestamp = now()
       this.database.prepare(`
-        UPDATE agents SET name = ?, model = ?, model_reasoning_effort = ?, policy_preset = ?,
+        UPDATE agents SET workspace_id = ?, name = ?, model = ?, model_reasoning_effort = ?, policy_preset = ?,
           updated_at = ?, revision = revision + 1 WHERE agent_id = ?
       `).run(
+        workspaceId,
         input.name,
         input.model,
         input.modelReasoningEffort,
@@ -7186,6 +7400,7 @@ export class LensStore {
     const agentId = createId('agent')
     const sessionId = createId('session')
     const source = this.#requireAgent(input.sourceAgentId)
+    const workspaceId = this.#workspaceIdForAgent(source, stringField(this.#requireTask(input.taskId), 'project_id'))
     const aggregateSessionId = input.parentAgentId === null
       ? createId('session')
       : nullableField(source, 'session_id')
@@ -7217,14 +7432,15 @@ export class LensStore {
     }
     this.database.prepare(`
       INSERT INTO agents(
-        agent_id, task_id, session_id, parent_agent_id, name, model, model_reasoning_effort,
+        agent_id, task_id, session_id, parent_agent_id, workspace_id, name, model, model_reasoning_effort,
         policy_preset, created_seq, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       agentId,
       input.taskId,
       aggregateSessionId,
       input.parentAgentId,
+      workspaceId,
       input.name,
       input.model,
       input.modelReasoningEffort,
@@ -7896,6 +8112,93 @@ export class LensStore {
     }
   }
 
+  #requireWorkspace(workspaceId: string): Row {
+    const row = this.database.prepare('SELECT * FROM workspaces WHERE workspace_id = ?').get(workspaceId) as Row | undefined
+    if (row === undefined) throw lensError('WORKSPACE_NOT_FOUND', 'Workspace not found.', 404)
+    return row
+  }
+
+  #requireWorkspaceInProject(projectId: string, workspaceId: string): Row {
+    const workspace = this.#requireWorkspace(workspaceId)
+    if (stringField(workspace, 'project_id') !== projectId) {
+      throw lensError('WORKSPACE_NOT_FOUND', 'Workspace not found in the Project.', 404)
+    }
+    return workspace
+  }
+
+  #defaultWorkspace(projectId: string): Row {
+    const row = this.database.prepare(`
+      SELECT * FROM workspaces WHERE project_id = ? AND is_default = 1
+    `).get(projectId) as Row | undefined
+    if (row === undefined) throw lensError('WORKSPACE_NOT_FOUND', 'The Project has no default Workspace.', 503)
+    return row
+  }
+
+  #workspacePaths(workspaceId: string): readonly string[] {
+    this.#requireWorkspace(workspaceId)
+    return this.database.prepare(`
+      SELECT path FROM workspace_paths WHERE workspace_id = ? ORDER BY path_ordinal, workspace_path_id
+    `).pluck().all(workspaceId) as string[]
+  }
+
+  #workspaceIdForAgent(agent: Row, projectId: string): string {
+    const workspaceId = nullableField(agent, 'workspace_id')
+    if (workspaceId !== null) {
+      return stringField(this.#requireWorkspaceInProject(projectId, workspaceId), 'workspace_id')
+    }
+    return stringField(this.#defaultWorkspace(projectId), 'workspace_id')
+  }
+
+  #workspaceDocument(row: Row): Row {
+    return workspaceSummary(row, this.#workspacePaths(stringField(row, 'workspace_id')))
+  }
+
+  #replaceWorkspacePaths(workspaceId: string, paths: readonly string[], timestamp: string): void {
+    this.database.prepare('DELETE FROM workspace_paths WHERE workspace_id = ?').run(workspaceId)
+    const insert = this.database.prepare(`
+      INSERT INTO workspace_paths(workspace_path_id, workspace_id, path, path_ordinal, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `)
+    paths.forEach((path, ordinal) => insert.run(createId('workspace-path'), workspaceId, path, ordinal, timestamp))
+  }
+
+  #ensureWorkspaceIdle(workspaceId: string): void {
+    const isDefault = this.database.prepare(`
+      SELECT 1 FROM workspaces WHERE workspace_id = ? AND is_default = 1
+    `).get(workspaceId) !== undefined
+    const activeAgent = this.database.prepare(`
+      SELECT 1 FROM agents AS a
+      WHERE (a.workspace_id = ? OR (a.workspace_id IS NULL AND ? = 1)) AND (
+        EXISTS (
+          SELECT 1 FROM agent_sessions AS runtime
+          JOIN runs AS r ON r.session_id = runtime.session_id
+          WHERE runtime.agent_id = a.agent_id AND r.state IN ('READY','RUNNING','WAITING')
+        )
+        OR EXISTS (
+          SELECT 1 FROM agent_sessions AS runtime
+          JOIN model_attempts AS attempt ON attempt.session_id = runtime.session_id
+          WHERE runtime.agent_id = a.agent_id AND attempt.state IN ('PREPARED','RUNNING')
+        )
+        OR EXISTS (
+          SELECT 1 FROM agent_sessions AS runtime
+          JOIN pending_messages AS pending ON pending.session_id = runtime.session_id
+          WHERE runtime.agent_id = a.agent_id
+        )
+      ) LIMIT 1
+    `).get(workspaceId, isDefault ? 1 : 0)
+    if (activeAgent !== undefined) throw lensError('WORKSPACE_BUSY', 'The Workspace is used by an active Agent or Direct Call.', 409)
+    if (isDefault) {
+      const activeDirectCall = this.database.prepare(`
+        SELECT 1 FROM calls
+        WHERE source = 'user' AND lifecycle_state IN ('WAITING', 'QUEUED', 'RUNNING')
+        LIMIT 1
+      `).get()
+      if (activeDirectCall !== undefined) {
+        throw lensError('WORKSPACE_BUSY', 'The Workspace is used by an active Agent or Direct Call.', 409)
+      }
+    }
+  }
+
   #requireTask(taskId: string): Row {
     const row = this.database.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId) as Row | undefined
     if (row === undefined) throw lensError('TASK_NOT_FOUND', 'Task not found.', 404)
@@ -8502,6 +8805,8 @@ export class LensStore {
     for (const change of changes) {
       if (change.entity_type === 'project') {
         keys.add('projects')
+      } else if (change.entity_type === 'workspace') {
+        if (change.project_id !== undefined) keys.add(`project:${change.project_id}:workspaces`)
       } else if (change.entity_type === 'task') {
         keys.add('tasks')
         if (change.project_id !== undefined) keys.add(`project:${change.project_id}:tasks`)
@@ -8573,6 +8878,12 @@ export class LensStore {
         row = this.database.prepare(
           'SELECT project_id FROM projects WHERE project_id = ?'
         ).get(change.entity_id) as Row | undefined
+        if (row === undefined) return null
+        return { project_id: stringField(row, 'project_id') }
+      case 'workspace':
+        row = this.database.prepare(`
+          SELECT project_id, workspace_id FROM workspaces WHERE workspace_id = ?
+        `).get(change.entity_id) as Row | undefined
         if (row === undefined) return null
         return { project_id: stringField(row, 'project_id') }
       case 'task':
@@ -8778,6 +9089,7 @@ function agentSummary(row: Row, children: readonly string[]): Row {
     project_id: stringField(row, 'project_id'),
     task_id: stringField(row, 'task_id'),
     session_id: stringField(row, 'session_id'),
+    workspace_id: nullableField(row, 'workspace_id'),
     parent_agent_id: parent,
     is_subagent: parent !== null,
     subagent_list: children,
@@ -8807,8 +9119,20 @@ function projectSummary(row: Row): Row {
   return {
     project_id: stringField(row, 'project_id'),
     name: stringField(row, 'name'),
-    root: stringField(row, 'root'),
     archived_at: nullableField(row, 'archived_at'),
+    created_at: stringField(row, 'created_at'),
+    updated_at: stringField(row, 'updated_at'),
+    revision: numberField(row, 'revision')
+  }
+}
+
+function workspaceSummary(row: Row, paths: readonly string[]): Row {
+  return {
+    workspace_id: stringField(row, 'workspace_id'),
+    project_id: stringField(row, 'project_id'),
+    name: stringField(row, 'name'),
+    is_default: numberField(row, 'is_default') === 1,
+    paths,
     created_at: stringField(row, 'created_at'),
     updated_at: stringField(row, 'updated_at'),
     revision: numberField(row, 'revision')
@@ -9195,6 +9519,23 @@ function artifactMetadata(row: Row): Row {
 
 function assertNonEmptyMutationField(value: string, label: string): void {
   if (value.length === 0) throw lensError('SCHEMA_INVALID', `${label} must not be empty.`, 400)
+}
+
+function assertWorkspaceName(name: string): void {
+  if (name.length === 0 || Buffer.byteLength(name, 'utf8') > 256) {
+    throw lensError('WORKSPACE_NAME_INVALID', 'The Workspace name must be 1-256 bytes.', 422)
+  }
+}
+
+function assertWorkspacePaths(paths: readonly string[]): void {
+  if (paths.length === 0 || paths.length > 128) {
+    throw lensError('WORKSPACE_PATH_INVALID', 'A Workspace must contain 1-128 paths.', 422)
+  }
+  if (new Set(paths).size !== paths.length || paths.some((path) => (
+    path.length === 0 || path.length > 32768 || !isAbsolute(path)
+  ))) {
+    throw lensError('WORKSPACE_PATH_INVALID', 'Workspace paths must be unique absolute filesystem folders.', 422)
+  }
 }
 
 function tryRecordMetric(

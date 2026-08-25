@@ -138,6 +138,18 @@ Property test 必须生成多 Task、多 Root 和多层 Child。
 
 Fork、关系修改和并发创建后必须重新检查这些属性。
 
+## 4.1 Project-owned Workspace 属性
+
+必须覆盖：
+
+- 空库和 version 10 数据库执行 `011-workspaces.sql` 后，每个 Project 至少有一个 Workspace、恰有一个默认 Workspace，旧 `projects.root` 只回填为默认 Workspace 的初始路径。
+- Project 创建必须提交一个或多个初始路径；Workspace 创建、更新和删除必须验证 Project 归属、路径顺序、唯一性、真实目录、允许父目录和 symlink/junction escape。
+- `project:<project_id>:workspaces` collection revision 在 Workspace 成员、路径或 wire 字段变化时递增；无关 Project 或 Task mutation 不得使其 cursor 失效。Workspace 更新使用 revision CAS。
+- Root Agent 默认绑定 Project 默认 Workspace；Subagent、普通 Fork 和 Compact Fork 继承来源 Agent Workspace；空闲 Agent 才能切换到同 Project 的其他 Workspace，活动 Agent 返回 `AGENT_BUSY`。
+- 默认 Workspace 不能删除；非默认 Workspace 在活动 Agent、绑定 Agent 或 revision 冲突时必须拒绝删除。切换 Project 默认 Workspace 不得自动改写既有 Agent 的 `workspace_id`。
+- 文件、命令、Git、glob、grep、LSP 和并发 Claim 都必须使用目标 Agent 的 ordered Workspace paths；Direct Call 使用 Project 默认 Workspace；Workspace 路径约束不得被误称为 OS Sandbox。
+- `create_if_missing` 在 Store transaction 之前执行时，后续 Store/Registry 失败留下的已创建空目录必须属于可诊断的已知边界。
+
 ## 5. Message 与 PendingMessage 属性
 
 必须覆盖：
@@ -711,7 +723,7 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 
 发布前必须满足：
 
-- 空库按顺序原子应用 `001-core.sql` version 1 至 `009-project-session-hierarchy.sql` version 9。已有 version 8 数据库原子升级到 version 9，并保留原数据、Project、aggregate Session、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。
+- 空库按顺序原子应用 `001-core.sql` version 1 至 `011-workspaces.sql` version 11。已有 version 10 数据库原子升级到 version 11，并保留原数据、Project、aggregate Session、默认 Workspace、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。
 - Access 白名单合同通过。
 - 完整 HTTP Route Schema、Runtime Snapshot、历史分页和 SSE 握手合同通过。
 - Config 和 Adapter 合同通过。

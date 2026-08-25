@@ -148,6 +148,12 @@ function migrate(database: SqliteDatabase, migrationPath: string): void {
     10,
     readFileSync(resolve(dirname(migrationPath), '010-control-surface.sql'), 'utf8')
   )
+  applySqlMigrationAtomically(
+    database,
+    'core',
+    11,
+    readFileSync(resolve(dirname(migrationPath), '011-workspaces.sql'), 'utf8')
+  )
 }
 
 function assertProjectSchema(database: SqliteDatabase): void {
@@ -155,6 +161,9 @@ function assertProjectSchema(database: SqliteDatabase): void {
     database.prepare('SELECT project_id FROM projects LIMIT 0').all()
     database.prepare('SELECT project_id FROM tasks LIMIT 0').all()
     database.prepare('SELECT project_id FROM sessions LIMIT 0').all()
+    database.prepare('SELECT workspace_id FROM workspaces LIMIT 0').all()
+    database.prepare('SELECT workspace_id FROM workspace_paths LIMIT 0').all()
+    database.prepare('SELECT workspace_id FROM agents LIMIT 0').all()
   } catch (cause) {
     throw new Error('The database does not contain the current Project schema.', { cause })
   }

@@ -62,6 +62,11 @@ export interface LensError {
 | `PROJECT_NOT_FOUND` | 404 | Project 不存在 |
 | `PROJECT_ARCHIVED` | 409 | 归档 Project 不接受该修改 |
 | `PROJECT_NOT_ARCHIVABLE` | 409 | Project 仍有活动 Task 或运行对象 |
+| `WORKSPACE_NOT_FOUND` | 404 | Workspace 不存在或不属于目标 Project |
+| `WORKSPACE_NAME_INVALID` | 422 | Workspace 名称为空或超过 256 UTF-8 bytes |
+| `WORKSPACE_PATH_INVALID` | 422 | Workspace 路径为空、重复、不是绝对目录或超过数量/长度上限 |
+| `WORKSPACE_BUSY` | 409 | Workspace 仍被活动 Agent 使用 |
+| `WORKSPACE_NOT_DELETABLE` | 409 | 默认 Workspace 或仍被 Agent 绑定的 Workspace 不能删除 |
 | `SESSION_NOT_FOUND` | 404 | aggregate Session 不存在 |
 | `SESSION_ARCHIVED` | 409 | 归档 Session 不接受该修改 |
 | `SESSION_NOT_ARCHIVABLE` | 409 | aggregate Session 仍有活动运行对象或 PendingMessage |
@@ -155,6 +160,8 @@ Runtime Snapshot 是客户端建立当前运行视图的入口。它不是完整
 
 Store 在一个 SQLite 只读事务中读取有界运行状态和十进制 `state_revision`。全局 Snapshot 只包含 02A 定义的未归档 Task、Agent、内部 AgentSession、PendingMessage、非终态运行对象、attention 和 Capability 摘要。Project、aggregate Session 和 Session Agent Tree 使用正式 Route，Session Snapshot 读取 Session 范围内的有界对象。Config、pair 和核心运行时合同分别使用 `config_digest`、`pair_digest` 和 `runtime_contract_digest`。
 
+Workspace 列表和详情不进入 Runtime Snapshot，使用 Project-scoped Workspace Route 读取。Workspace 的 `collection_revision` 只因该 Project 的 Workspace 成员、排序或 wire 字段变化而递增；Workspace 更新事件不会替代 Agent detail 读取。Agent detail 返回 `workspace_id`，客户端据此重新读取绑定 Workspace。
+
 终态 Run、Step、ModelAttempt、Partition、Call、Message、Context、Result 和 Artifact 通过 02A 的对象或分页 Route 读取。客户端不得假定 Snapshot 能替代历史 Route。
 
 Snapshot 不得静默截断。达到实体上限时，Access Server 返回 `SNAPSHOT_TOO_LARGE`。客户端必须使用 Task Route 归档不再运行的 Task，再重新读取 Snapshot。
@@ -233,7 +240,7 @@ export interface StreamDeltaEvent extends RuntimeEventBase {
 
 ```ts
 export interface ChangedEntityRef {
-  readonly entity_type: 'project' | 'task' | 'agent' | 'session' | 'pending_message' | 'run' | 'step' | 'model_attempt' | 'partition' | 'call' | 'message' | 'context_item' | 'context_override' | 'result' | 'artifact' | 'capability_assignment' | 'loaded_capability'
+  readonly entity_type: 'project' | 'workspace' | 'task' | 'agent' | 'session' | 'pending_message' | 'run' | 'step' | 'model_attempt' | 'partition' | 'call' | 'message' | 'context_item' | 'context_override' | 'result' | 'artifact' | 'capability_assignment' | 'loaded_capability'
   readonly entity_id: string
   readonly owner_id: string | null
   readonly read_route: string
