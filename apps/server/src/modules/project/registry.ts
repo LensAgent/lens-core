@@ -1,11 +1,7 @@
-// Top-level control-plane registry of Projects: which ones exist, their
-// display name, the initial Workspace paths, and where their per-project
-// SQLite database + artifacts directory live. This is deliberately separate
-// from (and the source of truth ahead of) the `projects` DB table that
-// migrations/009-project-session-hierarchy.sql introduced — that table's
-// `root` column is a dead literal `'.'` and every project row there shares
-// one physical database/filesystem. This registry is what actually backs
-// physical multi-project isolation; see docs/design/multi-project-support-plan.md.
+// Top-level locator registry of Projects: which per-Project SQLite database and
+// Artifact directory to open, plus the initial paths used to bootstrap its
+// default Workspace. Name and archive fields are derived metadata caches only;
+// the Project row in that SQLite database is the canonical domain state.
 //
 // File format and concurrency model mirror PairStore (mutex + atomic
 // temp-file-then-rename writes + fs.watch), since this is the same kind of
@@ -95,21 +91,19 @@ export class ProjectRegistry {
     return this.#mutex.runExclusive(async () => {
       const latestContent = await readFile(this.#path, 'utf8')
       const latest = parseRegistryDocument(latestContent)
-      if (latest.projects.some((record) => record.archived_at === null
-        && initialWorkspacePaths.some((path) => record.initial_workspace_paths.includes(path)))) {
-        throw lensError('PROJECT_ROOT_ALREADY_REGISTERED', 'A Project already exists for this Workspace path.', 409)
-      }
       if (latest.projects.length >= MAX_PROJECTS) {
         throw lensError('PROJECT_REGISTRY_CAPACITY', 'The project registry is at capacity.', 503)
       }
-      const projectId = `project:${randomUUID()}`
+      const storageKey = randomUUID()
+      const projectId = `project:${storageKey}`
+      const storageDirectory = resolve(storageRoot, storageKey)
       const timestamp = now()
       const record: ProjectRegistryRecord = {
         project_id: projectId,
         name,
         initial_workspace_paths: [...initialWorkspacePaths],
-        db_path: resolve(storageRoot, projectId, 'lens.db'),
-        artifacts_dir: resolve(storageRoot, projectId, 'artifacts'),
+        db_path: resolve(storageDirectory, 'lens.db'),
+        artifacts_dir: resolve(storageDirectory, 'artifacts'),
         archived_at: null,
         created_at: timestamp,
         updated_at: timestamp
@@ -147,16 +141,22 @@ export class ProjectRegistry {
     })
   }
 
-  async rename(projectId: string, name: string): Promise<ProjectRegistryRecord> {
-    return this.#mutate(projectId, (record) => ({ ...record, name, updated_at: now() }))
-  }
-
-  async setArchived(projectId: string, archived: boolean): Promise<ProjectRegistryRecord> {
-    return this.#mutate(projectId, (record) => ({
-      ...record,
-      archived_at: archived ? now() : null,
-      updated_at: now()
-    }))
+  async synchronizeMetadata(input: {
+    readonly projectId: string
+    readonly name: string
+    readonly archivedAt: string | null
+    readonly updatedAt: string
+  }): Promise<ProjectRegistryRecord> {
+    return this.#mutate(input.projectId, (record) => record.name === input.name
+      && record.archived_at === input.archivedAt
+      && record.updated_at === input.updatedAt
+      ? record
+      : {
+          ...record,
+          name: input.name,
+          archived_at: input.archivedAt,
+          updated_at: input.updatedAt
+        })
   }
 
   async #mutate(
@@ -173,6 +173,10 @@ export class ProjectRegistry {
       const existing = latest.projects[index]
       if (existing === undefined) throw lensError('PROJECT_NOT_FOUND', 'The requested Project does not exist.', 404)
       const updated = updater(existing)
+      if (updated === existing) {
+        this.#replace(latest)
+        return existing
+      }
       const projects = latest.projects.map((record, position) => position === index ? updated : record)
       await this.#persist({ projects })
       return updated
@@ -263,6 +267,7 @@ function requireStringArray(value: unknown): readonly string[] {
   if (!Array.isArray(value) || value.length === 0) {
     throw lensError('PROJECT_REGISTRY_INVALID', 'A Project Workspace path list is invalid.', 503)
   }
+
   const paths = value.map(requireString)
   if (new Set(paths).size !== paths.length) {
     throw lensError('PROJECT_REGISTRY_INVALID', 'A Project Workspace path list contains duplicates.', 503)

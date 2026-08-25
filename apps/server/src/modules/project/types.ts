@@ -19,6 +19,5 @@ export interface BuiltComponents {
   readonly lspPool: LspClientPool
   readonly executor: ExecutorClient
   readonly projectId: string
-  readonly workspacePaths: readonly string[]
   readonly artifactsDir: string
 }

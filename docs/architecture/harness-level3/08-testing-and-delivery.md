@@ -147,8 +147,10 @@ Fork、关系修改和并发创建后必须重新检查这些属性。
 - `project:<project_id>:workspaces` collection revision 在 Workspace 成员、路径或 wire 字段变化时递增；无关 Project 或 Task mutation 不得使其 cursor 失效。Workspace 更新使用 revision CAS。
 - Root Agent 默认绑定 Project 默认 Workspace；Subagent、普通 Fork 和 Compact Fork 继承来源 Agent Workspace；空闲 Agent 才能切换到同 Project 的其他 Workspace，活动 Agent 返回 `AGENT_BUSY`。
 - 默认 Workspace 不能删除；非默认 Workspace 在活动 Agent、绑定 Agent 或 revision 冲突时必须拒绝删除。切换 Project 默认 Workspace 不得自动改写既有 Agent 的 `workspace_id`。
-- 文件、命令、Git、glob、grep、LSP 和并发 Claim 都必须使用目标 Agent 的 ordered Workspace paths；Direct Call 使用 Project 默认 Workspace；Workspace 路径约束不得被误称为 OS Sandbox。
+- 文件、命令、Git、glob、grep、LSP 和并发 Claim 都必须使用目标 Agent 或 Direct Call 的 ordered Workspace paths；Direct Call 未指定 `workspace_id` 时使用 Project 默认 Workspace；Workspace 路径约束不得被误称为 OS Sandbox。
 - `create_if_missing` 在 Store transaction 之前执行时，后续 Store/Registry 失败留下的已创建空目录必须属于可诊断的已知边界。
+- version 11 数据库升级到 migration 012 后，已有 Direct Call 绑定默认 Workspace；新 Direct Call 可以绑定同 Project 的任意 Workspace，且 concurrency Claim、实际执行和保存的 `workspace_id` 一致。
+- 数据库 trigger 拒绝空或跨 Project 的 Task/Session/Agent/Workspace 关系、错误 Root Agent、跨 Task/Session Parent 和缺失 Direct Call Workspace；合法 Root Agent、Subagent、Fork 与 Direct Call 创建仍可在一个 Store transaction 中提交。
 
 ## 5. Message 与 PendingMessage 属性
 
@@ -723,7 +725,8 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 
 发布前必须满足：
 
-- 空库按顺序原子应用 `001-core.sql` version 1 至 `011-workspaces.sql` version 11。已有 version 10 数据库原子升级到 version 11，并保留原数据、Project、aggregate Session、默认 Workspace、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。
+- 空库按顺序原子应用 `001-core.sql` version 1 至 `012-project-workspace-integrity.sql` version 12。已有 version 10/11 数据库原子升级到 version 12，并保留原数据、Project、aggregate Session、默认 Workspace、Direct Call Workspace、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。记录旧名称 `workspace-session-hierarchy` 的真实 version 10 数据库还必须先原子应用 `009-workspace-to-project-compat.sql`，保留旧 Workspace-era Project/Task/Session/Agent 归属和历史调用，再继续 version 11/12。
+- Windows、Linux 和 macOS 上创建 Project 时，领域 ID 保持 `project:<uuid>`，SQLite/Artifact locator 的自动目录只使用 `<uuid>` 路径段；Windows 不得因 `:` 非法路径字符留下无法打开的 Registry 记录。
 - Access 白名单合同通过。
 - 完整 HTTP Route Schema、Runtime Snapshot、历史分页和 SSE 握手合同通过。
 - Config 和 Adapter 合同通过。

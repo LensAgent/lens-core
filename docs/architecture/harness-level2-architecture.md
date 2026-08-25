@@ -136,6 +136,7 @@ aggregate Session 1 -- N Agent
 Task 1 -- N Agent
 Agent 0..1 parent -- N direct child Agent
 Workspace 1 -- N Agent
+Workspace 1 -- N user Direct Call
 Agent 1 -- 1 AgentSession
 AgentSession 1 -- N Run
 Run 1 -- N Step
@@ -158,10 +159,13 @@ Root Agent 和 Subagent 使用相同的 Agent、AgentSession、Run、Step 和 Ca
 - `agents.session_id` 是 aggregate Session 的外键。Root Agent 创建 aggregate Session。Subagent 创建时复用 Parent Agent 的 aggregate Session。
 - `sessions.root_agent_id` 标识该 aggregate Session 的 Root Agent。正式 Session Route 不接受客户端提交的 Root Agent ID。
 - Project 至少拥有一个 Workspace，且恰有一个 `is_default=1` 的默认 Workspace。Workspace 由一个或多个按 ordinal 排序的实际 OS 文件夹绝对路径组成；第一个路径是相对路径操作使用的 primary path。
-- `agents.workspace_id` 必须指向同一 Project 的 Workspace。Root Agent 创建时未指定 Workspace 使用 Project 默认 Workspace；Subagent 和 Fork 继承来源 Agent Workspace。Agent 空闲时可以通过 metadata mutation 切换到同一 Project 的其他 Workspace；提交 `null` 表示恢复 Project 默认 Workspace。
-- Project Registry 的 `initial_workspace_paths` 只用于数据库首次 bootstrap；Workspace 后续修改以 SQLite `workspaces` 和 `workspace_paths` 为准。`projects.root` 是迁移兼容列，固定为 `.`，不再定义文件系统操作根目录。
+- `agents.workspace_id` 必须指向同一 Project 的 Workspace。Root Agent 创建时未指定 Workspace 使用 Project 默认 Workspace；Subagent 和 Fork 继承来源 Agent Workspace。Agent 空闲时可以通过 metadata mutation 切换到同一 Project 的其他 Workspace；提交 `null` 时 Store 解析并保存当前默认 Workspace ID，不建立随默认值变化的动态绑定。
+- 每个 Project SQLite 中的 `projects` 行是名称、归档状态和 revision 的唯一事实来源。Project Registry 只保存 SQLite/Artifact locator、首次 bootstrap 的 `initial_workspace_paths` 和可重建的 metadata cache；启动不得用 cache 覆盖 SQLite。Workspace 后续修改以 SQLite `workspaces` 和 `workspace_paths` 为准。`projects.root` 是迁移兼容列，固定为 `.`，不再定义文件系统操作根目录。
 - Workspace 路径由 Executor 在写入前校验为允许范围内的实际目录。文件、命令、Git、LSP 和 Skill discovery 不得绕过 Workspace 路径；Executor 的路径约束不是 OS Sandbox。
+- Project 创建前的目录浏览只能列出 Executor allowed parent 及其子目录，并只接受相对 allowed parent 的路径。该全局只读入口不选择 ProjectRuntime、不得读取文件内容，也不得越出 allowed parent；最终 `workspace_paths` 仍必须由 Executor 重新校验后才能持久化。
 - 创建并切换 Project 默认 Workspace 前，旧默认 Workspace 必须没有活动 Agent 或 Direct Call；既有 Agent 不因默认值变化而自动改绑。
+- 默认 Workspace、仍被 Agent 绑定或被任意 Direct Call 历史引用的 Workspace 不得删除。Direct Call 历史必须保留解析后的 `workspace_id`，用于审计和 Idempotency-Key 重放，不能通过删除 Workspace 使其失去执行环境归属。
+- Task、aggregate Session、Agent 和 Workspace 的 Project 关系必须同时由 Store 与 SQLite trigger 校验。兼容可空列不得允许新的 `NULL` 提交。Root Agent 必须匹配 `sessions.root_agent_id`；Parent 与 Child 必须属于同一 Task 和 aggregate Session。
 
 一个 Task 可以包含多个 aggregate Session 和多个 Root Agent。每个 aggregate Session 只有一个 Root Agent。Parent 与 Child 必须属于同一 Task 和同一 aggregate Session。Parent 关系不得形成环。
 
@@ -824,6 +828,8 @@ aggregate Session 只有在其全部 AgentSession 没有非终态 Run、ModelAtt
 
 Project 只有在没有活动 Task 和运行对象后才能归档。Project 归档不级联修改 Task 或 Session。归档后的 Project 不接受名称修改或新 Task。恢复 Project 只清除 Project 的归档标记。
 
+每个受 Project 影响的 HTTP 请求必须通过唯一 `X-Lens-Project-Id` 选择 ProjectRuntime；SSE 可以使用同一 Header，或使用为无 Header 客户端保留的 `project_id` query。Facet 切换 Active Project 时必须先取消旧 Project 请求、清理 Project-scoped query cache，再重建 SSE 和 Snapshot 同步。Project 管理 Route 的路径 `project_id` 直接选择目标 Store，不能把 Header 所选 Project 的 Store 当作目标。
+
 受控清理只处理已归档 Task。请求必须携带 Task `expected_revision`。Store 必须拒绝存在非终态对象、跨 Task Result/Artifact 引用或未完成 Artifact 写入的清理。数据库删除在一个事务中完成。Artifact 文件在提交后由清理任务删除。失败的文件删除必须可重试。默认保留策略为 `manual`。用户可以显式配置按归档天数清理。
 
 当前架构不清理不属于 Task 的 Direct Call、Result 或 Artifact。它们保持可用于 Idempotency-Key 重放和审计。该策略会使数据库与 Artifact 存储持续增长。增加清理前，必须先定义不会允许重复外部副作用的幂等 tombstone 保留合同。
@@ -843,7 +849,7 @@ RuntimeEvent 不持久化，也不补发。每个客户端可见 SQLite 事务�
 
 SSE wire `sequence` 必须按订阅连接独立单调递增。`subscription.ready` 是该连接的 sequence 1。单播控制事件不得消耗其他连接的 sequence。每个事件必须携带 `subscription_id`。SSE 必须定期发送携带当前 `state_revision`、进程级 `metadata_revision` 和三个摘要的心跳。`stream.delta` 必须携带 Project、Task、aggregate Session、Agent、Run、Step 和 Attempt 归属。客户端可以按连续 `entity.changed` 读取引用对象并推进本地 `state_revision`。连接内 sequence gap、业务 revision gap、心跳发现未覆盖的业务 revision、`metadata_revision` 前进、摘要变化或 epoch 不一致时，客户端必须丢弃未确认增量并重新执行握手。无效配置候选文件、未验证 pair 记录或其他可见 metadata 变化必须递增 `metadata_revision`，即使三个摘要不变。
 
-Direct Call 当前使用全局 Route。它不属于 Project、Task、aggregate Session 或 Agent。Direct Call 的事件可以省略这些 ownership 字段，Server 不得伪造归属。
+Direct Call 使用当前 ProjectRuntime 的全局 Route。它不属于 Task、aggregate Session 或 Agent。请求可以显式提交该 Project 内的 `workspace_id`；缺失时在创建事务前解析为 Project 默认 Workspace。解析后的 Workspace 必须保存到 Call，并用于参数验证后的并发 Claim 与实际 Adapter 执行。Idempotency digest 必须覆盖有效 `workspace_id`，防止同一 key 在不同 Workspace 重放。Direct Call 事件可以省略 Task、Session 和 Agent ownership 字段，但不得伪造这些归属。
 
 结构化日志应记录组件、事件、Task/Agent/Run/Step/ModelAttempt/Call ID、Model Harness Profile、source kind/digest、Processed Context/Strategy/Tool order/Request/preparation digest、Provider-visible fingerprint、状态、耗时、配置摘要、预算、Segment stability、Prefix Barrier/divergence、cache usage、错误码和输出大小。正文默认不得进入日志。日志失败不得回滚业务事务。
 

@@ -40,6 +40,8 @@ import {
 import type { BuiltComponents } from '../../server/src/modules/project/types.js'
 
 export interface LaunchOptions {
+  readonly installRoot?: string
+  /** Compatibility alias. New callers use installRoot. */
   readonly projectRoot?: string
   readonly configPath?: string
   readonly pairPath?: string
@@ -54,7 +56,7 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
   // creates for file/terminal/git operations. Every Project
   // still gets its own database + artifacts directory (project/registry.ts),
   // but migrations/TLS/config/pair files always resolve from installRoot.
-  const installRoot = resolve(options.projectRoot ?? process.cwd())
+  const installRoot = resolve(options.installRoot ?? options.projectRoot ?? process.cwd())
   const config = new ConfigRuntime(resolve(installRoot, options.configPath ?? 'config/lens.jsonc'))
   await config.loadInitial()
   const adapterTarget: AdapterRuntimeTarget = {
@@ -124,6 +126,7 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
     logs,
     metrics,
     traces,
+    executor,
     ...(tls === undefined ? {} : { tls })
   })
   events.start()

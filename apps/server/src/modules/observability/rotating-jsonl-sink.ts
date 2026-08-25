@@ -21,8 +21,8 @@ export class RotatingJsonlSink {
   readonly #path: string
   #tail: Promise<void> = Promise.resolve()
 
-  constructor(projectRoot: string, private readonly settings: RotatingJsonlSettings) {
-    this.#path = resolveProjectFile(projectRoot, settings.path)
+  constructor(installRoot: string, private readonly settings: RotatingJsonlSettings) {
+    this.#path = resolveInstallFile(installRoot, settings.path)
   }
 
   readonly write: StructuredLogSink = (record) => {
@@ -76,16 +76,16 @@ export class RotatingJsonlSink {
   }
 }
 
-function resolveProjectFile(projectRoot: string, candidate: string): string {
+function resolveInstallFile(installRoot: string, candidate: string): string {
   if (isAbsolute(candidate)) {
-    throw lensError('CONFIG_INVALID', 'The observability log path must be project-relative.', 422)
+    throw lensError('CONFIG_INVALID', 'The observability log path must be installation-relative.', 422)
   }
-  const root = resolve(projectRoot)
+  const root = resolve(installRoot)
   const absolute = resolve(root, candidate)
   const pathFromRoot = relative(root, absolute)
   if (pathFromRoot.length === 0 || pathFromRoot === '..' || pathFromRoot.startsWith(`..\\`)
     || pathFromRoot.startsWith('../') || isAbsolute(pathFromRoot)) {
-    throw lensError('CONFIG_INVALID', 'The observability log path must stay inside the Project.', 422)
+    throw lensError('CONFIG_INVALID', 'The observability log path must stay inside the Lens installation.', 422)
   }
   return absolute
 }

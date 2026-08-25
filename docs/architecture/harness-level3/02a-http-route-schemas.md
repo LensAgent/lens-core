@@ -372,6 +372,8 @@ export interface AgentSummary extends Revisioned {
   readonly project_id: string
   readonly task_id: string
   readonly session_id: string
+  /** Explicit aggregate Session ID; session_id remains a compatibility alias. */
+  readonly aggregate_session_id: string
   readonly workspace_id: string | null
   readonly parent_agent_id: string | null
   readonly is_subagent: boolean
@@ -398,6 +400,8 @@ export interface SessionSummary extends Revisioned {
 export interface RunSummary extends Revisioned {
   readonly run_id: string
   readonly session_id: string
+  /** Explicit AgentSession ID; session_id remains a compatibility alias. */
+  readonly agent_session_id: string
   readonly retry_of_run_id: string | null
   readonly initial_step_pending: boolean
   readonly tool_continuation_pending: boolean
@@ -425,6 +429,8 @@ export interface ModelAttemptSummary extends Revisioned {
   readonly attempt_id: string
   readonly attempt_kind: 'agent' | 'compaction'
   readonly session_id: string
+  /** Explicit AgentSession ID; session_id remains a compatibility alias. */
+  readonly agent_session_id: string
   readonly step_id: string | null
   readonly operation_id: string | null
   readonly operation_purpose: 'manual' | 'automatic' | 'reactive' | 'fork' | null
@@ -448,6 +454,8 @@ export interface ModelAttemptSummary extends Revisioned {
 export interface CallSummary extends Revisioned {
   readonly call_id: string
   readonly source: 'llm' | 'user'
+  /** Effective Workspace for a Direct Call; null for an LLM-owned Agent Call. */
+  readonly workspace_id: string | null
   readonly step_id: string | null
   readonly attempt_id: string | null
   readonly partition_id: string | null
@@ -473,6 +481,8 @@ export interface CallSummary extends Revisioned {
 
 export interface AgentSessionRuntimeSummary {
   readonly session_id: string
+  /** Explicit AgentSession ID; session_id remains a compatibility alias. */
+  readonly agent_session_id: string
   readonly agent_id: string
   readonly context_revision: number
   readonly context_high_water: number
@@ -864,6 +874,15 @@ export interface CreateProjectRequest {
   readonly create_if_missing?: boolean
 }
 
+export interface ProjectBrowseResponse {
+  readonly allowed_parent_dir: string
+  readonly relative_path: string
+  readonly entries: readonly {
+    readonly name: string
+    readonly is_directory: boolean
+  }[]
+}
+
 export interface CreateWorkspaceRequest {
   readonly name: string
   readonly paths: readonly string[]
@@ -943,6 +962,7 @@ export interface MessageDocument extends Revisioned {
 | Method | Route | Request | Response |
 |---|---|---|---|
 | GET | `/api/v1/projects` | `ProjectPageQuery` | `Page<ProjectSummary>` |
+| GET | `/api/v1/projects/browse` | `path?: string` query，相对 Executor allowed parent | `ProjectBrowseResponse`。只列出直接子目录，可在 Project 创建前调用 |
 | POST | `/api/v1/projects` | `CreateProjectRequest` | `ProjectSummary`，状态 `201`。创建 Project 的默认 Workspace 并导入一个或多个实际目录 |
 | GET | `/api/v1/projects/:project_id` | 无 | `ProjectDetail` |
 | PATCH | `/api/v1/projects/:project_id` | `UpdateProjectRequest` | `ProjectSummary` |
@@ -987,6 +1007,8 @@ export interface MessageDocument extends Revisioned {
 | POST | `/api/v1/agents/:agent_id/retry` | `RetryRunRequest` | 新 `RunSummary`，状态 `202` |
 
 正式 Project 和 aggregate Session Route 使用同一套 Success/Error envelope。Project 列表默认 `archive=active`。Task Session 列表默认 `archive=active`。所有 cursor 绑定 Route、过滤条件和对应 collection revision。
+
+Project Registry 只定位各 Project 的 SQLite 和 Artifact 存储。`ProjectSummary`、`ProjectDetail`、名称 mutation、归档与恢复都必须读取或修改目标 SQLite 的 `projects` 行；成功提交后可以把 metadata 同步回 Registry cache，但 Registry 写入结果不得改变已提交 Project 事实。`PATCH`、archive 和 restore 都使用 SQLite revision CAS。每个普通请求发送唯一 `X-Lens-Project-Id`；SSE 发送同一 Header 或等价 `project_id` query。
 
 `POST /api/v1/tasks/:task_id/sessions` 在一个 Store 事务中创建 aggregate Session、Root Agent、AgentSession、Assignment、可选初始 Context 和设置 `initial_step_pending=true` 的 `READY` Run。`POST /api/v1/sessions/:session_id/agents` 当前要求 `parent_agent_id`，只创建复用该 aggregate Session 的 Subagent，并同样设置 `initial_step_pending=true`。两个创建响应都返回 Assignment 状态和 `READY` Run 关联；Server 在提交后 kick 对应 Agent。
 
@@ -1267,6 +1289,7 @@ Override target Route 是创建前的审计入口。它只接受属于该 Agent 
 export interface CreateDirectCallRequest {
   readonly capability_id: string
   readonly arguments: Readonly<Record<string, unknown>>
+  readonly workspace_id?: string
 }
 
 export interface DecideCallRequest {
@@ -1358,6 +1381,8 @@ export interface ArtifactPageQuery extends PageQuery {
 | GET | `/api/v1/artifacts/:artifact_id` | `ArtifactHeaders` | Artifact bytes、`ETag=sha256`；Range 成功返回 `206` |
 
 approve/reject 只接受 `state=WAITING` 且 `wait_reason=user_input` 的 Call。`ask_user` Call 必须使用 `answer`，不能使用 approve。`answer` 同时处理 `ask_user`、Policy `ask` 和 Auto Review 未通过后的 `policy_approval`，要求 `expected_revision` 匹配；答案无效返回 `422 USER_INPUT_INVALID`。批准 Policy Call 后重新进入 `QUEUED`，回答 `ask_user` 后创建 Result 并进入 `TERMINAL`。`state=WAITING` 且 `wait_reason=policy_review` 的 Call 必须等待 Policy Auto Review 完成或被取消。Direct Call 请求键冲突返回 `409 DIRECT_REQUEST_KEY_CONFLICT`。
+
+Direct Call 在当前 ProjectRuntime 中解析 `workspace_id`。缺失时使用 Project 默认 Workspace；跨 Project 或不存在的 Workspace 返回 `404 WORKSPACE_NOT_FOUND`。响应与后续 detail 都返回有效 `workspace_id`，并用该 Workspace 执行并发分析和 Adapter。Idempotency digest 覆盖有效 Workspace ID。
 
 当前架构不提供 Direct Call、其 Result 或 Artifact 的删除 Route。这些对象永久保留，以保证相同 Idempotency-Key 可以返回原 Call。Task 的受控清理不得删除它们。存储增长限制见 01 和 Level 2。
 

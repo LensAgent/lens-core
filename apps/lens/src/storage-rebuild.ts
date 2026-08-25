@@ -5,7 +5,7 @@ import { openDatabase } from '../../server/src/modules/store/database.js'
 import { SqliteEventLog, replaySqliteEventLog } from '../../server/src/modules/store/event-log.js'
 
 interface RebuildArguments {
-  readonly projectRoot: string
+  readonly installRoot: string
   readonly eventLog: string
   readonly output: string
   readonly force: boolean
@@ -19,9 +19,9 @@ async function main(): Promise<void> {
     printUsage()
     return
   }
-  const projectRoot = resolve(parsed.projectRoot)
-  const eventLogPath = resolve(projectRoot, parsed.eventLog)
-  const outputPath = resolve(projectRoot, parsed.output)
+  const installRoot = resolve(parsed.installRoot)
+  const eventLogPath = resolve(installRoot, parsed.eventLog)
+  const outputPath = resolve(installRoot, parsed.output)
   if (eventLogPath === outputPath) throw new Error('The Event Log and rebuilt database must use different paths.')
   if (existsSync(outputPath)) {
     if (!parsed.force) {
@@ -32,7 +32,7 @@ async function main(): Promise<void> {
   const records = new SqliteEventLog({ path: eventLogPath }).read()
   if (records.length === 0) throw new Error('The Event Log has no complete transaction records.')
 
-  const database = openDatabase(projectRoot, outputPath)
+  const database = openDatabase(installRoot, outputPath)
   try {
     const applied = replaySqliteEventLog(database, records)
     const stateRevision = database.prepare(
@@ -63,7 +63,7 @@ async function main(): Promise<void> {
 
 function parseArguments(argv: readonly string[]): RebuildArguments | null {
   if (argv.includes('--help') || argv.includes('-h')) return null
-  let projectRoot = process.cwd()
+  let installRoot = process.cwd()
   let eventLog = DEFAULT_EVENT_LOG
   let output: string | undefined
   let force = false
@@ -78,13 +78,13 @@ function parseArguments(argv: readonly string[]): RebuildArguments | null {
     const name = equals === -1 ? argument : argument.slice(0, equals)
     const value = equals === -1 ? argv[++index] : argument.slice(equals + 1)
     if (value === undefined || value.length === 0) throw new Error(`Missing value for ${name}.`)
-    if (name === '--project-root') projectRoot = value
+    if (name === '--install-root' || name === '--project-root') installRoot = value
     else if (name === '--event-log') eventLog = value
     else if (name === '--output') output = value
     else throw new Error(`Unknown argument: ${name}`)
   }
   if (output === undefined) throw new Error('The --output argument is required.')
-  return { projectRoot, eventLog, output, force }
+  return { installRoot, eventLog, output, force }
 }
 
 async function removeDatabaseFiles(path: string): Promise<void> {
@@ -94,7 +94,7 @@ async function removeDatabaseFiles(path: string): Promise<void> {
 }
 
 function printUsage(): void {
-  console.log('Usage: pnpm run storage:rebuild -- --output <path> [--event-log <path>] [--project-root <path>] [--force]')
+  console.log('Usage: pnpm run storage:rebuild -- --output <path> [--event-log <path>] [--install-root <path>] [--force]')
 }
 
 void main().catch((error: unknown) => {

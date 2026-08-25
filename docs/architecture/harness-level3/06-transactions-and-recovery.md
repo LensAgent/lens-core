@@ -169,7 +169,7 @@ Automatic Compaction 的 `COMPACTION_FAILED` 必须保留原 Run、PendingMessag
 
 ### 4.8 `UpdateTask` 与 `UpdateAgent`
 
-`UpdateTask` 验证 Task revision、Task 活动状态和 Project 活动状态，再修改标题并递增 Task revision。`UpdateAgent` 验证 Agent revision、Task/Project/aggregate Session 活动状态和不存在非终态 Run，再原子写入最终 name、Model Reference、reasoning effort、Policy preset 与可选 Workspace。Workspace 必须属于同一 Project；显式 `null` 恢复 Project 默认 Workspace。配置、Profile、Policy preset 和 Workspace 路径校验在 Store transaction 前完成；Store 仍验证最终字段非空和运行状态。
+`UpdateTask` 验证 Task revision、Task 活动状态和 Project 活动状态，再修改标题并递增 Task revision。`UpdateAgent` 验证 Agent revision、Task/Project/aggregate Session 活动状态和不存在非终态 Run，再原子写入最终 name、Model Reference、reasoning effort、Policy preset 与可选 Workspace。Workspace 必须属于同一 Project；显式 `null` 解析并保存当前 Project 默认 Workspace ID。配置、Profile、Policy preset 和 Workspace 路径校验在 Store transaction 前完成；Store 仍验证最终字段非空和运行状态。
 
 ## 5. Message 与 Context Command
 

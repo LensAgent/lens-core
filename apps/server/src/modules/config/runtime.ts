@@ -587,6 +587,6 @@ async function measureFile(path: string): Promise<{ readonly byteLength: number;
   return { byteLength, digest: `sha256:${hash.digest('hex')}` }
 }
 
-export function resolveConfigPath(projectRoot: string, configPath: string): string {
-  return resolve(dirname(resolve(projectRoot, configPath)), configPath.split(/[\\/]/).at(-1) ?? configPath)
+export function resolveConfigPath(installRoot: string, configPath: string): string {
+  return resolve(dirname(resolve(installRoot, configPath)), configPath.split(/[\\/]/).at(-1) ?? configPath)
 }
