@@ -168,9 +168,9 @@ Store 必须验证 Parent 与 Child 属于同一 Task。Store 必须拒绝 Paren
 
 `Session` 是用户可见的聚合资源。`AgentSession` 是每个 Agent 独有的内部运行资源。Root Agent 创建 Session 和自己的 AgentSession。Subagent 创建自己的 AgentSession，并复用 Parent Agent 的 aggregate Session。Session 归属由 `agents.session_id` 生成，不能由客户端单独提交。
 
-Migration 011 为 `agents` 增加可空的 `workspace_id` 外键（`ON DELETE RESTRICT`）。当前新建 Agent 总是保存同一 Project 的 Workspace ID；`null` 只保留旧数据的兼容语义，并在读取时回退到 Project 默认 Workspace。Root Agent 未指定 Workspace 时绑定默认 Workspace；Subagent 和 Fork 复制来源 Agent 的 Workspace。Workspace 至少有一个路径，按 `path_ordinal` 返回，第一个路径用于相对路径；同一 Project 必须恰有一个 `is_default=1` 的 Workspace。
+Migration 011 为 `agents` 增加可空的 `workspace_id` 外键（`ON DELETE RESTRICT`）。Migration 012 完成旧行 backfill 后，用 INSERT/UPDATE trigger 禁止新的 `tasks.project_id`、`agents.session_id` 或 `agents.workspace_id` 为 `NULL`，并强制 Session 的 Project/Task、Agent 的 Task/aggregate Session/Workspace、Parent/Child 和 Root Agent 关系一致。物理可空性只保留 SQLite `ALTER TABLE` 的兼容边界，不是当前 Store 语义。Root Agent 未指定 Workspace 时绑定默认 Workspace；Subagent 和 Fork 复制来源 Agent 的 Workspace。Workspace 至少有一个路径，按 `path_ordinal` 返回，第一个路径用于相对路径；同一 Project 必须恰有一个 `is_default=1` 的 Workspace。
 
-Workspace CRUD 使用 `project:<project_id>:workspaces` collection revision。更新需要 Workspace revision CAS，并且目标 Workspace 没有活动 Agent；删除还要求目标不是默认 Workspace、没有活动 Agent 且没有任何 Agent 绑定。创建并切换 Project 默认 Workspace 前，旧默认 Workspace 也必须没有活动 Agent 或 Direct Call，以免默认路径在排队和派发之间改变。Workspace 路径在 Store transaction 之前由 Executor 解析为允许范围内的实际目录，因此 Store 只保存已解析绝对路径。
+Workspace CRUD 使用 `project:<project_id>:workspaces` collection revision。更新需要 Workspace revision CAS，并且目标 Workspace 没有活动 Agent 或绑定到该 Workspace 的非终态 Direct Call；删除还要求目标不是默认 Workspace、没有任何 Agent 绑定且没有任何 Direct Call 历史引用。`calls.workspace_id` 使用 `ON DELETE RESTRICT` 保存执行环境归属；Store 必须在删除前把该约束归一化为 `WORKSPACE_NOT_DELETABLE`，不能暴露 SQLite 外键错误。创建并切换 Project 默认 Workspace 前，旧默认 Workspace 也必须没有活动 Agent 或 Direct Call，以免默认路径在排队和派发之间改变。Workspace 路径在 Store transaction 之前由 Executor 解析为允许范围内的实际目录，因此 Store 只保存已解析绝对路径。
 
 Task 只有在全部运行对象终态后才能设置 `archived_at`。归档后，Store 必须拒绝新 Message、Run、Step、Call、Context 修改和 Capability 刷新。aggregate Session 只有在其全部 AgentSession 没有非终态 Run、ModelAttempt、Call 或 PendingMessage 后才能归档。归档后的 Session 也拒绝 Agent、Assignment、Compaction 和标题修改。Project 只有在没有活动 Task 和运行对象后才能归档。恢复 Session 前，所属 Task 和 Project 必须活动。恢复操作清除对应资源的归档字段。受控清理只接受已归档 Task。
 
@@ -670,7 +670,7 @@ CREATE TABLE attempt_tool_ordinals (
 
 `concurrency_json` 保存分析结果、规范化资源键、读集合、写集合和降级原因。它不保存业务正文。
 
-Store 必须验证 LLM-owned Call、Partition、`kind=agent` ModelAttempt 和 Step 属于同一链。`call_ordinal` 等于 Provider Adapter 提供的 Tool ordinal。`call_ordinal`、`partition_ordinal` 和 `provider_call_id` 都在 Attempt 内唯一。Direct Call 的 `attempt_id`、`step_id` 和 `partition_id` 都为空。
+Store 必须验证 LLM-owned Call、Partition、`kind=agent` ModelAttempt 和 Step 属于同一链。`call_ordinal` 等于 Provider Adapter 提供的 Tool ordinal。`call_ordinal`、`partition_ordinal` 和 `provider_call_id` 都在 Attempt 内唯一。Direct Call 的 `attempt_id`、`step_id` 和 `partition_id` 都为空，并保存非空 `workspace_id`；LLM-owned Call 的 `workspace_id` 为空，通过 owner Agent 解析 Workspace。Migration 012 trigger 强制这两个分支。
 
 Store 在插入 LLM-owned Call 和 Tool ordinal 账本前必须重新验证 `provider_call_id`：非空、UTF-8 不超过 4096 byte，且不含 ASCII control。该检查是 Provider Adapter 边界验证后的防御性合同。失败时整个 Store Command 拒绝，不得部分写入；Runtime 按 `MODEL_TOOL_BLOCK_INVALID` 终结当前流。无效 ID 不写 `disposition=incomplete`。
 
@@ -680,7 +680,7 @@ Store 在插入 LLM-owned Call 和 Tool ordinal 账本前必须重新验证 `pro
 
 `user_prompt_json` 保存用户可见的 `user-question-v1` 或 `mcp-input-required-v1` 请求。MCP 等待用户的 Call 使用 canonical `state=WAITING`、`wait_reason=user_input`；兼容列仍保存旧 `state=WAITING_USER`，并另外把 `adapter_state_json` 保存为版本化 continuation：只包含 MCP Client 下一次 `tools/call` 所需的 opaque `requestState` 和已接受的 `inputResponses`。用户通过 `AnswerCall` 提交时，Store 使用 Call revision CAS 合并当前请求的 response，清除 `user_prompt_json` 并把 Call 重新置为 `QUEUED`；MCP Adapter 读取 continuation 后发出新的 JSON-RPC request。Call 完成、取消、Recovery 或 shutdown 时两个字段都必须清除。`adapter_state_json` 不得被当作执行事实，也不得在 Store 事务中解析外部 MCP 内容。
 
-Direct Call 的 `client_request_digest` 使用版本化 wire 规范化规则覆盖 Capability selector 和原始 JSON arguments。它不依赖当前 Registry、Definition 或参数 Schema。Store 使用它在解析 Capability 前判断同一请求键是否绑定相同内容。
+Direct Call 的 `client_request_digest` 使用版本化 wire 规范化规则覆盖 Capability selector、有效 `workspace_id` 和原始 JSON arguments。它不依赖当前 Registry、Definition 或参数 Schema。Runtime 先在当前 Project 内解析 Workspace，再使用该 digest 在解析 Capability 前判断同一请求键是否绑定相同内容。
 
 Partition 完成条件为：
 
@@ -1003,6 +1003,10 @@ CREATE INDEX idx_partitions_step_order
 CREATE INDEX idx_calls_partition_state
   ON calls(partition_id, state, call_ordinal);
 
+CREATE INDEX idx_calls_workspace_lifecycle
+  ON calls(workspace_id, lifecycle_state, created_at, call_id)
+  WHERE workspace_id IS NOT NULL;
+
 CREATE UNIQUE INDEX idx_calls_attempt_ordinal
   ON calls(attempt_id, call_ordinal)
   WHERE attempt_id IS NOT NULL;
@@ -1125,9 +1129,11 @@ CREATE TABLE schema_migrations (
 ) STRICT;
 ```
 
-v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库依次执行 version 1 至 version 11：`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql`、`005-mcp-mrtr.sql`、`006-ptc-parent-call.sql`、`007-lifecycle-state-outcome.sql`、`008-canonical-lifecycle-authority.sql`、`009-project-session-hierarchy.sql`、`010-control-surface.sql` 和 `011-workspaces.sql`。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`；version 6 增加 `calls.parent_call_id` 和索引；version 7 增加 lifecycle 列、backfill、legacy-to-canonical trigger 和索引；version 8 反转 trigger 方向并把唯一 live-object 索引切到 canonical 字段；version 9 创建 Project 和 aggregate Session，并回填旧 Task、Root Agent 和 Subagent 的归属；version 10 增加 PendingMessage 对象/集合 revision 和 Artifact 分页索引；version 11 创建 Project-owned Workspace、WorkspacePath、`agents.workspace_id` 和默认 Workspace 回填。其他 `owner_id` 和任意未知历史版本不属于当前合同。
+v1 按版本顺序执行 `owner_id=core` 的已知 migration。空库依次执行 version 1 至 version 12：`001-core.sql`、`002-frontend-api.sql`、`003-context-streams.sql`、`004-capability-interactions.sql`、`005-mcp-mrtr.sql`、`006-ptc-parent-call.sql`、`007-lifecycle-state-outcome.sql`、`008-canonical-lifecycle-authority.sql`、`009-project-session-hierarchy.sql`、`010-control-surface.sql`、`011-workspaces.sql` 和 `012-project-workspace-integrity.sql`。version 4 增加 `calls.user_prompt_json` 并创建 `agent_plans`；version 5 增加 `calls.adapter_state_json`；version 6 增加 `calls.parent_call_id` 和索引；version 7 增加 lifecycle 列、backfill、legacy-to-canonical trigger 和索引；version 8 反转 trigger 方向并把唯一 live-object 索引切到 canonical 字段；version 9 创建 Project 和 aggregate Session，并回填旧 Task、Root Agent 和 Subagent 的归属；version 10 增加 PendingMessage 对象/集合 revision 和 Artifact 分页索引；version 11 创建 Project-owned Workspace、WorkspacePath、`agents.workspace_id` 和默认 Workspace 回填；version 12 增加 `calls.workspace_id`、Direct Call backfill、Workspace 活动索引和所有权 trigger。其他 `owner_id` 和任意未知历史版本不属于当前合同。
 
-每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 至 version 11 任一失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
+旧发行版已经把 version 9 记录为 `workspace-session-hierarchy` 时，migration runner 必须在 version 11 前执行 `009-workspace-to-project-compat.sql`。该兼容步骤在一个事务中把旧顶层 `workspaces` 表转换为 `projects`，把 Task/Session 所有权列和 `workspace:*` Project ID 转换为当前 Project 形式，替换旧索引，并把 version 9 名称更新为 `project-session-hierarchy`。转换失败必须整体回滚；不得通过删除或重建数据库绕过历史数据升级。
+
+每个 migration 的全部 DDL/DML 与对应 `schema_migrations` 行必须在一个 SQLite 事务中提交。任一步失败时，该版本必须回滚到 migration 开始前的 schema 和数据状态。version 2 至 version 12 任一失败时，既有版本的数据和 schema 保持不变。下次启动必须可以重试失败版本。系统不得跳过失败 migration。如果 01 分册定义的 health-only listener 已经绑定，进程必须保持 health-only，且 `/health/ready` 返回 `503 MIGRATION_FAILED`。Scheduler 和业务 ingress 不得启动。
 
 Migration 009 不能使用带非空默认值的 `ALTER TABLE ... ADD COLUMN ... REFERENCES`。SQLite 在启用 foreign key 时拒绝该形式。Migration 先添加 `tasks.project_id` 外键列，再回填 `project:default`。当前 Store 的所有 Task 写入口都显式写入 Project ID。
 

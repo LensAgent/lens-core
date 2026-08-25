@@ -49,7 +49,11 @@ SELECT
 FROM projects;
 
 UPDATE agents
-SET workspace_id = 'workspace:' || project_id
+SET workspace_id = (
+  SELECT 'workspace:' || tasks.project_id
+  FROM tasks
+  WHERE tasks.task_id = agents.task_id
+)
 WHERE workspace_id IS NULL;
 
 INSERT INTO schema_migrations(owner_id, version, name, applied_at)

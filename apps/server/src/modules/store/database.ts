@@ -65,11 +65,11 @@ type InstrumentedDatabase = SqliteDatabase & {
 }
 
 export function openDatabase(
-  projectRoot: string,
+  installRoot: string,
   databasePath: string,
   options: OpenDatabaseOptions = {}
 ): SqliteDatabase {
-  const absolutePath = resolve(projectRoot, databasePath)
+  const absolutePath = resolve(installRoot, databasePath)
   mkdirSync(dirname(absolutePath), { recursive: true })
   const database = new Database(absolutePath)
   try {
@@ -83,7 +83,7 @@ export function openDatabase(
     if (String(journalMode).toLowerCase() !== 'wal' || Number(foreignKeys) !== 1) {
       throw new Error('Required SQLite PRAGMA could not be enabled.')
     }
-    migrate(database, resolve(projectRoot, 'migrations/001-core.sql'))
+    migrate(database, resolve(installRoot, 'migrations/001-core.sql'))
     assertProjectSchema(database)
     return options.captureMutations === true ? instrumentDatabase(database) : database
   } catch (cause) {
@@ -148,12 +148,33 @@ function migrate(database: SqliteDatabase, migrationPath: string): void {
     10,
     readFileSync(resolve(dirname(migrationPath), '010-control-surface.sql'), 'utf8')
   )
+  upgradeLegacyWorkspaceSchema(database, dirname(migrationPath))
   applySqlMigrationAtomically(
     database,
     'core',
     11,
     readFileSync(resolve(dirname(migrationPath), '011-workspaces.sql'), 'utf8')
   )
+  applySqlMigrationAtomically(
+    database,
+    'core',
+    12,
+    readFileSync(resolve(dirname(migrationPath), '012-project-workspace-integrity.sql'), 'utf8')
+  )
+}
+
+function upgradeLegacyWorkspaceSchema(database: SqliteDatabase, migrationDirectory: string): void {
+  const migration = database.prepare(`
+    SELECT name FROM schema_migrations WHERE owner_id = 'core' AND version = 9
+  `).get() as { readonly name: string } | undefined
+  if (migration?.name !== 'workspace-session-hierarchy') return
+
+  database.transaction(() => {
+    database.exec(readFileSync(
+      resolve(migrationDirectory, '009-workspace-to-project-compat.sql'),
+      'utf8'
+    ))
+  })()
 }
 
 function assertProjectSchema(database: SqliteDatabase): void {
@@ -164,6 +185,7 @@ function assertProjectSchema(database: SqliteDatabase): void {
     database.prepare('SELECT workspace_id FROM workspaces LIMIT 0').all()
     database.prepare('SELECT workspace_id FROM workspace_paths LIMIT 0').all()
     database.prepare('SELECT workspace_id FROM agents LIMIT 0').all()
+    database.prepare('SELECT workspace_id FROM calls LIMIT 0').all()
   } catch (cause) {
     throw new Error('The database does not contain the current Project schema.', { cause })
   }

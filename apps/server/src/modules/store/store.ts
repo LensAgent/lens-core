@@ -86,6 +86,9 @@ export interface ProjectBootstrapInput {
   readonly projectId: string
   readonly name: string
   readonly initialWorkspacePaths: readonly string[]
+  readonly archivedAt: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
 }
 
 export type WorkspacePageWindow = StorePageWindow
@@ -252,11 +255,30 @@ export class LensStore {
 
   async bootstrapProject(input: ProjectBootstrapInput): Promise<void> {
     assertWorkspacePaths(input.initialWorkspacePaths)
+    const current = this.database.prepare(
+      'SELECT * FROM projects ORDER BY created_at, project_id LIMIT 1'
+    ).get() as Row | undefined
+    if (current === undefined) throw lensError('PROJECT_NOT_FOUND', 'The Project database is not initialized.', 503)
+    const currentId = stringField(current, 'project_id')
+    const currentDefault = this.database.prepare(`
+      SELECT * FROM workspaces WHERE project_id = ? AND is_default = 1
+    `).get(currentId) as Row | undefined
+    if (currentDefault === undefined) {
+      throw lensError('STORE_CONSTRAINT_FAILED', 'The Project has no default Workspace.', 503)
+    }
+    const currentDefaultId = stringField(currentDefault, 'workspace_id')
+    const currentPaths = this.database.prepare(`
+      SELECT path FROM workspace_paths WHERE workspace_id = ? ORDER BY path_ordinal
+    `).pluck().all(currentDefaultId) as string[]
+    const needsIdBinding = currentId !== input.projectId
+    const needsInitialPaths = currentPaths.length === 0 || (currentPaths.length === 1 && currentPaths[0] === '.')
+    const hasUnboundAgent = this.database.prepare(
+      'SELECT 1 FROM agents WHERE workspace_id IS NULL LIMIT 1'
+    ).get() !== undefined
+    if (!needsIdBinding && !needsInitialPaths && !hasUnboundAgent) return
+
     await this.#write(() => {
-      const current = this.database.prepare('SELECT * FROM projects ORDER BY created_at, project_id LIMIT 1').get() as Row | undefined
-      if (current === undefined) throw lensError('PROJECT_NOT_FOUND', 'The Project database is not initialized.', 503)
-      const currentId = stringField(current, 'project_id')
-      let project = current
+      let project = this.#requireProject(currentId)
       if (currentId !== input.projectId) {
         const existing = this.database.prepare('SELECT 1 FROM projects WHERE project_id = ?').get(input.projectId)
         if (existing !== undefined) {
@@ -264,9 +286,16 @@ export class LensStore {
         }
         this.database.prepare(`
           INSERT INTO projects(project_id, name, root, archived_at, created_at, updated_at, revision)
-          SELECT ?, ?, root, archived_at, created_at, updated_at, revision
+          SELECT ?, ?, root, ?, ?, ?, revision
           FROM projects WHERE project_id = ?
-        `).run(input.projectId, input.name, currentId)
+        `).run(
+          input.projectId,
+          input.name,
+          input.archivedAt,
+          input.createdAt,
+          input.updatedAt,
+          currentId
+        )
         this.database.prepare('UPDATE tasks SET project_id = ? WHERE project_id = ?').run(input.projectId, currentId)
         this.database.prepare('UPDATE sessions SET project_id = ? WHERE project_id = ?').run(input.projectId, currentId)
         this.database.prepare('UPDATE workspaces SET project_id = ? WHERE project_id = ?').run(input.projectId, currentId)
@@ -286,9 +315,6 @@ export class LensStore {
       if (paths.length === 0 || (paths.length === 1 && paths[0] === '.')) {
         this.#replaceWorkspacePaths(defaultWorkspaceId, input.initialWorkspacePaths, now())
       }
-      this.database.prepare(`
-        UPDATE projects SET name = ?, root = '.', updated_at = ? WHERE project_id = ?
-      `).run(input.name, now(), input.projectId)
       this.database.prepare(`
         UPDATE agents SET workspace_id = ? WHERE workspace_id IS NULL
       `).run(defaultWorkspaceId)
@@ -396,6 +422,14 @@ export class LensStore {
       if (assigned !== undefined) {
         throw lensError('WORKSPACE_NOT_DELETABLE', 'The Workspace is assigned to an Agent.', 409)
       }
+      const referencedByDirectCall = this.database.prepare(`
+        SELECT 1 FROM calls
+        WHERE source = 'user' AND workspace_id = ?
+        LIMIT 1
+      `).get(input.workspaceId)
+      if (referencedByDirectCall !== undefined) {
+        throw lensError('WORKSPACE_NOT_DELETABLE', 'The Workspace is referenced by Direct Call history.', 409)
+      }
       this.database.prepare('DELETE FROM workspaces WHERE workspace_id = ?').run(input.workspaceId)
       return {
         value: { workspace_id: input.workspaceId, project_id: input.projectId, deleted: true },
@@ -409,6 +443,17 @@ export class LensStore {
   workspacePathsForProject(projectId: string): readonly string[] {
     const workspace = this.#defaultWorkspace(projectId)
     return this.#workspacePaths(stringField(workspace, 'workspace_id'))
+  }
+
+  resolveWorkspaceForProject(projectId: string, workspaceId?: string): {
+    readonly workspaceId: string
+    readonly paths: readonly string[]
+  } {
+    const workspace = workspaceId === undefined
+      ? this.#defaultWorkspace(projectId)
+      : this.#requireWorkspaceInProject(projectId, workspaceId)
+    const resolvedWorkspaceId = stringField(workspace, 'workspace_id')
+    return { workspaceId: resolvedWorkspaceId, paths: this.#workspacePaths(resolvedWorkspaceId) }
   }
 
   workspacePathsForAgent(agentId: string): readonly string[] {
@@ -813,22 +858,6 @@ export class LensStore {
     }
   }
 
-  async createProject(name: string): Promise<Row> {
-    const projectId = createId('project')
-    const timestamp = now()
-    return this.#write(() => {
-      this.database.prepare(`
-        INSERT INTO projects(project_id, name, root, created_at, updated_at)
-        VALUES (?, ?, '.', ?, ?)
-      `).run(projectId, name, timestamp, timestamp)
-      return {
-        value: projectSummary(this.#requireProject(projectId)),
-        changes: [entity('project', projectId, null, `/api/v1/projects/${projectId}`, 0, 'created')],
-        collectionKeys: ['projects']
-      }
-    })
-  }
-
   projectPage(
     archive: 'active' | 'archived' | 'all' = 'active',
     window?: StorePageWindow
@@ -897,6 +926,7 @@ export class LensStore {
   }
 
   async updateProject(projectId: string, expectedRevision: number, name: string): Promise<Row> {
+    assertNonEmptyMutationField(name, 'Project name')
     return this.#write(() => {
       const project = this.#requireProject(projectId)
       this.#ensureProjectActive(project)
@@ -3921,6 +3951,7 @@ export class LensStore {
     readonly arguments: Readonly<Record<string, unknown>>
     readonly effectScope: string
     readonly concurrency: ConcurrencyAnalysis
+    readonly workspaceId: string
     readonly initialState?: 'QUEUED' | 'WAITING_USER'
     readonly userPrompt?: Readonly<Record<string, unknown>> | null
   }): Promise<Row> {
@@ -3943,8 +3974,8 @@ export class LensStore {
           call_id, source, requested_capability, capability_id,
            capability_definition_digest, arguments_json, effect_scope,
            concurrency_json, state, lifecycle_state, wait_reason, client_id, client_request_id,
-           client_request_digest, created_at, user_prompt_json
-         ) VALUES (?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           client_request_digest, created_at, user_prompt_json, workspace_id
+         ) VALUES (?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         callId,
         input.requestedCapability,
@@ -3960,7 +3991,8 @@ export class LensStore {
          input.idempotencyKey,
          input.requestDigest,
          timestamp,
-         input.userPrompt === undefined || input.userPrompt === null ? null : canonicalJson(input.userPrompt)
+         input.userPrompt === undefined || input.userPrompt === null ? null : canonicalJson(input.userPrompt),
+         input.workspaceId
        )
       return {
         value: callSummary(this.#requireCall(callId)),
@@ -8187,15 +8219,14 @@ export class LensStore {
       ) LIMIT 1
     `).get(workspaceId, isDefault ? 1 : 0)
     if (activeAgent !== undefined) throw lensError('WORKSPACE_BUSY', 'The Workspace is used by an active Agent or Direct Call.', 409)
-    if (isDefault) {
-      const activeDirectCall = this.database.prepare(`
-        SELECT 1 FROM calls
-        WHERE source = 'user' AND lifecycle_state IN ('WAITING', 'QUEUED', 'RUNNING')
-        LIMIT 1
-      `).get()
-      if (activeDirectCall !== undefined) {
-        throw lensError('WORKSPACE_BUSY', 'The Workspace is used by an active Agent or Direct Call.', 409)
-      }
+    const activeDirectCall = this.database.prepare(`
+      SELECT 1 FROM calls
+      WHERE source = 'user' AND workspace_id = ?
+        AND lifecycle_state IN ('WAITING', 'QUEUED', 'RUNNING')
+      LIMIT 1
+    `).get(workspaceId)
+    if (activeDirectCall !== undefined) {
+      throw lensError('WORKSPACE_BUSY', 'The Workspace is used by an active Agent or Direct Call.', 409)
     }
   }
 
@@ -9089,6 +9120,7 @@ function agentSummary(row: Row, children: readonly string[]): Row {
     project_id: stringField(row, 'project_id'),
     task_id: stringField(row, 'task_id'),
     session_id: stringField(row, 'session_id'),
+    aggregate_session_id: stringField(row, 'session_id'),
     workspace_id: nullableField(row, 'workspace_id'),
     parent_agent_id: parent,
     is_subagent: parent !== null,
@@ -9104,6 +9136,7 @@ function agentSummary(row: Row, children: readonly string[]): Row {
 function sessionSummary(row: Row): Row {
   return {
     session_id: stringField(row, 'session_id'),
+    agent_session_id: stringField(row, 'session_id'),
     agent_id: stringField(row, 'agent_id'),
     context_revision: numberField(row, 'context_revision'),
     context_high_water: numberField(row, 'context_ordinal_high_water'),
@@ -9160,6 +9193,7 @@ function runSummary(row: Row): Row {
   return {
     run_id: stringField(row, 'run_id'),
     session_id: stringField(row, 'session_id'),
+    agent_session_id: stringField(row, 'session_id'),
     retry_of_run_id: nullableField(row, 'retry_of_run_id'),
     initial_step_pending: numberField(row, 'initial_step_pending') === 1,
     tool_continuation_pending: numberField(row, 'tool_continuation_pending') === 1,
@@ -9246,6 +9280,7 @@ function attemptSummary(row: Row): Row {
     attempt_id: stringField(row, 'attempt_id'),
     attempt_kind: stringField(row, 'attempt_kind'),
     session_id: stringField(row, 'session_id'),
+    agent_session_id: stringField(row, 'session_id'),
     step_id: nullableField(row, 'step_id'),
     operation_id: nullableField(row, 'operation_id'),
     operation_purpose: nullableField(row, 'operation_purpose'),
@@ -9291,6 +9326,7 @@ export function callSummary(row: Row): Row {
   return {
     call_id: stringField(row, 'call_id'),
     source: stringField(row, 'source'),
+    workspace_id: nullableField(row, 'workspace_id'),
     step_id: nullableField(row, 'step_id'),
     ...(row.step_ordinal === undefined ? {} : { step_ordinal: numberField(row, 'step_ordinal') }),
     attempt_id: nullableField(row, 'attempt_id'),

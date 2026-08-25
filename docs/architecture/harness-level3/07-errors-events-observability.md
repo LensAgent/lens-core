@@ -65,8 +65,8 @@ export interface LensError {
 | `WORKSPACE_NOT_FOUND` | 404 | Workspace 不存在或不属于目标 Project |
 | `WORKSPACE_NAME_INVALID` | 422 | Workspace 名称为空或超过 256 UTF-8 bytes |
 | `WORKSPACE_PATH_INVALID` | 422 | Workspace 路径为空、重复、不是绝对目录或超过数量/长度上限 |
-| `WORKSPACE_BUSY` | 409 | Workspace 仍被活动 Agent 使用 |
-| `WORKSPACE_NOT_DELETABLE` | 409 | 默认 Workspace 或仍被 Agent 绑定的 Workspace 不能删除 |
+| `WORKSPACE_BUSY` | 409 | Workspace 仍被活动 Agent 或非终态 Direct Call 使用 |
+| `WORKSPACE_NOT_DELETABLE` | 409 | 默认 Workspace、仍被 Agent 绑定或被 Direct Call 历史引用的 Workspace 不能删除 |
 | `SESSION_NOT_FOUND` | 404 | aggregate Session 不存在 |
 | `SESSION_ARCHIVED` | 409 | 归档 Session 不接受该修改 |
 | `SESSION_NOT_ARCHIVABLE` | 409 | aggregate Session 仍有活动运行对象或 PendingMessage |

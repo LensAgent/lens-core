@@ -118,6 +118,8 @@ Port 返回只读数据，不返回数据库句柄、Fastify 对象或运行时 
 
 `Project` 是持久化领域容器，`Workspace` 是 Project 拥有的工作环境属性。一个 Project 至少有一个 Workspace；Workspace 保存一个或多个按 ordinal 排序的真实 OS 文件夹绝对路径，第一个路径是相对路径操作使用的 primary path。Project Registry 的 `initial_workspace_paths` 只参与数据库首次 bootstrap，之后 SQLite 的 `workspaces` 和 `workspace_paths` 是事实来源。
 
+Project Registry 的 `project_id` 使用 `project:<uuid>` 领域格式，但自动分配的 SQLite/Artifact 存储目录只使用不含领域前缀的 UUID。不得把包含 `:` 的 Project ID 直接作为路径段；该路径在 Windows 无效。
+
 Executor 是 Workspace 路径的唯一校验边界。Project 创建和 Workspace 创建/更新先由 Executor 校验目录存在性、允许父目录、真实路径和去重，再把已解析路径交给 Registry 或 Store；Store transaction 不调用 Executor。文件、命令、Git、glob、grep、LSP 和并发 Resource Claim 都必须接收绑定 Agent 的 ordered Workspace paths。Root Agent 默认绑定 Project 默认 Workspace，Subagent/Fork 继承来源 Agent Workspace，空闲 Agent 才能切换到同一 Project 的其他 Workspace。Direct Call 没有 Agent 时使用 Project 默认 Workspace。
 
 `projects.root` 和安装根目录不是同一概念。前者只是迁移兼容列并固定为 `.`；后者用于配置、migration、SQLite 和进程级共享资源。Workspace 路径边界由 Executor 的真实路径检查提供，不构成 OS Sandbox。
@@ -645,7 +647,7 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 4. 读取并校验 `pair.json`。
 5. 打开 restart-only 轮转日志 sink，并构造进程内指标与 Trace recorder。日志 sink 失败只记录 drop，不阻断 readiness。
 6. 打开 SQLite；默认只启用 SQLite/WAL 主路径。配置启用 `persistence.eventLog` 时，同时启用低开销 mutation capture，并在 SQLite 提交后追加兼容记录。启动只读取 Event Log 尾部 digest；尾部不可读时只禁用该兼容层，不阻断 SQLite readiness。完整 hash chain 在 `storage:rebuild` 读取日志时校验。
-7. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7、`008-canonical-lifecycle-authority.sql` version 8、`009-project-session-hierarchy.sql` version 9、`010-control-surface.sql` version 10 和 `011-workspaces.sql` version 11。Migration 011 创建 Project-owned Workspace、WorkspacePath 和 Agent 的 `workspace_id` 绑定，并从旧 `projects.root` 回填默认 Workspace。
+7. 按 `owner_id=core` 和 version 顺序执行已知核心 migration。当前顺序是 `001-core.sql` version 1、`002-frontend-api.sql` version 2、`003-context-streams.sql` version 3、`004-capability-interactions.sql` version 4、`005-mcp-mrtr.sql` version 5、`006-ptc-parent-call.sql` version 6、`007-lifecycle-state-outcome.sql` version 7、`008-canonical-lifecycle-authority.sql` version 8、`009-project-session-hierarchy.sql` version 9、`010-control-surface.sql` version 10、`011-workspaces.sql` version 11 和 `012-project-workspace-integrity.sql` version 12。Migration 011 创建 Project-owned Workspace、WorkspacePath 和 Agent 的 `workspace_id` 绑定，并从旧 `projects.root` 回填默认 Workspace。Migration 012 保存 Direct Call 的有效 Workspace，并用 trigger 强制 Project、Task、Session、Agent 和 Workspace 关系。
 8. 构造核心模块。
 9. 建立 Capability Registry。
 10. 执行 Recovery。

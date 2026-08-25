@@ -69,8 +69,7 @@ export interface ProjectRuntimeSharedDeps {
   readonly agentOps: AgentOpsRecorder
   readonly logs: StructuredLogRecorder
   readonly metrics: MetricsRegistry
-  // Where lens-core itself is installed (i.e. today's single process-wide
-  // `projectRoot` concept) — NOT the same as a project's own `root`.
+  // Where lens-core itself is installed. This is not a Project Workspace.
   // `migrations/*.sql` always live here regardless of which arbitrary user
   // folder a Project points at; database.ts's `openDatabase()` resolves
   // migration files relative to whatever its first argument is, so this
@@ -132,7 +131,10 @@ export async function buildProjectComponents(
     await runtimeStore.bootstrapProject({
       projectId: record.project_id,
       name: record.name,
-      initialWorkspacePaths
+      initialWorkspacePaths,
+      archivedAt: record.archived_at,
+      createdAt: record.created_at,
+      updatedAt: record.updated_at
     })
     const registry = new CapabilityRegistry()
     const lspPool = new LspClientPool()
@@ -151,7 +153,7 @@ export async function buildProjectComponents(
     const maintenance = new MaintenanceController({
       store,
       artifactCoordinator: artifacts,
-      projectRoot: shared.installRoot,
+      installRoot: shared.installRoot,
       artifactDirectory: record.artifacts_dir,
       historyRetention: () => shared.config.current.historyRetention,
       events: new ProjectScopedEventBus(shared.events, record.project_id)
@@ -197,7 +199,6 @@ export async function buildProjectComponents(
       components: {
         maintenance, store, registry, directCalls, agentRuntime, lspPool,
         executor: shared.executor, projectId: record.project_id,
-        workspacePaths: store.workspacePathsForProject(record.project_id),
         artifactsDir: record.artifacts_dir
       }
     }
@@ -288,6 +289,24 @@ export class ProjectRuntimeManager {
           unregisterValidator: result.unregisterValidator,
           lastAccessedAt: Date.now()
         })
+        const detail = result.components.store.projectDetail(projectId) as Readonly<Record<string, unknown>>
+        const summary = detail.project as Readonly<Record<string, unknown>>
+        try {
+          await this.#registry.synchronizeMetadata({
+            projectId,
+            name: projectMetadataString(summary, 'name'),
+            archivedAt: projectMetadataNullableString(summary, 'archived_at'),
+            updatedAt: projectMetadataString(summary, 'updated_at')
+          })
+        } catch (error) {
+          tryWriteLog(this.#shared.logs, {
+            level: 'warn',
+            class: 'diagnostic',
+            event: 'project.registry_metadata_sync.failed',
+            component: 'project-runtime-manager',
+            ...(isLensError(error) ? { errorCode: error.code } : {})
+          })
+        }
       }
       return result
     } finally {
@@ -343,4 +362,21 @@ export class ProjectRuntimeManager {
     })
     components.store.close()
   }
+}
+
+function projectMetadataString(project: Readonly<Record<string, unknown>>, key: string): string {
+  const value = project[key]
+  if (typeof value !== 'string') {
+    throw lensError('STORE_CONSTRAINT_FAILED', `Project metadata field ${key} is invalid.`, 503)
+  }
+  return value
+}
+
+function projectMetadataNullableString(project: Readonly<Record<string, unknown>>, key: string): string | null {
+  const value = project[key]
+  if (value === null) return null
+  if (typeof value !== 'string') {
+    throw lensError('STORE_CONSTRAINT_FAILED', `Project metadata field ${key} is invalid.`, 503)
+  }
+  return value
 }

@@ -34,6 +34,7 @@ interface CallSummaryLike {
   readonly revision: number
   readonly state: string
   readonly error_code: string | null
+  readonly workspace_id: string | null
 }
 
 interface CallDetailLike {
@@ -98,21 +99,26 @@ export class DirectCallRuntime {
     readonly idempotencyKey: string
     readonly capabilityId: string
     readonly arguments: Readonly<Record<string, unknown>>
+    readonly workspaceId?: string
   }): Promise<Readonly<Record<string, unknown>>> {
     if (this.#stopping) throw lensError('STORE_UNAVAILABLE', 'The Runtime is shutting down.', 503)
+    const requestedWorkspaceId = input.workspaceId
+      ?? this.store.resolveWorkspaceForProject(this.projectId).workspaceId
     const requestDigest = digestJson({
       version: 'wire-request-v1',
       client_id: input.clientId,
       capability_id: input.capabilityId,
+      workspace_id: requestedWorkspaceId,
       arguments: input.arguments
     })
     const replay = this.store.directCallReplay(input.clientId, input.idempotencyKey, requestDigest)
     if (replay !== null) return replay
+    const workspace = this.store.resolveWorkspaceForProject(this.projectId, requestedWorkspaceId)
     const registered = this.registry.resolve(input.capabilityId)
     const args = this.registry.validateArguments(input.capabilityId, input.arguments)
     const scope = analyzeCapabilityEffect(registered.definition, args)
     const analysis = analyzeCapabilityConcurrency(
-      registered.definition.concurrencyAnalyzerId, args, this.store.workspacePathsForProject(this.projectId)
+      registered.definition.concurrencyAnalyzerId, args, workspace.paths
     )
     const initialState = registered.definition.id === 'ask_user' ? 'WAITING_USER' as const : 'QUEUED' as const
     const call = await this.store.createDirectCall({
@@ -124,6 +130,7 @@ export class DirectCallRuntime {
       arguments: args,
       effectScope: scope,
       concurrency: analysis,
+      workspaceId: workspace.workspaceId,
       initialState,
       ...(registered.definition.id === 'ask_user'
         ? { userPrompt: userQuestionFromArguments(args) as unknown as Readonly<Record<string, unknown>> }
@@ -209,7 +216,10 @@ export class DirectCallRuntime {
         ...(detail.agent_id === null ? {} : { agentId: detail.agent_id })
       })
       const workspacePaths = detail.agent_id === null
-        ? this.store.workspacePathsForProject(this.projectId)
+        ? this.store.resolveWorkspaceForProject(
+            this.projectId,
+            requireDirectCallWorkspace(detail.summary.workspace_id)
+          ).paths
         : this.store.workspacePathsForAgent(detail.agent_id)
       const execution = Promise.resolve().then(() => registered.adapter.execute({
         callId: lease.callId,
@@ -340,6 +350,13 @@ export class DirectCallRuntime {
       }
     }
   }
+}
+
+function requireDirectCallWorkspace(workspaceId: string | null): string {
+  if (workspaceId === null) {
+    throw lensError('STORE_CONSTRAINT_FAILED', 'The Direct Call has no Workspace.', 503)
+  }
+  return workspaceId
 }
 
 async function waitForAdapter(

@@ -35,7 +35,7 @@ import type { HttpTraceRecorder, HttpTraceStart } from '../modules/observability
 import type { MetricsRegistry } from '../modules/observability/metrics.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../modules/observability/structured-log.js'
 import { resolveConfiguredModelHarnessProfile } from '../modules/model/model-profile.js'
-import type { ProjectRegistry, ProjectRegistryRecord } from '../modules/project/registry.js'
+import type { ProjectRegistry } from '../modules/project/registry.js'
 import type { ProjectRuntimeManager } from '../modules/project/runtime-manager.js'
 import { currentProjectComponents, projectComponentsContext } from '../modules/project/context.js'
 import type { BuiltComponents } from '../modules/project/types.js'
@@ -132,7 +132,10 @@ const ProjectCreateBody = Type.Object({
   workspace_paths: WorkspacePaths,
   create_if_missing: Type.Optional(Type.Boolean())
 }, { additionalProperties: false })
-const ProjectRenameBody = Type.Object({ name: ShortText }, { additionalProperties: false })
+const ProjectRenameBody = Type.Object({
+  name: ShortText,
+  expected_revision: Revision
+}, { additionalProperties: false })
 const WorkspaceCreateBody = Type.Object({
   name: ShortText,
   paths: WorkspacePaths,
@@ -150,6 +153,7 @@ const WorkspaceRevisionQuery = Type.Object({
 }, { additionalProperties: false })
 const ArchiveQuery = Type.Union([Type.Literal('active'), Type.Literal('archived'), Type.Literal('all')])
 const ProjectListQuery = Type.Object({
+  ...PageQueryProperties,
   archive: Type.Optional(ArchiveQuery)
 }, { additionalProperties: false })
 const ProjectPageQuery = Type.Object({
@@ -204,7 +208,8 @@ const ExpectedRevisionQuery = Type.Object({
 }, { additionalProperties: false })
 const DirectCallBody = Type.Object({
   capability_id: Id,
-  arguments: Type.Record(Type.String({ minLength: 1 }), Type.Unknown())
+  arguments: Type.Record(Type.String({ minLength: 1 }), Type.Unknown()),
+  workspace_id: Type.Optional(Id)
 }, { additionalProperties: false })
 const UserAnswerBody = Type.Object({
   expected_revision: Revision,
@@ -387,6 +392,7 @@ export interface ServerConstructorDependencies {
   readonly logs?: StructuredLogRecorder
   readonly metrics: MetricsRegistry
   readonly traces: HttpTraceRecorder
+  readonly executor: ExecutorClient
   readonly tls?: ServerOptions
 }
 
@@ -401,12 +407,6 @@ export interface ServerDependencies extends ServerConstructorDependencies {
   readonly directCalls: DirectCallRuntime
   readonly agentRuntime: AgentRuntime
   readonly artifactsDir: string
-  // The Executor gRPC connection is shared across all projects (see
-  // project/runtime-manager.ts), so reading it off whichever project
-  // happens to be resolved for this request is safe even for
-  // project-management routes (e.g. project creation) that aren't
-  // conceptually "about" any one project.
-  readonly executor: ExecutorClient
 }
 
 export interface ReadinessBlocker {
@@ -430,8 +430,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     get registry() { return currentProjectComponents().registry },
     get directCalls() { return currentProjectComponents().directCalls },
     get agentRuntime() { return currentProjectComponents().agentRuntime },
-    get artifactsDir() { return currentProjectComponents().artifactsDir },
-    get executor() { return currentProjectComponents().executor }
+    get artifactsDir() { return currentProjectComponents().artifactsDir }
   }
   const app = Fastify({
     logger: false,
@@ -460,8 +459,8 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     // call frame instead of merely following it.
     void (async () => {
       request.correlationId = request.id
+      const pathname = request.url.split('?')[0] ?? ''
       if (dependencies.readiness.mode === 'health_only') {
-        const pathname = request.url.split('?')[0] ?? ''
         if (pathname !== '/health/live' && pathname !== '/health/ready') {
           const blocker = dependencies.readiness.blocker
           done(lensError(
@@ -474,7 +473,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
         }
       }
       let components: BuiltComponents | undefined
-      if (dependencies.readiness.mode === 'full') {
+      if (dependencies.readiness.mode === 'full' && !isPathScopedProjectRoute(pathname)) {
         // The header is preferred (every fetch-based request can set it);
         // the query param exists only because native browser EventSource
         // (used for /api/v1/events) cannot send custom headers at all.
@@ -632,12 +631,30 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
   }, '/api/v1/capabilities', { kind: request.query.kind ?? null, query: request.query.query ?? null }, request.query,
   dependencies, (item) => [item.kind, item.capability_id, item.definition_version]), request.id))
 
-  app.get('/api/v1/projects', { schema: { querystring: ProjectListQuery } }, async (request) => success({
-    items: dependencies.projectRegistry.list(request.query.archive === 'all' || request.query.archive === 'archived')
-      .filter((record) => request.query.archive === 'archived' ? record.archived_at !== null : true)
-      .map(projectRegistryRecordToApi),
-    next_cursor: null
-  }, request.id))
+  app.get('/api/v1/projects', { schema: { querystring: ProjectListQuery } }, async (request) => {
+    const allProjects: Readonly<Record<string, unknown>>[] = []
+    for (const record of dependencies.projectRegistry.list(true)) {
+      const scoped = await dependencies.projectRuntimeManager.get(record.project_id)
+      const detail = scoped.store.projectDetail(record.project_id) as Readonly<Record<string, unknown>>
+      const project = detail.project as Readonly<Record<string, unknown>>
+      allProjects.push(project)
+      await synchronizeProjectRegistryCache(dependencies, project)
+    }
+    allProjects.sort((left, right) => String(left.created_at).localeCompare(String(right.created_at))
+      || String(left.project_id).localeCompare(String(right.project_id)))
+    const archive = request.query.archive ?? 'active'
+    const items = allProjects.filter((project) => archive === 'all'
+      || (archive === 'active' ? project.archived_at === null : project.archived_at !== null))
+    const collectionRevision = allProjects.reduce(
+      (revision, project) => revision + BigInt(Number(project.revision)),
+      BigInt(allProjects.length)
+    ).toString()
+    return success(paginatePage(
+      { items, next_cursor: null, collection_revision: collectionRevision },
+      '/api/v1/projects', { archive }, request.query, dependencies,
+      (item) => [String(item.created_at), String(item.project_id)]
+    ), request.id)
+  })
   // Browses the Executor's allowed-parent directory (independent of any
   // already-registered Project) so the frontend's "Create Project"
   // folder picker can navigate before a Project exists — see
@@ -659,7 +676,9 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     const record = await dependencies.projectRegistry.create(
       request.body.name, validated.resolvedPaths, dependencies.projectStorageRoot
     )
-    return reply.status(201).send(success(projectRegistryRecordToApi(record), request.id))
+    const scoped = await dependencies.projectRuntimeManager.get(record.project_id)
+    const detail = scoped.store.projectDetail(record.project_id) as Readonly<Record<string, unknown>>
+    return reply.status(201).send(success(detail.project, request.id))
   })
   app.get('/api/v1/projects/:project_id/workspaces', { schema: {
     params: IdParams('project_id'), querystring: PageQuery
@@ -727,34 +746,47 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
   })
   app.get('/api/v1/projects/:project_id', { schema: {
     params: IdParams('project_id'), querystring: Empty
-  } }, async (request) => success(
-    projectRegistryRecordToApi(dependencies.projectRegistry.get(request.params.project_id)), request.id
-  ))
+  } }, async (request) => {
+    const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
+    const detail = scoped.store.projectDetail(request.params.project_id) as Readonly<Record<string, unknown>>
+    await synchronizeProjectRegistryCache(dependencies, detail.project as Readonly<Record<string, unknown>>)
+    return success(detail, request.id)
+  })
   app.patch('/api/v1/projects/:project_id', { schema: {
     params: IdParams('project_id'), body: ProjectRenameBody
-  } }, async (request) => success(
-    projectRegistryRecordToApi(await dependencies.projectRegistry.rename(request.params.project_id, request.body.name)),
-    request.id
-  ))
+  } }, async (request) => {
+    const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
+    const project = await scoped.store.updateProject(
+      request.params.project_id, request.body.expected_revision, request.body.name
+    )
+    await synchronizeProjectRegistryCache(dependencies, project)
+    return success(project, request.id)
+  })
   app.post('/api/v1/projects/:project_id/archive', { schema: {
-    params: IdParams('project_id'), body: Empty
-  } }, async (request) => success(
-    projectRegistryRecordToApi(await dependencies.projectRegistry.setArchived(request.params.project_id, true)),
-    request.id
-  ))
+    params: IdParams('project_id'), body: ExpectedRevisionBody
+  } }, async (request) => {
+    const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
+    const project = await scoped.store.archiveProject(request.params.project_id, request.body.expected_revision)
+    await synchronizeProjectRegistryCache(dependencies, project)
+    return success(project, request.id)
+  })
   app.post('/api/v1/projects/:project_id/restore', { schema: {
-    params: IdParams('project_id'), body: Empty
-  } }, async (request) => success(
-    projectRegistryRecordToApi(await dependencies.projectRegistry.setArchived(request.params.project_id, false)),
-    request.id
-  ))
+    params: IdParams('project_id'), body: ExpectedRevisionBody
+  } }, async (request) => {
+    const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
+    const project = await scoped.store.restoreProject(request.params.project_id, request.body.expected_revision)
+    await synchronizeProjectRegistryCache(dependencies, project)
+    return success(project, request.id)
+  })
   app.get('/api/v1/projects/:project_id/tasks', { schema: {
     params: IdParams('project_id'), querystring: ProjectPageQuery
   } }, async (request) => {
     const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
     return success(
       paginateStorePage(
-        (window) => scoped.store.taskPage(request.query.archive ?? 'active', window),
+        (window) => scoped.store.projectTasksPage(
+          request.params.project_id, request.query.archive ?? 'active', window
+        ),
         `/api/v1/projects/${request.params.project_id}/tasks`,
         { archive: request.query.archive ?? 'active', project_id: request.params.project_id },
         request.query, dependencies,
@@ -766,7 +798,9 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     params: IdParams('project_id'), body: TaskBody
   } }, async (request, reply) => {
     const scoped = await dependencies.projectRuntimeManager.get(request.params.project_id)
-    return reply.status(201).send(success(await scoped.store.createTask(request.body.title), request.id))
+    return reply.status(201).send(success(
+      await scoped.store.createTask(request.body.title, request.params.project_id), request.id
+    ))
   })
 
 
@@ -781,7 +815,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     ), request.id
   ))
   app.post('/api/v1/tasks', { schema: { body: TaskBody } }, async (request, reply) => {
-    const task = await dependencies.store.createTask(request.body.title)
+    const task = await dependencies.store.createTask(request.body.title, currentProjectComponents().projectId)
     return reply.status(201).send(success(task, request.id))
   })
   app.get('/api/v1/tasks/:task_id/sessions', { schema: {
@@ -1391,7 +1425,8 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       clientId: ingress.clientId,
       idempotencyKey: key,
       capabilityId: request.body.capability_id,
-      arguments: request.body.arguments
+      arguments: request.body.arguments,
+      ...(request.body.workspace_id === undefined ? {} : { workspaceId: request.body.workspace_id })
     })
     return reply.status(202).send(success(call, request.id))
   })
@@ -2386,14 +2421,47 @@ function oneHeaderValue(value: string | string[] | undefined): string | undefine
   return value
 }
 
-function projectRegistryRecordToApi(record: ProjectRegistryRecord): Readonly<Record<string, unknown>> {
-  return {
-    project_id: record.project_id,
-    name: record.name,
-    archived_at: record.archived_at,
-    created_at: record.created_at,
-    updated_at: record.updated_at
+function isPathScopedProjectRoute(pathname: string): boolean {
+  return pathname === '/api/v1/projects' || pathname.startsWith('/api/v1/projects/')
+}
+
+async function synchronizeProjectRegistryCache(
+  dependencies: ServerDependencies,
+  project: Readonly<Record<string, unknown>>
+): Promise<void> {
+  try {
+    await dependencies.projectRegistry.synchronizeMetadata({
+      projectId: projectMetadataString(project, 'project_id'),
+      name: projectMetadataString(project, 'name'),
+      archivedAt: projectMetadataNullableString(project, 'archived_at'),
+      updatedAt: projectMetadataString(project, 'updated_at')
+    })
+  } catch (error) {
+    tryWriteLog(dependencies.logs, {
+      level: 'warn',
+      class: 'diagnostic',
+      event: 'project.registry_metadata_sync.failed',
+      component: 'http',
+      ...(isLensError(error) ? { errorCode: error.code } : {})
+    })
   }
+}
+
+function projectMetadataString(project: Readonly<Record<string, unknown>>, key: string): string {
+  const value = project[key]
+  if (typeof value !== 'string') {
+    throw lensError('STORE_CONSTRAINT_FAILED', `Project metadata field ${key} is invalid.`, 503)
+  }
+  return value
+}
+
+function projectMetadataNullableString(project: Readonly<Record<string, unknown>>, key: string): string | null {
+  const value = project[key]
+  if (value === null) return null
+  if (typeof value !== 'string') {
+    throw lensError('STORE_CONSTRAINT_FAILED', `Project metadata field ${key} is invalid.`, 503)
+  }
+  return value
 }
 
 

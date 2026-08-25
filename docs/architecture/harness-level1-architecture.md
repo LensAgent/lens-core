@@ -87,6 +87,8 @@ v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 
 
 Root Agent 默认使用 Project 默认 Workspace。Subagent 和 Fork 继承来源 Agent 的 Workspace；空闲 Agent 可以切换到同一 Project 的其他 Workspace。文件、命令、Git、LSP 和 Skill discovery 都通过 Workspace 路径执行。`projects.root` 只保留为迁移兼容列，固定为 `.`，不代表文件系统工作目录；Workspace 也不是 OS Sandbox。
 
+每个客户端请求和 SSE 订阅显式绑定一个 Active Project Context。Facet 切换 Project 时取消旧请求、清理该 Project 的查询缓存，并重新执行事件订阅和 Snapshot 握手。Project Registry 只定位每个 Project 的 SQLite 与 Artifact 存储；SQLite 中的 Project 行保存名称、归档状态和 revision。
+
 ```mermaid
 flowchart TD
     PROJECT["Project"] --> TASK["Task"]
@@ -106,7 +108,7 @@ Executive Runtime 从用户 Message、显式配置、已提交 Result、Artifact
 
 `subagent_list` 是查询结果。数据库不重复保存该列表。
 
-每个 Agent 独立管理 Run。Parent 的完成、失败或取消不会自动结束 Child。Direct Call 是全局入口，不属于 Project、Task、聚合 Session 或 Agent，但其文件系统执行使用当前 Project 的默认 Workspace。
+每个 Agent 独立管理 Run。Parent 的完成、失败或取消不会自动结束 Child。Direct Call 是当前 ProjectRuntime 内的全局入口，不属于 Task、聚合 Session 或 Agent。请求可以选择该 Project 内的 Workspace；未选择时使用默认 Workspace。解析后的 `workspace_id` 与 Call 一起持久化，并同时用于并发分析和执行。
 
 ## 4. Subagent Tool
 

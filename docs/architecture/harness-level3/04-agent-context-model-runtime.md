@@ -29,7 +29,7 @@ export interface AgentRecord {
 
 `isSubagent` 来自数据库生成列。`subagentList` 来自 `task_id + parent_agent_id` 查询。
 
-`workspaceId` 必须指向同一 Project 的 Workspace。Root Agent 没有显式选择时使用 Project 默认 Workspace；Subagent、普通 Fork 和 Compact Fork 继承来源 Agent Workspace，不能在创建请求中覆盖。空闲 Agent 可以通过 metadata mutation 切换到同一 Project 的其他 Workspace；提交 `null` 表示恢复 Project 默认 Workspace。Agent 有非终态 Run 时，Workspace 切换与其他 Agent metadata 更新一起返回 `AGENT_BUSY`。Workspace 不是新的 Agent 状态机，也不改变 Context、Run 或 Call 的归属。
+`workspaceId` 必须指向同一 Project 的 Workspace。Root Agent 没有显式选择时使用 Project 默认 Workspace；Subagent、普通 Fork 和 Compact Fork 继承来源 Agent Workspace，不能在创建请求中覆盖。空闲 Agent 可以通过 metadata mutation 切换到同一 Project 的其他 Workspace；提交 `null` 时 Store 解析并保存当前默认 Workspace ID，不建立动态绑定。Agent 有非终态 Run 时，Workspace 切换与其他 Agent metadata 更新一起返回 `AGENT_BUSY`。Workspace 不是新的 Agent 状态机，也不改变 Context、Run 或 Call 的归属。
 
 创建 Parent 关系时，Store 必须验证：
 

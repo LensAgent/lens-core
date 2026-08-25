@@ -98,11 +98,15 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 
 ## Task 与 Agent
 
-**Project**：用户可见的资源容器。它包含 Task，并拥有一个或多个 Workspace。每个 Project 恰有一个不可删除的默认 Workspace；Project Registry 只保存初始 Workspace 路径、数据库和 Artifact 存储位置，初始路径导入 SQLite 后以 Workspace 记录为准。`projects.root` 仅是迁移兼容列，固定为 `.`，不是 HTTP API 的文件系统工作目录。
+**Project**：用户可见的资源容器。它包含 Task，并拥有一个或多个 Workspace。每个 Project 恰有一个不可删除的默认 Workspace。每个 Project 的 SQLite `projects` 行是名称、归档状态和 revision 的唯一事实来源；Project Registry 只保存数据库和 Artifact 定位信息、初始 Workspace 路径及可重建的 metadata cache。初始路径导入 SQLite 后以 Workspace 记录为准。`projects.root` 仅是迁移兼容列，固定为 `.`，不是 HTTP API 的文件系统工作目录。
 
 **Workspace**：Project 拥有的工作环境资源。它保存一个或多个按 ordinal 排序的、由 Executor 校验过的实际操作系统目录绝对路径。第一个路径是相对路径操作的 primary path。Agent 通过 `workspace_id` 绑定 Project 内 Workspace；Root Agent 默认绑定 Project 默认 Workspace，Subagent 和 Fork 继承来源 Agent 的 Workspace。Workspace 不是 OS Sandbox，也不改变 Project、Task 或 Session 的持久化归属。
 
-**Project 默认 Workspace**：Project 创建时由 `workspace_paths` 初始化的 Workspace。新 Root Agent、Direct Call、Project-scoped Capability discovery 和没有 Agent 归属的执行使用它。Agent 可以在空闲时通过 Agent metadata Route 绑定 Project 内的其他 Workspace；`workspace_id=null` 表示恢复绑定 Project 默认 Workspace。
+**Project 默认 Workspace**：Project 创建时由 `workspace_paths` 初始化的 Workspace。创建另一个 `is_default=true` Workspace 可以切换默认值，但不会自动改绑既有 Agent。新 Root Agent、未显式提交 `workspace_id` 的 Direct Call、Project-scoped Capability discovery 和没有 Agent 归属的执行使用当前默认 Workspace。Agent 可以在空闲时通过 Agent metadata Route 绑定 Project 内的其他 Workspace；提交 `workspace_id=null` 时，Store 解析并保存当前默认 Workspace ID，而不是建立随默认值变化的动态绑定。
+
+**Active Project Context**：每个受 Project 影响的 HTTP 请求使用唯一 `X-Lens-Project-Id`，SSE 使用相同 Header 或 `project_id` query。Server 根据该值选择 ProjectRuntime；Facet 切换 Project 时必须取消旧请求、清理 Project-scoped cache，并重新执行 SSE -> Snapshot 握手。路径中已有 `project_id` 的 Project 管理 Route 仍验证并直接打开该 Project。
+
+**Direct Call Workspace**：Direct Call 不属于 Task、aggregate Session 或 Agent，但属于当前请求选择的 ProjectRuntime。请求可以提交该 Project 内的 `workspace_id`；缺失时解析为默认 Workspace。Store 把有效 Workspace ID 保存到 `calls.workspace_id`，并用同一 Workspace 的路径完成并发分析和实际执行。
 
 **Task**：Project 中的工作容器。一个 Task 可以有多个用户可见的聚合 Session 和多个 Root Agent。
 
@@ -119,6 +123,8 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存�
 **`subagent_list`**：Snapshot 中按 `task_id + parent_agent_id` 查询生成的直接 Child 列表。
 
 **AgentSession**：每个 Agent 唯一的内部运行 Session。它保存 PendingMessage 顺序、Full Context 顺序和 Full Context revision。当前非终态 Run 通过 AgentSession 上的唯一性查询取得。它不是用户可见的聚合 `Session`。
+
+**Session wire ID**：兼容字段 `AgentSummary.session_id` 表示 aggregate Session，兼容字段 `AgentSessionRuntimeSummary.session_id` 和 `RunSummary.session_id` 表示 AgentSession。新响应同时返回 `aggregate_session_id` 或 `agent_session_id`；新客户端必须优先使用显式字段。
 
 **`pending_revision`**：AgentSession 的 PendingMessage 集合 revision。入队、编辑、撤回、重排和 `BeginStep` 消费都会递增。分页 cursor 和重排 CAS 使用该值，不使用 Full Context `context_revision`。
 
@@ -347,10 +353,14 @@ Migration 007 把旧 Run/Step/ModelAttempt `status` 和 Call `state` 投影为 c
 
 ```text
 Project 1 -- N Task
+Project 1 -- 1..N Workspace
+Workspace 1 -- N WorkspacePath
 Task 1 -- N Session
 Session 1 -- 1 Root Agent
 Session 1 -- N Agent
 Agent 0..1 parent -- N direct child Agent
+Workspace 1 -- N Agent
+Workspace 1 -- N user Direct Call
 Agent 1 -- 1 AgentSession
 AgentSession 1 -- N Run
 Run 1 -- N Step
