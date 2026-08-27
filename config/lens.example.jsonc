@@ -2,7 +2,7 @@
   "listen": { "host": "127.0.0.1", "port": 4317 },
   "tls": { "enabled": false, "certFile": null, "keyFile": null },
   "database": { "path": "data/lens.db" },
-  "executor": { "address": "executor:50051" },
+  "executor": { "address": "127.0.0.1:50051" },
   "artifacts": { "directory": "artifacts" },
   "persistence": {
     "eventLog": {
