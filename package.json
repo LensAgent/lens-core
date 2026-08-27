@@ -10,6 +10,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "dev": "tsx apps/lens/src/entry/node.ts",
+    "dev:executor": "tsx apps/executor/src/server.ts",
     "start": "node dist/apps/lens/src/entry/node.js",
     "storage:rebuild": "tsx apps/lens/src/storage-rebuild.ts",
     "typecheck": "tsc --noEmit",
