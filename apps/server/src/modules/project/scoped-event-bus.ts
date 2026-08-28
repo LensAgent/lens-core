@@ -13,7 +13,7 @@ export class ProjectScopedEventBus {
   constructor(private readonly bus: EventBus, private readonly projectId: string) {}
 
   updateCommittedRevision(revision: bigint): void {
-    this.bus.updateCommittedRevision(revision)
+    this.bus.updateCommittedRevision(revision, this.projectId)
   }
 
   publish(publication: RuntimeEventPublication): void {

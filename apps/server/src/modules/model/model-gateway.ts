@@ -197,6 +197,18 @@ class AiSdkModelGateway implements ModelGatewayPort {
       : Promise.resolve(response.output)
         .then((value) => isRecord(value) ? value : null)
         .catch((error: unknown) => { throw providerFailure(error) })
+    // Every caller drains `stream` first and only reaches `usage`/`output`
+    // afterward — when the Provider fails before producing any stream event
+    // (e.g. a missing API key), the caller's for-await throws immediately on
+    // the resulting `stream_error` event and never touches these two
+    // promises at all. Without a handler attached, that rejection becomes an
+    // unhandled promise rejection, which crashes the whole process (Node's
+    // default since v15) instead of just failing this one Call. This no-op
+    // catch on a *derived* promise doesn't consume or alter the original
+    // rejection — callers that do `await usage`/`await output` still see the
+    // same failure; it only prevents the crash when nobody does.
+    usage.catch(() => {})
+    output.catch(() => {})
     return {
       stream: normalizeStream(
         response.stream,
@@ -234,19 +246,22 @@ function resolveLanguageModel(
     throw lensError('CONFIG_INVALID', 'The model Provider is not configured.', 422)
   }
   const apiKey = resolveApiKey(providerConfig.options.apiKey)
+  const headers = resolveHeaders(providerConfig.options.headers)
   let provider: (modelId: string) => LanguageModel
   let programmaticTool: Tool | undefined
   if (providerConfig.adapter === '@ai-sdk/openai') {
     const openaiProvider = createOpenAI({
       ...(apiKey === undefined ? {} : { apiKey }),
-      ...(typeof providerConfig.options.baseURL === 'string' ? { baseURL: providerConfig.options.baseURL } : {})
+      ...(typeof providerConfig.options.baseURL === 'string' ? { baseURL: providerConfig.options.baseURL } : {}),
+      ...(headers === undefined ? {} : { headers })
     })
     provider = openaiProvider
     programmaticTool = openaiProvider.tools.programmaticToolCalling()
   } else if (providerConfig.adapter === '@ai-sdk/anthropic') {
     provider = createAnthropic({
       ...(apiKey === undefined ? {} : { apiKey }),
-      ...(typeof providerConfig.options.baseURL === 'string' ? { baseURL: providerConfig.options.baseURL } : {})
+      ...(typeof providerConfig.options.baseURL === 'string' ? { baseURL: providerConfig.options.baseURL } : {}),
+      ...(headers === undefined ? {} : { headers })
     })
   } else if (providerConfig.adapter === '@ai-sdk/openai-compatible') {
     const baseURL = providerConfig.options.baseURL
@@ -257,7 +272,8 @@ function resolveLanguageModel(
       name: descriptor.providerId,
       baseURL,
       ...(apiKey === undefined ? {} : { apiKey }),
-      includeUsage: descriptor.usageReliable
+      includeUsage: descriptor.usageReliable,
+      ...(headers === undefined ? {} : { headers })
     })
   } else {
     throw lensError('ADAPTER_INCOMPATIBLE', 'The configured Provider Adapter is unsupported.', 503)
@@ -534,6 +550,21 @@ function resolveApiKey(reference: unknown): string | undefined {
     throw lensError('MODEL_STREAM_FAILED', 'A required Provider credential is unavailable.', 502)
   }
   return apiKey
+}
+
+/**
+ * Custom Provider Adapter headers, OpenCode-style: each entry may be a direct string or a
+ * `{ env, optional }` secret reference, resolved the same way as `apiKey`. Used for gateways
+ * (e.g. Portkey) that require an additional header beyond the underlying model's own auth header.
+ */
+function resolveHeaders(value: unknown): Record<string, string> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const result: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(value as Readonly<Record<string, unknown>>)) {
+    const resolved = resolveApiKey(entry)
+    if (resolved !== undefined) result[key] = resolved
+  }
+  return Object.keys(result).length === 0 ? undefined : result
 }
 
 function validProviderCallId(value: unknown): string | null {

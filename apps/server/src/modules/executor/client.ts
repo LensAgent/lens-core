@@ -66,6 +66,15 @@ export interface ExecutorValidateWorkspacePathsResult {
   readonly resolvedPaths: readonly string[]
   readonly created: boolean
 }
+export interface ExecutorOpenInFileManagerResult {
+  readonly openedPath: string
+  readonly platform: string
+}
+export interface ExecutorChooseWorkspaceFolderResult {
+  readonly cancelled: boolean
+  readonly chosenPath: string
+  readonly platform: string
+}
 
 interface RawExecutorClient extends grpc.Client {
   health(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
@@ -80,6 +89,8 @@ interface RawExecutorClient extends grpc.Client {
   internetSearch(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
   listAllowedParent(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
   validateWorkspacePaths(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
+  openInFileManager(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
+  chooseWorkspaceFolder(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
 }
 
 export class ExecutorClient {
@@ -202,6 +213,20 @@ export class ExecutorClient {
 
   validateWorkspacePaths(paths: readonly string[], createIfMissing: boolean): Promise<ExecutorValidateWorkspacePathsResult> {
     return this.#call('validateWorkspacePaths', { workspacePaths: paths, createIfMissing })
+  }
+
+  // Empty `workspacePaths` resolves `path` under the Executor's allowed
+  // parent directory (pre-Project browsing, same rule as listAllowedParent);
+  // non-empty resolves it like browseProject.
+  openInFileManager(workspacePaths: readonly string[], path: string): Promise<ExecutorOpenInFileManagerResult> {
+    return this.#call('openInFileManager', { workspacePaths, path })
+  }
+
+  // Blocks until the user picks a folder or cancels/times out (~10 minutes,
+  // enforced Executor-side) — no gRPC deadline is set here deliberately, so
+  // this call can legitimately take that long without being aborted early.
+  chooseWorkspaceFolder(): Promise<ExecutorChooseWorkspaceFolderResult> {
+    return this.#call('chooseWorkspaceFolder', {})
   }
 
   close(): void {

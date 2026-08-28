@@ -883,6 +883,21 @@ export interface ProjectBrowseResponse {
   }[]
 }
 
+export interface OpenProjectBrowseFolderRequest {
+  readonly path?: string
+}
+
+export interface OpenInFileManagerResponse {
+  readonly opened_path: string
+  readonly platform: string
+}
+
+export interface ChooseWorkspaceFolderResponse {
+  readonly cancelled: boolean
+  readonly chosen_path: string
+  readonly platform: string
+}
+
 export interface CreateWorkspaceRequest {
   readonly name: string
   readonly paths: readonly string[]
@@ -963,6 +978,8 @@ export interface MessageDocument extends Revisioned {
 |---|---|---|---|
 | GET | `/api/v1/projects` | `ProjectPageQuery` | `Page<ProjectSummary>` |
 | GET | `/api/v1/projects/browse` | `path?: string` query，相对 Executor allowed parent | `ProjectBrowseResponse`。只列出直接子目录，可在 Project 创建前调用 |
+| POST | `/api/v1/projects/browse/open` | `OpenProjectBrowseFolderRequest` | `OpenInFileManagerResponse`。在 Executor 所在机器上打开该目录的原生文件管理器（Finder/Explorer/xdg-open）；只在 Executor 有桌面会话时有意义，无桌面会话时返回真实错误而非虚假成功 |
+| POST | `/api/v1/projects/choose-folder` | 无 | `ChooseWorkspaceFolderResponse`。显示 Executor 所在机器的原生"选择文件夹"对话框并阻塞等待，直到用户选择或取消（约 10 分钟安全超时，按取消处理）；选中路径必须解析到 EXECUTOR_ALLOWED_PARENT_DIR 之内，否则返回错误 |
 | POST | `/api/v1/projects` | `CreateProjectRequest` | `ProjectSummary`，状态 `201`。创建 Project 的默认 Workspace 并导入一个或多个实际目录 |
 | GET | `/api/v1/projects/:project_id` | 无 | `ProjectDetail` |
 | PATCH | `/api/v1/projects/:project_id` | `UpdateProjectRequest` | `ProjectSummary` |

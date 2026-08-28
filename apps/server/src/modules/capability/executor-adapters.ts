@@ -186,6 +186,29 @@ export const internetSearchDefinition: CapabilityDefinition = {
   outputLimitBytes: 262144
 }
 
+// Human-only convenience: reveals a project folder in the Executor host's own
+// native file manager (Finder/Explorer/xdg-open). Not useful to an LLM Tool
+// call in an automated workflow, so it defaults to no Agent Assignment; it is
+// only invoked via a `CALL-02` Direct Call from the WebUI, which bypasses
+// Agent Assignment/Policy entirely (see CONTEXT.md "Direct Call").
+export const openInFileManagerDefinition: CapabilityDefinition = {
+  id: 'open_in_file_manager',
+  version: '1.0.0',
+  name: 'Open In File Manager',
+  kind: 'tool',
+  shortDescription: "Open a folder in the server machine's native file manager (Finder/Explorer).",
+  searchHints: ['finder', 'explorer', 'file manager', 'reveal folder'],
+  loadMode: 'deferred',
+  modelSurfaces: ['callable_schema'],
+  inputSchema: Type.Object({ path: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }),
+  adapterId: 'core.open-in-file-manager',
+  staticEffectScope: 'external',
+  concurrencyAnalyzerId: 'core.process',
+  defaultAssignment: 'none',
+  timeoutMs: 10000,
+  outputLimitBytes: 4096
+}
+
 export class ExecutorFileReadAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
   async execute(input: AdapterInput): Promise<AdapterOutput> {
@@ -318,5 +341,14 @@ export class InternetSearchAdapter implements CapabilityAdapter {
       text: result.results.map((item) => `${item.title}\n${item.url}\n${item.snippet}`).join('\n\n'),
       structured: { results: result.results, provider: result.provider }
     }
+  }
+}
+
+export class ExecutorOpenInFileManagerAdapter implements CapabilityAdapter {
+  constructor(private readonly executor: ExecutorClient) {}
+  async execute(input: AdapterInput): Promise<AdapterOutput> {
+    const path = typeof input.arguments.path === 'string' ? input.arguments.path : ''
+    const result = await this.executor.openInFileManager(input.workspacePaths, path)
+    return { structured: { opened_path: result.openedPath, platform: result.platform } }
   }
 }

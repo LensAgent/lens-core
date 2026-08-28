@@ -123,3 +123,86 @@ export async function runGit(input: {
   const cwd = await withinWorkspace(input.workspacePaths, input.cwd === '' ? '.' : input.cwd, false)
   return runProcess('git', input.args, cwd, {}, input.timeoutMs, 1048576, input.signal)
 }
+
+// Launches the Executor host OS's own native file manager pointed at an
+// already-validated absolute directory. Deliberately narrow (no arbitrary
+// command/args, unlike runCommand) — a human "reveal this folder" convenience,
+// not a general subprocess capability. Resolves as soon as the OS reports the
+// launcher process actually spawned, not when it exits: `explorer.exe` on
+// Windows is known to sometimes exit non-zero even after successfully opening
+// a window (especially when handing off to an already-running Explorer), so
+// waiting on 'close'/'exit' here would misreport real successes as failures.
+export async function openInFileManager(target: string): Promise<{ readonly platform: string }> {
+  const { command, args } = nativeFileManagerLaunch(target)
+  await new Promise<void>((resolvePromise, reject) => {
+    const child = spawn(command, args, { stdio: 'ignore', detached: true })
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.unref()
+      resolvePromise()
+    })
+  })
+  return { platform: process.platform }
+}
+
+function nativeFileManagerLaunch(target: string): { readonly command: string; readonly args: readonly string[] } {
+  if (process.platform === 'darwin') return { command: 'open', args: [target] }
+  if (process.platform === 'win32') return { command: 'explorer', args: [target] }
+  return { command: 'xdg-open', args: [target] }
+}
+
+// Shows the host OS's own native "choose a folder" dialog and blocks until
+// the user picks or cancels. Unlike openInFileManager (fire-and-forget), this
+// genuinely needs the launcher's exit/stdout, so it goes through runProcess
+// with a long (default ~10 minute) timeout as a safety net — the caller
+// treats a timeout the same as an explicit cancel (see server.ts), not an
+// error, since it just means nobody was there to answer the dialog.
+export async function chooseWorkspaceFolder(
+  defaultLocation: string,
+  timeoutMs = 600000
+): Promise<{ readonly cancelled: boolean; readonly path: string | null }> {
+  const { command, args } = nativeFolderPickerCommand(defaultLocation)
+  const controller = new AbortController()
+  const result = await runProcess(command, args, defaultLocation, {}, timeoutMs, 65536, controller.signal)
+  if (result.signal !== null || result.exitCode !== 0) {
+    // Covers Cancel (zenity exits 1; our own timeout-kill) uniformly as
+    // "nothing was chosen" rather than surfacing a scary error for what is,
+    // from the user's point of view, just closing a dialog.
+    return { cancelled: true, path: null }
+  }
+  const stdout = result.stdout.trim()
+  if (stdout.length === 0 || stdout === 'CANCELLED') return { cancelled: true, path: null }
+  return { cancelled: false, path: stdout.replace(/[/\\]+$/u, '') }
+}
+
+function nativeFolderPickerCommand(defaultLocation: string): { readonly command: string; readonly args: readonly string[] } {
+  if (process.platform === 'darwin') {
+    const escaped = defaultLocation.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
+    const script = [
+      'try',
+      `  set chosenFolder to choose folder with prompt "Select Workspace Directory" default location (POSIX file "${escaped}")`,
+      '  return POSIX path of chosenFolder',
+      'on error errText number errNum',
+      '  if errNum is -128 then',
+      '    return "CANCELLED"',
+      '  else',
+      '    error errText number errNum',
+      '  end if',
+      'end try'
+    ].join('\n')
+    return { command: 'osascript', args: ['-e', script] }
+  }
+  if (process.platform === 'win32') {
+    const escaped = defaultLocation.replaceAll("'", "''")
+    const script = [
+      "Add-Type -AssemblyName System.Windows.Forms;",
+      "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog;",
+      "$dialog.Description = 'Select Workspace Directory';",
+      `$dialog.SelectedPath = '${escaped}';`,
+      'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.SelectedPath } else { Write-Output "CANCELLED" }'
+    ].join(' ')
+    return { command: 'powershell', args: ['-NoProfile', '-NonInteractive', '-Command', script] }
+  }
+  const normalized = defaultLocation.endsWith('/') ? defaultLocation : `${defaultLocation}/`
+  return { command: 'zenity', args: ['--file-selection', '--directory', '--title=Select Workspace Directory', `--filename=${normalized}`] }
+}
