@@ -24,10 +24,10 @@ pnpm run dev
 Executor（`apps/executor`）是独立的 gRPC 进程，承担文件、终端、Git 和搜索 Capability 的唯一校验边界，`pnpm run dev` 不会自动启动它。本地开发需要单独启动，否则依赖 Executor 的 Route（例如 Project 文件夹浏览）会返回 `EXECUTOR_UNAVAILABLE`：
 
 ```bash
-EXECUTOR_ALLOWED_PARENT_DIR="$(pwd)" EXECUTOR_AUTO_VERIFY=true pnpm run dev:executor
+EXECUTOR_ALLOWED_PARENT_DIR="$HOME" EXECUTOR_AUTO_VERIFY=true pnpm run dev:executor
 ```
 
-`EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为 Executor 进程自身的 `cwd()`。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 Executor 自身 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。`config/lens.jsonc` 的 `executor.address` 必须与 Executor 实际监听地址一致（默认 `127.0.0.1:50051`，对应 `EXECUTOR_PORT`）。
+`EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为 Executor 进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯，并允许为任意目录创建 Project。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 Executor 自身 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。`config/lens.jsonc` 的 `executor.address` 必须与 Executor 实际监听地址一致（默认 `127.0.0.1:50051`，对应 `EXECUTOR_PORT`）。
 
 ## 设计要点
 

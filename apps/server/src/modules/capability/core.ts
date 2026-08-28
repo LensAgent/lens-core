@@ -30,11 +30,13 @@ import {
   executorTerminalCommandRunDefinition,
   gitRunDefinition,
   internetSearchDefinition,
+  openInFileManagerDefinition,
   ExecutorEditFileAdapter,
   ExecutorFileReadAdapter,
   ExecutorFileWriteAdapter,
   ExecutorGlobAdapter,
   ExecutorGrepAdapter,
+  ExecutorOpenInFileManagerAdapter,
   ExecutorTerminalCommandRunAdapter,
   GitRunAdapter,
   InternetSearchAdapter
@@ -173,6 +175,11 @@ export function registerCoreCapabilities(
     internetSearchDefinition,
     new InternetSearchAdapter(dependencies.executor),
     createCapabilityAdapterManifest(internetSearchDefinition)
+  )
+  registry.register(
+    openInFileManagerDefinition,
+    new ExecutorOpenInFileManagerAdapter(dependencies.executor),
+    createCapabilityAdapterManifest(openInFileManagerDefinition)
   )
   registry.register(updatePlanDefinition, new UpdatePlanAdapter(dependencies.store), createCapabilityAdapterManifest(updatePlanDefinition))
   registry.register(updateTodoDefinition, new UpdatePlanAdapter(dependencies.store), createCapabilityAdapterManifest(updateTodoDefinition))

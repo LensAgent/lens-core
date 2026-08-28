@@ -42,6 +42,27 @@ service Executor {
   // parent directory, independent of any already-registered Project root.
   rpc ListAllowedParent(ListAllowedParentRequest) returns (ListAllowedParentResponse);
   rpc ValidateWorkspacePaths(ValidateWorkspacePathsRequest) returns (ValidateWorkspacePathsResponse);
+
+  // Opens the target directory in the Executor's own OS native file manager
+  // (Finder on macOS, Explorer on Windows, xdg-open's default on Linux) — a
+  // human convenience action, not a filesystem operation. Only meaningful
+  // when the caller and the Executor share a desktop session (the common
+  // single-machine v1 deployment); on a headless/remote Executor this
+  // returns a real error rather than a fake success. Empty `workspace_paths`
+  // resolves `path` under EXECUTOR_ALLOWED_PARENT_DIR (pre-Project browsing,
+  // same rule as ListAllowedParent); non-empty resolves it like BrowseProject.
+  rpc OpenInFileManager(OpenInFileManagerRequest) returns (OpenInFileManagerResponse);
+
+  // Shows the Executor host's own native "choose a folder" dialog (macOS
+  // `choose folder`, Windows FolderBrowserDialog, Linux zenity) and blocks
+  // until the user picks a folder or cancels/times out. Only meaningful when
+  // the caller and the Executor share a desktop session. The chosen path is
+  // always validated to resolve under EXECUTOR_ALLOWED_PARENT_DIR before
+  // being returned — the native dialog itself has no notion of that
+  // boundary, so the Executor enforces it afterward, the same as every other
+  // path-accepting RPC. Cancelling (or the ~10-minute safety-net timeout) is
+  // reported as `cancelled = true`, not an error.
+  rpc ChooseWorkspaceFolder(ChooseWorkspaceFolderRequest) returns (ChooseWorkspaceFolderResponse);
 }
 
 message HealthRequest {}
@@ -204,4 +225,20 @@ message ValidateWorkspacePathsRequest {
 message ValidateWorkspacePathsResponse {
   repeated string resolved_paths = 1;
   bool created = 2;
+}
+
+message OpenInFileManagerRequest {
+  repeated string workspace_paths = 1;
+  string path = 2;
+}
+message OpenInFileManagerResponse {
+  string opened_path = 1;
+  string platform = 2;
+}
+
+message ChooseWorkspaceFolderRequest {}
+message ChooseWorkspaceFolderResponse {
+  bool cancelled = 1;
+  string chosen_path = 2;
+  string platform = 3;
 }

@@ -38,7 +38,7 @@ import {
   writeProjectFile,
   ExecutorError
 } from './project-fs.js'
-import { runCommand, runGit } from './commands.js'
+import { chooseWorkspaceFolder, openInFileManager, runCommand, runGit } from './commands.js'
 import { search, SearchNotConfiguredError } from './search.js'
 
 // Works whether running compiled (dist/apps/executor/src/server.js, 4 levels
@@ -102,6 +102,16 @@ function resolveWorkspacePaths(requestedPaths: readonly string[]): readonly stri
     }
     return candidate
   })
+}
+
+// Shared by ListAllowedParent and OpenInFileManager's no-Workspace-yet mode
+// (empty `workspace_paths`, e.g. the "Create Project" folder browser).
+function resolveAgainstAllowedParent(path: string): string {
+  const target = resolve(ALLOWED_PARENT_DIR, path === '' ? '.' : path)
+  if (!isWithin(ALLOWED_PARENT_DIR, target)) {
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is outside the allowed parent directory.')
+  }
+  return target
 }
 
 function headersFromMetadata(metadata: grpc.Metadata): Record<string, string | string[] | undefined> {
@@ -395,6 +405,38 @@ async function main(): Promise<void> {
         throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'Workspace paths must resolve to unique directories.')
       }
       return { resolvedPaths, created }
+    }),
+
+    openInFileManager: authenticated(pairStore, async (
+      call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; path: string }, unknown>
+    ) => {
+      let target: string
+      if (call.request.workspacePaths.length === 0) {
+        target = resolveAgainstAllowedParent(call.request.path)
+        if (!existsSync(target) || !(await stat(target)).isDirectory()) {
+          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path does not exist under the allowed parent directory.')
+        }
+      } else {
+        // browseWorkspace already validates existence and that it is a directory.
+        target = (await browseWorkspace(resolveWorkspacePaths(call.request.workspacePaths), call.request.path)).relativePath
+      }
+      const result = await openInFileManager(target)
+      return { openedPath: target, platform: result.platform }
+    }),
+
+    chooseWorkspaceFolder: authenticated(pairStore, async () => {
+      const picked = await chooseWorkspaceFolder(ALLOWED_PARENT_DIR)
+      if (picked.cancelled || picked.path === null) {
+        return { cancelled: true, chosenPath: '', platform: process.platform }
+      }
+      const resolved = resolve(picked.path)
+      if (!isWithin(ALLOWED_PARENT_DIR, resolved)) {
+        throw new ExecutorError('CALL_ARGUMENTS_INVALID', `The chosen folder must be under ${ALLOWED_PARENT_DIR}.`)
+      }
+      if (!existsSync(resolved) || !(await stat(resolved)).isDirectory()) {
+        throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The chosen path is not a directory.')
+      }
+      return { cancelled: false, chosenPath: resolved, platform: process.platform }
     })
   })
 

@@ -39,7 +39,7 @@ interface Subscriber {
 }
 
 export interface EventPublisher {
-  updateCommittedRevision(revision: bigint): void
+  updateCommittedRevision(revision: bigint, projectId?: string): void
   publish(publication: RuntimeEventPublication): void
 }
 
@@ -47,7 +47,20 @@ export class EventBus implements EventPublisher {
   readonly instanceEpoch = createId('epoch')
   readonly #mutex = new Mutex()
   readonly #subscribers = new Map<string, Subscriber>()
-  #stateRevision = 0n
+  // Every Project has its own separate SQLite database and therefore its own
+  // independent `state_revision` — this bus is process-wide (one instance
+  // shared across every Project's ProjectScopedEventBus wrapper), so it must
+  // track that per-Project, not as a single scalar. A single shared scalar
+  // here previously meant `subscription.ready`/`heartbeat` notices always
+  // reported whichever Project most recently committed a write — wrong for
+  // every other Project's subscribers, and the direct cause of
+  // CLIENT_RESYNC_REQUIRED ("Snapshot state revision precedes
+  // subscription.ready") firing deterministically for any Project that
+  // wasn't the last one written to. `#globalStateRevision` is kept only as a
+  // fallback for the (currently theoretical) case of a subscriber with no
+  // Project scope at all.
+  readonly #stateRevisionByProject = new Map<string, bigint>()
+  #globalStateRevision = 0n
   #metadataRevision = 0n
   #digests: RuntimeDigests
   #heartbeat: NodeJS.Timeout | undefined
@@ -91,8 +104,14 @@ export class EventBus implements EventPublisher {
     this.#subscribers.clear()
   }
 
-  updateCommittedRevision(revision: bigint): void {
-    this.#stateRevision = revision
+  updateCommittedRevision(revision: bigint, projectId?: string): void {
+    if (projectId !== undefined) this.#stateRevisionByProject.set(projectId, revision)
+    this.#globalStateRevision = revision
+  }
+
+  #stateRevisionFor(projectId: string | null): bigint {
+    if (projectId === null) return this.#globalStateRevision
+    return this.#stateRevisionByProject.get(projectId) ?? this.#globalStateRevision
   }
 
   async updateMetadata(digests: RuntimeDigests): Promise<void> {
@@ -157,7 +176,9 @@ export class EventBus implements EventPublisher {
   // should see regardless of which Project they're viewing.
   publish(publication: RuntimeEventPublication, projectId?: string): void {
     if (publication.kind === 'entity.changed') {
-      this.#stateRevision = BigInt(publication.state_revision)
+      const revision = BigInt(publication.state_revision)
+      if (projectId !== undefined) this.#stateRevisionByProject.set(projectId, revision)
+      this.#globalStateRevision = revision
     }
     for (const subscriber of this.#subscribers.values()) {
       if (subscriber.projectId !== null && projectId !== undefined && subscriber.projectId !== projectId) continue
@@ -174,7 +195,7 @@ export class EventBus implements EventPublisher {
       sequence: ++subscriber.sequence,
       state_revision: publication.kind === 'entity.changed'
         ? publication.state_revision
-        : String(this.#stateRevision),
+        : String(this.#stateRevisionFor(subscriber.projectId)),
       metadata_revision: String(this.#metadataRevision)
     }
     const bytes = wireFrameBytes(event)
@@ -191,7 +212,7 @@ export class EventBus implements EventPublisher {
         instance_epoch: this.instanceEpoch,
         subscription_id: subscriber.id,
         sequence: ++subscriber.sequence,
-        state_revision: String(this.#stateRevision),
+        state_revision: String(this.#stateRevisionFor(subscriber.projectId)),
         metadata_revision: String(this.#metadataRevision)
       }
       subscriber.queue.splice(0)

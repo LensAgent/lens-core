@@ -669,6 +669,25 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       entries: result.entries.map((entry) => ({ name: entry.name, is_directory: entry.isDirectory }))
     }, request.id)
   })
+  // Same pre-Project scope as the browse route above (no Project/Workspace
+  // exists yet during "Create Project") — opens the target directory in the
+  // Executor host's own native file manager. See OpenInFileManager in
+  // proto/executor.proto. Best-effort: a headless/remote Executor returns a
+  // real error here rather than a fake success.
+  app.post('/api/v1/projects/browse/open', { schema: {
+    body: Type.Object({ path: Type.Optional(Type.String({ maxLength: 4096 })) }, { additionalProperties: false })
+  } }, async (request) => {
+    const result = await dependencies.executor.openInFileManager([], request.body.path ?? '')
+    return success({ opened_path: result.openedPath, platform: result.platform }, request.id)
+  })
+  // Shows the Executor host's native "choose a folder" dialog and blocks
+  // until the user picks or cancels (~10 minutes safety-net timeout,
+  // reported the same as an explicit cancel). Same pre-Project scope as the
+  // two routes above. See ChooseWorkspaceFolder in proto/executor.proto.
+  app.post('/api/v1/projects/choose-folder', { schema: { body: Empty } }, async (request) => {
+    const result = await dependencies.executor.chooseWorkspaceFolder()
+    return success({ cancelled: result.cancelled, chosen_path: result.chosenPath, platform: result.platform }, request.id)
+  })
   app.post('/api/v1/projects', { schema: { body: ProjectCreateBody } }, async (request, reply) => {
     const validated = await dependencies.executor.validateWorkspacePaths(
       request.body.workspace_paths, request.body.create_if_missing === true
@@ -677,6 +696,25 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       request.body.name, validated.resolvedPaths, dependencies.projectStorageRoot
     )
     const scoped = await dependencies.projectRuntimeManager.get(record.project_id)
+    // Every Project's own fresh SQLite database runs the same migration
+    // chain, which seeds a generic "Default Workspace" name for the initial
+    // default Workspace row (migrations/011-workspaces.sql) — that generic
+    // label only reads correctly for the one legacy project:default the
+    // migration is also responsible for upgrading in place. A genuinely new
+    // Project (this route) gets a meaningful name here instead, matching
+    // the Project's own name; there cannot be a name collision since this
+    // is the only Workspace in a brand-new Project's database.
+    const seededWorkspace = scoped.store.workspacePage(record.project_id, { limit: 10 }).items
+      .find((item) => (item as Readonly<Record<string, unknown>>).is_default === true) as Readonly<Record<string, unknown>> | undefined
+    if (seededWorkspace !== undefined) {
+      await scoped.store.updateWorkspace({
+        projectId: record.project_id,
+        workspaceId: String(seededWorkspace.workspace_id),
+        name: record.name,
+        paths: seededWorkspace.paths as readonly string[],
+        expectedRevision: Number(seededWorkspace.revision)
+      })
+    }
     const detail = scoped.store.projectDetail(record.project_id) as Readonly<Record<string, unknown>>
     return reply.status(201).send(success(detail.project, request.id))
   })
