@@ -75,6 +75,8 @@ export interface LogFields {
   readonly inputBytes?: number
   readonly outputBytes?: number
   readonly changeCount?: number
+  readonly purgedTaskCount?: number
+  readonly deletedArtifactFileCount?: number
   readonly providerInputTokens?: number
   readonly providerOutputTokens?: number
   readonly providerContextWindowTokens?: number
@@ -169,7 +171,8 @@ const LOG_INPUT_KEYS = [
   'cacheStableSegmentCount', 'cacheDynamicSegmentCount', 'cacheUnknownSegmentCount',
   'cachePrefixBarrierOrdinal', 'promptSegmentTokenCounts', 'providerCacheStatus',
   'providerCacheReadTokens', 'providerCacheWriteTokens', 'inputBytes',
-  'outputBytes', 'changeCount', 'providerInputTokens', 'providerOutputTokens',
+  'outputBytes', 'changeCount', 'purgedTaskCount', 'deletedArtifactFileCount',
+  'providerInputTokens', 'providerOutputTokens',
   'providerContextWindowTokens', 'projectedInputTokens', 'preflightTokenEstimate',
   'preflightTokenEstimateConfidence', 'projectionStagesApplied',
   'projectionTokensRemoved', 'compactionTrigger', 'preservedItemCount',

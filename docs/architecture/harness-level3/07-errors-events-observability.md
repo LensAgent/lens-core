@@ -100,6 +100,8 @@ export interface LensError {
 | `FORK_SOURCE_CHANGED` | 409 | Fork 构建期间源 Context 已变化 |
 | `SUBAGENT_TARGET_INVALID` | 422 | 消息目标不满足同 Task Subagent 规则 |
 | `SUBAGENT_INPUT_REQUIRED` | 422 | `fork_context=none` 缺少非空初始内容 |
+| `SESSION_REQUEST_KEY_REQUIRED` | 428 | Session 创建缺少 Idempotency-Key |
+| `SESSION_REQUEST_KEY_CONFLICT` | 409 | 同一 Session 创建请求键绑定不同 Task 或正文 |
 | `MESSAGE_REQUEST_KEY_REQUIRED` | 428 | 用户 Message 缺少 Idempotency-Key |
 | `MESSAGE_REQUEST_KEY_CONFLICT` | 409 | 同一 Message 请求键绑定不同目标或正文 |
 | `IDEMPOTENCY_KEY_INVALID` | 400 | Idempotency-Key 重复、长度或字符集无效 |
@@ -435,6 +437,8 @@ export interface LogFields {
   readonly inputBytes?: number
   readonly outputBytes?: number
   readonly changeCount?: number
+  readonly purgedTaskCount?: number
+  readonly deletedArtifactFileCount?: number
   readonly providerInputTokens?: number
   readonly providerOutputTokens?: number
   readonly providerContextWindowTokens?: number

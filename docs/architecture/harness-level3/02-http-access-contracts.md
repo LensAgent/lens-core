@@ -188,7 +188,7 @@ export interface TrustedIngress {
 
 更新或删除已有可变对象的请求使用 `expected_revision`。发生冲突时，Server 返回 `409 REVISION_CONFLICT`。带 Idempotency-Key 的创建入口不使用对象 revision。客户端必须重新读取发生冲突的对象或集合 Route。只有 Runtime 视图、`state_revision` 或关联对象集合失配时才重新读取 Snapshot。
 
-Direct Call、用户 Message 入队和 CORE-10 至 CORE-12 的 HTTP Subagent mutation 必须携带 `Idempotency-Key`。02A 定义 Header 字符集、长度、重复 Header 和请求摘要规则。该 Header 只防止响应丢失后的请求重放。它不是登录 Token。Subagent mutation 缺少、重复或非法 Header 时统一返回 `400 IDEMPOTENCY_KEY_INVALID`。
+Session 创建、Direct Call、用户 Message 入队和 CORE-10 至 CORE-12 的 HTTP Subagent mutation 必须携带 `Idempotency-Key`。02A 定义 Header 字符集、长度、重复 Header 和请求摘要规则。该 Header 只防止响应丢失后的请求重放。它不是登录 Token。Session 创建缺少 Header 时返回 `428 SESSION_REQUEST_KEY_REQUIRED`；Subagent mutation 缺少、重复或非法 Header 时统一返回 `400 IDEMPOTENCY_KEY_INVALID`。
 
 完整前端读取面包含 CORE-01 至 CORE-09 和 CORE-13 至 CORE-23；CALL-07 提交等待中的用户回答。Batch、Timeline、TurnGroup 和 Projection Decision Route 使用有界分页或请求上限。Runtime diagnostics、operations 和 storage 只返回安全摘要；logs 和 AgentOps 使用有界进程内窗口。它们不得返回 Prompt、Secret、Pair 文件内容、Provider 请求、本地路径、完整参数/结果正文或维护写操作。
 
@@ -204,7 +204,7 @@ Direct Call、用户 Message 入队和 CORE-10 至 CORE-12 的 HTTP Subagent mut
 | Project、Task、Session 和 Agent | `/api/v1/projects/*`、`/api/v1/tasks/*`、`/api/v1/sessions/*`、`/api/v1/agents/*`、`/api/v1/messages/*`、`/api/v1/pending-messages/*` |
 | Context | `/api/v1/agents/:agent_id/context/*`、`/api/v1/context/*`、`/api/v1/context-overrides/*` |
 | Call 和历史 | `/api/v1/calls/*`、`/api/v1/model-attempts/*`、`/api/v1/results/*`、`/api/v1/artifacts/*` |
-| Runtime diagnostics | `/api/v1/runtime/diagnostics`、`/api/v1/runtime/operations`、`/api/v1/runtime/storage`、`/api/v1/runtime/logs`、`/api/v1/runtime/agent-ops` |
+| Runtime diagnostics 与维护 | `/api/v1/runtime/diagnostics`、`/api/v1/runtime/operations`、`/api/v1/runtime/storage`、`/api/v1/runtime/logs`、`/api/v1/runtime/agent-ops`、`/api/v1/runtime/maintenance/run` |
 | API description | `/api/v1/openapi.json` |
 | Metrics 与 Trace | `/api/v1/runtime/metrics`、`/api/v1/runtime/traces` |
 

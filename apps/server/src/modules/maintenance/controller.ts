@@ -11,8 +11,9 @@ export interface HistoryRetentionSettings {
 }
 
 export interface MaintenanceRunResult {
-  readonly purgedTasks: number
+  readonly purgedTaskIds: readonly string[]
   readonly deletedArtifactFiles: readonly string[]
+  readonly skipped: boolean
 }
 
 export interface MaintenanceControllerDependencies {
@@ -59,18 +60,18 @@ export class MaintenanceController {
   }
 
   async runCycle(): Promise<MaintenanceRunResult> {
-    if (this.#running) return { purgedTasks: 0, deletedArtifactFiles: [] }
+    if (this.#running) return { purgedTaskIds: [], deletedArtifactFiles: [], skipped: true }
     this.#running = true
     try {
       const retention = this.dependencies.historyRetention()
       const afterDays = retention.purgeMode === 'after_days' ? retention.purgeArchivedAfterDays : null
       const artifactRoot = resolve(this.dependencies.installRoot, this.dependencies.artifactDirectory)
-      let purgedTasks = 0
+      const purgedTaskIds: string[] = []
       for (const task of this.dependencies.store.duePurgeTasks({ now: now(), afterDays })) {
         try {
           const purged = await this.dependencies.store.purgeTask(task.task_id, task.revision)
           await this.dependencies.artifactCoordinator.purgeFiles(artifactRoot, purged.artifact_paths)
-          purgedTasks += 1
+          purgedTaskIds.push(task.task_id)
         } catch (error) {
           this.dependencies.events.publish({
             kind: 'runtime.notice',
@@ -99,7 +100,7 @@ export class MaintenanceController {
           occurred_at: now()
         })
       }
-      return { purgedTasks, deletedArtifactFiles }
+      return { purgedTaskIds, deletedArtifactFiles, skipped: false }
     } finally {
       this.#running = false
     }

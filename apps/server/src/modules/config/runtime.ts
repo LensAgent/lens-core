@@ -39,6 +39,8 @@ const RESTART_FIELDS = [
 ] as const
 const REDACTED_SECRET = '<redacted>'
 const CONFIG_FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' } as const
+const SERVER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/u
+const MCP_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u
 
 export class ConfigRuntime {
   readonly #path: string
@@ -348,6 +350,13 @@ function recordValue(value: unknown): Readonly<Record<string, unknown>> | null {
 function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
   const issues: SchemaIssue[] = []
   for (const [serverId, server] of Object.entries(config.mcpServers ?? {})) {
+    if (!SERVER_ID_PATTERN.test(serverId)) {
+      issues.push({
+        path: `/mcpServers/${serverId}`,
+        code: 'mcp_server_id',
+        message: 'Invalid MCP server ID.'
+      })
+    }
     let endpoint: URL | null = null
     try {
       endpoint = new URL(server.endpoint)
@@ -373,6 +382,13 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
       })
     }
     for (const [headerName, headerValue] of Object.entries(server.headers ?? {})) {
+      if (headerName.length > 128 || !MCP_HEADER_NAME_PATTERN.test(headerName)) {
+        issues.push({
+          path: `/mcpServers/${serverId}/headers/${headerName}`,
+          code: 'mcp_header_name',
+          message: 'Invalid MCP header name.'
+        })
+      }
       const lower = headerName.toLowerCase()
       if (lower === 'content-type' || lower === 'accept' || lower === 'mcp-protocol-version'
         || lower === 'mcp-method' || lower === 'mcp-name' || lower.startsWith('mcp-param-')) {
@@ -389,6 +405,15 @@ function validateSemantics(config: HarnessConfig): readonly SchemaIssue[] {
           message: 'MCP header values must not contain ASCII control characters.'
         })
       }
+    }
+  }
+  for (const serverId of Object.keys(config.lspServers ?? {})) {
+    if (!SERVER_ID_PATTERN.test(serverId)) {
+      issues.push({
+        path: `/lspServers/${serverId}`,
+        code: 'lsp_server_id',
+        message: 'Invalid LSP server ID.'
+      })
     }
   }
   for (const providerId of Object.keys(config.providers)) {
