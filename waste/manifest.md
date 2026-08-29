@@ -24,6 +24,13 @@
 | `docs/knowledge/` | `waste/docs/knowledge/` | `docs/knowledge/` | 知识地图与入门内容按新模型重写 |
 | `docs/adr/0004-phase0-http-sse-transport.md` | `waste/docs/adr/0004-phase0-http-sse-transport.md` | `docs/adr/0007-local-http-control-api.md` | Phase 0 阶段性 HTTP/SSE 决策并入全局 ADR 0007，避免重复决策 |
 | `docs/design/phase-0-harness_v1–v4.md` | `waste/docs/design/phase-0-harness_v1–v4.md` | `docs/design/phase-0-harness_v5.md` | Phase 0 设计历史版本按根 `waste/` 规则归档 |
+| `docs/architecture/harness-level1-architecture-revised.md` | `waste/docs/architecture/harness-level1-architecture-revised.md` | `docs/architecture/harness-level1-architecture.md` | Level 1 按当前 Access、Agent、Context、Call 和 Recovery 方案重写 |
+
+## 清理归档（2026-08-03）
+
+| 原路径 | 历史副本 | 替代 canonical 文档 | 原因 |
+|---|---|---|---|
+| `.agents/skills/`、`.claude/skills/`、`dist/`、`docs/` | `waste/2026.8.3-151306-clearrepo/` | 无 | 仓库结构清理，保留完整历史副本以便追溯 |
 
 ## 保留依赖
 

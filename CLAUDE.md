@@ -1,44 +1,56 @@
-# CLAUDE.md（Lens 项目）
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 -->
 
-> 给 Claude Code 等 AI 助手的项目级上下文。完整知识地图见 [藏经阁总索引](./docs/knowledge/README.md)。本文件与 [AGENTS.md](./AGENTS.md) 的项目内容必须同步。
+# CLAUDE.md
 
-## 项目身份
+本文件是 Claude Code 的项目入口。完整项目规则只维护在 [AGENTS.md](./AGENTS.md)。
 
-`lens-core` 是 Lens 的 TypeScript headless 后端核心，支持 Windows / Linux / macOS。
+## 启动顺序
 
-Lens 的定位是：独立 Agent harness，以信息透明为入口、以用户可操作性为主旨；AI 负责执行，人全面掌控。两大支柱是 Transparency 与 Engineering Mastery。
+1. 完整读取 [AGENTS.md](./AGENTS.md)。
+2. 完整读取 [CONTEXT.md](./CONTEXT.md)。
+3. 检查工作树中的现有修改。
+4. 按改动范围读取 Level 1、Level 2 和对应的 Level 3 分册。
+5. 确认目标文件和验证方法。
 
-前端另立。首版通过本机 HTTP control API 提供能力，不在本仓库内置 UI。
+不得只根据本文件推断系统行为。本文件不复制 `AGENTS.md` 的全部规则。
 
-## 当前状态
+## 规范顺序
 
-Pre-alpha、全局设计期。Phase 0 Harness、HTTP/SSE adapter 和 Demo CLI 已合入 `dev` 并通过功能验证；发布闭环仍等待输入校验与工具 dispatch 的双人专项 review。完整事件模型、权限、持久化和多 Agent 能力仍在设计。Node / Bun 为产品方向上的首等 runtime，pnpm 为默认包管理器，产品级构建和测试基线仍待确定。
+| 用途 | 来源 |
+|---|---|
+| 系统行为、不变量和验收 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
+| 实现、协议、数据和测试 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
+| 端到端总览 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
+| 统一术语 | [CONTEXT.md](./CONTEXT.md) |
 
-## Grounding 顺序
+Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 不是当前规范。
 
-1. 术语与领域关系 → [CONTEXT.md](./CONTEXT.md)
-2. 产品目标与边界 → [vision](./docs/vision.md)
-3. 架构与数据模型 → [architecture](./docs/architecture.md)、[domain-model](./docs/domain-model.md)、[event-model](./docs/event-model.md)
-4. 控制语义 → [context-control](./docs/context-control.md)、[permissions](./docs/permissions.md)、[plan](./docs/plan.md)、[subagents](./docs/subagents.md)
-5. 流程规则 → [workflow](./docs/workflow.md)、[branching](./docs/branching.md)、[code-review](./docs/code-review.md)
-6. 决策与未决项 → [adr](./docs/adr/)、[OPEN-DECISIONS](./docs/OPEN-DECISIONS.md)
-7. 学习资料 → [藏经阁](./docs/knowledge/README.md)
+## Claude Code 约束
 
-## AI 铁律
+- 不得回退或覆盖用户已有的工作树修改。
+- 不得根据空目录、旧 CI 或历史文档编造实现状态。
+- 不得编造安装、构建、测试或运行命令。
+- 不得引入登录 Session、随机 Token、Review、PreparedResult、Content Store 或 OS Sandbox 等已移除机制。
+- 不得把 Root Agent 和 Subagent 实现成两种实体。
+- 不得让跨 Agent Message 共享正文记录。
+- 不得在配置变化后自动刷新既有 Agent 的 Capability。
+- 不得只按 Capability 名称判断并发安全。
+- 不得按 Call 完成顺序向 Context 写入 Result。
+- 不得把 RuntimeEvent、SSE 或日志描述为业务事实或可回放历史。
+- 不得自动重试中断 Call。
+- 不得为 Node.js 和 Bun 创建两套业务逻辑。
 
-- AI 执行，人决策；不替人做产品、架构、安全或合并决定。
-- 先读项目文档再行动；事实不确定时查文件，不凭空补全。
-- 不替零基础成员盲写不可理解的代码，优先解释、示范和验证。
-- 认证、授权、加密、输入校验和密钥处理必须由人逐行审查。
-- 原始信息不丢失；修改产生 revision/event，推迟事项进入 OPEN-DECISIONS，决策进入 ADR，术语进入 CONTEXT。
-- 小粒度 Conventional Commit；一个逻辑变更一个 commit。
+## 改动要求
 
-## Grill 方法
+1. 使用最小改动完成请求。
+2. 保留现有文件结构和用户修改。
+3. 为行为变化更新对应 Architecture。
+4. 为实现变化增加对应测试。
+5. 使用仓库实际存在的命令验证。
+6. 在交付前检查差异、链接、术语和状态机。
 
-用户定义的 Skill/MCP 永远优先于项目级来源。用户要求审查、压测或 grill 计划/设计/决策时：如果环境中已有用户级 `grill-with-docs`，只加载用户级版本，不加载项目 `.claude/skills/grill-with-docs/`，但提示用户仓库内存在项目 fallback；只有用户级版本不存在时，才使用项目 Skill 与 [Grill 方法](./docs/grill-with-docs/METHOD.md)。按所加载版本逐支追问；用户无法决定时走降风险协议，并即时沉淀 CONTEXT、ADR 或 OPEN-DECISIONS。
+当前仓库只有架构基线。实现加入前，文档一致性、SQL、链接和 Markdown 结构检查是主要验证。
 
-## 文件规则
+## Skill/MCP 使用规则
 
-- 稳定入口保留原名；并存版本使用 `_v1`、`_v2` 递增，禁用 `final`、`new`、`copy`。
-- 废弃内容迁入 `waste/`，并在 [manifest](./waste/manifest.md) 记录原因，不直接删除。
-- Markdown 数值范围使用 en-dash（`–`），不用半角 `~`。
+如果用户安装了与项目同名的 Skill/MCP，优先使用用户提供的版本。严格遵守用户在自定义 `AGENTS.md` 中定义的规则。

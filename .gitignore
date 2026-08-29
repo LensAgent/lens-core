@@ -1,9 +1,60 @@
 # Dependencies
 node_modules/
+.pnpm-store/
 
-# Build artifacts
+# Build and generated artifacts
 build/
+dist/
 *.tsbuildinfo
+*.map
+*.zip
+
+# Local runtime state
+data/
+artifacts/
+runtime/
+tmp/
+temp/
+.cache/
+config/pair.json
+*.db
+*.db-shm
+*.db-wal
+
+# Test data and test output
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+**/test-data/
+**/testdata/
+**/fixtures/
+**/__fixtures__/
+**/snapshots/
+**/test-output/
+
+# Local configuration and secrets
+# Any non-example config may contain credentials, private endpoints, or TLS paths.
+config/*
+!config/lens.example.jsonc
+!config/pair.example.json
+secrets/
+credentials/
+**/secrets/
+**/credentials/
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets
+*.credential
+*.credentials
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
 
 # Logs
 *.log
@@ -11,10 +62,12 @@ npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
-# Env / secrets —— 绝不提交真实密钥(安全底线)
-.env
-.env.*
-!.env.example
+# Temporary and editor files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
 
 # OS
 .DS_Store
@@ -25,12 +78,5 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 
-# Test coverage
-coverage/
-
-# Packaging artifacts(grill-with-docs 分发包,脚本生成)
-# 忽略 dist/ 内容,但放行分发包 zip 入库(组员可直接从仓库下载)
-dist/*
-!dist/grill-with-docs.zip
-
-# Note: waste/ 不在此忽略 —— 废弃文件需入库归档并记 waste.log,绝不直接删除
+# Note: source, architecture, migration, and waste history documents remain tracked.
+Dockerfile
