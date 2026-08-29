@@ -121,6 +121,7 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | 确认系统行为和不变量 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
 | 查看 TypeScript、HTTP、数据库和事务设计 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
 | 查看完整核心 HTTP Route 合同 | [02A HTTP Route Schema](./docs/architecture/harness-level3/02a-http-route-schemas.md) |
+| 追踪前端合同、实现和测试证据 | [Frontend Contract Traceability](./docs/architecture/frontend-contract-traceability.md) |
 | 按实现领域读取 Level 3 | [Level 3 分册目录](./docs/architecture/harness-level3/) |
 | 判断当前规范、日期快照和历史资料的优先级 | [文档生命周期](./docs/DOCUMENT-LIFECYCLE.md) |
 | 查询统一术语 | [CONTEXT.md](./CONTEXT.md) |
