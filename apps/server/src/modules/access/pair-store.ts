@@ -24,6 +24,7 @@ interface PairDocument {
 
 const MAX_PAIR_BYTES = 1024 * 1024
 const MAX_PAIR_RECORDS = 4096
+const MAX_UNKNOWN_BROWSER_RECORDS = 256
 
 export class PairStore {
   readonly #path: string
@@ -152,6 +153,13 @@ export class PairStore {
     }
     if (latest.clients.length >= MAX_PAIR_RECORDS) {
       throw lensError('PAIR_FILE_CAPACITY', 'The pair file is at capacity.', 503)
+    }
+    if (identity.clientKind === 'browser'
+      && latest.clients.filter((record) => record.client_kind === 'browser' && !record.isVerified).length
+        >= MAX_UNKNOWN_BROWSER_RECORDS) {
+      // Unknown browser identities are disposable admission records. A full
+      // pending bucket must not make an already verified identity unusable.
+      return
     }
     const timestamp = now()
     const record: PairClientRecord = identity.clientKind === 'native'

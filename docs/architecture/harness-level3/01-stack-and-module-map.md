@@ -71,7 +71,7 @@ export interface AdapterManifest {
   readonly modelReferences: readonly ModelReference[]
   readonly platforms: readonly ('windows-x64' | 'linux-x64' | 'darwin-x64' | 'darwin-arm64')[]
   readonly runtimes: readonly ('node' | 'bun')[]
-  readonly effectScopes: readonly ('read_only' | 'project_write' | 'external' | 'full')[]
+  readonly effectScopes: readonly ('read_only' | 'workspace_write' | 'external' | 'full')[]
   readonly concurrencyContractVersion: string
   readonly errorContractVersion: string
   readonly cancellationContractVersion: string
@@ -165,7 +165,7 @@ Policy 预设使用单值映射。例如：
 }
 ```
 
-每个 Capability 只能保存 `read_only`、`project_write`、`external`、`ask` 或 `auto_approve` 中的一个值。UI 使用单选控件编辑该值。预设名称不改变映射含义。
+每个 Capability 只能保存 `read_only`、`workspace_write`、`external`、`ask` 或 `auto_approve` 中的一个值。UI 使用单选控件编辑该值。预设名称不改变映射含义。
 
 Config Runtime 使用完整文件替换：
 
@@ -587,7 +587,7 @@ v1 使用 `capability_search` 作为稳定 Proxy。它只解析 Agent 的 Assign
 
 Executive Runtime 从用户 Message 构造 User Intent Ledger，并从显式 `executive.verification` 配置构造 Verification Contract。Result、Artifact、ModelAttempt 与 Project Receipt 只能构造 Evidence Receipt、Evidence Gain、Zero-Gain Streak、Progress Guard、Working Checkpoint、Checkpoint、Completion Gate、Subagent Barrier 和诊断；它们不得生成或改写 Intent/Verification。所有派生对象携带来源 ID/version/digest，且不得成为 Canonical State 的替代来源。
 
-v1 把终态 ModelAttempt 记录为 ModelAttempt Evidence。`state=TERMINAL`、`outcome=interrupted` 的 ModelAttempt 的 `outcomeUnknown` 为 `true`。v1 把 `effect_scope=project_write|full` 的终态 Call 及其 Result 和 Artifact 记录为 Project Receipt。Working Checkpoint 汇总当前 Evidence Receipt 的来源和 digest。Progress Guard 比较当前 Frozen Sampling Round 与该 Round 之前最近一次 Executive Snapshot 的 Evidence Set digest。digest 不变时，`evidenceGain=0`，并递增 `zeroGainStreak`。digest 变化时，`evidenceGain=1`，并把 `zeroGainStreak` 重置为 `0`。首次派生的 `evidenceGain` 等于当前 Evidence Receipt 数量。同一 Frozen Sampling Round 的 `provider_retry|fallback` 必须复用固定的 Executive 来源和 Progress Guard，不得重读 live 状态。
+v1 把终态 ModelAttempt 记录为 ModelAttempt Evidence。`state=TERMINAL`、`outcome=interrupted` 的 ModelAttempt 的 `outcomeUnknown` 为 `true`。v1 把 `effect_scope=workspace_write|full` 的终态 Call 及其 Result 和 Artifact 记录为 Project Receipt。Working Checkpoint 汇总当前 Evidence Receipt 的来源和 digest。Progress Guard 比较当前 Frozen Sampling Round 与该 Round 之前最近一次 Executive Snapshot 的 Evidence Set digest。digest 不变时，`evidenceGain=0`，并递增 `zeroGainStreak`。digest 变化时，`evidenceGain=1`，并把 `zeroGainStreak` 重置为 `0`。首次派生的 `evidenceGain` 等于当前 Evidence Receipt 数量。同一 Frozen Sampling Round 的 `provider_retry|fallback` 必须复用固定的 Executive 来源和 Progress Guard，不得重读 live 状态。
 
 v1 Subagent Barrier 读取当前 Agent 的直接 Child Agent 和这些 Child 的非终态 Run。存在 `READY|RUNNING|WAITING` Child Run 时，状态为 `waiting`。否则状态为 `clear`。该 Barrier 只记录来源、digest 和诊断，`blocking=false`。它不得阻止 Parent Agent 完成，也不得创建新的持久状态。
 

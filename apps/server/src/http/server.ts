@@ -209,6 +209,7 @@ const ExpectedRevisionQuery = Type.Object({
 const DirectCallBody = Type.Object({
   capability_id: Id,
   arguments: Type.Record(Type.String({ minLength: 1 }), Type.Unknown()),
+  session_id: Id,
   workspace_id: Type.Optional(Id)
 }, { additionalProperties: false })
 const UserAnswerBody = Type.Object({
@@ -472,22 +473,6 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
           return
         }
       }
-      let components: BuiltComponents | undefined
-      if (dependencies.readiness.mode === 'full' && !isPathScopedProjectRoute(pathname)) {
-        // The header is preferred (every fetch-based request can set it);
-        // the query param exists only because native browser EventSource
-        // (used for /api/v1/events) cannot send custom headers at all.
-        const queryProjectId = new URL(request.url, 'http://internal').searchParams.get('project_id')
-        const requestedProjectId = oneHeaderValue(request.headers['x-lens-project-id'])
-          ?? (queryProjectId ?? undefined)
-          ?? 'project:default'
-        try {
-          components = await dependencies.projectRuntimeManager.get(requestedProjectId)
-        } catch (error) {
-          done(error instanceof Error ? error : new Error(String(error)))
-          return
-        }
-      }
       if (request.url.startsWith('/api/v1/')) {
         try {
           const identity = identifyClient(request.headers)
@@ -500,6 +485,22 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
             transport: dependencies.config.current.tls.enabled ? 'https' : 'http',
             remoteAddress: request.ip
           }
+        } catch (error) {
+          done(error instanceof Error ? error : new Error(String(error)))
+          return
+        }
+      }
+      let components: BuiltComponents | undefined
+      if (dependencies.readiness.mode === 'full' && !isPathScopedProjectRoute(pathname)) {
+        // The header is preferred (every fetch-based request can set it);
+        // the query param exists only because native browser EventSource
+        // (used for /api/v1/events) cannot send custom headers at all.
+        const queryProjectId = new URL(request.url, 'http://internal').searchParams.get('project_id')
+        const requestedProjectId = oneHeaderValue(request.headers['x-lens-project-id'])
+          ?? (queryProjectId ?? undefined)
+          ?? 'project:default'
+        try {
+          components = await dependencies.projectRuntimeManager.get(requestedProjectId)
         } catch (error) {
           done(error instanceof Error ? error : new Error(String(error)))
           return
@@ -580,7 +581,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
         generated_at: now(),
         access_contract: CORE_ACCESS_CONTRACT
       }, request.id)
-    })
+    }, currentProjectComponents().projectId)
   )
 
   app.get('/api/v1/events', { schema: {
@@ -614,7 +615,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     }, { additionalProperties: false }) }
   }, async (request) => {
     const document = await dependencies.config.replace(request.body.content, request.body.expected_file_digest)
-    await dependencies.events.updateMetadata(runtimeDigests(dependencies))
+    await dependencies.events.updateMetadata(runtimeDigests(dependencies), currentProjectComponents().projectId)
     return success(document, request.id)
   })
   app.get('/api/v1/capabilities', { schema: { querystring: Type.Object({
@@ -695,28 +696,36 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     const record = await dependencies.projectRegistry.create(
       request.body.name, validated.resolvedPaths, dependencies.projectStorageRoot
     )
-    const scoped = await dependencies.projectRuntimeManager.get(record.project_id)
-    // Every Project's own fresh SQLite database runs the same migration
-    // chain, which seeds a generic "Default Workspace" name for the initial
-    // default Workspace row (migrations/011-workspaces.sql) — that generic
-    // label only reads correctly for the one legacy project:default the
-    // migration is also responsible for upgrading in place. A genuinely new
-    // Project (this route) gets a meaningful name here instead, matching
-    // the Project's own name; there cannot be a name collision since this
-    // is the only Workspace in a brand-new Project's database.
-    const seededWorkspace = scoped.store.workspacePage(record.project_id, { limit: 10 }).items
-      .find((item) => (item as Readonly<Record<string, unknown>>).is_default === true) as Readonly<Record<string, unknown>> | undefined
-    if (seededWorkspace !== undefined) {
-      await scoped.store.updateWorkspace({
-        projectId: record.project_id,
-        workspaceId: String(seededWorkspace.workspace_id),
-        name: record.name,
-        paths: seededWorkspace.paths as readonly string[],
-        expectedRevision: Number(seededWorkspace.revision)
-      })
+    try {
+      const scoped = await dependencies.projectRuntimeManager.get(record.project_id)
+      const seededWorkspace = scoped.store.workspacePage(record.project_id, { limit: 10 }).items
+        .find((item) => (item as Readonly<Record<string, unknown>>).is_default === true) as Readonly<Record<string, unknown>> | undefined
+      if (seededWorkspace !== undefined) {
+        await scoped.store.updateWorkspace({
+          projectId: record.project_id,
+          workspaceId: String(seededWorkspace.workspace_id),
+          name: record.name,
+          paths: seededWorkspace.paths as readonly string[],
+          expectedRevision: Number(seededWorkspace.revision)
+        })
+      }
+      const detail = scoped.store.projectDetail(record.project_id) as Readonly<Record<string, unknown>>
+      return await reply.status(201).send(success(detail.project, request.id))
+    } catch (error) {
+      try {
+        await dependencies.projectRegistry.remove(record.project_id)
+      } catch (cleanupError) {
+        tryWriteLog(dependencies.logs, {
+          level: 'error',
+          class: 'diagnostic',
+          event: 'project.create.rollback_failed',
+          component: 'http',
+          projectId: record.project_id,
+          ...(isLensError(cleanupError) ? { errorCode: cleanupError.code } : {})
+        })
+      }
+      throw error
     }
-    const detail = scoped.store.projectDetail(record.project_id) as Readonly<Record<string, unknown>>
-    return reply.status(201).send(success(detail.project, request.id))
   })
   app.get('/api/v1/projects/:project_id/workspaces', { schema: {
     params: IdParams('project_id'), querystring: PageQuery
@@ -746,6 +755,12 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       paths: validated.resolvedPaths,
       ...(request.body.is_default === undefined ? {} : { isDefault: request.body.is_default })
     })
+    if (request.body.is_default === true) {
+      await dependencies.projectRuntimeManager.refreshWorkspace(
+        request.params.project_id,
+        String((workspace as Readonly<Record<string, unknown>>).workspace_id)
+      )
+    }
     return reply.status(201).send(success(workspace, request.id))
   })
   app.get('/api/v1/projects/:project_id/workspaces/:workspace_id', { schema: {
@@ -763,13 +778,15 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     const validated = await dependencies.executor.validateWorkspacePaths(
       request.body.paths, request.body.create_if_missing === true
     )
-    return success(await scoped.store.updateWorkspace({
+    const workspace = await scoped.store.updateWorkspace({
       projectId: request.params.project_id,
       workspaceId: request.params.workspace_id,
       expectedRevision: request.body.expected_revision,
       name: request.body.name,
       paths: validated.resolvedPaths
-    }), request.id)
+    })
+    await dependencies.projectRuntimeManager.refreshWorkspace(request.params.project_id, request.params.workspace_id)
+    return success(workspace, request.id)
   })
   app.delete('/api/v1/projects/:project_id/workspaces/:workspace_id', { schema: {
     params: Type.Object({ project_id: Id, workspace_id: Id }, { additionalProperties: false }),
@@ -1024,6 +1041,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     const agent = await dependencies.store.createAgent({
       taskId: request.params.task_id,
       name: request.body.name,
+      createReadyRun: true,
       ...(request.body.workspace_id === undefined ? {} : { workspaceId: request.body.workspace_id }),
       defaults: {
         model,
@@ -1033,6 +1051,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       ...(request.body.initial_prompt === undefined ? {} : { initialPrompt: request.body.initial_prompt }),
       definitions: dependencies.registry.snapshotsForNewAgent(role.capabilities, 'agent')
     })
+    dependencies.agentRuntime.kick(String(agent.agent_id))
     return reply.status(201).send(success(agent, request.id))
   })
   app.post('/api/v1/tasks/:task_id/archive', { schema: { params: IdParams('task_id'), body: Type.Object({
@@ -1120,6 +1139,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     dependencies.agentRuntime.abortAttempts(cancelled.activeAttemptIds)
     dependencies.agentRuntime.abortAutoReviews(cancelled.autoReviewCallIds)
     for (const callId of cancelled.executingCallIds) dependencies.directCalls.cancel(callId)
+    dependencies.agentRuntime.kick(request.params.agent_id)
     return success(cancelled.run, request.id)
   })
   app.post('/api/v1/agents/:agent_id/retry', { schema: { params: IdParams('agent_id'), body: Type.Object({
@@ -1462,6 +1482,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     const call = await dependencies.directCalls.create({
       clientId: ingress.clientId,
       idempotencyKey: key,
+      sessionId: request.body.session_id,
       capabilityId: request.body.capability_id,
       arguments: request.body.arguments,
       ...(request.body.workspace_id === undefined ? {} : { workspaceId: request.body.workspace_id })
@@ -1479,7 +1500,18 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
         request.params.call_id, request.body.expected_revision, decision
       )
       if (decision !== 'approve') dependencies.agentRuntime.abortAutoReviews([request.params.call_id])
-      if (decision === 'approve') void dependencies.directCalls.kick(request.params.call_id)
+       if (decision === 'approve') {
+         void dependencies.directCalls.kick(request.params.call_id).catch((error: unknown) => {
+           tryWriteLog(dependencies.logs, {
+             level: 'error',
+             class: 'diagnostic',
+             event: 'execution.kick.failed',
+             component: 'http',
+             callId: request.params.call_id,
+             ...(isLensError(error) ? { errorCode: error.code } : {})
+           })
+         })
+       }
       if (decision === 'cancel') dependencies.directCalls.cancel(request.params.call_id)
       const call = response.call as Readonly<Record<string, unknown>>
       if (decision !== 'approve' && typeof call.step_id === 'string') {
@@ -1499,7 +1531,16 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     )
     const call = response.call as Readonly<Record<string, unknown>>
     if (response.result === null) {
-      void dependencies.directCalls.kick(request.params.call_id)
+       void dependencies.directCalls.kick(request.params.call_id).catch((error: unknown) => {
+         tryWriteLog(dependencies.logs, {
+           level: 'error',
+           class: 'diagnostic',
+           event: 'execution.kick.failed',
+           component: 'http',
+           callId: request.params.call_id,
+           ...(isLensError(error) ? { errorCode: error.code } : {})
+         })
+       })
     } else if (typeof call.step_id === 'string') {
       const yielded = await dependencies.store.yieldStepIfReady(call.step_id)
       if (yielded.yielded && yielded.agentId !== null) dependencies.agentRuntime.kick(yielded.agentId)
@@ -2392,14 +2433,15 @@ function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<s
   })
   const valueDescriptions = {
     read_only: 'Allow only capabilities whose effect scope is read_only.',
-    project_write: 'Allow read_only and project_write capabilities.',
-    external: 'Allow read_only, project_write and external capabilities.',
+    workspace_write: 'Allow read_only and workspace_write capabilities.',
+    external: 'Allow read_only, workspace_write and external capabilities.',
     ask: 'Require explicit user approval before execution.',
-    auto_approve: 'Run policy auto-review before execution; approval is still persisted.'
+    auto_approve: 'Run policy auto-review before execution; approval is still persisted.',
+    full_access: 'Allow the assigned Capability to access any filesystem path without Workspace containment.'
   }
   const effectScopeDescriptions = {
     read_only: 'Read-only access with no project or external side effects.',
-    project_write: 'May create or modify files and other local project state.',
+    workspace_write: 'May create or modify files and other local project state.',
     external: 'May communicate with or mutate external services or systems.',
     full: 'Effect scope is not safely classified and is handled as a serial full-scope operation.'
   }
@@ -2541,7 +2583,7 @@ function runtimeDigests(dependencies: ServerDependencies): {
   return {
     configDigest: dependencies.config.activeDigest,
     pairDigest: dependencies.pair.pairDigest,
-    runtimeContractDigest: dependencies.events.digests.runtimeContractDigest
+    runtimeContractDigest: dependencies.events.digestsFor(currentProjectComponents().projectId).runtimeContractDigest
   }
 }
 

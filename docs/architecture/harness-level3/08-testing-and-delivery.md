@@ -301,7 +301,7 @@ Subagent 创建的 `READY` Run 必须设置 `initial_step_pending`。即使没�
 必须验证：
 
 - `read_only` 只自动通过只读。
-- `project_write` 自动通过工作区读写及以下范围。
+- `workspace_write` 自动通过工作区读写及以下范围。
 - `external` 自动通过外部及以下范围。
 - `ask` 始终等待用户。
 - `auto_approve` 在同一事务中只创建 `state=WAITING`、`wait_reason=policy_review` 的 Call，并使 `auto_review_passed=null`。事务不得创建 ModelAttempt、operation、Profile、Cache 或 Review 实体。Policy Runtime 只能在该事务提交后解析 Auto Review 模型并派发 Provider。模型解析、Provider 初始化或 API key 初始化失败必须提交 `auto_review_passed=false`，并把 Call 改为 `state=WAITING`、`wait_reason=user_input`。

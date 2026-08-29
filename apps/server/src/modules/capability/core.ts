@@ -105,29 +105,50 @@ export function registerCoreCapabilities(
     readonly logs?: StructuredLogRecorder
     readonly lspPool?: LspClientPool
   }
-): void {
-  const skillDiscovery = discoverWorkspaceSkills(dependencies.workspacePaths())
-  const skillsById = new Map(skillDiscovery.skills.map((skill) => [skill.id, skill]))
-  for (const conflict of skillDiscovery.conflicts) {
-    tryWriteLog(dependencies.logs, {
-      level: 'warn',
-      class: 'diagnostic',
-      event: 'capability.skill_conflict',
-      component: 'capability-registry',
-      capabilityId: conflict.id,
-      sourceDigest: conflict.selectedDiscoveryDigest
-    })
+): { readonly refreshWorkspaceSkills: (workspacePaths: readonly string[]) => void } {
+  let skillsById = new Map<string, ProjectSkill>()
+  const logSkillConflicts = (conflicts: readonly { readonly id: string; readonly selectedDiscoveryDigest: string }[]): void => {
+    for (const conflict of conflicts) {
+      tryWriteLog(dependencies.logs, {
+        level: 'warn',
+        class: 'diagnostic',
+        event: 'capability.skill_conflict',
+        component: 'capability-registry',
+        capabilityId: conflict.id,
+        sourceDigest: conflict.selectedDiscoveryDigest
+      })
+    }
   }
+  const skillSearchAdapter = new CapabilitySearchAdapter(
+    registry,
+    dependencies.store,
+    dependencies.capabilityInputSettings,
+    dependencies.policyForCapability,
+    skillsById,
+    dependencies.logs
+  )
+  const registerWorkspaceSkills = (workspacePaths: readonly string[]): void => {
+    const discovery = discoverWorkspaceSkills(workspacePaths)
+    for (const entry of registry.catalog('skill')) registry.unregister(entry.capability_id)
+    skillsById = new Map(discovery.skills.map((skill) => [skill.id, skill]))
+    skillSearchAdapter.replaceSkills(skillsById)
+    logSkillConflicts(discovery.conflicts)
+    for (const skill of discovery.skills) {
+      const definition = skillDefinition(skill)
+      registry.register(
+        definition,
+        new SkillInstructionAdapter(skill),
+        createCapabilityAdapterManifest(definition)
+      )
+    }
+  }
+  const skillDiscovery = discoverWorkspaceSkills(dependencies.workspacePaths())
+  logSkillConflicts(skillDiscovery.conflicts)
+  skillsById = new Map(skillDiscovery.skills.map((skill) => [skill.id, skill]))
+  skillSearchAdapter.replaceSkills(skillsById)
   registry.register(
     capabilitySearchDefinition,
-    new CapabilitySearchAdapter(
-      registry,
-      dependencies.store,
-      dependencies.capabilityInputSettings,
-      dependencies.policyForCapability,
-      skillsById,
-      dependencies.logs
-    ),
+    skillSearchAdapter,
     createCapabilityAdapterManifest(capabilitySearchDefinition, HarnessConfigSchema.properties.capabilityInput)
   )
   registry.register(
@@ -219,10 +240,11 @@ export function registerCoreCapabilities(
     createCapabilityAdapterManifest(compactCommandDefinition)
   )
   for (const skill of skillDiscovery.skills) {
+    const definition = skillDefinition(skill)
     registry.register(
-      skillDefinition(skill),
+      definition,
       new SkillInstructionAdapter(skill),
-      createCapabilityAdapterManifest(skillDefinition(skill))
+      createCapabilityAdapterManifest(definition)
     )
   }
   registry.register(
@@ -230,6 +252,7 @@ export function registerCoreCapabilities(
     new LspRequestAdapter(dependencies.lspSettings, dependencies.lspPool),
     createCapabilityAdapterManifest(lspRequestDefinition, HarnessConfigSchema.properties.lspServers)
   )
+  return { refreshWorkspaceSkills: registerWorkspaceSkills }
 }
 
 const capabilitySearchDefinition: CapabilityDefinition = {
@@ -328,7 +351,7 @@ const updatePlanDefinition: CapabilityDefinition = {
   modelSurfaces: ['callable_schema'],
   inputSchema: planInputSchema,
   adapterId: 'core.update-plan',
-  staticEffectScope: 'project_write',
+  staticEffectScope: 'workspace_write',
   concurrencyAnalyzerId: 'core.agent-capabilities',
   defaultAssignment: 'all_new_agents',
   timeoutMs: 5000,
@@ -421,7 +444,7 @@ const subagentCreateDefinition: CapabilityDefinition = {
     initialPrompt: Type.Optional(Type.String({ minLength: 1 })),
     initialMessage: Type.Optional(Type.String({ minLength: 1 }))
   }, { additionalProperties: false }),
-  adapterId: 'core.subagent-create', staticEffectScope: 'project_write',
+  adapterId: 'core.subagent-create', staticEffectScope: 'workspace_write',
   concurrencyAnalyzerId: 'core.agent-capabilities', defaultAssignment: 'all_new_agents',
   timeoutMs: 30000, outputLimitBytes: 262144
 }
@@ -434,7 +457,7 @@ const subagentMessageDefinition: CapabilityDefinition = {
   inputSchema: Type.Object({
     targetAgentId: Type.String({ minLength: 1 }), message: Type.String({ minLength: 1 })
   }, { additionalProperties: false }),
-  adapterId: 'core.subagent-message', staticEffectScope: 'project_write',
+  adapterId: 'core.subagent-message', staticEffectScope: 'workspace_write',
   concurrencyAnalyzerId: 'core.agent-capabilities', defaultAssignment: 'all_new_agents',
   timeoutMs: 30000, outputLimitBytes: 262144
 }
@@ -445,7 +468,7 @@ const subagentBroadcastDefinition: CapabilityDefinition = {
   searchHints: ['agent', 'message', 'broadcast'], loadMode: 'eager',
   modelSurfaces: ['callable_schema'],
   inputSchema: Type.Object({ message: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
-  adapterId: 'core.subagent-broadcast', staticEffectScope: 'project_write',
+  adapterId: 'core.subagent-broadcast', staticEffectScope: 'workspace_write',
   concurrencyAnalyzerId: 'core.agent-capabilities', defaultAssignment: 'all_new_agents',
   timeoutMs: 30000, outputLimitBytes: 262144
 }
@@ -478,15 +501,22 @@ const compactCommandDefinition: CapabilityDefinition = {
 class CapabilitySearchAdapter implements CapabilityAdapter {
   readonly #loadedSkillDigests = new Map<string, string>()
   readonly #skillLoadMutex = new Mutex()
+  #skills: ReadonlyMap<string, ProjectSkill>
 
   constructor(
     private readonly registry: CapabilityRegistry,
     private readonly store: LensStore,
     private readonly settings: (() => { readonly searchResultMaxTokens: number }) | undefined,
     private readonly policyForCapability?: (agentId: string, capabilityId: string) => PolicyValue | undefined,
-    private readonly skills: ReadonlyMap<string, ProjectSkill> = new Map(),
+    skills: ReadonlyMap<string, ProjectSkill> = new Map(),
     private readonly logs?: StructuredLogRecorder
-  ) {}
+  ) {
+    this.#skills = skills
+  }
+
+  replaceSkills(skills: ReadonlyMap<string, ProjectSkill>): void {
+    this.#skills = skills
+  }
 
   async execute(input: AdapterInput): Promise<AdapterOutput> {
     const query = String(input.arguments.query)
@@ -520,7 +550,7 @@ class CapabilitySearchAdapter implements CapabilityAdapter {
       ? []
       : await this.#skillLoadMutex.runExclusive(async () => {
           const preparedSkills = requested.flatMap((capabilityId) => {
-            const skill = this.skills.get(capabilityId)
+            const skill = this.#skills.get(capabilityId)
             if (skill === undefined) return []
             const loadedSkill = loadProjectSkill(skill)
             const definition = skillDefinition(loadedSkill)

@@ -11,6 +11,7 @@ export interface LogFields {
   readonly httpStatus?: number
   readonly correlationId?: string
   readonly clientId?: string
+  readonly projectId?: string
   readonly taskId?: string
   readonly agentId?: string
   readonly runId?: string
@@ -150,7 +151,7 @@ export function tryWriteLog(recorder: StructuredLogRecorder | undefined, input: 
 
 const LOG_INPUT_KEYS = [
   'level', 'class', 'event', 'component', 'method', 'route', 'httpStatus',
-  'correlationId', 'clientId', 'taskId', 'agentId', 'runId', 'stepId',
+  'correlationId', 'clientId', 'projectId', 'taskId', 'agentId', 'runId', 'stepId',
   'attemptId', 'attemptKind', 'attemptOrdinal', 'attemptReason', 'callId',
   'parentCallId', 'providerCallId', 'callOrdinal', 'capabilityId', 'adapterId',
   'modelReference', 'state', 'outcome', 'waitReason', 'outcomeUnknown',

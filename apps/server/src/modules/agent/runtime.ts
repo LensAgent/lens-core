@@ -200,7 +200,9 @@ type AgentAttemptReason = 'initial' | 'provider_retry' | 'fallback' | 'reactive_
 export class AgentRuntime {
   readonly #locks = new Map<string, Mutex>()
   readonly #scheduled = new Set<string>()
+  readonly #pendingKick = new Set<string>()
   readonly #controllers = new Map<string, Set<AbortController>>()
+  readonly #operations = new Set<Promise<unknown>>()
   readonly #reviewInputs = new Map<string, Readonly<Record<string, unknown>>>()
   readonly #compactForks = new Map<string, Promise<{
     readonly attemptId: string
@@ -210,9 +212,12 @@ export class AgentRuntime {
     readonly sourceContextHighWater: number
   }>>()
   #stopping = false
+  #fenced = false
+
+  private readonly store: LensStore
 
   constructor(
-    private readonly store: LensStore,
+    store: LensStore,
     private readonly config: ConfigRuntime,
     private readonly registry: CapabilityRegistry,
     private readonly execution: DirectCallRuntime,
@@ -222,16 +227,46 @@ export class AgentRuntime {
     private readonly planPromptCache: typeof planProviderPromptCache = planProviderPromptCache,
     readonly agentOps: AgentOpsRecorder = new AgentOpsRecorder(),
     private readonly logs?: StructuredLogRecorder
-  ) {}
+  ) {
+    this.store = new Proxy(store, {
+      get: (target, property) => {
+        if (this.#isFenced()) {
+          throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime has been fenced.', 503)
+        }
+        const value: unknown = Reflect.get(target, property, target)
+        if (typeof value !== 'function') return value
+        return (...args: readonly unknown[]): unknown => {
+          if (this.#isFenced()) {
+            throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime has been fenced.', 503)
+          }
+          const callable = value as (...args: readonly unknown[]) => unknown
+          return Reflect.apply(callable, target, args)
+        }
+      }
+    })
+  }
 
   kick(agentId: string): void {
-    if (this.#stopping) return
-    if (this.#scheduled.has(agentId)) return
+    if (this.#isStoppingOrFenced()) return
+    if (this.#scheduled.has(agentId)) {
+      this.#pendingKick.add(agentId)
+      return
+    }
     this.#scheduled.add(agentId)
     queueMicrotask(() => {
+      if (this.#isStoppingOrFenced()) {
+        this.#scheduled.delete(agentId)
+        this.#pendingKick.delete(agentId)
+        return
+      }
       const lock = this.#locks.get(agentId) ?? new Mutex()
       this.#locks.set(agentId, lock)
-      void lock.runExclusive(() => this.#run(agentId)).finally(() => this.#scheduled.delete(agentId))
+      void lock.runExclusive(() => this.#run(agentId))
+        .catch((error: unknown) => this.#logUnhandled(error, agentId))
+        .finally(() => {
+          this.#scheduled.delete(agentId)
+          if (this.#pendingKick.delete(agentId)) this.kick(agentId)
+        })
     })
   }
 
@@ -241,13 +276,20 @@ export class AgentRuntime {
       for (const controller of controllers) controller.abort()
     }
     const deadline = Date.now() + graceMs
-    while ((this.#scheduled.size > 0 || this.#activeControllerCount() > 0) && Date.now() < deadline) {
+    while ((this.#scheduled.size > 0
+      || this.#activeControllerCount() > 0
+      || this.#operations.size > 0) && Date.now() < deadline) {
       await new Promise((resolveWait) => setTimeout(resolveWait, 10))
     }
+    this.#fenced = true
   }
 
   unconfirmedAttemptIds(): readonly string[] {
     return [...this.#controllers.keys()].filter((key) => !key.startsWith('auto-review:'))
+  }
+
+  hasActiveOperations(): boolean {
+    return this.#scheduled.size > 0 || this.#activeControllerCount() > 0 || this.#operations.size > 0
   }
 
   abortAttempts(attemptIds: readonly string[]): void {
@@ -310,7 +352,26 @@ export class AgentRuntime {
     }
   }
 
-  async compact(
+  compact(
+    agentId: string,
+    expectedContextRevision: number,
+    pivotTurnGroupId?: string
+  ): Promise<Readonly<Record<string, unknown>>> {
+    if (this.#isStoppingOrFenced()) {
+      return Promise.reject(lensError('STORE_UNAVAILABLE', 'The Agent Runtime is shutting down.', 503))
+    }
+    return this.#trackOperation(this.#compact(agentId, expectedContextRevision, pivotTurnGroupId))
+  }
+
+  #isFenced(): boolean {
+    return this.#fenced
+  }
+
+  #isStoppingOrFenced(): boolean {
+    return this.#stopping || this.#fenced
+  }
+
+  async #compact(
     agentId: string,
     expectedContextRevision: number,
     pivotTurnGroupId?: string
@@ -318,6 +379,9 @@ export class AgentRuntime {
     const lock = this.#locks.get(agentId) ?? new Mutex()
     this.#locks.set(agentId, lock)
     return lock.runExclusive(async () => {
+      if (this.#isStoppingOrFenced()) {
+        throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime is shutting down.', 503)
+      }
       const configSnapshot = structuredClone(this.config.current)
       const configDigest = digestJson(configSnapshot)
       const model = configSnapshot.roles.compactor.model
@@ -413,7 +477,17 @@ export class AgentRuntime {
     })
   }
 
-  async createSubagent(input: CoreSubagentCreateInput): Promise<Readonly<Record<string, unknown>>> {
+  createSubagent(input: CoreSubagentCreateInput): Promise<Readonly<Record<string, unknown>>> {
+    if (this.#isStoppingOrFenced()) {
+      return Promise.reject(lensError('STORE_UNAVAILABLE', 'The Agent Runtime is shutting down.', 503))
+    }
+    return this.#trackOperation(this.#createSubagent(input))
+  }
+
+  async #createSubagent(input: CoreSubagentCreateInput): Promise<Readonly<Record<string, unknown>>> {
+    if (this.#isStoppingOrFenced()) {
+      throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime is shutting down.', 503)
+    }
     const configSnapshot = structuredClone(this.config.current)
     const role = configSnapshot.roles.subagent
     const model = input.model ?? role.model
@@ -499,7 +573,9 @@ export class AgentRuntime {
     })
     let compacted = this.#compactForks.get(key)
     if (compacted === undefined) {
-      compacted = this.#buildCompactFork(input.parentAgentId, source, compactorModel, configSnapshot, configDigest)
+      compacted = this.#trackOperation(
+        this.#buildCompactFork(input.parentAgentId, source, compactorModel, configSnapshot, configDigest)
+      )
       this.#compactForks.set(key, compacted)
       void compacted.catch(() => this.#compactForks.delete(key))
     }
@@ -526,6 +602,9 @@ export class AgentRuntime {
     readonly sourceContextRevision: number
     readonly sourceContextHighWater: number
   }> {
+    if (this.#isStoppingOrFenced()) {
+      throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime is shutting down.', 503)
+    }
     const operationId = createId('operation')
     const prompt = JSON.stringify(source.segments)
     const maximumOutputTokens = configuredPositiveInt(
@@ -572,6 +651,7 @@ export class AgentRuntime {
         tokenEstimate: source.preflight_token_estimate as Readonly<Record<string, unknown>>
       })
     }) as unknown as OperationAttemptLike
+    if (this.#isFenced()) throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime has been fenced.', 503)
     try {
       const completedAttemptId = await this.#runCompactionOperation(
         attempt,
@@ -596,6 +676,7 @@ export class AgentRuntime {
   }
 
   async #maybeAutomaticCompaction(agentId: string, runId: string): Promise<boolean> {
+    if (this.#isStoppingOrFenced()) return false
     const configSnapshot = structuredClone(this.config.current)
     const configDigest = digestJson(configSnapshot)
     const model = configSnapshot.roles.compactor.model
@@ -623,10 +704,12 @@ export class AgentRuntime {
         )
       )
     } catch {
+      if (this.#isStoppingOrFenced()) return false
       await this.store.failAutomaticCompaction(runId)
       return false
     }
     if (source.eligible !== true || source.changed !== true) return true
+    if (this.#isStoppingOrFenced()) return false
     const operationId = createId('operation')
     const prompt = JSON.stringify(source.segments)
     const maximumOutputTokens = configuredPositiveInt(
@@ -650,6 +733,7 @@ export class AgentRuntime {
     let attemptId: string | undefined
     let completedAttemptId: string | undefined
     try {
+      if (this.#isStoppingOrFenced()) return false
       const attempt = await this.store.prepareManualCompactionAttempt({
         agentId,
         operationId,
@@ -678,6 +762,7 @@ export class AgentRuntime {
         })
       }) as unknown as OperationAttemptLike
       attemptId = attempt.attempt_id
+      if (this.#isStoppingOrFenced()) return false
       completedAttemptId = await this.#runCompactionOperation(
         attempt,
         prompt,
@@ -710,6 +795,7 @@ export class AgentRuntime {
   }
 
   async #tryReactiveCompaction(agentId: string, runId: string, stepId: string): Promise<boolean> {
+    if (this.#isStoppingOrFenced()) return false
     const configSnapshot = structuredClone(this.config.current)
     const configDigest = digestJson(configSnapshot)
     const model = configSnapshot.roles.compactor.model
@@ -739,13 +825,16 @@ export class AgentRuntime {
         )
       )
     } catch {
+      if (this.#isFenced()) return false
       await this.store.failStepPreparation(stepId, 'COMPACTION_FAILED')
       return false
     }
     if (source.changed !== true) {
+      if (this.#isFenced()) return false
       await this.store.failStepPreparation(stepId, 'MODEL_CONTEXT_LIMIT')
       return false
     }
+    if (this.#isStoppingOrFenced()) return false
     const operationId = createId('operation')
     const prompt = JSON.stringify(source.segments)
     const maximumOutputTokens = configuredPositiveInt(
@@ -769,6 +858,7 @@ export class AgentRuntime {
     let attemptId: string | undefined
     let completedAttemptId: string | undefined
     try {
+      if (this.#isStoppingOrFenced()) return false
       const attempt = await this.store.prepareManualCompactionAttempt({
         agentId,
         operationId,
@@ -798,6 +888,7 @@ export class AgentRuntime {
         })
       }) as unknown as OperationAttemptLike
       attemptId = attempt.attempt_id
+      if (this.#isStoppingOrFenced()) return false
       completedAttemptId = await this.#runCompactionOperation(
         attempt,
         prompt,
@@ -821,6 +912,7 @@ export class AgentRuntime {
       })
       return true
     } catch {
+      if (this.#isFenced()) return false
       if (attemptId === undefined || completedAttemptId !== undefined) {
         await this.store.failStepPreparation(stepId, 'COMPACTION_FAILED')
       }
@@ -847,6 +939,7 @@ export class AgentRuntime {
     )
     const configDigest = digestJson(configSnapshot)
     for (let index = 0; index < plan.length; index += 1) {
+      if (this.#isFenced()) throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime has been fenced.', 503)
       const planned = plan[index]
       if (planned === undefined) break
       if (index > 0) {
@@ -882,6 +975,7 @@ export class AgentRuntime {
           }) as unknown as OperationAttemptLike
           sampling = nextSampling
         } catch (error) {
+          if (this.#isFenced()) throw error
           await this.store.failOperationModelAttempt(
             attempt.attempt_id,
             isLensError(error) ? error.code : 'COMPACTION_FAILED',
@@ -890,6 +984,7 @@ export class AgentRuntime {
           throw error
         }
       }
+      if (this.#isFenced()) throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime has been fenced.', 503)
       const controller = new AbortController()
       const releaseController = this.#trackController(attempt.attempt_id, controller)
       let contentStarted = false
@@ -919,6 +1014,7 @@ export class AgentRuntime {
         })
         let summary = ''
         for await (const event of response.stream) {
+          if (this.#isFenced()) throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime has been fenced.', 503)
           if (event.kind === 'text_delta') {
             if (!contentStarted) {
               await this.store.markAttemptContentStarted(attempt.attempt_id)
@@ -932,6 +1028,7 @@ export class AgentRuntime {
           }
         }
         const usage = await response.usage
+        if (this.#isFenced()) throw lensError('STORE_UNAVAILABLE', 'The Agent Runtime has been fenced.', 503)
         await this.store.completeCompactionAttempt(
           attempt.attempt_id,
           summary,
@@ -940,7 +1037,7 @@ export class AgentRuntime {
         )
         return attempt.attempt_id
       } catch (error) {
-        if (controller.signal.aborted) throw error
+        if (controller.signal.aborted || this.#isFenced()) throw error
         const failure = normalizeModelFailure(error)
         const canRetry = this.#acceptsRetry()
           && !contentStarted
@@ -963,8 +1060,10 @@ export class AgentRuntime {
     agentId: string,
     decisions: readonly ProjectionDecision[]
   ): void {
-    if (decisions.length === 0) return
-    void this.store.cacheProjectionDecisions(agentId, decisions).catch(() => {
+    if (decisions.length === 0 || this.#isFenced()) return
+    const operation = this.store.cacheProjectionDecisions(agentId, decisions)
+    const tracked = this.#trackOperation(operation)
+    void tracked.catch(() => {
       this.events.publish({
         kind: 'runtime.notice',
         code: 'projection_cache_failed',
@@ -1347,7 +1446,7 @@ export class AgentRuntime {
 
   async #run(agentId: string): Promise<void> {
     for (;;) {
-      if (this.#stopping) return
+      if (this.#isStoppingOrFenced()) return
       const run = this.store.readyRunForAgent(agentId) as unknown as RunLike | null
       if (run === null) return
       let configSnapshot = structuredClone(this.config.current)
@@ -1363,7 +1462,9 @@ export class AgentRuntime {
       } | undefined
       try {
         prepared = await this.store.withContextPreparationLock(agentId, async () => {
+          if (this.#isStoppingOrFenced()) return undefined
           if (!await this.#maybeAutomaticCompaction(agentId, run.run_id)) return undefined
+          if (this.#isStoppingOrFenced()) return undefined
           configSnapshot = structuredClone(this.config.current)
           configDigest = digestJson(configSnapshot)
           const step = await this.store.beginStep(run.run_id) as unknown as StepLike
@@ -1441,15 +1542,21 @@ export class AgentRuntime {
           return { step, source, agent, attempt, sampling, sourceDigest }
         })
       } catch (error) {
+        if (this.#isFenced()) return
         if (preparedStepId !== undefined) {
-          await this.store.failStepPreparation(
-            preparedStepId,
-            isLensError(error) ? error.code : 'MODEL_STREAM_FAILED'
-          )
+          try {
+            await this.store.failStepPreparation(
+              preparedStepId,
+              isLensError(error) ? error.code : 'MODEL_STREAM_FAILED'
+            )
+            this.kick(agentId)
+          } catch (failureError) {
+            this.#logUnhandled(failureError, agentId)
+          }
         }
         return
       }
-      if (prepared === undefined) return
+      if (prepared === undefined || this.#isFenced()) return
       const { step, agent } = prepared
       let { source, attempt, sampling, sourceDigest } = prepared
       const callIds: string[] = []
@@ -1548,7 +1655,9 @@ export class AgentRuntime {
             }
           }
         } else if (created.initialState === 'QUEUED') {
-          void this.execution.kick(created.callId)
+          void this.execution.kick(created.callId).catch((error: unknown) => {
+            this.#logUnhandled(error, agent.agent.agent_id)
+          })
         }
         if (pending.providerExecuted === true) {
           await completePendingProviderResult(pending.providerCallId)
@@ -1723,6 +1832,7 @@ export class AgentRuntime {
         }
       }
       for (;;) {
+        if (this.#isFenced()) return
         const controller = new AbortController()
         const releaseController = this.#trackController(attempt.attempt_id, controller)
         this.#abortIfAttemptTerminal(attempt.attempt_id, controller)
@@ -1755,6 +1865,7 @@ export class AgentRuntime {
             abortSignal: controller.signal
           })
           for await (const event of result.stream) {
+            if (this.#isFenced()) return
             if (event.kind === 'text_delta') {
               if (!contentStarted) {
                 await this.store.markAttemptContentStarted(attempt.attempt_id)
@@ -1876,9 +1987,12 @@ export class AgentRuntime {
           })
         } catch (error) {
           if (controller.signal.aborted) {
-            await this.store.persistPartialModelOutput(attempt.attempt_id, text, thinking).catch(() => {})
+            if (!this.#isFenced()) {
+              await this.store.persistPartialModelOutput(attempt.attempt_id, text, thinking).catch(() => {})
+            }
             return
           }
+          if (this.#isFenced()) return
           const failure = normalizeModelFailure(error)
           const next = attemptPlan[attemptPlanIndex + 1]
           if (this.#acceptsRetry() && !contentStarted && callIds.length === 0
@@ -1976,8 +2090,14 @@ export class AgentRuntime {
               retrying = true
             } catch (preparationError) {
               const code = isLensError(preparationError) ? preparationError.code : 'MODEL_STREAM_FAILED'
-              if (prepared === undefined) await this.store.failStepPreparation(step.step_id, code)
-              else await this.#failModelStream(prepared.attempt_id, code, '')
+              if (this.#isFenced()) return
+              if (prepared === undefined) {
+                await this.store.failStepPreparation(step.step_id, code)
+                this.kick(agentId)
+              } else {
+                await this.#failModelStream(prepared.attempt_id, code, '')
+                this.kick(agentId)
+              }
               return
             }
           } else if (this.#acceptsRetry() && !contentStarted && callIds.length === 0
@@ -2026,8 +2146,14 @@ export class AgentRuntime {
               retrying = true
             } catch (preparationError) {
               const code = isLensError(preparationError) ? preparationError.code : 'MODEL_STREAM_FAILED'
-              if (prepared === undefined) await this.store.failStepPreparation(step.step_id, code)
-              else await this.#failModelStream(prepared.attempt_id, code, '')
+              if (this.#isFenced()) return
+              if (prepared === undefined) {
+                await this.store.failStepPreparation(step.step_id, code)
+                this.kick(agentId)
+              } else {
+                await this.#failModelStream(prepared.attempt_id, code, '')
+                this.kick(agentId)
+              }
               return
             }
           } else {
@@ -2037,6 +2163,7 @@ export class AgentRuntime {
               // The primary stream failure still owns terminalization.
             }
             await this.#failModelStream(attempt.attempt_id, failure.code, text)
+            this.kick(agentId)
             return
           }
         } finally {
@@ -2047,7 +2174,9 @@ export class AgentRuntime {
       }
       for (const callId of callIds) {
         if (providerProgramCallIds.has(callId)) continue
-        void this.execution.kick(callId)
+        void this.execution.kick(callId).catch((error: unknown) => {
+          this.#logUnhandled(error, agentId)
+        })
       }
       const yielded = await this.store.yieldStepIfReady(step.step_id)
       if (yielded.yielded) continue
@@ -2167,13 +2296,14 @@ export class AgentRuntime {
       this.#reviewInputs.set(callId, reviewInput)
       try {
         const reviewSampling = this.#autoReviewSamplingInput(reviewInput, reviewModel, configSnapshot)
-        void this.#runAutoReview(
+        const reviewOperation = this.#trackOperation(this.#runAutoReview(
           callId,
           Number(call.revision),
           reviewModel,
           configSnapshot,
           reviewSampling
-        )
+        ))
+        void reviewOperation.catch((error: unknown) => this.#logUnhandled(error, agent.agent.agent_id))
       } catch {
         this.#reviewInputs.delete(callId)
         try {
@@ -2211,12 +2341,14 @@ export class AgentRuntime {
     initialSampling: AutoReviewSamplingInput
   ): Promise<void> {
     try {
+      if (this.#isFenced()) return
       const reviewInput = this.#reviewInputs.get(callId)
       if (reviewInput === undefined) throw new TypeError('Auto Review input is unavailable.')
       const plan = this.#operationPlan(initialModel, configSnapshot.roles['auto-review'].providerRouting)
       const deadline = Date.now() + configuredPositiveInt(configSnapshot.autoReview.timeoutMs, 30000)
       let sampling = initialSampling
       for (let index = 0; index < plan.length; index += 1) {
+        if (this.#isFenced()) return
         const planned = plan[index]
         if (planned === undefined) break
         if (index > 0) {
@@ -2226,6 +2358,7 @@ export class AgentRuntime {
         }
         const remainingMs = deadline - Date.now()
         if (remainingMs <= 0) {
+          if (this.#isFenced()) return
           await this.store.completeAutoReviewPolicy(callId, expectedRevision, false)
           return
         }
@@ -2263,15 +2396,22 @@ export class AgentRuntime {
           const parsed = await Promise.race([review, timeoutPromise])
           const decision = autoReviewDecision(parsed)
           if (timeout !== undefined) clearTimeout(timeout)
+          if (this.#isFenced()) return
           const call = await this.store.completeAutoReviewPolicy(
             callId,
             expectedRevision,
             Date.now() < deadline && decision === 'approve'
           )
-          if (call.state === 'QUEUED') void this.execution.kick(callId)
+          if (call.state === 'QUEUED') {
+            void this.execution.kick(callId).catch((error: unknown) => {
+              this.#logUnhandled(error)
+            })
+          }
           return
         } catch (error) {
+          if (this.#isFenced()) return
           if (error === timeoutError) {
+            if (this.#isFenced()) return
             await this.store.completeAutoReviewPolicy(callId, expectedRevision, false)
             return
           }
@@ -2285,6 +2425,7 @@ export class AgentRuntime {
             && index + 1 < plan.length
             && Date.now() < deadline
           if (!canRetry) {
+            if (this.#isFenced()) return
             await this.store.completeAutoReviewPolicy(callId, expectedRevision, false)
             return
           }
@@ -2293,11 +2434,14 @@ export class AgentRuntime {
           releaseController()
         }
       }
-    } catch {
+    } catch (error) {
+      if (this.#isFenced()) return
+      this.#logUnhandled(error)
       try {
         await this.store.completeAutoReviewPolicy(callId, expectedRevision, false)
-      } catch {
+      } catch (completionError) {
         // A concurrent Call/Run cancellation owns the terminal state.
+        this.#logUnhandled(completionError)
       }
     } finally {
       this.#reviewInputs.delete(callId)
@@ -2305,6 +2449,7 @@ export class AgentRuntime {
   }
 
   async #failModelStream(attemptId: string, errorCode: string, partialText: string): Promise<void> {
+    if (this.#isFenced()) return
     const cancelled: FailModelStreamResult = await this.store.failModelStream(
       attemptId,
       errorCode,
@@ -2315,7 +2460,18 @@ export class AgentRuntime {
   }
 
   #acceptsRetry(): boolean {
-    return !this.#stopping
+    return !this.#isStoppingOrFenced()
+  }
+
+  #logUnhandled(error: unknown, agentId?: string): void {
+    tryWriteLog(this.logs, {
+      level: 'error',
+      class: 'diagnostic',
+      event: 'agent.runtime.unhandled',
+      component: 'agent-runtime',
+      ...(agentId === undefined ? {} : { agentId }),
+      ...(isLensError(error) ? { errorCode: error.code } : {})
+    })
   }
 
   #trackController(attemptId: string, controller: AbortController): () => void {
@@ -2337,6 +2493,15 @@ export class AgentRuntime {
     let count = 0
     for (const controllers of this.#controllers.values()) count += controllers.size
     return count
+  }
+
+  #trackOperation<T>(operation: Promise<T>): Promise<T> {
+    this.#operations.add(operation)
+    void operation.then(
+      () => this.#operations.delete(operation),
+      () => this.#operations.delete(operation)
+    )
+    return operation
   }
 
 }

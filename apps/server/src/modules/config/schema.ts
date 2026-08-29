@@ -133,10 +133,11 @@ const ProviderSchema = Type.Object(
 
 const PolicyValueSchema = Type.Union([
   Type.Literal('read_only'),
-  Type.Literal('project_write'),
+  Type.Literal('workspace_write'),
   Type.Literal('external'),
   Type.Literal('ask'),
-  Type.Literal('auto_approve')
+  Type.Literal('auto_approve'),
+  Type.Literal('full_access')
 ])
 
 const PersistenceSchema = Type.Object({
@@ -180,7 +181,13 @@ export const HarnessConfigSchema = Type.Object(
     executor: Type.Object(
       {
         address: Type.String({ minLength: 1 }),
-        identityPath: Type.Optional(Type.String({ minLength: 1 }))
+        identityPath: Type.Optional(Type.String({ minLength: 1 })),
+        tls: Type.Optional(Type.Object({
+          enabled: Type.Boolean(),
+          caFile: Type.Optional(NullableString),
+          certFile: Type.Optional(NullableString),
+          keyFile: Type.Optional(NullableString)
+        }, { additionalProperties: false }))
       },
       { additionalProperties: false }
     ),

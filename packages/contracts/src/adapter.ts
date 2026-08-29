@@ -73,7 +73,7 @@ export function adapterManifestIssues(
   const effectScopes = enumArray(
     value.effectScopes,
     'effect_scopes',
-    ['read_only', 'project_write', 'external', 'full'],
+    ['read_only', 'workspace_write', 'external', 'full'],
     issues
   )
   if (capabilities !== null && capabilities.some((item) => item.length === 0)) issues.push('capability_invalid')

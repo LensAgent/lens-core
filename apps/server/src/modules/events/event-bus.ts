@@ -40,29 +40,20 @@ interface Subscriber {
 
 export interface EventPublisher {
   updateCommittedRevision(revision: bigint, projectId?: string): void
-  publish(publication: RuntimeEventPublication): void
+  publish(publication: RuntimeEventPublication, projectId?: string): void
 }
 
 export class EventBus implements EventPublisher {
   readonly instanceEpoch = createId('epoch')
   readonly #mutex = new Mutex()
   readonly #subscribers = new Map<string, Subscriber>()
-  // Every Project has its own separate SQLite database and therefore its own
-  // independent `state_revision` — this bus is process-wide (one instance
-  // shared across every Project's ProjectScopedEventBus wrapper), so it must
-  // track that per-Project, not as a single scalar. A single shared scalar
-  // here previously meant `subscription.ready`/`heartbeat` notices always
-  // reported whichever Project most recently committed a write — wrong for
-  // every other Project's subscribers, and the direct cause of
-  // CLIENT_RESYNC_REQUIRED ("Snapshot state revision precedes
-  // subscription.ready") firing deterministically for any Project that
-  // wasn't the last one written to. `#globalStateRevision` is kept only as a
-  // fallback for the (currently theoretical) case of a subscriber with no
-  // Project scope at all.
+  // Project state and metadata are kept separately because the EventBus is
+  // shared while the active Capability contract is Project-specific.
   readonly #stateRevisionByProject = new Map<string, bigint>()
   #globalStateRevision = 0n
   #metadataRevision = 0n
   #digests: RuntimeDigests
+  readonly #digestsByProject = new Map<string, RuntimeDigests>()
   #heartbeat: NodeJS.Timeout | undefined
 
   constructor(
@@ -82,6 +73,10 @@ export class EventBus implements EventPublisher {
 
   get digests(): RuntimeDigests {
     return this.#digests
+  }
+
+  digestsFor(projectId?: string): RuntimeDigests {
+    return projectId === undefined ? this.#digests : this.#digestsByProject.get(projectId) ?? this.#digests
   }
 
   start(): void {
@@ -114,17 +109,22 @@ export class EventBus implements EventPublisher {
     return this.#stateRevisionByProject.get(projectId) ?? this.#globalStateRevision
   }
 
-  async updateMetadata(digests: RuntimeDigests): Promise<void> {
+  async updateMetadata(digests: RuntimeDigests, projectId?: string): Promise<void> {
     await this.#mutex.runExclusive(() => {
       this.#metadataRevision += 1n
-      this.#digests = Object.freeze({ ...digests })
+      const frozen = Object.freeze({ ...digests })
+      if (projectId === undefined) this.#digests = frozen
+      else this.#digestsByProject.set(projectId, frozen)
     })
   }
 
-  async withMetadataSnapshot<T>(reader: (snapshot: RuntimeMetadataSnapshot) => Promise<T> | T): Promise<T> {
+  async withMetadataSnapshot<T>(
+    reader: (snapshot: RuntimeMetadataSnapshot) => Promise<T> | T,
+    projectId?: string
+  ): Promise<T> {
     return this.#mutex.runExclusive(() => reader({
       metadataRevision: String(this.#metadataRevision),
-      digests: { ...this.#digests }
+      digests: { ...this.digestsFor(projectId) }
     }))
   }
 
@@ -142,12 +142,13 @@ export class EventBus implements EventPublisher {
         bufferedBytes: 0
       }
       this.#subscribers.set(id, subscriber)
+      const digests = this.digestsFor(subscriber.projectId ?? undefined)
       this.#enqueue(subscriber, {
         kind: 'runtime.notice',
         code: 'subscription.ready',
-        config_digest: this.#digests.configDigest,
-        pair_digest: this.#digests.pairDigest,
-        runtime_contract_digest: this.#digests.runtimeContractDigest,
+        config_digest: digests.configDigest,
+        pair_digest: digests.pairDigest,
+        runtime_contract_digest: digests.runtimeContractDigest,
         occurred_at: now()
       })
       return {
@@ -188,8 +189,14 @@ export class EventBus implements EventPublisher {
 
   #enqueue(subscriber: Subscriber, publication: RuntimeEventPublication): void {
     if (subscriber.closed) return
+    const digests = this.digestsFor(subscriber.projectId ?? undefined)
     const event: RuntimeEvent = {
       ...publication,
+      ...(publication.kind === 'runtime.notice' ? {
+        config_digest: digests.configDigest,
+        pair_digest: digests.pairDigest,
+        runtime_contract_digest: digests.runtimeContractDigest
+      } : {}),
       instance_epoch: this.instanceEpoch,
       subscription_id: subscriber.id,
       sequence: ++subscriber.sequence,
@@ -205,9 +212,9 @@ export class EventBus implements EventPublisher {
       const finalEvent: RuntimeEvent = {
         kind: 'runtime.notice',
         code: 'snapshot_required',
-        config_digest: this.#digests.configDigest,
-        pair_digest: this.#digests.pairDigest,
-        runtime_contract_digest: this.#digests.runtimeContractDigest,
+        config_digest: digests.configDigest,
+        pair_digest: digests.pairDigest,
+        runtime_contract_digest: digests.runtimeContractDigest,
         occurred_at: now(),
         instance_epoch: this.instanceEpoch,
         subscription_id: subscriber.id,

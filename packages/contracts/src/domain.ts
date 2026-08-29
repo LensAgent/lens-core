@@ -35,8 +35,8 @@ export type RunStatus = RunState
 export type StepStatus = StepState
 /** @deprecated Use ModelAttemptState. The alias remains for adapter/source compatibility. */
 export type ModelAttemptStatus = ModelAttemptState
-export type PolicyValue = 'read_only' | 'project_write' | 'external' | 'ask' | 'auto_approve'
-export type EffectScope = 'read_only' | 'project_write' | 'external' | 'full'
+export type PolicyValue = 'read_only' | 'workspace_write' | 'external' | 'ask' | 'auto_approve' | 'full_access'
+export type EffectScope = 'read_only' | 'workspace_write' | 'external' | 'full'
 export type ResourceAccess = 'read' | 'write' | 'exclusive'
 
 export interface ResourceClaim {
@@ -66,6 +66,7 @@ export interface ChangedEntityRef {
     | 'task'
     | 'agent'
     | 'session'
+    | 'turn_group'
     | 'pending_message'
     | 'run'
     | 'step'

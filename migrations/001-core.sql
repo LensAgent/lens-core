@@ -254,6 +254,7 @@ CREATE TABLE call_partitions (
 
 CREATE TABLE calls (
   call_id TEXT PRIMARY KEY,
+  session_id TEXT REFERENCES sessions(session_id) ON DELETE RESTRICT,
   step_id TEXT REFERENCES steps(step_id) ON DELETE CASCADE,
   attempt_id TEXT REFERENCES model_attempts(attempt_id) ON DELETE CASCADE,
   partition_id TEXT REFERENCES call_partitions(partition_id) ON DELETE CASCADE,
@@ -265,10 +266,10 @@ CREATE TABLE calls (
   capability_definition_digest TEXT,
   arguments_json TEXT,
   policy_value TEXT CHECK (policy_value IS NULL OR policy_value IN (
-    'read_only', 'project_write', 'external', 'ask', 'auto_approve'
+    'read_only', 'workspace_write', 'external', 'ask', 'auto_approve', 'full_access'
   )),
   effect_scope TEXT CHECK (effect_scope IS NULL OR effect_scope IN (
-    'read_only', 'project_write', 'external', 'full'
+    'read_only', 'workspace_write', 'external', 'full'
   )),
   concurrency_json TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN (
@@ -299,8 +300,10 @@ CREATE TABLE calls (
     OR
     (source = 'user' AND step_id IS NULL AND attempt_id IS NULL
       AND partition_id IS NULL AND call_ordinal IS NULL AND provider_call_id IS NULL
+      AND session_id IS NOT NULL
       AND client_id IS NOT NULL AND client_request_id IS NOT NULL AND client_request_digest IS NOT NULL)
   ),
+  CHECK ((source = 'llm' AND session_id IS NULL) OR source = 'user'),
   CHECK (
     (capability_id IS NOT NULL AND capability_definition_digest IS NOT NULL)
     OR (source = 'llm' AND error_code IS NOT NULL)
@@ -481,6 +484,8 @@ CREATE UNIQUE INDEX idx_calls_attempt_ordinal ON calls(attempt_id, call_ordinal)
 CREATE UNIQUE INDEX idx_calls_provider_id ON calls(attempt_id, provider_call_id) WHERE provider_call_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_calls_direct_request ON calls(client_id, client_request_id)
   WHERE client_id IS NOT NULL AND client_request_id IS NOT NULL;
+CREATE INDEX idx_calls_session ON calls(session_id, created_at, call_id)
+  WHERE session_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_one_live_run_per_session ON runs(session_id)
   WHERE status IN ('READY', 'RUNNING', 'WAITING');
 CREATE UNIQUE INDEX idx_one_live_attempt_per_step ON model_attempts(step_id)

@@ -30,7 +30,7 @@ function findProtoPath(startDir: string): string {
 const here = dirname(fileURLToPath(import.meta.url))
 const PROTO_PATH = findProtoPath(here)
 
-export interface ExecutorReadFileResult { readonly content: string }
+export interface ExecutorReadFileResult { readonly content: string; readonly truncated: boolean }
 export interface ExecutorWriteFileResult { readonly relativePath: string; readonly bytes: number }
 export interface ExecutorEditFileResult { readonly relativePath: string; readonly replacements: number; readonly bytes: number }
 export interface ExecutorGlobResult { readonly matches: readonly string[]; readonly count: number; readonly truncated: boolean }
@@ -52,6 +52,8 @@ export interface ExecutorGitResult {
   readonly stdout: string
   readonly stderr: string
   readonly durationMs: number
+  readonly stdoutTruncated: boolean
+  readonly stderrTruncated: boolean
 }
 export interface ExecutorSearchResult {
   readonly results: readonly { readonly title: string; readonly url: string; readonly snippet: string }[]
@@ -77,27 +79,39 @@ export interface ExecutorChooseWorkspaceFolderResult {
 }
 
 interface RawExecutorClient extends grpc.Client {
-  health(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  readFile(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  writeFile(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  editFile(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  glob(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  grep(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  browseProject(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  runCommand(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  gitRun(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  internetSearch(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  listAllowedParent(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  validateWorkspacePaths(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  openInFileManager(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
-  chooseWorkspaceFolder(request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void): void
+  health(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  readFile(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  writeFile(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  editFile(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  glob(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  grep(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  browseProject(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  runCommand(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  gitRun(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  internetSearch(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  listAllowedParent(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  validateWorkspacePaths(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  openInFileManager(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+  chooseWorkspaceFolder(request: object, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: unknown) => void): grpc.ClientUnaryCall
+}
+
+export interface ExecutorCallOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+}
+
+export interface ExecutorTlsOptions {
+  readonly enabled: boolean
+  readonly ca?: Uint8Array | null
+  readonly cert?: Uint8Array | null
+  readonly key?: Uint8Array | null
 }
 
 export class ExecutorClient {
   readonly #client: RawExecutorClient
   readonly #identity: ExecutorClientIdentity
 
-  constructor(address: string, identity: ExecutorClientIdentity) {
+  constructor(address: string, identity: ExecutorClientIdentity, options: { readonly tls?: ExecutorTlsOptions } = {}) {
     this.#identity = identity
     const packageDefinition = protoLoader.loadSync(PROTO_PATH, {
       keepCase: false,
@@ -111,7 +125,18 @@ export class ExecutorClient {
         readonly Executor: new (address: string, credentials: grpc.ChannelCredentials) => RawExecutorClient
       } } }
     }
-    this.#client = new proto.lens.executor.v1.Executor(address, grpc.credentials.createInsecure())
+    const tls = options.tls
+    if (tls?.enabled === true && ((tls.cert === undefined) !== (tls.key === undefined))) {
+      throw new Error('Executor client TLS cert and key must be configured together.')
+    }
+    const credentials = tls?.enabled === true
+      ? grpc.credentials.createSsl(
+          tls.ca === undefined || tls.ca === null ? null : Buffer.from(tls.ca),
+          tls.key === undefined || tls.key === null ? null : Buffer.from(tls.key),
+          tls.cert === undefined || tls.cert === null ? null : Buffer.from(tls.cert)
+        )
+      : grpc.credentials.createInsecure()
+    this.#client = new proto.lens.executor.v1.Executor(address, credentials)
   }
 
   #metadata(): grpc.Metadata {
@@ -122,13 +147,50 @@ export class ExecutorClient {
     return metadata
   }
 
-  #call<Res>(method: keyof RawExecutorClient, request: object): Promise<Res> {
+  #call<Res>(method: keyof RawExecutorClient, request: object, options: ExecutorCallOptions = {}): Promise<Res> {
     return new Promise((resolvePromise, reject) => {
+      const signal = options.signal
+      const abortedAfterListener = signal?.aborted ?? false
+      if (abortedAfterListener) {
+        reject(lensError('WORKER_CANCELLED', 'The Executor call was cancelled before it started.', 409))
+        return
+      }
+      let settled = false
+      const rpcHolder: { value: grpc.ClientUnaryCall | undefined } = { value: undefined }
+      const onAbort = (): void => {
+        if (settled) return
+        rpcHolder.value?.cancel()
+        settled = true
+        reject(lensError('WORKER_CANCELLED', 'The Executor call was cancelled.', 409))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
       const invoke = this.#client[method] as (
-        request: object, metadata: grpc.Metadata, callback: (error: grpc.ServiceError | null, response: unknown) => void
-      ) => void
-      invoke.call(this.#client, request, this.#metadata(), (error, response) => {
+        request: object,
+        metadata: grpc.Metadata,
+        callOptions: grpc.CallOptions,
+        callback: (error: grpc.ServiceError | null, response: unknown) => void
+      ) => grpc.ClientUnaryCall
+      const callOptions: grpc.CallOptions = options.timeoutMs === undefined
+        ? {}
+        : { deadline: new Date(Date.now() + Math.max(1, options.timeoutMs)) }
+      const abortedBeforeInvoke = signal?.aborted ?? false
+      if (abortedBeforeInvoke) {
+        onAbort()
+        return
+      }
+      rpcHolder.value = invoke.call(this.#client, request, this.#metadata(), callOptions, (error, response) => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
         if (error) {
+          if (error.code === grpc.status.CANCELLED && signal?.aborted === true) {
+            reject(lensError('WORKER_CANCELLED', 'The Executor call was cancelled.', 409))
+            return
+          }
+          if (error.code === grpc.status.DEADLINE_EXCEEDED) {
+            reject(lensError('CALL_TIMEOUT', 'The Executor call timed out.', 504, { retryable: true }))
+            return
+          }
           reject(lensError(
             error.code === grpc.status.UNAUTHENTICATED ? 'EXECUTOR_UNVERIFIED' : 'EXECUTOR_UNAVAILABLE',
             error.details || error.message || 'The Executor service call failed.',
@@ -146,22 +208,23 @@ export class ExecutorClient {
     return this.#call('health', {})
   }
 
-  readFile(workspacePaths: readonly string[], path: string): Promise<ExecutorReadFileResult> {
-    return this.#call('readFile', { workspacePaths, path })
+  readFile(workspacePaths: readonly string[], path: string, options: ExecutorCallOptions = {}, fullAccess = false): Promise<ExecutorReadFileResult> {
+    return this.#call('readFile', { workspacePaths, path, fullAccess }, options)
   }
 
-  writeFile(workspacePaths: readonly string[], path: string, content: string): Promise<ExecutorWriteFileResult> {
-    return this.#call('writeFile', { workspacePaths, path, content })
+  writeFile(workspacePaths: readonly string[], path: string, content: string, options: ExecutorCallOptions = {}, fullAccess = false): Promise<ExecutorWriteFileResult> {
+    return this.#call('writeFile', { workspacePaths, path, content, fullAccess }, options)
   }
 
   editFile(
-    workspacePaths: readonly string[], path: string, oldString: string, newString: string, replaceAll: boolean
+    workspacePaths: readonly string[], path: string, oldString: string, newString: string, replaceAll: boolean,
+    options: ExecutorCallOptions = {}, fullAccess = false
   ): Promise<ExecutorEditFileResult> {
-    return this.#call('editFile', { workspacePaths, path, oldString, newString, replaceAll })
+    return this.#call('editFile', { workspacePaths, path, oldString, newString, replaceAll, fullAccess }, options)
   }
 
-  glob(workspacePaths: readonly string[], pattern: string, path: string, includeHidden: boolean, maxResults: number): Promise<ExecutorGlobResult> {
-    return this.#call('glob', { workspacePaths, pattern, path, includeHidden, maxResults })
+  glob(workspacePaths: readonly string[], pattern: string, path: string, includeHidden: boolean, maxResults: number, options: ExecutorCallOptions = {}, fullAccess = false): Promise<ExecutorGlobResult> {
+    return this.#call('glob', { workspacePaths, pattern, path, includeHidden, maxResults, fullAccess }, options)
   }
 
   grep(input: {
@@ -174,12 +237,16 @@ export class ExecutorClient {
     readonly caseInsensitive: boolean
     readonly maxResults: number
     readonly maxBytesPerFile: number
+    readonly fullAccess?: boolean
+    readonly signal?: AbortSignal
+    readonly timeoutMs?: number
   }): Promise<ExecutorGrepResult> {
-    return this.#call('grep', input)
+    const { signal, timeoutMs, ...request } = input
+    return this.#call('grep', request, executorCallOptions(signal, timeoutMs))
   }
 
-  browseProject(workspacePaths: readonly string[], path: string): Promise<ExecutorBrowseResult> {
-    return this.#call('browseProject', { workspacePaths, path })
+  browseProject(workspacePaths: readonly string[], path: string, options: ExecutorCallOptions = {}, fullAccess = false): Promise<ExecutorBrowseResult> {
+    return this.#call('browseProject', { workspacePaths, path, fullAccess }, options)
   }
 
   runCommand(input: {
@@ -190,18 +257,23 @@ export class ExecutorClient {
     readonly env: Readonly<Record<string, string>>
     readonly timeoutMs: number
     readonly outputLimitBytes: number
+    readonly fullAccess?: boolean
+    readonly signal?: AbortSignal
   }): Promise<ExecutorCommandResult> {
-    return this.#call('runCommand', input)
+    const { signal, ...request } = input
+    return this.#call('runCommand', request, executorCallOptions(signal, input.timeoutMs))
   }
 
   gitRun(input: {
     readonly workspacePaths: readonly string[]; readonly args: readonly string[]; readonly cwd: string; readonly timeoutMs: number
+    readonly outputLimitBytes?: number; readonly fullAccess?: boolean; readonly signal?: AbortSignal
   }): Promise<ExecutorGitResult> {
-    return this.#call('gitRun', input)
+    const { signal, ...request } = input
+    return this.#call('gitRun', request, executorCallOptions(signal, input.timeoutMs))
   }
 
-  internetSearch(query: string, maxResults: number): Promise<ExecutorSearchResult> {
-    return this.#call('internetSearch', { query, maxResults })
+  internetSearch(query: string, maxResults: number, options: ExecutorCallOptions = {}): Promise<ExecutorSearchResult> {
+    return this.#call('internetSearch', { query, maxResults }, options)
   }
 
   // Not project-scoped — used by the project-creation flow before any
@@ -218,8 +290,10 @@ export class ExecutorClient {
   // Empty `workspacePaths` resolves `path` under the Executor's allowed
   // parent directory (pre-Project browsing, same rule as listAllowedParent);
   // non-empty resolves it like browseProject.
-  openInFileManager(workspacePaths: readonly string[], path: string): Promise<ExecutorOpenInFileManagerResult> {
-    return this.#call('openInFileManager', { workspacePaths, path })
+  openInFileManager(
+    workspacePaths: readonly string[], path: string, options: ExecutorCallOptions = {}, fullAccess = false
+  ): Promise<ExecutorOpenInFileManagerResult> {
+    return this.#call('openInFileManager', { workspacePaths, path, fullAccess }, options)
   }
 
   // Blocks until the user picks a folder or cancels/times out (~10 minutes,
@@ -231,5 +305,12 @@ export class ExecutorClient {
 
   close(): void {
     this.#client.close()
+  }
+}
+
+function executorCallOptions(signal: AbortSignal | undefined, timeoutMs: number | undefined): ExecutorCallOptions {
+  return {
+    ...(signal === undefined ? {} : { signal }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs })
   }
 }

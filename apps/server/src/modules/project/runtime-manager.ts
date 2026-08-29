@@ -1,15 +1,6 @@
-// ProjectRuntimeManager: lazily builds and caches one full set of runtime
-// components (LensStore + its SQLite DB, CapabilityRegistry, DirectCallRuntime,
-// AgentRuntime, MaintenanceController, LspClientPool) per Project, keyed by
-// project_id. Config, PairStore, EventBus, and the ExecutorClient connection
-// stay shared/global across all projects (see docs/design/multi-project-support-plan.md
-// section 2.2) — only the things that are inherently tied to one physical
-// root/database/artifacts directory are built per project.
-//
-// This factory function (`buildProjectComponents`) is the same logic that
-// used to live as a process-wide, called-once `buildComponents()` in
-// apps/lens/src/launch.ts — moved here and parameterized so it can be called
-// once per project instead.
+// ProjectRuntimeManager owns the process-wide storage and infrastructure
+// services. Projects only contribute a lazily-created execution view; SQLite,
+// the Artifact root, Event Log, LSP Pool and Maintenance controller are shared.
 
 import { resolve } from 'node:path'
 import {
@@ -45,7 +36,7 @@ import { tryWriteLog, type StructuredLogRecorder } from '../observability/struct
 import { openDatabase } from '../store/database.js'
 import { ContentAddressedStore } from '../store/content-store.js'
 import { SqliteEventLog } from '../store/event-log.js'
-import { LensStore } from '../store/store.js'
+import { createProjectScopedStore, LensStore } from '../store/store.js'
 import type { ExecutorClient } from '../executor/client.js'
 import type { BuiltComponents } from './types.js'
 import type { ProjectRegistry, ProjectRegistryRecord } from './registry.js'
@@ -57,7 +48,12 @@ export interface ProjectBuildBlocker {
 }
 
 type BuildResult =
-  | { readonly ok: true; readonly components: BuiltComponents; readonly unregisterValidator: () => void }
+  | {
+      readonly ok: true
+      readonly components: BuiltComponents
+      readonly unregisterValidator: () => void
+      readonly createdProject: boolean
+    }
   | { readonly ok: false; readonly blocker: ProjectBuildBlocker }
 
 export interface ProjectRuntimeSharedDeps {
@@ -69,146 +65,162 @@ export interface ProjectRuntimeSharedDeps {
   readonly agentOps: AgentOpsRecorder
   readonly logs: StructuredLogRecorder
   readonly metrics: MetricsRegistry
-  // Where lens-core itself is installed. This is not a Project Workspace.
-  // `migrations/*.sql` always live here regardless of which arbitrary user
-  // folder a Project points at; database.ts's `openDatabase()` resolves
-  // migration files relative to whatever its first argument is, so this
-  // must be passed as that first argument, with the project's own
-  // (already-absolute) `db_path` as the second — `path.resolve()` discards
-  // the first argument whenever the second is already absolute, so the
-  // actual DB file still ends up at the project's own path.
   readonly installRoot: string
+}
+
+interface SharedRuntimeResources {
+  readonly store: LensStore
+  readonly artifacts: ArtifactCoordinator
+  readonly contentStore: ContentAddressedStore
+  readonly lspPool: LspClientPool
+  readonly maintenance: MaintenanceController
+  readonly artifactRoot: string
+  readonly recoverRuntime: Promise<void>
+}
+
+interface ProjectBuildDeps extends ProjectRuntimeSharedDeps {
+  readonly store: LensStore
+  readonly artifacts: ArtifactCoordinator
+  readonly contentStore: ContentAddressedStore
+  readonly lspPool: LspClientPool
+  readonly maintenance: MaintenanceController
+  readonly artifactRoot: string
+  readonly recoverRuntime: Promise<void>
 }
 
 export async function buildProjectComponents(
   record: ProjectRegistryRecord,
-  shared: ProjectRuntimeSharedDeps
+  shared: ProjectBuildDeps
 ): Promise<BuildResult> {
-  const initialWorkspacePaths = record.initial_workspace_paths
-  const eventLogSettings = shared.config.current.persistence?.eventLog
-  let eventLog: SqliteEventLog | undefined
-  if (eventLogSettings?.enabled === true) {
-    const candidate = new SqliteEventLog({
-      path: resolve(shared.installRoot, eventLogSettings.path ?? 'data/lens.events.jsonl'),
-      fsync: eventLogSettings.fsync === true
-    })
-    try {
-      candidate.lastDigest()
-      eventLog = candidate
-    } catch (error) {
-      tryWriteLog(shared.logs, {
-        level: 'warn',
-        class: 'diagnostic',
-        event: 'storage.event_log.disabled',
-        component: 'project-runtime-manager',
-        ...(error instanceof Error ? { errorCode: 'EVENT_LOG_INVALID' } : {})
+  let unregisterValidator: (() => void) | undefined
+  let directCalls: DirectCallRuntime | undefined
+  let agentRuntime: AgentRuntime | undefined
+  let createdProject = false
+  try {
+    if (record.project_id === 'project:default') {
+      await shared.store.bootstrapProject({
+        projectId: record.project_id,
+        name: record.name,
+        initialWorkspacePaths: record.initial_workspace_paths,
+        archivedAt: record.archived_at,
+        createdAt: record.created_at,
+        updatedAt: record.updated_at
       })
+    } else {
+      const ensured = await shared.store.ensureProject({
+        projectId: record.project_id,
+        name: record.name,
+        initialWorkspacePaths: record.initial_workspace_paths,
+        archivedAt: record.archived_at,
+        createdAt: record.created_at,
+        updatedAt: record.updated_at
+      })
+      createdProject = ensured.created
     }
-  }
-  let database: ReturnType<typeof openDatabase>
-  try {
-    database = openDatabase(shared.installRoot, record.db_path, { captureMutations: eventLog !== undefined })
-  } catch (error) {
-    if (isLensError(error) && error.code === 'MIGRATION_FAILED') {
-      return { ok: false, blocker: { code: error.code, message: error.safeMessage } }
-    }
-    return { ok: false, blocker: { code: 'STORE_UNAVAILABLE', message: 'The SQLite Store could not be opened.' } }
-  }
-  let store: LensStore | undefined
-  let recoveryStarted = false
-  let recoveryCompleted = false
-  try {
-    const artifacts = new ArtifactCoordinator()
-    const contentStore = new ContentAddressedStore({
-      root: record.artifacts_dir,
-      mode: shared.config.current.persistence?.contentStore?.mode ?? 'filesystem',
-      coordinator: artifacts
-    })
-    const runtimeStore = new LensStore(
-      database, new ProjectScopedEventBus(shared.events, record.project_id), artifacts, shared.logs, eventLog, shared.metrics
-    )
-    store = runtimeStore
-    await runtimeStore.bootstrapProject({
-      projectId: record.project_id,
-      name: record.name,
-      initialWorkspacePaths,
-      archivedAt: record.archived_at,
-      createdAt: record.created_at,
-      updatedAt: record.updated_at
-    })
+
+    const store = createProjectScopedStore(shared.store, record.project_id)
     const registry = new CapabilityRegistry()
-    const lspPool = new LspClientPool()
-    const directCalls = new DirectCallRuntime(store, registry, record.project_id, {
+    directCalls = new DirectCallRuntime(store, registry, record.project_id, {
       instanceMax: shared.config.current.concurrency.instanceMax,
       perAdapterMax: shared.config.current.concurrency.perAdapterMax,
       perStepMax: shared.config.current.concurrency.perStepMax
-    }, record.artifacts_dir, artifacts, (definition) =>
+    }, shared.artifactRoot, shared.artifacts, (definition) =>
       definition.adapterId === 'core.terminal-command-run'
         ? shared.config.current.worker.outputLimitBytes
-        : definition.outputLimitBytes, shared.logs, contentStore)
-    const agentRuntime = new AgentRuntime(
-      store, shared.config, registry, directCalls, new ProjectScopedEventBus(shared.events, record.project_id), record.project_id,
-      createModelGateway(), undefined, shared.agentOps, shared.logs
+        : definition.outputLimitBytes, shared.logs, shared.contentStore)
+    agentRuntime = new AgentRuntime(
+      store,
+      shared.config,
+      registry,
+      directCalls,
+      new ProjectScopedEventBus(shared.events, record.project_id),
+      record.project_id,
+      createModelGateway(),
+      undefined,
+      shared.agentOps,
+      shared.logs
     )
-    const maintenance = new MaintenanceController({
+    directCalls.setAgentReadyHandler((agentId) => agentRuntime?.kick(agentId))
+
+    const capabilityRuntime = registerCoreCapabilities(registry, {
       store,
-      artifactCoordinator: artifacts,
-      installRoot: shared.installRoot,
-      artifactDirectory: record.artifacts_dir,
-      historyRetention: () => shared.config.current.historyRetention,
-      events: new ProjectScopedEventBus(shared.events, record.project_id)
-    })
-    registerCoreCapabilities(registry, {
-      store,
-      workspacePaths: () => runtimeStore.workspacePathsForProject(record.project_id),
+      workspacePaths: () => store.workspacePathsForProject(record.project_id),
       executor: shared.executor,
       workerSettings: () => shared.config.current.worker,
       capabilityInputSettings: () => ({
         searchResultMaxTokens: shared.config.current.capabilityInput?.searchResultMaxTokens ?? 4000
       }),
       lspSettings: () => shared.config.current.lspServers ?? {},
-      createSubagent: (subagentInput) => agentRuntime.createSubagent(subagentInput),
+      createSubagent: (subagentInput) => agentRuntime?.createSubagent(subagentInput)
+        ?? Promise.reject(lensError('STORE_UNAVAILABLE', 'The Agent Runtime is unavailable.', 503)),
       policyForCapability: (agentId, capabilityId) => {
-        const agent = runtimeStore.agentDetail(agentId).agent as Readonly<Record<string, unknown>>
+        const agent = store.agentDetail(agentId).agent as Readonly<Record<string, unknown>>
         const presetName = typeof agent.policy_preset === 'string' ? agent.policy_preset : null
-        return presetName === null ? undefined : shared.config.current.policyPresets[presetName]?.capabilities[capabilityId]
+        return presetName === null
+          ? undefined
+          : shared.config.current.policyPresets[presetName]?.capabilities[capabilityId]
       },
       compactContext: async (agentId) => {
-        const detail = runtimeStore.agentDetail(agentId) as Readonly<Record<string, unknown>>
+        const detail = store.agentDetail(agentId) as Readonly<Record<string, unknown>>
         const session = detail.session as Readonly<Record<string, unknown>>
         const contextRevision = typeof session.context_revision === 'number' ? session.context_revision : 0
-        return agentRuntime.compact(agentId, contextRevision)
+        return agentRuntime?.compact(agentId, contextRevision)
+          ?? Promise.reject(lensError('STORE_UNAVAILABLE', 'The Agent Runtime is unavailable.', 503))
       },
       logs: shared.logs,
-      lspPool
+      lspPool: shared.lspPool
     })
     await registerMcpCapabilities(registry, shared.config.current, shared.logs)
-    const unregisterValidator = shared.config.registerSemanticValidator(
+    unregisterValidator = shared.config.registerSemanticValidator(
       (current) => registry.configReferenceIssues(current)
     )
     assertAdapterManifestSet([
       ...coreRuntimeAdapterManifests(shared.config.current),
       ...registry.adapterManifests()
     ], shared.adapterTarget)
-    recoveryStarted = true
-    await store.recoverRuntime()
-    recoveryCompleted = true
+    await shared.recoverRuntime
     return {
       ok: true,
       unregisterValidator,
+      createdProject,
       components: {
-        maintenance, store, registry, directCalls, agentRuntime, lspPool,
-        executor: shared.executor, projectId: record.project_id,
-        artifactsDir: record.artifacts_dir
+        maintenance: shared.maintenance,
+        store,
+        registry,
+        directCalls,
+        agentRuntime,
+        lspPool: shared.lspPool,
+        executor: shared.executor,
+        projectId: record.project_id,
+        artifactsDir: shared.artifactRoot,
+        refreshWorkspaceSkills: capabilityRuntime.refreshWorkspaceSkills
       }
     }
   } catch (error) {
-    if (store === undefined) database.close()
-    else store.close()
-    if (recoveryStarted && !recoveryCompleted) {
-      return { ok: false, blocker: { code: 'RECOVERY_INCOMPLETE', message: 'Runtime recovery did not complete.' } }
+    unregisterValidator?.()
+    await Promise.all([
+      agentRuntime?.shutdown(0),
+      directCalls?.shutdown(0)
+    ])
+    if (createdProject) {
+      try {
+        await shared.store.removeProjectIfEmpty(record.project_id)
+      } catch (cleanupError) {
+        tryWriteLog(shared.logs, {
+          level: 'error',
+          class: 'diagnostic',
+          event: 'project.runtime_initialization_cleanup.failed',
+          component: 'project-runtime-manager',
+          projectId: record.project_id,
+          ...(isLensError(cleanupError) ? { errorCode: cleanupError.code } : {})
+        })
+      }
     }
-    if (isLensError(error) && (error.code === 'ADAPTER_INCOMPATIBLE' || error.code === 'CONFIG_INVALID')) {
+    if (isLensError(error) && (error.code === 'ADAPTER_INCOMPATIBLE'
+      || error.code === 'CONFIG_INVALID'
+      || error.code === 'MIGRATION_FAILED'
+      || error.code === 'PROJECT_NOT_FOUND'
+      || error.code === 'STORE_UNAVAILABLE')) {
       return { ok: false, blocker: { code: error.code, message: error.safeMessage } }
     }
     if (process.env.LENS_DEBUG_ERRORS === 'true') {
@@ -243,6 +255,11 @@ interface CacheEntry {
   lastAccessedAt: number
 }
 
+interface ClosingEntry {
+  readonly components: BuiltComponents
+  readonly promise: Promise<void>
+}
+
 const DEFAULT_IDLE_EVICTION_MS = 30 * 60 * 1000
 
 export class ProjectRuntimeManager {
@@ -250,117 +267,460 @@ export class ProjectRuntimeManager {
   readonly #shared: ProjectRuntimeSharedDeps
   readonly #cache = new Map<string, CacheEntry>()
   readonly #building = new Map<string, Promise<BuildResult>>()
+  readonly #closing = new Map<string, ClosingEntry>()
+  #resourcesPromise: Promise<SharedRuntimeResources> | undefined
   #evictionTimer: NodeJS.Timeout | undefined
+  #unsubscribeConfig: (() => void) | undefined
+  #backgroundStarted = false
+  #closed = false
+  #closePromise: Promise<void> | undefined
 
   constructor(registry: ProjectRegistry, shared: ProjectRuntimeSharedDeps) {
     this.#registry = registry
     this.#shared = shared
   }
 
+  #isClosed(): boolean {
+    return this.#closed
+  }
+
   async get(projectId: string): Promise<BuiltComponents> {
-    const cached = this.#cache.get(projectId)
-    if (cached !== undefined) {
-      cached.lastAccessedAt = Date.now()
-      return cached.components
+    for (;;) {
+      if (this.#isClosed()) throw lensError('STORE_UNAVAILABLE', 'The Runtime is shutting down.', 503)
+      const closing = this.#closing.get(projectId)
+      if (closing !== undefined) {
+        await closing.promise
+        continue
+      }
+      const cached = this.#cache.get(projectId)
+      if (cached !== undefined) {
+        cached.lastAccessedAt = Date.now()
+        return cached.components
+      }
+      const inFlight = this.#building.get(projectId)
+      const result = inFlight !== undefined ? await inFlight : await this.#build(projectId)
+      if (!result.ok) {
+        throw lensError(result.blocker.code as ErrorCode, result.blocker.message, 503)
+      }
+      return result.components
     }
-    const inFlight = this.#building.get(projectId)
-    const result = inFlight !== undefined ? await inFlight : await this.#build(projectId)
-    if (!result.ok) {
-      throw lensError(result.blocker.code as ErrorCode, result.blocker.message, 503)
-    }
-    return result.components
   }
 
   isBuilt(projectId: string): boolean {
     return this.#cache.has(projectId)
   }
 
+  async buildEagerly(projectId: string): Promise<BuiltComponents> {
+    return this.get(projectId)
+  }
+
+  startBackground(): void {
+    if (this.#backgroundStarted || this.#isClosed()) return
+    this.#backgroundStarted = true
+    this.#unsubscribeConfig = this.#shared.config.subscribe((current) => {
+      for (const entry of this.#cache.values()) {
+        entry.components.directCalls.updateLimits({
+          instanceMax: current.concurrency.instanceMax,
+          perAdapterMax: current.concurrency.perAdapterMax,
+          perStepMax: current.concurrency.perStepMax
+        })
+      }
+    })
+    const resources = this.#resourcesPromise
+    if (resources !== undefined) {
+      void resources.then((value) => {
+        if (!this.#isClosed()) value.maintenance.start()
+      }).catch((error: unknown) => {
+        tryWriteLog(this.#shared.logs, {
+          level: 'error',
+          class: 'diagnostic',
+          event: 'maintenance.start.failed',
+          component: 'project-runtime-manager',
+          ...(isLensError(error) ? { errorCode: error.code } : {})
+        })
+      })
+    }
+  }
+
+  async refreshMetadata(): Promise<void> {
+    for (const [projectId, entry] of this.#cache.entries()) {
+      try {
+        await this.#shared.events.updateMetadata({
+          configDigest: this.#shared.config.activeDigest,
+          pairDigest: this.#shared.pair.pairDigest,
+          runtimeContractDigest: runtimeContractDigestFor(
+            this.#shared.config.current,
+            entry.components.registry,
+            this.#shared.adapterTarget
+          )
+        }, projectId)
+      } catch (error) {
+        tryWriteLog(this.#shared.logs, {
+          level: 'warn',
+          class: 'diagnostic',
+          event: 'runtime.metadata_refresh.failed',
+          component: 'project-runtime-manager',
+          projectId,
+          ...(isLensError(error) ? { errorCode: error.code } : {})
+        })
+      }
+    }
+  }
+
+  async refreshWorkspace(projectId: string, workspaceId: string): Promise<void> {
+    const components = await this.get(projectId)
+    const workspace = components.store.workspaceDetail(projectId, workspaceId) as Readonly<Record<string, unknown>>
+    const workspacePaths = workspace.paths
+    if (!Array.isArray(workspacePaths) || !workspacePaths.every((path) => typeof path === 'string')) {
+      throw lensError('STORE_CONSTRAINT_FAILED', 'The Workspace paths are invalid.', 503)
+    }
+    components.refreshWorkspaceSkills(workspacePaths)
+    for (const agentId of components.store.agentIdsForWorkspace(workspaceId)) {
+      const detail = components.store.agentDetail(agentId) as Readonly<Record<string, unknown>>
+      const agent = detail.agent as Readonly<Record<string, unknown>>
+      const roleName = agent.is_subagent === true ? 'subagent' : 'agent'
+      const role = this.#shared.config.current.roles[roleName]
+      const expectedRevision = Number(agent.revision)
+      if (!Number.isSafeInteger(expectedRevision)) {
+        throw lensError('STORE_CONSTRAINT_FAILED', 'The Agent revision is invalid.', 503)
+      }
+      await components.store.refreshCapabilities(
+        agentId,
+        expectedRevision,
+        components.registry.snapshotsForNewAgent(role.capabilities, roleName)
+      )
+    }
+    await this.#updateMetadataFor(projectId, components)
+  }
+
+  async #ensureResources(): Promise<SharedRuntimeResources> {
+    if (this.#resourcesPromise !== undefined) return this.#resourcesPromise
+    const promise = this.#createResources()
+    this.#resourcesPromise = promise
+    void promise.catch(() => {
+      if (this.#resourcesPromise === promise) this.#resourcesPromise = undefined
+    })
+    return promise
+  }
+
+  async #createResources(): Promise<SharedRuntimeResources> {
+    const eventLogSettings = this.#shared.config.current.persistence?.eventLog
+    let eventLog: SqliteEventLog | undefined
+    if (eventLogSettings?.enabled === true) {
+      const candidate = new SqliteEventLog({
+        path: resolve(this.#shared.installRoot, eventLogSettings.path ?? 'data/lens.events.jsonl'),
+        fsync: eventLogSettings.fsync === true
+      })
+      try {
+        candidate.lastDigest()
+        eventLog = candidate
+      } catch (error) {
+        tryWriteLog(this.#shared.logs, {
+          level: 'warn',
+          class: 'diagnostic',
+          event: 'storage.event_log.disabled',
+          component: 'project-runtime-manager',
+          ...(error instanceof Error ? { errorCode: 'EVENT_LOG_INVALID' } : {})
+        })
+      }
+    }
+    let database: ReturnType<typeof openDatabase> | undefined
+    let store: LensStore | undefined
+    let lspPool: LspClientPool | undefined
+    let maintenance: MaintenanceController | undefined
+    try {
+      database = openDatabase(
+        this.#shared.installRoot,
+        this.#shared.config.current.database.path,
+        { captureMutations: eventLog !== undefined }
+      )
+      const artifacts = new ArtifactCoordinator()
+      const artifactRoot = resolve(this.#shared.installRoot, this.#shared.config.current.artifacts.directory)
+      const contentStore = new ContentAddressedStore({
+        root: artifactRoot,
+        mode: this.#shared.config.current.persistence?.contentStore?.mode ?? 'filesystem',
+        coordinator: artifacts
+      })
+      store = new LensStore(database, this.#shared.events, artifacts, this.#shared.logs, eventLog, this.#shared.metrics)
+      lspPool = new LspClientPool()
+      maintenance = new MaintenanceController({
+        store,
+        artifactCoordinator: artifacts,
+        installRoot: this.#shared.installRoot,
+        artifactDirectory: this.#shared.config.current.artifacts.directory,
+        historyRetention: () => this.#shared.config.current.historyRetention,
+        events: this.#shared.events
+      })
+      await store.recoverRuntime()
+      if (this.#backgroundStarted && !this.#isClosed()) maintenance.start()
+      return {
+        store,
+        artifacts,
+        contentStore,
+        lspPool,
+        maintenance,
+        artifactRoot,
+        recoverRuntime: Promise.resolve()
+      }
+    } catch (error) {
+      maintenance?.stop()
+      await lspPool?.close().catch(() => undefined)
+      if (store !== undefined) store.close()
+      else database?.close()
+      throw error
+    }
+  }
+
   async #build(projectId: string): Promise<BuildResult> {
     const existingPromise = this.#building.get(projectId)
     if (existingPromise !== undefined) return existingPromise
-    const record = this.#registry.get(projectId)
-    const promise = buildProjectComponents(record, this.#shared)
+    const promise = this.#buildOnce(projectId)
     this.#building.set(projectId, promise)
     try {
-      const result = await promise
-      if (result.ok) {
-        this.#cache.set(projectId, {
-          components: result.components,
-          unregisterValidator: result.unregisterValidator,
-          lastAccessedAt: Date.now()
-        })
-        const detail = result.components.store.projectDetail(projectId) as Readonly<Record<string, unknown>>
-        const summary = detail.project as Readonly<Record<string, unknown>>
-        try {
-          await this.#registry.synchronizeMetadata({
-            projectId,
-            name: projectMetadataString(summary, 'name'),
-            archivedAt: projectMetadataNullableString(summary, 'archived_at'),
-            updatedAt: projectMetadataString(summary, 'updated_at')
-          })
-        } catch (error) {
-          tryWriteLog(this.#shared.logs, {
-            level: 'warn',
-            class: 'diagnostic',
-            event: 'project.registry_metadata_sync.failed',
-            component: 'project-runtime-manager',
-            ...(isLensError(error) ? { errorCode: error.code } : {})
-          })
-        }
-      }
-      return result
+      return await promise
     } finally {
       this.#building.delete(projectId)
     }
   }
 
-  // Called once at boot for the migrated 'project:default' entry so its
-  // recovery/maintenance/agent-kick wiring runs eagerly, matching today's
-  // process-wide startup behavior exactly. Newly created projects build
-  // lazily on first `get()` instead.
-  async buildEagerly(projectId: string): Promise<BuiltComponents> {
-    return this.get(projectId)
+  async #buildOnce(projectId: string): Promise<BuildResult> {
+    let resources: SharedRuntimeResources | undefined
+    let built: Extract<BuildResult, { readonly ok: true }> | undefined
+    try {
+      resources = await this.#ensureResources()
+      const record = this.#registry.get(projectId)
+      const result = await buildProjectComponents(record, {
+        ...this.#shared,
+        ...resources
+      })
+      if (!result.ok) return result
+      built = result
+      if (this.#isClosed()) {
+        await this.#disposeBuilt(projectId, result)
+        return { ok: false, blocker: { code: 'STORE_UNAVAILABLE', message: 'The Runtime is shutting down.' } }
+      }
+      this.#cache.set(projectId, {
+        components: result.components,
+        unregisterValidator: result.unregisterValidator,
+        lastAccessedAt: Date.now()
+      })
+      await this.#updateMetadataFor(projectId, result.components)
+      if (this.#isClosed()) {
+        await this.#disposeBuilt(projectId, result)
+        return { ok: false, blocker: { code: 'STORE_UNAVAILABLE', message: 'The Runtime is shutting down.' } }
+      }
+      await this.#synchronizeRegistryMetadata(projectId, result.components)
+      if (this.#isClosed()) {
+        await this.#disposeBuilt(projectId, result)
+        return { ok: false, blocker: { code: 'STORE_UNAVAILABLE', message: 'The Runtime is shutting down.' } }
+      }
+      this.#activate(result.components)
+      return result
+    } catch (error) {
+      if (built !== undefined) {
+        await this.#disposeBuilt(projectId, built)
+        if (built.createdProject && resources !== undefined) {
+          await resources.store.removeProjectIfEmpty(projectId).catch((cleanupError: unknown) => {
+            tryWriteLog(this.#shared.logs, {
+              level: 'error',
+              class: 'diagnostic',
+              event: 'project.runtime_initialization_cleanup.failed',
+              component: 'project-runtime-manager',
+              projectId,
+              ...(isLensError(cleanupError) ? { errorCode: cleanupError.code } : {})
+            })
+          })
+        }
+      }
+      if (isLensError(error)) return { ok: false, blocker: { code: error.code, message: error.safeMessage } }
+      return { ok: false, blocker: { code: 'STORE_UNAVAILABLE', message: 'The shared Store could not be initialized.' } }
+    }
+  }
+
+  async #disposeBuilt(
+    projectId: string,
+    result: Extract<BuildResult, { readonly ok: true }>
+  ): Promise<void> {
+    const cached = this.#cache.get(projectId)
+    if (cached?.components === result.components) this.#cache.delete(projectId)
+    try {
+      result.unregisterValidator()
+    } finally {
+      await this.#closeRuntime(result.components)
+    }
+  }
+
+  async #synchronizeRegistryMetadata(projectId: string, components: BuiltComponents): Promise<void> {
+    try {
+      const detail = components.store.projectDetail(projectId) as Readonly<Record<string, unknown>>
+      const summary = detail.project as Readonly<Record<string, unknown>>
+      await this.#registry.synchronizeMetadata({
+        projectId,
+        name: projectMetadataString(summary, 'name'),
+        archivedAt: projectMetadataNullableString(summary, 'archived_at'),
+        updatedAt: projectMetadataString(summary, 'updated_at')
+      })
+    } catch (error) {
+      tryWriteLog(this.#shared.logs, {
+        level: 'warn',
+        class: 'diagnostic',
+        event: 'project.registry_metadata_sync.failed',
+        component: 'project-runtime-manager',
+        ...(isLensError(error) ? { errorCode: error.code } : {})
+      })
+    }
+  }
+
+  #activate(components: BuiltComponents): void {
+    if (this.#isClosed()) return
+    const projectId = components.projectId
+    for (const agentId of components.store.readyAgentIds(projectId)) components.agentRuntime.kick(agentId)
+    for (const callId of components.store.queuedDirectCallIds(projectId)) {
+      void components.directCalls.kick(callId).catch((error: unknown) => {
+        tryWriteLog(this.#shared.logs, {
+          level: 'error',
+          class: 'diagnostic',
+          event: 'execution.kick.failed',
+          component: 'project-runtime-manager',
+          callId,
+          ...(isLensError(error) ? { errorCode: error.code } : {})
+        })
+      })
+    }
+  }
+
+  async #updateMetadataFor(projectId: string, components: BuiltComponents): Promise<void> {
+    await this.#shared.events.updateMetadata({
+      configDigest: this.#shared.config.activeDigest,
+      pairDigest: this.#shared.pair.pairDigest,
+      runtimeContractDigest: runtimeContractDigestFor(
+        this.#shared.config.current,
+        components.registry,
+        this.#shared.adapterTarget
+      )
+    }, projectId)
   }
 
   startIdleEviction(maxIdleMs: number = DEFAULT_IDLE_EVICTION_MS): void {
-    if (this.#evictionTimer !== undefined) return
-    this.#evictionTimer = setInterval(() => { void this.#evictIdle(maxIdleMs) }, Math.min(maxIdleMs, 5 * 60 * 1000))
+    if (this.#evictionTimer !== undefined || this.#isClosed()) return
+    this.#evictionTimer = setInterval(() => {
+      void this.#evictIdle(maxIdleMs).catch((error: unknown) => {
+        tryWriteLog(this.#shared.logs, {
+          level: 'error',
+          class: 'diagnostic',
+          event: 'runtime.eviction.failed',
+          component: 'project-runtime-manager',
+          ...(isLensError(error) ? { errorCode: error.code } : {})
+        })
+      })
+    }, Math.min(maxIdleMs, 5 * 60 * 1000))
     this.#evictionTimer.unref()
   }
 
   async #evictIdle(maxIdleMs: number): Promise<void> {
-    const now = Date.now()
+    if (this.#isClosed()) return
+    const timestamp = Date.now()
     for (const [projectId, entry] of [...this.#cache.entries()]) {
       if (projectId === 'project:default') continue
-      if (now - entry.lastAccessedAt < maxIdleMs) continue
-      this.#cache.delete(projectId)
-      entry.unregisterValidator()
-      await this.#close(entry.components)
+      if (timestamp - entry.lastAccessedAt < maxIdleMs) continue
+      const resources = this.#resourcesPromise === undefined ? null : await this.#resourcesPromise
+      if (this.#isClosed()) return
+      if (resources?.store.hasActiveRuntimeObjects(projectId) === true
+        || entry.components.agentRuntime.hasActiveOperations()
+        || entry.components.directCalls.unconfirmedCallIds().length > 0) {
+        entry.lastAccessedAt = timestamp
+        continue
+      }
+      await this.#evict(projectId, entry)
     }
   }
 
-  async closeAll(): Promise<void> {
-    if (this.#evictionTimer !== undefined) clearInterval(this.#evictionTimer)
-    const entries = [...this.#cache.values()]
-    this.#cache.clear()
-    await Promise.all(entries.map((entry) => {
-      entry.unregisterValidator()
-      return this.#close(entry.components)
-    }))
+  async #evict(projectId: string, entry: CacheEntry): Promise<void> {
+    if (this.#cache.get(projectId) !== entry) return
+    const closing: ClosingEntry = {
+      components: entry.components,
+      promise: this.#closeRuntime(entry.components)
+    }
+    this.#closing.set(projectId, closing)
+    this.#cache.delete(projectId)
+    try {
+      try {
+        entry.unregisterValidator()
+      } finally {
+        await closing.promise
+      }
+    } finally {
+      if (this.#closing.get(projectId) === closing) this.#closing.delete(projectId)
+    }
   }
 
-  async #close(components: BuiltComponents): Promise<void> {
-    components.maintenance.stop()
-    await Promise.all([
+  closeAll(): Promise<void> {
+    if (this.#closePromise !== undefined) return this.#closePromise
+    this.#closed = true
+    const promise = this.#closeAll()
+    this.#closePromise = promise
+    return promise
+  }
+
+  async #closeAll(): Promise<void> {
+    if (this.#evictionTimer !== undefined) clearInterval(this.#evictionTimer)
+    this.#evictionTimer = undefined
+    this.#unsubscribeConfig?.()
+    this.#unsubscribeConfig = undefined
+    const closingEntries = [...this.#closing.values()]
+    await Promise.allSettled([...this.#building.values()])
+    while (this.#closing.size > 0) {
+      await Promise.allSettled([...this.#closing.values()].map((entry) => entry.promise))
+    }
+    const entries = [...this.#cache.values()]
+    this.#cache.clear()
+    for (const entry of entries) entry.unregisterValidator()
+    const components = [...entries.map((entry) => entry.components), ...closingEntries.map((entry) => entry.components)]
+      .filter((candidate, index, all) => all.indexOf(candidate) === index)
+    await Promise.all(entries.map((entry) => this.#closeRuntime(entry.components)))
+    let resources: SharedRuntimeResources | undefined
+    try {
+      resources = this.#resourcesPromise === undefined ? undefined : await this.#resourcesPromise
+    } catch {
+      return
+    }
+    if (resources === undefined) return
+    const unconfirmedAttemptIds = components.flatMap((entry) => [...entry.agentRuntime.unconfirmedAttemptIds()])
+    const unconfirmedCallIds = components.flatMap((entry) => [...entry.directCalls.unconfirmedCallIds()])
+    try {
+      await resources.store.finalizeShutdown({ unconfirmedAttemptIds, unconfirmedCallIds })
+    } finally {
+      resources.maintenance.stop()
+      try {
+        await resources.lspPool.close()
+      } catch (error) {
+        tryWriteLog(this.#shared.logs, {
+          level: 'error',
+          class: 'diagnostic',
+          event: 'runtime.lsp_pool_close.failed',
+          component: 'project-runtime-manager',
+          ...(isLensError(error) ? { errorCode: error.code } : {})
+        })
+      }
+      resources.store.close()
+    }
+  }
+
+  async #closeRuntime(components: BuiltComponents): Promise<void> {
+    const results = await Promise.allSettled([
       components.agentRuntime.shutdown(),
-      components.directCalls.shutdown(),
-      components.lspPool.close()
+      components.directCalls.shutdown()
     ])
-    await components.store.finalizeShutdown({
-      unconfirmedAttemptIds: components.agentRuntime.unconfirmedAttemptIds(),
-      unconfirmedCallIds: components.directCalls.unconfirmedCallIds()
-    })
-    components.store.close()
+    for (const result of results) {
+      if (result.status !== 'rejected') continue
+      tryWriteLog(this.#shared.logs, {
+        level: 'error',
+        class: 'diagnostic',
+        event: 'runtime.close.failed',
+        component: 'project-runtime-manager',
+        ...(isLensError(result.reason) ? { errorCode: result.reason.code } : {})
+      })
+    }
   }
 }
 

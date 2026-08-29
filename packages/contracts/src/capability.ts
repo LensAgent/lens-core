@@ -47,6 +47,8 @@ export interface AdapterInput {
   readonly agentId: string | null
   /** Ordered physical folders owned by the Agent's Workspace. */
   readonly workspacePaths: readonly string[]
+  /** True only when the persisted Policy explicitly grants full filesystem access. */
+  readonly fullAccess?: boolean
   readonly continuation?: Readonly<Record<string, unknown>>
 }
 

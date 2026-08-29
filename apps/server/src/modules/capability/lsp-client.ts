@@ -36,6 +36,7 @@ interface PendingRequest {
 const LSP_SHUTDOWN_GRACE_MS = 1000
 const LSP_TERMINATION_GRACE_MS = 1000
 const LSP_SESSION_LIMIT = 32
+const LSP_INITIALIZE_TIMEOUT_MS = 10000
 
 class LspSession {
   readonly #child: ChildProcessWithoutNullStreams
@@ -302,6 +303,7 @@ class LspSession {
 export class LspClientPool {
   readonly #sessions = new Map<string, LspSession>()
   readonly #sessionMutex = new Mutex()
+  readonly #keyMutexes = new Map<string, Mutex>()
   #closing = false
 
   async execute(input: LspCallInput, signal: AbortSignal): Promise<LspCallOutput> {
@@ -315,48 +317,24 @@ export class LspClientPool {
     }
     const key = `${input.serverId}\u0000${input.cwd}\u0000${input.sessionId}`
     let restarted = false
-    const session = await this.#sessionMutex.runExclusive(async () => {
+    const keyMutex = this.#keyMutexes.get(key) ?? new Mutex()
+    this.#keyMutexes.set(key, keyMutex)
+    const session = await keyMutex.runExclusive(async () => {
       if (this.#closing) throw lensError('LSP_SERVER_UNAVAILABLE', 'The LSP client pool is closing.', 503)
-      let current = this.#sessions.get(key)
-      if (current?.closed === true) {
-        this.#sessions.delete(key)
-        current = undefined
-      }
-      if (current === undefined) {
-        await this.#evictSessionIfNeeded()
-        current = new LspSession(
-          input.command,
-          input.args,
-          input.cwd,
-          input.initializationOptions,
-          maxFrameBytes,
-          maxBufferBytes
-        )
-        this.#sessions.set(key, current)
-        restarted = true
-      } else {
-        this.#sessions.delete(key)
-        this.#sessions.set(key, current)
-      }
-      if (!current.initialized) {
+      const selected = await this.#selectSession(key, input, maxFrameBytes, maxBufferBytes)
+      restarted = selected.restarted
+      if (!selected.session.initialized) {
         try {
-          const response = await current.request('initialize', {
-            processId: process.pid,
-            rootUri: pathToFileURL(input.cwd).href,
-            capabilities: {},
-            ...(input.initializationOptions === undefined
-              ? {} : { initializationOptions: input.initializationOptions })
-          }, signal)
-          if (response === null) throw lensError('LSP_PROTOCOL_ERROR', 'The LSP initialize response was empty.', 502)
-          current.markInitialized()
-          current.notify('initialized', {})
+          await this.#initializeSession(selected.session, input, signal)
         } catch (error) {
-          if (this.#sessions.get(key) === current) this.#sessions.delete(key)
-          await current.close()
+          await this.#sessionMutex.runExclusive(() => {
+            if (this.#sessions.get(key) === selected.session) this.#sessions.delete(key)
+          })
+          await selected.session.close()
           throw error
         }
       }
-      return current
+      return selected.session
     })
     try {
       if (isNotificationMethod(input.method)) {
@@ -379,14 +357,77 @@ export class LspClientPool {
       return current
     })
     await Promise.all(sessions.map((session) => session.close()))
+    this.#keyMutexes.clear()
   }
 
-  async #evictSessionIfNeeded(): Promise<void> {
-    if (this.#sessions.size < LSP_SESSION_LIMIT) return
-    const oldest = this.#sessions.entries().next().value
-    if (oldest === undefined) return
-    this.#sessions.delete(oldest[0])
-    await oldest[1].close()
+  async #selectSession(
+    key: string,
+    input: LspCallInput,
+    maxFrameBytes: number,
+    maxBufferBytes: number
+  ): Promise<{ readonly session: LspSession; readonly restarted: boolean }> {
+    let evicted: LspSession | undefined
+    const selected = await this.#sessionMutex.runExclusive(() => {
+      let current = this.#sessions.get(key)
+      if (current?.closed === true) {
+        this.#sessions.delete(key)
+        current = undefined
+      }
+      if (current === undefined) {
+        if (this.#sessions.size >= LSP_SESSION_LIMIT) {
+          const oldest = this.#sessions.entries().next().value
+          if (oldest !== undefined) {
+            this.#sessions.delete(oldest[0])
+            evicted = oldest[1]
+          }
+        }
+        current = new LspSession(
+          input.command,
+          input.args,
+          input.cwd,
+          input.initializationOptions,
+          maxFrameBytes,
+          maxBufferBytes
+        )
+        this.#sessions.set(key, current)
+        return { session: current, restarted: true }
+      }
+      this.#sessions.delete(key)
+      this.#sessions.set(key, current)
+      return { session: current, restarted: false }
+    })
+    await evicted?.close()
+    return selected
+  }
+
+  async #initializeSession(session: LspSession, input: LspCallInput, signal: AbortSignal): Promise<void> {
+    const controller = new AbortController()
+    const timeoutState = { timedOut: false }
+    const onAbort = (): void => controller.abort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => {
+      timeoutState.timedOut = true
+      controller.abort()
+    }, LSP_INITIALIZE_TIMEOUT_MS)
+    try {
+      const response = await session.request('initialize', {
+        processId: process.pid,
+        rootUri: pathToFileURL(input.cwd).href,
+        capabilities: {},
+        ...(input.initializationOptions === undefined
+          ? {} : { initializationOptions: input.initializationOptions })
+      }, controller.signal)
+      if (timeoutState.timedOut) throw lensError('LSP_SERVER_UNAVAILABLE', 'The LSP initialize request timed out.', 503)
+      if (response === null) throw lensError('LSP_PROTOCOL_ERROR', 'The LSP initialize response was empty.', 502)
+      session.markInitialized()
+      session.notify('initialized', {})
+    } catch (error) {
+      if (timeoutState.timedOut) throw lensError('LSP_SERVER_UNAVAILABLE', 'The LSP initialize request timed out.', 503, { cause: error })
+      throw error
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+    }
   }
 
   #output(
@@ -504,6 +545,6 @@ async function waitForChildClose(child: ChildProcessWithoutNullStreams, timeoutM
   })
 }
 
-export function lspEffectScope(method: string): 'read_only' | 'project_write' {
-  return isLspWriteMethod(method) ? 'project_write' : 'read_only'
+export function lspEffectScope(method: string): 'read_only' | 'workspace_write' {
+  return isLspWriteMethod(method) ? 'workspace_write' : 'read_only'
 }

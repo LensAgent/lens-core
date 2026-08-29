@@ -73,6 +73,10 @@ export class CapabilityRegistry implements ExecutionRegistryPort {
     this.register(definition, adapter, manifest)
   }
 
+  unregister(capabilityId: string): boolean {
+    return this.#definitions.delete(capabilityId)
+  }
+
   replaceDefinition(
     definition: CapabilityDefinition,
     adapter: CapabilityAdapter,
