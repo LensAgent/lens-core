@@ -31,7 +31,7 @@ interface CallSummaryLike {
   readonly call_id: string
   readonly capability_id: string | null
   readonly step_id: string | null
-  readonly session_id: string
+  readonly session_id: string | null
   readonly revision: number
   readonly state: string
   readonly error_code: string | null
@@ -110,23 +110,33 @@ export class DirectCallRuntime {
   async create(input: {
     readonly clientId: string
     readonly idempotencyKey: string
-    readonly sessionId: string
+    readonly sessionId?: string
     readonly capabilityId: string
     readonly arguments: Readonly<Record<string, unknown>>
     readonly workspaceId?: string
   }): Promise<Readonly<Record<string, unknown>>> {
     if (this.#stopping) throw lensError('STORE_UNAVAILABLE', 'The Runtime is shutting down.', 503)
-    this.store.assertProjectAccess('session', input.sessionId, this.projectId)
+    if (input.sessionId !== undefined) {
+      this.store.assertProjectAccess('session', input.sessionId, this.projectId)
+    }
     const requestedWorkspaceId = input.workspaceId
       ?? this.store.resolveWorkspaceForProject(this.projectId).workspaceId
-    const requestDigest = digestJson({
-      version: 'wire-request-v1',
-      client_id: input.clientId,
-      session_id: input.sessionId,
-      capability_id: input.capabilityId,
-      workspace_id: requestedWorkspaceId,
-      arguments: input.arguments
-    })
+    const requestDigest = input.sessionId === undefined
+      ? digestJson({
+          version: 'wire-request-v2',
+          client_id: input.clientId,
+          capability_id: input.capabilityId,
+          workspace_id: requestedWorkspaceId,
+          arguments: input.arguments
+        })
+      : digestJson({
+          version: 'wire-request-v1',
+          client_id: input.clientId,
+          session_id: input.sessionId,
+          capability_id: input.capabilityId,
+          workspace_id: requestedWorkspaceId,
+          arguments: input.arguments
+        })
     const replay = this.store.directCallReplay(input.clientId, input.idempotencyKey, requestDigest)
     if (replay !== null) return replay
     const workspace = this.store.resolveWorkspaceForProject(this.projectId, requestedWorkspaceId)
@@ -140,7 +150,8 @@ export class DirectCallRuntime {
     const call = await this.store.createDirectCall({
       clientId: input.clientId,
       idempotencyKey: input.idempotencyKey,
-      sessionId: input.sessionId,
+      projectId: this.projectId,
+      ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
       requestDigest,
       requestedCapability: input.capabilityId,
       definition: registered,
@@ -341,7 +352,7 @@ export class DirectCallRuntime {
         this.artifactRoot,
         this.artifactCoordinator,
         normalized.artifacts,
-        detail.aggregate_session_id ?? detail.summary.session_id,
+        detail.aggregate_session_id ?? detail.summary.session_id ?? detail.summary.call_id,
         this.contentStore
       )
       if (this.#isFenced()) {
@@ -516,7 +527,7 @@ async function persistArtifacts(
   root: string,
   coordinator: ArtifactCoordinator,
   candidates: NonNullable<AdapterOutput['artifacts']>,
-  sessionId: string | null,
+  namespaceId: string,
   contentStore?: ContentAddressedStore
 ): Promise<readonly {
   readonly artifactId: string
@@ -526,10 +537,10 @@ async function persistArtifacts(
   readonly mediaType: string
 }[]> {
   if (candidates.length === 0) return []
-  if (sessionId === null || sessionId.length === 0) {
-    throw lensError('RESULT_NORMALIZATION_FAILED', 'The Artifact producer has no Session.', 422)
+  if (namespaceId.length === 0) {
+    throw lensError('RESULT_NORMALIZATION_FAILED', 'The Artifact producer has no storage namespace.', 422)
   }
-  const safeSessionId = sessionId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128)
+  const safeNamespaceId = namespaceId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128)
   if (contentStore !== undefined) {
     const persisted: Array<{
       artifactId: string
@@ -542,7 +553,7 @@ async function persistArtifacts(
       for (const candidate of candidates) {
         const artifactId = createId('artifact')
         const safeName = candidate.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || 'artifact.bin'
-        const fileName = `${safeName}-${safeSessionId}-${Date.now()}`
+        const fileName = `${safeName}-${safeNamespaceId}-${Date.now()}`
         const stored = await contentStore.put(candidate.bytes, fileName)
         persisted.push({
           artifactId,
@@ -571,7 +582,7 @@ async function persistArtifacts(
     for (const candidate of candidates) {
       const artifactId = createId('artifact')
       const safeName = candidate.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || 'artifact.bin'
-      const filePath = resolve(root, `${safeName}-${safeSessionId}-${Date.now()}`)
+      const filePath = resolve(root, `${safeName}-${safeNamespaceId}-${Date.now()}`)
       const temporary = `${filePath}.${process.pid}.tmp`
       await coordinator.register(filePath)
       await coordinator.register(temporary)

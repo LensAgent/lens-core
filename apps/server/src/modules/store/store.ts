@@ -399,7 +399,9 @@ export class LensStore {
         UNION ALL
         SELECT 1 FROM sessions WHERE project_id = ?
         UNION ALL
-        SELECT 1 FROM calls WHERE session_id IN (SELECT session_id FROM sessions WHERE project_id = ?)
+        SELECT 1 FROM calls c
+        JOIN workspaces w ON w.workspace_id = c.workspace_id
+        WHERE w.project_id = ?
         LIMIT 1
       `).get(projectId, projectId, projectId)
       if (hasOwnedData !== undefined) return { value: false, changes: [] }
@@ -906,6 +908,7 @@ export class LensStore {
       SELECT calls.call_id FROM calls
       WHERE calls.lifecycle_state IN ('WAITING', 'QUEUED', 'RUNNING')
         AND (${projectId === undefined ? '1 = 1' : `COALESCE(
+          (SELECT project_id FROM workspaces WHERE workspace_id = calls.workspace_id),
           (SELECT project_id FROM sessions WHERE session_id = calls.session_id),
           (SELECT task.project_id FROM steps
             JOIN runs ON runs.run_id = steps.run_id
@@ -1128,6 +1131,7 @@ export class LensStore {
     readonly name: string
     readonly workspaceId?: string | null
     readonly initialPrompt?: string
+    readonly initialMessage?: string
     readonly defaults: AgentDefaults
     readonly definitions: readonly DefinitionSnapshot[]
   }): Promise<Row> {
@@ -1448,6 +1452,7 @@ export class LensStore {
     readonly workspaceId?: string | null
     readonly name: string
     readonly initialPrompt?: string
+    readonly initialMessage?: string
     readonly createReadyRun?: boolean
     readonly defaults: AgentDefaults
     readonly definitions: readonly DefinitionSnapshot[]
@@ -1548,10 +1553,43 @@ export class LensStore {
           timestamp
         })
       }
+      let initialMessageId: string | null = null
+      let initialPendingMessageId: string | null = null
+      if (input.initialMessage !== undefined && input.initialMessage.length > 0) {
+        initialMessageId = createId('message')
+        initialPendingMessageId = createId('pending')
+        this.database.prepare(`
+          INSERT INTO messages(
+            message_id, agent_id, role, origin, body_text, created_at, updated_at
+          ) VALUES (?, ?, 'user', 'user', ?, ?, ?)
+        `).run(initialMessageId, agentId, input.initialMessage, timestamp, timestamp)
+        this.database.prepare(`
+          UPDATE agent_sessions
+          SET pending_seq_high_water = pending_seq_high_water + 1,
+            pending_revision = pending_revision + 1, updated_at = ?
+          WHERE session_id = ?
+        `).run(timestamp, runtimeSessionId)
+        const pendingSeq = this.database.prepare(
+          'SELECT pending_seq_high_water FROM agent_sessions WHERE session_id = ?'
+        ).pluck().get(runtimeSessionId) as number
+        this.database.prepare(`
+          INSERT INTO pending_messages(pending_message_id, session_id, message_id, pending_seq, created_at)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(initialPendingMessageId, runtimeSessionId, initialMessageId, pendingSeq, timestamp)
+      }
       const changes: ChangedEntityRef[] = [
         entity('task', input.taskId, null, `/api/v1/tasks/${input.taskId}`, numberField(task, 'revision') + 1, 'updated'),
         entity('agent', agentId, input.taskId, `/api/v1/agents/${agentId}`, 0, 'created'),
         entity('session', runtimeSessionId, agentId, `/api/v1/agents/${agentId}`, null, 'created'),
+        ...(initialMessageId === null ? [] : [
+          entity('message', initialMessageId, agentId, `/api/v1/messages/${initialMessageId}`, 0, 'created')
+        ]),
+        ...(initialPendingMessageId === null ? [] : [
+          entity(
+            'pending_message', initialPendingMessageId, runtimeSessionId,
+            `/api/v1/pending-messages/${initialPendingMessageId}`, 0, 'created'
+          )
+        ]),
         ...(readyRunId === null ? [] : [
           entity('run', readyRunId, runtimeSessionId, `/api/v1/agents/${agentId}/runs`, 0, 'created')
         ]),
@@ -2247,9 +2285,9 @@ export class LensStore {
   queuedDirectCallIds(projectId?: string): readonly string[] {
     return this.database.prepare(`
       SELECT c.call_id FROM calls AS c
-      JOIN sessions AS aggregate_session ON aggregate_session.session_id = c.session_id
+      JOIN workspaces AS workspace ON workspace.workspace_id = c.workspace_id
       WHERE c.source = 'user' AND c.lifecycle_state = 'QUEUED'
-        ${projectId === undefined ? '' : 'AND aggregate_session.project_id = ?'}
+        ${projectId === undefined ? '' : 'AND workspace.project_id = ?'}
       ORDER BY c.created_at, c.call_id
     `).pluck().all(...(projectId === undefined ? [] : [projectId])) as string[]
   }
@@ -2282,6 +2320,7 @@ export class LensStore {
         UNION ALL
         SELECT 1
         FROM calls AS c
+        LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = c.workspace_id
         LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
         LEFT JOIN steps AS step ON step.step_id = c.step_id
         LEFT JOIN runs AS run ON run.run_id = step.run_id
@@ -2289,7 +2328,9 @@ export class LensStore {
         LEFT JOIN agents AS a ON a.agent_id = runtime.agent_id
         LEFT JOIN tasks AS t ON t.task_id = a.task_id
         WHERE c.lifecycle_state IN ('WAITING', 'QUEUED', 'RUNNING')
-          AND (${projectId === undefined ? '1 = 1' : `COALESCE(direct_session.project_id, t.project_id) = ?`})
+          AND (${projectId === undefined ? '1 = 1' : `COALESCE(
+            direct_workspace.project_id, direct_session.project_id, t.project_id
+          ) = ?`})
       ) LIMIT 1
     `).get(...parameters, ...parameters, ...parameters) !== undefined
   }
@@ -4367,7 +4408,8 @@ export class LensStore {
   async createDirectCall(input: {
     readonly clientId: string
     readonly idempotencyKey: string
-    readonly sessionId: string
+    readonly projectId: string
+    readonly sessionId?: string
     readonly requestDigest: string
     readonly requestedCapability: string
     readonly definition: DefinitionSnapshot
@@ -4379,11 +4421,15 @@ export class LensStore {
     readonly userPrompt?: Readonly<Record<string, unknown>> | null
   }): Promise<Row> {
     return this.#write(() => {
-      const session = this.#requireAggregateSession(input.sessionId)
-      this.#ensureAggregateSessionActive(session)
-      const task = this.#requireTask(stringField(session, 'task_id'))
-      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
-      this.#requireWorkspaceInProject(stringField(task, 'project_id'), input.workspaceId)
+      this.#ensureProjectActive(this.#requireProject(input.projectId))
+      this.#requireWorkspaceInProject(input.projectId, input.workspaceId)
+      if (input.sessionId !== undefined) {
+        const session = this.#requireAggregateSession(input.sessionId)
+        this.#ensureAggregateSessionActive(session)
+        if (stringField(session, 'project_id') !== input.projectId) {
+          throw lensError('PROJECT_NOT_FOUND', 'The Session does not belong to the Project.', 404)
+        }
+      }
       const previous = this.database.prepare(`
         SELECT * FROM calls WHERE client_id = ? AND client_request_id = ?
       `).get(input.clientId, input.idempotencyKey) as Row | undefined
@@ -4406,7 +4452,7 @@ export class LensStore {
          ) VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        `).run(
          callId,
-         input.sessionId,
+         input.sessionId ?? null,
          input.requestedCapability,
         input.definition.definition.id,
         input.definition.definitionDigest,
@@ -4856,6 +4902,7 @@ export class LensStore {
       const parameters: Array<string | number> = []
       if (filter.projectId !== undefined) {
         clauses.push(`COALESCE(
+          (SELECT project_id FROM workspaces WHERE workspace_id = c.workspace_id),
           (SELECT project_id FROM sessions WHERE session_id = c.session_id),
           (SELECT task.project_id FROM steps
             JOIN runs ON runs.run_id = steps.run_id
@@ -4944,7 +4991,7 @@ export class LensStore {
       const clauses = ['1 = 1']
       const parameters: Array<string | number> = []
       if (filter.projectId !== undefined) {
-        clauses.push('COALESCE(direct_session.project_id, t.project_id) = ?')
+        clauses.push('COALESCE(direct_workspace.project_id, direct_session.project_id, t.project_id) = ?')
         parameters.push(filter.projectId)
       }
       if (filter.taskId !== undefined) {
@@ -4975,12 +5022,13 @@ export class LensStore {
       }
       const rows = this.database.prepare(`
         SELECT artifact.*,
-          COALESCE(direct_session.project_id, t.project_id) AS project_id,
+          COALESCE(direct_workspace.project_id, direct_session.project_id, t.project_id) AS project_id,
           COALESCE(direct_session.task_id, a.task_id) AS task_id,
           COALESCE(direct_session.session_id, a.session_id) AS session_id,
           a.agent_id
         FROM artifacts AS artifact
         LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
+        LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = c.workspace_id
         LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
         LEFT JOIN steps AS st ON st.step_id = c.step_id
         LEFT JOIN runs AS r ON r.run_id = st.run_id
@@ -7498,6 +7546,8 @@ export class LensStore {
       `).all(...projectParameters) as Row[]
       const calls = this.database.prepare(`
         SELECT c.* FROM calls AS c
+        LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = c.workspace_id
+        LEFT JOIN projects AS direct_project ON direct_project.project_id = direct_workspace.project_id
         LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
         LEFT JOIN steps AS st ON st.step_id = c.step_id
         LEFT JOIN runs AS r ON r.run_id = st.run_id
@@ -7506,10 +7556,10 @@ export class LensStore {
         LEFT JOIN tasks AS t ON t.task_id = a.task_id
         WHERE c.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
           AND (
-            direct_session.session_id IS NOT NULL AND direct_session.archived_at IS NULL
-            OR direct_session.session_id IS NULL AND t.archived_at IS NULL
+            c.source = 'user' AND direct_project.archived_at IS NULL
+            OR c.source = 'llm' AND t.archived_at IS NULL
           )
-          ${projectId === undefined ? '' : 'AND COALESCE(direct_session.project_id, t.project_id) = ?'}
+          ${projectId === undefined ? '' : 'AND COALESCE(direct_workspace.project_id, direct_session.project_id, t.project_id) = ?'}
       `).all(...(projectId === undefined ? [] : [projectId])) as Row[]
       const assignments = this.database.prepare(`
         SELECT assigned.* FROM agent_assigned_capabilities AS assigned
@@ -9237,12 +9287,13 @@ export class LensStore {
   #artifactMetadataRow(artifactId: string): Row {
     const row = this.database.prepare(`
       SELECT artifact.*,
-        COALESCE(direct_session.project_id, t.project_id) AS project_id,
+        COALESCE(direct_workspace.project_id, direct_session.project_id, t.project_id) AS project_id,
         COALESCE(direct_session.task_id, a.task_id) AS task_id,
         COALESCE(direct_session.session_id, a.session_id) AS session_id,
         a.agent_id
       FROM artifacts AS artifact
       LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
+      LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = c.workspace_id
       LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
       LEFT JOIN steps AS st ON st.step_id = c.step_id
       LEFT JOIN runs AS r ON r.run_id = st.run_id
@@ -9898,11 +9949,12 @@ export class LensStore {
         break
       case 'call':
         row = this.database.prepare(`
-          SELECT COALESCE(direct_session.project_id, t.project_id) AS project_id,
+          SELECT COALESCE(direct_workspace.project_id, direct_session.project_id, t.project_id) AS project_id,
             COALESCE(direct_session.task_id, a.task_id) AS task_id,
             COALESCE(direct_session.session_id, a.session_id) AS session_id,
             a.agent_id
           FROM calls AS c
+          LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = c.workspace_id
           LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
           LEFT JOIN steps AS st ON st.step_id = c.step_id
           LEFT JOIN runs AS r ON r.run_id = st.run_id
@@ -9951,12 +10003,13 @@ export class LensStore {
         break
       case 'result':
         row = this.database.prepare(`
-          SELECT COALESCE(direct_session.project_id, t.project_id) AS project_id,
+          SELECT COALESCE(direct_workspace.project_id, direct_session.project_id, t.project_id) AS project_id,
             COALESCE(direct_session.task_id, a.task_id) AS task_id,
             COALESCE(direct_session.session_id, a.session_id) AS session_id,
             a.agent_id
           FROM results AS result
           JOIN calls AS c ON c.call_id = result.call_id
+          LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = c.workspace_id
           LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
           LEFT JOIN steps AS st ON st.step_id = c.step_id
           LEFT JOIN runs AS r ON r.run_id = st.run_id
@@ -9968,12 +10021,13 @@ export class LensStore {
         break
       case 'artifact':
         row = this.database.prepare(`
-          SELECT COALESCE(direct_session.project_id, t.project_id) AS project_id,
+          SELECT COALESCE(direct_workspace.project_id, direct_session.project_id, t.project_id) AS project_id,
             COALESCE(direct_session.task_id, a.task_id) AS task_id,
             COALESCE(direct_session.session_id, a.session_id) AS session_id,
             a.agent_id
           FROM artifacts AS artifact
           LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
+          LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = c.workspace_id
           LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
           LEFT JOIN steps AS st ON st.step_id = c.step_id
           LEFT JOIN runs AS r ON r.run_id = st.run_id
@@ -10350,10 +10404,12 @@ function projectIdForEntity(this: LensStore,
       case 'call':
         row = this.database.prepare(`
           SELECT COALESCE(
+            direct_workspace.project_id,
             direct_session.project_id,
             tasks.project_id
           ) AS project_id
           FROM calls
+          LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = calls.workspace_id
           LEFT JOIN sessions AS direct_session ON direct_session.session_id = calls.session_id
           LEFT JOIN steps ON steps.step_id = calls.step_id
           LEFT JOIN runs ON runs.run_id = steps.run_id
@@ -10384,9 +10440,10 @@ function projectIdForEntity(this: LensStore,
         break
       case 'result':
         row = this.database.prepare(`
-          SELECT COALESCE(direct_session.project_id, tasks.project_id) AS project_id
+          SELECT COALESCE(direct_workspace.project_id, direct_session.project_id, tasks.project_id) AS project_id
           FROM results
           JOIN calls ON calls.call_id = results.call_id
+          LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = calls.workspace_id
           LEFT JOIN sessions AS direct_session ON direct_session.session_id = calls.session_id
           LEFT JOIN steps ON steps.step_id = calls.step_id
           LEFT JOIN runs ON runs.run_id = steps.run_id
@@ -10398,9 +10455,10 @@ function projectIdForEntity(this: LensStore,
         break
       case 'artifact':
         row = this.database.prepare(`
-          SELECT COALESCE(direct_session.project_id, tasks.project_id) AS project_id
+          SELECT COALESCE(direct_workspace.project_id, direct_session.project_id, tasks.project_id) AS project_id
           FROM artifacts
           LEFT JOIN calls ON calls.call_id = artifacts.producer_call_id
+          LEFT JOIN workspaces AS direct_workspace ON direct_workspace.workspace_id = calls.workspace_id
           LEFT JOIN sessions AS direct_session ON direct_session.session_id = calls.session_id
           LEFT JOIN steps ON steps.step_id = calls.step_id
           LEFT JOIN runs ON runs.run_id = steps.run_id

@@ -167,7 +167,8 @@ const SessionBody = Type.Object({
   model_reasoning_effort: Type.Optional(Identifier),
   policy_preset: Type.Optional(ShortText),
   workspace_id: Type.Optional(Id),
-  initial_prompt: Type.Optional(Text)
+  initial_prompt: Type.Optional(Text),
+  initial_message: Type.Optional(Text)
 }, { additionalProperties: false })
 const SessionAgentBody = Type.Object({
   parent_agent_id: Id,
@@ -209,7 +210,7 @@ const ExpectedRevisionQuery = Type.Object({
 const DirectCallBody = Type.Object({
   capability_id: Id,
   arguments: Type.Record(Type.String({ minLength: 1 }), Type.Unknown()),
-  session_id: Id,
+  session_id: Type.Optional(Id),
   workspace_id: Type.Optional(Id)
 }, { additionalProperties: false })
 const UserAnswerBody = Type.Object({
@@ -565,7 +566,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       runtime_contract_digest: metadata.digests.runtimeContractDigest,
       pending_restart: dependencies.config.pendingRestart,
       access_contract: CORE_ACCESS_CONTRACT
-    }, request.id))
+    }, request.id), currentProjectComponents().projectId)
   })
 
   app.get('/api/v1/snapshot', { schema: { querystring: Empty } }, async (request) =>
@@ -904,6 +905,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       defaults: { model, modelReasoningEffort, policyPreset },
       ...(request.body.workspace_id === undefined ? {} : { workspaceId: request.body.workspace_id }),
       ...(request.body.initial_prompt === undefined ? {} : { initialPrompt: request.body.initial_prompt }),
+      ...(request.body.initial_message === undefined ? {} : { initialMessage: request.body.initial_message }),
       definitions: dependencies.registry.snapshotsForNewAgent(role.capabilities, 'agent')
     })
     const rootAgent = session.agent as Readonly<Record<string, unknown>>
@@ -1482,7 +1484,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
     const call = await dependencies.directCalls.create({
       clientId: ingress.clientId,
       idempotencyKey: key,
-      sessionId: request.body.session_id,
+      ...(request.body.session_id === undefined ? {} : { sessionId: request.body.session_id }),
       capabilityId: request.body.capability_id,
       arguments: request.body.arguments,
       ...(request.body.workspace_id === undefined ? {} : { workspaceId: request.body.workspace_id })

@@ -16,7 +16,7 @@
 - 更新或删除已有可变对象的请求必须携带 `expected_revision` 或配置摘要。带 Idempotency-Key 的创建入口不使用对象 revision。revision 冲突返回 `409 REVISION_CONFLICT`。
 - `provider/model` 使用第一个 `/` 分隔 Provider ID 与 Provider 内模型 ID。
 
-`Idempotency-Key` Header 必须且只能出现一次。值区分大小写，不执行 trim，长度为 1 至 128 个 ASCII 字符，并且只允许 `[A-Za-z0-9._:-]`。无效值返回 `400 IDEMPOTENCY_KEY_INVALID`。Message 创建 Route 缺少该 Header 时返回 `428 MESSAGE_REQUEST_KEY_REQUIRED`；Direct Call Route 缺少时返回 `428 DIRECT_REQUEST_KEY_REQUIRED`。CORE-10 至 CORE-12 缺少 Header 时返回 `400 IDEMPOTENCY_KEY_INVALID`。这些 Route 特例必须在 TypeBox 通用缺失字段映射前执行，不能降级为 `SCHEMA_INVALID`。请求摘要使用 `wire-request-v1` 域分隔符和 RFC 8785 JSON Canonicalization Scheme。Message 摘要覆盖 `client_id`、目标 Agent ID 和正文。Direct Call 摘要覆盖 `client_id`、Capability selector 和原始 arguments。CORE-10 至 CORE-12 的摘要覆盖 `client_id`、Route template、目标 Agent ID 和完整 body。Header 名仍按 HTTP 规则不区分大小写。
+`Idempotency-Key` Header 必须且只能出现一次。值区分大小写，不执行 trim，长度为 1 至 128 个 ASCII 字符，并且只允许 `[A-Za-z0-9._:-]`。无效值返回 `400 IDEMPOTENCY_KEY_INVALID`。Message 创建 Route 缺少该 Header 时返回 `428 MESSAGE_REQUEST_KEY_REQUIRED`；Direct Call Route 缺少时返回 `428 DIRECT_REQUEST_KEY_REQUIRED`。CORE-10 至 CORE-12 缺少 Header 时返回 `400 IDEMPOTENCY_KEY_INVALID`。这些 Route 特例必须在 TypeBox 通用缺失字段映射前执行，不能降级为 `SCHEMA_INVALID`。请求摘要使用版本域分隔符和 RFC 8785 JSON Canonicalization Scheme。Message 使用 `wire-request-v1`，覆盖 `client_id`、目标 Agent ID 和正文。Direct Call 的弃用 Session 兼容请求使用 `wire-request-v1` 并覆盖 `session_id`；无 Session 请求使用 `wire-request-v2`。两者都覆盖 `client_id`、Capability selector、有效 Workspace ID 和原始 arguments。CORE-10 至 CORE-12 的摘要覆盖 `client_id`、Route template、目标 Agent ID 和完整 body。Header 名仍按 HTTP 规则不区分大小写。
 
 ### 1.1 共享 TypeBox Schema
 
@@ -929,6 +929,7 @@ export interface CreateSessionRequest {
   readonly policy_preset?: string
   readonly workspace_id?: string
   readonly initial_prompt?: string
+  readonly initial_message?: string
 }
 
 export interface CreateSessionAgentRequest {
@@ -1307,6 +1308,8 @@ export interface CreateDirectCallRequest {
   readonly capability_id: string
   readonly arguments: Readonly<Record<string, unknown>>
   readonly workspace_id?: string
+  /** @deprecated One-release compatibility input. */
+  readonly session_id?: string
 }
 
 export interface DecideCallRequest {
@@ -1399,7 +1402,7 @@ export interface ArtifactPageQuery extends PageQuery {
 
 approve/reject 只接受 `state=WAITING` 且 `wait_reason=user_input` 的 Call。`ask_user` Call 必须使用 `answer`，不能使用 approve。`answer` 同时处理 `ask_user`、Policy `ask` 和 Auto Review 未通过后的 `policy_approval`，要求 `expected_revision` 匹配；答案无效返回 `422 USER_INPUT_INVALID`。批准 Policy Call 后重新进入 `QUEUED`，回答 `ask_user` 后创建 Result 并进入 `TERMINAL`。`state=WAITING` 且 `wait_reason=policy_review` 的 Call 必须等待 Policy Auto Review 完成或被取消。Direct Call 请求键冲突返回 `409 DIRECT_REQUEST_KEY_CONFLICT`。
 
-Direct Call 在当前 ProjectRuntime 中解析 `workspace_id`。缺失时使用 Project 默认 Workspace；跨 Project 或不存在的 Workspace 返回 `404 WORKSPACE_NOT_FOUND`。响应与后续 detail 都返回有效 `workspace_id`，并用该 Workspace 执行并发分析和 Adapter。Idempotency digest 覆盖有效 Workspace ID。
+Direct Call 在当前 ProjectRuntime 中解析 `workspace_id`。缺失时使用 Project 默认 Workspace；跨 Project 或不存在的 Workspace 返回 `404 WORKSPACE_NOT_FOUND`。`session_id` 是一版弃用兼容字段；提供时必须指向同 Project 的活动 aggregate Session，缺失时 Call 的 `session_id=null`。响应与后续 detail 都返回有效 `workspace_id`，并用该 Workspace 确定 Project、执行并发分析和 Adapter。Idempotency digest 覆盖有效 Workspace ID 和兼容请求形状。
 
 当前架构不提供 Direct Call、其 Result 或 Artifact 的删除 Route。这些对象永久保留，以保证相同 Idempotency-Key 可以返回原 Call。Task 的受控清理不得删除它们。存储增长限制见 01 和 Level 2。
 

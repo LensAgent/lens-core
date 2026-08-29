@@ -845,11 +845,11 @@ RuntimeEvent 和结构化日志采用暂定设计，详见 Level 3 的 07 分册
 - `attention.required`
 - `runtime.notice`
 
-RuntimeEvent 不持久化，也不补发。每个客户端可见 SQLite 事务必须按提交顺序发布一个列出全部变更引用的 `entity.changed` publication。客户端必须先建立 SSE 订阅并缓冲事件。Server 在订阅 admission 临界区生成 `subscription_id`，并把 `runtime.notice/subscription.ready` 作为该连接的 sequence 1。该事件包含 `instance_epoch`、`subscription_id`、`state_revision`、`metadata_revision`、已应用配置摘要、已验证 pair 授权摘要和 Runtime 合同摘要。客户端收到该事件后读取 Runtime Snapshot，再按对象 revision 幂等处理缓冲事件。
+RuntimeEvent 不持久化，也不补发。每个客户端可见 SQLite 事务必须按提交顺序发布一个列出全部变更引用的 `entity.changed` publication。客户端必须先建立 SSE 订阅并缓冲事件。Server 在订阅 admission 临界区生成 `subscription_id`，并把 `runtime.notice/subscription.ready` 作为该连接的 sequence 1。该事件包含 `instance_epoch`、`subscription_id`、`state_revision`、`metadata_revision`、已应用配置摘要、已验证 pair 授权摘要和 Runtime 合同摘要。`/health/ready`、`subscription.ready` 和 Runtime Snapshot 必须使用同一个请求所选 ProjectRuntime 的摘要范围；相同 metadata revision 不得返回不同摘要。客户端收到该事件后读取 Runtime Snapshot，再按对象 revision 幂等处理缓冲事件。
 
 SSE wire `sequence` 必须按订阅连接独立单调递增。`subscription.ready` 是该连接的 sequence 1。单播控制事件不得消耗其他连接的 sequence。每个事件必须携带 `subscription_id`。SSE 必须定期发送携带当前 `state_revision`、进程级 `metadata_revision` 和三个摘要的心跳。`stream.delta` 必须携带 Project、Task、aggregate Session、Agent、Run、Step 和 Attempt 归属。客户端可以按连续 `entity.changed` 读取引用对象并推进本地 `state_revision`。连接内 sequence gap、业务 revision gap、心跳发现未覆盖的业务 revision、`metadata_revision` 前进、摘要变化或 epoch 不一致时，客户端必须丢弃未确认增量并重新执行握手。无效配置候选文件、未验证 pair 记录或其他可见 metadata 变化必须递增 `metadata_revision`，即使三个摘要不变。
 
-Direct Call 使用当前 ProjectRuntime 的全局 Route。它不属于 Task、aggregate Session 或 Agent。请求可以显式提交该 Project 内的 `workspace_id`；缺失时在创建事务前解析为 Project 默认 Workspace。解析后的 Workspace 必须保存到 Call，并用于参数验证后的并发 Claim 与实际 Adapter 执行。Idempotency digest 必须覆盖有效 `workspace_id`，防止同一 key 在不同 Workspace 重放。Direct Call 事件可以省略 Task、Session 和 Agent ownership 字段，但不得伪造这些归属。
+Direct Call 使用当前 ProjectRuntime 的全局 Route。它不属于 Task、aggregate Session 或 Agent。请求可以显式提交该 Project 内的 `workspace_id`；缺失时在创建事务前解析为 Project 默认 Workspace。解析后的 Workspace 必须保存到 Call，并用于 Project 归属、参数验证后的并发 Claim 与实际 Adapter 执行。`session_id` 只作为一版弃用兼容输入：提供时必须属于同一 Project 并保存，缺失时 Call 保存 `NULL`。Idempotency digest 必须覆盖有效 `workspace_id`；兼容请求保留 `wire-request-v1`，无 Session 请求使用 `wire-request-v2`。Direct Call 事件可以省略 Task、Session 和 Agent ownership 字段，但不得伪造这些归属。
 
 结构化日志应记录组件、事件、Task/Agent/Run/Step/ModelAttempt/Call ID、Model Harness Profile、source kind/digest、Processed Context/Strategy/Tool order/Request/preparation digest、Provider-visible fingerprint、状态、耗时、配置摘要、预算、Segment stability、Prefix Barrier/divergence、cache usage、错误码和输出大小。正文默认不得进入日志。日志失败不得回滚业务事务。
 
