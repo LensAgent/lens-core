@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, link, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve, sep } from 'node:path'
+import { lensError } from '../../../../../packages/contracts/src/index.js'
 import { digestBytes } from '../../shared/codec.js'
 import type { ArtifactCoordinator } from '../execution/artifact-coordinator.js'
 
@@ -48,7 +49,7 @@ export class ContentAddressedStore {
     const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
     try {
       const existing = await readRegularFile(path)
-      if (existing !== null) {
+      if (existing !== null && this.#mode === 'content_addressed') {
         const stored = verifyContent(path, existing, sha256)
         retained = true
         return stored
@@ -56,7 +57,22 @@ export class ContentAddressedStore {
       await this.#coordinator.register(temporary)
       try {
         await writeFile(temporary, bytes, { flag: 'wx' })
-        await rename(temporary, path)
+        try {
+          await link(temporary, path)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+            if (this.#mode === 'content_addressed') {
+              const concurrent = await readRegularFile(path)
+              if (concurrent !== null) {
+                const stored = verifyContent(path, concurrent, sha256)
+                retained = true
+                return stored
+              }
+            }
+            throw lensError('RESULT_NORMALIZATION_FAILED', 'The Artifact file already exists.', 422)
+          }
+          throw error
+        }
         created = true
       } finally {
         await rm(temporary, { force: true })

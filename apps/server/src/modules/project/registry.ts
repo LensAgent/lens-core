@@ -113,6 +113,14 @@ export class ProjectRegistry {
     })
   }
 
+  async remove(projectId: string): Promise<void> {
+    await this.#mutex.runExclusive(async () => {
+      const latest = parseRegistryDocument(await readFile(this.#path, 'utf8'))
+      if (!latest.projects.some((record) => record.project_id === projectId)) return
+      await this.#persist({ projects: latest.projects.filter((record) => record.project_id !== projectId) })
+    })
+  }
+
   // Called once at boot: if the registry is empty (first run under the
   // multi-project model), "claims" the pre-existing single-project
   // database/artifacts locations as project:default rather than moving or

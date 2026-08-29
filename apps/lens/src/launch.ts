@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { isIP } from 'node:net'
 import { resolve } from 'node:path'
 import type { ServerOptions } from 'node:https'
 import type { FastifyInstance } from 'fastify'
@@ -89,7 +90,11 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
   const executorIdentity = await loadOrCreateExecutorClientIdentity(
     resolve(installRoot, config.current.executor.identityPath ?? 'config/executor-identity.json')
   )
-  const executor = new ExecutorClient(config.current.executor.address, executorIdentity)
+  const executorTls = await loadExecutorTls(config.current.executor.tls, installRoot)
+  assertExecutorTransport(config.current.executor.address, executorTls?.enabled === true)
+  const executor = new ExecutorClient(config.current.executor.address, executorIdentity, {
+    ...(executorTls === undefined ? {} : { tls: executorTls })
+  })
   const projectRegistry = new ProjectRegistry(resolve(installRoot, 'config/projects.json'))
   let readinessBlocker: ReadinessBlocker | null = null
   try {
@@ -113,6 +118,10 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
     config, pair, events, executor, adapterTarget, agentOps, logs, metrics, installRoot
   }
   const projectRuntimeManager = new ProjectRuntimeManager(projectRegistry, sharedDeps)
+  let stopProjectWatcher: (() => void) | undefined = projectRegistry.startWatching((error) => {
+    events.publish({ kind: 'runtime.notice', code: 'project_registry_reload_failed', occurred_at: new Date().toISOString() })
+    void error
+  })
   const server: FastifyInstance = createServer({
     installRoot,
     projectStorageRoot: resolve(installRoot, 'data/projects'),
@@ -144,32 +153,15 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
   readiness.blocker = readinessBlocker
   let stopConfigWatcher: (() => void) | undefined
   let stopPairWatcher: (() => void) | undefined
-  let unsubscribeConfig: (() => void) | undefined
   let unsubscribePair: (() => void) | undefined
   if (defaultComponents !== null && readiness.blocker === null) {
     const components = defaultComponents
-    components.directCalls.setAgentReadyHandler((agentId) => components.agentRuntime.kick(agentId))
-    unsubscribeConfig = config.subscribe((current) => {
-      components.directCalls.updateLimits({
-        instanceMax: current.concurrency.instanceMax,
-        perAdapterMax: current.concurrency.perAdapterMax,
-        perStepMax: current.concurrency.perStepMax
-      })
-    })
     unsubscribePair = pair.subscribe((change) => {
-      void events.updateMetadata({
-        configDigest: config.activeDigest,
-        pairDigest: change.pairDigest,
-        runtimeContractDigest: runtimeContractDigestFor(config.current, components.registry, adapterTarget)
-      })
+      void projectRuntimeManager.refreshMetadata()
       for (const clientId of change.revokedClientIds) events.closeClient(clientId)
     })
     stopConfigWatcher = config.startWatching(() => {
-      void events.updateMetadata({
-        configDigest: config.activeDigest,
-        pairDigest: pair.pairDigest,
-        runtimeContractDigest: runtimeContractDigestFor(config.current, components.registry, adapterTarget)
-      })
+      void projectRuntimeManager.refreshMetadata()
     }, (error) => {
       events.publish({ kind: 'runtime.notice', code: 'config_reload_failed', occurred_at: new Date().toISOString() })
       void error
@@ -178,18 +170,13 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
       events.publish({ kind: 'runtime.notice', code: 'pair_reload_failed', occurred_at: new Date().toISOString() })
       void error
     })
-    for (const agentId of components.store.readyAgentIds()) components.agentRuntime.kick(agentId)
-    for (const call of components.store.callsPage({ state: 'QUEUED' }).items) {
-      const callId = call.call_id
-      if (typeof callId === 'string') void components.directCalls.kick(callId)
-    }
-    components.maintenance.start()
+    projectRuntimeManager.startBackground()
     projectRuntimeManager.startIdleEviction()
     await events.updateMetadata({
       configDigest: config.activeDigest,
       pairDigest: pair.pairDigest,
       runtimeContractDigest: runtimeContractDigestFor(config.current, components.registry, adapterTarget)
-    })
+    }, components.projectId)
     readiness.mode = 'full'
   }
   const protocol = config.current.tls.enabled ? 'https' : 'http'
@@ -201,7 +188,8 @@ export async function launch(options: LaunchOptions = {}): Promise<{ close(): Pr
       closing = true
       stopConfigWatcher?.()
       stopPairWatcher?.()
-      unsubscribeConfig?.()
+      stopProjectWatcher?.()
+      stopProjectWatcher = undefined
       unsubscribePair?.()
       const serverClosing = server.close()
       events.stop()
@@ -233,5 +221,51 @@ async function loadTls(
   return {
     cert: await readFile(resolve(installRoot, tls.certFile)),
     key: await readFile(resolve(installRoot, tls.keyFile))
+  }
+}
+
+async function loadExecutorTls(
+  tls: {
+    readonly enabled: boolean
+    readonly caFile?: string | null
+    readonly certFile?: string | null
+    readonly keyFile?: string | null
+  } | undefined,
+  installRoot: string
+): Promise<{
+  readonly enabled: boolean
+  readonly ca?: Uint8Array | null
+  readonly cert?: Uint8Array | null
+  readonly key?: Uint8Array | null
+} | undefined> {
+  if (tls === undefined || !tls.enabled) return undefined
+  if (tls.caFile === undefined || tls.caFile === null) {
+    throw new Error('Executor TLS requires caFile.')
+  }
+  if ((tls.certFile === undefined) !== (tls.keyFile === undefined)
+    || tls.certFile === null && tls.keyFile !== null
+    || tls.keyFile === null && tls.certFile !== null) {
+    throw new Error('Executor TLS certFile and keyFile must be configured together.')
+  }
+  const ca = await readFile(resolve(installRoot, tls.caFile))
+  if (tls.certFile === undefined || tls.certFile === null
+    || tls.keyFile === undefined || tls.keyFile === null) {
+    return { enabled: true, ca }
+  }
+  const [cert, key] = await Promise.all([
+    readFile(resolve(installRoot, tls.certFile)),
+    readFile(resolve(installRoot, tls.keyFile))
+  ])
+  return { enabled: true, ca, cert, key }
+}
+
+function assertExecutorTransport(address: string, tlsEnabled: boolean): void {
+  const authority = address.trim().replace(/^dns:\/\//u, '').replace(/^\/\//u, '')
+  const host = authority.startsWith('[')
+    ? authority.slice(1, authority.indexOf(']'))
+    : authority.slice(0, authority.lastIndexOf(':'))
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || isIP(host) === 6 && host === '0:0:0:0:0:0:0:1'
+  if (!loopback && !tlsEnabled) {
+    throw new Error('Executor TLS must be enabled for a non-loopback address.')
   }
 }

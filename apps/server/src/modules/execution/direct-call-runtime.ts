@@ -5,7 +5,7 @@ import type {
   LensError
 } from '../../../../../packages/contracts/src/index.js'
 import { isLensError, lensError } from '../../../../../packages/contracts/src/index.js'
-import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, link, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createId, digestBytes, digestJson } from '../../shared/codec.js'
 import { Mutex } from '../../shared/mutex.js'
@@ -31,10 +31,12 @@ interface CallSummaryLike {
   readonly call_id: string
   readonly capability_id: string | null
   readonly step_id: string | null
+  readonly session_id: string
   readonly revision: number
   readonly state: string
   readonly error_code: string | null
   readonly workspace_id: string | null
+  readonly policy_value: string | null
 }
 
 interface CallDetailLike {
@@ -42,6 +44,7 @@ interface CallDetailLike {
   readonly arguments: Readonly<Record<string, unknown>> | null
   readonly concurrency: ConcurrencyAnalysis
   readonly agent_id: string | null
+  readonly aggregate_session_id: string | null
   readonly continuation?: Readonly<Record<string, unknown>>
 }
 
@@ -51,6 +54,7 @@ export class DirectCallRuntime {
   readonly artifactCoordinator: ArtifactCoordinator
   #onAgentReady: ((agentId: string) => void) | undefined
   #stopping = false
+  #fenced = false
   #limits: { readonly instanceMax: number; readonly perAdapterMax: number; readonly perStepMax: number }
 
   constructor(
@@ -81,6 +85,14 @@ export class DirectCallRuntime {
     this.#limits = limits
   }
 
+  #isFenced(): boolean {
+    return this.#fenced
+  }
+
+  #isStoppingOrFenced(): boolean {
+    return this.#stopping || this.#fenced
+  }
+
   async shutdown(graceMs = 5000): Promise<void> {
     this.#stopping = true
     for (const lease of this.#leases.values()) lease.controller.abort()
@@ -88,6 +100,7 @@ export class DirectCallRuntime {
     while (this.#leases.size > 0 && Date.now() < deadline) {
       await new Promise((resolveWait) => setTimeout(resolveWait, 10))
     }
+    this.#fenced = true
   }
 
   unconfirmedCallIds(): readonly string[] {
@@ -97,16 +110,19 @@ export class DirectCallRuntime {
   async create(input: {
     readonly clientId: string
     readonly idempotencyKey: string
+    readonly sessionId: string
     readonly capabilityId: string
     readonly arguments: Readonly<Record<string, unknown>>
     readonly workspaceId?: string
   }): Promise<Readonly<Record<string, unknown>>> {
     if (this.#stopping) throw lensError('STORE_UNAVAILABLE', 'The Runtime is shutting down.', 503)
+    this.store.assertProjectAccess('session', input.sessionId, this.projectId)
     const requestedWorkspaceId = input.workspaceId
       ?? this.store.resolveWorkspaceForProject(this.projectId).workspaceId
     const requestDigest = digestJson({
       version: 'wire-request-v1',
       client_id: input.clientId,
+      session_id: input.sessionId,
       capability_id: input.capabilityId,
       workspace_id: requestedWorkspaceId,
       arguments: input.arguments
@@ -124,6 +140,7 @@ export class DirectCallRuntime {
     const call = await this.store.createDirectCall({
       clientId: input.clientId,
       idempotencyKey: input.idempotencyKey,
+      sessionId: input.sessionId,
       requestDigest,
       requestedCapability: input.capabilityId,
       definition: registered,
@@ -137,7 +154,18 @@ export class DirectCallRuntime {
         : {})
     })
     const summary = call as unknown as CallSummaryLike
-    if (summary.state === 'QUEUED') void this.kick(summary.call_id)
+    if (summary.state === 'QUEUED') {
+      void this.kick(summary.call_id).catch((error: unknown) => {
+        tryWriteLog(this.logs, {
+          level: 'error',
+          class: 'diagnostic',
+          event: 'execution.kick.failed',
+          component: 'execution',
+          callId: summary.call_id,
+          ...(isLensError(error) ? { errorCode: error.code } : {})
+        })
+      })
+    }
     return call
   }
 
@@ -178,7 +206,16 @@ export class DirectCallRuntime {
       }
     })
     if (lease === null) return
-    void this.#execute(lease)
+    void this.#execute(lease).catch((error: unknown) => {
+      tryWriteLog(this.logs, {
+        level: 'error',
+        class: 'diagnostic',
+        event: 'execution.unhandled',
+        component: 'execution',
+        callId: lease.callId,
+        ...(isLensError(error) ? { errorCode: error.code } : {})
+      })
+    })
   }
 
   cancel(callId: string): void {
@@ -187,6 +224,7 @@ export class DirectCallRuntime {
 
   async #execute(lease: ActiveLease): Promise<void> {
     try {
+      if (this.#isFenced()) return
       const detail = this.store.callExecutionDetail(lease.callId) as unknown as CallDetailLike
       if (detail.summary.error_code !== null
         || detail.summary.capability_id === null
@@ -227,6 +265,7 @@ export class DirectCallRuntime {
         arguments: adapterArguments,
         agentId: detail.agent_id,
         workspacePaths,
+        ...(detail.summary.policy_value === 'full_access' ? { fullAccess: true } : {}),
         ...(detail.continuation === undefined ? {} : { continuation: detail.continuation })
       }, lease.controller.signal)).then(
         (output) => {
@@ -259,6 +298,7 @@ export class DirectCallRuntime {
           throw error
         }
       )
+      if (this.#isFenced()) return
       const outcome = registered.definition.adapterId === 'core.terminal-command-run'
         ? await execution.then(
             (output) => ({ kind: 'output' as const, output }),
@@ -284,6 +324,7 @@ export class DirectCallRuntime {
         return
       }
       if (outcome.kind === 'error') throw outcome.error
+      if (this.#isFenced()) return
       const output = outcome.output
       if (output.waitForUser !== undefined) {
         await this.store.pauseCallForUser({
@@ -300,8 +341,16 @@ export class DirectCallRuntime {
         this.artifactRoot,
         this.artifactCoordinator,
         normalized.artifacts,
+        detail.aggregate_session_id ?? detail.summary.session_id,
         this.contentStore
       )
+      if (this.#isFenced()) {
+        await Promise.all(artifacts.map(async (artifact) => {
+          await discardPersistedArtifact(artifact.filePath, this.artifactCoordinator, this.contentStore)
+          await this.artifactCoordinator.unregister(artifact.filePath)
+        }))
+        return
+      }
       try {
         await this.store.completeCall({
           callId: lease.callId,
@@ -322,6 +371,7 @@ export class DirectCallRuntime {
         await Promise.all(artifacts.map((artifact) => this.artifactCoordinator.unregister(artifact.filePath)))
       }
     } catch (error) {
+      if (this.#isFenced()) return
       const detail = this.store.callDetail(lease.callId) as unknown as CallDetailLike
       if (detail.summary.state === 'RUNNING') {
         const failure = normalizeError(error)
@@ -337,16 +387,32 @@ export class DirectCallRuntime {
         })
       }
     } finally {
-      await this.#mutex.runExclusive(() => { this.#leases.delete(lease.callId) })
-      const finished = this.store.callDetail(lease.callId) as unknown as CallDetailLike
-      if (finished.summary.step_id !== null) {
-        const yielded = await this.store.yieldStepIfReady(finished.summary.step_id)
-        if (yielded.yielded && yielded.agentId !== null) this.#onAgentReady?.(yielded.agentId)
-      }
-      if (!this.#stopping) {
-        const queued = this.store.callsPage({ state: 'QUEUED' }).items as unknown as readonly CallSummaryLike[]
-        for (const call of queued) void this.kick(call.call_id)
-        for (const agentId of this.store.readyAgentIds()) this.#onAgentReady?.(agentId)
+      try {
+        if (!this.#isFenced()) {
+          const finished = this.store.callDetail(lease.callId) as unknown as CallDetailLike
+          if (finished.summary.step_id !== null) {
+            const yielded = await this.store.yieldStepIfReady(finished.summary.step_id)
+            if (yielded.yielded && yielded.agentId !== null) this.#onAgentReady?.(yielded.agentId)
+          }
+          if (!this.#isStoppingOrFenced()) {
+            const queued = this.store.callsPage({ state: 'QUEUED' }).items as unknown as readonly CallSummaryLike[]
+            for (const call of queued) {
+              void this.kick(call.call_id).catch((error: unknown) => {
+                tryWriteLog(this.logs, {
+                  level: 'error',
+                  class: 'diagnostic',
+                  event: 'execution.kick.failed',
+                  component: 'execution',
+                  callId: call.call_id,
+                  ...(isLensError(error) ? { errorCode: error.code } : {})
+                })
+              })
+            }
+            for (const agentId of this.store.readyAgentIds()) this.#onAgentReady?.(agentId)
+          }
+        }
+      } finally {
+        await this.#mutex.runExclusive(() => { this.#leases.delete(lease.callId) })
       }
     }
   }
@@ -450,6 +516,7 @@ async function persistArtifacts(
   root: string,
   coordinator: ArtifactCoordinator,
   candidates: NonNullable<AdapterOutput['artifacts']>,
+  sessionId: string | null,
   contentStore?: ContentAddressedStore
 ): Promise<readonly {
   readonly artifactId: string
@@ -459,6 +526,10 @@ async function persistArtifacts(
   readonly mediaType: string
 }[]> {
   if (candidates.length === 0) return []
+  if (sessionId === null || sessionId.length === 0) {
+    throw lensError('RESULT_NORMALIZATION_FAILED', 'The Artifact producer has no Session.', 422)
+  }
+  const safeSessionId = sessionId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128)
   if (contentStore !== undefined) {
     const persisted: Array<{
       artifactId: string
@@ -471,7 +542,8 @@ async function persistArtifacts(
       for (const candidate of candidates) {
         const artifactId = createId('artifact')
         const safeName = candidate.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || 'artifact.bin'
-        const stored = await contentStore.put(candidate.bytes, `${artifactId.replace(':', '_')}-${safeName}`)
+        const fileName = `${safeName}-${safeSessionId}-${Date.now()}`
+        const stored = await contentStore.put(candidate.bytes, fileName)
         persisted.push({
           artifactId,
           filePath: stored.path,
@@ -499,14 +571,22 @@ async function persistArtifacts(
     for (const candidate of candidates) {
       const artifactId = createId('artifact')
       const safeName = candidate.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || 'artifact.bin'
-      const filePath = resolve(root, `${artifactId.replace(':', '_')}-${safeName}`)
+      const filePath = resolve(root, `${safeName}-${safeSessionId}-${Date.now()}`)
       const temporary = `${filePath}.${process.pid}.tmp`
       await coordinator.register(filePath)
       await coordinator.register(temporary)
       let retained = false
       try {
         await writeFile(temporary, candidate.bytes, { flag: 'wx' })
-        await rename(temporary, filePath)
+        try {
+          await link(temporary, filePath)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+            throw lensError('RESULT_NORMALIZATION_FAILED', 'The Artifact file already exists.', 422)
+          }
+          throw error
+        }
+        await rm(temporary, { force: true })
         const information = await lstat(filePath)
         if (!information.isFile() || information.isSymbolicLink()) {
           throw lensError('RESULT_NORMALIZATION_FAILED', 'The Artifact file is not a regular file.', 422)

@@ -227,7 +227,7 @@ Authorization、临时凭据、request/trace ID、deadline、连接头和 AbortS
 Policy 使用一个互斥值：
 
 - `read_only`
-- `project_write`
+- `workspace_write`
 - `external`
 - `ask`
 - `auto_approve`

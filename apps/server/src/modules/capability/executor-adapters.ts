@@ -41,7 +41,7 @@ export const executorFileWriteDefinition: CapabilityDefinition = {
   modelSurfaces: ['callable_schema'],
   inputSchema: Type.Object({ path: Type.String({ minLength: 1 }), content: Type.String() }, { additionalProperties: false }),
   adapterId: 'core.write-file',
-  staticEffectScope: 'project_write',
+  staticEffectScope: 'workspace_write',
   concurrencyAnalyzerId: 'core.file',
   defaultAssignment: 'all_new_agents',
   timeoutMs: 30000,
@@ -64,7 +64,7 @@ export const executorEditFileDefinition: CapabilityDefinition = {
     replace_all: Type.Optional(Type.Boolean())
   }, { additionalProperties: false }),
   adapterId: 'core.edit-file',
-  staticEffectScope: 'project_write',
+  staticEffectScope: 'workspace_write',
   concurrencyAnalyzerId: 'core.file',
   defaultAssignment: 'all_new_agents',
   timeoutMs: 30000,
@@ -211,29 +211,37 @@ export const openInFileManagerDefinition: CapabilityDefinition = {
 
 export class ExecutorFileReadAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const result = await this.executor.readFile(input.workspacePaths, String(input.arguments.path))
-    return { text: result.content }
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
+    const result = await this.executor.readFile(input.workspacePaths, String(input.arguments.path), {
+      signal,
+      timeoutMs: input.capability.timeoutMs
+    }, input.fullAccess === true)
+    return { text: result.content, ...(result.truncated ? { truncated: true } : {}) }
   }
 }
 
 export class ExecutorFileWriteAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
-    const result = await this.executor.writeFile(input.workspacePaths, String(input.arguments.path), String(input.arguments.content))
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
+    const result = await this.executor.writeFile(input.workspacePaths, String(input.arguments.path), String(input.arguments.content), {
+      signal,
+      timeoutMs: input.capability.timeoutMs
+    }, input.fullAccess === true)
     return { structured: { path: result.relativePath, bytes: result.bytes } }
   }
 }
 
 export class ExecutorEditFileAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const result = await this.executor.editFile(
       input.workspacePaths,
       String(input.arguments.path),
       String(input.arguments.old_string),
       String(input.arguments.new_string),
-      input.arguments.replace_all === true
+      input.arguments.replace_all === true,
+      { signal, timeoutMs: input.capability.timeoutMs },
+      input.fullAccess === true
     )
     return { structured: { path: result.relativePath, replacements: result.replacements, bytes: result.bytes } }
   }
@@ -241,13 +249,15 @@ export class ExecutorEditFileAdapter implements CapabilityAdapter {
 
 export class ExecutorGlobAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const result = await this.executor.glob(
       input.workspacePaths,
       String(input.arguments.pattern),
       typeof input.arguments.path === 'string' ? input.arguments.path : '.',
       input.arguments.include_hidden === true,
-      Number.isSafeInteger(input.arguments.max_results) ? Number(input.arguments.max_results) : 1000
+      Number.isSafeInteger(input.arguments.max_results) ? Number(input.arguments.max_results) : 1000,
+      { signal, timeoutMs: input.capability.timeoutMs },
+      input.fullAccess === true
     )
     return {
       text: result.matches.join('\n'),
@@ -258,7 +268,7 @@ export class ExecutorGlobAdapter implements CapabilityAdapter {
 
 export class ExecutorGrepAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const result = await this.executor.grep({
       workspacePaths: input.workspacePaths,
       pattern: String(input.arguments.pattern),
@@ -268,7 +278,10 @@ export class ExecutorGrepAdapter implements CapabilityAdapter {
       literal: input.arguments.literal === true,
       caseInsensitive: input.arguments.case_sensitive === false,
       maxResults: Number.isSafeInteger(input.arguments.max_results) ? Number(input.arguments.max_results) : 1000,
-      maxBytesPerFile: Number.isSafeInteger(input.arguments.max_bytes_per_file) ? Number(input.arguments.max_bytes_per_file) : 1048576
+      maxBytesPerFile: Number.isSafeInteger(input.arguments.max_bytes_per_file) ? Number(input.arguments.max_bytes_per_file) : 1048576,
+      fullAccess: input.fullAccess === true,
+      signal,
+      timeoutMs: input.capability.timeoutMs
     })
     return {
       text: result.matches.map((match) => `${match.path}:${match.line}:${match.text}`).join('\n'),
@@ -283,7 +296,7 @@ export class ExecutorTerminalCommandRunAdapter implements CapabilityAdapter {
     private readonly settings: (() => { readonly timeoutMs: number; readonly outputLimitBytes: number }) | undefined
   ) {}
 
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const settings = this.settings?.() ?? { timeoutMs: input.capability.timeoutMs, outputLimitBytes: input.capability.outputLimitBytes }
     const env = typeof input.arguments.env === 'object' && input.arguments.env !== null
       ? input.arguments.env as Readonly<Record<string, string>>
@@ -295,7 +308,9 @@ export class ExecutorTerminalCommandRunAdapter implements CapabilityAdapter {
       cwd: typeof input.arguments.cwd === 'string' ? input.arguments.cwd : '.',
       env,
       timeoutMs: settings.timeoutMs,
-      outputLimitBytes: settings.outputLimitBytes
+      outputLimitBytes: settings.outputLimitBytes,
+      signal,
+      fullAccess: input.fullAccess === true
     })
     return {
       outcome: result.exitCode === 0 && result.signal === '' ? 'success' : 'failed',
@@ -315,28 +330,41 @@ export class ExecutorTerminalCommandRunAdapter implements CapabilityAdapter {
 
 export class GitRunAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const args = Array.isArray(input.arguments.args) ? input.arguments.args.map(String) : []
     const result = await this.executor.gitRun({
       workspacePaths: input.workspacePaths,
       args,
       cwd: typeof input.arguments.cwd === 'string' ? input.arguments.cwd : '.',
-      timeoutMs: 120000
+      timeoutMs: 120000,
+      outputLimitBytes: input.capability.outputLimitBytes,
+      signal,
+      fullAccess: input.fullAccess === true
     })
     return {
       outcome: result.exitCode === 0 ? 'success' : 'failed',
       ...(result.exitCode === 0 ? {} : { errorCode: 'WORKER_EXIT_NONZERO' as const }),
       text: result.stdout,
-      structured: { exit_code: result.exitCode, stderr: result.stderr, duration_ms: result.durationMs }
+      structured: {
+        exit_code: result.exitCode,
+        stderr: result.stderr,
+        duration_ms: result.durationMs,
+        stdout_truncated: result.stdoutTruncated,
+        stderr_truncated: result.stderrTruncated
+      },
+      ...(result.stdoutTruncated || result.stderrTruncated ? { truncated: true } : {})
     }
   }
 }
 
 export class InternetSearchAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const maxResults = Number.isSafeInteger(input.arguments.max_results) ? Number(input.arguments.max_results) : 5
-    const result = await this.executor.internetSearch(String(input.arguments.query), maxResults)
+    const result = await this.executor.internetSearch(String(input.arguments.query), maxResults, {
+      signal,
+      timeoutMs: input.capability.timeoutMs
+    })
     return {
       text: result.results.map((item) => `${item.title}\n${item.url}\n${item.snippet}`).join('\n\n'),
       structured: { results: result.results, provider: result.provider }
@@ -346,9 +374,14 @@ export class InternetSearchAdapter implements CapabilityAdapter {
 
 export class ExecutorOpenInFileManagerAdapter implements CapabilityAdapter {
   constructor(private readonly executor: ExecutorClient) {}
-  async execute(input: AdapterInput): Promise<AdapterOutput> {
+  async execute(input: AdapterInput, signal: AbortSignal): Promise<AdapterOutput> {
     const path = typeof input.arguments.path === 'string' ? input.arguments.path : ''
-    const result = await this.executor.openInFileManager(input.workspacePaths, path)
+    const result = await this.executor.openInFileManager(
+      input.workspacePaths,
+      path,
+      { signal, timeoutMs: input.capability.timeoutMs },
+      input.fullAccess === true
+    )
     return { structured: { opened_path: result.openedPath, platform: result.platform } }
   }
 }

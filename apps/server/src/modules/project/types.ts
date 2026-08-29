@@ -20,4 +20,5 @@ export interface BuiltComponents {
   readonly executor: ExecutorClient
   readonly projectId: string
   readonly artifactsDir: string
+  readonly refreshWorkspaceSkills: (workspacePaths: readonly string[]) => void
 }

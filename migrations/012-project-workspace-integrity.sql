@@ -120,19 +120,35 @@ BEFORE INSERT ON calls
 WHEN (NEW.source = 'user' AND (
     NEW.workspace_id IS NULL
     OR NOT EXISTS (SELECT 1 FROM workspaces WHERE workspace_id = NEW.workspace_id)
+    OR NEW.session_id IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.session_id = NEW.session_id
+        AND sessions.project_id = (
+          SELECT project_id FROM workspaces WHERE workspace_id = NEW.workspace_id
+        )
+    )
   ))
-  OR (NEW.source = 'llm' AND NEW.workspace_id IS NOT NULL)
+  OR (NEW.source = 'llm' AND (NEW.workspace_id IS NOT NULL OR NEW.session_id IS NOT NULL))
 BEGIN
   SELECT RAISE(ABORT, 'Direct Call Workspace ownership is invalid');
 END;
 
 CREATE TRIGGER trg_direct_calls_workspace_update
-BEFORE UPDATE OF source, workspace_id ON calls
+BEFORE UPDATE OF source, workspace_id, session_id ON calls
 WHEN (NEW.source = 'user' AND (
     NEW.workspace_id IS NULL
     OR NOT EXISTS (SELECT 1 FROM workspaces WHERE workspace_id = NEW.workspace_id)
+    OR NEW.session_id IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.session_id = NEW.session_id
+        AND sessions.project_id = (
+          SELECT project_id FROM workspaces WHERE workspace_id = NEW.workspace_id
+        )
+    )
   ))
-  OR (NEW.source = 'llm' AND NEW.workspace_id IS NOT NULL)
+  OR (NEW.source = 'llm' AND (NEW.workspace_id IS NOT NULL OR NEW.session_id IS NOT NULL))
 BEGIN
   SELECT RAISE(ABORT, 'Direct Call Workspace ownership is invalid');
 END;

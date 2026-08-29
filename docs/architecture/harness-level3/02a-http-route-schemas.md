@@ -464,8 +464,8 @@ export interface CallSummary extends Revisioned {
   readonly call_ordinal: number | null
   readonly requested_capability: string
   readonly capability_id: string | null
-  readonly policy_value: 'read_only' | 'project_write' | 'external' | 'ask' | 'auto_approve' | null
-  readonly effect_scope: 'read_only' | 'project_write' | 'external' | 'full' | null
+  readonly policy_value: 'read_only' | 'workspace_write' | 'external' | 'ask' | 'auto_approve' | 'full_access' | null
+  readonly effect_scope: 'read_only' | 'workspace_write' | 'external' | 'full' | null
   readonly parent_call_id: string | null
   readonly state: 'WAITING' | 'QUEUED' | 'RUNNING' | 'TERMINAL'
   readonly wait_reason: 'user_input' | 'policy_review' | null
@@ -1534,14 +1534,14 @@ export interface CapabilityAdapterDetail {
   readonly adapter_version: string
   readonly platforms: readonly string[]
   readonly runtimes: readonly string[]
-  readonly effect_scopes: readonly ('read_only' | 'project_write' | 'external' | 'full')[]
+  readonly effect_scopes: readonly ('read_only' | 'workspace_write' | 'external' | 'full')[]
   readonly contract_versions: Readonly<Record<string, string>>
 }
 
 export interface CapabilityDetail extends CapabilityCatalogEntry {
   readonly input_schema: Readonly<Record<string, unknown>> | null
   readonly output_schema: Readonly<Record<string, unknown>> | null
-  readonly static_effect_scope: 'read_only' | 'project_write' | 'external' | 'full' | null
+  readonly static_effect_scope: 'read_only' | 'workspace_write' | 'external' | 'full' | null
   readonly timeout_ms: number
   readonly output_limit_bytes: number
   readonly adapter: CapabilityAdapterDetail

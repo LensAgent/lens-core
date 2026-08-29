@@ -19,8 +19,7 @@
 // reach this Executor.
 
 import { existsSync } from 'node:fs'
-import { stat } from 'node:fs/promises'
-import { mkdir, readdir, realpath } from 'node:fs/promises'
+import { mkdir, readdir, realpath, rm, stat, lstat, readFile } from 'node:fs/promises'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { fileURLToPath } from 'node:url'
@@ -34,6 +33,7 @@ import {
   globMatcher,
   positiveLimit,
   readWorkspaceFile,
+  testSearchRegExp,
   workspaceFiles,
   writeProjectFile,
   ExecutorError
@@ -72,8 +72,13 @@ const ALLOWED_PARENT_DIR = resolve(process.env.EXECUTOR_ALLOWED_PARENT_DIR ?? pr
 // (EXECUTOR_ALLOWED_PARENT_DIR), so it needs its own always-trusted
 // allowance rather than being folded into that single parent-dir check.
 const EMBEDDED_DEFAULT_ROOT = resolve(process.env.EXECUTOR_EMBEDDED_DEFAULT_ROOT ?? process.cwd())
+const LISTEN_HOST = process.env.EXECUTOR_HOST ?? '127.0.0.1'
 const LISTEN_PORT = Number(process.env.EXECUTOR_PORT ?? '50051')
 const PAIR_PATH = resolve(process.env.EXECUTOR_PAIR_PATH ?? 'config/pair.json')
+const TLS_ENABLED = process.env.EXECUTOR_TLS_ENABLED === 'true'
+const TLS_CERT_PATH = process.env.EXECUTOR_TLS_CERT_FILE
+const TLS_KEY_PATH = process.env.EXECUTOR_TLS_KEY_FILE
+const TLS_CA_PATH = process.env.EXECUTOR_TLS_CA_FILE
 // Opt-in only: intended for controlled deployments (e.g. this docker-compose
 // stack) where the only expected caller is this project's own lens-core
 // instance. Leave unset (or 'false') to require manual approval of new
@@ -86,32 +91,109 @@ function isWithin(root: string, target: string): boolean {
   return relation === '' || (relation !== '..' && !relation.startsWith(`..${sep}`))
 }
 
+function comparePath(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
 // Validates that caller-supplied Workspace paths resolve under
 // ALLOWED_PARENT_DIR. Does NOT require the path to already exist (project
 // creation calls ValidateRoot separately, with create_if_missing) — but every
 // other RPC's target root must already exist since it operates on it.
-function resolveWorkspacePaths(requestedPaths: readonly string[]): readonly string[] {
+async function resolveWorkspacePaths(requestedPaths: readonly string[]): Promise<readonly string[]> {
   if (requestedPaths.length === 0) {
     throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The Workspace has no paths.')
   }
-  return requestedPaths.map((requestedPath) => {
+  const allowedParent = await realpath(ALLOWED_PARENT_DIR)
+  const embeddedDefault = await realpath(EMBEDDED_DEFAULT_ROOT)
+  return Promise.all(requestedPaths.map(async (requestedPath) => {
     const candidate = resolve(ALLOWED_PARENT_DIR, requestedPath)
-    if (isWithin(EMBEDDED_DEFAULT_ROOT, candidate)) return candidate
-    if (!isWithin(ALLOWED_PARENT_DIR, candidate)) {
+    if (!isWithin(EMBEDDED_DEFAULT_ROOT, candidate) && !isWithin(ALLOWED_PARENT_DIR, candidate)) {
       throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path is outside the allowed parent directory.')
     }
-    return candidate
-  })
+    let resolved: string
+    try {
+      resolved = await realpath(candidate)
+    } catch {
+      throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path does not exist.')
+    }
+    if (!isWithin(embeddedDefault, resolved) && !isWithin(allowedParent, resolved)) {
+      throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path resolves outside the allowed parent directory.')
+    }
+    if (!(await stat(resolved)).isDirectory()) {
+      throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path must be a directory.')
+    }
+    return resolved
+  }))
 }
 
 // Shared by ListAllowedParent and OpenInFileManager's no-Workspace-yet mode
 // (empty `workspace_paths`, e.g. the "Create Project" folder browser).
-function resolveAgainstAllowedParent(path: string): string {
+async function resolveAgainstAllowedParent(path: string): Promise<string> {
   const target = resolve(ALLOWED_PARENT_DIR, path === '' ? '.' : path)
-  if (!isWithin(ALLOWED_PARENT_DIR, target)) {
+  const allowedParent = await realpath(ALLOWED_PARENT_DIR)
+  const existing = await existingAncestor(target)
+  const resolvedExisting = await realpath(existing)
+  if (!isWithin(allowedParent, resolvedExisting)) {
     throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is outside the allowed parent directory.')
   }
-  return target
+  const resolved = await realpath(target).catch(() => {
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path does not exist under the allowed parent directory.')
+  })
+  if (!isWithin(allowedParent, resolved)) {
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is outside the allowed parent directory.')
+  }
+  return resolved
+}
+
+async function existingAncestor(path: string): Promise<string> {
+  let current = resolve(path)
+  for (;;) {
+    try {
+      await lstat(current)
+      return current
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      const parent = resolve(current, '..')
+      if (parent === current) throw error
+      current = parent
+    }
+  }
+}
+
+async function validateWorkspaceTarget(
+  target: string,
+  allowedParent: string,
+  embeddedDefault: string,
+  createIfMissing: boolean
+): Promise<{ readonly target: string; readonly missing: boolean }> {
+  if (!isWithin(ALLOWED_PARENT_DIR, target) && !isWithin(EMBEDDED_DEFAULT_ROOT, target)) {
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path is outside the allowed parent directory.')
+  }
+  let targetInfo: Awaited<ReturnType<typeof lstat>> | undefined
+  try {
+    targetInfo = await lstat(target)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (targetInfo !== undefined) {
+    if (!targetInfo.isDirectory()) {
+      throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path must be a directory.')
+    }
+    const resolved = await realpath(target)
+    if (!isWithin(allowedParent, resolved) && !isWithin(embeddedDefault, resolved)) {
+      throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path resolves outside the allowed parent directory.')
+    }
+    return { target: resolved, missing: false }
+  }
+  const ancestor = await existingAncestor(target)
+  const resolvedAncestor = await realpath(ancestor)
+  if (!isWithin(allowedParent, resolvedAncestor) && !isWithin(embeddedDefault, resolvedAncestor)) {
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path resolves outside the allowed parent directory.')
+  }
+  if (!createIfMissing) {
+    throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path does not exist.')
+  }
+  return { target, missing: true }
 }
 
 function headersFromMetadata(metadata: grpc.Metadata): Record<string, string | string[] | undefined> {
@@ -178,6 +260,10 @@ function authenticated<Req, Res>(
 }
 
 async function main(): Promise<void> {
+  if (!isLoopbackHost(LISTEN_HOST) && !TLS_ENABLED) {
+    throw new Error('EXECUTOR_TLS_ENABLED=true is required when the Executor listens on a non-loopback host.')
+  }
+  const credentials = await loadServerCredentials()
   await mkdir(ALLOWED_PARENT_DIR, { recursive: true })
   const pairStore = new PairStore(PAIR_PATH)
   await pairStore.loadInitial()
@@ -204,79 +290,126 @@ async function main(): Promise<void> {
       allowedParentDir: ALLOWED_PARENT_DIR
     })),
 
-    readFile: authenticated(pairStore, async (call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; path: string }, unknown>) => ({
-      content: await readWorkspaceFile(resolveWorkspacePaths(call.request.workspacePaths), call.request.path)
-    })),
+    readFile: authenticated(pairStore, async (call: grpc.ServerUnaryCall<{
+      workspacePaths: readonly string[]; path: string; fullAccess: boolean
+    }, unknown>) => {
+      const controller = new AbortController()
+      call.on('cancelled', () => controller.abort())
+      const result = await readWorkspaceFile(
+        await resolveWorkspacePaths(call.request.workspacePaths),
+        call.request.path,
+        1048576,
+        controller.signal,
+        call.request.fullAccess
+      )
+      return { content: result.content, truncated: result.truncated }
+    }),
 
     writeFile: authenticated(pairStore, async (
-      call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; path: string; content: string }, unknown>
+      call: grpc.ServerUnaryCall<{
+        workspacePaths: readonly string[]; path: string; content: string; fullAccess: boolean
+      }, unknown>
     ) => {
-      const paths = resolveWorkspacePaths(call.request.workspacePaths)
-      const result = await writeProjectFile(paths, call.request.path, call.request.content)
+      const controller = new AbortController()
+      call.on('cancelled', () => controller.abort())
+      const result = await writeProjectFile(
+        await resolveWorkspacePaths(call.request.workspacePaths),
+        call.request.path,
+        call.request.content,
+        controller.signal,
+        call.request.fullAccess
+      )
       return { relativePath: result.relativePath, bytes: result.bytes }
     }),
 
     editFile: authenticated(pairStore, async (
       call: grpc.ServerUnaryCall<{
-        workspacePaths: readonly string[]; path: string; oldString: string; newString: string; replaceAll: boolean
+        workspacePaths: readonly string[]; path: string; oldString: string; newString: string
+        replaceAll: boolean; fullAccess: boolean
       }, unknown>
     ) => {
-      const paths = resolveWorkspacePaths(call.request.workspacePaths)
+      const controller = new AbortController()
+      call.on('cancelled', () => controller.abort())
       const result = await editProjectFile(
-        paths, call.request.path, call.request.oldString, call.request.newString, call.request.replaceAll
+        await resolveWorkspacePaths(call.request.workspacePaths),
+        call.request.path,
+        call.request.oldString,
+        call.request.newString,
+        call.request.replaceAll,
+        controller.signal,
+        call.request.fullAccess
       )
       return { relativePath: result.relativePath, replacements: result.replacements, bytes: result.bytes }
     }),
 
     glob: authenticated(pairStore, async (
       call: grpc.ServerUnaryCall<{
-        workspacePaths: readonly string[]; pattern: string; path: string; includeHidden: boolean; maxResults: number
+        workspacePaths: readonly string[]; pattern: string; path: string; includeHidden: boolean
+        maxResults: number; fullAccess: boolean
       }, unknown>
     ) => {
-      const paths = resolveWorkspacePaths(call.request.workspacePaths)
       const controller = new AbortController()
       call.on('cancelled', () => controller.abort())
       const matcher = globMatcher(call.request.pattern)
-      const files = await workspaceFiles(
-        paths, call.request.path === '' ? '.' : call.request.path, call.request.includeHidden, controller.signal
+      const files = workspaceFiles(
+        await resolveWorkspacePaths(call.request.workspacePaths),
+        call.request.path === '' ? '.' : call.request.path,
+        call.request.includeHidden,
+        controller.signal,
+        call.request.fullAccess
       )
       const maximum = positiveLimit(call.request.maxResults, 1000)
-      const matches = files.map((file) => ({ absolutePath: file.absolutePath, searchPath: file.searchPath }))
-        .filter((file) => matcher.test(file.searchPath))
-        .sort((left, right) => left.absolutePath < right.absolutePath ? -1 : 1)
-      const selected = matches.slice(0, maximum)
-      return { matches: selected.map((file) => file.absolutePath), count: selected.length, truncated: matches.length > selected.length }
+      const matches: Array<{ readonly absolutePath: string; readonly searchPath: string }> = []
+      let truncated = false
+      for await (const file of files) {
+        if (!matcher.test(file.searchPath)) continue
+        if (matches.length >= maximum) {
+          truncated = true
+          break
+        }
+        matches.push({ absolutePath: file.absolutePath, searchPath: file.searchPath })
+      }
+      matches.sort((left, right) => comparePath(left.absolutePath, right.absolutePath))
+      return { matches: matches.map((file) => file.absolutePath), count: matches.length, truncated }
     }),
 
     grep: authenticated(pairStore, async (
       call: grpc.ServerUnaryCall<{
         workspacePaths: readonly string[]; pattern: string; path: string; glob: string; includeHidden: boolean
-        literal: boolean; caseInsensitive: boolean; maxResults: number; maxBytesPerFile: number
+        literal: boolean; caseInsensitive: boolean; maxResults: number; maxBytesPerFile: number; fullAccess: boolean
       }, unknown>
     ) => {
-      const paths = resolveWorkspacePaths(call.request.workspacePaths)
       const controller = new AbortController()
       call.on('cancelled', () => controller.abort())
+      const paths = await resolveWorkspacePaths(call.request.workspacePaths)
       const pattern = createSearchRegExp(call.request.pattern, call.request.literal, call.request.caseInsensitive)
       const fileMatcher = call.request.glob !== '' ? globMatcher(call.request.glob) : null
-      const files = await workspaceFiles(
-        paths, call.request.path === '' ? '.' : call.request.path, call.request.includeHidden, controller.signal
+      const files = workspaceFiles(
+        paths,
+        call.request.path === '' ? '.' : call.request.path,
+        call.request.includeHidden,
+        controller.signal,
+        call.request.fullAccess
       )
       const maximum = positiveLimit(call.request.maxResults, 1000)
       const maxBytes = positiveLimit(call.request.maxBytesPerFile, 1048576)
       const matches: Array<{ readonly path: string; readonly line: number; readonly text: string }> = []
       let truncated = false
-      const { readFile } = await import('node:fs/promises')
-      for (const file of files) {
+      for await (const file of files) {
         if (fileMatcher !== null && !fileMatcher.test(file.searchPath)) continue
-        const bytes = await readFile(file.absolutePath)
-        if (bytes.includes(0)) continue
-        const text = bytes.subarray(0, maxBytes).toString('utf8')
-        const lines = text.split(/\r?\n/u)
+        const fileResult = await readWorkspaceFile(
+          paths,
+          file.absolutePath,
+          maxBytes,
+          controller.signal,
+          call.request.fullAccess
+        )
+        if (fileResult.truncated) truncated = true
+        if (fileResult.content.includes('\0')) continue
+        const lines = fileResult.content.split(/\r?\n/u)
         for (let index = 0; index < lines.length; index += 1) {
           const line = lines[index] ?? ''
-          pattern.lastIndex = 0
-          if (!pattern.test(line)) continue
+          if (!testSearchRegExp(pattern, line, controller.signal, call.request.literal)) continue
           if (matches.length >= maximum) {
             truncated = true
             break
@@ -289,9 +422,13 @@ async function main(): Promise<void> {
     }),
 
     browseProject: authenticated(pairStore, async (
-      call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; path: string }, unknown>
+      call: grpc.ServerUnaryCall<{
+        workspacePaths: readonly string[]; path: string; fullAccess: boolean
+      }, unknown>
     ) => {
-      const result = await browseWorkspace(resolveWorkspacePaths(call.request.workspacePaths), call.request.path)
+      const result = await browseWorkspace(
+        await resolveWorkspacePaths(call.request.workspacePaths), call.request.path, call.request.fullAccess
+      )
       return {
         relativePath: result.relativePath,
         entries: result.entries.map((entry) => ({ name: entry.name, isDirectory: entry.isDirectory }))
@@ -301,21 +438,21 @@ async function main(): Promise<void> {
     runCommand: authenticated(pairStore, async (
       call: grpc.ServerUnaryCall<{
         workspacePaths: readonly string[]; command: string; args: readonly string[]; cwd: string
-        env: Readonly<Record<string, string>>; timeoutMs: number; outputLimitBytes: number
+        env: Readonly<Record<string, string>>; timeoutMs: number; outputLimitBytes: number; fullAccess: boolean
       }, unknown>
     ) => {
-      const paths = resolveWorkspacePaths(call.request.workspacePaths)
       const controller = new AbortController()
       call.on('cancelled', () => controller.abort())
       const result = await runCommand({
-        workspacePaths: paths,
+        workspacePaths: await resolveWorkspacePaths(call.request.workspacePaths),
         command: call.request.command,
         args: call.request.args,
         cwd: call.request.cwd,
         env: call.request.env,
         timeoutMs: positiveLimit(call.request.timeoutMs, 120000),
         outputLimitBytes: positiveLimit(call.request.outputLimitBytes, 1048576),
-        signal: controller.signal
+        signal: controller.signal,
+        fullAccess: call.request.fullAccess
       })
       return {
         exitCode: result.exitCode,
@@ -329,19 +466,30 @@ async function main(): Promise<void> {
     }),
 
     gitRun: authenticated(pairStore, async (
-      call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; args: readonly string[]; cwd: string; timeoutMs: number }, unknown>
+      call: grpc.ServerUnaryCall<{
+        workspacePaths: readonly string[]; args: readonly string[]; cwd: string; timeoutMs: number
+        outputLimitBytes: number; fullAccess: boolean
+      }, unknown>
     ) => {
-      const paths = resolveWorkspacePaths(call.request.workspacePaths)
       const controller = new AbortController()
       call.on('cancelled', () => controller.abort())
       const result = await runGit({
-        workspacePaths: paths,
+        workspacePaths: await resolveWorkspacePaths(call.request.workspacePaths),
         args: call.request.args,
         cwd: call.request.cwd,
         timeoutMs: positiveLimit(call.request.timeoutMs, 120000),
-        signal: controller.signal
+        signal: controller.signal,
+        outputLimitBytes: positiveLimit(call.request.outputLimitBytes, 1048576),
+        fullAccess: call.request.fullAccess
       })
-      return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, durationMs: result.durationMs }
+      return {
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        durationMs: result.durationMs,
+        stdoutTruncated: result.stdoutTruncated,
+        stderrTruncated: result.stderrTruncated
+      }
     }),
 
     internetSearch: authenticated(pairStore, async (call: grpc.ServerUnaryCall<{ query: string; maxResults: number }, unknown>) => {
@@ -350,10 +498,7 @@ async function main(): Promise<void> {
     }),
 
     listAllowedParent: authenticated(pairStore, async (call: grpc.ServerUnaryCall<{ path: string }, unknown>) => {
-      const target = resolve(ALLOWED_PARENT_DIR, call.request.path === '' ? '.' : call.request.path)
-      if (!isWithin(ALLOWED_PARENT_DIR, target)) {
-        throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is outside the allowed parent directory.')
-      }
+      const target = await resolveAgainstAllowedParent(call.request.path)
       const entries = await readdir(target, { withFileTypes: true })
       const listed = entries
         .filter((entry) => !entry.name.startsWith('.') && entry.isDirectory())
@@ -378,25 +523,28 @@ async function main(): Promise<void> {
           throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path is outside the allowed parent directory.')
         }
       })
+      const allowedParent = await realpath(ALLOWED_PARENT_DIR)
+      const embeddedDefault = await realpath(EMBEDDED_DEFAULT_ROOT)
+      const preflight = await Promise.all(paths.map((target) => validateWorkspaceTarget(
+        target, allowedParent, embeddedDefault, call.request.createIfMissing
+      )))
       let created = false
-      for (const target of paths) {
-        if (!existsSync(target)) {
-          if (!call.request.createIfMissing) {
-            throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path does not exist.')
-          }
-          await mkdir(target, { recursive: true })
-          created = true
-        }
+      for (const item of preflight) {
+        if (!item.missing) continue
+        await mkdir(item.target, { recursive: true })
+        created = true
       }
       const resolvedPaths: string[] = []
-      for (const target of paths) {
-        if (!(await stat(target)).isDirectory()) {
-          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path must be a directory.')
-        }
-        const resolved = await realpath(target)
-        if (!isWithin(await realpath(ALLOWED_PARENT_DIR), resolved)
-          && !isWithin(await realpath(EMBEDDED_DEFAULT_ROOT), resolved)) {
+      for (const item of preflight) {
+        const resolved = await realpath(item.target)
+        if (!isWithin(allowedParent, resolved) && !isWithin(embeddedDefault, resolved)) {
+          if (item.missing && isWithin(allowedParent, resolve(item.target))) {
+            await rm(item.target, { recursive: true, force: true }).catch(() => undefined)
+          }
           throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path resolves outside the allowed parent directory.')
+        }
+        if (!(await stat(resolved)).isDirectory()) {
+          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'A Workspace path must be a directory.')
         }
         resolvedPaths.push(resolved)
       }
@@ -408,19 +556,25 @@ async function main(): Promise<void> {
     }),
 
     openInFileManager: authenticated(pairStore, async (
-      call: grpc.ServerUnaryCall<{ workspacePaths: readonly string[]; path: string }, unknown>
+      call: grpc.ServerUnaryCall<{
+        workspacePaths: readonly string[]; path: string; fullAccess: boolean
+      }, unknown>
     ) => {
+      const controller = new AbortController()
+      call.on('cancelled', () => controller.abort())
       let target: string
       if (call.request.workspacePaths.length === 0) {
-        target = resolveAgainstAllowedParent(call.request.path)
-        if (!existsSync(target) || !(await stat(target)).isDirectory()) {
-          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path does not exist under the allowed parent directory.')
+        target = await resolveAgainstAllowedParent(call.request.path)
+        if (!(await stat(target)).isDirectory()) {
+          throw new ExecutorError('CALL_ARGUMENTS_INVALID', 'The path is not a directory.')
         }
       } else {
         // browseWorkspace already validates existence and that it is a directory.
-        target = (await browseWorkspace(resolveWorkspacePaths(call.request.workspacePaths), call.request.path)).relativePath
+        target = (await browseWorkspace(
+          await resolveWorkspacePaths(call.request.workspacePaths), call.request.path, call.request.fullAccess
+        )).relativePath
       }
-      const result = await openInFileManager(target)
+       const result = await openInFileManager(target, controller.signal)
       return { openedPath: target, platform: result.platform }
     }),
 
@@ -441,15 +595,37 @@ async function main(): Promise<void> {
   })
 
   await new Promise<void>((resolvePromise, reject) => {
-    server.bindAsync(`0.0.0.0:${LISTEN_PORT}`, grpc.ServerCredentials.createInsecure(), (error, port) => {
+    server.bindAsync(`${LISTEN_HOST}:${LISTEN_PORT}`, credentials, (error, port) => {
       if (error) {
         reject(error)
         return
       }
-      console.log(`executor listening at 0.0.0.0:${port}, allowedParentDir=${ALLOWED_PARENT_DIR}`)
+      console.log(`executor listening at ${LISTEN_HOST}:${port}, tls=${TLS_ENABLED}, allowedParentDir=${ALLOWED_PARENT_DIR}`)
       resolvePromise()
     })
   })
+}
+
+async function loadServerCredentials(): Promise<grpc.ServerCredentials> {
+  if (!TLS_ENABLED) return grpc.ServerCredentials.createInsecure()
+  if (TLS_CERT_PATH === undefined || TLS_KEY_PATH === undefined) {
+    throw new Error('EXECUTOR_TLS_CERT_FILE and EXECUTOR_TLS_KEY_FILE are required when TLS is enabled.')
+  }
+  const [certificate, privateKey, ca] = await Promise.all([
+    readFile(resolve(process.cwd(), TLS_CERT_PATH)),
+    readFile(resolve(process.cwd(), TLS_KEY_PATH)),
+    TLS_CA_PATH === undefined ? Promise.resolve(null) : readFile(resolve(process.cwd(), TLS_CA_PATH))
+  ])
+  return grpc.ServerCredentials.createSsl(
+    ca,
+    [{ private_key: privateKey, cert_chain: certificate }],
+    ca !== null
+  )
+}
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/gu, '')
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1'
 }
 
 main().catch((error: unknown) => {

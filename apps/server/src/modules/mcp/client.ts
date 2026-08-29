@@ -33,6 +33,11 @@ const CLIENT_CAPABILITIES = Object.freeze({
   })
 })
 
+const MCP_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+const MCP_MAX_RESPONSE_MESSAGES = 1024
+const MCP_MAX_TOOLS = 4096
+const MCP_MAX_TOOLS_LIST_PAGES = 256
+
 export class McpHttpClient implements McpClientPort {
   readonly #clientInfo: McpClientInfo
   readonly #cache = new Map<string, CachedToolList>()
@@ -55,7 +60,7 @@ export class McpHttpClient implements McpClientPort {
     let cursor: string | undefined
     let ttlMs: number | null = null
     let cacheScope: 'public' | 'private' | undefined
-    for (let page = 0; page < 1000; page += 1) {
+    for (let page = 0; page < MCP_MAX_TOOLS_LIST_PAGES; page += 1) {
       const params: Record<string, unknown> = {}
       if (cursor !== undefined) params.cursor = cursor
       const result = await this.#request(
@@ -68,6 +73,9 @@ export class McpHttpClient implements McpClientPort {
       )
       const parsed = parseListToolsResult(result)
       tools.push(...parsed.tools)
+      if (tools.length > MCP_MAX_TOOLS) {
+        throw lensError('MCP_PROTOCOL_ERROR', 'The MCP server returned too many tools.', 502)
+      }
       const pageTtlMs = parsed.ttlMs ?? 0
       ttlMs = ttlMs === null ? pageTtlMs : Math.min(ttlMs, pageTtlMs)
       if (parsed.cacheScope !== undefined && cacheScope !== undefined && parsed.cacheScope !== cacheScope) {
@@ -79,7 +87,7 @@ export class McpHttpClient implements McpClientPort {
         throw lensError('MCP_PROTOCOL_ERROR', 'The MCP server returned a repeated tools/list cursor.', 502)
       }
       cursor = parsed.nextCursor
-      if (page === 999) {
+      if (page === MCP_MAX_TOOLS_LIST_PAGES - 1) {
         throw lensError('MCP_PROTOCOL_ERROR', 'The MCP server returned too many tools/list pages.', 502)
       }
     }
@@ -161,11 +169,12 @@ export class McpHttpClient implements McpClientPort {
       })
     }
     const contentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+    const responseBody = await readResponseBody(response, signal)
     let messages: readonly JsonRpcResponse[]
     try {
       messages = contentType === 'text/event-stream'
-        ? parseSseMessages(await response.text())
-        : [parseJsonRpcMessage(await response.text())]
+        ? parseSseMessages(responseBody.toString('utf8'))
+        : [parseJsonRpcMessage(responseBody.toString('utf8'))]
     } catch (cause) {
       throw lensError('MCP_PROTOCOL_ERROR', 'The MCP server returned an invalid response.', 502, { cause })
     }
@@ -198,6 +207,9 @@ export class McpHttpClient implements McpClientPort {
 function parseListToolsResult(value: unknown): McpListToolsResult {
   if (!isRecord(value) || !Array.isArray(value.tools)) {
     throw lensError('MCP_PROTOCOL_ERROR', 'The MCP tools/list result is invalid.', 502)
+  }
+  if (value.tools.length > MCP_MAX_TOOLS) {
+    throw lensError('MCP_PROTOCOL_ERROR', 'The MCP server returned too many tools.', 502)
   }
   if (value.resultType !== undefined && value.resultType !== 'complete') {
     throw lensError('MCP_PROTOCOL_ERROR', 'The MCP tools/list result type is invalid.', 502)
@@ -273,6 +285,9 @@ function parseToolCallResult(value: unknown): McpToolCallResult | McpInputRequir
     || !value.content.every((item) => isRecord(item))) {
     throw lensError('MCP_PROTOCOL_ERROR', 'The MCP server returned an unsupported tools/call result.', 502)
   }
+  if (value.content.length > MCP_MAX_RESPONSE_MESSAGES) {
+    throw lensError('MCP_PROTOCOL_ERROR', 'The MCP tool result contains too many content blocks.', 502)
+  }
   if (hasOwn(value, 'isError') && typeof value.isError !== 'boolean') {
     throw lensError('MCP_PROTOCOL_ERROR', 'The MCP tool result error flag is invalid.', 502)
   }
@@ -302,9 +317,42 @@ function parseSseMessages(value: string): readonly JsonRpcResponse[] {
       data.push(line.slice(5).startsWith(' ') ? line.slice(6) : line.slice(5))
     }
     if (data.length === 0) continue
+    if (messages.length >= MCP_MAX_RESPONSE_MESSAGES) {
+      throw lensError('MCP_PROTOCOL_ERROR', 'The MCP response contains too many messages.', 502)
+    }
     messages.push(parseJsonRpcMessage(data.join('\n')))
   }
   return messages
+}
+
+async function readResponseBody(response: Response, signal: AbortSignal): Promise<Buffer> {
+  if (response.body === null) {
+    const value = Buffer.from(await response.arrayBuffer())
+    if (value.byteLength > MCP_MAX_RESPONSE_BYTES) {
+      throw lensError('MCP_PROTOCOL_ERROR', 'The MCP response exceeded the byte limit.', 502)
+    }
+    return value
+  }
+  const reader: ReadableStreamDefaultReader<Uint8Array> = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      if (signal.aborted) throw new DOMException('The MCP request was cancelled.', 'AbortError')
+      const next = await reader.read()
+      if (next.done) break
+      const chunk = next.value
+      total += chunk.byteLength
+      if (total > MCP_MAX_RESPONSE_BYTES) {
+        await reader.cancel()
+        throw lensError('MCP_PROTOCOL_ERROR', 'The MCP response exceeded the byte limit.', 502)
+      }
+      chunks.push(chunk)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), total)
 }
 
 function encodeHeaderValue(value: string): string {

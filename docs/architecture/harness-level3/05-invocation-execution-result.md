@@ -64,13 +64,13 @@ Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 
 | ID | kind | model surface | load mode | 静态 Effect Scope | 默认 Assignment |
 |---|---|---|---|---|---|
 | `read_file` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
-| `write_file` | `tool` | `callable_schema` | `deferred` | `project_write` | `all_new_agents` |
+| `write_file` | `tool` | `callable_schema` | `deferred` | `workspace_write` | `all_new_agents` |
 | `terminal_command_run` | `tool` | `callable_schema` | `deferred` | `full` | `configured` |
-| `edit_file` | `tool` | `callable_schema` | `deferred` | `project_write` | `all_new_agents` |
+| `edit_file` | `tool` | `callable_schema` | `deferred` | `workspace_write` | `all_new_agents` |
 | `glob` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
 | `grep` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
-| `update_plan` | `tool` | `callable_schema` | `eager` | `project_write` | `all_new_agents` |
-| `update_todo` | `tool` | `callable_schema` | `eager` | `project_write` | `all_new_agents` |
+| `update_plan` | `tool` | `callable_schema` | `eager` | `workspace_write` | `all_new_agents` |
+| `update_todo` | `tool` | `callable_schema` | `eager` | `workspace_write` | `all_new_agents` |
 | `ask_user` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
 | `slash_command_list` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
 | `slash_command_run` | `tool` | `callable_schema` | `eager` | `full` | `all_new_agents` |
@@ -106,7 +106,7 @@ export interface CapabilitySearchInput {
 
 `limit` 的核心范围为 1-20。`load` 中的 ID 必须来自本次查询结果并仍位于 Assignment；成功后写入 Loaded 集合。Result 返回匹配 Entry、已加载 ID 和 `effective_from=next_eligible_model_attempt`。该值表示下一次 `reason=initial|reactive_compaction` preparation；`provider_retry|fallback` 继续使用固定 Manifest。搜索不得调用外部模型或把 Definition 加入当前流。
 
-`capability_search` 只查询时 Effect Scope 为 `read_only`；携带非空 `load` 时按 Harness 内部状态写入处理，核心默认 Scope 为 `project_write`。这两个范围都必须经过 Agent 当前 Policy。Assignment 表示可加载上限，不等于自动批准加载 Call。
+`capability_search` 只查询时 Effect Scope 为 `read_only`；携带非空 `load` 时按 Harness 内部状态写入处理，核心默认 Scope 为 `workspace_write`。这两个范围都必须经过 Agent 当前 Policy。Assignment 表示可加载上限，不等于自动批准加载 Call。
 
 ### 2.1 Project Skill instruction surface
 
@@ -120,7 +120,7 @@ Project Skill 只来自 Project 默认 Workspace 的 `skills`、`.agents/skills`
 
 模型 method allowlist 只包含 document sync、diagnostics、hover、definition、references、rename、code action、completion、project diagnostics 和 project symbol。initialize、initialized、shutdown、exit、`$/cancelRequest`、server `project/applyEdit` 和 opaque execute-command 不对模型开放。带 method 和 ID 的 server-to-client request 返回 JSON-RPC `-32601`，不能命中 Lens pending response map；无 ID notification 最多保留 128 条，累计正文不得超过 session buffer limit。Abort 发送 cancel 失败时仍必须拒绝本地 pending request，不能使 Call 永久等待。
 
-配置 project、所有 `file:` URI 和 URI 已存在祖先的真实路径必须位于本次 Agent Workspace。Header 上限为 8192 byte，默认 frame/buffer 上限为 8/16 MiB，且 buffer 必须容纳 frame 加 header。rename/code action 保守使用 `project_write` Effect；其余允许方法使用 `read_only`。该 Adapter 与 Server 使用同一 OS 用户，不构成 Sandbox。
+配置 project、所有 `file:` URI 和 URI 已存在祖先的真实路径必须位于本次 Agent Workspace。Header 上限为 8192 byte，默认 frame/buffer 上限为 8/16 MiB，且 buffer 必须容纳 frame 加 header。rename/code action 保守使用 `workspace_write` Effect；其余允许方法使用 `read_only`。该 Adapter 与 Server 使用同一 OS 用户，不构成 Sandbox。
 
 ### 2.3 MCP Capability Adapter
 
@@ -155,7 +155,7 @@ Adapter 在执行前已经不存在时，Call 使用 `CAPABILITY_UNAVAILABLE` �
 ```ts
 export type EffectScope =
   | 'read_only'
-  | 'project_write'
+  | 'workspace_write'
   | 'external'
   | 'full'
 ```
@@ -200,8 +200,8 @@ Call Coordinator 在完整 Tool block 到达时：
 | policy | 自动通过范围 |
 |---|---|
 | `read_only` | `read_only` |
-| `project_write` | `read_only`、`project_write` |
-| `external` | `read_only`、`project_write`、`external` |
+| `workspace_write` | `read_only`、`workspace_write` |
+| `external` | `read_only`、`workspace_write`、`external` |
 | `ask` | 无 |
 | `auto_approve` | 不直接通过；进入 Auto Review |
 

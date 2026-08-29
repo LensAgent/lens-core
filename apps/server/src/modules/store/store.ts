@@ -55,6 +55,19 @@ interface WriteResult<T> {
   readonly collectionKeys?: readonly string[]
 }
 
+interface AttemptLedgerRefs {
+  readonly messageId: string
+  readonly turnGroupId: string
+  readonly contextItemId: string
+  readonly created: boolean
+}
+
+interface PartialAttemptMessageRefs {
+  readonly messageId: string
+  readonly contextItemId: string | null
+  readonly created: boolean
+}
+
 interface WorkContextProjectionCacheEntry {
   readonly key: string
   readonly sourceSegments: readonly ProviderNeutralSegment[]
@@ -164,6 +177,7 @@ export interface RunPageFilter {
 }
 
 export interface CallPageFilter {
+  readonly projectId?: string
   readonly source?: 'user' | 'llm'
   readonly state?: CallState
   readonly waitReason?: CallWaitReasonValue
@@ -322,6 +336,89 @@ export class LensStore {
       return {
         value: undefined,
         changes: [entity('project', input.projectId, null, `/api/v1/projects/${input.projectId}`, numberField(project, 'revision'), 'updated')]
+      }
+    })
+  }
+
+  /**
+   * Ensure a Project row and its default Workspace exist in the shared Store.
+   * Existing legacy default data is normalized by bootstrapProject(); new
+   * Projects must never get a separate database or Store actor.
+   */
+  async ensureProject(input: ProjectBootstrapInput): Promise<{ readonly created: boolean }> {
+    assertWorkspacePaths(input.initialWorkspacePaths)
+    return this.#write<{ readonly created: boolean }>(() => {
+      const existing = this.database.prepare(
+        'SELECT project_id FROM projects WHERE project_id = ?'
+      ).get(input.projectId)
+      if (existing !== undefined) return { value: { created: false }, changes: [] }
+      const workspaceId = `workspace:${input.projectId}`
+      this.database.prepare(`
+        INSERT INTO projects(project_id, name, root, archived_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        input.projectId,
+        input.name,
+        input.initialWorkspacePaths[0] ?? '.',
+        input.archivedAt,
+        input.createdAt,
+        input.updatedAt
+      )
+      this.database.prepare(`
+        INSERT INTO workspaces(workspace_id, project_id, name, is_default, created_at, updated_at)
+        VALUES (?, ?, ?, 1, ?, ?)
+      `).run(workspaceId, input.projectId, input.name, input.createdAt, input.updatedAt)
+      const insertPath = this.database.prepare(`
+        INSERT INTO workspace_paths(workspace_path_id, workspace_id, path, path_ordinal, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      input.initialWorkspacePaths.forEach((path, ordinal) => {
+        insertPath.run(createId('workspace-path'), workspaceId, path, ordinal, input.createdAt)
+      })
+      return {
+        value: { created: true },
+        changes: [
+          entity('project', input.projectId, null, `/api/v1/projects/${input.projectId}`, 0, 'created'),
+          entity('workspace', workspaceId, input.projectId,
+            `/api/v1/projects/${input.projectId}/workspaces/${workspaceId}`, 0, 'created')
+        ],
+        collectionKeys: ['projects', `project:${input.projectId}:workspaces`]
+      }
+    })
+  }
+
+  async removeProjectIfEmpty(projectId: string): Promise<boolean> {
+    return this.#write(() => {
+      if (projectId === 'project:default') return { value: false, changes: [] }
+      const project = this.database.prepare(
+        'SELECT * FROM projects WHERE project_id = ?'
+      ).get(projectId) as Row | undefined
+      if (project === undefined) return { value: false, changes: [] }
+      const hasOwnedData = this.database.prepare(`
+        SELECT 1 FROM tasks WHERE project_id = ?
+        UNION ALL
+        SELECT 1 FROM sessions WHERE project_id = ?
+        UNION ALL
+        SELECT 1 FROM calls WHERE session_id IN (SELECT session_id FROM sessions WHERE project_id = ?)
+        LIMIT 1
+      `).get(projectId, projectId, projectId)
+      if (hasOwnedData !== undefined) return { value: false, changes: [] }
+      const workspaces = this.database.prepare(
+        'SELECT workspace_id FROM workspaces WHERE project_id = ? ORDER BY workspace_id'
+      ).pluck().all(projectId) as string[]
+      this.database.prepare('DELETE FROM projects WHERE project_id = ?').run(projectId)
+      return {
+        value: true,
+        changes: [
+          ...workspaces.map((workspaceId) => entity(
+            'workspace', workspaceId, projectId,
+            `/api/v1/projects/${projectId}/workspaces/${workspaceId}`, null, 'deleted',
+            { project_id: projectId }
+          )),
+          entity('project', projectId, null, `/api/v1/projects/${projectId}`, numberField(project, 'revision') + 1, 'deleted',
+            { project_id: projectId })
+        ],
+        collectionKeys: ['projects', `project:${projectId}:workspaces`]
       }
     })
   }
@@ -795,16 +892,30 @@ export class LensStore {
     )
   }
 
-  runtimeOperationSummary(): Row {
+  runtimeOperationSummary(projectId?: string): Row {
     const activeAttempts = this.database.prepare(`
-      SELECT attempt_id FROM model_attempts
-      WHERE state IN ('PREPARED', 'RUNNING') ORDER BY created_at, attempt_id
-    `).pluck().all() as string[]
+      SELECT attempts.attempt_id FROM model_attempts AS attempts
+      JOIN agent_sessions ON agent_sessions.session_id = attempts.session_id
+      JOIN agents ON agents.agent_id = agent_sessions.agent_id
+      JOIN tasks ON tasks.task_id = agents.task_id
+      WHERE attempts.state IN ('PREPARED', 'RUNNING')
+        ${projectId === undefined ? '' : 'AND tasks.project_id = ?'}
+      ORDER BY attempts.created_at, attempts.attempt_id
+    `).pluck().all(...(projectId === undefined ? [] : [projectId])) as string[]
     const activeCalls = this.database.prepare(`
-      SELECT call_id FROM calls
-      WHERE lifecycle_state IN ('WAITING', 'QUEUED', 'RUNNING')
-      ORDER BY created_at, call_id
-    `).pluck().all() as string[]
+      SELECT calls.call_id FROM calls
+      WHERE calls.lifecycle_state IN ('WAITING', 'QUEUED', 'RUNNING')
+        AND (${projectId === undefined ? '1 = 1' : `COALESCE(
+          (SELECT project_id FROM sessions WHERE session_id = calls.session_id),
+          (SELECT task.project_id FROM steps
+            JOIN runs ON runs.run_id = steps.run_id
+            JOIN agent_sessions AS runtime ON runtime.session_id = runs.session_id
+            JOIN agents ON agents.agent_id = runtime.agent_id
+            JOIN tasks AS task ON task.task_id = agents.task_id
+            WHERE steps.step_id = calls.step_id)
+        ) = ?`})
+      ORDER BY calls.created_at, calls.call_id
+    `).pluck().all(...(projectId === undefined ? [] : [projectId])) as string[]
     return {
       active_attempt_ids: activeAttempts,
       active_call_ids: activeCalls
@@ -1244,12 +1355,13 @@ export class LensStore {
       const calls = this.database.prepare(`
         SELECT calls.*
         FROM calls
-        JOIN steps ON steps.step_id = calls.step_id
-        JOIN runs ON runs.run_id = steps.run_id
-        JOIN agent_sessions AS runtime ON runtime.session_id = runs.session_id
-        JOIN agents AS a ON a.agent_id = runtime.agent_id
-        WHERE a.session_id = ? ORDER BY calls.created_at, calls.call_id
-      `).all(sessionId) as Row[]
+        LEFT JOIN steps ON steps.step_id = calls.step_id
+        LEFT JOIN runs ON runs.run_id = steps.run_id
+        LEFT JOIN agent_sessions AS runtime ON runtime.session_id = runs.session_id
+        LEFT JOIN agents AS a ON a.agent_id = runtime.agent_id
+        WHERE a.session_id = ? OR calls.session_id = ?
+        ORDER BY calls.created_at, calls.call_id
+      `).all(sessionId, sessionId) as Row[]
       const messages = this.database.prepare(`
         SELECT messages.* FROM messages
         JOIN agents AS a ON a.agent_id = messages.agent_id
@@ -2118,7 +2230,7 @@ export class LensStore {
     return row === undefined ? null : runSummary(row)
   }
 
-  readyAgentIds(): readonly string[] {
+  readyAgentIds(projectId?: string): readonly string[] {
     return this.database.prepare(`
       SELECT DISTINCT a.agent_id FROM agents a
       JOIN agent_sessions s ON s.agent_id = a.agent_id
@@ -2127,8 +2239,59 @@ export class LensStore {
       JOIN sessions aggregate_session ON aggregate_session.session_id = a.session_id
       WHERE r.state = 'READY' AND t.archived_at IS NULL
         AND aggregate_session.archived_at IS NULL
+        ${projectId === undefined ? '' : 'AND t.project_id = ?'}
       ORDER BY a.agent_id
-    `).pluck().all() as string[]
+    `).pluck().all(...(projectId === undefined ? [] : [projectId])) as string[]
+  }
+
+  queuedDirectCallIds(projectId?: string): readonly string[] {
+    return this.database.prepare(`
+      SELECT c.call_id FROM calls AS c
+      JOIN sessions AS aggregate_session ON aggregate_session.session_id = c.session_id
+      WHERE c.source = 'user' AND c.lifecycle_state = 'QUEUED'
+        ${projectId === undefined ? '' : 'AND aggregate_session.project_id = ?'}
+      ORDER BY c.created_at, c.call_id
+    `).pluck().all(...(projectId === undefined ? [] : [projectId])) as string[]
+  }
+
+  agentIdsForWorkspace(workspaceId: string): readonly string[] {
+    this.#requireWorkspace(workspaceId)
+    return this.database.prepare(`
+      SELECT agent_id FROM agents WHERE workspace_id = ? ORDER BY created_seq, agent_id
+    `).pluck().all(workspaceId) as string[]
+  }
+
+  hasActiveRuntimeObjects(projectId?: string): boolean {
+    const projectClause = projectId === undefined ? '' : 'AND t.project_id = ?'
+    const parameters = projectId === undefined ? [] : [projectId]
+    return this.database.prepare(`
+      SELECT 1 FROM (
+        SELECT 1
+        FROM model_attempts AS attempt
+        JOIN agent_sessions AS runtime ON runtime.session_id = attempt.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        JOIN tasks AS t ON t.task_id = a.task_id
+        WHERE attempt.state IN ('PREPARED', 'RUNNING') ${projectClause}
+        UNION ALL
+        SELECT 1
+        FROM runs AS run
+        JOIN agent_sessions AS runtime ON runtime.session_id = run.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        JOIN tasks AS t ON t.task_id = a.task_id
+        WHERE run.state IN ('READY', 'RUNNING', 'WAITING') ${projectClause}
+        UNION ALL
+        SELECT 1
+        FROM calls AS c
+        LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
+        LEFT JOIN steps AS step ON step.step_id = c.step_id
+        LEFT JOIN runs AS run ON run.run_id = step.run_id
+        LEFT JOIN agent_sessions AS runtime ON runtime.session_id = run.session_id
+        LEFT JOIN agents AS a ON a.agent_id = runtime.agent_id
+        LEFT JOIN tasks AS t ON t.task_id = a.task_id
+        WHERE c.lifecycle_state IN ('WAITING', 'QUEUED', 'RUNNING')
+          AND (${projectId === undefined ? '1 = 1' : `COALESCE(direct_session.project_id, t.project_id) = ?`})
+      ) LIMIT 1
+    `).get(...parameters, ...parameters, ...parameters) !== undefined
   }
 
   async withContextPreparationLock<T>(agentId: string, work: () => Promise<T> | T): Promise<T> {
@@ -2181,17 +2344,23 @@ export class LensStore {
       this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const timestamp = now()
       this.database.prepare(`
-        UPDATE steps SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1 WHERE step_id = ?
-      `).run(timestamp, errorCode, stepId)
+        UPDATE steps SET state = 'TERMINAL', outcome = 'failed', stream_closed = 1,
+          stream_closed_at = coalesce(stream_closed_at, ?), ended_at = ?, error_code = ?, revision = revision + 1
+        WHERE step_id = ?
+      `).run(timestamp, timestamp, errorCode, stepId)
       this.database.prepare(`
         UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1 WHERE run_id = ?
       `).run(timestamp, errorCode, stringField(run, 'run_id'))
-      this.#ensurePendingRun(stringField(session, 'session_id'), timestamp)
+      const pendingRun = this.#ensurePendingRun(stringField(session, 'session_id'), timestamp)
       return {
         value: undefined,
         changes: [
           entity('step', stepId, stringField(run, 'run_id'), `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated'),
-          entity('run', stringField(run, 'run_id'), stringField(session, 'session_id'), `/api/v1/agents/${agentId}/runs`, numberField(run, 'revision') + 1, 'updated')
+          entity('run', stringField(run, 'run_id'), stringField(session, 'session_id'), `/api/v1/agents/${agentId}/runs`, numberField(run, 'revision') + 1, 'updated'),
+          ...(pendingRun === null ? [] : [entity(
+            'run', stringField(pendingRun, 'run_id'), stringField(session, 'session_id'),
+            `/api/v1/agents/${agentId}/runs`, 0, 'created'
+          )])
         ]
       }
     })
@@ -2335,7 +2504,7 @@ export class LensStore {
       JOIN results re ON re.call_id = c.call_id
       WHERE ru.session_id = ?
         AND c.lifecycle_state = 'TERMINAL'
-        AND c.effect_scope IN ('project_write','full')
+        AND c.effect_scope IN ('workspace_write','full')
       ORDER BY c.created_at, c.call_id
     `).all(sessionId) as Row[]).map((call) => {
       const callId = stringField(call, 'call_id')
@@ -3006,6 +3175,9 @@ export class LensStore {
       const agentId = stringField(session, 'agent_id')
       this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const timestamp = now()
+      const partitionsBefore = this.database.prepare(`
+        SELECT * FROM call_partitions WHERE attempt_id = ? ORDER BY partition_ordinal, partition_id
+      `).all(input.attemptId) as Row[]
       this.database.prepare(`
         UPDATE call_partitions SET is_closed = 1 WHERE attempt_id = ? AND is_closed = 0
       `).run(input.attemptId)
@@ -3093,14 +3265,55 @@ export class LensStore {
           stringField(run, 'run_id')
         )
       }
+      const partitionsAfter = this.database.prepare(`
+        SELECT * FROM call_partitions WHERE attempt_id = ? ORDER BY partition_ordinal, partition_id
+      `).all(input.attemptId) as Row[]
+      const changedPartitions = partitionsAfter.filter((partition) => {
+        const before = partitionsBefore.find((candidate) =>
+          stringField(candidate, 'partition_id') === stringField(partition, 'partition_id'))
+        return before === undefined
+          || numberField(before, 'is_closed') !== numberField(partition, 'is_closed')
+          || nullableField(before, 'completed_at') !== nullableField(partition, 'completed_at')
+          || nullableField(before, 'started_at') !== nullableField(partition, 'started_at')
+      })
+      const contextItem = callCount === 0
+        ? this.database.prepare(`
+            SELECT * FROM context_items
+            WHERE session_id = ? AND turn_group_id = ? AND message_id = ?
+          `).get(stringField(session, 'session_id'), groupId, messageId) as Row | undefined
+        : undefined
+      const changes: ChangedEntityRef[] = [
+        ...changedPartitions.map((partition) => entity(
+          'partition', stringField(partition, 'partition_id'), stepId,
+          `/api/v1/steps/${stepId}/partitions`, null, 'updated'
+        )),
+        entity('message', messageId, agentId, `/api/v1/messages/${messageId}`, 0, 'created'),
+        entity('turn_group', groupId, stringField(session, 'session_id'),
+          `/api/v1/agents/${agentId}/context/turn-groups`, 0, 'created'),
+        ...(contextItem === undefined ? [] : [entity(
+          'context_item', stringField(contextItem, 'context_item_id'), agentId,
+          `/api/v1/agents/${agentId}/context`, 0, 'created'
+        )]),
+        ...(contextItem === undefined ? [] : [entity(
+          'session', stringField(session, 'session_id'), agentId,
+          `/api/v1/agents/${agentId}`, null, 'updated'
+        )]),
+        entity('step', stepId, stringField(run, 'run_id'),
+          `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated'),
+        entity('model_attempt', input.attemptId, stepId,
+          `/api/v1/model-attempts/${input.attemptId}`, numberField(attempt, 'revision') + 1, 'updated'),
+        entity('run', stringField(run, 'run_id'), stringField(session, 'session_id'),
+          `/api/v1/agents/${agentId}/runs`, numberField(run, 'revision') + 1, 'updated')
+      ]
       return {
         value: stepSummary(this.#requireStep(stepId)),
-        changes: [
-          entity('message', messageId, agentId, `/api/v1/messages/${messageId}`, 0, 'created'),
-          entity('step', stepId, stringField(run, 'run_id'), `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated'),
-          entity('model_attempt', input.attemptId, stepId, `/api/v1/model-attempts/${input.attemptId}`, numberField(attempt, 'revision') + 1, 'updated')
-        ],
-        collectionKeys: [`run:${stringField(run, 'run_id')}:steps`, `agent:${agentId}:model-attempts`]
+        changes,
+        collectionKeys: [
+          `run:${stringField(run, 'run_id')}:steps`,
+          `agent:${agentId}:runs`,
+          `agent:${agentId}:model-attempts`,
+          ...(changedPartitions.length === 0 ? [] : [`step:${stepId}:partitions`])
+        ]
       }
     })
   }
@@ -3153,6 +3366,9 @@ export class LensStore {
       this.#ensureAgentAggregateSessionActive(this.#requireAgent(agentId))
       const sessionId = stringField(session, 'session_id')
       const timestamp = now()
+      const partitionsBefore = this.database.prepare(`
+        SELECT * FROM call_partitions WHERE attempt_id = ? ORDER BY partition_ordinal, partition_id
+      `).all(attemptId) as Row[]
       this.database.prepare(`
         UPDATE model_attempts SET state = 'TERMINAL', outcome = 'failed', output_json = ?, ended_at = ?, error_code = ?, revision = revision + 1
         WHERE attempt_id = ?
@@ -3209,13 +3425,94 @@ export class LensStore {
       this.database.prepare(`
         UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = ?, revision = revision + 1 WHERE run_id = ?
       `).run(timestamp, errorCode, stringField(run, 'run_id'))
-      this.#ensurePendingRun(sessionId, timestamp)
+      const pendingRun = this.#ensurePendingRun(sessionId, timestamp)
+      const partitionsAfter = this.database.prepare(`
+        SELECT * FROM call_partitions WHERE attempt_id = ? ORDER BY partition_ordinal, partition_id
+      `).all(attemptId) as Row[]
+      const changedPartitions = partitionsAfter.filter((partition) => {
+        const before = partitionsBefore.find((candidate) =>
+          stringField(candidate, 'partition_id') === stringField(partition, 'partition_id'))
+        return before === undefined
+          || numberField(before, 'is_closed') !== numberField(partition, 'is_closed')
+          || nullableField(before, 'completed_at') !== nullableField(partition, 'completed_at')
+      })
+      const affectedCalls = calls.filter((call) => stringField(call, 'lifecycle_state') !== 'TERMINAL')
+      const resultRows = affectedCalls.flatMap((call) => {
+        const resultId = this.database.prepare(
+          'SELECT result_id FROM results WHERE call_id = ?'
+        ).pluck().get(stringField(call, 'call_id')) as string | undefined
+        return resultId === undefined ? [] : [{ call, resultId }]
+      })
+      const ledger = this.database.prepare(`
+        SELECT message_id, turn_group_id, context_item_id
+        FROM attempt_side_effect_ledgers WHERE attempt_id = ?
+      `).get(attemptId) as Row | undefined
+      const partialContext = partialMessageId === null || calls.length > 0
+        ? undefined
+        : this.database.prepare(`
+            SELECT item.context_item_id, item.turn_group_id
+            FROM context_items AS item WHERE item.message_id = ?
+          `).get(partialMessageId) as Row | undefined
+      const contextMessage = ledger === undefined ? partialMessageId : stringField(ledger, 'message_id')
+      const contextGroup = ledger === undefined
+        ? partialContext === undefined ? undefined : stringField(partialContext, 'turn_group_id')
+        : stringField(ledger, 'turn_group_id')
+      const contextItem = ledger === undefined
+        ? partialContext === undefined ? undefined : stringField(partialContext, 'context_item_id')
+        : stringField(ledger, 'context_item_id')
+      const changes: ChangedEntityRef[] = [
+        ...changedPartitions.map((partition) => entity(
+          'partition', stringField(partition, 'partition_id'), stringField(step, 'step_id'),
+          `/api/v1/steps/${stringField(step, 'step_id')}/partitions`, null, 'updated'
+        )),
+        ...affectedCalls.flatMap((call) => {
+          const callId = stringField(call, 'call_id')
+          return [entity(
+            'call', callId, stringField(step, 'step_id'), `/api/v1/calls/${callId}`,
+            numberField(call, 'revision') + 1, 'updated'
+          )]
+        }),
+        ...resultRows.map(({ call, resultId }) => entity(
+          'result', resultId, stringField(call, 'call_id'), `/api/v1/results/${resultId}`, null, 'created'
+        )),
+        ...(partialMessageId === null ? [] : [entity(
+          'message', partialMessageId, agentId, `/api/v1/messages/${partialMessageId}`, 0, 'created'
+        )]),
+        ...(contextMessage === null || contextMessage === partialMessageId ? [] : [entity(
+          'message', contextMessage, agentId, `/api/v1/messages/${contextMessage}`, 0, 'created'
+        )]),
+        ...(contextGroup === undefined ? [] : [entity(
+          'turn_group', contextGroup, sessionId,
+          `/api/v1/agents/${agentId}/context/turn-groups`, 0, 'created'
+        )]),
+        ...(contextItem === undefined ? [] : [entity(
+          'context_item', contextItem, agentId,
+          `/api/v1/agents/${agentId}/context`, 0, 'created'
+        )]),
+        ...(contextItem === undefined ? [] : [entity(
+          'session', sessionId, agentId, `/api/v1/agents/${agentId}`, null, 'updated'
+        )]),
+        entity('model_attempt', attemptId, stringField(step, 'step_id'),
+          `/api/v1/model-attempts/${attemptId}`, numberField(attempt, 'revision') + 1, 'updated'),
+        entity('step', stringField(step, 'step_id'), stringField(run, 'run_id'),
+          `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated'),
+        entity('run', stringField(run, 'run_id'), sessionId,
+          `/api/v1/agents/${agentId}/runs`, numberField(run, 'revision') + 1, 'updated'),
+        ...(pendingRun === null ? [] : [entity(
+          'run', stringField(pendingRun, 'run_id'), sessionId,
+          `/api/v1/agents/${agentId}/runs`, 0, 'created'
+        )])
+      ]
       return {
         value: { executingCallIds, autoReviewCallIds },
-        changes: [
-          entity('model_attempt', attemptId, stringField(step, 'step_id'), `/api/v1/model-attempts/${attemptId}`, numberField(attempt, 'revision') + 1, 'updated'),
-          entity('step', stringField(step, 'step_id'), stringField(run, 'run_id'), `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated'),
-          entity('run', stringField(run, 'run_id'), stringField(session, 'session_id'), `/api/v1/agents/${agentId}/runs`, numberField(run, 'revision') + 1, 'updated')
+        changes,
+        collectionKeys: [
+          'calls',
+          `run:${stringField(run, 'run_id')}:steps`,
+          `run:${stringField(run, 'run_id')}:calls`,
+          `agent:${agentId}:runs`,
+          `agent:${agentId}:model-attempts`,
+          ...(changedPartitions.length === 0 ? [] : [`step:${stringField(step, 'step_id')}:partitions`])
         ]
       }
     })
@@ -3268,13 +3565,52 @@ export class LensStore {
       this.database.prepare(`
         UPDATE runs SET state = 'READY', outcome = NULL, tool_continuation_pending = 1, revision = revision + 1 WHERE run_id = ?
       `).run(stringField(run, 'run_id'))
+      const assistantContextItem = this.database.prepare(`
+        SELECT * FROM context_items
+        WHERE session_id = ? AND turn_group_id = ? AND message_id = ?
+      `).get(stringField(session, 'session_id'), stringField(group, 'turn_group_id'), messageId) as Row | undefined
+      const resultContextItems = calls.flatMap((call) => {
+        const resultId = this.database.prepare(
+          'SELECT result_id FROM results WHERE call_id = ?'
+        ).pluck().get(stringField(call, 'call_id')) as string | undefined
+        if (resultId === undefined) return []
+        const item = this.database.prepare(`
+          SELECT * FROM context_items
+          WHERE session_id = ? AND turn_group_id = ? AND result_id = ?
+        `).get(stringField(session, 'session_id'), stringField(group, 'turn_group_id'), resultId) as Row | undefined
+        return item === undefined ? [] : [{ call, resultId, item }]
+      })
       return {
         value: { yielded: true, agentId },
         changes: [
-          ...calls.map((call) => entity('call', stringField(call, 'call_id'), stepId, `/api/v1/calls/${stringField(call, 'call_id')}`, numberField(call, 'revision') + 1, 'updated')),
-          entity('step', stepId, stringField(run, 'run_id'), `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated')
+          ...calls.map((call) => entity(
+            'call', stringField(call, 'call_id'), stepId,
+            `/api/v1/calls/${stringField(call, 'call_id')}`,
+            numberField(call, 'revision') + 1, 'updated'
+          )),
+          ...(assistantContextItem === undefined ? [] : [entity(
+            'context_item', stringField(assistantContextItem, 'context_item_id'), agentId,
+            `/api/v1/agents/${agentId}/context`, 0, 'created'
+          )]),
+          ...resultContextItems.map(({ item }) => entity(
+            'context_item', stringField(item, 'context_item_id'), agentId,
+            `/api/v1/agents/${agentId}/context`, 0, 'created'
+          )),
+          entity('turn_group', stringField(group, 'turn_group_id'), stringField(session, 'session_id'),
+            `/api/v1/agents/${agentId}/context/turn-groups`, numberField(group, 'revision') + 1, 'updated'),
+          entity('session', stringField(session, 'session_id'), agentId,
+            `/api/v1/agents/${agentId}`, null, 'updated'),
+          entity('step', stepId, stringField(run, 'run_id'),
+            `/api/v1/runs/${stringField(run, 'run_id')}/steps`, numberField(step, 'revision') + 1, 'updated'),
+          entity('run', stringField(run, 'run_id'), stringField(session, 'session_id'),
+            `/api/v1/agents/${agentId}/runs`, numberField(run, 'revision') + 1, 'updated')
         ],
-        collectionKeys: [`step:${stepId}:calls`, `run:${stringField(run, 'run_id')}:steps`]
+        collectionKeys: [
+          `step:${stepId}:calls`,
+          `run:${stringField(run, 'run_id')}:steps`,
+          `run:${stringField(run, 'run_id')}:calls`,
+          `agent:${agentId}:runs`
+        ]
       }
     })
   }
@@ -3851,6 +4187,22 @@ export class LensStore {
         SELECT * FROM steps WHERE run_id = ? AND state IN ('RUNNING','WAITING')
         ORDER BY step_ordinal, step_id
       `).all(runId) as Row[]
+      const partitionsBefore = this.database.prepare(`
+        SELECT partitions.* FROM call_partitions AS partitions
+        JOIN steps ON steps.step_id = partitions.step_id
+        WHERE steps.run_id = ? ORDER BY partitions.partition_ordinal, partitions.partition_id
+      `).all(runId) as Row[]
+      const ledgerAttempts = this.database.prepare(`
+        SELECT DISTINCT attempts.* FROM model_attempts AS attempts
+        JOIN steps ON steps.step_id = attempts.step_id
+        WHERE steps.run_id = ? AND steps.state IN ('RUNNING','WAITING')
+          AND attempts.attempt_kind = 'agent'
+          AND (
+            attempts.state IN ('PREPARED','RUNNING')
+            OR EXISTS (SELECT 1 FROM calls WHERE calls.attempt_id = attempts.attempt_id)
+          )
+        ORDER BY attempts.created_at, attempts.attempt_id
+      `).all(runId) as Row[]
       const executingCallIds = activeCalls
         .filter((call) => stringField(call, 'lifecycle_state') === 'RUNNING')
         .map((call) => stringField(call, 'call_id'))
@@ -3871,44 +4223,76 @@ export class LensStore {
           error_code = 'WORKER_CANCELLED', revision = revision + 1
         WHERE run_id = ? AND state IN ('RUNNING','WAITING')
       `).run(timestamp, timestamp, runId)
-      this.#cancelCallsForRun(runId, timestamp, 'cancelled')
+      for (const call of activeCalls) {
+        const executing = stringField(call, 'lifecycle_state') === 'RUNNING'
+        this.#completeCancelledCall(
+          call,
+          timestamp,
+          'cancelled',
+          executing ? 'OUTCOME_UNKNOWN' : 'WORKER_CANCELLED',
+          executing
+        )
+      }
       this.database.prepare(`
         UPDATE call_partitions SET is_closed = 1, completed_at = coalesce(completed_at, ?)
         WHERE step_id IN (SELECT step_id FROM steps WHERE run_id = ?)
       `).run(timestamp, runId)
-      this.database.prepare(`
-        UPDATE context_turn_groups SET state = 'ABORTED', completed_at = ?, revision = revision + 1
-        WHERE session_id = ? AND state = 'OPEN'
-      `).run(timestamp, stringField(session, 'session_id'))
-      const ledgerAttempts = this.database.prepare(`
-        SELECT DISTINCT ma.* FROM model_attempts ma
-        JOIN steps st ON st.step_id = ma.step_id
-        JOIN calls c ON c.attempt_id = ma.attempt_id
-        WHERE st.run_id = ? AND ma.attempt_kind = 'agent'
-        ORDER BY ma.attempt_ordinal, ma.attempt_id
-      `).all(runId) as Row[]
+      const abortedGroups = this.#abortOpenTurnGroups(stringField(session, 'session_id'), timestamp)
+      const partialMessages: PartialAttemptMessageRefs[] = []
+      const ledgers: AttemptLedgerRefs[] = []
       for (const attempt of ledgerAttempts) {
         const step = this.#requireStep(stringField(attempt, 'step_id'))
-        this.#appendAttemptLedger(
-          attempt,
-          step,
-          session,
-          timestamp,
-          'cancelled',
-          nullableField(step, 'assistant_message_id')
+        const hasCalls = this.database.prepare(
+          'SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1'
+        ).get(stringField(attempt, 'attempt_id')) !== undefined
+        const partial = this.#appendCancelledAttemptPartialMessage(
+          attempt, step, session, timestamp, !hasCalls
         )
+        if (partial !== null) partialMessages.push(partial)
+        if (hasCalls) {
+          const ledger = this.#appendAttemptLedger(
+            attempt,
+            step,
+            session,
+            timestamp,
+            'cancelled',
+            partial?.messageId ?? nullableField(step, 'assistant_message_id')
+          )
+          if (ledger !== null) ledgers.push(ledger)
+        }
       }
       this.database.prepare(`
         UPDATE runs SET state = 'TERMINAL', outcome = 'cancelled', ended_at = ?, error_code = 'WORKER_CANCELLED', revision = revision + 1
         WHERE run_id = ?
       `).run(timestamp, runId)
-      this.#ensurePendingRun(stringField(run, 'session_id'), timestamp)
+      const pendingRun = this.#ensurePendingRun(stringField(run, 'session_id'), timestamp)
+      const partitionsAfter = this.database.prepare(`
+        SELECT partitions.* FROM call_partitions AS partitions
+        JOIN steps ON steps.step_id = partitions.step_id
+        WHERE steps.run_id = ? ORDER BY partitions.partition_ordinal, partitions.partition_id
+      `).all(runId) as Row[]
+      const changedPartitions = partitionsAfter.filter((partition) => {
+        const before = partitionsBefore.find((candidate) =>
+          stringField(candidate, 'partition_id') === stringField(partition, 'partition_id'))
+        return before !== undefined
+          && (numberField(before, 'is_closed') !== numberField(partition, 'is_closed')
+            || nullableField(before, 'completed_at') !== nullableField(partition, 'completed_at'))
+      })
       const resultRows = activeCalls.map((call) => ({
         call,
-        resultId: this.database.prepare(
-          'SELECT result_id FROM results WHERE call_id = ?'
-        ).pluck().get(stringField(call, 'call_id')) as string
+        resultId: (() => {
+          const resultId = this.database.prepare(
+            'SELECT result_id FROM results WHERE call_id = ?'
+          ).pluck().get(stringField(call, 'call_id')) as string | undefined
+          if (resultId === undefined) {
+            throw lensError('STORE_CONSTRAINT_FAILED', 'A cancelled Call is missing its Result.', 503)
+          }
+          return resultId
+        })()
       }))
+      const contextChanged = abortedGroups.length > 0
+        || partialMessages.some((partial) => partial.contextItemId !== null && partial.created)
+        || ledgers.some((ledger) => ledger.created)
       return {
         value: {
           run: this.#runSummary(runId),
@@ -3923,6 +4307,10 @@ export class LensStore {
             `/api/v1/model-attempts/${stringField(attempt, 'attempt_id')}`,
             numberField(attempt, 'revision') + 1, 'updated'
           )),
+          ...changedPartitions.map((partition) => entity(
+            'partition', stringField(partition, 'partition_id'), stringField(partition, 'step_id'),
+            `/api/v1/steps/${stringField(partition, 'step_id')}/partitions`, null, 'updated'
+          )),
           ...activeSteps.map((step) => entity(
             'step', stringField(step, 'step_id'), runId, `/api/v1/runs/${runId}/steps`,
             numberField(step, 'revision') + 1, 'updated'
@@ -3935,9 +4323,43 @@ export class LensStore {
             ),
             entity('result', resultId, stringField(call, 'call_id'), `/api/v1/results/${resultId}`, null, 'created')
           ]),
+          ...partialMessages.filter((partial) => partial.created).flatMap((partial) => [
+            entity('message', partial.messageId, agentId, `/api/v1/messages/${partial.messageId}`, 0, 'created'),
+            ...(partial.contextItemId === null ? [] : [entity(
+              'context_item', partial.contextItemId, agentId,
+              `/api/v1/agents/${agentId}/context`, 0, 'created'
+            )])
+          ]),
+          ...ledgers.filter((ledger) => ledger.created).flatMap((ledger) => [
+            entity('message', ledger.messageId, agentId, `/api/v1/messages/${ledger.messageId}`, 0, 'created'),
+            entity('turn_group', ledger.turnGroupId, stringField(session, 'session_id'),
+              `/api/v1/agents/${agentId}/context/turn-groups`, 0, 'created'),
+            entity('context_item', ledger.contextItemId, agentId,
+              `/api/v1/agents/${agentId}/context`, 0, 'created')
+          ]),
+          ...abortedGroups.map((group) => entity(
+            'turn_group', stringField(group, 'turn_group_id'), stringField(session, 'session_id'),
+            `/api/v1/agents/${agentId}/context/turn-groups`, numberField(group, 'revision') + 1, 'updated'
+          )),
+          ...(contextChanged ? [entity(
+            'session', stringField(session, 'session_id'), agentId,
+            `/api/v1/agents/${agentId}`, null, 'updated'
+          )] : []),
+          ...(pendingRun === null ? [] : [entity(
+            'run', stringField(pendingRun, 'run_id'), stringField(session, 'session_id'),
+            `/api/v1/agents/${agentId}/runs`, 0, 'created'
+          )]),
           entity('run', runId, stringField(run, 'session_id'), `/api/v1/agents/${agentId}/runs`, expectedRevision + 1, 'updated')
         ],
-        collectionKeys: [`agent:${agentId}:runs`]
+        collectionKeys: [
+          'calls',
+          `agent:${agentId}:runs`,
+          `agent:${agentId}:model-attempts`,
+          `run:${runId}:steps`,
+          `run:${runId}:calls`,
+          ...activeSteps.map((step) => `step:${stringField(step, 'step_id')}:partitions`),
+          ...activeSteps.map((step) => `step:${stringField(step, 'step_id')}:calls`)
+        ]
       }
     })
   }
@@ -3945,6 +4367,7 @@ export class LensStore {
   async createDirectCall(input: {
     readonly clientId: string
     readonly idempotencyKey: string
+    readonly sessionId: string
     readonly requestDigest: string
     readonly requestedCapability: string
     readonly definition: DefinitionSnapshot
@@ -3956,6 +4379,11 @@ export class LensStore {
     readonly userPrompt?: Readonly<Record<string, unknown>> | null
   }): Promise<Row> {
     return this.#write(() => {
+      const session = this.#requireAggregateSession(input.sessionId)
+      this.#ensureAggregateSessionActive(session)
+      const task = this.#requireTask(stringField(session, 'task_id'))
+      this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
+      this.#requireWorkspaceInProject(stringField(task, 'project_id'), input.workspaceId)
       const previous = this.database.prepare(`
         SELECT * FROM calls WHERE client_id = ? AND client_request_id = ?
       `).get(input.clientId, input.idempotencyKey) as Row | undefined
@@ -3971,14 +4399,15 @@ export class LensStore {
       const lifecycle = canonicalCallAdmission(initialState)
       this.database.prepare(`
         INSERT INTO calls(
-          call_id, source, requested_capability, capability_id,
+          call_id, session_id, source, requested_capability, capability_id,
            capability_definition_digest, arguments_json, effect_scope,
            concurrency_json, state, lifecycle_state, wait_reason, client_id, client_request_id,
            client_request_digest, created_at, user_prompt_json, workspace_id
-         ) VALUES (?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        callId,
-        input.requestedCapability,
+         ) VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       `).run(
+         callId,
+         input.sessionId,
+         input.requestedCapability,
         input.definition.definition.id,
         input.definition.definitionDigest,
         canonicalJson(input.arguments),
@@ -4170,6 +4599,9 @@ export class LensStore {
         input.callId
       )
       const partitionId = nullableField(call, 'partition_id')
+      const partitionBefore = partitionId === null
+        ? undefined
+        : this.database.prepare('SELECT * FROM call_partitions WHERE partition_id = ?').get(partitionId) as Row | undefined
       if (partitionId !== null) {
         const pending = this.database.prepare(`
           SELECT 1 FROM calls WHERE partition_id = ? AND lifecycle_state <> 'TERMINAL' LIMIT 1
@@ -4181,17 +4613,30 @@ export class LensStore {
           this.database.prepare(`UPDATE call_partitions SET completed_at = ? WHERE partition_id = ?`).run(timestamp, partitionId)
         }
       }
+      const partitionAfter = partitionId === null
+        ? undefined
+        : this.database.prepare('SELECT * FROM call_partitions WHERE partition_id = ?').get(partitionId) as Row | undefined
+      const partitionCompleted = partitionBefore !== undefined && partitionAfter !== undefined
+        && nullableField(partitionBefore, 'completed_at') !== nullableField(partitionAfter, 'completed_at')
+      const partitionStepId = partitionAfter === undefined ? null : stringField(partitionAfter, 'step_id')
       return {
         value: this.resultDocument(resultId),
         changes: [
           entity('call', input.callId, nullableField(call, 'step_id'), `/api/v1/calls/${input.callId}`, input.expectedRevision + 1, 'updated'),
           entity('result', resultId, input.callId, `/api/v1/results/${resultId}`, null, 'created'),
+          ...(partitionCompleted && partitionId !== null && partitionStepId !== null ? [entity(
+            'partition', partitionId, partitionStepId,
+            `/api/v1/steps/${partitionStepId}/partitions`, null, 'updated'
+          )] : []),
           ...(input.artifacts ?? []).map((artifact) => entity(
             'artifact', artifact.artifactId, input.callId,
             `/api/v1/artifacts/${artifact.artifactId}/metadata`, null, 'created'
           ))
         ],
-        collectionKeys: ['calls']
+        collectionKeys: [
+          'calls',
+          ...(partitionCompleted && partitionStepId !== null ? [`step:${partitionStepId}:partitions`] : [])
+        ]
       }
     })
   }
@@ -4370,7 +4815,7 @@ export class LensStore {
   callDetail(callId: string): Row {
     const call = this.database.prepare(`
       SELECT c.*, p.partition_ordinal, p.kind AS partition_kind, s.run_id,
-        ag.agent_id AS owner_agent_id
+        ag.agent_id AS owner_agent_id, ag.session_id AS aggregate_session_id
       FROM calls c LEFT JOIN call_partitions p ON p.partition_id = c.partition_id
       LEFT JOIN steps s ON s.step_id = c.step_id
       LEFT JOIN runs r ON r.run_id = s.run_id
@@ -4390,7 +4835,8 @@ export class LensStore {
         ? null
         : parseJsonValue(stringField(call, 'user_prompt_json')),
       result_id: resultId ?? null,
-      agent_id: nullableField(call, 'owner_agent_id')
+      agent_id: nullableField(call, 'owner_agent_id'),
+      aggregate_session_id: nullableField(call, 'aggregate_session_id')
     }
   }
 
@@ -4408,6 +4854,18 @@ export class LensStore {
     const transaction = this.database.transaction(() => {
       const clauses: string[] = []
       const parameters: Array<string | number> = []
+      if (filter.projectId !== undefined) {
+        clauses.push(`COALESCE(
+          (SELECT project_id FROM sessions WHERE session_id = c.session_id),
+          (SELECT task.project_id FROM steps
+            JOIN runs ON runs.run_id = steps.run_id
+            JOIN agent_sessions AS runtime ON runtime.session_id = runs.session_id
+            JOIN agents ON agents.agent_id = runtime.agent_id
+            JOIN tasks AS task ON task.task_id = agents.task_id
+            WHERE steps.step_id = c.step_id)
+        ) = ?`)
+        parameters.push(filter.projectId)
+      }
       if (filter.source !== undefined) { clauses.push('c.source = ?'); parameters.push(filter.source) }
       if (filter.state !== undefined) { clauses.push('c.lifecycle_state = ?'); parameters.push(filter.state) }
       if (filter.waitReason !== undefined) { clauses.push('c.wait_reason = ?'); parameters.push(filter.waitReason) }
@@ -4460,6 +4918,22 @@ export class LensStore {
     return artifactMetadata(this.#artifactMetadataRow(artifactId))
   }
 
+  assertProjectAccess(
+    entityType:
+      | 'project' | 'workspace' | 'task' | 'session' | 'agent' | 'message'
+      | 'turn_group'
+      | 'pending_message' | 'run' | 'step' | 'model_attempt' | 'partition'
+      | 'call' | 'context_item' | 'context_override' | 'result' | 'artifact'
+      | 'capability_assignment' | 'loaded_capability',
+    entityId: string,
+    projectId: string
+  ): void {
+    const actualProjectId = projectIdForEntity.call(this, entityType, entityId)
+    if (actualProjectId === null || actualProjectId !== projectId) {
+      throw lensError('PROJECT_NOT_FOUND', 'The requested entity does not belong to the Project.', 404)
+    }
+  }
+
   artifactsPage(
     filter: ArtifactPageFilter = {},
     window?: StorePageWindow
@@ -4470,12 +4944,15 @@ export class LensStore {
       const clauses = ['1 = 1']
       const parameters: Array<string | number> = []
       if (filter.projectId !== undefined) {
-        clauses.push('t.project_id = ?')
+        clauses.push('COALESCE(direct_session.project_id, t.project_id) = ?')
         parameters.push(filter.projectId)
       }
-      if (filter.taskId !== undefined) { clauses.push('a.task_id = ?'); parameters.push(filter.taskId) }
+      if (filter.taskId !== undefined) {
+        clauses.push('COALESCE(direct_session.task_id, a.task_id) = ?')
+        parameters.push(filter.taskId)
+      }
       if (filter.sessionId !== undefined) {
-        clauses.push('a.session_id = ?')
+        clauses.push('COALESCE(direct_session.session_id, a.session_id) = ?')
         parameters.push(filter.sessionId)
       }
       if (filter.agentId !== undefined) { clauses.push('a.agent_id = ?'); parameters.push(filter.agentId) }
@@ -4487,9 +4964,9 @@ export class LensStore {
         clauses.push('artifact.media_type = ?')
         parameters.push(filter.mediaType)
       }
-      if (filter.ownership === 'owned') clauses.push('st.step_id IS NOT NULL')
+      if (filter.ownership === 'owned') clauses.push('c.call_id IS NOT NULL AND st.step_id IS NOT NULL')
       if (filter.ownership === 'direct') {
-        clauses.push('artifact.producer_call_id IS NOT NULL AND st.step_id IS NULL')
+        clauses.push("c.call_id IS NOT NULL AND c.source = 'user' AND c.step_id IS NULL")
       }
       const after = pairCursor(window?.after, 'string', 'string')
       if (after !== null) {
@@ -4497,9 +4974,14 @@ export class LensStore {
         parameters.push(after[0], after[0], after[1])
       }
       const rows = this.database.prepare(`
-        SELECT artifact.*, t.project_id, a.task_id, a.session_id, a.agent_id
+        SELECT artifact.*,
+          COALESCE(direct_session.project_id, t.project_id) AS project_id,
+          COALESCE(direct_session.task_id, a.task_id) AS task_id,
+          COALESCE(direct_session.session_id, a.session_id) AS session_id,
+          a.agent_id
         FROM artifacts AS artifact
         LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
+        LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
         LEFT JOIN steps AS st ON st.step_id = c.step_id
         LEFT JOIN runs AS r ON r.run_id = st.run_id
         LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
@@ -5690,7 +6172,8 @@ export class LensStore {
             UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED',
               revision = revision + 1 WHERE run_id = ?
           `).run(timestamp, stringField(run, 'run_id'))
-          this.#ensurePendingRun(stringField(run, 'session_id'), timestamp)
+          const pendingRun = this.#ensurePendingRun(stringField(run, 'session_id'), timestamp)
+          const session = this.#requireSession(stringField(run, 'session_id'))
           changes.push(
             entity(
               'step', stepId, stringField(run, 'run_id'),
@@ -5699,9 +6182,13 @@ export class LensStore {
             ),
             entity(
               'run', stringField(run, 'run_id'), stringField(run, 'session_id'),
-              `/api/v1/agents/${stringField(this.#requireSession(stringField(run, 'session_id')), 'agent_id')}/runs`,
+              `/api/v1/agents/${stringField(session, 'agent_id')}/runs`,
               numberField(run, 'revision') + 1, 'updated'
-            )
+            ),
+            ...(pendingRun === null ? [] : [entity(
+              'run', stringField(pendingRun, 'run_id'), stringField(pendingRun, 'session_id'),
+              `/api/v1/agents/${stringField(session, 'agent_id')}/runs`, 0, 'created'
+            )])
           )
         }
       }
@@ -6472,12 +6959,17 @@ export class LensStore {
 
   taskPage(
     archive: 'active' | 'archived' | 'all' = 'active',
-    window?: StorePageWindow
+    window?: StorePageWindow,
+    projectId?: string
   ): StoreWindowedPage<Row> {
     const transaction = this.database.transaction(() => {
       const clauses = archive === 'active' ? ['archived_at IS NULL']
         : archive === 'archived' ? ['archived_at IS NOT NULL'] : []
       const parameters: Array<string | number> = []
+      if (projectId !== undefined) {
+        clauses.push('project_id = ?')
+        parameters.push(projectId)
+      }
       const after = pairCursor(window?.after, 'string', 'string')
       if (after !== null) {
         clauses.push('(created_at > ? OR (created_at = ? AND task_id > ?))')
@@ -6955,46 +7447,84 @@ export class LensStore {
     return transaction()
   }
 
-  snapshot(maxEntities: number): Row {
+  snapshot(maxEntities: number, projectId?: string): Row {
     const transaction = this.database.transaction(() => {
-      const tasks = this.database.prepare('SELECT * FROM tasks WHERE archived_at IS NULL ORDER BY created_at, task_id').all() as Row[]
+      const projectFilter = projectId === undefined ? '' : ' AND t.project_id = ?'
+      const projectParameters = projectId === undefined ? [] : [projectId]
+      const tasks = this.database.prepare(`
+        SELECT t.* FROM tasks AS t
+        WHERE t.archived_at IS NULL${projectId === undefined ? '' : ' AND t.project_id = ?'}
+        ORDER BY t.created_at, t.task_id
+      `).all(...projectParameters) as Row[]
       const agents = this.database.prepare(`
         SELECT a.* FROM agents a JOIN tasks t ON t.task_id = a.task_id
-        WHERE t.archived_at IS NULL ORDER BY a.task_id, a.created_seq
-      `).all() as Row[]
+        WHERE t.archived_at IS NULL${projectFilter} ORDER BY a.task_id, a.created_seq
+      `).all(...projectParameters) as Row[]
       const sessions = this.database.prepare(`
         SELECT s.* FROM agent_sessions s JOIN agents a ON a.agent_id = s.agent_id
-        JOIN tasks t ON t.task_id = a.task_id WHERE t.archived_at IS NULL
-      `).all() as Row[]
+        JOIN tasks t ON t.task_id = a.task_id WHERE t.archived_at IS NULL${projectFilter}
+      `).all(...projectParameters) as Row[]
       const pending = this.database.prepare(`
         SELECT p.* FROM pending_messages p JOIN agent_sessions s ON s.session_id = p.session_id
         JOIN agents a ON a.agent_id = s.agent_id JOIN tasks t ON t.task_id = a.task_id
-        WHERE t.archived_at IS NULL ORDER BY p.session_id, p.pending_seq
-      `).all() as Row[]
+        WHERE t.archived_at IS NULL${projectFilter} ORDER BY p.session_id, p.pending_seq
+      `).all(...projectParameters) as Row[]
       const runs = this.database.prepare(`
         SELECT r.* FROM runs r JOIN agent_sessions s ON s.session_id = r.session_id
         JOIN agents a ON a.agent_id = s.agent_id JOIN tasks t ON t.task_id = a.task_id
-        WHERE t.archived_at IS NULL AND r.state IN ('READY','RUNNING','WAITING')
-      `).all() as Row[]
+        WHERE t.archived_at IS NULL AND r.state IN ('READY','RUNNING','WAITING')${projectFilter}
+      `).all(...projectParameters) as Row[]
       const steps = this.database.prepare(`
         SELECT st.* FROM steps st JOIN runs r ON r.run_id = st.run_id
-        WHERE r.state IN ('READY','RUNNING','WAITING')
+        JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        JOIN tasks AS t ON t.task_id = a.task_id
+        WHERE r.state IN ('READY','RUNNING','WAITING') AND t.archived_at IS NULL${projectFilter}
           AND st.state IN ('RUNNING','WAITING')
-      `).all() as Row[]
+      `).all(...projectParameters) as Row[]
       const attempts = this.database.prepare(`
         SELECT m.* FROM model_attempts m JOIN agent_sessions s ON s.session_id = m.session_id
         JOIN agents a ON a.agent_id = s.agent_id JOIN tasks t ON t.task_id = a.task_id
-        WHERE t.archived_at IS NULL AND m.state IN ('PREPARED','RUNNING')
-      `).all() as Row[]
+        WHERE t.archived_at IS NULL AND m.state IN ('PREPARED','RUNNING')${projectFilter}
+      `).all(...projectParameters) as Row[]
       const partitions = this.database.prepare(`
         SELECT p.* FROM call_partitions p JOIN steps st ON st.step_id = p.step_id
+        JOIN runs AS r ON r.run_id = st.run_id
+        JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+        JOIN agents AS a ON a.agent_id = runtime.agent_id
+        JOIN tasks AS t ON t.task_id = a.task_id
         WHERE st.state IN ('RUNNING','WAITING') AND p.completed_at IS NULL
-      `).all() as Row[]
+          AND t.archived_at IS NULL${projectFilter}
+      `).all(...projectParameters) as Row[]
       const calls = this.database.prepare(`
-        SELECT * FROM calls WHERE lifecycle_state IN ('WAITING','QUEUED','RUNNING')
-      `).all() as Row[]
-      const assignments = this.database.prepare('SELECT * FROM agent_assigned_capabilities ORDER BY agent_id, capability_id').all() as Row[]
-      const loaded = this.database.prepare('SELECT * FROM agent_loaded_capabilities ORDER BY agent_id, capability_id').all() as Row[]
+        SELECT c.* FROM calls AS c
+        LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
+        LEFT JOIN steps AS st ON st.step_id = c.step_id
+        LEFT JOIN runs AS r ON r.run_id = st.run_id
+        LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+        LEFT JOIN agents AS a ON a.agent_id = runtime.agent_id
+        LEFT JOIN tasks AS t ON t.task_id = a.task_id
+        WHERE c.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
+          AND (
+            direct_session.session_id IS NOT NULL AND direct_session.archived_at IS NULL
+            OR direct_session.session_id IS NULL AND t.archived_at IS NULL
+          )
+          ${projectId === undefined ? '' : 'AND COALESCE(direct_session.project_id, t.project_id) = ?'}
+      `).all(...(projectId === undefined ? [] : [projectId])) as Row[]
+      const assignments = this.database.prepare(`
+        SELECT assigned.* FROM agent_assigned_capabilities AS assigned
+        JOIN agents AS a ON a.agent_id = assigned.agent_id
+        JOIN tasks AS t ON t.task_id = a.task_id
+        WHERE t.archived_at IS NULL${projectFilter}
+        ORDER BY assigned.agent_id, assigned.capability_id
+      `).all(...projectParameters) as Row[]
+      const loaded = this.database.prepare(`
+        SELECT loaded.* FROM agent_loaded_capabilities AS loaded
+        JOIN agents AS a ON a.agent_id = loaded.agent_id
+        JOIN tasks AS t ON t.task_id = a.task_id
+        WHERE t.archived_at IS NULL${projectFilter}
+        ORDER BY loaded.agent_id, loaded.capability_id
+      `).all(...projectParameters) as Row[]
       const attention = calls
         .filter((call) => stringField(call, 'lifecycle_state') === 'WAITING'
           && nullableField(call, 'wait_reason') === 'user_input')
@@ -7049,77 +7579,142 @@ export class LensStore {
       const executing = this.database.prepare("SELECT * FROM calls WHERE lifecycle_state = 'RUNNING'").all() as Row[]
       const pendingCalls = this.database.prepare(`
         SELECT * FROM calls WHERE lifecycle_state IN ('WAITING','QUEUED')
-          AND step_id IN (SELECT step_id FROM steps WHERE state IN ('RUNNING','WAITING'))
+          AND step_id IS NOT NULL
       `).all() as Row[]
       const activeSteps = this.database.prepare(`
         SELECT * FROM steps WHERE state IN ('RUNNING','WAITING')
+        ORDER BY created_at, step_id
       `).all() as Row[]
       const activeRuns = this.database.prepare(`
-        SELECT * FROM runs WHERE state IN ('RUNNING','WAITING')
+        SELECT * FROM runs
+        WHERE state IN ('RUNNING','WAITING')
+          AND run_id IN (SELECT DISTINCT run_id FROM steps WHERE state IN ('RUNNING','WAITING'))
+        ORDER BY created_at, run_id
       `).all() as Row[]
-      for (const call of executing) this.#completeCancelledCall(call, timestamp, 'interrupted', 'OUTCOME_UNKNOWN', true)
       const attempts = this.database.prepare(`
         SELECT * FROM model_attempts WHERE state IN ('PREPARED','RUNNING')
+        ORDER BY created_at, attempt_id
       `).all() as Row[]
       const automaticRunIds = [...new Set(attempts
         .filter((attempt) => stringField(attempt, 'attempt_kind') === 'compaction'
           && nullableField(attempt, 'operation_purpose') === 'automatic')
         .map((attempt) => stringField(attempt, 'operation_run_id')))]
+      const automaticRuns = automaticRunIds.map((runId) => this.#requireRun(runId))
+      const stepAttempts = this.database.prepare(`
+        SELECT DISTINCT attempts.* FROM model_attempts AS attempts
+        JOIN steps ON steps.step_id = attempts.step_id
+        WHERE attempts.attempt_kind = 'agent'
+          AND (
+            attempts.state IN ('PREPARED','RUNNING')
+            OR EXISTS (
+              SELECT 1 FROM calls
+              WHERE calls.attempt_id = attempts.attempt_id
+                AND calls.lifecycle_state <> 'TERMINAL'
+            )
+            OR (steps.state IN ('RUNNING','WAITING')
+              AND EXISTS (SELECT 1 FROM calls WHERE calls.attempt_id = attempts.attempt_id))
+          )
+        ORDER BY attempts.created_at, attempts.attempt_id
+      `).all() as Row[]
+      const partitionsBefore = this.database.prepare(`
+        SELECT partitions.* FROM call_partitions AS partitions
+        JOIN steps ON steps.step_id = partitions.step_id
+        WHERE steps.state IN ('RUNNING','WAITING')
+          OR partitions.attempt_id IN (SELECT attempt_id FROM model_attempts WHERE state IN ('PREPARED','RUNNING'))
+          OR EXISTS (
+            SELECT 1 FROM calls
+            WHERE calls.partition_id = partitions.partition_id
+              AND calls.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
+          )
+        ORDER BY partitions.created_at, partitions.partition_id
+      `).all() as Row[]
+      const partitionIds = partitionsBefore.map((partition) => stringField(partition, 'partition_id'))
+      const affectedCalls = [...executing, ...pendingCalls]
+      for (const call of executing) {
+        this.#completeCancelledCall(call, timestamp, 'interrupted', 'OUTCOME_UNKNOWN', true)
+      }
+      for (const call of pendingCalls) {
+        this.#completeCancelledCall(
+          call,
+          timestamp,
+          'cancelled',
+          'RECOVERY_INCOMPLETE',
+          false
+        )
+      }
       this.database.prepare(`
         UPDATE model_attempts SET state = 'TERMINAL', outcome = 'interrupted', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
         WHERE state IN ('PREPARED','RUNNING')
       `).run(timestamp)
-      this.database.prepare(`
-        UPDATE calls SET lifecycle_state = 'TERMINAL', wait_reason = NULL, state = 'COMPLETED',
-          auto_review_passed = CASE WHEN wait_reason = 'policy_review' THEN 0 ELSE auto_review_passed END,
-          outcome = 'cancelled', error_code = 'RECOVERY_INCOMPLETE',
-          user_prompt_json = NULL, adapter_state_json = NULL,
-          completed_at = ?, revision = revision + 1
-        WHERE lifecycle_state IN ('WAITING','QUEUED')
-          AND step_id IN (SELECT step_id FROM steps WHERE state IN ('RUNNING','WAITING'))
-      `).run(timestamp)
-      const unfinished = this.database.prepare(`
-        SELECT * FROM calls WHERE lifecycle_state = 'TERMINAL' AND outcome = 'cancelled' AND completed_at = ?
-      `).all(timestamp) as Row[]
-      for (const call of unfinished) {
-        if (this.database.prepare('SELECT 1 FROM results WHERE call_id = ?').get(stringField(call, 'call_id')) === undefined) {
-          this.#insertResult(call, timestamp, null, null, false)
-        }
+      if (partitionIds.length > 0) {
+        this.database.prepare(`
+          UPDATE call_partitions SET is_closed = 1, completed_at = coalesce(completed_at, ?)
+          WHERE partition_id IN (${partitionIds.map(() => '?').join(', ')})
+        `).run(timestamp, ...partitionIds)
       }
-      const agentAttempts = attempts.filter((attempt) => stringField(attempt, 'attempt_kind') === 'agent')
-      for (const attempt of agentAttempts) {
+      const openGroupSessionIds = this.database.prepare(`
+        SELECT DISTINCT session_id FROM context_turn_groups WHERE state = 'OPEN' ORDER BY session_id
+      `).pluck().all() as string[]
+      const abortedGroups = openGroupSessionIds.flatMap((sessionId) =>
+        this.#abortOpenTurnGroups(sessionId, timestamp)
+      )
+      const partialMessages: Array<PartialAttemptMessageRefs & { readonly sessionId: string }> = []
+      const ledgers: Array<AttemptLedgerRefs & { readonly sessionId: string }> = []
+      const contextSessionIds = new Set<string>(abortedGroups.map((group) => stringField(group, 'session_id')))
+      for (const attempt of stepAttempts) {
         const stepId = nullableField(attempt, 'step_id')
         if (stepId === null) continue
         const step = this.#requireStep(stepId)
         const run = this.#requireRun(stringField(step, 'run_id'))
         const session = this.#requireSession(stringField(run, 'session_id'))
-        this.#appendAttemptLedger(attempt, step, session, timestamp, 'interrupted', null)
+        const sessionId = stringField(session, 'session_id')
+        const hasCalls = this.database.prepare(
+          'SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1'
+        ).get(stringField(attempt, 'attempt_id')) !== undefined
+        const partial = this.#appendCancelledAttemptPartialMessage(
+          attempt, step, session, timestamp, !hasCalls
+        )
+        if (partial !== null) {
+          partialMessages.push({ ...partial, sessionId })
+          if (partial.contextItemId !== null && partial.created) contextSessionIds.add(sessionId)
+        }
+        if (hasCalls) {
+          const ledger = this.#appendAttemptLedger(
+            attempt,
+            step,
+            session,
+            timestamp,
+            'interrupted',
+            partial?.messageId ?? nullableField(step, 'assistant_message_id')
+          )
+          if (ledger !== null) {
+            ledgers.push({ ...ledger, sessionId })
+            if (ledger.created) contextSessionIds.add(sessionId)
+          }
+        }
       }
       this.database.prepare(`
-        UPDATE context_turn_groups SET state = 'ABORTED', completed_at = ?, revision = revision + 1
-        WHERE state = 'OPEN'
-      `).run(timestamp)
-      this.database.prepare(`
-        UPDATE steps SET state = 'TERMINAL', outcome = 'interrupted', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
+        UPDATE steps SET state = 'TERMINAL', outcome = 'interrupted', stream_closed = 1,
+          stream_closed_at = coalesce(stream_closed_at, ?), ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
         WHERE state IN ('RUNNING','WAITING')
-      `).run(timestamp)
+      `).run(timestamp, timestamp)
       this.database.prepare(`
         UPDATE runs SET state = 'TERMINAL', outcome = 'interrupted', ended_at = ?, error_code = 'RECOVERY_INCOMPLETE', revision = revision + 1
-        WHERE state IN ('RUNNING','WAITING')
-      `).run(timestamp)
-      const automaticRuns: Row[] = []
-      for (const runId of automaticRunIds) {
-        const run = this.#requireRun(runId)
+        WHERE run_id IN (SELECT DISTINCT run_id FROM steps WHERE outcome = 'interrupted' AND ended_at = ?)
+      `).run(timestamp, timestamp)
+      const failedAutomaticRuns: Row[] = []
+      for (const run of automaticRuns) {
         if (stringField(run, 'state') !== 'READY') continue
-        automaticRuns.push(run)
         this.database.prepare(`
           UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED',
             revision = revision + 1 WHERE run_id = ?
-        `).run(timestamp, runId)
+        `).run(timestamp, stringField(run, 'run_id'))
+        failedAutomaticRuns.push(run)
       }
       const readySessions = this.database.prepare(`
         SELECT DISTINCT session_id FROM pending_messages
       `).pluck().all() as string[]
+      const pendingRuns: Row[] = []
       for (const sessionId of readySessions) {
         const latest = this.database.prepare(`
           SELECT state, outcome, error_code FROM runs WHERE session_id = ?
@@ -7129,8 +7724,32 @@ export class LensStore {
           && stringField(latest, 'state') === 'TERMINAL'
           && nullableField(latest, 'outcome') === 'failed'
           && nullableField(latest, 'error_code') === 'COMPACTION_FAILED') continue
-        this.#ensurePendingRun(sessionId, timestamp)
+        const pendingRun = this.#ensurePendingRun(sessionId, timestamp)
+        if (pendingRun !== null) pendingRuns.push(pendingRun)
       }
+      const partitionsAfter = partitionIds.length === 0
+        ? []
+        : this.database.prepare(`
+            SELECT * FROM call_partitions
+            WHERE partition_id IN (${partitionIds.map(() => '?').join(', ')})
+            ORDER BY created_at, partition_id
+          `).all(...partitionIds) as Row[]
+      const changedPartitions = partitionsAfter.filter((partition) => {
+        const before = partitionsBefore.find((candidate) =>
+          stringField(candidate, 'partition_id') === stringField(partition, 'partition_id'))
+        return before !== undefined
+          && (numberField(before, 'is_closed') !== numberField(partition, 'is_closed')
+            || nullableField(before, 'completed_at') !== nullableField(partition, 'completed_at'))
+      })
+      const resultRows = affectedCalls.map((call) => {
+        const resultId = this.database.prepare(
+          'SELECT result_id FROM results WHERE call_id = ?'
+        ).pluck().get(stringField(call, 'call_id')) as string | undefined
+        if (resultId === undefined) {
+          throw lensError('STORE_CONSTRAINT_FAILED', 'A recovered Call is missing its Result.', 503)
+        }
+        return { call, resultId }
+      })
       const changes: ChangedEntityRef[] = [
         ...attempts.map((attempt) => entity(
           'model_attempt', stringField(attempt, 'attempt_id'),
@@ -7138,29 +7757,92 @@ export class LensStore {
           `/api/v1/model-attempts/${stringField(attempt, 'attempt_id')}`,
           numberField(attempt, 'revision') + 1, 'updated'
         )),
-        ...[...executing, ...pendingCalls].map((call) => entity(
+        ...affectedCalls.map((call) => entity(
           'call', stringField(call, 'call_id'), nullableField(call, 'step_id'),
           `/api/v1/calls/${stringField(call, 'call_id')}`,
           numberField(call, 'revision') + 1, 'updated'
         )),
+        ...resultRows.map(({ call, resultId }) => entity(
+          'result', resultId, stringField(call, 'call_id'), `/api/v1/results/${resultId}`, null, 'created'
+        )),
+        ...changedPartitions.map((partition) => entity(
+          'partition', stringField(partition, 'partition_id'), stringField(partition, 'step_id'),
+          `/api/v1/steps/${stringField(partition, 'step_id')}/partitions`, null, 'updated'
+        )),
+        ...partialMessages.filter((partial) => partial.created).flatMap((partial) => [
+          entity('message', partial.messageId, this.#agentIdForSession(partial.sessionId),
+            `/api/v1/messages/${partial.messageId}`, 0, 'created'),
+          ...(partial.contextItemId === null ? [] : [entity(
+            'context_item', partial.contextItemId, this.#agentIdForSession(partial.sessionId),
+            `/api/v1/agents/${this.#agentIdForSession(partial.sessionId)}/context`, 0, 'created'
+          )])
+        ]),
+        ...ledgers.filter((ledger) => ledger.created).flatMap((ledger) => {
+          const agentId = this.#agentIdForSession(ledger.sessionId)
+          return [
+            entity('message', ledger.messageId, agentId, `/api/v1/messages/${ledger.messageId}`, 0, 'created'),
+            entity('turn_group', ledger.turnGroupId, ledger.sessionId,
+              `/api/v1/agents/${agentId}/context/turn-groups`, 0, 'created'),
+            entity('context_item', ledger.contextItemId, agentId,
+              `/api/v1/agents/${agentId}/context`, 0, 'created')
+          ]
+        }),
+        ...abortedGroups.map((group) => {
+          const sessionId = stringField(group, 'session_id')
+          const agentId = this.#agentIdForSession(sessionId)
+          return entity(
+            'turn_group', stringField(group, 'turn_group_id'), sessionId,
+            `/api/v1/agents/${agentId}/context/turn-groups`, numberField(group, 'revision') + 1, 'updated'
+          )
+        }),
+        ...[...contextSessionIds].map((sessionId) => {
+          const agentId = this.#agentIdForSession(sessionId)
+          return entity('session', sessionId, agentId, `/api/v1/agents/${agentId}`, null, 'updated')
+        }),
         ...activeSteps.map((step) => entity(
           'step', stringField(step, 'step_id'), stringField(step, 'run_id'),
           `/api/v1/runs/${stringField(step, 'run_id')}/steps`,
           numberField(step, 'revision') + 1, 'updated'
         )),
-        ...[...activeRuns, ...automaticRuns].map((run) => {
+        ...[...activeRuns, ...failedAutomaticRuns].map((run) => {
           const session = this.#requireSession(stringField(run, 'session_id'))
           return entity(
             'run', stringField(run, 'run_id'), stringField(run, 'session_id'),
             `/api/v1/agents/${stringField(session, 'agent_id')}/runs`,
             numberField(run, 'revision') + 1, 'updated'
           )
+        }),
+        ...pendingRuns.map((run) => {
+          const session = this.#requireSession(stringField(run, 'session_id'))
+          return entity(
+            'run', stringField(run, 'run_id'), stringField(run, 'session_id'),
+            `/api/v1/agents/${stringField(session, 'agent_id')}/runs`, 0, 'created'
+          )
         })
       ]
       return {
         value: { interruptedAttempts: attempts.length, interruptedCalls: executing.length },
         changes,
-        collectionKeys: ['calls']
+        collectionKeys: [
+          'calls',
+          ...activeSteps.flatMap((step) => [
+            `run:${stringField(step, 'run_id')}:steps`,
+            `run:${stringField(step, 'run_id')}:calls`,
+            `step:${stringField(step, 'step_id')}:partitions`,
+            `step:${stringField(step, 'step_id')}:calls`
+          ]),
+          ...changedPartitions.flatMap((partition) => {
+            const step = this.#requireStep(stringField(partition, 'step_id'))
+            const runId = stringField(step, 'run_id')
+            const stepId = stringField(partition, 'step_id')
+            return [
+              `run:${runId}:steps`,
+              `run:${runId}:calls`,
+              `step:${stepId}:partitions`,
+              `step:${stepId}:calls`
+            ]
+          })
+        ]
       }
     }, true)
     tryWriteLog(this.#logs, {
@@ -7206,7 +7888,37 @@ export class LensStore {
       `).all() as Row[]
       const activeRuns = this.database.prepare(`
         SELECT * FROM runs WHERE state IN ('READY','RUNNING','WAITING')
+        ORDER BY created_at, run_id
       `).all() as Row[]
+      const stepAttempts = this.database.prepare(`
+        SELECT DISTINCT attempts.* FROM model_attempts AS attempts
+        JOIN steps ON steps.step_id = attempts.step_id
+        WHERE attempts.attempt_kind = 'agent'
+          AND (
+            attempts.state IN ('PREPARED','RUNNING')
+            OR EXISTS (
+              SELECT 1 FROM calls
+              WHERE calls.attempt_id = attempts.attempt_id
+                AND calls.lifecycle_state <> 'TERMINAL'
+            )
+            OR (steps.state IN ('RUNNING','WAITING')
+              AND EXISTS (SELECT 1 FROM calls WHERE calls.attempt_id = attempts.attempt_id))
+          )
+        ORDER BY attempts.created_at, attempts.attempt_id
+      `).all() as Row[]
+      const partitionsBefore = this.database.prepare(`
+        SELECT partitions.* FROM call_partitions AS partitions
+        JOIN steps ON steps.step_id = partitions.step_id
+        WHERE steps.state IN ('RUNNING','WAITING')
+          OR partitions.attempt_id IN (SELECT attempt_id FROM model_attempts WHERE state IN ('PREPARED','RUNNING'))
+          OR EXISTS (
+            SELECT 1 FROM calls
+            WHERE calls.partition_id = partitions.partition_id
+              AND calls.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
+          )
+        ORDER BY partitions.created_at, partitions.partition_id
+      `).all() as Row[]
+      const partitionIds = partitionsBefore.map((partition) => stringField(partition, 'partition_id'))
 
       const cancelledAttempts: Row[] = []
       const preservedAttempts: Row[] = []
@@ -7228,18 +7940,6 @@ export class LensStore {
           if (runId !== null) automaticCompactionRuns.set(runId, attempt)
         }
       }
-      const failedCompactionRunRows: Row[] = []
-      for (const runId of automaticCompactionRuns.keys()) {
-        const run = this.#requireRun(runId)
-        if (['READY', 'RUNNING', 'WAITING'].includes(stringField(run, 'state'))) {
-          failedCompactionRunRows.push(run)
-          this.database.prepare(`
-            UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED',
-              revision = revision + 1 WHERE run_id = ?
-          `).run(timestamp, runId)
-        }
-      }
-
       const cancelledCalls: Row[] = []
       const preservedCalls: Row[] = []
       for (const call of activeCalls) {
@@ -7271,8 +7971,8 @@ export class LensStore {
         const stepId = nullableField(call, 'step_id')
         if (stepId !== null) stepCallsByStep.get(stepId)?.push(call)
       }
-      for (const attempt of activeAttempts) {
-        const stepId = nullableField(attempt, 'step_id') ?? nullableField(attempt, 'operation_step_id')
+      for (const attempt of stepAttempts) {
+        const stepId = nullableField(attempt, 'step_id')
         if (stepId !== null) stepAttemptsByStep.get(stepId)?.push(attempt)
       }
       const cancelledSteps: Row[] = []
@@ -7280,6 +7980,11 @@ export class LensStore {
       const cancelledRunIds = new Set<string>()
       const preservedCallIdSet = new Set(preservedCalls.map((call) => stringField(call, 'call_id')))
       const preservedAttemptIdSet = new Set(preservedAttempts.map((attempt) => stringField(attempt, 'attempt_id')))
+      const abortedGroups: Row[] = []
+      const abortedSessionIds = new Set<string>()
+      const partialMessages: Array<PartialAttemptMessageRefs & { readonly sessionId: string }> = []
+      const ledgers: Array<AttemptLedgerRefs & { readonly sessionId: string }> = []
+      const contextSessionIds = new Set<string>()
       for (const step of activeSteps) {
         const stepId = stringField(step, 'step_id')
         const stepCalls = stepCallsByStep.get(stepId) ?? []
@@ -7297,52 +8002,133 @@ export class LensStore {
           WHERE step_id = ?
         `).run(timestamp, stepId)
         const session = this.#requireSession(stringField(this.#requireRun(stringField(step, 'run_id')), 'session_id'))
-        const stepAgentAttempts = stepAttempts.filter((attempt) => stringField(attempt, 'attempt_kind') === 'agent')
-        let partialMessageId: string | null = null
-        for (const attempt of stepAgentAttempts) {
-          const created = this.database.prepare(
-            'SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1'
-          ).get(stringField(attempt, 'attempt_id'))
-          if (created === undefined) {
-            partialMessageId = this.#appendCancelledAttemptPartialMessage(attempt, step, session, timestamp)
-          }
-        }
-        this.database.prepare(`
-          UPDATE context_turn_groups SET state = 'ABORTED', completed_at = ?, revision = revision + 1
-          WHERE session_id = ? AND state = 'OPEN'
-        `).run(timestamp, stringField(session, 'session_id'))
-        for (const attempt of stepAgentAttempts) {
-          if (this.database.prepare(
-            'SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1'
-          ).get(stringField(attempt, 'attempt_id')) !== undefined) {
-            this.#appendAttemptLedger(attempt, step, session, timestamp, 'cancelled', partialMessageId)
-          }
+        const sessionId = stringField(session, 'session_id')
+        if (!abortedSessionIds.has(sessionId)) {
+          abortedSessionIds.add(sessionId)
+          const groups = this.#abortOpenTurnGroups(sessionId, timestamp)
+          abortedGroups.push(...groups)
+          if (groups.length > 0) contextSessionIds.add(sessionId)
         }
         this.database.prepare(`
           UPDATE steps SET state = 'TERMINAL', outcome = 'cancelled', stream_closed = 1,
             stream_closed_at = coalesce(stream_closed_at, ?), ended_at = ?,
-            error_code = 'SHUTDOWN_CANCELLED', revision = revision + 1 WHERE step_id = ?
+          error_code = 'SHUTDOWN_CANCELLED', revision = revision + 1 WHERE step_id = ?
         `).run(timestamp, timestamp, stepId)
         cancelledRunIds.add(stringField(step, 'run_id'))
       }
+      const cancelledStepIdSet = new Set(cancelledSteps.map((step) => stringField(step, 'step_id')))
+      const cancelledAttemptIdSet = new Set(cancelledAttempts.map((attempt) => stringField(attempt, 'attempt_id')))
+      const cancelledCallPartitionIdSet = new Set(
+        cancelledCalls
+          .map((call) => nullableField(call, 'partition_id'))
+          .filter((partitionId): partitionId is string => partitionId !== null)
+      )
+      const preservedPartitionIdSet = new Set(
+        preservedCalls
+          .map((call) => nullableField(call, 'partition_id'))
+          .filter((partitionId): partitionId is string => partitionId !== null)
+      )
+      const cancelledPartitionIds = partitionIds.filter((partitionId) => {
+        if (preservedPartitionIdSet.has(partitionId)) return false
+        const partition = partitionsBefore.find((candidate) =>
+          stringField(candidate, 'partition_id') === partitionId)
+        if (partition === undefined) return false
+        return cancelledStepIdSet.has(stringField(partition, 'step_id'))
+          || cancelledAttemptIdSet.has(stringField(partition, 'attempt_id'))
+          || cancelledCallPartitionIdSet.has(partitionId)
+      })
+      if (cancelledPartitionIds.length > 0) {
+        this.database.prepare(`
+          UPDATE call_partitions SET is_closed = 1, completed_at = coalesce(completed_at, ?)
+          WHERE partition_id IN (${cancelledPartitionIds.map(() => '?').join(', ')})
+        `).run(timestamp, ...cancelledPartitionIds)
+      }
+      const preservedStepIdSet = new Set(preservedSteps.map((step) => stringField(step, 'step_id')))
+      for (const attempt of stepAttempts) {
+        const stepId = nullableField(attempt, 'step_id')
+        if (stepId === null
+          || preservedStepIdSet.has(stepId)
+          || preservedAttemptIdSet.has(stringField(attempt, 'attempt_id'))) continue
+        const step = this.#requireStep(stepId)
+        const run = this.#requireRun(stringField(step, 'run_id'))
+        const session = this.#requireSession(stringField(run, 'session_id'))
+        const hasCalls = this.database.prepare(
+          'SELECT 1 FROM calls WHERE attempt_id = ? LIMIT 1'
+        ).get(stringField(attempt, 'attempt_id')) !== undefined
+        const partial = this.#appendCancelledAttemptPartialMessage(
+          attempt, step, session, timestamp, !hasCalls
+        )
+        const sessionId = stringField(session, 'session_id')
+        if (partial !== null) {
+          partialMessages.push({ ...partial, sessionId })
+          if (partial.contextItemId !== null && partial.created) contextSessionIds.add(sessionId)
+        }
+        if (!hasCalls) continue
+        const ledger = this.#appendAttemptLedger(
+          attempt,
+          step,
+          session,
+          timestamp,
+          'cancelled',
+          partial?.messageId ?? nullableField(step, 'assistant_message_id')
+        )
+        if (ledger !== null) {
+          ledgers.push({ ...ledger, sessionId })
+          if (ledger.created) contextSessionIds.add(sessionId)
+        }
+      }
       const cancelledRuns: Row[] = []
       const preservedRuns: Row[] = []
-      const cancelledRunRows = new Map<string, Row>()
+      const pendingRuns: Row[] = []
+      const failedCompactionRuns: Row[] = []
       for (const run of activeRuns) {
-        if (automaticCompactionRuns.has(stringField(run, 'run_id'))) continue
+        const currentRunId = stringField(run, 'run_id')
+        if (automaticCompactionRuns.has(currentRunId)) {
+          if (['READY', 'RUNNING', 'WAITING'].includes(stringField(run, 'state'))) {
+            failedCompactionRuns.push(run)
+            this.database.prepare(`
+              UPDATE runs SET state = 'TERMINAL', outcome = 'failed', ended_at = ?, error_code = 'COMPACTION_FAILED',
+                revision = revision + 1 WHERE run_id = ?
+            `).run(timestamp, currentRunId)
+          }
+          continue
+        }
         if (!cancelledRunIds.has(stringField(run, 'run_id'))) {
           preservedRuns.push(run)
           continue
         }
-        cancelledRunRows.set(stringField(run, 'run_id'), run)
         cancelledRuns.push(run)
         const session = this.#requireSession(stringField(run, 'session_id'))
         this.database.prepare(`
           UPDATE runs SET state = 'TERMINAL', outcome = 'cancelled', ended_at = ?, error_code = 'SHUTDOWN_CANCELLED',
             revision = revision + 1 WHERE run_id = ?
         `).run(timestamp, stringField(run, 'run_id'))
-        this.#ensurePendingRun(stringField(session, 'session_id'), timestamp)
+        const pendingRun = this.#ensurePendingRun(stringField(session, 'session_id'), timestamp)
+        if (pendingRun !== null) pendingRuns.push(pendingRun)
       }
+      const partitionsAfter = partitionIds.length === 0
+        ? []
+        : this.database.prepare(`
+            SELECT * FROM call_partitions
+            WHERE partition_id IN (${partitionIds.map(() => '?').join(', ')})
+            ORDER BY created_at, partition_id
+          `).all(...partitionIds) as Row[]
+      const changedPartitions = partitionsAfter.filter((partition) => {
+        const before = partitionsBefore.find((candidate) =>
+          stringField(candidate, 'partition_id') === stringField(partition, 'partition_id'))
+        return before !== undefined
+          && (numberField(before, 'is_closed') !== numberField(partition, 'is_closed')
+            || nullableField(before, 'completed_at') !== nullableField(partition, 'completed_at'))
+      })
+      const resultRows = cancelledCalls.map((call) => {
+        const resultId = this.database.prepare(
+          'SELECT result_id FROM results WHERE call_id = ?'
+        ).pluck().get(stringField(call, 'call_id')) as string | undefined
+        if (resultId === undefined) {
+          throw lensError('STORE_CONSTRAINT_FAILED', 'A shutdown-cancelled Call is missing its Result.', 503)
+        }
+        return { call, resultId }
+      })
       const changes: ChangedEntityRef[] = [
         ...cancelledAttempts.map((attempt) => entity(
           'model_attempt', stringField(attempt, 'attempt_id'),
@@ -7350,22 +8136,68 @@ export class LensStore {
           `/api/v1/model-attempts/${stringField(attempt, 'attempt_id')}`,
           numberField(attempt, 'revision') + 1, 'updated'
         )),
+        ...changedPartitions.map((partition) => entity(
+          'partition', stringField(partition, 'partition_id'), stringField(partition, 'step_id'),
+          `/api/v1/steps/${stringField(partition, 'step_id')}/partitions`, null, 'updated'
+        )),
         ...cancelledCalls.map((call) => entity(
           'call', stringField(call, 'call_id'), nullableField(call, 'step_id'),
           `/api/v1/calls/${stringField(call, 'call_id')}`,
           numberField(call, 'revision') + 1, 'updated'
         )),
+        ...resultRows.map(({ call, resultId }) => entity(
+          'result', resultId, stringField(call, 'call_id'), `/api/v1/results/${resultId}`, null, 'created'
+        )),
+        ...partialMessages.filter((partial) => partial.created).flatMap((partial) => {
+          const agentId = this.#agentIdForSession(partial.sessionId)
+          return [
+            entity('message', partial.messageId, agentId, `/api/v1/messages/${partial.messageId}`, 0, 'created'),
+            ...(partial.contextItemId === null ? [] : [entity(
+              'context_item', partial.contextItemId, agentId,
+              `/api/v1/agents/${agentId}/context`, 0, 'created'
+            )])
+          ]
+        }),
+        ...ledgers.filter((ledger) => ledger.created).flatMap((ledger) => {
+          const agentId = this.#agentIdForSession(ledger.sessionId)
+          return [
+            entity('message', ledger.messageId, agentId, `/api/v1/messages/${ledger.messageId}`, 0, 'created'),
+            entity('turn_group', ledger.turnGroupId, ledger.sessionId,
+              `/api/v1/agents/${agentId}/context/turn-groups`, 0, 'created'),
+            entity('context_item', ledger.contextItemId, agentId,
+              `/api/v1/agents/${agentId}/context`, 0, 'created')
+          ]
+        }),
+        ...abortedGroups.map((group) => {
+          const sessionId = stringField(group, 'session_id')
+          const agentId = this.#agentIdForSession(sessionId)
+          return entity(
+            'turn_group', stringField(group, 'turn_group_id'), sessionId,
+            `/api/v1/agents/${agentId}/context/turn-groups`, numberField(group, 'revision') + 1, 'updated'
+          )
+        }),
+        ...[...contextSessionIds].map((sessionId) => {
+          const agentId = this.#agentIdForSession(sessionId)
+          return entity('session', sessionId, agentId, `/api/v1/agents/${agentId}`, null, 'updated')
+        }),
         ...cancelledSteps.map((step) => entity(
           'step', stringField(step, 'step_id'), stringField(step, 'run_id'),
           `/api/v1/runs/${stringField(step, 'run_id')}/steps`,
           numberField(step, 'revision') + 1, 'updated'
         )),
-        ...[...cancelledRuns, ...failedCompactionRunRows].map((run) => {
+        ...[...cancelledRuns, ...failedCompactionRuns].map((run) => {
           const session = this.#requireSession(stringField(run, 'session_id'))
           return entity(
             'run', stringField(run, 'run_id'), stringField(run, 'session_id'),
             `/api/v1/agents/${stringField(session, 'agent_id')}/runs`,
             numberField(run, 'revision') + 1, 'updated'
+          )
+        }),
+        ...pendingRuns.map((run) => {
+          const session = this.#requireSession(stringField(run, 'session_id'))
+          return entity(
+            'run', stringField(run, 'run_id'), stringField(run, 'session_id'),
+            `/api/v1/agents/${stringField(session, 'agent_id')}/runs`, 0, 'created'
           )
         })
       ]
@@ -7375,14 +8207,33 @@ export class LensStore {
           cancelledCalls: cancelledCalls.length,
           cancelledSteps: cancelledSteps.length,
           cancelledRuns: cancelledRuns.length,
-          failedCompactionRuns: failedCompactionRunRows.length,
+          failedCompactionRuns: failedCompactionRuns.length,
           preservedAttempts: preservedAttempts.length,
           preservedCalls: preservedCalls.length,
           preservedSteps: preservedSteps.length,
           preservedRuns: preservedRuns.length
         },
         changes,
-        collectionKeys: ['calls']
+        collectionKeys: [
+          'calls',
+          ...cancelledSteps.flatMap((step) => [
+            `run:${stringField(step, 'run_id')}:steps`,
+            `run:${stringField(step, 'run_id')}:calls`,
+            `step:${stringField(step, 'step_id')}:partitions`,
+            `step:${stringField(step, 'step_id')}:calls`
+          ]),
+          ...changedPartitions.flatMap((partition) => {
+            const step = this.#requireStep(stringField(partition, 'step_id'))
+            const runId = stringField(step, 'run_id')
+            const stepId = stringField(partition, 'step_id')
+            return [
+              `run:${runId}:steps`,
+              `run:${runId}:calls`,
+              `step:${stepId}:partitions`,
+              `step:${stepId}:calls`
+            ]
+          })
+        ]
       }
     }, true)
   }
@@ -7956,15 +8807,24 @@ export class LensStore {
     timestamp: string,
     terminationKind: 'failed' | 'cancelled' | 'interrupted',
     partialMessageId: string | null
-  ): void {
+  ): AttemptLedgerRefs | null {
     const attemptId = stringField(attempt, 'attempt_id')
-    if (this.database.prepare(
-      'SELECT 1 FROM attempt_side_effect_ledgers WHERE attempt_id = ?'
-    ).get(attemptId) !== undefined) return
+    const existing = this.database.prepare(`
+      SELECT message_id, turn_group_id, context_item_id
+      FROM attempt_side_effect_ledgers WHERE attempt_id = ?
+    `).get(attemptId) as Row | undefined
+    if (existing !== undefined) {
+      return {
+        messageId: stringField(existing, 'message_id'),
+        turnGroupId: stringField(existing, 'turn_group_id'),
+        contextItemId: stringField(existing, 'context_item_id'),
+        created: false
+      }
+    }
     const calls = this.database.prepare(`
       SELECT * FROM calls WHERE attempt_id = ? ORDER BY call_ordinal, call_id
     `).all(attemptId) as Row[]
-    if (calls.length === 0) return
+    if (calls.length === 0) return null
     const entries = calls.map((call) => {
       const callId = stringField(call, 'call_id')
       const resultId = this.database.prepare(
@@ -8034,17 +8894,23 @@ export class LensStore {
         attempt_id, step_id, message_id, turn_group_id, context_item_id, termination_kind, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(attemptId, stringField(step, 'step_id'), messageId, groupId, contextItemId, terminationKind, timestamp)
+    return { messageId, turnGroupId: groupId, contextItemId, created: true }
   }
 
   #appendCancelledAttemptPartialMessage(
     attempt: Row,
     step: Row,
     session: Row,
-    timestamp: string
-  ): string | null {
+    timestamp: string,
+    includeContext: boolean
+  ): PartialAttemptMessageRefs | null {
     if (stringField(attempt, 'attempt_kind') !== 'agent') return null
     if (nullableField(step, 'assistant_message_id') !== null) {
-      return nullableField(step, 'assistant_message_id')
+      return {
+        messageId: nullableField(step, 'assistant_message_id') as string,
+        contextItemId: null,
+        created: false
+      }
     }
     const output = parseOptionalJsonRecord(nullableField(attempt, 'output_json'))
     const text = typeof output?.text === 'string' ? output.text : ''
@@ -8064,25 +8930,32 @@ export class LensStore {
       timestamp,
       timestamp
     )
-    this.#appendExistingMessageContext(stringField(session, 'session_id'), messageId, timestamp)
-    return messageId
+    let contextItemId: string | null = null
+    if (includeContext) {
+      this.#appendExistingMessageContext(stringField(session, 'session_id'), messageId, timestamp)
+      contextItemId = this.database.prepare(`
+        SELECT context_item_id FROM context_items WHERE message_id = ?
+      `).pluck().get(messageId) as string
+    }
+    return { messageId, contextItemId, created: true }
   }
 
-  #cancelCallsForRun(runId: string, timestamp: string, outcome: 'cancelled' | 'interrupted'): void {
-    const rows = this.database.prepare(`
-      SELECT c.* FROM calls c JOIN steps s ON s.step_id = c.step_id
-      WHERE s.run_id = ? AND c.lifecycle_state IN ('WAITING','QUEUED','RUNNING')
-    `).all(runId) as Row[]
-    for (const call of rows) {
-      const executing = stringField(call, 'lifecycle_state') === 'RUNNING'
-      this.#completeCancelledCall(
-        call,
-        timestamp,
-        outcome,
-        executing ? 'OUTCOME_UNKNOWN' : 'WORKER_CANCELLED',
-        executing || outcome === 'interrupted'
-      )
-    }
+  #abortOpenTurnGroups(sessionId: string, timestamp: string): readonly Row[] {
+    const groups = this.database.prepare(`
+      SELECT * FROM context_turn_groups
+      WHERE session_id = ? AND state = 'OPEN'
+      ORDER BY created_at, turn_group_id
+    `).all(sessionId) as Row[]
+    if (groups.length === 0) return groups
+    this.database.prepare(`
+      UPDATE context_turn_groups SET state = 'ABORTED', completed_at = ?, revision = revision + 1
+      WHERE session_id = ? AND state = 'OPEN'
+    `).run(timestamp, sessionId)
+    this.database.prepare(`
+      UPDATE agent_sessions SET context_revision = context_revision + 1, updated_at = ?
+      WHERE session_id = ?
+    `).run(timestamp, sessionId)
+    return groups
   }
 
   #completeCancelledCall(
@@ -8115,13 +8988,15 @@ export class LensStore {
     return resultId
   }
 
-  #ensurePendingRun(sessionId: string, timestamp: string): void {
-    if (this.#liveRun(sessionId) !== undefined) return
+  #ensurePendingRun(sessionId: string, timestamp: string): Row | null {
+    if (this.#liveRun(sessionId) !== undefined) return null
     const pending = this.database.prepare('SELECT 1 FROM pending_messages WHERE session_id = ? LIMIT 1').get(sessionId)
-    if (pending === undefined) return
+    if (pending === undefined) return null
+    const runId = createId('run')
     this.database.prepare(`
       INSERT INTO runs(run_id, session_id, status, state, created_at) VALUES (?, ?, 'READY', 'READY', ?)
-    `).run(createId('run'), sessionId, timestamp)
+    `).run(runId, sessionId, timestamp)
+    return this.#requireRun(runId)
   }
 
   #capabilityState(agentId: string): Row {
@@ -8361,9 +9236,14 @@ export class LensStore {
 
   #artifactMetadataRow(artifactId: string): Row {
     const row = this.database.prepare(`
-      SELECT artifact.*, t.project_id, a.task_id, a.session_id, a.agent_id
+      SELECT artifact.*,
+        COALESCE(direct_session.project_id, t.project_id) AS project_id,
+        COALESCE(direct_session.task_id, a.task_id) AS task_id,
+        COALESCE(direct_session.session_id, a.session_id) AS session_id,
+        a.agent_id
       FROM artifacts AS artifact
       LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
+      LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
       LEFT JOIN steps AS st ON st.step_id = c.step_id
       LEFT JOIN runs AS r ON r.run_id = st.run_id
       LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
@@ -8638,13 +9518,17 @@ export class LensStore {
         })()
         const mutations = takeCapturedMutations(this.database)
         if (committed.revision !== null) {
-          this.events.updateCommittedRevision(committed.revision)
+          const projectIds = new Set(committed.result.changes.flatMap((change) =>
+            change.project_id === undefined ? [] : [change.project_id]
+          ))
+          const projectId = projectIds.size === 1 ? [...projectIds][0] : undefined
+          this.events.updateCommittedRevision(committed.revision, projectId)
           this.events.publish({
             kind: 'entity.changed',
             state_revision: String(committed.revision),
             changes: committed.result.changes,
             occurred_at: now()
-          })
+          }, projectId)
           tryWriteLog(this.#logs, {
             level: 'info',
             class: 'operation',
@@ -8949,6 +9833,16 @@ export class LensStore {
           `).get(change.entity_id) as Row | undefined
         }
         break
+      case 'turn_group':
+        row = this.database.prepare(`
+          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
+          FROM context_turn_groups AS group_row
+          JOIN agent_sessions AS runtime ON runtime.session_id = group_row.session_id
+          JOIN agents AS a ON a.agent_id = runtime.agent_id
+          JOIN tasks AS t ON t.task_id = a.task_id
+          WHERE group_row.turn_group_id = ?
+        `).get(change.entity_id) as Row | undefined
+        break
       case 'pending_message':
         row = this.database.prepare(`
           SELECT t.project_id, a.task_id, a.session_id, a.agent_id
@@ -9004,8 +9898,12 @@ export class LensStore {
         break
       case 'call':
         row = this.database.prepare(`
-          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
+          SELECT COALESCE(direct_session.project_id, t.project_id) AS project_id,
+            COALESCE(direct_session.task_id, a.task_id) AS task_id,
+            COALESCE(direct_session.session_id, a.session_id) AS session_id,
+            a.agent_id
           FROM calls AS c
+          LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
           LEFT JOIN steps AS st ON st.step_id = c.step_id
           LEFT JOIN runs AS r ON r.run_id = st.run_id
           LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
@@ -9053,22 +9951,30 @@ export class LensStore {
         break
       case 'result':
         row = this.database.prepare(`
-          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
+          SELECT COALESCE(direct_session.project_id, t.project_id) AS project_id,
+            COALESCE(direct_session.task_id, a.task_id) AS task_id,
+            COALESCE(direct_session.session_id, a.session_id) AS session_id,
+            a.agent_id
           FROM results AS result
           JOIN calls AS c ON c.call_id = result.call_id
-          JOIN steps AS st ON st.step_id = c.step_id
-          JOIN runs AS r ON r.run_id = st.run_id
-          JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
-          JOIN agents AS a ON a.agent_id = runtime.agent_id
-          JOIN tasks AS t ON t.task_id = a.task_id
+          LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
+          LEFT JOIN steps AS st ON st.step_id = c.step_id
+          LEFT JOIN runs AS r ON r.run_id = st.run_id
+          LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
+          LEFT JOIN agents AS a ON a.agent_id = runtime.agent_id
+          LEFT JOIN tasks AS t ON t.task_id = a.task_id
           WHERE result.result_id = ?
         `).get(change.entity_id) as Row | undefined
         break
       case 'artifact':
         row = this.database.prepare(`
-          SELECT t.project_id, a.task_id, a.session_id, a.agent_id
+          SELECT COALESCE(direct_session.project_id, t.project_id) AS project_id,
+            COALESCE(direct_session.task_id, a.task_id) AS task_id,
+            COALESCE(direct_session.session_id, a.session_id) AS session_id,
+            a.agent_id
           FROM artifacts AS artifact
           LEFT JOIN calls AS c ON c.call_id = artifact.producer_call_id
+          LEFT JOIN sessions AS direct_session ON direct_session.session_id = c.session_id
           LEFT JOIN steps AS st ON st.step_id = c.step_id
           LEFT JOIN runs AS r ON r.run_id = st.run_id
           LEFT JOIN agent_sessions AS runtime ON runtime.session_id = r.session_id
@@ -9098,6 +10004,184 @@ export class LensStore {
       ...(row.agent_id === undefined || row.agent_id === null ? {} : { agent_id: stringField(row, 'agent_id') })
     }
   }
+}
+
+export function createProjectScopedStore(store: LensStore, projectId: string): LensStore {
+  const check = (entityType: Parameters<LensStore['assertProjectAccess']>[0], entityId: unknown): void => {
+    if (typeof entityId === 'string') store.assertProjectAccess(entityType, entityId, projectId)
+  }
+  const entityChecks: Readonly<Record<string, (args: readonly unknown[]) => void>> = {
+    projectDetail: (args) => check('project', args[0]),
+    projectTasksPage: (args) => check('project', args[0]),
+    workspacePage: (args) => check('project', args[0]),
+    workspaceDetail: (args) => { check('project', args[0]); check('workspace', args[1]) },
+    updateProject: (args) => check('project', args[0]),
+    archiveProject: (args) => check('project', args[0]),
+    restoreProject: (args) => check('project', args[0]),
+    createTask: (args) => {
+      const inputProjectId = typeof args[1] === 'string' ? args[1] : projectId
+      check('project', inputProjectId)
+    },
+    taskDetail: (args) => check('task', args[0]),
+    updateTask: (args) => check('task', args[0]),
+    archiveTask: (args) => check('task', args[0]),
+    restoreTask: (args) => check('task', args[0]),
+    purgeTask: (args) => check('task', args[0]),
+    taskAgents: (args) => check('task', args[0]),
+    createSession: (args) => check('task', objectString(args[0], 'taskId')),
+    updateSession: (args) => check('session', args[0]),
+    sessionDetail: (args) => check('session', args[0]),
+    archiveSession: (args) => check('session', args[0]),
+    restoreSession: (args) => check('session', args[0]),
+    sessionSnapshot: (args) => check('session', args[0]),
+    sessionAgents: (args) => check('session', args[0]),
+    sessionTimelinePage: (args) => check('session', args[0]),
+    createAgent: (args) => {
+      check('task', objectString(args[0], 'taskId'))
+      check('agent', objectNullableString(args[0], 'parentAgentId'))
+    },
+    updateAgent: (args) => check('agent', objectString(args[0], 'agentId')),
+    agentDetail: (args) => check('agent', args[0]),
+    agentCapabilities: (args) => check('agent', args[0]),
+    runsPage: (args) => check('agent', args[0]),
+    modelAttemptsForAgent: (args) => check('agent', args[0]),
+    pendingMessagesPage: (args) => check('agent', args[0]),
+    contextPage: (args) => check('agent', args[0]),
+    contextOverrides: (args) => check('agent', args[0]),
+    projectionDecisionsForAgent: (args) => check('agent', args[0]),
+    projectionDecisionsPage: (args) => check('agent', args[0]),
+    agentCapabilitiesPage: (args) => check('agent', args[0]),
+    cancelRun: (args) => { check('agent', args[0]); check('run', args[1]) },
+    retryRun: (args) => { check('agent', args[0]); check('run', args[1]) },
+    enqueueMessage: (args) => check('agent', objectString(args[0], 'agentId')),
+    sendSubagentMessage: (args) => check('agent', args[0]),
+    broadcastSubagentMessage: (args) => check('agent', args[0]),
+    waitForSubagent: (args) => check('agent', args[0]),
+    messageDocument: (args) => check('message', args[0]),
+    messagesBatch: (args) => batchCheck(check, 'message', args[0]),
+    pendingMessage: (args) => check('pending_message', args[0]),
+    updatePendingMessage: (args) => check('pending_message', args[0]),
+    cancelPendingMessage: (args) => check('pending_message', args[0]),
+    reorderPendingMessages: (args) => check('agent', args[0]),
+    runDetail: (args) => check('run', args[0]),
+    stepsPage: (args) => check('run', args[0]),
+    stepDetail: (args) => check('step', args[0]),
+    stepOutput: (args) => check('step', args[0]),
+    stepAttempts: (args) => check('step', args[0]),
+    stepPartitions: (args) => check('step', args[0]),
+    stepCalls: (args) => check('step', args[0]),
+    modelAttemptDetail: (args) => check('model_attempt', args[0]),
+    contextItemDetail: (args) => check('context_item', args[0]),
+    contextItemsBatch: (args) => batchCheck(check, 'context_item', args[0]),
+    resultDocument: (args) => check('result', args[0]),
+    resultsBatch: (args) => batchCheck(check, 'result', args[0]),
+    artifactDocument: (args) => check('artifact', args[0]),
+    artifactMetadata: (args) => check('artifact', args[0]),
+    artifactFile: (args) => check('artifact', args[0]),
+    callDetail: (args) => check('call', args[0]),
+    callExecutionDetail: (args) => check('call', args[0]),
+    callsBatch: (args) => batchCheck(check, 'call', args[0]),
+    startCall: (args) => check('call', args[0]),
+    decideCall: (args) => check('call', args[0]),
+    answerCall: (args) => check('call', args[0]),
+    completeCall: (args) => check('call', objectString(args[0], 'callId')),
+    pauseCallForUser: (args) => check('call', objectString(args[0], 'callId')),
+    includeResult: (args) => { check('result', args[0]); check('agent', args[1]) },
+    contextOverride: (args) => check('context_override', args[0]),
+    updateContextOverride: (args) => check('context_override', args[0]),
+    deleteContextOverride: (args) => check('context_override', args[0]),
+    setContextVisibility: (args) => check('agent', args[0]),
+    reorderContext: (args) => check('agent', args[0]),
+    resetProjection: (args) => check('agent', args[0]),
+    forkContext: (args) => check('agent', objectString(args[0], 'agentId')),
+    createStreamCall: (args) => check('model_attempt', objectString(args[0], 'attemptId')),
+    prepareAgentAttempt: (args) => check('step', objectString(args[0], 'stepId')),
+    failAgentAttemptForRetry: (args) => check('model_attempt', args[0]),
+    startModelAttempt: (args) => check('model_attempt', args[0]),
+    markAttemptContentStarted: (args) => check('model_attempt', args[0]),
+    closeModelStream: (args) => check('model_attempt', objectString(args[0], 'attemptId')),
+    failModelStream: (args) => check('model_attempt', args[0]),
+    yieldStepIfReady: (args) => check('step', args[0]),
+    persistPartialModelOutput: (args) => check('model_attempt', args[0]),
+    cacheProjectionDecisions: (args) => check('agent', args[0]),
+    loadCapabilitiesFromSearch: (args) => check('agent', args[0]),
+    refreshCapabilities: (args) => check('agent', args[0]),
+    setLoadedCapabilities: (args) => check('agent', args[0]),
+    agentCapabilityDetail: (args) => check('agent', args[0]),
+    agentCapabilityState: (args) => check('agent', args[0]),
+    assignedCapabilityCatalog: (args) => check('agent', args[0]),
+    loadedCapabilityDefinitions: (args) => check('agent', args[0]),
+    currentGoalView: (args) => check('step', args[0])
+  }
+  return new Proxy(store, {
+    get(target, property) {
+      const method = String(property)
+      if (method === 'taskPage') {
+        return (archive?: 'active' | 'archived' | 'all', window?: StorePageWindow) =>
+          target.taskPage(archive, window, projectId)
+      }
+      if (method === 'callsPage') {
+        return (filter: CallPageFilter = {}, window?: StorePageWindow) =>
+          target.callsPage({ ...filter, projectId }, window)
+      }
+      if (method === 'artifactsPage') {
+        return (filter: ArtifactPageFilter = {}, window?: StorePageWindow) =>
+          target.artifactsPage({ ...filter, projectId }, window)
+      }
+      if (method === 'runtimeOperationSummary') {
+        return () => target.runtimeOperationSummary(projectId)
+      }
+      if (method === 'readyAgentIds') {
+        return () => target.readyAgentIds(projectId)
+      }
+      if (method === 'queuedDirectCallIds') {
+        return () => target.queuedDirectCallIds(projectId)
+      }
+      if (method === 'agentIdsForWorkspace') {
+        return (workspaceId: string) => {
+          const owner = target.database.prepare(
+            'SELECT project_id FROM workspaces WHERE workspace_id = ?'
+          ).pluck().get(workspaceId) as string | undefined
+          if (owner !== projectId) throw lensError('WORKSPACE_NOT_FOUND', 'Workspace not found in the Project.', 404)
+          return target.agentIdsForWorkspace(workspaceId)
+        }
+      }
+      if (method === 'hasActiveRuntimeObjects') {
+        return () => target.hasActiveRuntimeObjects(projectId)
+      }
+      if (method === 'snapshot') {
+        return (maxEntities: number) => target.snapshot(maxEntities, projectId)
+      }
+      const value: unknown = Reflect.get(target, property, target)
+      if (typeof value !== 'function') return value
+      const callable = value as (...args: readonly unknown[]) => unknown
+      return (...args: readonly unknown[]): unknown => {
+        entityChecks[method]?.(args)
+        return Reflect.apply(callable, target, args)
+      }
+    }
+  })
+}
+
+function objectString(value: unknown, key: string): string | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const result = (value as Readonly<Record<string, unknown>>)[key]
+  return typeof result === 'string' ? result : undefined
+}
+
+function objectNullableString(value: unknown, key: string): string | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const result = (value as Readonly<Record<string, unknown>>)[key]
+  return result === null ? undefined : typeof result === 'string' ? result : undefined
+}
+
+function batchCheck(
+  check: (entityType: Parameters<LensStore['assertProjectAccess']>[0], entityId: unknown) => void,
+  entityType: Parameters<LensStore['assertProjectAccess']>[0],
+  ids: unknown
+): void {
+  if (!Array.isArray(ids)) return
+  for (const id of ids) check(entityType, id)
 }
 
 function taskSummary(row: Row): Row {
@@ -9157,7 +10241,188 @@ function projectSummary(row: Row): Row {
     updated_at: stringField(row, 'updated_at'),
     revision: numberField(row, 'revision')
   }
+
 }
+
+function projectIdForEntity(this: LensStore,
+    entityType:
+      | 'project' | 'workspace' | 'task' | 'session' | 'agent' | 'message'
+      | 'turn_group'
+      | 'pending_message' | 'run' | 'step' | 'model_attempt' | 'partition'
+      | 'call' | 'context_item' | 'context_override' | 'result' | 'artifact'
+      | 'capability_assignment' | 'loaded_capability',
+    entityId: string
+  ): string | null {
+    let row: Row | undefined
+    switch (entityType) {
+      case 'project':
+        row = this.database.prepare('SELECT project_id FROM projects WHERE project_id = ?').get(entityId) as Row | undefined
+        break
+      case 'workspace':
+        row = this.database.prepare('SELECT project_id FROM workspaces WHERE workspace_id = ?').get(entityId) as Row | undefined
+        break
+      case 'task':
+        row = this.database.prepare('SELECT project_id FROM tasks WHERE task_id = ?').get(entityId) as Row | undefined
+        break
+      case 'session':
+        row = this.database.prepare('SELECT project_id FROM sessions WHERE session_id = ?').get(entityId) as Row | undefined
+        if (row === undefined) {
+          row = this.database.prepare(`
+            SELECT tasks.project_id
+            FROM agent_sessions AS runtime
+            JOIN agents ON agents.agent_id = runtime.agent_id
+            JOIN tasks ON tasks.task_id = agents.task_id
+            WHERE runtime.session_id = ?
+          `).get(entityId) as Row | undefined
+        }
+        break
+      case 'agent':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM agents JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE agents.agent_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'message':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM messages
+          JOIN agents ON agents.agent_id = messages.agent_id
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE messages.message_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'turn_group':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM context_turn_groups
+          JOIN agent_sessions ON agent_sessions.session_id = context_turn_groups.session_id
+          JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE context_turn_groups.turn_group_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'pending_message':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM pending_messages
+          JOIN agent_sessions ON agent_sessions.session_id = pending_messages.session_id
+          JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE pending_messages.pending_message_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'run':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM runs
+          JOIN agent_sessions ON agent_sessions.session_id = runs.session_id
+          JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE runs.run_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'step':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM steps
+          JOIN runs ON runs.run_id = steps.run_id
+          JOIN agent_sessions ON agent_sessions.session_id = runs.session_id
+          JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE steps.step_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'model_attempt':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM model_attempts
+          JOIN agent_sessions ON agent_sessions.session_id = model_attempts.session_id
+          JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE model_attempts.attempt_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'partition':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM call_partitions
+          JOIN steps ON steps.step_id = call_partitions.step_id
+          JOIN runs ON runs.run_id = steps.run_id
+          JOIN agent_sessions ON agent_sessions.session_id = runs.session_id
+          JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE call_partitions.partition_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'call':
+        row = this.database.prepare(`
+          SELECT COALESCE(
+            direct_session.project_id,
+            tasks.project_id
+          ) AS project_id
+          FROM calls
+          LEFT JOIN sessions AS direct_session ON direct_session.session_id = calls.session_id
+          LEFT JOIN steps ON steps.step_id = calls.step_id
+          LEFT JOIN runs ON runs.run_id = steps.run_id
+          LEFT JOIN agent_sessions ON agent_sessions.session_id = runs.session_id
+          LEFT JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          LEFT JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE calls.call_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'context_item':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM context_items
+          JOIN agent_sessions ON agent_sessions.session_id = context_items.session_id
+          JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE context_items.context_item_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'context_override':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM context_overrides
+          JOIN context_turn_groups ON context_turn_groups.turn_group_id = context_overrides.turn_group_id
+          JOIN agent_sessions ON agent_sessions.session_id = context_turn_groups.session_id
+          JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE context_overrides.context_override_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'result':
+        row = this.database.prepare(`
+          SELECT COALESCE(direct_session.project_id, tasks.project_id) AS project_id
+          FROM results
+          JOIN calls ON calls.call_id = results.call_id
+          LEFT JOIN sessions AS direct_session ON direct_session.session_id = calls.session_id
+          LEFT JOIN steps ON steps.step_id = calls.step_id
+          LEFT JOIN runs ON runs.run_id = steps.run_id
+          LEFT JOIN agent_sessions ON agent_sessions.session_id = runs.session_id
+          LEFT JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          LEFT JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE results.result_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'artifact':
+        row = this.database.prepare(`
+          SELECT COALESCE(direct_session.project_id, tasks.project_id) AS project_id
+          FROM artifacts
+          LEFT JOIN calls ON calls.call_id = artifacts.producer_call_id
+          LEFT JOIN sessions AS direct_session ON direct_session.session_id = calls.session_id
+          LEFT JOIN steps ON steps.step_id = calls.step_id
+          LEFT JOIN runs ON runs.run_id = steps.run_id
+          LEFT JOIN agent_sessions ON agent_sessions.session_id = runs.session_id
+          LEFT JOIN agents ON agents.agent_id = agent_sessions.agent_id
+          LEFT JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE artifacts.artifact_id = ?
+        `).get(entityId) as Row | undefined
+        break
+      case 'capability_assignment':
+      case 'loaded_capability':
+        row = this.database.prepare(`
+          SELECT tasks.project_id FROM agents
+          JOIN tasks ON tasks.task_id = agents.task_id
+          WHERE agents.agent_id = ?
+        `).get(entityId) as Row | undefined
+        break
+    }
+    return row === undefined || row.project_id === null || row.project_id === undefined
+      ? null
+      : stringField(row, 'project_id')
+  }
 
 function workspaceSummary(row: Row, paths: readonly string[]): Row {
   return {
@@ -9326,6 +10591,7 @@ export function callSummary(row: Row): Row {
   return {
     call_id: stringField(row, 'call_id'),
     source: stringField(row, 'source'),
+    session_id: nullableField(row, 'session_id'),
     workspace_id: nullableField(row, 'workspace_id'),
     step_id: nullableField(row, 'step_id'),
     ...(row.step_ordinal === undefined ? {} : { step_ordinal: numberField(row, 'step_ordinal') }),

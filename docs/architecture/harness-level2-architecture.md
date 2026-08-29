@@ -304,7 +304,7 @@ Root Agent 必须取得 Registry 中全部 `defaultAssignment=all_new_agents` De
 
 Project Skill discovery 按 Project 默认 Workspace 的路径顺序，在每个路径内按 `skills`、`.agents/skills`、`.codex/skills` 的固定优先级扫描直接子目录，并以 `skill:<normalized-directory>` 形成全局 ID。冲突时第一来源胜出并记录诊断，不按注册顺序覆盖。Discovery 只读取有界 metadata 前缀；合法搜索 load 才读取完整 `SKILL.md`、计算正文 digest，并在一个 Store 事务中刷新该 Agent 的 Assigned/Loaded Definition。搜索排序必须使用该 Agent 已提交的 Assigned Catalog，不能因另一 Agent 刷新全局 Registry 而提前看见新 Definition。相同 ID 未出现在本次有界搜索结果时必须在任何刷新前拒绝。正文变化只影响下一 eligible ModelAttempt；Skill 文件、目录和重新解析的真实路径不得通过 symlink/junction 越出 Workspace 路径。
 
-`lsp_request` 只能选择 restart-only `lspServers.<server_id>`。command、args、project 和 initialization options 由用户配置，不能来自模型参数。LSP 子进程只继承固定启动环境 allowlist，不得取得完整 Server `process.env`。Adapter 自主管理 initialize、shutdown、cancel 和 crash replacement；模型只允许 document sync、diagnostics、hover、definition、references、rename、code action、completion、project diagnostics 和 symbol 方法。每次 Agent LSP 调用使用该 Agent Workspace 的路径解析 `project`；Direct Call 使用 Project 默认 Workspace。Pool 关闭已初始化 session 时必须先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。所有 file URI 必须在本次调用的 Workspace/project 内，并检查已存在祖先的真实路径；frame/header/buffer 以及待返回 notification 的累计字节数都有界。server-to-client request 不得被误认成 Lens request 的 response，且 v1 不接受 server 发起的 project edit。rename/code action 使用 `project_write` Effect，其余允许方法使用 `read_only`；这仍不是 OS Sandbox。
+`lsp_request` 只能选择 restart-only `lspServers.<server_id>`。command、args、project 和 initialization options 由用户配置，不能来自模型参数。LSP 子进程只继承固定启动环境 allowlist，不得取得完整 Server `process.env`。Adapter 自主管理 initialize、shutdown、cancel 和 crash replacement；模型只允许 document sync、diagnostics、hover、definition、references、rename、code action、completion、project diagnostics 和 symbol 方法。每次 Agent LSP 调用使用该 Agent Workspace 的路径解析 `project`；Direct Call 使用 Project 默认 Workspace。Pool 关闭已初始化 session 时必须先发送有界 `shutdown` 请求，再发送 `exit` 通知；超时或协议失败后才终止普通 OS 子进程。所有 file URI 必须在本次调用的 Workspace/project 内，并检查已存在祖先的真实路径；frame/header/buffer 以及待返回 notification 的累计字节数都有界。server-to-client request 不得被误认成 Lens request 的 response，且 v1 不接受 server 发起的 project edit。rename/code action 使用 `workspace_write` Effect，其余允许方法使用 `read_only`；这仍不是 OS Sandbox。
 
 `capability_search` 是核心 eager Capability，始终进入 Attempt Schema Manifest。它只能搜索当前 Agent 的 Catalog。搜索或加载不得发现、注入或调用 Assignment 之外的 Definition。Deferred Capability 被选中并成功加载后，只能从下一次 eligible `initial|reactive_compaction` ModelAttempt 开始进入 Manifest；`provider_retry|fallback` 必须继续使用原 Attempt 的固定 Manifest。系统不得在正在流式执行的 Attempt 中改变输入。
 
@@ -339,8 +339,8 @@ Policy 预设是 `Capability ID -> policy` 的映射。预设名称只是名称�
 | policy | 行为 |
 |---|---|
 | `read_only` | `read_only` 调用自动通过，其他范围进入 `state=WAITING`、`wait_reason=user_input` |
-| `project_write` | `read_only` 和 `project_write` 自动通过，更高范围等待用户 |
-| `external` | `read_only`、`project_write` 和 `external` 自动通过，`full` 等待用户 |
+| `workspace_write` | `read_only` 和 `workspace_write` 自动通过，更高范围等待用户 |
+| `external` | `read_only`、`workspace_write` 和 `external` 自动通过，`full` 等待用户 |
 | `ask` | 每个 Call 都等待用户 |
 | `auto_approve` | 创建 `state=WAITING`、`wait_reason=policy_review` 的 Call，并由 Policy Runtime 复核；只有明确批准才自动进入 `QUEUED` |
 
@@ -349,7 +349,7 @@ Policy 预设是 `Capability ID -> policy` 的映射。预设名称只是名称�
 内部范围顺序为：
 
 ```text
-read_only < project_write < external < full
+read_only < workspace_write < external < full
 ```
 
 Capability Definition 或 Adapter 可以根据完整参数返回实际范围。无法可靠判断范围时必须使用 `full`。Policy 的选择权和执行风险由用户承担。
