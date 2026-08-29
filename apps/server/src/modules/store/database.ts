@@ -161,6 +161,31 @@ function migrate(database: SqliteDatabase, migrationPath: string): void {
     12,
     readFileSync(resolve(dirname(migrationPath), '012-project-workspace-integrity.sql'), 'utf8')
   )
+  applyCallsMigration(database, dirname(migrationPath))
+}
+
+function applyCallsMigration(database: SqliteDatabase, migrationDirectory: string): void {
+  const applied = database.prepare(
+    'SELECT 1 AS present FROM schema_migrations WHERE owner_id = ? AND version = ?'
+  ).get('core', 13) as { readonly present: number } | undefined
+  if (applied !== undefined) return
+  database.pragma('foreign_keys = OFF')
+  database.pragma('legacy_alter_table = ON')
+  try {
+    applySqlMigrationAtomically(
+      database,
+      'core',
+      13,
+      readFileSync(resolve(migrationDirectory, '013-sessionless-direct-calls.sql'), 'utf8')
+    )
+  } finally {
+    database.pragma('legacy_alter_table = OFF')
+    database.pragma('foreign_keys = ON')
+  }
+  const violations = database.pragma('foreign_key_check') as readonly unknown[]
+  if (violations.length > 0) {
+    throw new Error('Migration 013 left invalid Call foreign keys.')
+  }
 }
 
 function upgradeLegacyWorkspaceSchema(database: SqliteDatabase, migrationDirectory: string): void {

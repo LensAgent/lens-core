@@ -226,7 +226,7 @@ interface RuntimeRecordWindow<T> {
 
 ## 7. Runtime Snapshot
 
-`GET /api/v1/snapshot` 必须在一个 SQLite 只读事务中读取 `state_revision` 和运行状态。它还在 metadata lock 内读取进程级 `metadata_revision`。Snapshot 只包含未归档 Task、Agent 摘要、Session revision 和高水位、PendingMessage、非终态 Run、当前 Step、关联 ModelAttempt、Partition、Call、attention 和 Capability 摘要。
+`GET /api/v1/snapshot` 必须在一个 SQLite 只读事务中读取 `state_revision` 和运行状态。它还在 metadata lock 内读取进程级 `metadata_revision`。`GET /health/ready` 在 full 模式下必须使用请求 Header 选择的 ProjectRuntime，缺失 Header 时使用默认 Project；它与该 Project 的 `subscription.ready`、heartbeat 和 Snapshot 使用同一摘要范围。Snapshot 只包含未归档 Task、Agent 摘要、Session revision 和高水位、PendingMessage、非终态 Run、当前 Step、关联 ModelAttempt、Partition、Call、attention 和 Capability 摘要。
 
 Access Server 必须先按 Config 和 pair 的固定顺序取得只读 metadata lock，再开始 SQLite 只读事务。Snapshot 在这些锁内读取三个 digest、Access 合同和非 SQLite attention。SQLite 事务结束后，Server 释放 metadata lock。Config 和 pair 热加载必须等待该短读取，因此一个 Snapshot 内的 runtime metadata 与摘要一致。
 

@@ -670,7 +670,7 @@ CREATE TABLE attempt_tool_ordinals (
 
 `concurrency_json` 保存分析结果、规范化资源键、读集合、写集合和降级原因。它不保存业务正文。
 
-Store 必须验证 LLM-owned Call、Partition、`kind=agent` ModelAttempt 和 Step 属于同一链。`call_ordinal` 等于 Provider Adapter 提供的 Tool ordinal。`call_ordinal`、`partition_ordinal` 和 `provider_call_id` 都在 Attempt 内唯一。Direct Call 的 `attempt_id`、`step_id` 和 `partition_id` 都为空，并保存非空 `workspace_id`；LLM-owned Call 的 `workspace_id` 为空，通过 owner Agent 解析 Workspace。Migration 012 trigger 强制这两个分支。
+Store 必须验证 LLM-owned Call、Partition、`kind=agent` ModelAttempt 和 Step 属于同一链。`call_ordinal` 等于 Provider Adapter 提供的 Tool ordinal。`call_ordinal`、`partition_ordinal` 和 `provider_call_id` 都在 Attempt 内唯一。Direct Call 的 `attempt_id`、`step_id` 和 `partition_id` 都为空，并保存非空 `workspace_id`；其 Project 通过 Workspace 推导，`session_id` 可以为空。兼容 `session_id` 非空时必须与 Workspace 属于同一 Project。LLM-owned Call 的 `workspace_id` 为空，通过 owner Agent 解析 Workspace。Migration 013 重建 `calls` 表并强制这两个分支，同时保留 version 12 的 Call、Result、Artifact 和复合外键。
 
 Store 在插入 LLM-owned Call 和 Tool ordinal 账本前必须重新验证 `provider_call_id`：非空、UTF-8 不超过 4096 byte，且不含 ASCII control。该检查是 Provider Adapter 边界验证后的防御性合同。失败时整个 Store Command 拒绝，不得部分写入；Runtime 按 `MODEL_TOOL_BLOCK_INVALID` 终结当前流。无效 ID 不写 `disposition=incomplete`。
 
@@ -680,7 +680,7 @@ Store 在插入 LLM-owned Call 和 Tool ordinal 账本前必须重新验证 `pro
 
 `user_prompt_json` 保存用户可见的 `user-question-v1` 或 `mcp-input-required-v1` 请求。MCP 等待用户的 Call 使用 canonical `state=WAITING`、`wait_reason=user_input`；兼容列仍保存旧 `state=WAITING_USER`，并另外把 `adapter_state_json` 保存为版本化 continuation：只包含 MCP Client 下一次 `tools/call` 所需的 opaque `requestState` 和已接受的 `inputResponses`。用户通过 `AnswerCall` 提交时，Store 使用 Call revision CAS 合并当前请求的 response，清除 `user_prompt_json` 并把 Call 重新置为 `QUEUED`；MCP Adapter 读取 continuation 后发出新的 JSON-RPC request。Call 完成、取消、Recovery 或 shutdown 时两个字段都必须清除。`adapter_state_json` 不得被当作执行事实，也不得在 Store 事务中解析外部 MCP 内容。
 
-Direct Call 的 `client_request_digest` 使用版本化 wire 规范化规则覆盖 Capability selector、有效 `workspace_id` 和原始 JSON arguments。它不依赖当前 Registry、Definition 或参数 Schema。Runtime 先在当前 Project 内解析 Workspace，再使用该 digest 在解析 Capability 前判断同一请求键是否绑定相同内容。
+Direct Call 的 `client_request_digest` 使用版本化 wire 规范化规则覆盖 Capability selector、有效 `workspace_id` 和原始 JSON arguments。兼容 Session 请求使用 `wire-request-v1` 并覆盖 `session_id`；无 Session 请求使用 `wire-request-v2`。它不依赖当前 Registry、Definition 或参数 Schema。Runtime 先在当前 Project 内解析 Workspace，再使用该 digest 在解析 Capability 前判断同一请求键是否绑定相同内容。
 
 Partition 完成条件为：
 

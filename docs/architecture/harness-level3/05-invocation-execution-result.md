@@ -405,7 +405,7 @@ Direct Call 来自已验证客户端。它不属于 Step 或 Partition。
 处理顺序：
 
 1. 校验 `Idempotency-Key`。
-2. 对 Capability selector 和原始 JSON arguments 计算版本化 wire 请求摘要。
+2. 解析当前 Project 的有效 Workspace。兼容请求提供 `session_id` 时校验同 Project 归属；无 Session 请求以 `wire-request-v2` 计算摘要，兼容请求保留 `wire-request-v1`。
 3. 调用 `LookupDirectCallRequest`。摘要一致时立即返回原 Call，冲突时失败。
 4. 只有新请求才从当前 Registry 解析 Capability。
 5. 解析参数和目标。

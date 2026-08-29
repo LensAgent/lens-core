@@ -725,7 +725,7 @@ Speculative execution 只有在副作用、幂等性和 Recovery 合同稳定后
 
 发布前必须满足：
 
-- 空库按顺序原子应用 `001-core.sql` version 1 至 `012-project-workspace-integrity.sql` version 12。已有 version 10/11 数据库原子升级到 version 12，并保留原数据、Project、aggregate Session、默认 Workspace、Direct Call Workspace、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。记录旧名称 `workspace-session-hierarchy` 的真实 version 10 数据库还必须先原子应用 `009-workspace-to-project-compat.sql`，保留旧 Workspace-era Project/Task/Session/Agent 归属和历史调用，再继续 version 11/12。
+- 空库按顺序原子应用 `001-core.sql` version 1 至 `013-sessionless-direct-calls.sql` version 13。已有 version 10/11/12 数据库原子升级到 version 13，并保留原数据、Project、aggregate Session、默认 Workspace、Direct Call Workspace、Call/Result/Artifact 外键、`calls.user_prompt_json`、`calls.adapter_state_json` 和 `calls.parent_call_id`。记录旧名称 `workspace-session-hierarchy` 的真实 version 10 数据库还必须先原子应用 `009-workspace-to-project-compat.sql`，保留旧 Workspace-era Project/Task/Session/Agent 归属和历史调用，再继续 version 11/12/13。
 - Windows、Linux 和 macOS 上创建 Project 时，领域 ID 保持 `project:<uuid>`，SQLite/Artifact locator 的自动目录只使用 `<uuid>` 路径段；Windows 不得因 `:` 非法路径字符留下无法打开的 Registry 记录。
 - Access 白名单合同通过。
 - 完整 HTTP Route Schema、Runtime Snapshot、历史分页和 SSE 握手合同通过。

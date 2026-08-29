@@ -81,7 +81,7 @@ Command 同时修改多个对象时，按以下顺序读取：
 
 `CreateWorkspace`、`UpdateWorkspace` 和 `DeleteWorkspace` 都是 Project-scoped Store Command。创建/更新只接受 Executor 已解析的绝对目录；更新使用 Workspace revision CAS 并要求没有活动 Agent；删除还要求 Workspace 非默认、空闲且没有 Agent 绑定。创建新 Workspace 可以在同一事务中把 Project 默认 Workspace 切换为该 Workspace，但切换前旧默认 Workspace 必须没有活动 Agent 或 Direct Call；既有 Agent 不因默认值变化而自动改绑。
 
-`CreateSession` 接受已有 Task、标题、模型默认值、Policy 预设、可选 Workspace 和可选初始 Prompt。Store 在一个事务中创建 aggregate Session、Root Agent、该 Agent 的 AgentSession、Assignment、可选初始 Context 和 `READY` Run，并设置 `initial_step_pending=true`。未指定 Workspace 时 Root Agent 绑定 Project 默认 Workspace。响应同时返回 aggregate Session、Root Agent、Assignment、内部 AgentSession 和 Run。
+`CreateSession` 接受已有 Task、标题、模型默认值、Policy 预设、可选 Workspace、可选初始 system Prompt 和可选首条 user Message。Store 在一个事务中创建 aggregate Session、Root Agent、该 Agent 的 AgentSession、Assignment、可选初始 Context、首条 Message/PendingMessage 和 `READY` Run，并设置 `initial_step_pending=true`。`initial_prompt` 只进入 system Context；`initial_message` 只进入 PendingMessage，由首个 `BeginStep` 消费。未指定 Workspace 时 Root Agent 绑定 Project 默认 Workspace。响应同时返回 aggregate Session、Root Agent、Assignment、内部 AgentSession 和 Run。
 
 `CreateSessionAgent` 当前要求 `parent_agent_id`。Store 验证 Parent 属于目标 aggregate Session，再在一个事务中创建 Subagent、独立 AgentSession、Assignment、可选初始 Context 和 `READY` Run。它复用 Parent 的 aggregate Session。
 
