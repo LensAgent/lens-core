@@ -55,6 +55,40 @@ export interface NormalizedModelFailure {
   readonly kind: 'context_limit' | 'media_too_large' | 'other'
 }
 
+export type ModelCredentialStatus = 'available' | 'missing' | 'not_required'
+
+export function modelCredentialStatus(
+  config: ModelGatewayConfig,
+  reference: string
+): ModelCredentialStatus {
+  if (!isModelReference(reference)) return 'not_required'
+  const providerId = reference.slice(0, reference.indexOf('/'))
+  const credential = config.providers[providerId]?.options.apiKey
+  if (typeof credential === 'string') return credential.length > 0 ? 'available' : 'missing'
+  if (typeof credential !== 'object' || credential === null || Array.isArray(credential)) {
+    return 'not_required'
+  }
+  const env = (credential as Readonly<Record<string, unknown>>).env
+  if (typeof env !== 'string') return 'not_required'
+  const value = process.env[env]
+  if (typeof value === 'string' && value.length > 0) return 'available'
+  return (credential as Readonly<Record<string, unknown>>).optional === true ? 'not_required' : 'missing'
+}
+
+export function assertModelCredentialAvailable(
+  config: ModelGatewayConfig,
+  reference: string
+): void {
+  if (modelCredentialStatus(config, reference) !== 'missing') return
+  const providerId = isModelReference(reference) ? reference.slice(0, reference.indexOf('/')) : 'unknown'
+  throw lensError(
+    'PROVIDER_CREDENTIAL_MISSING',
+    'The selected model Provider credential is unavailable.',
+    503,
+    { details: { provider_id: providerId } }
+  )
+}
+
 export function createModelGateway(): ModelGatewayPort {
   return new AiSdkModelGateway()
 }
@@ -546,8 +580,8 @@ function resolveApiKey(reference: unknown): string | undefined {
   const optional = value.optional === true
   if (typeof env !== 'string') return undefined
   const apiKey = process.env[env]
-  if (apiKey === undefined && !optional) {
-    throw lensError('MODEL_STREAM_FAILED', 'A required Provider credential is unavailable.', 502)
+  if ((apiKey === undefined || apiKey.length === 0) && !optional) {
+    throw lensError('PROVIDER_CREDENTIAL_MISSING', 'A required Provider credential is unavailable.', 503)
   }
   return apiKey
 }

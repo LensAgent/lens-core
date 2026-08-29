@@ -53,6 +53,7 @@ import {
 } from '../model/cache-planner.js'
 import { createPromptFrame, type PromptFrame, type PromptSegment } from '../model/prompt-frame.js'
 import { estimatePromptFrameBudget, type PromptFrameBudget } from '../model/prompt-budget.js'
+import { assertModelCredentialAvailable } from '../model/model-gateway.js'
 import {
   compactionProjectionDigest,
   contextBuildSettingsFromConfig,
@@ -385,6 +386,7 @@ export class AgentRuntime {
       const configSnapshot = structuredClone(this.config.current)
       const configDigest = digestJson(configSnapshot)
       const model = configSnapshot.roles.compactor.model
+      assertModelCredentialAvailable(configSnapshot, model)
       const source = this.store.manualCompactionSource(
         agentId,
         expectedContextRevision,
@@ -492,6 +494,7 @@ export class AgentRuntime {
     const role = configSnapshot.roles.subagent
     const model = input.model ?? role.model
     const modelReasoningEffort = input.modelReasoningEffort ?? role.modelReasoningEffort
+    assertModelCredentialAvailable(configSnapshot, model)
     let profile: ModelHarnessProfile
     try {
       profile = resolveConfiguredModelHarnessProfile(configSnapshot, model)
@@ -548,6 +551,7 @@ export class AgentRuntime {
     }
     const configDigest = digestJson(configSnapshot)
     const compactorModel = configSnapshot.roles.compactor.model
+    assertModelCredentialAvailable(configSnapshot, compactorModel)
     const source = this.store.compactForkSource(
       input.parentAgentId,
       configuredPositiveInt(

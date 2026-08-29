@@ -46,7 +46,11 @@ void describe('SES-02 idempotency', () => {
       requestDigest: 'digest:one'
     }
 
-    const first = await store.createSessionFromFrontend(sessionInput(String(task.task_id), ingress))
+    let admissionChecks = 0
+    const first = await store.createSessionFromFrontend({
+      ...sessionInput(String(task.task_id), ingress),
+      beforeCreate: () => { admissionChecks += 1 }
+    })
     assert.equal(first.replayed, false)
     assert.equal(store.database.prepare('SELECT count(*) FROM sessions').pluck().get(), 1)
     assert.equal(store.database.prepare('SELECT count(*) FROM agents').pluck().get(), 1)
@@ -55,8 +59,12 @@ void describe('SES-02 idempotency', () => {
     assert.equal(store.database.prepare('SELECT count(*) FROM runs').pluck().get(), 1)
     assert.equal(store.database.prepare('SELECT count(*) FROM frontend_ingress_requests').pluck().get(), 1)
 
-    const replay = await store.createSessionFromFrontend(sessionInput(String(task.task_id), ingress))
+    const replay = await store.createSessionFromFrontend({
+      ...sessionInput(String(task.task_id), ingress),
+      beforeCreate: () => { throw new Error('A replay must not repeat admission checks.') }
+    })
     assert.equal(replay.replayed, true)
+    assert.equal(admissionChecks, 1)
     assert.deepEqual(replay.response, first.response)
     assert.equal(store.database.prepare('SELECT count(*) FROM sessions').pluck().get(), 1)
 

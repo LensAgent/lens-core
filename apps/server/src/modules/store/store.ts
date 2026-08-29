@@ -1171,7 +1171,10 @@ export class LensStore {
   }
 
   async createSessionFromFrontend(
-    input: CreateSessionInput & { readonly frontendReplay: FrontendIngress }
+    input: CreateSessionInput & {
+      readonly frontendReplay: FrontendIngress
+      readonly beforeCreate?: () => void
+    }
   ): Promise<FrontendSessionCreation> {
     this.#assertCreateAgentInput(input)
     return this.#write<FrontendSessionCreation>(() => {
@@ -1182,6 +1185,7 @@ export class LensStore {
           changes: []
         }
       }
+      input.beforeCreate?.()
       const created = this.#createSessionWrite(input)
       this.#insertFrontendReplay(input.frontendReplay, created.value, input.taskId)
       return {
@@ -1729,6 +1733,7 @@ export class LensStore {
     readonly idempotencyKey: string
     readonly requestDigest: string
     readonly text: string
+    readonly beforeCreate?: () => void
   }): Promise<Row> {
     return this.#write(() => {
       const previous = this.database.prepare(`
@@ -1748,6 +1753,7 @@ export class LensStore {
           changes: []
         }
       }
+      input.beforeCreate?.()
       const agent = this.#requireAgent(input.agentId)
       this.#ensureTaskActive(this.#requireTask(stringField(agent, 'task_id')))
       this.#ensureAggregateSessionActive(this.#requireAggregateSession(stringField(agent, 'session_id')))
@@ -3889,11 +3895,12 @@ export class LensStore {
       const sessionId = stringField(session, 'session_id')
       const failed = this.#requireRun(failedRunId)
       this.#expectRevision(failed, expectedFailedRevision)
+      const errorCode = nullableField(failed, 'error_code')
       if (stringField(failed, 'session_id') !== sessionId
         || stringField(failed, 'state') !== 'TERMINAL'
         || nullableField(failed, 'outcome') !== 'failed'
-        || nullableField(failed, 'error_code') !== 'COMPACTION_FAILED') {
-        throw lensError('RUN_NOT_RETRYABLE', 'Only an Automatic Compaction failure can be retried.', 409)
+        || !['COMPACTION_FAILED', 'MODEL_STREAM_FAILED', 'PROVIDER_CREDENTIAL_MISSING'].includes(errorCode ?? '')) {
+        throw lensError('RUN_NOT_RETRYABLE', 'This failed Run cannot be retried.', 409)
       }
       const latestFailedId = this.database.prepare(`
         SELECT run_id FROM runs WHERE session_id = ? AND state = 'TERMINAL' AND outcome = 'failed'
@@ -3908,7 +3915,7 @@ export class LensStore {
       const hasPending = this.database.prepare(
         'SELECT 1 FROM pending_messages WHERE session_id = ? LIMIT 1'
       ).get(sessionId) !== undefined
-      if (!hasPending
+      if (errorCode === 'COMPACTION_FAILED' && !hasPending
         && numberField(failed, 'initial_step_pending') !== 1
         && numberField(failed, 'tool_continuation_pending') !== 1) {
         throw lensError('RUN_NOT_RETRYABLE', 'The failed Run has no pending work.', 409)
@@ -3925,8 +3932,8 @@ export class LensStore {
         sessionId,
         failedRunId,
         stringField(failed, 'goal_message_ids_json'),
-        numberField(failed, 'initial_step_pending'),
-        numberField(failed, 'tool_continuation_pending'),
+        errorCode === 'COMPACTION_FAILED' ? numberField(failed, 'initial_step_pending') : 1,
+        errorCode === 'COMPACTION_FAILED' ? numberField(failed, 'tool_continuation_pending') : 0,
         timestamp
       )
       return {
