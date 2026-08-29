@@ -1,104 +1,134 @@
-# Lens
+<!-- Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V4 -->
 
-> **AI + 软件系统工程** —— 把工程纪律写进软件层，人驾驭、AI 执行，全程透明。
+# lens-core
 
-**lens-core** 是 Lens 的 headless 后端核心。它实现 Agent loop、History/Window/Effective Context、Plan、权限、MCP/tool/function、Skill、subagent、Compression、事件和历史；provider 只提供 LLM 调用。前端（webui / tui / gui，含移动端）另立，通过 control API 使用核心能力。
+`lens-core` 是 Lens Harness 的后端核心。它在单台设备上为一个用户管理 Task、Agent、Context、模型调用、Capability、Result、持久化和恢复。客户端通过 HTTP API 使用这些能力。
 
-> ⚠️ **Pre-alpha · 全局设计期。** Phase 0 的 Harness、HTTP/SSE adapter 和 Demo CLI 已合入 `dev` 并完成自动化功能验证；发布闭环仍等待输入校验与工具 dispatch 的双人专项 review。全局产品模型、完整事件 envelope、权限和持久化仍在设计中。
+> **状态：v1 核心实现基线。** 仓库包含可运行的 TypeScript/ESM 后端、SQLite migration、HTTP/SSE API 和 Node.js 入口。Level 2 定义行为与不变量，Level 3 定义实现和交付边界。
 
-## 我是……（快速入口）
+## 开发与运行
 
-| 目的 | 从这里开始 |
-|---|---|
-| 了解产品 | [构想文档](./docs/vision.md) |
-| 新人 / 第一次来 | [藏经阁 · onboarding](./docs/knowledge/onboarding.md) |
-| 查术语和当前模型 | [CONTEXT.md](./CONTEXT.md) |
-| 查架构和对象 | [架构总览](./docs/architecture.md) · [领域模型](./docs/domain-model.md) |
-| 查控制能力 | [Control API](./docs/control-api.md) · [事件模型](./docs/event-model.md) |
-| 查信息视图 / 压缩 | [History、Window、Effective Context 与 Compression](./docs/context-control.md) |
-| 查权限 / 风险 | [权限模型](./docs/permissions.md) |
-| 查 Plan / subagent | [Plan](./docs/plan.md) · [Subagent](./docs/subagents.md) |
-| 参与开发 | [工作流](./docs/workflow.md) · [分支](./docs/branching.md) · [代码审查](./docs/code-review.md) |
-| 查学习资料 | [藏经阁总索引](./docs/knowledge/README.md) |
-| 查未决项 | [OPEN-DECISIONS](./docs/OPEN-DECISIONS.md) |
-| AI 助手 | [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) |
-
-## 两大支柱
-
-**1. 驾驭工程（Engineering Mastery）** —— 人作为工程师驾驭整个软件工程过程；AI 是执行器，在工程纪律之内运作。纪律不靠人脑或外部流程维持，而是**写进软件层**：Agent 产出并维护构想、ADR、DoD、决策日志和追溯链。
-
-**2. 透明（Transparency）** —— 信息生命周期对用户全程可见：AI 用了什么上下文、做了什么决策、为什么。Lens 让用户看到 History、Window、每次 LLM 实际收到的 Effective Context、Compression、LLM 流、Call/Result、权限判断、Plan、subagent、事件和最终影响。原始事实保留，Owner revision 产生新版本，不覆盖历史。
-
-> 透明是**看得见**，驾驭工程是**管得住**——两者一体两面，共同对抗 AI 黑盒与失控。
-
-## 为什么做 Lens
-
-AI 协作的瓶颈不是写代码，而是**有效上下文的质与量**与**信息断层导致的返工**。Claude Code / OpenCode 已暴露工具调用与扩展思考，但既不暴露“喂给模型的上下文”本身，也不把软件工程纪律内建为能力。**Lens 补这两层。**
-
-**给谁用**：1–5 人小团队与个人开发者——想用 AI 大幅降本、但不让它接管判断权的人。
-
-## 产品边界
-
-- 首版是通用 Agent 核心，优先验证 Coding 任务。
-- 本地优先、全量开源，许可证为 MIT。
-- 面向个人与 1–5 人、经验混合的小团队；首版每个运行实例由单一 Owner 控制，多用户共享实例不在首版范围。
-- 后端使用 TypeScript，支持 Windows / Linux / macOS。
-- Node 与 Bun 为首等 runtime；默认包管理器为 pnpm，构建方向为 tsup。
-- 首版通过本机 HTTP control API 交付，不在本仓库内置 UI。
-- 不训练模型；多 provider 只负责 LLM 调用，执行控制权属于 Lens。
-
-## 技术栈
-
-| | 后端核心 = 本仓库 | 前端（另立） |
-|---|---|---|
-| 语言 | TypeScript | 待定 |
-| 平台 | Windows / Linux / macOS | Windows / Linux / macOS / Android / iOS |
-| 形态 | headless Agent 引擎 | webui / tui / gui |
-| 运行时 / 打包 / 测试 | 产品级方案待全局设计；Phase 0 使用 Node.js LTS、pnpm、ESM、tsc、tsx、Vitest | — |
-
-## 项目文档
-
-| 类别 | 文档 | 内容 |
-|------|------|------|
-| 产品 | [构想文档](./docs/vision.md) | 目标 / 范围 / 场景 / 验收 / 风险 |
-| 设计 | [Phase 0 Harness 计划](./docs/design/phase-0-harness_v5.md) | Harness 循环、HTTP/SSE 协议、错误恢复、Demo CLI 和测试 DoD |
-| 架构 | [架构总览](./docs/architecture.md) · [领域模型](./docs/domain-model.md) | 全局边界与对象关系 |
-| 控制 | [Control API](./docs/control-api.md) · [事件模型](./docs/event-model.md) | 长期 headless 控制与事件方向 |
-| 规范 | [开发工作流](./docs/workflow.md) | 六阶段、人机分工、团队运行 |
-| 规范 | [分支管理](./docs/branching.md) | GitFlow 变体、验证门、hotfix |
-| 规范 | [代码审查](./docs/code-review.md) | 两级 review、AI 预审 + 人签字 |
-| 知识 | [藏经阁](./docs/knowledge/README.md) | 团队知识库总索引 |
-| 知识 | [术语表](./CONTEXT.md) | 领域语言精确定义 |
-| 决策 | [架构决策](./docs/adr/) | ADR 索引 |
-| 决策 | [待决事项](./docs/OPEN-DECISIONS.md) | 推迟的决策 + 重访触发 |
-
-## Phase 0
-
-Phase 0 是一个可运行的最小纵切，用于验证模型–工具循环、错误恢复以及 HTTP 命令/查询 + SSE 事件闭环。它只实现 Run-scoped API，不包含 Conversation、Project、Task、Thread、Agent、审批、SQLite 持久化或远程访问。
-
-运行 Demo：
+要求 Node.js 24 或更高版本。v1 声明支持 Windows、Linux 和 macOS；当前验收目标为 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
 
 ```bash
-pnpm demo -- "hello lens"
-pnpm --silent demo -- --json "hello lens"
+pnpm install
+pnpm run typecheck
+pnpm run lint
+pnpm run build
+pnpm run secret-scan
+pnpm run dev
 ```
 
-Phase 0 使用精简的 `protocolVersion: "0.1"` 事件 envelope；它与全局事件模型的衔接方式属于后续版本化设计，不在本阶段伪造缺失的领域身份字段。
+默认配置模板位于 `config/lens.example.jsonc`。运行前复制为本地的 `config/lens.jsonc`；该本地配置可能包含 Provider API key、私有 `baseURL` 或 TLS 路径，已被 Git 忽略。首次启动会创建 `config/pair.json`；未知设备先以 `isVerified=false` 写入，用户确认并改为 `true` 后才允许访问。生产环境需要按配置提供 Provider API key，并根据监听网络决定是否启用 TLS。
 
-## 当前路线
+Executor（`apps/executor`）是独立的 gRPC 进程，承担文件、终端、Git 和搜索 Capability 的唯一校验边界，`pnpm run dev` 不会自动启动它。本地开发需要单独启动，否则依赖 Executor 的 Route（例如 Project 文件夹浏览）会返回 `EXECUTOR_UNAVAILABLE`：
 
-1. 完成领域模型、事件模型、Control API 和权限边界。
-2. 用一条“多文件 bugfix＋测试＋subagent review”Coding 纵切验证完整控制闭环。
-3. 以专项场景补齐中断、修订、重放、压缩、权限和跨平台边界。
-
-## 当前阶段
-
-```text
-项目启动 ✅ → 构想打磨 ✅ → 全局设计 ⏳ → Phase 0 纵切 ✅ → 完整 Agent 能力 ⬜
+```bash
+EXECUTOR_ALLOWED_PARENT_DIR="$HOME" EXECUTOR_AUTO_VERIFY=true pnpm run dev:executor
 ```
 
-Phase 0 已完成代码整合和功能验证；在双人专项 review 完成前保持 provisional。全局事件模型、权限管线、持久化和多 Agent 能力继续按全局设计推进。
+`EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为 Executor 进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯，并允许为任意目录创建 Project。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 Executor 自身 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。`config/lens.jsonc` 的 `executor.address` 必须与 Executor 实际监听地址一致（默认 `127.0.0.1:50051`，对应 `EXECUTOR_PORT`）。
+
+## 设计要点
+
+- 一个 Task 可以包含多个 Root Agent。每个 Agent 也可以包含多个 Subagent。
+- Root Agent 和 Subagent 使用同一个 Agent 实体和执行模型。Parent 关系只由 `parent_agent_id` 表示。
+- Full Context 保留 Session 的全部上下文事实。Work Context 是用于 LLM 请求的可替换派生流。每次请求先计算 token estimate，超阈值时才在 Work Context 上按顺序执行本地 Tool Result Budget、`snip`、`microcompact` 和 Context Collapse。本地处理不改写 Full Context。LLM Compaction 才会追加 Full Context 并重建 Work Context。最近一次 Compaction 之前的范围在原 Session 中锁定。
+- Capability 使用 Assigned、Loaded 和 Attempt Schema Manifest 三层集合；Manifest 同时容纳 Callable Schema 和 Skill instruction 等 model surface。轻量 Catalog 与 `capability_search` 支持按需加载。
+- 每次 Provider 请求使用独立 ModelAttempt。没有前序 ordinal 缺口时，当前 Attempt 的完整 Tool block 会立即创建 Call。Scheduler 按资源冲突构造有序并行分区。
+- Provider Adapter 使用 AI SDK 包接入；Kernel 通过 SDK 无关的 Model Gateway Port 调用模型。模型用 `provider/model` 消歧。Compactor 使用普通 Model Gateway。
+- Universal TEL 是永久的本地模型无关近似估算器。`expected` 用于 UI/诊断，`safe` 用于 context budget、裁剪、chunking 和 Compaction；不声称 exact tokenizer 或 billing accuracy。
+- Auto Review 属于 Policy。`auto_approve` 只保存 Call 是否通过，不保存模型调用记录。只有明确批准的 Call 才进入执行队列。
+- Prompt 使用稳定分段和 metadata-only Prefix Manifest。Provider Cache 只优化命中，不限制 Context 编辑或改变业务状态。
+- 每个 Capability 只保存一个 Policy 值。Policy 热加载不重新检查已经完成判定的 Call。
+- 每个 Call 只保存一个规范化 Result。Context 可以引用 Result 和 Artifact。
+- Server 启动时把中断的执行标记为 `INTERRUPTED`。系统不自动重试。
+- Runtime Snapshot 只返回当前运行状态。终态历史使用分页 Route，终态 Task 可以归档和受控清理。
+- 持久化优先使用 SQLite WAL 和单一 Store Actor。可选 `persistence.eventLog` 只作为提交后 replay/rebuild 兼容日志；可选 `persistence.contentStore.mode=content_addressed` 复用相同 Artifact bytes。两者都不替代 SQLite Canonical State。
+
+## 主路径
+
+```mermaid
+flowchart LR
+    CLIENT["Web UI / CLI / Extension"] --> ACCESS["Access Server"]
+    ACCESS --> TASK["Task / Agent Runtime"]
+    TASK --> CONTEXT["Context Engine"]
+    CONTEXT --> CACHE["Cache Planner"]
+    CACHE --> MODEL["ModelAttempt / Model Gateway"]
+    MODEL --> STREAM["Tool block parser"]
+    STREAM --> POLICY["Policy Engine"]
+    POLICY --> SCHEDULER["Partition Scheduler"]
+    SCHEDULER --> EXECUTION["Execution Runtime"]
+    EXECUTION --> RESULT["Result normalizer"]
+    RESULT --> CONTEXT
+    TASK --> STORE["SQLite WAL"]
+    SCHEDULER --> STORE
+    RESULT --> STORE
+```
+
+模型文本本身不会触发执行。Provider 完整结束一个结构化 Tool block 后，Harness 才创建 Call。并发分析使用操作类型、目标资源和读写 Claim。分区按生成顺序执行，Result 按 `call_ordinal` 写回 Context。
+
+## Access
+
+Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTPS。
+
+- 原生客户端每次请求提交 MAC 和硬件 ID。
+- 浏览器每次请求提交浏览器指纹。
+- 未知客户端会写入 `config/pair.json`，初始值为 `isVerified=false`。
+- 用户手动把 `isVerified` 改为 `true` 后，客户端可以访问实例。
+
+该机制是本地设备白名单，不是强身份认证。Lens 不使用登录 Session、随机 Token、CSRF 校验或 Origin 校验。用户负责网络和传输安全。启用 TLS 时，Server 不会回退到 HTTP。
+
+## v1 范围
+
+| 包含 | 不包含 |
+|---|---|
+| 单用户、单机、模块化单体 | 多用户隔离、对象级权限和进程级单实例互斥 |
+| loopback/LAN 上的 HTTP 或 HTTPS | 强客户端身份认证和自动证书管理 |
+| Task、多 Root Agent 和 Subagent | 多机调度和分布式事务 |
+| 可编辑 Context、Override、分级投影、Compaction 和 Fork | 旧 Prompt 的逐字重建保证 |
+| Skill、LSP、Tool、Function、MCP、Command 和按需加载 | 配置变化后自动刷新既有 Agent 的 Assignment |
+| 版本化 Kernel Port 和核心 Adapter | Plugin Runtime、Plugin SDK、`Context Build Hook` 和 Worker OS 权限隔离 |
+| 有序并行 Call 和资源冲突检测 | 中断 Call 的自动重试 |
+| 单一规范化 Result、Artifact、有界 Runtime Snapshot 和分页历史 | 可回放的完整事件历史 |
+
+## 实现基线
+
+| 领域 | v1 设计 |
+|---|---|
+| 语言 | TypeScript `strict`、ESM |
+| 运行时 | Node.js 优先。Bun 运行同一份业务代码 |
+| v1 平台 | Windows、Linux、macOS；当前验收为 Windows 11 x64、Linux x64、`darwin-x64`、`darwin-arm64` |
+| HTTP | Fastify、TypeBox、Ajv |
+| 状态存储 | SQLite WAL、单连接 Store Actor |
+| 兼容存储 | 可选 hash-chained SQLite transaction log、可选 Artifact content-addressed layout；默认关闭/使用现有文件布局 |
+| Provider | AI SDK Provider 包、`provider/model` 和统一 Runtime Role |
+| Tokenizer | 永久本地 Universal TEL；expected/safe 近似，不用于 exact tokenizer 或 billing |
+| Worker | 普通 OS 子进程、超时、取消和输出限制 |
+| 扩展 | v1 只包含核心 Adapter；插件是 v2+ 候选能力 |
+| 模型输入 | ModelAttempt、稳定 Prompt 分段、可选 Provider Cache 提示 |
+| 通知 | RuntimeEvent、`state_revision`、SSE 握手和有界进程内 AgentOps 诊断；外部日志接收器待定 |
+
+具体库是 v1 默认实现。替代实现必须遵守公开 Port 和 Level 2 不变量。
+
+启用完整 Event Log 后，可以用 `pnpm run storage:rebuild -- --event-log data/lens.events.jsonl --output data/rebuilt.db` 生成独立 SQLite projection。该日志是可选兼容层，不是运行时事实源；本地默认不引入 PostgreSQL 或 MySQL Server。
+
+## 文档入口
+
+| 目的 | 文档 |
+|---|---|
+| 理解端到端主路径 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
+| 确认系统行为和不变量 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
+| 查看 TypeScript、HTTP、数据库和事务设计 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
+| 查看完整核心 HTTP Route 合同 | [02A HTTP Route Schema](./docs/architecture/harness-level3/02a-http-route-schemas.md) |
+| 按实现领域读取 Level 3 | [Level 3 分册目录](./docs/architecture/harness-level3/) |
+| 判断当前规范、日期快照和历史资料的优先级 | [文档生命周期](./docs/DOCUMENT-LIFECYCLE.md) |
+| 查询统一术语 | [CONTEXT.md](./CONTEXT.md) |
+| 查看编码 Agent 规则 | [AGENTS.md](./AGENTS.md) |
+| 查看 Claude Code 入口 | [CLAUDE.md](./CLAUDE.md) |
+
+Level 2 定义系统行为和不变量。Level 3 定义实现方法。Level 1 只提供总览。发生冲突时采用 Level 2。
 
 ## 许可证
 
-MIT。完整条款见 [LICENSE](./LICENSE)。
+本项目使用 [MIT License](./LICENSE)。

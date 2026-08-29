@@ -2,27 +2,44 @@
   "name": "lens-core",
   "version": "0.1.0",
   "private": true,
-  "packageManager": "pnpm@11.9.0",
+  "packageManager": "pnpm@11.16.0",
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=24.0.0"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
-    "build": "tsc -p tsconfig.json",
-    "test": "vitest run",
-    "demo": "tsx src/cli/main.ts"
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "tsx apps/lens/src/entry/node.ts",
+    "dev:executor": "tsx apps/executor/src/server.ts",
+    "start": "node dist/apps/lens/src/entry/node.js",
+    "storage:rebuild": "tsx apps/lens/src/storage-rebuild.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "secret-scan": "node scripts/secret-scan.mjs"
   },
   "dependencies": {
-    "ajv": "^8.17.1",
-    "express": "^5.1.0",
-    "uuid": "^11.1.0"
+    "@ai-sdk/anthropic": "4.0.30",
+    "@ai-sdk/openai": "4.0.30",
+    "@ai-sdk/openai-compatible": "3.0.23",
+    "@fastify/ajv-compiler": "4.0.5",
+    "@fastify/type-provider-typebox": "6.1.0",
+    "@grpc/grpc-js": "^1.14.4",
+    "@grpc/proto-loader": "^0.8.1",
+    "@sinclair/typebox": "0.34.52",
+    "ai": "7.0.52",
+    "ajv": "8.20.0",
+    "better-sqlite3": "13.0.3",
+    "fastify": "5.11.2",
+    "json-canonicalize": "2.0.0",
+    "jsonc-parser": "3.3.1"
   },
   "devDependencies": {
-    "@types/express": "^5.0.3",
-    "@types/node": "^22.15.0",
-    "tsx": "^4.19.4",
-    "typescript": "^5.8.3",
-    "vitest": "^3.2.4"
+    "@eslint/js": "9.39.2",
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "24.10.1",
+    "eslint": "9.39.2",
+    "tsx": "4.21.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.53.1"
   }
 }
