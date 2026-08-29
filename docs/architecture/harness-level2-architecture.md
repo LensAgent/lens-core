@@ -249,7 +249,7 @@ MAC、硬件 ID 和浏览器指纹均由客户端声明。该流程是设备白�
 4. 校验失败时继续使用最后一次有效配置，并发送通知和日志。
 5. 分别列出已热加载的字段和需要重启的字段。
 
-Policy、模型参数、限额和 Capability 分配规则可以热加载。监听地址、TLS 文件、数据库位置和 `mcpServers` 必须重启加载。
+Policy、模型参数、限额和 Capability 分配规则可以热加载。监听地址、TLS 文件、数据库位置、`mcpServers` 和 `lspServers` 必须重启加载。配置校验不能只依赖 JSON Schema 的 `Type.Record` key schema；实现必须显式校验 MCP/LSP server ID 和 MCP header name 的实际对象键。
 
 `active_config_digest` 必须覆盖当前进程实际使用的 effective config。合法文件同时修改两类字段时，effective config 使用新 hot 字段和仍在运行的旧 restart-only 字段。待重启值只进入 `pending_restart`，不能进入 `active_config_digest`。下一次启动成功加载完整文件后，restart-only 值才进入 effective config 和摘要。`file_digest` 始终覆盖磁盘原文。
 
@@ -832,6 +832,8 @@ Project 只有在没有活动 Task 和运行对象后才能归档。Project 归�
 
 受控清理只处理已归档 Task。请求必须携带 Task `expected_revision`。Store 必须拒绝存在非终态对象、跨 Task Result/Artifact 引用或未完成 Artifact 写入的清理。数据库删除在一个事务中完成。Artifact 文件在提交后由清理任务删除。失败的文件删除必须可重试。默认保留策略为 `manual`。用户可以显式配置按归档天数清理。
 
+已验证客户端可以通过 `POST /api/v1/runtime/maintenance/run` 显式运行当前 Project 的维护 cycle。请求必须精确包含 `{ "confirm": true }`。手动和后台 cycle 共用互斥边界；已有 cycle 运行时立即报告跳过。响应只返回清理的 Task ID 与计数，不能返回 Artifact 路径。
+
 当前架构不清理不属于 Task 的 Direct Call、Result 或 Artifact。它们保持可用于 Idempotency-Key 重放和审计。该策略会使数据库与 Artifact 存储持续增长。增加清理前，必须先定义不会允许重复外部副作用的幂等 tombstone 保留合同。
 
 ### 10.4 RuntimeEvent 与日志
@@ -891,7 +893,7 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | I10 | 每个 Call 只保存一个规范化 Result。普通 Call 失败不自动终结 Run；模型流关闭后，全部 Call 必须先 `state=TERMINAL`，再按 `call_ordinal` 整批 Yield 并设置 `yielded_at`。Attempt 或所属 Step 非正常终结时，已创建 Call 必须形成可见副作用账本。每个 AgentSession 最多一个非终态 Run |
 | I11 | RuntimeEvent、日志、Agent IR、Evidence、Work Context、Projection Decision、Processed Context、Prepared Model Attempt、Cache Plan、Provider-visible fingerprint、Provider Cache 和可选 SQLite Event Log 不代表业务事实。SQLite 已提交 Full Context 等 Canonical State 是唯一业务事实源，系统不得使用 Event Sourcing。业务提交递增 `state_revision`，可见运行 metadata 变化递增 `metadata_revision`。禁用 Strategy、Cache Planner、缓存或兼容 Event Log 不得改变 Full Context、Policy、Call、Result、Recovery 或输出顺序 |
 | I12 | 执行中对象在启动时转为 `INTERRUPTED`，不得自动重试。迟到 Attempt 事件不得改变终态 |
-| I13 | 完整前端 HTTP 面必须复用 Canonical State、Runtime 和 Store 边界。Batch、Run Timeline、Session Timeline 和 Artifact 索引使用单一只读事务。HTTP Subagent mutation 使用持久化 replay。Task、Agent 和 PendingMessage mutation 使用 revision CAS。Projection Decision 只推进独立集合 revision。只读诊断不得泄露 Prompt、Secret、Pair 内容、日志正文或本地路径 |
+| I13 | 完整前端 HTTP 面必须复用 Canonical State、Runtime 和 Store 边界。Batch、Run Timeline、Session Timeline 和 Artifact 索引使用单一只读事务。Session 创建与 HTTP Subagent mutation 使用持久化 replay。Task、Agent 和 PendingMessage mutation 使用 revision CAS。Projection Decision 只推进独立集合 revision。只读诊断和维护响应不得泄露 Prompt、Secret、Pair 内容、日志正文、Artifact 路径或其他本地路径 |
 | I14 | OpenAPI 描述必须从实际注册 Route 和请求 Schema 派生。日志文件、指标和 Trace 是有界派生观测，不得驱动业务状态、阻塞 Store transaction 或使用高基数和敏感正文标签 |
 
 ## 12. 验收条件
@@ -909,8 +911,8 @@ Recovery 不持久化 Resource Claim，也不隔离 `outcome_unknown` Call 的�
 | A9 Result | 覆盖单一规范化 Result、普通失败不终结 Run、全部 Call 终态后的整批 Yield、截断、Artifact、跨 Agent Result 引用和终态后输出丢弃 |
 | A10 Recovery | 覆盖 ModelAttempt、Worker 和 Server 中断、迟到事件、失败副作用账本、`outcome_unknown`、无自动重试和新对象重试 |
 | A11 Events | 覆盖 `state_revision`、`metadata_revision`、每订阅 sequence、双订阅单播隔离、先订阅后 Snapshot、缓冲事件、`subscription.ready`、心跳发现遗漏、epoch 变化、RuntimeEvent 可丢失、集合级历史分页和暂定事件合同 |
-| A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Universal TEL 配置、MCP `mcpServers` 的 restart-only 配置与脱敏、重启字段和 UI/Agent 并发修改提示 |
-| A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-35 和 CALL-07、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、Session Timeline、Artifact 索引、HTTP Subagent replay、Task/Agent/PendingMessage CAS、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail、派生 OpenAPI，以及 Runtime 诊断窗口敏感字段边界 |
+| A12 Config | 覆盖原子热加载、非法配置保留最后有效值、所有模型标识使用 `provider/model`、AI SDK Provider 配置、统一 Runtime Role、Role 字段适用矩阵、Model Harness Profile 版本与确定性匹配规则、显式 Segment stability、AdapterManifest、Secret 引用、Universal TEL 配置、MCP/LSP server ID 与 MCP header 实际 record key 校验、restart-only 配置与脱敏、重启字段和 UI/Agent 并发修改提示 |
+| A13 Frontend HTTP | 覆盖 CORE-01 至 CORE-35、CALL-07 和 MAINT-01、detail、Batch 请求顺序与缺失项、Run Timeline 双 cursor、Session Timeline、Artifact 索引、Session/HTTP Subagent replay、Task/Agent/PendingMessage CAS、TurnGroup 与 Projection 独立分页 revision、Capability/Config 安全 detail、派生 OpenAPI，以及 Runtime 诊断窗口和维护响应的敏感字段边界 |
 | A14 Observability | 覆盖轮转 JSONL 的容量与保留、sink 失败隔离、低基数 Prometheus 文本、进程内 Trace 容量和分页，以及正文、Secret、Pair 内容、本地路径和高基数标签禁止项 |
 
 ## 13. Provider-hosted Programmatic Tool Calling

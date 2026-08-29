@@ -225,7 +225,7 @@ Store 必须验证 Message 的 `agent_id` 与目标 Session 的 Agent 相同。�
 
 客户端创建的用户 Message 保存 `client_id`、Idempotency-Key 和请求摘要。`message_ingress_requests` 是响应重放账本。它在 PendingMessage 被消费和删除后仍保存原 `message_id`、`pending_seq` 和 `run_id`。同一客户端和请求键只能绑定同一目标 Agent 与正文。重放相同请求读取该表并返回原结果，不创建第二条 Message。
 
-CORE-10 至 CORE-12 使用独立的完整响应 replay 账本：
+SES-02 与 CORE-10 至 CORE-12 使用独立的完整响应 replay 账本：
 
 ```sql
 CREATE TABLE frontend_ingress_requests (
@@ -243,7 +243,7 @@ CREATE INDEX idx_frontend_ingress_task
 ON frontend_ingress_requests(task_id);
 ```
 
-`route` 使用稳定的 CORE Route template，不包含 path 参数值。`request_digest` 覆盖客户端标识、目标 Agent 和完整 wire body。Store 必须在同一个事务中查询 replay、写业务对象和写 `response_json`。相同摘要返回已保存响应。摘要冲突返回 `MESSAGE_REQUEST_KEY_CONFLICT`。Task purge 可以通过 `task_id` 删除所属 replay 行。
+`route` 使用稳定 Route template，不包含 path 参数值。SES-02 的 `request_digest` 覆盖客户端标识、Task ID 和完整 wire body；CORE-10 至 CORE-12 覆盖客户端标识、目标 Agent 和完整 wire body。Store 必须在同一个事务中查询 replay、写业务对象和写 `response_json`。相同摘要返回已保存响应。SES-02 摘要冲突返回 `SESSION_REQUEST_KEY_CONFLICT`，Subagent mutation 返回 `MESSAGE_REQUEST_KEY_CONFLICT`。Task purge 可以通过 `task_id` 删除所属 replay 行。
 
 ## 5. Run 与 Step
 

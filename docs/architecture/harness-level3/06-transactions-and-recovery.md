@@ -108,6 +108,8 @@ Command 同时修改多个对象时，按以下顺序读取：
 
 空的可选初始内容不得创建空 Message。
 
+SES-02 的 HTTP 入口必须先在同一 Store 写事务内按 `(client_id, route, request_id)` 查询 `frontend_ingress_requests`。请求摘要覆盖已验证的 client ID、稳定 Route template、Task ID 和完整 body。相同键和摘要直接返回已保存的完整创建响应；相同键绑定不同摘要时返回 `SESSION_REQUEST_KEY_CONFLICT`。首次请求必须把 aggregate Session、Root Agent、AgentSession、Assignment、可选初始 Message/PendingMessage、`READY` Run 和 replay 行一起提交。事务外只在首次提交后 kick Root Agent。崩溃不能留下“Session 已创建但 replay 未登记”的中间状态。
+
 ### 4.3 `CreateSubagent`
 
 Compaction 或 Context 复制计划必须在事务前准备。输入包含 Parent revision、Parent Full Context revision/high-water、Work Context source digest 和完整复制计划。
@@ -154,6 +156,8 @@ Message、TurnGroup 和适用 ContextOverride 必须复制并重映射。Result 
 `ArchiveProject` 必须验证没有活动 Task 和运行对象。它只更新 Project 自身，不级联归档 Task 或 Session。`RestoreProject` 只清除 Project 归档字段。
 
 `PurgeArchivedTask` 的文件扫描和引用计划在事务前准备。Store 在事务中重新验证 Task revision、终态条件、跨 Task Result/Artifact 引用和清理计划摘要。任一冲突返回 `PURGE_REFERENCE_CONFLICT`。成功事务必须按 03 分册第 14 节的叶到根顺序删除 Task 图、owner-scoped collection revision 和无引用 metadata。它不得依赖 Task 顶层 cascade 穿过自引用 `RESTRICT`。事务递增 `state_revision` 和仍存在的受影响全局集合 revision。提交后 Artifact 清理任务删除文件。文件删除失败不回滚数据库事务。
+
+后台 cycle 与 MAINT-01 手动 cycle 使用同一个进程内互斥边界。并发请求不得排队触发第二次清理；它返回 `skipped_running=true`。成功响应可以返回被清理的 Task ID 和删除文件数量，但 Artifact 路径只在进程内传给文件协调器，不能进入 HTTP 响应或结构化日志。
 
 ### 4.6 `FailAutomaticCompactionRun` 与 `RetryFailedRun`
 

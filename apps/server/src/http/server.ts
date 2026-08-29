@@ -204,6 +204,7 @@ const PendingMessageReorderBody = Type.Object({
   ordered_pending_message_ids: Type.Array(Id, { maxItems: 10000, uniqueItems: true })
 }, { additionalProperties: false })
 const ExpectedRevisionBody = Type.Object({ expected_revision: Revision }, { additionalProperties: false })
+export const MaintenanceRunBody = Type.Object({ confirm: Type.Literal(true) }, { additionalProperties: false })
 const ExpectedRevisionQuery = Type.Object({
   expected_revision: Type.String({ pattern: '^(0|[1-9][0-9]*)$', maxLength: 16 })
 }, { additionalProperties: false })
@@ -518,7 +519,9 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
   app.addHook('preValidation', async (request) => {
     if (!request.url.startsWith('/api/v1/')) return
     const route = request.routeOptions.url ?? ''
-    if (request.method === 'POST' && route === '/api/v1/agents/:agent_id/messages') {
+    if (request.method === 'POST' && route === '/api/v1/tasks/:task_id/sessions') {
+      idempotencyKey(request, 'SESSION_REQUEST_KEY_REQUIRED')
+    } else if (request.method === 'POST' && route === '/api/v1/agents/:agent_id/messages') {
       idempotencyKey(request, 'MESSAGE_REQUEST_KEY_REQUIRED')
     } else if (request.method === 'POST' && route === '/api/v1/calls') {
       idempotencyKey(request, 'DIRECT_REQUEST_KEY_REQUIRED')
@@ -899,17 +902,23 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       throw lensError('POLICY_PRESET_MISSING', 'The selected Policy preset does not exist.', 409)
     }
     assertModelSelection(current, model, modelReasoningEffort, role.providerRouting.fallback)
-    const session = await dependencies.store.createSession({
+    const key = idempotencyKey(request, 'SESSION_REQUEST_KEY_REQUIRED')
+    const created = await dependencies.store.createSessionFromFrontend({
       taskId: request.params.task_id,
       name: request.body.title,
       defaults: { model, modelReasoningEffort, policyPreset },
       ...(request.body.workspace_id === undefined ? {} : { workspaceId: request.body.workspace_id }),
       ...(request.body.initial_prompt === undefined ? {} : { initialPrompt: request.body.initial_prompt }),
       ...(request.body.initial_message === undefined ? {} : { initialMessage: request.body.initial_message }),
-      definitions: dependencies.registry.snapshotsForNewAgent(role.capabilities, 'agent')
+      definitions: dependencies.registry.snapshotsForNewAgent(role.capabilities, 'agent'),
+      frontendReplay: frontendIngress(request, key, {
+        task_id: request.params.task_id,
+        ...request.body
+      })
     })
+    const session = created.response
     const rootAgent = session.agent as Readonly<Record<string, unknown>>
-    dependencies.agentRuntime.kick(String(rootAgent.agent_id))
+    if (!created.replayed) dependencies.agentRuntime.kick(String(rootAgent.agent_id))
     return reply.status(201).send(success(session, request.id))
   })
   app.get('/api/v1/sessions/:session_id', { schema: {
@@ -1916,6 +1925,32 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       maintenance: { status: 'background' }
     }, request.id)
   })
+  app.post('/api/v1/runtime/maintenance/run', { schema: {
+    body: MaintenanceRunBody
+  } }, async (request) => {
+    const scoped = currentProjectComponents()
+    const startedAt = Date.now()
+    const result = await scoped.maintenance.runCycle()
+    tryWriteLog(dependencies.logs, {
+      level: 'info',
+      class: 'operation',
+      event: result.skipped ? 'maintenance.run.skipped' : 'maintenance.run.completed',
+      component: 'maintenance',
+      correlationId: request.correlationId || request.id,
+      clientId: requireIngress(request).clientId,
+      projectId: scoped.projectId,
+      outcome: result.skipped ? 'skipped' : 'success',
+      durationMs: Date.now() - startedAt,
+      purgedTaskCount: result.purgedTaskIds.length,
+      deletedArtifactFileCount: result.deletedArtifactFiles.length
+    })
+    return success({
+      purged_task_count: result.purgedTaskIds.length,
+      purged_task_ids: result.purgedTaskIds,
+      deleted_artifact_file_count: result.deletedArtifactFiles.length,
+      skipped_running: result.skipped
+    }, request.id)
+  })
   app.get('/api/v1/runtime/storage', { schema: { querystring: Empty } }, async (request) => {
     const raw = await dependencies.store.storageStats(
       dependencies.artifactsDir
@@ -2345,16 +2380,25 @@ function requireIngress(request: FastifyRequest): TrustedIngress {
 
 function idempotencyKey(
   request: FastifyRequest,
-  missingCode: 'MESSAGE_REQUEST_KEY_REQUIRED' | 'DIRECT_REQUEST_KEY_REQUIRED' | 'IDEMPOTENCY_KEY_INVALID'
+  missingCode: IdempotencyMissingCode
 ): string {
-  const raw = request.headers['idempotency-key']
+  return validateIdempotencyKey(request.headers['idempotency-key'], missingCode)
+}
+
+type IdempotencyMissingCode = 'SESSION_REQUEST_KEY_REQUIRED' | 'MESSAGE_REQUEST_KEY_REQUIRED'
+  | 'DIRECT_REQUEST_KEY_REQUIRED' | 'IDEMPOTENCY_KEY_INVALID'
+
+export function validateIdempotencyKey(
+  raw: string | readonly string[] | undefined,
+  missingCode: IdempotencyMissingCode
+): string {
   if (raw === undefined) {
     if (missingCode === 'IDEMPOTENCY_KEY_INVALID') {
       throw lensError('IDEMPOTENCY_KEY_INVALID', 'Idempotency-Key is required.', 400)
     }
     throw lensError(missingCode, 'Idempotency-Key is required.', 428)
   }
-  if (Array.isArray(raw) || !/^[A-Za-z0-9._:-]{1,128}$/.test(raw)) {
+  if (typeof raw !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(raw)) {
     throw lensError('IDEMPOTENCY_KEY_INVALID', 'Idempotency-Key is invalid.', 400)
   }
   return raw

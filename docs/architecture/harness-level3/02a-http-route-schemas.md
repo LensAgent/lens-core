@@ -16,7 +16,7 @@
 - 更新或删除已有可变对象的请求必须携带 `expected_revision` 或配置摘要。带 Idempotency-Key 的创建入口不使用对象 revision。revision 冲突返回 `409 REVISION_CONFLICT`。
 - `provider/model` 使用第一个 `/` 分隔 Provider ID 与 Provider 内模型 ID。
 
-`Idempotency-Key` Header 必须且只能出现一次。值区分大小写，不执行 trim，长度为 1 至 128 个 ASCII 字符，并且只允许 `[A-Za-z0-9._:-]`。无效值返回 `400 IDEMPOTENCY_KEY_INVALID`。Message 创建 Route 缺少该 Header 时返回 `428 MESSAGE_REQUEST_KEY_REQUIRED`；Direct Call Route 缺少时返回 `428 DIRECT_REQUEST_KEY_REQUIRED`。CORE-10 至 CORE-12 缺少 Header 时返回 `400 IDEMPOTENCY_KEY_INVALID`。这些 Route 特例必须在 TypeBox 通用缺失字段映射前执行，不能降级为 `SCHEMA_INVALID`。请求摘要使用版本域分隔符和 RFC 8785 JSON Canonicalization Scheme。Message 使用 `wire-request-v1`，覆盖 `client_id`、目标 Agent ID 和正文。Direct Call 的弃用 Session 兼容请求使用 `wire-request-v1` 并覆盖 `session_id`；无 Session 请求使用 `wire-request-v2`。两者都覆盖 `client_id`、Capability selector、有效 Workspace ID 和原始 arguments。CORE-10 至 CORE-12 的摘要覆盖 `client_id`、Route template、目标 Agent ID 和完整 body。Header 名仍按 HTTP 规则不区分大小写。
+`Idempotency-Key` Header 必须且只能出现一次。值区分大小写，不执行 trim，长度为 1 至 128 个 ASCII 字符，并且只允许 `[A-Za-z0-9._:-]`。无效值返回 `400 IDEMPOTENCY_KEY_INVALID`。Session 创建、Message 创建和 Direct Call Route 缺少该 Header 时分别返回 `428 SESSION_REQUEST_KEY_REQUIRED`、`428 MESSAGE_REQUEST_KEY_REQUIRED` 和 `428 DIRECT_REQUEST_KEY_REQUIRED`。CORE-10 至 CORE-12 缺少 Header 时返回 `400 IDEMPOTENCY_KEY_INVALID`。这些 Route 特例必须在 TypeBox 通用缺失字段映射前执行，不能降级为 `SCHEMA_INVALID`。请求摘要使用版本域分隔符和 RFC 8785 JSON Canonicalization Scheme。Session 创建使用 `wire-request-v1`，覆盖已验证的 `client_id`、Route template、`task_id` 和完整 body。Message 使用 `wire-request-v1`，覆盖 `client_id`、目标 Agent ID 和正文。Direct Call 的弃用 Session 兼容请求使用 `wire-request-v1` 并覆盖 `session_id`；无 Session 请求使用 `wire-request-v2`。两者都覆盖 `client_id`、Capability selector、有效 Workspace ID 和原始 arguments。CORE-10 至 CORE-12 的摘要覆盖 `client_id`、Route template、目标 Agent ID 和完整 body。Header 名仍按 HTTP 规则不区分大小写。
 
 ### 1.1 共享 TypeBox Schema
 
@@ -994,7 +994,7 @@ export interface MessageDocument extends Revisioned {
 | PATCH | `/api/v1/projects/:project_id/workspaces/:workspace_id` | `UpdateWorkspaceRequest` | `WorkspaceSummary` |
 | DELETE | `/api/v1/projects/:project_id/workspaces/:workspace_id` | `expected_revision` query | `{workspace_id; project_id; deleted:true}`。只能删除空闲的非默认 Workspace |
 | GET | `/api/v1/tasks/:task_id/sessions` | `ProjectPageQuery` | `Page<SessionSummary>` |
-| POST | `/api/v1/tasks/:task_id/sessions` | `CreateSessionRequest` | `SessionCreateResponse`，状态 `201` |
+| POST | `/api/v1/tasks/:task_id/sessions` | `CreateSessionRequest + IdempotencyHeaders` | `SessionCreateResponse`，状态 `201` |
 | GET | `/api/v1/sessions/:session_id` | 无 | `SessionDetail` |
 | PATCH | `/api/v1/sessions/:session_id` | `UpdateSessionRequest` | `SessionSummary` |
 | POST | `/api/v1/sessions/:session_id/archive` | `ExpectedRevisionRequest` | `SessionSummary` |
@@ -1028,7 +1028,7 @@ export interface MessageDocument extends Revisioned {
 
 Project Registry 只定位各 Project 的 SQLite 和 Artifact 存储。`ProjectSummary`、`ProjectDetail`、名称 mutation、归档与恢复都必须读取或修改目标 SQLite 的 `projects` 行；成功提交后可以把 metadata 同步回 Registry cache，但 Registry 写入结果不得改变已提交 Project 事实。`PATCH`、archive 和 restore 都使用 SQLite revision CAS。每个普通请求发送唯一 `X-Lens-Project-Id`；SSE 发送同一 Header 或等价 `project_id` query。
 
-`POST /api/v1/tasks/:task_id/sessions` 在一个 Store 事务中创建 aggregate Session、Root Agent、AgentSession、Assignment、可选初始 Context 和设置 `initial_step_pending=true` 的 `READY` Run。`POST /api/v1/sessions/:session_id/agents` 当前要求 `parent_agent_id`，只创建复用该 aggregate Session 的 Subagent，并同样设置 `initial_step_pending=true`。两个创建响应都返回 Assignment 状态和 `READY` Run 关联；Server 在提交后 kick 对应 Agent。
+`POST /api/v1/tasks/:task_id/sessions` 在一个 Store 事务中查询 `frontend_ingress_requests`，并在首次请求时创建 aggregate Session、Root Agent、AgentSession、Assignment、可选初始 Context、可选初始 Message/PendingMessage、设置 `initial_step_pending=true` 的 `READY` Run 和完整 `SessionCreateResponse` replay 行。相同键和摘要返回原响应，不重复创建实体或 kick Agent；相同键绑定不同摘要时返回 `409 SESSION_REQUEST_KEY_CONFLICT`。replay 必须在进程重启后仍可用。`POST /api/v1/sessions/:session_id/agents` 当前要求 `parent_agent_id`，只创建复用该 aggregate Session 的 Subagent，并同样设置 `initial_step_pending=true`。两个创建响应都返回 Assignment 状态和 `READY` Run 关联；Server 只在首次提交后 kick 对应 Agent。
 
 `Session` 是用户可见资源。`AgentSessionRuntimeSummary` 是每个 Agent 的内部运行资源。它们使用不同的查询和 ID 语义。`Project` 通过 Project-scoped Workspace 拥有实际工作目录；`Project.root` 不是当前 wire 字段，也不接受客户端作为路径提交。Root Agent 默认使用 Project 默认 Workspace，Subagent/Fork 继承来源 Agent Workspace；Agent metadata mutation 可以在空闲时切换同 Project Workspace。
 
@@ -1684,6 +1684,17 @@ export interface RuntimeOperations {
   readonly maintenance: Readonly<Record<string, unknown>>
 }
 
+export interface MaintenanceRunRequest {
+  readonly confirm: true
+}
+
+export interface MaintenanceRunResponse {
+  readonly purged_task_count: number
+  readonly purged_task_ids: readonly string[]
+  readonly deleted_artifact_file_count: number
+  readonly skipped_running: boolean
+}
+
 export interface RuntimeStorageStats {
   readonly database: {
     readonly size_bytes: string
@@ -1724,6 +1735,7 @@ export interface RuntimeStorageStats {
 | CORE-18 | GET | `/api/v1/steps/:step_id/goal` | 无 | `GoalDocument` |
 | CORE-19 | GET | `/api/v1/runtime/diagnostics` | 无 | `RuntimeDiagnostics` |
 | CORE-20 | GET | `/api/v1/runtime/operations` | 无 | `RuntimeOperations` |
+| MAINT-01 | POST | `/api/v1/runtime/maintenance/run` | `MaintenanceRunRequest` | `MaintenanceRunResponse` |
 | CORE-21 | GET | `/api/v1/runtime/storage` | 无 | `RuntimeStorageStats` |
 | CALL-07 | POST | `/api/v1/calls/:call_id/answer` | `AnswerCallRequest` | `CallDecisionResponse` |
 | CORE-22 | GET | `/api/v1/runtime/logs` | `RuntimeRecordQuery` | `RuntimeRecordWindow<StructuredLogRecord>` |
@@ -1749,7 +1761,7 @@ CORE-10 至 CORE-12 使用 `frontend_ingress_requests` 持久化 replay。账本
 
 CORE-16 的 `collection_revision` 使用 Session `context_revision`。CORE-17 使用独立 `agent:<agent_id>:projection-decisions` collection revision。Projection Decision 写入或重置不得改变 Context revision 或实例 `state_revision`，也不得发布业务 `entity.changed`。
 
-CORE-19 至 CORE-21 只返回安全摘要。CORE-22、CORE-23 和 CORE-35 返回有界进程内诊断窗口，不返回 Prompt、Provider 请求、Secret、Pair 文件内容、SQLite 路径、Artifact 根路径、完整参数/结果正文或维护写操作。CORE-22 使用 `StructuredLogRecord` 的白名单字段；CORE-23 使用 `AgentOpsRecord` 的 `sequence`、`event`、`occurredAt`、脱敏 `attributes` 和 `digest`；CORE-35 只返回 HTTP span 的模块、route pattern、method、status、耗时和错误码。三条窗口 Route 都不提供 replay 或 `state_revision` 语义。
+CORE-19 至 CORE-21 只返回安全摘要。MAINT-01 是显式维护写操作，只接受正文 `{ "confirm": true }`，使用请求所选 ProjectRuntime，并运行与后台维护相同的互斥 cycle。已有 cycle 运行时返回 `skipped_running=true`；否则返回清理的 Task ID 和两个计数。响应、结构化日志和 RuntimeEvent 都不得包含 Artifact 路径。CORE-22、CORE-23 和 CORE-35 返回有界进程内诊断窗口，不返回 Prompt、Provider 请求、Secret、Pair 文件内容、SQLite 路径、Artifact 根路径或完整参数/结果正文。CORE-22 使用 `StructuredLogRecord` 的白名单字段；CORE-23 使用 `AgentOpsRecord` 的 `sequence`、`event`、`occurredAt`、脱敏 `attributes` 和 `digest`；CORE-35 只返回 HTTP span 的模块、route pattern、method、status、耗时和错误码。三条窗口 Route 都不提供 replay 或 `state_revision` 语义。
 
 CORE-33 必须从当前进程实际注册的非 `HEAD` Route 和请求 Schema 派生 path、method、params、query、headers 和 body；不得维护第二份手写 Route 清单。文档必须把 `/api/v1/*` 标记为普通设备白名单 Access，并把两个 Health Route 标记为无白名单探针；安全描述必须明确客户端 Header 不是强身份认证 secret。CORE-34 只使用固定低基数 label，不得使用 URL 原文、路径、正文、Agent ID、Call ID、client ID 或 correlation ID。
 
@@ -1761,7 +1773,7 @@ CORE-33 必须从当前进程实际注册的非 `HEAD` Route 和请求 Schema �
 | 异步接受 | 202 | 不适用 |
 | Schema 或保留字段错误 | 400 | `SCHEMA_INVALID`、`RESERVED_FIELD_FORBIDDEN` |
 | CORE-10 至 CORE-12 缺少或非法 Idempotency-Key | 400 | `IDEMPOTENCY_KEY_INVALID` |
-| Message 或 Direct Call 缺少 Idempotency-Key | 428 | `MESSAGE_REQUEST_KEY_REQUIRED`、`DIRECT_REQUEST_KEY_REQUIRED` |
+| Session、Message 或 Direct Call 缺少 Idempotency-Key | 428 | `SESSION_REQUEST_KEY_REQUIRED`、`MESSAGE_REQUEST_KEY_REQUIRED`、`DIRECT_REQUEST_KEY_REQUIRED` |
 | 客户端未验证 | 403 | `CLIENT_UNVERIFIED` |
 | 对象不存在 | 404 | 对应领域的 `*_NOT_FOUND` |
 | revision、cursor 或请求键冲突 | 409 | 对应稳定错误码 |

@@ -80,6 +80,33 @@ export interface AgentDefaults {
   readonly policyPreset: string
 }
 
+interface CreateAgentInput {
+  readonly taskId: string
+  readonly parentAgentId?: string | null
+  readonly workspaceId?: string | null
+  readonly name: string
+  readonly initialPrompt?: string
+  readonly initialMessage?: string
+  readonly createReadyRun?: boolean
+  readonly defaults: AgentDefaults
+  readonly definitions: readonly DefinitionSnapshot[]
+}
+
+interface CreateSessionInput {
+  readonly taskId: string
+  readonly name: string
+  readonly workspaceId?: string | null
+  readonly initialPrompt?: string
+  readonly initialMessage?: string
+  readonly defaults: AgentDefaults
+  readonly definitions: readonly DefinitionSnapshot[]
+}
+
+export interface FrontendSessionCreation {
+  readonly response: Readonly<Record<string, unknown>>
+  readonly replayed: boolean
+}
+
 export interface WorkspaceCreateInput {
   readonly projectId: string
   readonly name: string
@@ -822,7 +849,11 @@ export class LensStore {
     `).get(input.clientId, input.route, input.requestId) as Row | undefined
     if (row === undefined) return null
     if (stringField(row, 'request_digest') !== input.requestDigest) {
-      throw lensError('MESSAGE_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+      throw lensError(
+        frontendRequestConflictCode(input.route),
+        'The request key is bound to different content.',
+        409
+      )
     }
     return parseJsonValue(stringField(row, 'response_json'))
   }
@@ -836,7 +867,11 @@ export class LensStore {
         `).get(input.clientId, input.route, input.requestId) as Row | undefined
         if (existing !== undefined) {
           if (stringField(existing, 'request_digest') !== input.requestDigest) {
-            throw lensError('MESSAGE_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+            throw lensError(
+              frontendRequestConflictCode(input.route),
+              'The request key is bound to different content.',
+              409
+            )
           }
           return false
         }
@@ -873,7 +908,11 @@ export class LensStore {
     `).get(input.clientId, input.route, input.requestId) as Row | undefined
     if (row === undefined) return null
     if (stringField(row, 'request_digest') !== input.requestDigest) {
-      throw lensError('MESSAGE_REQUEST_KEY_CONFLICT', 'The request key is bound to different content.', 409)
+      throw lensError(
+        frontendRequestConflictCode(input.route),
+        'The request key is bound to different content.',
+        409
+      )
     }
     return parseJsonValue(stringField(row, 'response_json'))
   }
@@ -1126,25 +1165,46 @@ export class LensStore {
     })
   }
 
-  async createSession(input: {
-    readonly taskId: string
-    readonly name: string
-    readonly workspaceId?: string | null
-    readonly initialPrompt?: string
-    readonly initialMessage?: string
-    readonly defaults: AgentDefaults
-    readonly definitions: readonly DefinitionSnapshot[]
-  }): Promise<Row> {
-    const agent = await this.createAgent({ ...input, createReadyRun: true })
-    const agentId = stringField(agent, 'agent_id')
-    const sessionId = stringField(agent, 'session_id')
+  async createSession(input: CreateSessionInput): Promise<Row> {
+    this.#assertCreateAgentInput(input)
+    return this.#write(() => this.#createSessionWrite(input))
+  }
+
+  async createSessionFromFrontend(
+    input: CreateSessionInput & { readonly frontendReplay: FrontendIngress }
+  ): Promise<FrontendSessionCreation> {
+    this.#assertCreateAgentInput(input)
+    return this.#write<FrontendSessionCreation>(() => {
+      const replay = this.#frontendReplayValue(input.frontendReplay)
+      if (replay !== null) {
+        return {
+          value: { response: replay as Row, replayed: true },
+          changes: []
+        }
+      }
+      const created = this.#createSessionWrite(input)
+      this.#insertFrontendReplay(input.frontendReplay, created.value, input.taskId)
+      return {
+        ...created,
+        value: { response: created.value, replayed: false }
+      }
+    })
+  }
+
+  #createSessionWrite(input: CreateSessionInput): WriteResult<Row> {
+    const created = this.#createAgentWrite({ ...input, createReadyRun: true })
+    const agentId = stringField(created.value, 'agent_id')
+    const sessionId = stringField(created.value, 'session_id')
     const detail = this.agentDetail(agentId)
     return {
-      session: this.#aggregateSessionSummary(sessionId),
-      agent: detail.agent,
-      assignment: this.#capabilityState(agentId),
-      runtime_session: detail.session,
-      run: detail.active_run
+      ...created,
+      value: {
+        session: this.#aggregateSessionSummary(sessionId),
+        agent: detail.agent,
+        assignment: this.#capabilityState(agentId),
+        runtime_session: detail.session,
+        run: detail.active_run
+      }
     }
   }
 
@@ -1446,25 +1506,22 @@ export class LensStore {
     })
   }
 
-  async createAgent(input: {
-    readonly taskId: string
-    readonly parentAgentId?: string | null
-    readonly workspaceId?: string | null
-    readonly name: string
-    readonly initialPrompt?: string
-    readonly initialMessage?: string
-    readonly createReadyRun?: boolean
-    readonly defaults: AgentDefaults
-    readonly definitions: readonly DefinitionSnapshot[]
-  }): Promise<Row> {
+  async createAgent(input: CreateAgentInput): Promise<Row> {
+    this.#assertCreateAgentInput(input)
+    return this.#write(() => this.#createAgentWrite(input))
+  }
+
+  #assertCreateAgentInput(input: CreateAgentInput): void {
     if (!isModelReference(input.defaults.model)) {
       throw lensError('CONFIG_INVALID', 'The Agent model reference is invalid.', 422)
     }
+  }
+
+  #createAgentWrite(input: CreateAgentInput): WriteResult<Row> {
     const agentId = createId('agent')
     const runtimeSessionId = createId('session')
     const timestamp = now()
-    return this.#write(() => {
-      const task = this.#requireTask(input.taskId)
+    const task = this.#requireTask(input.taskId)
       this.#ensureTaskActive(task)
       this.#ensureProjectActive(this.#requireProject(stringField(task, 'project_id')))
       const parentAgentId = input.parentAgentId ?? null
@@ -1597,7 +1654,7 @@ export class LensStore {
           ? [entity('session', aggregateSessionId, input.taskId, `/api/v1/sessions/${aggregateSessionId}`, 0, 'created')]
           : [])
       ]
-      return {
+    return {
         value: this.#agentSummary(agentId),
         changes,
         collectionKeys: [
@@ -1608,8 +1665,7 @@ export class LensStore {
           `task:${input.taskId}:sessions`,
           `session:${aggregateSessionId}:agents`
         ]
-      }
-    })
+    }
   }
 
   async updateAgent(input: {
@@ -11276,6 +11332,13 @@ function parseOptionalJsonRecord(value: string | null): Readonly<Record<string, 
   return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
     ? parsed as Readonly<Record<string, unknown>>
     : null
+}
+
+function frontendRequestConflictCode(route: string):
+  'SESSION_REQUEST_KEY_CONFLICT' | 'MESSAGE_REQUEST_KEY_CONFLICT' {
+  return route === '/api/v1/tasks/:task_id/sessions'
+    ? 'SESSION_REQUEST_KEY_CONFLICT'
+    : 'MESSAGE_REQUEST_KEY_CONFLICT'
 }
 
 function concurrencyConflict(left: ConcurrencyAnalysis, right: ConcurrencyAnalysis): boolean {
