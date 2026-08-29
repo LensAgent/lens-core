@@ -35,6 +35,10 @@ import type { HttpTraceRecorder, HttpTraceStart } from '../modules/observability
 import type { MetricsRegistry } from '../modules/observability/metrics.js'
 import { tryWriteLog, type StructuredLogRecorder } from '../modules/observability/structured-log.js'
 import { resolveConfiguredModelHarnessProfile } from '../modules/model/model-profile.js'
+import {
+  assertModelCredentialAvailable,
+  modelCredentialStatus
+} from '../modules/model/model-gateway.js'
 import type { ProjectRegistry } from '../modules/project/registry.js'
 import type { ProjectRuntimeManager } from '../modules/project/runtime-manager.js'
 import { currentProjectComponents, projectComponentsContext } from '../modules/project/context.js'
@@ -914,7 +918,8 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       frontendReplay: frontendIngress(request, key, {
         task_id: request.params.task_id,
         ...request.body
-      })
+      }),
+      beforeCreate: () => assertModelCredentialAvailable(current, model)
     })
     const session = created.response
     const rootAgent = session.agent as Readonly<Record<string, unknown>>
@@ -999,6 +1004,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       throw lensError('POLICY_PRESET_MISSING', 'The selected Policy preset does not exist.', 409)
     }
     assertModelSelection(current, model, modelReasoningEffort, role.providerRouting.fallback)
+    assertModelCredentialAvailable(current, model)
     const agent = await dependencies.store.createAgent({
       taskId: String(session.task_id),
       parentAgentId: request.body.parent_agent_id,
@@ -1049,6 +1055,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
       throw lensError('POLICY_PRESET_MISSING', 'The selected Policy preset does not exist.', 409)
     }
     assertModelSelection(current, model, modelReasoningEffort, role.providerRouting.fallback)
+    assertModelCredentialAvailable(current, model)
     const agent = await dependencies.store.createAgent({
       taskId: request.params.task_id,
       name: request.body.name,
@@ -1134,7 +1141,8 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
         agent_id: request.params.agent_id,
         text: request.body.text
       }),
-      text: request.body.text
+      text: request.body.text,
+      beforeCreate: () => assertAgentModelCredentialAvailable(dependencies, request.params.agent_id)
     })
     dependencies.agentRuntime.kick(request.params.agent_id)
     return reply.status(202).send(success(response, request.id))
@@ -1156,6 +1164,7 @@ export function createServer(input: ServerConstructorDependencies): FastifyInsta
   app.post('/api/v1/agents/:agent_id/retry', { schema: { params: IdParams('agent_id'), body: Type.Object({
     failed_run_id: Id, expected_failed_run_revision: Revision
   }, { additionalProperties: false }) } }, async (request, reply) => {
+    assertAgentModelCredentialAvailable(dependencies, request.params.agent_id)
     const run = await dependencies.store.retryRun(
       request.params.agent_id,
       request.body.failed_run_id,
@@ -2440,7 +2449,9 @@ function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<s
       const modelReference = modelReferenceForProviderModel(providerId, modelId)
       const profile = resolveConfiguredModelHarnessProfile(config, modelReference)
       return {
+        provider_id: providerId,
         model_reference: modelReference,
+        credential_status: modelCredentialStatus(config, modelReference),
         allowed_reasoning_efforts: [...profile.effort.allowed],
         default_reasoning_effort: profile.effort.default,
         harness_profile_id: model.harnessProfile ?? profile.id,
@@ -2504,6 +2515,12 @@ function buildConfigOptions(dependencies: ServerDependencies): Readonly<Record<s
     })),
     effect_scope_descriptions: effectScopeDescriptions
   }
+}
+
+function assertAgentModelCredentialAvailable(dependencies: ServerDependencies, agentId: string): void {
+  const detail = dependencies.store.agentDetail(agentId)
+  const agent = detail.agent as Readonly<Record<string, unknown>>
+  assertModelCredentialAvailable(dependencies.config.current, String(agent.model_reference))
 }
 
 function modelProfileOption(profile: {
