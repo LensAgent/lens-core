@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Lens Core 持久化、revision 与事件关系图",
+    "locale": "zh-CN",
+    "output": "lens-core-v2-persistence-event-graph.html",
+    "quality_profile": "showcase",
+    "viewBox": [1280, 630],
+    "views": [
+      { "id": "write", "label": "事务写入", "focus": ["route", "store", "resources", "instance", "commit"], "note": "Store.#write 在一个 SQLite 事务内写资源并使 instance.revision 加一。" },
+      { "id": "schema", "label": "持久化模型", "focus": ["resources", "instance"], "note": "六张资源表保存领域对象，instance 是全局 revision 的单行表。" },
+      { "id": "observe", "label": "提交后同步", "focus": ["commit", "events", "client", "route", "store"], "note": "SQLite 提交后才发布 Project-scoped ChangeSet，客户端再回读快照。" }
+    ]
+  },
+  "components": [
+    { "id": "route", "type": "backend", "label": "Resource Route", "sublabel": "CRUD, message, call", "tag": "/api/v2", "pos": [60, 250], "size": [180, 72] },
+    { "id": "store", "type": "backend", "label": "Store.#write", "sublabel": "canonical transaction", "tag": "state boundary", "pos": [310, 250], "size": [190, 72] },
+    { "id": "resources", "type": "database", "label": "Resource Rows", "sublabel": "six entity tables", "tag": "STRICT + foreign keys", "pos": [570, 135], "size": [190, 72] },
+    { "id": "instance", "type": "database", "label": "instance", "sublabel": "global revision", "tag": "id = 1", "pos": [570, 385], "size": [190, 72] },
+    { "id": "commit", "type": "messagebus", "label": "Committed State", "sublabel": "resource rows + revision", "tag": "SQLite fact", "pos": [835, 135], "size": [190, 72] },
+    { "id": "events", "type": "messagebus", "label": "EventBus", "sublabel": "Project-filtered ChangeSet", "tag": "in memory", "pos": [835, 385], "size": [190, 72] },
+    { "id": "client", "type": "external", "label": "SSE + Snapshot Client", "sublabel": "event then reread", "tag": "revision aware", "pos": [1080, 250], "size": [180, 72] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "Lens Core process", "wraps": ["route", "store", "resources", "instance", "commit", "events"] }
+  ],
+  "connections": [
+    { "id": "route-store", "from": "route", "to": "store", "label": "validated command", "variant": "emphasis", "labelAt": [275, 336] },
+    { "id": "store-resources", "from": "store", "to": "resources", "label": "resource mutation", "variant": "emphasis" },
+    { "id": "store-instance", "from": "store", "to": "instance", "label": "revision +1", "variant": "emphasis" },
+    { "id": "resources-commit", "from": "resources", "to": "commit", "label": "row writes", "variant": "default" },
+    { "id": "instance-commit", "from": "instance", "to": "commit", "label": "same transaction", "variant": "emphasis" },
+    { "id": "commit-events", "from": "commit", "to": "events", "label": "post-commit ChangeSet", "variant": "dashed", "labelAt": [930, 221] },
+    { "id": "events-client", "from": "events", "to": "client", "label": "matching Project SSE", "variant": "dashed" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "SQLite 模型", "items": ["七张 STRICT 表：instance、projects、workspaces、tasks、agents、messages、calls", "Project 拥有 Workspace、Task 和 Call；Task 拥有 Agent；Agent 拥有 Message 并可拥有子 Agent", "外键会级联删除 Project/Task/Agent，引用的 Workspace 则受到 RESTRICT"] },
+    { "dot": "emerald", "title": "状态与并发", "items": ["Project 和 Task 更新需要 expectedRevision", "创建 Project 同时创建一个默认 Workspace；部分唯一索引确保每个 Project 最多一个默认 Workspace", "Snapshot 返回 Project、Workspace、Task、Agent 和 Call；Message 保持 Agent 作用域"] },
+    { "dot": "violet", "title": "事件边界", "items": ["成功 Store.#write 每次只使 instance.revision 加一", "EventBus.publish 在 SQLite 事务提交后发生", "EventBus 与 SSE 不持久化也不补发；客户端用事件中的 revision 触发快照回读"] }
+  ]
+}
