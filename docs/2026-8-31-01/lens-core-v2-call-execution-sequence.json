@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "Lens Core Call 持久化与本地执行",
+    "locale": "zh-CN",
+    "output": "lens-core-v2-call-execution-sequence.html",
+    "quality_profile": "showcase",
+    "column_fit": "spread",
+    "viewBox": [1080, 590],
+    "views": [
+      { "id": "accept", "label": "先持久化", "focus": ["client", "http", "store"], "note": "Route 写入 queued Call 后启动 Runner，并在 HTTP 202 中返回 Call。" },
+      { "id": "run", "label": "本地执行", "focus": ["http", "runner", "store", "io"], "note": "Runner 先 CAS 到 running，再在 Store 事务外执行选择的 Capability。" },
+      { "id": "terminal", "label": "终态写回", "focus": ["runner", "store"], "note": "输出或异常都尝试通过 Store.transitionCall 写为 completed 或 failed。" }
+    ]
+  },
+  "participants": [
+    { "id": "client", "type": "external", "label": "Client", "sublabel": "verified caller" },
+    { "id": "http", "type": "backend", "label": "Fastify", "sublabel": "POST /calls" },
+    { "id": "store", "type": "database", "label": "Store", "sublabel": "SQLite state" },
+    { "id": "runner", "type": "backend", "label": "CallRunner", "sublabel": "process-local" },
+    { "id": "io", "type": "external", "label": "Local I/O", "sublabel": "files or process" }
+  ],
+  "segments": [
+    { "from": 150, "to": 276, "label": "接受与入队" },
+    { "from": 292, "to": 430, "label": "Runner 执行" },
+    { "from": 420, "to": 510, "label": "结果写回" }
+  ],
+  "messages": [
+    { "id": "post", "from": "client", "to": "http", "y": 180, "label": "POST /calls (workspaceId, capability, input)", "variant": "emphasis" },
+    { "id": "create", "from": "http", "to": "store", "y": 220, "label": "create Call state=queued", "variant": "emphasis" },
+    { "id": "accepted", "from": "http", "to": "client", "y": 260, "label": "202 + queued Call", "variant": "return" },
+    { "id": "start", "from": "http", "to": "runner", "y": 320, "label": "run(projectId, callId)", "variant": "dashed" },
+    { "id": "running", "from": "runner", "to": "store", "y": 360, "label": "transition queued -> running", "variant": "emphasis" },
+    { "id": "workspace", "from": "runner", "to": "store", "y": 400, "label": "get Workspace root", "variant": "default" },
+    { "id": "execute", "from": "runner", "to": "io", "y": 418, "label": "execute selected capability", "variant": "default" },
+    { "id": "result", "from": "io", "to": "runner", "y": 465, "label": "JSON output or error", "variant": "return" },
+    { "id": "terminal", "from": "runner", "to": "store", "y": 500, "label": "transition terminal state", "variant": "emphasis" }
+  ],
+  "activations": [
+    { "participant": "http", "from": 174, "to": 326, "type": "backend" },
+    { "participant": "store", "from": 214, "to": 406, "type": "database" },
+    { "participant": "runner", "from": 314, "to": 506, "type": "backend" },
+    { "participant": "io", "from": 412, "to": 471, "type": "external" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "Ordering", "items": ["The Route validates text/JSON input, commits a queued Call, invokes CallRunner without awaiting it, then returns 202", "CallRunner keeps a process-local active callId Set and returns when the first queued -> running transition fails", "Store.transitionCall performs the expected-state check and emits post-commit ChangeSet"] },
+    { "dot": "emerald", "title": "Capability Boundary", "items": ["Built-ins are echo, read_file, write_file, list_files and run_command", "File paths must remain below the first Workspace root; run_command uses spawn(command, args) with shell: false", "Nonzero process exits are completed JSON output; no timeout, retry, output cap or child-process cancellation exists"] }
+  ]
+}
