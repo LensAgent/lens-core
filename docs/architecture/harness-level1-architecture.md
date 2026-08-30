@@ -2,7 +2,7 @@
 
 # Lens Harness 一级架构
 
-状态：端到端总览。
+状态：端到端设计参考，不是当前执行基线。实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
 
 Lens 是单用户、单设备的 Agent 执行系统。Lens Kernel 负责状态、事务、调度、Policy、Recovery 和一致性。外围 Adapter 连接模型、Capability、执行环境、协议、持久化和观测系统。
 
@@ -19,7 +19,7 @@ v1 声明支持 Windows、Linux 和 macOS。当前验收目标是 Windows 11 x64
 5. Tool Call 如何实时解析和有序并发。
 6. Result、事件和恢复如何工作。
 
-行为边界见 [Level 2 架构](./harness-level2-architecture.md)。实现细节见 [Level 3 架构](./harness-level3-architecture.md)。
+行为设计意图见 [Level 2 架构](./harness-level2-architecture.md)。实现设计参考见 [Level 3 架构](./harness-level3-architecture.md)。
 
 ## 1. Access
 

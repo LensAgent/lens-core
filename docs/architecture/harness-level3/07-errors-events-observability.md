@@ -2,7 +2,7 @@
 
 # 07 错误、事件和监控
 
-状态：RuntimeEvent 基础字段、Snapshot/SSE 握手、漏失检测、轮转 JSONL 结构化日志、Prometheus 文本指标和有界进程内 HTTP Trace 是稳定合同。扩展事件、外部 Collector 和诊断正文设计暂定。
+状态：设计参考，不是当前执行基线。RuntimeEvent 基础字段、Snapshot/SSE 握手、漏失检测、轮转 JSONL 结构化日志、Prometheus 文本指标和有界进程内 HTTP Trace 是本文记录的设计意图；实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
 
 本册定义当前错误合同、Snapshot、RuntimeEvent、结构化日志目标和健康检查。SQLite 已提交 Canonical State 仍是唯一业务事实源。Lens 不使用 Event Sourcing；事件与日志不能重建或推进业务状态。
 

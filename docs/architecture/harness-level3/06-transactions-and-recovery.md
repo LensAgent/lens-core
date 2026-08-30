@@ -2,6 +2,8 @@
 
 # 06 事务与恢复
 
+状态：设计参考，不是当前执行基线。实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
+
 本册定义 Canonical State 的 Store Command、提交顺序、有序分区、Yield、Cancel 和 Recovery。
 
 本册的生命周期叙述使用 canonical `state`/`outcome`。Migration 008 起 Store 只以 canonical 字段作为业务 authority，canonical-to-legacy trigger 维护 version 1 至 version 6 transition column shadow；文中出现 `MODEL_STREAMING`、`WAITING_CALLS`、`WAITING_REVIEW`、`WAITING_USER`、`EXECUTING`、`COMPLETED` 或 `YIELDED` 时，除非明确标注为物理兼容列，均不得驱动 guard、查询或状态迁移。Call 终态 statement 必须同时 seed 旧 `state='COMPLETED'` 与 outcome，以满足 trigger 运行前的旧 CHECK。

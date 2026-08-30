@@ -1,0 +1,274 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "lens-core 运行时架构",
+    "locale": "zh-CN",
+    "output": "lens-core-runtime-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/LensAgent/lens-core.git",
+      "revision": "96c1bec206506db58f5588dce8fb2be0ba7be44c"
+    },
+    "views": [
+      {
+        "id": "ingress-and-scope",
+        "label": "入口与 Project scope",
+        "focus": ["client", "access", "bootstrap", "agent", "store", "events"],
+        "note": "从设备白名单入口到按 Project 选择的运行时与 Snapshot/SSE。"
+      },
+      {
+        "id": "model-turn",
+        "label": "模型轮次",
+        "focus": ["agent", "context", "model", "store"],
+        "note": "跟踪 Full Context、Work Context、冻结请求和独立 ModelAttempt。"
+      },
+      {
+        "id": "tool-execution",
+        "label": "Tool 执行",
+        "focus": ["agent", "capability", "execution", "executor", "store", "storage"],
+        "note": "跟踪 Policy、Claim、分区、Executor RPC 和 Result/Artifact。"
+      },
+      {
+        "id": "durability-and-recovery",
+        "label": "持久化与恢复",
+        "focus": ["bootstrap", "execution", "store", "storage", "events"],
+        "note": "突出单一 SQLite Canonical State、state_revision、Recovery 和临时事件。"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "客户端",
+      "sublabel": "Web / CLI / Ext.",
+      "tag": "HTTP / HTTPS",
+      "pos": [40, 350],
+      "size": [140, 82]
+    },
+    {
+      "id": "access",
+      "type": "security",
+      "label": "Access Server",
+      "sublabel": "Fastify HTTP + SSE",
+      "tag": "pair.json + Project header",
+      "sources": [
+        { "path": "apps/server/src/http/server.ts", "line": 427 },
+        { "path": "apps/server/src/http/server.ts", "line": 451 },
+        { "path": "apps/server/src/modules/access/pair-store.ts", "line": 77 }
+      ],
+      "pos": [210, 350],
+      "size": [180, 82]
+    },
+    {
+      "id": "bootstrap",
+      "type": "backend",
+      "label": "Launch + ProjectRuntimeManager",
+      "sublabel": "Config / Registry / Runtime",
+      "tag": "shared resources",
+      "sources": [
+        { "path": "apps/lens/src/launch.ts", "line": 53 },
+        { "path": "apps/server/src/modules/project/runtime-manager.ts", "line": 91 },
+        { "path": "apps/server/src/modules/project/runtime-manager.ts", "line": 287 }
+      ],
+      "pos": [420, 110],
+      "size": [190, 88]
+    },
+    {
+      "id": "agent",
+      "type": "backend",
+      "label": "Agent Runtime",
+      "sublabel": "Run / Step / Attempt",
+      "tag": "Agent + Executive",
+      "sources": [
+        { "path": "apps/server/src/modules/agent/runtime.ts", "line": 200 },
+        { "path": "apps/server/src/modules/agent/runtime.ts", "line": 1447 },
+        { "path": "apps/server/src/modules/agent/executive-runtime.ts", "line": 88 }
+      ],
+      "pos": [420, 350],
+      "size": [180, 88]
+    },
+    {
+      "id": "context",
+      "type": "backend",
+      "label": "Context Engine + Compiler",
+      "sublabel": "Full -> Work -> Request",
+      "tag": "Universal TEL / Profile",
+      "sources": [
+        { "path": "apps/server/src/modules/context/builder.ts", "line": 532 },
+        { "path": "apps/server/src/modules/context/builder.ts", "line": 572 },
+        { "path": "apps/server/src/modules/agent/runtime.ts", "line": 1479 }
+      ],
+      "pos": [640, 110],
+      "size": [190, 88]
+    },
+    {
+      "id": "model",
+      "type": "cloud",
+      "label": "Model Gateway + Adapters",
+      "sublabel": "AI SDK adapters",
+      "tag": "provider/model",
+      "sources": [
+        { "path": "apps/server/src/modules/model/model-gateway.ts", "line": 58 },
+        { "path": "apps/server/src/modules/model/model-gateway.ts", "line": 107 },
+        { "path": "apps/server/src/modules/model/model-gateway.ts", "line": 240 }
+      ],
+      "pos": [860, 110],
+      "size": [190, 88]
+    },
+    {
+      "id": "capability",
+      "type": "backend",
+      "label": "Capability Registry + Policy",
+      "sublabel": "Catalog / Manifest / Schema",
+      "tag": "read_only ... full_access",
+      "sources": [
+        { "path": "apps/server/src/modules/capability/registry.ts", "line": 25 },
+        { "path": "apps/server/src/modules/capability/core.ts", "line": 93 },
+        { "path": "apps/server/src/modules/policy/policy.ts", "line": 10 }
+      ],
+      "pos": [630, 350],
+      "size": [190, 88]
+    },
+    {
+      "id": "execution",
+      "type": "backend",
+      "label": "Call Scheduler + Execution",
+      "sublabel": "Partition / Claim / Adapter",
+      "tag": "DirectCallRuntime",
+      "sources": [
+        { "path": "apps/server/src/modules/scheduler/concurrency.ts", "line": 78 },
+        { "path": "apps/server/src/modules/execution/direct-call-runtime.ts", "line": 172 },
+        { "path": "apps/server/src/modules/execution/direct-call-runtime.ts", "line": 225 }
+      ],
+      "pos": [850, 350],
+      "size": [190, 88]
+    },
+    {
+      "id": "executor",
+      "type": "backend",
+      "label": "Executor Process",
+      "sublabel": "gRPC workspace / terminal / git",
+      "tag": "ordinary OS process",
+      "sources": [
+        { "path": "apps/server/src/modules/executor/client.ts", "line": 110 },
+        { "path": "apps/executor/src/server.ts", "line": 262 },
+        { "path": "apps/executor/src/server.ts", "line": 438 }
+      ],
+      "pos": [850, 580],
+      "size": [190, 88]
+    },
+    {
+      "id": "store",
+      "type": "backend",
+      "label": "Store Actor",
+      "sublabel": "write queue / CAS",
+      "tag": "Canonical State",
+      "sources": [
+        { "path": "apps/server/src/modules/store/store.ts", "line": 233 },
+        { "path": "apps/server/src/modules/store/store.ts", "line": 9480 },
+        { "path": "apps/server/src/modules/store/store.ts", "line": 7450 }
+      ],
+      "pos": [1070, 350],
+      "size": [190, 88]
+    },
+    {
+      "id": "storage",
+      "type": "database",
+      "label": "SQLite WAL + Artifact files",
+      "sublabel": "better-sqlite3 / WAL / files",
+      "tag": "durable local state",
+      "sources": [
+        { "path": "apps/server/src/modules/store/database.ts", "line": 67 },
+        { "path": "apps/server/src/modules/project/runtime-manager.ts", "line": 432 },
+        { "path": "apps/server/src/modules/store/store.ts", "line": 4998 }
+      ],
+      "pos": [1070, 580],
+      "size": [190, 88]
+    },
+    {
+      "id": "events",
+      "type": "messagebus",
+      "label": "RuntimeEvent + Observability",
+      "sublabel": "SSE / logs / metrics / traces",
+      "tag": "non-canonical diagnostics",
+      "sources": [
+        { "path": "apps/server/src/modules/events/event-bus.ts", "line": 46 },
+        { "path": "apps/server/src/http/server.ts", "line": 2548 },
+        { "path": "apps/server/src/http/server.ts", "line": 1870 }
+      ],
+      "pos": [1070, 110],
+      "size": [190, 88]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "lens-core 主进程",
+      "wraps": [
+        "access",
+        "bootstrap",
+        "agent",
+        "context",
+        "model",
+        "capability",
+        "execution",
+        "store",
+        "storage",
+        "events"
+      ],
+      "pad": 34
+    },
+    {
+      "kind": "region",
+      "label": "独立 Executor 进程",
+      "wraps": ["executor"],
+      "pad": 22
+    }
+  ],
+  "connections": [
+    { "id": "client-access", "from": "client", "to": "access", "label": "HTTP / HTTPS", "variant": "emphasis", "labelDy": -42 },
+    { "id": "access-agent", "from": "access", "to": "agent", "label": "TrustedIngress", "variant": "security", "labelDy": -55, "labelDx": 340 },
+    { "id": "access-store", "from": "access", "to": "store", "label": "Snapshot / CAS / history", "variant": "dashed", "fromSide": "bottom", "toSide": "right", "via": [[300, 700], [1340, 700], [1340, 394]] },
+    { "id": "events-access", "from": "events", "to": "access", "label": "SSE subscription", "variant": "dashed", "fromSide": "right", "toSide": "top", "via": [[1340, 154], [1340, 20], [300, 20]] },
+    { "id": "bootstrap-agent", "from": "bootstrap", "to": "agent", "label": "lazy ProjectRuntime", "fromSide": "bottom", "toSide": "top" },
+    { "id": "agent-context", "from": "agent", "to": "context", "label": "BeginStep / Context Source", "variant": "emphasis", "labelDx": 180 },
+    { "id": "context-model", "from": "context", "to": "model", "label": "Frozen Provider Request", "variant": "emphasis", "labelDy": -48 },
+    { "id": "model-agent", "from": "model", "to": "agent", "label": "text / thinking / tool stream", "variant": "emphasis", "fromSide": "top", "toSide": "right", "via": [[955, 50], [620, 50], [620, 394]] },
+    { "id": "agent-capability", "from": "agent", "to": "capability", "label": "Manifest / resolve / validate", "labelDy": 58 },
+    { "id": "capability-execution", "from": "capability", "to": "execution", "label": "dispatch", "labelDy": 100, "labelDx": -100 },
+    { "id": "execution-executor", "from": "execution", "to": "executor", "label": "gRPC RPC", "variant": "emphasis", "fromSide": "bottom", "toSide": "left", "via": [[945, 500], [810, 500], [810, 624]] },
+    { "id": "execution-store", "from": "execution", "to": "store", "label": "Result / Artifact metadata", "fromSide": "top", "toSide": "top", "via": [[945, 300], [1165, 300]] },
+    { "id": "execution-storage", "from": "execution", "to": "storage", "label": "Artifact bytes", "variant": "dashed", "fromSide": "right", "toSide": "left", "via": [[1060, 394], [1060, 624]] },
+    { "id": "store-storage", "from": "store", "to": "storage", "label": "short SQLite WAL tx", "variant": "emphasis", "fromSide": "bottom", "toSide": "top", "labelDy": 45 },
+    { "id": "store-events", "from": "store", "to": "events", "label": "entity.changed + revision", "variant": "dashed", "fromSide": "right", "toSide": "right", "via": [[1290, 394], [1290, 154]] }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "入口与边界",
+      "items": [
+        "pair.json -> TrustedIngress；X-Lens-Project-Id 选择 Active Project。",
+        "独立 Executor gRPC 进程负责文件、终端和 git 操作。"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "模型轮次",
+      "items": [
+        "Full Context -> Work Context -> Frozen Provider Request。",
+        "每次请求独立 ModelAttempt；完整 Tool block 保留 call_ordinal。"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "执行、事实与通知",
+      "items": [
+        "Policy 与并发安全分开判断；Call 先持久化，再经 Partition / Claim 派发。",
+        "Store 是 SQLite / Canonical State；state_revision 驱动 Snapshot 与 SSE。",
+        "RuntimeEvent、日志、指标只作通知或诊断。"
+      ]
+    }
+  ]
+}

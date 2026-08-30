@@ -2,6 +2,8 @@
 
 # 03 SQLite 与数据存储
 
+状态：设计参考，不是当前执行基线。实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
+
 本册定义 SQLite Canonical State 所有权、核心 DDL、索引、Message 复制、Result 引用和 Artifact 文件。
 
 本册前半部分保留 version 1 至 version 6 的 DDL 兼容列和约束名称，以说明现有数据库如何无损升级。Migration 007 增加并 backfill lifecycle projection；migration 008 起 canonical 字段成为唯一写入与查询权威：Run、Step、ModelAttempt 使用 `state`/`outcome`，Call 使用 `lifecycle_state`/`wait_reason`/`outcome`，并用 `yielded_at` 表示 Result 是否已经交付。旧 `status`、旧 Call `state`、`WAITING_REVIEW`、`WAITING_USER`、`EXECUTING`、`COMPLETED` 和 `YIELDED` 只作为物理 compatibility shadow 或旧 CHECK 的输入保留。

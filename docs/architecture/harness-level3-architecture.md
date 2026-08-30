@@ -2,9 +2,9 @@
 
 # Lens Harness 三级架构
 
-状态：实现必须遵守本文和八个分册。
+状态：实现设计参考，不是当前执行基线。实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
 
-本文把 [Level 2 架构](./harness-level2-architecture.md) 转换为 TypeScript 模块、HTTP 合同、SQLite 结构、事务和测试责任。Level 2 与 Level 3 冲突时，以 Level 2 为准。
+本文把 [Level 2 架构](./harness-level2-architecture.md) 中的设计意图映射为 TypeScript 模块、HTTP 合同、SQLite 结构、事务和测试责任。本文不建立当前实现优先级；与项目代码冲突时，以项目代码为根，并将差异视为文档偏差。
 
 ## 阅读指南
 
@@ -199,6 +199,6 @@ test/
 
 ## 8. 扩展准入
 
-扩展 RuntimeEvent、外部日志接收器、外部指标协议、Trace Exporter、采样、OTLP 和诊断正文仍是待定项。RuntimeEvent 基础字段、Snapshot/SSE 握手、轮转 JSONL、Prometheus 0.0.4 Route 和有界进程内 HTTP Trace 已经固定。07 分册定义当前实现基线。
+扩展 RuntimeEvent、外部日志接收器、外部指标协议、Trace Exporter、采样、OTLP 和诊断正文仍是待定项。RuntimeEvent 基础字段、Snapshot/SSE 握手、轮转 JSONL、Prometheus 0.0.4 Route 和有界进程内 HTTP Trace 是本文记录的设计参考。当前实现仍以项目代码为根。
 
 Agent IR、Context Object、User Intent Ledger、Evidence、Progress Guard、Checkpoint、Verification Contract、Completion Gate、Capability Virtualization、Worktree/Write Lease、AgentOps、ACP/A2A/AG-UI Adapter 和 Remote Execution 都使用统一架构，不按发布版本分组。08 分册定义它们的 Conformance Test 和 Differential Benchmark 门槛。扩展不得破坏 I1-I14，也不得建立隐藏 Memory、集中控制平面、新 Agent 实体或第二套状态机。

@@ -2,17 +2,17 @@
 
 # Lens 统一语境
 
-本文定义 `lens-core` 的统一术语、状态和对象关系。本文用于检索，不替代 Architecture。
+本文汇总 `lens-core` 的统一术语、状态和对象关系，用于检索和沟通。本文不是实现合同；当前执行行为以项目源码、migration、配置和可复核运行结果为准。
 
-## 规范来源
+## 执行基线与文档角色
 
-| 优先级 | 文档 | 作用 |
-|---:|---|---|
-| 1 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) | 定义系统行为、不变量和验收范围 |
-| 2 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) | 定义 TypeScript、HTTP、数据库、事务、测试和交付方法 |
-| 3 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) | 解释端到端主路径 |
+| 文档 | 作用 |
+|---|---|
+| 项目源码、`packages/` 合同、SQLite migration、配置、脚本和运行结果 | 当前执行基线，以项目代码为根 |
+| [Level 1 架构](./docs/architecture/harness-level1-architecture.md)、[Level 2 架构](./docs/architecture/harness-level2-architecture.md)、[Level 3 架构](./docs/architecture/harness-level3-architecture.md) | 设计意图和验收参考，不是执行基线 |
+| `CONTEXT.md` | 术语索引，不替代代码或 Architecture |
 
-Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 只保存历史资料。
+Architecture 与代码冲突时，以代码确认当前行为，并记录文档偏差。`waste/` 只保存历史资料。
 
 ## 产品与进程
 
