@@ -15,5 +15,5 @@
     "types": ["node"],
     "skipLibCheck": true
   },
-  "include": ["apps/**/*.ts", "packages/**/*.ts"]
+  "include": ["apps/lens/**/*.ts"]
 }
