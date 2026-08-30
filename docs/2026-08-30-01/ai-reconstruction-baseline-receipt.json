@@ -1,0 +1,43 @@
+{
+  "format": "lens-core-ai-reconstruction-baseline-receipt-v2",
+  "revision": "016af7f6d29df3360ead85427ebfbac429326b74",
+  "generatedAt": "2026-08-30T15:16:39.5507484Z",
+  "sourceIndex": {
+    "files": 101,
+    "hashMismatches": 0,
+    "ok": true
+  },
+  "moduleGraph": {
+    "modules": 74,
+    "format": "lens-core-ai-reconstruction-module-graph-v2",
+    "missingFiles": 0,
+    "ok": true
+  },
+  "routes": {
+    "declarations": 118,
+    "literalLineMismatches": 0,
+    "ok": true
+  },
+  "migrations": {
+    "files": 14,
+    "hashMismatches": 0,
+    "applicationOrderEntries": 14,
+    "ok": true
+  },
+  "configSchema": {
+    "parsed": true,
+    "bytes": 38028,
+    "ok": true
+  },
+  "executorProtocol": {
+    "catalogRpcs": 14,
+    "protoRpcs": 14,
+    "ok": true
+  },
+  "testIndex": {
+    "files": 7,
+    "hashMismatches": 0,
+    "ok": true
+  },
+  "overallOk": true
+}

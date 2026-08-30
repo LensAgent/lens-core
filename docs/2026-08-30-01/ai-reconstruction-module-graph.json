@@ -1,0 +1,6114 @@
+{
+  "format": "lens-core-ai-reconstruction-module-graph-v2",
+  "revision": "016af7f6d29df3360ead85427ebfbac429326b74",
+  "moduleCount": 74,
+  "note": "Import blocks include multiline TypeScript declarations. Exports and method line numbers are static source indexes; read source bodies for semantics.",
+  "modules": [
+    {
+      "path": "apps/executor/src/commands.ts",
+      "imports": [
+        {
+          "line": 6,
+          "specifier": "node:child_process"
+        },
+        {
+          "line": 8,
+          "specifier": "node:path"
+        },
+        {
+          "line": 9,
+          "specifier": "./project-fs.js"
+        },
+        {
+          "line": 10,
+          "specifier": "../../server/src/modules/execution/process-environment.js"
+        },
+        {
+          "line": 11,
+          "specifier": "./process-tree.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 13,
+          "kind": "interface",
+          "name": "CommandResult"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/executor/src/process-tree.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:child_process"
+        },
+        {
+          "line": 2,
+          "specifier": "../../server/src/modules/execution/process-environment.js"
+        }
+      ],
+      "exports": [],
+      "classMethods": []
+    },
+    {
+      "path": "apps/executor/src/project-fs.ts",
+      "imports": [
+        {
+          "line": 12,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 14,
+          "specifier": "node:path"
+        },
+        {
+          "line": 15,
+          "specifier": "node:vm"
+        }
+      ],
+      "exports": [
+        {
+          "line": 17,
+          "kind": "class",
+          "name": "ExecutorError"
+        },
+        {
+          "line": 24,
+          "kind": "interface",
+          "name": "WorkspaceFile"
+        },
+        {
+          "line": 241,
+          "kind": "function",
+          "name": "globMatcher"
+        },
+        {
+          "line": 269,
+          "kind": "function",
+          "name": "createSearchRegExp"
+        },
+        {
+          "line": 284,
+          "kind": "function",
+          "name": "testSearchRegExp"
+        },
+        {
+          "line": 384,
+          "kind": "function",
+          "name": "positiveLimit"
+        },
+        {
+          "line": 388,
+          "kind": "function",
+          "name": "compareCodePoint"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/executor/src/search.ts",
+      "imports": [],
+      "exports": [
+        {
+          "line": 8,
+          "kind": "interface",
+          "name": "SearchResultItem"
+        },
+        {
+          "line": 14,
+          "kind": "class",
+          "name": "SearchNotConfiguredError"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/executor/src/server.ts",
+      "imports": [
+        {
+          "line": 20,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 22,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 23,
+          "specifier": "@grpc/grpc-js"
+        },
+        {
+          "line": 24,
+          "specifier": "@grpc/proto-loader"
+        },
+        {
+          "line": 25,
+          "specifier": "node:url"
+        },
+        {
+          "line": 26,
+          "specifier": "node:path"
+        },
+        {
+          "line": 27,
+          "specifier": "../../server/src/modules/access/pair-store.js"
+        },
+        {
+          "line": 28,
+          "specifier": "../../server/src/modules/access/client-identity.js"
+        },
+        {
+          "line": 29,
+          "specifier": "./project-fs.js"
+        },
+        {
+          "line": 41,
+          "specifier": "./commands.js"
+        },
+        {
+          "line": 42,
+          "specifier": "./search.js"
+        }
+      ],
+      "exports": [],
+      "classMethods": []
+    },
+    {
+      "path": "apps/lens/src/entry/bun.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../launch.js"
+        }
+      ],
+      "exports": [],
+      "classMethods": []
+    },
+    {
+      "path": "apps/lens/src/entry/node.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../launch.js"
+        }
+      ],
+      "exports": [],
+      "classMethods": []
+    },
+    {
+      "path": "apps/lens/src/launch.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 2,
+          "specifier": "node:net"
+        },
+        {
+          "line": 3,
+          "specifier": "node:path"
+        },
+        {
+          "line": 4,
+          "specifier": "node:https"
+        },
+        {
+          "line": 5,
+          "specifier": "fastify"
+        },
+        {
+          "line": 6,
+          "specifier": "../../server/src/http/server.js"
+        },
+        {
+          "line": 11,
+          "specifier": "../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 17,
+          "specifier": "../../server/src/modules/access/pair-store.js"
+        },
+        {
+          "line": 18,
+          "specifier": "../../server/src/modules/adapters/manifests.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../../server/src/modules/config/runtime.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../../server/src/modules/events/event-bus.js"
+        },
+        {
+          "line": 25,
+          "specifier": "../../server/src/modules/observability/agent-ops.js"
+        },
+        {
+          "line": 26,
+          "specifier": "../../server/src/modules/observability/http-trace.js"
+        },
+        {
+          "line": 27,
+          "specifier": "../../server/src/modules/observability/metrics.js"
+        },
+        {
+          "line": 28,
+          "specifier": "../../server/src/modules/executor/client.js"
+        },
+        {
+          "line": 29,
+          "specifier": "../../server/src/modules/executor/identity.js"
+        },
+        {
+          "line": 30,
+          "specifier": "../../server/src/modules/observability/rotating-jsonl-sink.js"
+        },
+        {
+          "line": 34,
+          "specifier": "../../server/src/modules/observability/structured-log.js"
+        },
+        {
+          "line": 35,
+          "specifier": "../../server/src/modules/project/registry.js"
+        },
+        {
+          "line": 36,
+          "specifier": "../../server/src/modules/project/runtime-manager.js"
+        },
+        {
+          "line": 41,
+          "specifier": "../../server/src/modules/project/types.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 43,
+          "kind": "interface",
+          "name": "LaunchOptions"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/lens/src/storage-rebuild.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 2,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 3,
+          "specifier": "node:path"
+        },
+        {
+          "line": 4,
+          "specifier": "../../server/src/modules/store/database.js"
+        },
+        {
+          "line": 5,
+          "specifier": "../../server/src/modules/store/event-log.js"
+        }
+      ],
+      "exports": [],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/http/openapi.ts",
+      "imports": [],
+      "exports": [
+        {
+          "line": 21,
+          "kind": "class",
+          "name": "OpenApiRouteRegistry"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 40,
+          "name": "document",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/http/server.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:https"
+        },
+        {
+          "line": 2,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 3,
+          "specifier": "fastify"
+        },
+        {
+          "line": 8,
+          "specifier": "@fastify/ajv-compiler"
+        },
+        {
+          "line": 9,
+          "specifier": "@sinclair/typebox"
+        },
+        {
+          "line": 10,
+          "specifier": "@fastify/type-provider-typebox"
+        },
+        {
+          "line": 11,
+          "specifier": "./openapi.js"
+        },
+        {
+          "line": 12,
+          "specifier": "../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 21,
+          "specifier": "../shared/codec.js"
+        },
+        {
+          "line": 22,
+          "specifier": "../modules/access/client-identity.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../modules/access/pair-store.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../modules/agent/runtime.js"
+        },
+        {
+          "line": 25,
+          "specifier": "../modules/capability/registry.js"
+        },
+        {
+          "line": 26,
+          "specifier": "../modules/config/runtime.js"
+        },
+        {
+          "line": 27,
+          "specifier": "../modules/config/schema.js"
+        },
+        {
+          "line": 31,
+          "specifier": "../modules/execution/direct-call-runtime.js"
+        },
+        {
+          "line": 32,
+          "specifier": "../modules/events/event-bus.js"
+        },
+        {
+          "line": 33,
+          "specifier": "../modules/observability/agent-ops.js"
+        },
+        {
+          "line": 34,
+          "specifier": "../modules/observability/http-trace.js"
+        },
+        {
+          "line": 35,
+          "specifier": "../modules/observability/metrics.js"
+        },
+        {
+          "line": 36,
+          "specifier": "../modules/observability/structured-log.js"
+        },
+        {
+          "line": 37,
+          "specifier": "../modules/model/model-profile.js"
+        },
+        {
+          "line": 38,
+          "specifier": "../modules/model/model-gateway.js"
+        },
+        {
+          "line": 42,
+          "specifier": "../modules/project/registry.js"
+        },
+        {
+          "line": 43,
+          "specifier": "../modules/project/runtime-manager.js"
+        },
+        {
+          "line": 44,
+          "specifier": "../modules/project/context.js"
+        },
+        {
+          "line": 45,
+          "specifier": "../modules/project/types.js"
+        },
+        {
+          "line": 46,
+          "specifier": "../modules/executor/client.js"
+        },
+        {
+          "line": 47,
+          "specifier": "../modules/store/store.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 211,
+          "kind": "const",
+          "name": "MaintenanceRunBody"
+        },
+        {
+          "line": 389,
+          "kind": "interface",
+          "name": "ServerConstructorDependencies"
+        },
+        {
+          "line": 406,
+          "kind": "interface",
+          "name": "ServerDependencies"
+        },
+        {
+          "line": 419,
+          "kind": "interface",
+          "name": "ReadinessBlocker"
+        },
+        {
+          "line": 424,
+          "kind": "interface",
+          "name": "ReadinessState"
+        },
+        {
+          "line": 429,
+          "kind": "function",
+          "name": "createReadinessState"
+        },
+        {
+          "line": 433,
+          "kind": "function",
+          "name": "createServer"
+        },
+        {
+          "line": 1989,
+          "kind": "function",
+          "name": "createHealthOnlyServer"
+        },
+        {
+          "line": 2400,
+          "kind": "function",
+          "name": "validateIdempotencyKey"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/access/client-identity.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:crypto"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 3,
+          "specifier": "../../shared/codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 5,
+          "kind": "interface",
+          "name": "NativeClientIdentity"
+        },
+        {
+          "line": 12,
+          "kind": "interface",
+          "name": "BrowserClientIdentity"
+        },
+        {
+          "line": 18,
+          "kind": "type",
+          "name": "ClientIdentity"
+        },
+        {
+          "line": 42,
+          "kind": "function",
+          "name": "canonicalizeMac"
+        },
+        {
+          "line": 58,
+          "kind": "function",
+          "name": "identifyClient"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/access/pair-store.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 2,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 3,
+          "specifier": "node:path"
+        },
+        {
+          "line": 4,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 5,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 6,
+          "specifier": "../../shared/mutex.js"
+        },
+        {
+          "line": 7,
+          "specifier": "./client-identity.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 9,
+          "kind": "interface",
+          "name": "PairClientRecord"
+        },
+        {
+          "line": 29,
+          "kind": "class",
+          "name": "PairStore"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 54,
+          "name": "loadInitial",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 65,
+          "name": "reload",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 77,
+          "name": "authorize",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 90,
+          "name": "isVerified",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 98,
+          "name": "approve",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 135,
+          "name": "stopWatching",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 142,
+          "name": "#appendUnknown",
+          "visibility": "private"
+        },
+        {
+          "line": 199,
+          "name": "#replace",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/adapters/manifests.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 12,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 13,
+          "specifier": "../config/schema.js"
+        },
+        {
+          "line": 18,
+          "specifier": "../capability/effects.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 20,
+          "kind": "interface",
+          "name": "AdapterRuntimeTarget"
+        },
+        {
+          "line": 28,
+          "kind": "function",
+          "name": "createCapabilityAdapterManifest"
+        },
+        {
+          "line": 53,
+          "kind": "function",
+          "name": "createProviderAdapterManifest"
+        },
+        {
+          "line": 77,
+          "kind": "function",
+          "name": "providerAdapterId"
+        },
+        {
+          "line": 81,
+          "kind": "function",
+          "name": "coreRuntimeAdapterManifests"
+        },
+        {
+          "line": 143,
+          "kind": "function",
+          "name": "assertAdapterManifestSet"
+        },
+        {
+          "line": 163,
+          "kind": "function",
+          "name": "adapterManifestSetDigest"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/agent/executive-runtime.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 2,
+          "specifier": "./ir.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 4,
+          "kind": "interface",
+          "name": "ExplicitVerificationContract"
+        },
+        {
+          "line": 10,
+          "kind": "interface",
+          "name": "ExplicitVerificationDefinition"
+        },
+        {
+          "line": 15,
+          "kind": "type",
+          "name": "SupplementalEvidenceKind"
+        },
+        {
+          "line": 17,
+          "kind": "interface",
+          "name": "SupplementalEvidenceInput"
+        },
+        {
+          "line": 25,
+          "kind": "interface",
+          "name": "SubagentBarrierMemberInput"
+        },
+        {
+          "line": 32,
+          "kind": "interface",
+          "name": "ExecutiveDerivationSources"
+        },
+        {
+          "line": 43,
+          "kind": "interface",
+          "name": "ExecutiveSnapshot"
+        },
+        {
+          "line": 88,
+          "kind": "function",
+          "name": "deriveExecutiveSnapshot"
+        },
+        {
+          "line": 163,
+          "kind": "function",
+          "name": "verificationContractsFromConfig"
+        },
+        {
+          "line": 181,
+          "kind": "function",
+          "name": "executiveDiagnostics"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/agent/ir.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 3,
+          "kind": "const",
+          "name": "AGENT_IR_COMPILER_ID"
+        },
+        {
+          "line": 4,
+          "kind": "const",
+          "name": "AGENT_IR_COMPILER_VERSION"
+        },
+        {
+          "line": 6,
+          "kind": "type",
+          "name": "AgentIrKind"
+        },
+        {
+          "line": 22,
+          "kind": "interface",
+          "name": "AgentIrInputUnit"
+        },
+        {
+          "line": 41,
+          "kind": "interface",
+          "name": "AgentIrSource"
+        },
+        {
+          "line": 48,
+          "kind": "interface",
+          "name": "AgentIrUnit"
+        },
+        {
+          "line": 65,
+          "kind": "interface",
+          "name": "AgentIr"
+        },
+        {
+          "line": 78,
+          "kind": "function",
+          "name": "compileAgentIr"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/agent/runtime.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 14,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../../shared/mutex.js"
+        },
+        {
+          "line": 16,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 17,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 18,
+          "specifier": "../capability/effects.js"
+        },
+        {
+          "line": 19,
+          "specifier": "../capability/core.js"
+        },
+        {
+          "line": 20,
+          "specifier": "../config/runtime.js"
+        },
+        {
+          "line": 21,
+          "specifier": "../config/schema.js"
+        },
+        {
+          "line": 22,
+          "specifier": "../execution/direct-call-runtime.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../execution/direct-call-runtime.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../events/event-bus.js"
+        },
+        {
+          "line": 25,
+          "specifier": "./ir.js"
+        },
+        {
+          "line": 26,
+          "specifier": "./executive-runtime.js"
+        },
+        {
+          "line": 32,
+          "specifier": "../model/model-profile.js"
+        },
+        {
+          "line": 39,
+          "specifier": "../model/compiler.js"
+        },
+        {
+          "line": 45,
+          "specifier": "../model/cache-planner.js"
+        },
+        {
+          "line": 54,
+          "specifier": "../model/prompt-frame.js"
+        },
+        {
+          "line": 55,
+          "specifier": "../model/prompt-budget.js"
+        },
+        {
+          "line": 56,
+          "specifier": "../model/model-gateway.js"
+        },
+        {
+          "line": 57,
+          "specifier": "../context/builder.js"
+        },
+        {
+          "line": 62,
+          "specifier": "../context/projection.js"
+        },
+        {
+          "line": 63,
+          "specifier": "../observability/agent-ops.js"
+        },
+        {
+          "line": 64,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 65,
+          "specifier": "../policy/policy.js"
+        },
+        {
+          "line": 66,
+          "specifier": "../scheduler/concurrency.js"
+        },
+        {
+          "line": 67,
+          "specifier": "../store/store.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 201,
+          "kind": "class",
+          "name": "AgentRuntime"
+        },
+        {
+          "line": 2572,
+          "kind": "function",
+          "name": "buildAgentPrompt"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 250,
+          "name": "kick",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 288,
+          "name": "unconfirmedAttemptIds",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 292,
+          "name": "hasActiveOperations",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 296,
+          "name": "abortAttempts",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 302,
+          "name": "abortAutoReviews",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 308,
+          "name": "previewContextBuild",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 367,
+          "name": "#isFenced",
+          "visibility": "private"
+        },
+        {
+          "line": 371,
+          "name": "#isStoppingOrFenced",
+          "visibility": "private"
+        },
+        {
+          "line": 482,
+          "name": "createSubagent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 489,
+          "name": "#createSubagent",
+          "visibility": "private"
+        },
+        {
+          "line": 682,
+          "name": "#maybeAutomaticCompaction",
+          "visibility": "private"
+        },
+        {
+          "line": 801,
+          "name": "#tryReactiveCompaction",
+          "visibility": "private"
+        },
+        {
+          "line": 1451,
+          "name": "#run",
+          "visibility": "private"
+        },
+        {
+          "line": 2330,
+          "name": "#ptcCallTimeout",
+          "visibility": "private"
+        },
+        {
+          "line": 2455,
+          "name": "#failModelStream",
+          "visibility": "private"
+        },
+        {
+          "line": 2466,
+          "name": "#acceptsRetry",
+          "visibility": "private"
+        },
+        {
+          "line": 2470,
+          "name": "#logUnhandled",
+          "visibility": "private"
+        },
+        {
+          "line": 2481,
+          "name": "#trackController",
+          "visibility": "private"
+        },
+        {
+          "line": 2491,
+          "name": "#abortIfAttemptTerminal",
+          "visibility": "private"
+        },
+        {
+          "line": 2496,
+          "name": "#activeControllerCount",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/capability/core.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "@sinclair/typebox"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 8,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 9,
+          "specifier": "../store/store.js"
+        },
+        {
+          "line": 10,
+          "specifier": "../adapters/manifests.js"
+        },
+        {
+          "line": 11,
+          "specifier": "../config/schema.js"
+        },
+        {
+          "line": 12,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 13,
+          "specifier": "../config/schema.js"
+        },
+        {
+          "line": 14,
+          "specifier": "./registry.js"
+        },
+        {
+          "line": 15,
+          "specifier": "./skill-loader.js"
+        },
+        {
+          "line": 21,
+          "specifier": "./lsp-client.js"
+        },
+        {
+          "line": 22,
+          "specifier": "../../shared/mutex.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../executor/client.js"
+        },
+        {
+          "line": 24,
+          "specifier": "./executor-adapters.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 45,
+          "kind": "interface",
+          "name": "CoreSubagentCreateInput"
+        },
+        {
+          "line": 56,
+          "kind": "interface",
+          "name": "CoreUserQuestion"
+        },
+        {
+          "line": 69,
+          "kind": "function",
+          "name": "userQuestionFromArguments"
+        },
+        {
+          "line": 93,
+          "kind": "function",
+          "name": "registerCoreCapabilities"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 517,
+          "name": "replaceSkills",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 521,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 622,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 633,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 645,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 656,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 667,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 693,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 721,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 755,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 801,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 841,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 862,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 876,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 886,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/capability/effects.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 6,
+          "kind": "function",
+          "name": "analyzeCapabilityEffect"
+        },
+        {
+          "line": 24,
+          "kind": "function",
+          "name": "isLspWriteMethod"
+        },
+        {
+          "line": 36,
+          "kind": "function",
+          "name": "isAllowedLspMethod"
+        },
+        {
+          "line": 40,
+          "kind": "function",
+          "name": "capabilityManifestEffectScopes"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/capability/executor-adapters.ts",
+      "imports": [
+        {
+          "line": 10,
+          "specifier": "@sinclair/typebox"
+        },
+        {
+          "line": 12,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 13,
+          "specifier": "../executor/client.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 15,
+          "kind": "const",
+          "name": "executorFileReadDefinition"
+        },
+        {
+          "line": 33,
+          "kind": "const",
+          "name": "executorFileWriteDefinition"
+        },
+        {
+          "line": 51,
+          "kind": "const",
+          "name": "executorEditFileDefinition"
+        },
+        {
+          "line": 74,
+          "kind": "const",
+          "name": "executorGlobDefinition"
+        },
+        {
+          "line": 97,
+          "kind": "const",
+          "name": "executorGrepDefinition"
+        },
+        {
+          "line": 124,
+          "kind": "const",
+          "name": "executorTerminalCommandRunDefinition"
+        },
+        {
+          "line": 147,
+          "kind": "const",
+          "name": "gitRunDefinition"
+        },
+        {
+          "line": 168,
+          "kind": "const",
+          "name": "internetSearchDefinition"
+        },
+        {
+          "line": 194,
+          "kind": "const",
+          "name": "openInFileManagerDefinition"
+        },
+        {
+          "line": 212,
+          "kind": "class",
+          "name": "ExecutorFileReadAdapter"
+        },
+        {
+          "line": 223,
+          "kind": "class",
+          "name": "ExecutorFileWriteAdapter"
+        },
+        {
+          "line": 234,
+          "kind": "class",
+          "name": "ExecutorEditFileAdapter"
+        },
+        {
+          "line": 250,
+          "kind": "class",
+          "name": "ExecutorGlobAdapter"
+        },
+        {
+          "line": 269,
+          "kind": "class",
+          "name": "ExecutorGrepAdapter"
+        },
+        {
+          "line": 293,
+          "kind": "class",
+          "name": "ExecutorTerminalCommandRunAdapter"
+        },
+        {
+          "line": 331,
+          "kind": "class",
+          "name": "GitRunAdapter"
+        },
+        {
+          "line": 360,
+          "kind": "class",
+          "name": "InternetSearchAdapter"
+        },
+        {
+          "line": 375,
+          "kind": "class",
+          "name": "ExecutorOpenInFileManagerAdapter"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 214,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 225,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 236,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 252,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 271,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 299,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 333,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 362,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 377,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/capability/lsp-client.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:child_process"
+        },
+        {
+          "line": 2,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 3,
+          "specifier": "node:path"
+        },
+        {
+          "line": 4,
+          "specifier": "node:url"
+        },
+        {
+          "line": 5,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 6,
+          "specifier": "../../shared/mutex.js"
+        },
+        {
+          "line": 7,
+          "specifier": "../execution/process-environment.js"
+        },
+        {
+          "line": 8,
+          "specifier": "./effects.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 10,
+          "kind": "interface",
+          "name": "LspCallInput"
+        },
+        {
+          "line": 24,
+          "kind": "interface",
+          "name": "LspCallOutput"
+        },
+        {
+          "line": 303,
+          "kind": "class",
+          "name": "LspClientPool"
+        },
+        {
+          "line": 448,
+          "kind": "function",
+          "name": "lspProjectPath"
+        },
+        {
+          "line": 548,
+          "kind": "function",
+          "name": "lspEffectScope"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 134,
+          "name": "drainNotifications",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 141,
+          "name": "markInitialized",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 145,
+          "name": "close",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 150,
+          "name": "#close",
+          "visibility": "private"
+        },
+        {
+          "line": 176,
+          "name": "#send",
+          "visibility": "private"
+        },
+        {
+          "line": 188,
+          "name": "#consume",
+          "visibility": "private"
+        },
+        {
+          "line": 238,
+          "name": "#handle",
+          "visibility": "private"
+        },
+        {
+          "line": 270,
+          "name": "#enqueueNotification",
+          "visibility": "private"
+        },
+        {
+          "line": 286,
+          "name": "#reject",
+          "visibility": "private"
+        },
+        {
+          "line": 291,
+          "name": "#failAll",
+          "visibility": "private"
+        },
+        {
+          "line": 297,
+          "name": "#protocolFailure",
+          "visibility": "private"
+        },
+        {
+          "line": 309,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 352,
+          "name": "close",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 403,
+          "name": "#initializeSession",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/capability/registry.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "@sinclair/typebox/value"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 13,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 14,
+          "specifier": "../config/runtime.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../config/schema.js"
+        },
+        {
+          "line": 16,
+          "specifier": "../store/store.js"
+        },
+        {
+          "line": 17,
+          "specifier": "../../shared/json-schema.js"
+        },
+        {
+          "line": 18,
+          "specifier": "./effects.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 25,
+          "kind": "class",
+          "name": "CapabilityRegistry"
+        },
+        {
+          "line": 288,
+          "kind": "function",
+          "name": "searchCatalog"
+        },
+        {
+          "line": 319,
+          "kind": "interface",
+          "name": "BudgetedCapabilityEntries"
+        },
+        {
+          "line": 327,
+          "kind": "function",
+          "name": "budgetCapabilityEntries"
+        },
+        {
+          "line": 368,
+          "kind": "function",
+          "name": "buildCapabilityCatalogView"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 76,
+          "name": "unregister",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 139,
+          "name": "resolve",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 147,
+          "name": "validateArguments",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 179,
+          "name": "configReferenceIssues",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 198,
+          "name": "allSnapshots",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 202,
+          "name": "catalog",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 210,
+          "name": "detail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 253,
+          "name": "adapterManifests",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 266,
+          "name": "#roleSelectionIssues",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/capability/skill-loader.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 2,
+          "specifier": "node:path"
+        },
+        {
+          "line": 3,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 4,
+          "specifier": "../../shared/codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 6,
+          "kind": "interface",
+          "name": "ProjectSkill"
+        },
+        {
+          "line": 16,
+          "kind": "interface",
+          "name": "LoadedProjectSkill"
+        },
+        {
+          "line": 21,
+          "kind": "interface",
+          "name": "ProjectSkillConflict"
+        },
+        {
+          "line": 28,
+          "kind": "interface",
+          "name": "ProjectSkillDiscovery"
+        },
+        {
+          "line": 37,
+          "kind": "function",
+          "name": "discoverWorkspaceSkills"
+        },
+        {
+          "line": 86,
+          "kind": "function",
+          "name": "loadProjectSkill"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/config/runtime.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 2,
+          "specifier": "node:crypto"
+        },
+        {
+          "line": 3,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 4,
+          "specifier": "node:path"
+        },
+        {
+          "line": 5,
+          "specifier": "jsonc-parser"
+        },
+        {
+          "line": 6,
+          "specifier": "@sinclair/typebox/value"
+        },
+        {
+          "line": 7,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 8,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 9,
+          "specifier": "./schema.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 16,
+          "kind": "interface",
+          "name": "SchemaIssue"
+        },
+        {
+          "line": 22,
+          "kind": "interface",
+          "name": "ConfigDocument"
+        },
+        {
+          "line": 34,
+          "kind": "type",
+          "name": "ConfigSemanticValidator"
+        },
+        {
+          "line": 45,
+          "kind": "class",
+          "name": "ConfigRuntime"
+        },
+        {
+          "line": 615,
+          "kind": "function",
+          "name": "resolveConfigPath"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 65,
+          "name": "loadInitial",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 129,
+          "name": "registerSemanticValidator",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 151,
+          "name": "stopWatching",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 158,
+          "name": "validate",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 203,
+          "name": "replace",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 221,
+          "name": "reloadFromDisk",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 247,
+          "name": "#applyCandidate",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/config/schema.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "@sinclair/typebox"
+        }
+      ],
+      "exports": [
+        {
+          "line": 53,
+          "kind": "type",
+          "name": "ModelReference"
+        },
+        {
+          "line": 114,
+          "kind": "type",
+          "name": "ProviderModelConfig"
+        },
+        {
+          "line": 115,
+          "kind": "type",
+          "name": "McpServerConfig"
+        },
+        {
+          "line": 116,
+          "kind": "type",
+          "name": "LspServerConfig"
+        },
+        {
+          "line": 170,
+          "kind": "const",
+          "name": "HarnessConfigSchema"
+        },
+        {
+          "line": 326,
+          "kind": "type",
+          "name": "HarnessConfig"
+        },
+        {
+          "line": 328,
+          "kind": "function",
+          "name": "modelReferenceForProviderModel"
+        },
+        {
+          "line": 332,
+          "kind": "function",
+          "name": "configuredModelForReference"
+        },
+        {
+          "line": 343,
+          "kind": "const",
+          "name": "DEFAULT_CONTEXT_BUDGET"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/context/builder.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 2,
+          "specifier": "../config/schema.js"
+        },
+        {
+          "line": 3,
+          "specifier": "./projection.js"
+        },
+        {
+          "line": 14,
+          "specifier": "./universal-tel-tokenizer.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 16,
+          "kind": "interface",
+          "name": "MessagePartSource"
+        },
+        {
+          "line": 25,
+          "kind": "interface",
+          "name": "ContextItemSource"
+        },
+        {
+          "line": 43,
+          "kind": "interface",
+          "name": "ContextSourceMapEntry"
+        },
+        {
+          "line": 48,
+          "kind": "interface",
+          "name": "ContextSourceResult"
+        },
+        {
+          "line": 57,
+          "kind": "interface",
+          "name": "OverrideInput"
+        },
+        {
+          "line": 66,
+          "kind": "interface",
+          "name": "ProviderNeutralSegment"
+        },
+        {
+          "line": 86,
+          "kind": "interface",
+          "name": "ContextBuildSettings"
+        },
+        {
+          "line": 98,
+          "kind": "interface",
+          "name": "TokenEstimate"
+        },
+        {
+          "line": 109,
+          "kind": "interface",
+          "name": "TokenEstimateDocument"
+        },
+        {
+          "line": 119,
+          "kind": "function",
+          "name": "toTokenEstimateDocument"
+        },
+        {
+          "line": 144,
+          "kind": "interface",
+          "name": "WorkContextSnapshot"
+        },
+        {
+          "line": 158,
+          "kind": "interface",
+          "name": "WorkContextPreparation"
+        },
+        {
+          "line": 165,
+          "kind": "interface",
+          "name": "ProjectedProviderNeutralSegment"
+        },
+        {
+          "line": 170,
+          "kind": "const",
+          "name": "DEFAULT_PROJECTION_LIMITS"
+        },
+        {
+          "line": 182,
+          "kind": "function",
+          "name": "defaultContextBuildSettings"
+        },
+        {
+          "line": 196,
+          "kind": "function",
+          "name": "compactionProjectionDigest"
+        },
+        {
+          "line": 203,
+          "kind": "function",
+          "name": "resolveContextBuildSettings"
+        },
+        {
+          "line": 247,
+          "kind": "function",
+          "name": "contextBuildSettingsFromConfig"
+        },
+        {
+          "line": 262,
+          "kind": "function",
+          "name": "buildContextSource"
+        },
+        {
+          "line": 304,
+          "kind": "function",
+          "name": "buildProviderNeutralUnits"
+        },
+        {
+          "line": 476,
+          "kind": "function",
+          "name": "unitsToContextUnits"
+        },
+        {
+          "line": 510,
+          "kind": "interface",
+          "name": "PreviewAssembly"
+        },
+        {
+          "line": 515,
+          "kind": "function",
+          "name": "deriveWorkContextSourceDigest"
+        },
+        {
+          "line": 532,
+          "kind": "function",
+          "name": "prepareWorkContext"
+        },
+        {
+          "line": 695,
+          "kind": "function",
+          "name": "assembleContextProjection"
+        },
+        {
+          "line": 740,
+          "kind": "function",
+          "name": "projectedSegments"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/context/projection.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 3,
+          "kind": "type",
+          "name": "ProjectionStage"
+        },
+        {
+          "line": 9,
+          "kind": "type",
+          "name": "TokenizerMode"
+        },
+        {
+          "line": 11,
+          "kind": "interface",
+          "name": "TokenizerEstimate"
+        },
+        {
+          "line": 19,
+          "kind": "interface",
+          "name": "TokenizerPort"
+        },
+        {
+          "line": 30,
+          "kind": "const",
+          "name": "unavailableTokenizer"
+        },
+        {
+          "line": 40,
+          "kind": "interface",
+          "name": "ProjectionLimits"
+        },
+        {
+          "line": 52,
+          "kind": "interface",
+          "name": "ContextUnit"
+        },
+        {
+          "line": 68,
+          "kind": "interface",
+          "name": "AppliedOverride"
+        },
+        {
+          "line": 74,
+          "kind": "interface",
+          "name": "ProjectionDecision"
+        },
+        {
+          "line": 92,
+          "kind": "interface",
+          "name": "ProjectedUnit"
+        },
+        {
+          "line": 99,
+          "kind": "interface",
+          "name": "ProjectionDiagnostic"
+        },
+        {
+          "line": 104,
+          "kind": "interface",
+          "name": "ProjectionResult"
+        },
+        {
+          "line": 110,
+          "kind": "interface",
+          "name": "ContextBudgetPlan"
+        },
+        {
+          "line": 130,
+          "kind": "function",
+          "name": "buildContextBudgetPlan"
+        },
+        {
+          "line": 174,
+          "kind": "function",
+          "name": "projectContext"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 24,
+          "name": "estimateTokens",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 25,
+          "name": "countTokens",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 26,
+          "name": "slice",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 27,
+          "name": "sliceTail",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/context/universal-tel-tokenizer.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "./projection.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 7,
+          "kind": "const",
+          "name": "UNIVERSAL_TEL_TOKENIZER_ID"
+        },
+        {
+          "line": 8,
+          "kind": "const",
+          "name": "UNIVERSAL_TEL_TOKENIZER_VERSION"
+        },
+        {
+          "line": 75,
+          "kind": "const",
+          "name": "universalTelTokenizer"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/events/event-bus.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 6,
+          "specifier": "../../shared/mutex.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 8,
+          "kind": "interface",
+          "name": "RuntimeDigests"
+        },
+        {
+          "line": 14,
+          "kind": "interface",
+          "name": "RuntimeMetadataSnapshot"
+        },
+        {
+          "line": 19,
+          "kind": "interface",
+          "name": "EventSubscription"
+        },
+        {
+          "line": 41,
+          "kind": "interface",
+          "name": "EventPublisher"
+        },
+        {
+          "line": 46,
+          "kind": "class",
+          "name": "EventBus"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 21,
+          "name": "next",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 22,
+          "name": "close",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 42,
+          "name": "updateCommittedRevision",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 43,
+          "name": "publish",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 78,
+          "name": "digestsFor",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 82,
+          "name": "start",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 96,
+          "name": "stop",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 102,
+          "name": "updateCommittedRevision",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 107,
+          "name": "#stateRevisionFor",
+          "visibility": "private"
+        },
+        {
+          "line": 112,
+          "name": "updateMetadata",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 131,
+          "name": "subscribe",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 165,
+          "name": "closeClient",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 178,
+          "name": "publish",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 190,
+          "name": "#enqueue",
+          "visibility": "private"
+        },
+        {
+          "line": 246,
+          "name": "#next",
+          "visibility": "private"
+        },
+        {
+          "line": 268,
+          "name": "#closeSubscriber",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/execution/artifact-coordinator.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 2,
+          "specifier": "node:path"
+        },
+        {
+          "line": 3,
+          "specifier": "../../shared/mutex.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 13,
+          "kind": "class",
+          "name": "ArtifactCoordinator"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 17,
+          "name": "pendingPaths",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 21,
+          "name": "stats",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 40,
+          "name": "register",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 46,
+          "name": "unregister",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 52,
+          "name": "purgeFiles",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 74,
+          "name": "removeUnreferenced",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/execution/direct-call-runtime.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 7,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 8,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 9,
+          "specifier": "node:path"
+        },
+        {
+          "line": 10,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 11,
+          "specifier": "../../shared/mutex.js"
+        },
+        {
+          "line": 12,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 13,
+          "specifier": "../capability/core.js"
+        },
+        {
+          "line": 14,
+          "specifier": "../capability/effects.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 16,
+          "specifier": "../scheduler/concurrency.js"
+        },
+        {
+          "line": 17,
+          "specifier": "../store/content-store.js"
+        },
+        {
+          "line": 18,
+          "specifier": "../store/store.js"
+        },
+        {
+          "line": 19,
+          "specifier": "./artifact-coordinator.js"
+        },
+        {
+          "line": 20,
+          "specifier": "./result-normalizer.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 51,
+          "kind": "class",
+          "name": "DirectCallRuntime"
+        },
+        {
+          "line": 464,
+          "kind": "function",
+          "name": "analyzeCapabilityConcurrency"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 84,
+          "name": "updateLimits",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 88,
+          "name": "#isFenced",
+          "visibility": "private"
+        },
+        {
+          "line": 92,
+          "name": "#isStoppingOrFenced",
+          "visibility": "private"
+        },
+        {
+          "line": 106,
+          "name": "unconfirmedCallIds",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 183,
+          "name": "kick",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 232,
+          "name": "cancel",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 236,
+          "name": "#execute",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/execution/process-environment.ts",
+      "imports": [],
+      "exports": [
+        {
+          "line": 37,
+          "kind": "function",
+          "name": "restrictedProcessEnvironment"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/execution/result-normalizer.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 3,
+          "specifier": "../../shared/codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 5,
+          "kind": "interface",
+          "name": "NormalizedResult"
+        },
+        {
+          "line": 15,
+          "kind": "function",
+          "name": "normalizeAdapterResult"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/execution/worker-protocol.ts",
+      "imports": [],
+      "exports": [
+        {
+          "line": 1,
+          "kind": "const",
+          "name": "WORKER_PROTOCOL_VERSION"
+        },
+        {
+          "line": 2,
+          "kind": "const",
+          "name": "WORKER_PROTOCOL_MAX_FRAME_BYTES"
+        },
+        {
+          "line": 3,
+          "kind": "const",
+          "name": "WORKER_PROTOCOL_MAX_ARTIFACTS"
+        },
+        {
+          "line": 5,
+          "kind": "interface",
+          "name": "WorkerProtocolRequest"
+        },
+        {
+          "line": 18,
+          "kind": "interface",
+          "name": "WorkerProtocolArtifact"
+        },
+        {
+          "line": 25,
+          "kind": "interface",
+          "name": "WorkerProtocolResponse"
+        },
+        {
+          "line": 44,
+          "kind": "function",
+          "name": "encodeWorkerFrame"
+        },
+        {
+          "line": 53,
+          "kind": "class",
+          "name": "WorkerFrameDecoder"
+        },
+        {
+          "line": 75,
+          "kind": "function",
+          "name": "parseWorkerResponse"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 56,
+          "name": "push",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 70,
+          "name": "finish",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/execution/worker.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:child_process"
+        },
+        {
+          "line": 2,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 3,
+          "specifier": "node:url"
+        },
+        {
+          "line": 4,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 5,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 6,
+          "specifier": "./process-environment.js"
+        },
+        {
+          "line": 7,
+          "specifier": "./worker-protocol.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 17,
+          "kind": "interface",
+          "name": "WorkerRequest"
+        },
+        {
+          "line": 30,
+          "kind": "interface",
+          "name": "WorkerResponse"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/executor/client.ts",
+      "imports": [
+        {
+          "line": 6,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 8,
+          "specifier": "@grpc/grpc-js"
+        },
+        {
+          "line": 9,
+          "specifier": "@grpc/proto-loader"
+        },
+        {
+          "line": 10,
+          "specifier": "node:url"
+        },
+        {
+          "line": 11,
+          "specifier": "node:path"
+        },
+        {
+          "line": 12,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 13,
+          "specifier": "./identity.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 33,
+          "kind": "interface",
+          "name": "ExecutorReadFileResult"
+        },
+        {
+          "line": 34,
+          "kind": "interface",
+          "name": "ExecutorWriteFileResult"
+        },
+        {
+          "line": 35,
+          "kind": "interface",
+          "name": "ExecutorEditFileResult"
+        },
+        {
+          "line": 36,
+          "kind": "interface",
+          "name": "ExecutorGlobResult"
+        },
+        {
+          "line": 37,
+          "kind": "interface",
+          "name": "ExecutorGrepMatch"
+        },
+        {
+          "line": 38,
+          "kind": "interface",
+          "name": "ExecutorGrepResult"
+        },
+        {
+          "line": 39,
+          "kind": "interface",
+          "name": "ExecutorBrowseEntry"
+        },
+        {
+          "line": 40,
+          "kind": "interface",
+          "name": "ExecutorBrowseResult"
+        },
+        {
+          "line": 41,
+          "kind": "interface",
+          "name": "ExecutorCommandResult"
+        },
+        {
+          "line": 50,
+          "kind": "interface",
+          "name": "ExecutorGitResult"
+        },
+        {
+          "line": 58,
+          "kind": "interface",
+          "name": "ExecutorSearchResult"
+        },
+        {
+          "line": 62,
+          "kind": "interface",
+          "name": "ExecutorListAllowedParentResult"
+        },
+        {
+          "line": 67,
+          "kind": "interface",
+          "name": "ExecutorValidateWorkspacePathsResult"
+        },
+        {
+          "line": 71,
+          "kind": "interface",
+          "name": "ExecutorOpenInFileManagerResult"
+        },
+        {
+          "line": 75,
+          "kind": "interface",
+          "name": "ExecutorChooseWorkspaceFolderResult"
+        },
+        {
+          "line": 98,
+          "kind": "interface",
+          "name": "ExecutorCallOptions"
+        },
+        {
+          "line": 103,
+          "kind": "interface",
+          "name": "ExecutorTlsOptions"
+        },
+        {
+          "line": 110,
+          "kind": "class",
+          "name": "ExecutorClient"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 142,
+          "name": "#metadata",
+          "visibility": "private"
+        },
+        {
+          "line": 207,
+          "name": "health",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 282,
+          "name": "listAllowedParent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 286,
+          "name": "validateWorkspacePaths",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 302,
+          "name": "chooseWorkspaceFolder",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 306,
+          "name": "close",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/executor/identity.ts",
+      "imports": [
+        {
+          "line": 8,
+          "specifier": "node:crypto"
+        },
+        {
+          "line": 10,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 11,
+          "specifier": "node:path"
+        }
+      ],
+      "exports": [
+        {
+          "line": 13,
+          "kind": "interface",
+          "name": "ExecutorClientIdentity"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/maintenance/controller.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:path"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 3,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 4,
+          "specifier": "../events/event-bus.js"
+        },
+        {
+          "line": 5,
+          "specifier": "../execution/artifact-coordinator.js"
+        },
+        {
+          "line": 6,
+          "specifier": "../store/store.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 8,
+          "kind": "interface",
+          "name": "HistoryRetentionSettings"
+        },
+        {
+          "line": 13,
+          "kind": "interface",
+          "name": "MaintenanceRunResult"
+        },
+        {
+          "line": 19,
+          "kind": "interface",
+          "name": "MaintenanceControllerDependencies"
+        },
+        {
+          "line": 40,
+          "kind": "class",
+          "name": "MaintenanceController"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 49,
+          "name": "start",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 56,
+          "name": "stop",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 62,
+          "name": "runCycle",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/mcp/adapter.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "@sinclair/typebox"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 18,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 19,
+          "specifier": "../../shared/json-schema.js"
+        },
+        {
+          "line": 20,
+          "specifier": "../adapters/manifests.js"
+        },
+        {
+          "line": 21,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 22,
+          "specifier": "../config/schema.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 24,
+          "specifier": "./client.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 122,
+          "kind": "function",
+          "name": "mcpCapabilityId"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 224,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/mcp/client.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 14,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../../shared/json-schema.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 41,
+          "kind": "class",
+          "name": "McpHttpClient"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 50,
+          "name": "listTools",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 106,
+          "name": "callTool",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/model/cache-planner.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 3,
+          "specifier": "../context/universal-tel-tokenizer.js"
+        },
+        {
+          "line": 4,
+          "specifier": "./prompt-frame.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 6,
+          "kind": "type",
+          "name": "ProviderVisibleContainer"
+        },
+        {
+          "line": 7,
+          "kind": "type",
+          "name": "SegmentStability"
+        },
+        {
+          "line": 8,
+          "kind": "type",
+          "name": "CachePlanStatus"
+        },
+        {
+          "line": 10,
+          "kind": "interface",
+          "name": "CachePlannerPolicy"
+        },
+        {
+          "line": 17,
+          "kind": "interface",
+          "name": "PromptPrefixManifestEntry"
+        },
+        {
+          "line": 33,
+          "kind": "interface",
+          "name": "CacheDiagnostic"
+        },
+        {
+          "line": 46,
+          "kind": "interface",
+          "name": "CachePlan"
+        },
+        {
+          "line": 61,
+          "kind": "interface",
+          "name": "PrefixDivergence"
+        },
+        {
+          "line": 69,
+          "kind": "const",
+          "name": "PROVIDER_VISIBLE_FINGERPRINT_VERSION"
+        },
+        {
+          "line": 71,
+          "kind": "function",
+          "name": "planProviderPromptCache"
+        },
+        {
+          "line": 194,
+          "kind": "const",
+          "name": "planCache"
+        },
+        {
+          "line": 196,
+          "kind": "function",
+          "name": "findFirstPrefixDivergence"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/model/compiler.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 2,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 3,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 4,
+          "specifier": "../agent/ir.js"
+        },
+        {
+          "line": 5,
+          "specifier": "./model-profile.js"
+        },
+        {
+          "line": 11,
+          "specifier": "./prompt-frame.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 13,
+          "kind": "const",
+          "name": "MODEL_COMPILER_ID"
+        },
+        {
+          "line": 14,
+          "kind": "const",
+          "name": "MODEL_COMPILER_VERSION"
+        },
+        {
+          "line": 16,
+          "kind": "interface",
+          "name": "CompiledAgentModelRequest"
+        },
+        {
+          "line": 28,
+          "kind": "function",
+          "name": "compileAgentModelRequest"
+        },
+        {
+          "line": 76,
+          "kind": "function",
+          "name": "buildAgentPromptFrame"
+        },
+        {
+          "line": 157,
+          "kind": "function",
+          "name": "buildAgentPrompt"
+        },
+        {
+          "line": 180,
+          "kind": "function",
+          "name": "buildCapabilityInstructionText"
+        },
+        {
+          "line": 188,
+          "kind": "function",
+          "name": "buildToolDescriptors"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/model/model-gateway.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "ai"
+        },
+        {
+          "line": 12,
+          "specifier": "@ai-sdk/anthropic"
+        },
+        {
+          "line": 13,
+          "specifier": "@ai-sdk/openai"
+        },
+        {
+          "line": 14,
+          "specifier": "@ai-sdk/openai-compatible"
+        },
+        {
+          "line": 15,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 37,
+          "specifier": "../adapters/manifests.js"
+        },
+        {
+          "line": 41,
+          "specifier": "../config/schema.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 52,
+          "kind": "interface",
+          "name": "NormalizedModelFailure"
+        },
+        {
+          "line": 58,
+          "kind": "type",
+          "name": "ModelCredentialStatus"
+        },
+        {
+          "line": 60,
+          "kind": "function",
+          "name": "modelCredentialStatus"
+        },
+        {
+          "line": 78,
+          "kind": "function",
+          "name": "assertModelCredentialAvailable"
+        },
+        {
+          "line": 92,
+          "kind": "function",
+          "name": "createModelGateway"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 97,
+          "name": "resolve",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 128,
+          "name": "reasoningOptions",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 141,
+          "name": "stream",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/model/model-profile.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 9,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 10,
+          "specifier": "../config/schema.js"
+        },
+        {
+          "line": 11,
+          "specifier": "./prompt-frame.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 15,
+          "kind": "interface",
+          "name": "SystemPromptPolicy"
+        },
+        {
+          "line": 21,
+          "kind": "interface",
+          "name": "ModelContextPolicy"
+        },
+        {
+          "line": 27,
+          "kind": "interface",
+          "name": "ModelSemanticPolicy"
+        },
+        {
+          "line": 39,
+          "kind": "interface",
+          "name": "ProgrammaticToolCallingPolicy"
+        },
+        {
+          "line": 48,
+          "kind": "interface",
+          "name": "ModelEffortPolicy"
+        },
+        {
+          "line": 53,
+          "kind": "interface",
+          "name": "ModelCachePolicy"
+        },
+        {
+          "line": 60,
+          "kind": "interface",
+          "name": "ModelHarnessProfile"
+        },
+        {
+          "line": 71,
+          "kind": "interface",
+          "name": "ModelHarnessProfileRule"
+        },
+        {
+          "line": 76,
+          "kind": "interface",
+          "name": "FreezeProviderRequestInput"
+        },
+        {
+          "line": 88,
+          "kind": "interface",
+          "name": "FrozenProviderRequest"
+        },
+        {
+          "line": 92,
+          "kind": "interface",
+          "name": "FrozenModelInvocation"
+        },
+        {
+          "line": 103,
+          "kind": "interface",
+          "name": "FrozenProgrammaticToolCalling"
+        },
+        {
+          "line": 114,
+          "kind": "const",
+          "name": "GENERIC_MODEL_HARNESS_PROFILE"
+        },
+        {
+          "line": 181,
+          "kind": "function",
+          "name": "resolveModelHarnessProfile"
+        },
+        {
+          "line": 204,
+          "kind": "function",
+          "name": "resolveConfiguredModelHarnessProfile"
+        },
+        {
+          "line": 261,
+          "kind": "function",
+          "name": "freezeProviderRequest"
+        },
+        {
+          "line": 278,
+          "kind": "function",
+          "name": "providerVisibleRequestDocument"
+        },
+        {
+          "line": 313,
+          "kind": "function",
+          "name": "freezeModelInvocation"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/model/prompt-budget.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 2,
+          "specifier": "../context/projection.js"
+        },
+        {
+          "line": 3,
+          "specifier": "../context/universal-tel-tokenizer.js"
+        },
+        {
+          "line": 4,
+          "specifier": "./model-profile.js"
+        },
+        {
+          "line": 5,
+          "specifier": "./prompt-frame.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 7,
+          "kind": "type",
+          "name": "PromptBudgetDecision"
+        },
+        {
+          "line": 9,
+          "kind": "interface",
+          "name": "PromptBudgetSegment"
+        },
+        {
+          "line": 19,
+          "kind": "interface",
+          "name": "PromptFrameBudget"
+        },
+        {
+          "line": 39,
+          "kind": "function",
+          "name": "estimatePromptFrameBudget"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/model/prompt-frame.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 2,
+          "specifier": "../../shared/codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 4,
+          "kind": "type",
+          "name": "PromptSegmentContainer"
+        },
+        {
+          "line": 5,
+          "kind": "type",
+          "name": "PromptSegmentStability"
+        },
+        {
+          "line": 7,
+          "kind": "interface",
+          "name": "PromptSegment"
+        },
+        {
+          "line": 15,
+          "kind": "interface",
+          "name": "PromptFrame"
+        },
+        {
+          "line": 22,
+          "kind": "interface",
+          "name": "MaterializedPromptFrame"
+        },
+        {
+          "line": 28,
+          "kind": "function",
+          "name": "createPromptFrame"
+        },
+        {
+          "line": 61,
+          "kind": "function",
+          "name": "materializePromptFrame"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/observability/agent-ops.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 3,
+          "kind": "interface",
+          "name": "AgentOpsRecord"
+        },
+        {
+          "line": 11,
+          "kind": "class",
+          "name": "AgentOpsRecorder"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 34,
+          "name": "records",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/observability/http-trace.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:crypto"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 4,
+          "kind": "interface",
+          "name": "HttpTraceStart"
+        },
+        {
+          "line": 12,
+          "kind": "interface",
+          "name": "HttpTraceRecord"
+        },
+        {
+          "line": 26,
+          "kind": "class",
+          "name": "HttpTraceRecorder"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 37,
+          "name": "start",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 77,
+          "name": "records",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/observability/metrics.ts",
+      "imports": [],
+      "exports": [
+        {
+          "line": 10,
+          "kind": "interface",
+          "name": "RuntimeMetricGauges"
+        },
+        {
+          "line": 17,
+          "kind": "class",
+          "name": "MetricsRegistry"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 27,
+          "name": "recordHttp",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 33,
+          "name": "storeWriteQueued",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 37,
+          "name": "storeWriteFinished",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 41,
+          "name": "recordStoreTransaction",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 46,
+          "name": "recordModelAttemptTransition",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 50,
+          "name": "recordCallTransition",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 54,
+          "name": "render",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/observability/rotating-jsonl-sink.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 2,
+          "specifier": "node:path"
+        },
+        {
+          "line": 3,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 4,
+          "specifier": "./structured-log.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 6,
+          "kind": "interface",
+          "name": "RotatingJsonlSettings"
+        },
+        {
+          "line": 13,
+          "kind": "const",
+          "name": "DEFAULT_ROTATING_JSONL_SETTINGS"
+        },
+        {
+          "line": 20,
+          "kind": "class",
+          "name": "RotatingJsonlSink"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 34,
+          "name": "close",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 38,
+          "name": "#append",
+          "visibility": "private"
+        },
+        {
+          "line": 48,
+          "name": "#rotate",
+          "visibility": "private"
+        },
+        {
+          "line": 65,
+          "name": "#pruneExpired",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/observability/structured-log.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 3,
+          "kind": "interface",
+          "name": "LogFields"
+        },
+        {
+          "line": 93,
+          "kind": "interface",
+          "name": "StructuredLogRecord"
+        },
+        {
+          "line": 98,
+          "kind": "type",
+          "name": "StructuredLogSink"
+        },
+        {
+          "line": 99,
+          "kind": "type",
+          "name": "LogInput"
+        },
+        {
+          "line": 101,
+          "kind": "class",
+          "name": "StructuredLogRecorder"
+        },
+        {
+          "line": 146,
+          "kind": "function",
+          "name": "tryWriteLog"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 111,
+          "name": "write",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 132,
+          "name": "records",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 136,
+          "name": "subscribe",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/policy/policy.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 10,
+          "kind": "function",
+          "name": "decidePolicy"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/project/context.ts",
+      "imports": [
+        {
+          "line": 13,
+          "specifier": "node:async_hooks"
+        },
+        {
+          "line": 14,
+          "specifier": "./types.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 16,
+          "kind": "const",
+          "name": "projectComponentsContext"
+        },
+        {
+          "line": 18,
+          "kind": "function",
+          "name": "currentProjectComponents"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/project/registry.ts",
+      "imports": [
+        {
+          "line": 9,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 11,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 12,
+          "specifier": "node:path"
+        },
+        {
+          "line": 13,
+          "specifier": "node:crypto"
+        },
+        {
+          "line": 14,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 16,
+          "specifier": "../../shared/mutex.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 18,
+          "kind": "interface",
+          "name": "ProjectRegistryRecord"
+        },
+        {
+          "line": 37,
+          "kind": "class",
+          "name": "ProjectRegistry"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 48,
+          "name": "loadInitial",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 59,
+          "name": "#reload",
+          "visibility": "private"
+        },
+        {
+          "line": 70,
+          "name": "list",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 75,
+          "name": "get",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 83,
+          "name": "tryGet",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 87,
+          "name": "create",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 116,
+          "name": "remove",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 194,
+          "name": "#persist",
+          "visibility": "private"
+        },
+        {
+          "line": 205,
+          "name": "#replace",
+          "visibility": "private"
+        },
+        {
+          "line": 218,
+          "name": "stopWatching",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/project/runtime-manager.ts",
+      "imports": [
+        {
+          "line": 4,
+          "specifier": "node:path"
+        },
+        {
+          "line": 6,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 14,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../access/pair-store.js"
+        },
+        {
+          "line": 16,
+          "specifier": "../agent/runtime.js"
+        },
+        {
+          "line": 17,
+          "specifier": "../adapters/manifests.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../capability/core.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 25,
+          "specifier": "../capability/lsp-client.js"
+        },
+        {
+          "line": 26,
+          "specifier": "../config/runtime.js"
+        },
+        {
+          "line": 27,
+          "specifier": "../events/event-bus.js"
+        },
+        {
+          "line": 28,
+          "specifier": "../execution/direct-call-runtime.js"
+        },
+        {
+          "line": 29,
+          "specifier": "../execution/artifact-coordinator.js"
+        },
+        {
+          "line": 30,
+          "specifier": "../mcp/adapter.js"
+        },
+        {
+          "line": 31,
+          "specifier": "../maintenance/controller.js"
+        },
+        {
+          "line": 32,
+          "specifier": "../model/model-gateway.js"
+        },
+        {
+          "line": 33,
+          "specifier": "../observability/agent-ops.js"
+        },
+        {
+          "line": 34,
+          "specifier": "../observability/metrics.js"
+        },
+        {
+          "line": 35,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 36,
+          "specifier": "../store/database.js"
+        },
+        {
+          "line": 37,
+          "specifier": "../store/content-store.js"
+        },
+        {
+          "line": 38,
+          "specifier": "../store/event-log.js"
+        },
+        {
+          "line": 39,
+          "specifier": "../store/store.js"
+        },
+        {
+          "line": 40,
+          "specifier": "../executor/client.js"
+        },
+        {
+          "line": 41,
+          "specifier": "./types.js"
+        },
+        {
+          "line": 42,
+          "specifier": "./registry.js"
+        },
+        {
+          "line": 43,
+          "specifier": "./scoped-event-bus.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 45,
+          "kind": "interface",
+          "name": "ProjectBuildBlocker"
+        },
+        {
+          "line": 59,
+          "kind": "interface",
+          "name": "ProjectRuntimeSharedDeps"
+        },
+        {
+          "line": 233,
+          "kind": "function",
+          "name": "runtimeContractDigestFor"
+        },
+        {
+          "line": 265,
+          "kind": "class",
+          "name": "ProjectRuntimeManager"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 283,
+          "name": "#isClosed",
+          "visibility": "private"
+        },
+        {
+          "line": 287,
+          "name": "get",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 309,
+          "name": "isBuilt",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 313,
+          "name": "buildEagerly",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 317,
+          "name": "startBackground",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 345,
+          "name": "refreshMetadata",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 370,
+          "name": "refreshWorkspace",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 396,
+          "name": "#ensureResources",
+          "visibility": "private"
+        },
+        {
+          "line": 406,
+          "name": "#createResources",
+          "visibility": "private"
+        },
+        {
+          "line": 474,
+          "name": "#build",
+          "visibility": "private"
+        },
+        {
+          "line": 486,
+          "name": "#buildOnce",
+          "visibility": "private"
+        },
+        {
+          "line": 553,
+          "name": "#synchronizeRegistryMetadata",
+          "visibility": "private"
+        },
+        {
+          "line": 574,
+          "name": "#activate",
+          "visibility": "private"
+        },
+        {
+          "line": 592,
+          "name": "#updateMetadataFor",
+          "visibility": "private"
+        },
+        {
+          "line": 620,
+          "name": "#evictIdle",
+          "visibility": "private"
+        },
+        {
+          "line": 638,
+          "name": "#evict",
+          "visibility": "private"
+        },
+        {
+          "line": 657,
+          "name": "closeAll",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 665,
+          "name": "#closeAll",
+          "visibility": "private"
+        },
+        {
+          "line": 709,
+          "name": "#closeRuntime",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/project/scoped-event-bus.ts",
+      "imports": [
+        {
+          "line": 9,
+          "specifier": "../events/event-bus.js"
+        },
+        {
+          "line": 10,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 12,
+          "kind": "class",
+          "name": "ProjectScopedEventBus"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 15,
+          "name": "updateCommittedRevision",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 19,
+          "name": "publish",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/project/types.ts",
+      "imports": [
+        {
+          "line": 5,
+          "specifier": "../agent/runtime.js"
+        },
+        {
+          "line": 6,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 7,
+          "specifier": "../capability/lsp-client.js"
+        },
+        {
+          "line": 8,
+          "specifier": "../execution/direct-call-runtime.js"
+        },
+        {
+          "line": 9,
+          "specifier": "../maintenance/controller.js"
+        },
+        {
+          "line": 10,
+          "specifier": "../store/store.js"
+        },
+        {
+          "line": 11,
+          "specifier": "../executor/client.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 13,
+          "kind": "interface",
+          "name": "BuiltComponents"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/scheduler/concurrency.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:path"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 7,
+          "kind": "function",
+          "name": "failClosedConcurrency"
+        },
+        {
+          "line": 15,
+          "kind": "function",
+          "name": "claimsConflict"
+        },
+        {
+          "line": 23,
+          "kind": "function",
+          "name": "analysesConflict"
+        },
+        {
+          "line": 30,
+          "kind": "function",
+          "name": "fileClaim"
+        },
+        {
+          "line": 78,
+          "kind": "function",
+          "name": "partitionAnalyses"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/store/content-store.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:crypto"
+        },
+        {
+          "line": 2,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 3,
+          "specifier": "node:path"
+        },
+        {
+          "line": 4,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 5,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 6,
+          "specifier": "../execution/artifact-coordinator.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 8,
+          "kind": "type",
+          "name": "ContentStoreMode"
+        },
+        {
+          "line": 10,
+          "kind": "interface",
+          "name": "StoredContent"
+        },
+        {
+          "line": 16,
+          "kind": "interface",
+          "name": "ContentStoreOptions"
+        },
+        {
+          "line": 27,
+          "kind": "class",
+          "name": "ContentAddressedStore"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 42,
+          "name": "put",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 92,
+          "name": "discard",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 97,
+          "name": "#pathFor",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/store/database.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 2,
+          "specifier": "node:path"
+        },
+        {
+          "line": 3,
+          "specifier": "better-sqlite3"
+        },
+        {
+          "line": 4,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 5,
+          "specifier": "./event-log.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 10,
+          "kind": "type",
+          "name": "SqliteDatabase"
+        },
+        {
+          "line": 12,
+          "kind": "interface",
+          "name": "OpenDatabaseOptions"
+        },
+        {
+          "line": 67,
+          "kind": "function",
+          "name": "openDatabase"
+        },
+        {
+          "line": 219,
+          "kind": "function",
+          "name": "applySqlMigrationAtomically"
+        },
+        {
+          "line": 240,
+          "kind": "function",
+          "name": "takeCapturedMutations"
+        },
+        {
+          "line": 244,
+          "kind": "function",
+          "name": "suspendMutationCapture"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 23,
+          "name": "begin",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 27,
+          "name": "finish",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 36,
+          "name": "record",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 47,
+          "name": "takeLast",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/store/event-log.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 13,
+          "specifier": "node:path"
+        },
+        {
+          "line": 14,
+          "specifier": "../../shared/codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 16,
+          "kind": "type",
+          "name": "EncodedSqlValue"
+        },
+        {
+          "line": 27,
+          "kind": "interface",
+          "name": "CapturedSqlStatement"
+        },
+        {
+          "line": 32,
+          "kind": "interface",
+          "name": "SqliteEventLogRecord"
+        },
+        {
+          "line": 55,
+          "kind": "function",
+          "name": "encodeSqlParameters"
+        },
+        {
+          "line": 59,
+          "kind": "function",
+          "name": "decodeSqlParameters"
+        },
+        {
+          "line": 93,
+          "kind": "interface",
+          "name": "SqliteEventLogOptions"
+        },
+        {
+          "line": 98,
+          "kind": "class",
+          "name": "SqliteEventLog"
+        },
+        {
+          "line": 316,
+          "kind": "interface",
+          "name": "ReplayDatabase"
+        },
+        {
+          "line": 321,
+          "kind": "function",
+          "name": "replaySqliteEventLog"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 153,
+          "name": "read",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 191,
+          "name": "lastDigest",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 318,
+          "name": "prepare",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/store/store.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:path"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../../shared/json-schema.js"
+        },
+        {
+          "line": 25,
+          "specifier": "../../shared/mutex.js"
+        },
+        {
+          "line": 26,
+          "specifier": "../events/event-bus.js"
+        },
+        {
+          "line": 27,
+          "specifier": "../execution/artifact-coordinator.js"
+        },
+        {
+          "line": 28,
+          "specifier": "../observability/metrics.js"
+        },
+        {
+          "line": 29,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 30,
+          "specifier": "../context/builder.js"
+        },
+        {
+          "line": 46,
+          "specifier": "../context/projection.js"
+        },
+        {
+          "line": 47,
+          "specifier": "./database.js"
+        },
+        {
+          "line": 48,
+          "specifier": "./event-log.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 77,
+          "kind": "interface",
+          "name": "AgentDefaults"
+        },
+        {
+          "line": 105,
+          "kind": "interface",
+          "name": "FrontendSessionCreation"
+        },
+        {
+          "line": 110,
+          "kind": "interface",
+          "name": "WorkspaceCreateInput"
+        },
+        {
+          "line": 117,
+          "kind": "interface",
+          "name": "WorkspaceUpdateInput"
+        },
+        {
+          "line": 125,
+          "kind": "interface",
+          "name": "ProjectBootstrapInput"
+        },
+        {
+          "line": 134,
+          "kind": "type",
+          "name": "WorkspacePageWindow"
+        },
+        {
+          "line": 136,
+          "kind": "interface",
+          "name": "DefinitionSnapshot"
+        },
+        {
+          "line": 143,
+          "kind": "interface",
+          "name": "AttemptPreparation"
+        },
+        {
+          "line": 154,
+          "kind": "interface",
+          "name": "ContextBuildSourceOptions"
+        },
+        {
+          "line": 160,
+          "kind": "interface",
+          "name": "ExecutiveSourceSnapshot"
+        },
+        {
+          "line": 190,
+          "kind": "type",
+          "name": "StoreCursorKey"
+        },
+        {
+          "line": 192,
+          "kind": "interface",
+          "name": "StorePageWindow"
+        },
+        {
+          "line": 198,
+          "kind": "type",
+          "name": "TerminalOutcome"
+        },
+        {
+          "line": 199,
+          "kind": "type",
+          "name": "CallWaitReasonValue"
+        },
+        {
+          "line": 201,
+          "kind": "interface",
+          "name": "RunPageFilter"
+        },
+        {
+          "line": 206,
+          "kind": "interface",
+          "name": "CallPageFilter"
+        },
+        {
+          "line": 215,
+          "kind": "interface",
+          "name": "SessionTimelineFilter"
+        },
+        {
+          "line": 221,
+          "kind": "interface",
+          "name": "ArtifactPageFilter"
+        },
+        {
+          "line": 231,
+          "kind": "interface",
+          "name": "StoreWindowedPage"
+        },
+        {
+          "line": 235,
+          "kind": "interface",
+          "name": "CancelRunResult"
+        },
+        {
+          "line": 242,
+          "kind": "interface",
+          "name": "FailModelStreamResult"
+        },
+        {
+          "line": 247,
+          "kind": "interface",
+          "name": "FrontendIngress"
+        },
+        {
+          "line": 254,
+          "kind": "interface",
+          "name": "RunTimelineWindow"
+        },
+        {
+          "line": 260,
+          "kind": "class",
+          "name": "LensStore"
+        },
+        {
+          "line": 10126,
+          "kind": "function",
+          "name": "createProjectScopedStore"
+        },
+        {
+          "line": 10710,
+          "kind": "function",
+          "name": "callSummary"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 288,
+          "name": "close",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 297,
+          "name": "bootstrapProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 375,
+          "name": "ensureProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 417,
+          "name": "removeProjectIfEmpty",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 476,
+          "name": "workspaceDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 480,
+          "name": "createWorkspace",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 507,
+          "name": "updateWorkspace",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 569,
+          "name": "workspacePathsForProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 574,
+          "name": "resolveWorkspaceForProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 585,
+          "name": "workspacePathsForAgent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 596,
+          "name": "contextItemDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 604,
+          "name": "contextItemsBatch",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 620,
+          "name": "messagesBatch",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 630,
+          "name": "resultsBatch",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 640,
+          "name": "callsBatch",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 650,
+          "name": "runDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 655,
+          "name": "stepDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 660,
+          "name": "stepOutput",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 758,
+          "name": "#runDetailRead",
+          "visibility": "private"
+        },
+        {
+          "line": 777,
+          "name": "#stepDetailRead",
+          "visibility": "private"
+        },
+        {
+          "line": 805,
+          "name": "#stepsPageRead",
+          "visibility": "private"
+        },
+        {
+          "line": 819,
+          "name": "#runCallsPageRead",
+          "visibility": "private"
+        },
+        {
+          "line": 844,
+          "name": "frontendReplay",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 861,
+          "name": "saveFrontendReplay",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 903,
+          "name": "#frontendReplayValue",
+          "visibility": "private"
+        },
+        {
+          "line": 920,
+          "name": "#insertFrontendReplay",
+          "visibility": "private"
+        },
+        {
+          "line": 936,
+          "name": "runtimeOperationSummary",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 967,
+          "name": "storageEntityCounts",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 982,
+          "name": "artifactStorageSummary",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 987,
+          "name": "storageStats",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1038,
+          "name": "projectDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1081,
+          "name": "updateProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1100,
+          "name": "archiveProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1148,
+          "name": "restoreProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1168,
+          "name": "createSession",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1198,
+          "name": "#createSessionWrite",
+          "visibility": "private"
+        },
+        {
+          "line": 1215,
+          "name": "updateSession",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1268,
+          "name": "sessionDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1283,
+          "name": "sessionAgents",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1307,
+          "name": "archiveSession",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1351,
+          "name": "restoreSession",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1375,
+          "name": "sessionSnapshot",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1493,
+          "name": "updateTask",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1513,
+          "name": "createAgent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1518,
+          "name": "#assertCreateAgentInput",
+          "visibility": "private"
+        },
+        {
+          "line": 1524,
+          "name": "#createAgentWrite",
+          "visibility": "private"
+        },
+        {
+          "line": 2242,
+          "name": "beginStep",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2325,
+          "name": "readyRunForAgent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2333,
+          "name": "readyAgentIds",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2347,
+          "name": "queuedDirectCallIds",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2357,
+          "name": "agentIdsForWorkspace",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2364,
+          "name": "hasActiveRuntimeObjects",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2412,
+          "name": "loadedCapabilityDefinitions",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2425,
+          "name": "assignedCapabilityCatalog",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2436,
+          "name": "failStepPreparation",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2472,
+          "name": "contextBuildSource",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2580,
+          "name": "#executiveSourceSnapshot",
+          "visibility": "private"
+        },
+        {
+          "line": 2675,
+          "name": "#previousExecutiveProgress",
+          "visibility": "private"
+        },
+        {
+          "line": 2954,
+          "name": "failAgentAttemptForRetry",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2983,
+          "name": "startModelAttempt",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3001,
+          "name": "markAttemptContentStarted",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3424,
+          "name": "completeAutoReviewPolicy",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3624,
+          "name": "yieldStepIfReady",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3747,
+          "name": "latestCompletedAgentPrefixManifest",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3761,
+          "name": "modelAttemptDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3797,
+          "name": "archiveTask",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3839,
+          "name": "restoreTask",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3863,
+          "name": "duePurgeTasks",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3887,
+          "name": "artifactFilePaths",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3891,
+          "name": "retryRun",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3947,
+          "name": "purgeTask",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4266,
+          "name": "cancelRun",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4543,
+          "name": "directCallReplay",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4554,
+          "name": "startCall",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4813,
+          "name": "answerCall",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4924,
+          "name": "callDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4952,
+          "name": "callExecutionDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5004,
+          "name": "resultDocument",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5023,
+          "name": "artifactDocument",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5027,
+          "name": "artifactMetadata",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5109,
+          "name": "artifactFile",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5124,
+          "name": "includeResult",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5162,
+          "name": "editContext",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5212,
+          "name": "contextOverrides",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5235,
+          "name": "contextOverride",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5341,
+          "name": "deleteContextOverride",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5532,
+          "name": "#pendingContextSources",
+          "visibility": "private"
+        },
+        {
+          "line": 5571,
+          "name": "#contextItemSource",
+          "visibility": "private"
+        },
+        {
+          "line": 5636,
+          "name": "#messageParts",
+          "visibility": "private"
+        },
+        {
+          "line": 6194,
+          "name": "failCompactionAttempt",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6313,
+          "name": "failAutomaticCompaction",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6732,
+          "name": "projectionDecisionsForAgent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6764,
+          "name": "projectionDecisionsPage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6837,
+          "name": "agentCapabilityDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6851,
+          "name": "agentCapabilityState",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6855,
+          "name": "runCallsPage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7100,
+          "name": "taskDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7120,
+          "name": "taskAgents",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7144,
+          "name": "agentDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7158,
+          "name": "messageDocument",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7164,
+          "name": "taskAgentCursorKey",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7170,
+          "name": "modelAttemptCursorKey",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7176,
+          "name": "callCursorKey",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7182,
+          "name": "pendingMessage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7190,
+          "name": "pendingMessagesPage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7259,
+          "name": "cancelPendingMessage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7489,
+          "name": "stepsPage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7506,
+          "name": "stepAttempts",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7524,
+          "name": "stepPartitions",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7542,
+          "name": "stepCalls",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7561,
+          "name": "snapshot",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7689,
+          "name": "recoverRuntime",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 8354,
+          "name": "persistPartialModelOutput",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 8620,
+          "name": "#enqueueAgentMessage",
+          "visibility": "private"
+        },
+        {
+          "line": 8676,
+          "name": "#appendExistingMessageContext",
+          "visibility": "private"
+        },
+        {
+          "line": 8698,
+          "name": "#contextItemFact",
+          "visibility": "private"
+        },
+        {
+          "line": 9056,
+          "name": "#abortOpenTurnGroups",
+          "visibility": "private"
+        },
+        {
+          "line": 9092,
+          "name": "#insertResult",
+          "visibility": "private"
+        },
+        {
+          "line": 9104,
+          "name": "#ensurePendingRun",
+          "visibility": "private"
+        },
+        {
+          "line": 9115,
+          "name": "#capabilityState",
+          "visibility": "private"
+        },
+        {
+          "line": 9135,
+          "name": "#requireWorkspace",
+          "visibility": "private"
+        },
+        {
+          "line": 9141,
+          "name": "#requireWorkspaceInProject",
+          "visibility": "private"
+        },
+        {
+          "line": 9149,
+          "name": "#defaultWorkspace",
+          "visibility": "private"
+        },
+        {
+          "line": 9157,
+          "name": "#workspacePaths",
+          "visibility": "private"
+        },
+        {
+          "line": 9164,
+          "name": "#workspaceIdForAgent",
+          "visibility": "private"
+        },
+        {
+          "line": 9172,
+          "name": "#workspaceDocument",
+          "visibility": "private"
+        },
+        {
+          "line": 9176,
+          "name": "#replaceWorkspacePaths",
+          "visibility": "private"
+        },
+        {
+          "line": 9185,
+          "name": "#ensureWorkspaceIdle",
+          "visibility": "private"
+        },
+        {
+          "line": 9221,
+          "name": "#requireTask",
+          "visibility": "private"
+        },
+        {
+          "line": 9227,
+          "name": "#requireProject",
+          "visibility": "private"
+        },
+        {
+          "line": 9233,
+          "name": "#requireAggregateSession",
+          "visibility": "private"
+        },
+        {
+          "line": 9241,
+          "name": "#aggregateSessionSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9302,
+          "name": "#requireAgent",
+          "visibility": "private"
+        },
+        {
+          "line": 9308,
+          "name": "#requireSession",
+          "visibility": "private"
+        },
+        {
+          "line": 9314,
+          "name": "#requireSessionByAgent",
+          "visibility": "private"
+        },
+        {
+          "line": 9320,
+          "name": "#requireRun",
+          "visibility": "private"
+        },
+        {
+          "line": 9326,
+          "name": "#requireStep",
+          "visibility": "private"
+        },
+        {
+          "line": 9332,
+          "name": "#requireAttempt",
+          "visibility": "private"
+        },
+        {
+          "line": 9338,
+          "name": "#requireCall",
+          "visibility": "private"
+        },
+        {
+          "line": 9344,
+          "name": "#requireArtifact",
+          "visibility": "private"
+        },
+        {
+          "line": 9350,
+          "name": "#artifactMetadataRow",
+          "visibility": "private"
+        },
+        {
+          "line": 9372,
+          "name": "#requireMessage",
+          "visibility": "private"
+        },
+        {
+          "line": 9378,
+          "name": "#requirePendingMessage",
+          "visibility": "private"
+        },
+        {
+          "line": 9386,
+          "name": "#contextItemDetail",
+          "visibility": "private"
+        },
+        {
+          "line": 9400,
+          "name": "#requireCompleteGroup",
+          "visibility": "private"
+        },
+        {
+          "line": 9410,
+          "name": "#ensureUnlocked",
+          "visibility": "private"
+        },
+        {
+          "line": 9418,
+          "name": "#ensureGroupUnlocked",
+          "visibility": "private"
+        },
+        {
+          "line": 9426,
+          "name": "#compactionBoundary",
+          "visibility": "private"
+        },
+        {
+          "line": 9432,
+          "name": "#incrementContextRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9438,
+          "name": "#agentIdForSession",
+          "visibility": "private"
+        },
+        {
+          "line": 9442,
+          "name": "#contextRevisionResponse",
+          "visibility": "private"
+        },
+        {
+          "line": 9454,
+          "name": "#appendMessageToGroup",
+          "visibility": "private"
+        },
+        {
+          "line": 9492,
+          "name": "#liveRun",
+          "visibility": "private"
+        },
+        {
+          "line": 9498,
+          "name": "#ensureTaskActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9502,
+          "name": "#ensureProjectActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9508,
+          "name": "#ensureAggregateSessionActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9514,
+          "name": "#ensureAgentAggregateSessionActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9522,
+          "name": "#ensureRuntimeSessionActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9528,
+          "name": "#ensureCallAggregateSessionActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9542,
+          "name": "#expectRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9548,
+          "name": "#taskSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9552,
+          "name": "#agentSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9566,
+          "name": "#runSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9570,
+          "name": "#stepSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9576,
+          "name": "#stateRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9580,
+          "name": "#collectionRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9587,
+          "name": "#bumpCollectionRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9665,
+          "name": "#appendEventLog",
+          "visibility": "private"
+        },
+        {
+          "line": 9684,
+          "name": "#logCommittedRuntimeChanges",
+          "visibility": "private"
+        },
+        {
+          "line": 9832,
+          "name": "#collectionKeysForChanges",
+          "visibility": "private"
+        },
+        {
+          "line": 9893,
+          "name": "#changeWithOwnership",
+          "visibility": "private"
+        },
+        {
+          "line": 9898,
+          "name": "#changeOwnership",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/shared/codec.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:crypto"
+        },
+        {
+          "line": 2,
+          "specifier": "json-canonicalize"
+        }
+      ],
+      "exports": [
+        {
+          "line": 4,
+          "kind": "function",
+          "name": "now"
+        },
+        {
+          "line": 8,
+          "kind": "function",
+          "name": "createId"
+        },
+        {
+          "line": 12,
+          "kind": "function",
+          "name": "canonicalJson"
+        },
+        {
+          "line": 16,
+          "kind": "function",
+          "name": "digestBytes"
+        },
+        {
+          "line": 20,
+          "kind": "function",
+          "name": "digestJson"
+        },
+        {
+          "line": 24,
+          "kind": "function",
+          "name": "utf8Length"
+        },
+        {
+          "line": 28,
+          "kind": "function",
+          "name": "encodeCursor"
+        },
+        {
+          "line": 32,
+          "kind": "function",
+          "name": "decodeCursor"
+        },
+        {
+          "line": 37,
+          "kind": "function",
+          "name": "parseJsonObject"
+        },
+        {
+          "line": 45,
+          "kind": "function",
+          "name": "parseStringArray"
+        },
+        {
+          "line": 53,
+          "kind": "function",
+          "name": "containsAsciiControl"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/shared/json-schema.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "ajv"
+        },
+        {
+          "line": 2,
+          "specifier": "ajv/dist/2020.js"
+        },
+        {
+          "line": 3,
+          "specifier": "../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 4,
+          "specifier": "./codec.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 18,
+          "kind": "function",
+          "name": "compileJsonSchema"
+        },
+        {
+          "line": 45,
+          "kind": "function",
+          "name": "assertJsonSchemaValue"
+        },
+        {
+          "line": 61,
+          "kind": "function",
+          "name": "isRecord"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/shared/mutex.ts",
+      "imports": [],
+      "exports": [
+        {
+          "line": 1,
+          "kind": "class",
+          "name": "Mutex"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/worker-runner/src/main.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:child_process"
+        },
+        {
+          "line": 2,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 3,
+          "specifier": "node:path"
+        }
+      ],
+      "exports": [],
+      "classMethods": []
+    },
+    {
+      "path": "packages/contracts/src/adapter.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "./domain.js"
+        },
+        {
+          "line": 2,
+          "specifier": "./errors.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 4,
+          "kind": "type",
+          "name": "ModelReference"
+        },
+        {
+          "line": 5,
+          "kind": "type",
+          "name": "AdapterPlatform"
+        },
+        {
+          "line": 6,
+          "kind": "type",
+          "name": "AdapterRuntime"
+        },
+        {
+          "line": 8,
+          "kind": "const",
+          "name": "ADAPTER_CONTRACT_VERSIONS"
+        },
+        {
+          "line": 17,
+          "kind": "interface",
+          "name": "AdapterManifest"
+        },
+        {
+          "line": 35,
+          "kind": "interface",
+          "name": "AdapterManifestRequirements"
+        },
+        {
+          "line": 46,
+          "kind": "function",
+          "name": "assertAdapterManifestCompatible"
+        },
+        {
+          "line": 58,
+          "kind": "function",
+          "name": "adapterManifestIssues"
+        },
+        {
+          "line": 184,
+          "kind": "function",
+          "name": "isModelReference"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "packages/contracts/src/capability.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "@sinclair/typebox"
+        },
+        {
+          "line": 2,
+          "specifier": "./domain.js"
+        },
+        {
+          "line": 3,
+          "specifier": "./errors.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 5,
+          "kind": "type",
+          "name": "CapabilityKind"
+        },
+        {
+          "line": 6,
+          "kind": "type",
+          "name": "ModelSurface"
+        },
+        {
+          "line": 8,
+          "kind": "interface",
+          "name": "CapabilityDefinition"
+        },
+        {
+          "line": 31,
+          "kind": "interface",
+          "name": "CapabilityCatalogEntry"
+        },
+        {
+          "line": 43,
+          "kind": "interface",
+          "name": "AdapterInput"
+        },
+        {
+          "line": 55,
+          "kind": "interface",
+          "name": "ArtifactCandidate"
+        },
+        {
+          "line": 61,
+          "kind": "interface",
+          "name": "AdapterOutput"
+        },
+        {
+          "line": 74,
+          "kind": "interface",
+          "name": "CapabilityAdapter"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 75,
+          "name": "execute",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "packages/contracts/src/domain.ts",
+      "imports": [],
+      "exports": [
+        {
+          "line": 1,
+          "kind": "type",
+          "name": "RunState"
+        },
+        {
+          "line": 7,
+          "kind": "type",
+          "name": "RunOutcome"
+        },
+        {
+          "line": 9,
+          "kind": "type",
+          "name": "StepState"
+        },
+        {
+          "line": 14,
+          "kind": "type",
+          "name": "StepOutcome"
+        },
+        {
+          "line": 16,
+          "kind": "type",
+          "name": "ModelAttemptState"
+        },
+        {
+          "line": 21,
+          "kind": "type",
+          "name": "ModelAttemptOutcome"
+        },
+        {
+          "line": 23,
+          "kind": "type",
+          "name": "CallState"
+        },
+        {
+          "line": 29,
+          "kind": "type",
+          "name": "CallWaitReason"
+        },
+        {
+          "line": 30,
+          "kind": "type",
+          "name": "CallOutcome"
+        },
+        {
+          "line": 33,
+          "kind": "type",
+          "name": "RunStatus"
+        },
+        {
+          "line": 35,
+          "kind": "type",
+          "name": "StepStatus"
+        },
+        {
+          "line": 37,
+          "kind": "type",
+          "name": "ModelAttemptStatus"
+        },
+        {
+          "line": 38,
+          "kind": "type",
+          "name": "PolicyValue"
+        },
+        {
+          "line": 39,
+          "kind": "type",
+          "name": "EffectScope"
+        },
+        {
+          "line": 40,
+          "kind": "type",
+          "name": "ResourceAccess"
+        },
+        {
+          "line": 42,
+          "kind": "interface",
+          "name": "ResourceClaim"
+        },
+        {
+          "line": 47,
+          "kind": "interface",
+          "name": "ConcurrencyAnalysis"
+        },
+        {
+          "line": 53,
+          "kind": "interface",
+          "name": "TrustedIngress"
+        },
+        {
+          "line": 62,
+          "kind": "interface",
+          "name": "ChangedEntityRef"
+        },
+        {
+          "line": 94,
+          "kind": "interface",
+          "name": "ProviderNeutralPart"
+        },
+        {
+          "line": 104,
+          "kind": "interface",
+          "name": "Page"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "packages/contracts/src/errors.ts",
+      "imports": [],
+      "exports": [
+        {
+          "line": 1,
+          "kind": "const",
+          "name": "ERROR_CODES"
+        },
+        {
+          "line": 114,
+          "kind": "type",
+          "name": "ErrorCode"
+        },
+        {
+          "line": 116,
+          "kind": "interface",
+          "name": "LensErrorShape"
+        },
+        {
+          "line": 125,
+          "kind": "class",
+          "name": "LensError"
+        },
+        {
+          "line": 145,
+          "kind": "function",
+          "name": "lensError"
+        },
+        {
+          "line": 165,
+          "kind": "function",
+          "name": "isLensError"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "packages/contracts/src/events.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "./domain.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 3,
+          "kind": "type",
+          "name": "RuntimeEventPublication"
+        },
+        {
+          "line": 49,
+          "kind": "interface",
+          "name": "RuntimeEventEnvelope"
+        },
+        {
+          "line": 57,
+          "kind": "type",
+          "name": "RuntimeEvent"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "packages/contracts/src/index.ts",
+      "imports": [],
+      "exports": [],
+      "classMethods": []
+    },
+    {
+      "path": "packages/contracts/src/mcp.ts",
+      "imports": [],
+      "exports": [
+        {
+          "line": 1,
+          "kind": "const",
+          "name": "MCP_PROTOCOL_VERSION"
+        },
+        {
+          "line": 3,
+          "kind": "interface",
+          "name": "McpClientInfo"
+        },
+        {
+          "line": 8,
+          "kind": "interface",
+          "name": "McpServerTarget"
+        },
+        {
+          "line": 14,
+          "kind": "interface",
+          "name": "McpToolDescriptor"
+        },
+        {
+          "line": 23,
+          "kind": "interface",
+          "name": "McpHeaderBinding"
+        },
+        {
+          "line": 28,
+          "kind": "interface",
+          "name": "McpListToolsResult"
+        },
+        {
+          "line": 36,
+          "kind": "interface",
+          "name": "McpInputRequiredResult"
+        },
+        {
+          "line": 42,
+          "kind": "interface",
+          "name": "McpToolCallResult"
+        },
+        {
+          "line": 49,
+          "kind": "interface",
+          "name": "McpListToolsInput"
+        },
+        {
+          "line": 53,
+          "kind": "interface",
+          "name": "McpCallToolInput"
+        },
+        {
+          "line": 62,
+          "kind": "interface",
+          "name": "McpClientPort"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 63,
+          "name": "listTools",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 64,
+          "name": "callTool",
+          "visibility": "public-or-internal"
+        }
+      ]
+    },
+    {
+      "path": "packages/contracts/src/ports.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "./adapter.js"
+        },
+        {
+          "line": 2,
+          "specifier": "./capability.js"
+        },
+        {
+          "line": 3,
+          "specifier": "./domain.js"
+        },
+        {
+          "line": 4,
+          "specifier": "./errors.js"
+        },
+        {
+          "line": 5,
+          "specifier": "./events.js"
+        },
+        {
+          "line": 6,
+          "specifier": "./mcp.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 8,
+          "kind": "const",
+          "name": "PORT_CONTRACT_VERSIONS"
+        },
+        {
+          "line": 24,
+          "kind": "const",
+          "name": "CORE_ACCESS_CONTRACT"
+        },
+        {
+          "line": 30,
+          "kind": "interface",
+          "name": "AccessPort"
+        },
+        {
+          "line": 37,
+          "kind": "interface",
+          "name": "ConfigPort"
+        },
+        {
+          "line": 43,
+          "kind": "interface",
+          "name": "StoreCommandResult"
+        },
+        {
+          "line": 49,
+          "kind": "interface",
+          "name": "StorePort"
+        },
+        {
+          "line": 54,
+          "kind": "interface",
+          "name": "EventPort"
+        },
+        {
+          "line": 58,
+          "kind": "type",
+          "name": "ProviderRequestValue"
+        },
+        {
+          "line": 66,
+          "kind": "interface",
+          "name": "FrozenProgrammaticToolCallingContract"
+        },
+        {
+          "line": 77,
+          "kind": "interface",
+          "name": "FrozenProviderRequestContract"
+        },
+        {
+          "line": 90,
+          "kind": "interface",
+          "name": "ModelProviderConfig"
+        },
+        {
+          "line": 101,
+          "kind": "interface",
+          "name": "ModelGatewayConfig"
+        },
+        {
+          "line": 105,
+          "kind": "interface",
+          "name": "ModelDescriptor"
+        },
+        {
+          "line": 116,
+          "kind": "interface",
+          "name": "ModelToolDefinition"
+        },
+        {
+          "line": 124,
+          "kind": "interface",
+          "name": "StructuredModelOutput"
+        },
+        {
+          "line": 130,
+          "kind": "interface",
+          "name": "ProviderReasoningOptions"
+        },
+        {
+          "line": 134,
+          "kind": "interface",
+          "name": "ModelGatewayRequest"
+        },
+        {
+          "line": 142,
+          "kind": "interface",
+          "name": "ModelToolBridge"
+        },
+        {
+          "line": 152,
+          "kind": "interface",
+          "name": "ModelToolBridgeResult"
+        },
+        {
+          "line": 157,
+          "kind": "interface",
+          "name": "ProviderUsage"
+        },
+        {
+          "line": 165,
+          "kind": "interface",
+          "name": "ModelStreamError"
+        },
+        {
+          "line": 171,
+          "kind": "type",
+          "name": "ModelStreamPayload"
+        },
+        {
+          "line": 214,
+          "kind": "interface",
+          "name": "ModelStreamResult"
+        },
+        {
+          "line": 220,
+          "kind": "interface",
+          "name": "ModelGatewayPort"
+        },
+        {
+          "line": 228,
+          "kind": "interface",
+          "name": "ExecutionRegistryPort"
+        },
+        {
+          "line": 236,
+          "kind": "interface",
+          "name": "BusinessRequest"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 31,
+          "name": "identifyClient",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 34,
+          "name": "authorizeRequest",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 38,
+          "name": "getCurrent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 39,
+          "name": "validate",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 55,
+          "name": "publish",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 221,
+          "name": "resolve",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 222,
+          "name": "reasoningOptions",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 223,
+          "name": "stream",
+          "visibility": "public-or-internal"
+        }
+      ]
+    }
+  ]
+}

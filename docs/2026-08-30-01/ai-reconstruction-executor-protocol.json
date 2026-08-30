@@ -1,0 +1,93 @@
+{
+  "format": "lens-core-ai-reconstruction-executor-protocol-v1",
+  "source": "proto/executor.proto",
+  "package": "lens.executor.v1",
+  "service": "Executor",
+  "rpcCount": 14,
+  "rpc": [
+    {
+      "name": "Health",
+      "request": "HealthRequest",
+      "response": "HealthResponse",
+      "line": 27
+    },
+    {
+      "name": "ReadFile",
+      "request": "ReadFileRequest",
+      "response": "ReadFileResponse",
+      "line": 29
+    },
+    {
+      "name": "WriteFile",
+      "request": "WriteFileRequest",
+      "response": "WriteFileResponse",
+      "line": 30
+    },
+    {
+      "name": "EditFile",
+      "request": "EditFileRequest",
+      "response": "EditFileResponse",
+      "line": 31
+    },
+    {
+      "name": "Glob",
+      "request": "GlobRequest",
+      "response": "GlobResponse",
+      "line": 32
+    },
+    {
+      "name": "Grep",
+      "request": "GrepRequest",
+      "response": "GrepResponse",
+      "line": 33
+    },
+    {
+      "name": "BrowseProject",
+      "request": "BrowseProjectRequest",
+      "response": "BrowseProjectResponse",
+      "line": 34
+    },
+    {
+      "name": "RunCommand",
+      "request": "RunCommandRequest",
+      "response": "RunCommandResponse",
+      "line": 36
+    },
+    {
+      "name": "GitRun",
+      "request": "GitRunRequest",
+      "response": "GitRunResponse",
+      "line": 37
+    },
+    {
+      "name": "InternetSearch",
+      "request": "InternetSearchRequest",
+      "response": "InternetSearchResponse",
+      "line": 39
+    },
+    {
+      "name": "ListAllowedParent",
+      "request": "ListAllowedParentRequest",
+      "response": "ListAllowedParentResponse",
+      "line": 43
+    },
+    {
+      "name": "ValidateWorkspacePaths",
+      "request": "ValidateWorkspacePathsRequest",
+      "response": "ValidateWorkspacePathsResponse",
+      "line": 44
+    },
+    {
+      "name": "OpenInFileManager",
+      "request": "OpenInFileManagerRequest",
+      "response": "OpenInFileManagerResponse",
+      "line": 54
+    },
+    {
+      "name": "ChooseWorkspaceFolder",
+      "request": "ChooseWorkspaceFolderRequest",
+      "response": "ChooseWorkspaceFolderResponse",
+      "line": 65
+    }
+  ]
+}

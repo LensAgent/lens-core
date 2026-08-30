@@ -1,0 +1,281 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "lens-core 当前代码全景架构",
+    "locale": "zh-CN",
+    "output": "lens-core-current-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/LensAgent/lens-core.git",
+      "revision": "016af7f6d29df3360ead85427ebfbac429326b74"
+    },
+    "viewBox": [1360, 640],
+    "views": [
+      {
+        "id": "project-path",
+        "label": "访问与 Project 路由",
+        "focus": ["clients", "access", "project-manager", "project-runtime"],
+        "note": "请求通过 pair 授权后取得当前 Project 的按需运行时。"
+      },
+      {
+        "id": "model-loop",
+        "label": "Agent 与模型闭环",
+        "focus": ["project-runtime", "agent-runtime", "model-gateway", "providers", "store"],
+        "note": "Context、冻结请求、Provider stream 和 ModelAttempt 都围绕 ProjectScoped Store 协调。"
+      },
+      {
+        "id": "capability-path",
+        "label": "Capability 执行路径",
+        "focus": ["agent-runtime", "capability-runtime", "executor", "store"],
+        "note": "完整 Tool block 形成持久化 Call，经 Policy 与并发判定后交给 Adapter。"
+      },
+      {
+        "id": "committed-state",
+        "label": "事实源与订阅",
+        "focus": ["store", "events", "access", "clients"],
+        "note": "SQLite 的提交状态为事实源；RuntimeEvent 和 SSE 仅传播已提交变化。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "grid",
+    "origin": [60, 50],
+    "cols": 4,
+    "gapX": 70,
+    "gapY": 50,
+    "cellW": 252,
+    "cellH": 80
+  },
+  "components": [
+    {
+      "id": "control-files",
+      "type": "security",
+      "label": "配置与接入文件",
+      "sublabel": "lens.jsonc · pair.json · projects.json",
+      "tag": "进程启动与热重载",
+      "row": 0,
+      "col": 1,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/lens/src/launch.ts", "label": "启动装配" },
+        { "path": "apps/server/src/modules/config/runtime.ts", "label": "配置运行时" },
+        { "path": "apps/server/src/modules/access/pair-store.ts", "label": "PairStore" }
+      ]
+    },
+    {
+      "id": "clients",
+      "type": "external",
+      "label": "已配对客户端",
+      "sublabel": "Web UI · CLI · Extension",
+      "tag": "外部调用方",
+      "row": 1,
+      "col": 0,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/http/server.ts", "line": 552, "label": "HTTP 路由" }
+      ]
+    },
+    {
+      "id": "access",
+      "type": "security",
+      "label": "Fastify Access Server",
+      "sublabel": "HTTP/HTTPS · OpenAPI · Snapshot · SSE",
+      "tag": "TrustedIngress",
+      "row": 1,
+      "col": 1,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/http/server.ts", "line": 433, "label": "createServer" },
+        { "path": "apps/server/src/http/server.ts", "line": 457, "label": "onRequest" },
+        { "path": "apps/server/src/http/server.ts", "line": 2618, "label": "SSE 订阅" }
+      ]
+    },
+    {
+      "id": "project-manager",
+      "type": "backend",
+      "label": "ProjectRuntimeManager",
+      "sublabel": "ProjectRegistry · 单飞构建 · 缓存 · 闲置驱逐",
+      "tag": "进程级协调",
+      "row": 1,
+      "col": 2,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/modules/project/runtime-manager.ts", "line": 265, "label": "管理器" },
+        { "path": "apps/server/src/modules/project/registry.ts", "label": "项目注册" }
+      ]
+    },
+    {
+      "id": "project-runtime",
+      "type": "backend",
+      "label": "ProjectScoped Runtime",
+      "sublabel": "Store 视图 · Registry · DirectCall · Agent",
+      "tag": "每个 Project",
+      "row": 1,
+      "col": 3,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/modules/project/runtime-manager.ts", "line": 90, "label": "组件构建" },
+        { "path": "apps/server/src/modules/project/scoped-event-bus.ts", "label": "项目事件" }
+      ]
+    },
+    {
+      "id": "events",
+      "type": "messagebus",
+      "label": "EventBus 与可观测性",
+      "sublabel": "RuntimeEvent · metrics · trace · JSONL log",
+      "tag": "非事实源",
+      "row": 2,
+      "col": 0,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/modules/events/event-bus.ts", "label": "EventBus" },
+        { "path": "apps/server/src/modules/observability/metrics.ts", "label": "指标" },
+        { "path": "apps/server/src/modules/observability/structured-log.ts", "label": "日志" }
+      ]
+    },
+    {
+      "id": "store",
+      "type": "database",
+      "label": "LensStore 与 SQLite WAL",
+      "sublabel": "唯一持久化 Adapter · 事务 · 迁移 001–013",
+      "tag": "已提交状态事实源",
+      "row": 2,
+      "col": 1,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/modules/store/store.ts", "line": 260, "label": "LensStore" },
+        { "path": "apps/server/src/modules/store/database.ts", "label": "SQLite 启动" },
+        { "path": "migrations/001-core.sql", "label": "核心 DDL" }
+      ]
+    },
+    {
+      "id": "agent-runtime",
+      "type": "backend",
+      "label": "AgentRuntime 与 Context",
+      "sublabel": "Message · Run · Step · Attempt",
+      "tag": "Kernel 主循环",
+      "row": 2,
+      "col": 2,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/modules/agent/runtime.ts", "line": 201, "label": "AgentRuntime" },
+        { "path": "apps/server/src/modules/context/builder.ts", "line": 532, "label": "Work Context" },
+        { "path": "apps/server/src/modules/model/compiler.ts", "line": 28, "label": "请求编译" }
+      ]
+    },
+    {
+      "id": "capability-runtime",
+      "type": "backend",
+      "label": "Capability、Policy 与执行",
+      "sublabel": "Registry · Policy · Scheduler",
+      "tag": "Call 协调",
+      "row": 2,
+      "col": 3,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/modules/capability/registry.ts", "line": 25, "label": "CapabilityRegistry" },
+        { "path": "apps/server/src/modules/execution/direct-call-runtime.ts", "line": 51, "label": "DirectCallRuntime" },
+        { "path": "apps/server/src/modules/scheduler/concurrency.ts", "label": "分区调度" }
+      ]
+    },
+    {
+      "id": "model-gateway",
+      "type": "backend",
+      "label": "Model Gateway",
+      "sublabel": "Provider-neutral Port · AI SDK Adapter",
+      "tag": "冻结请求边界",
+      "row": 3,
+      "col": 1,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/modules/model/model-gateway.ts", "line": 92, "label": "Gateway" },
+        { "path": "apps/server/src/modules/model/model-profile.ts", "line": 261, "label": "冻结请求" }
+      ]
+    },
+    {
+      "id": "providers",
+      "type": "cloud",
+      "label": "模型 Provider",
+      "sublabel": "OpenAI · OpenAI-compatible · Anthropic",
+      "tag": "外部模型服务",
+      "row": 3,
+      "col": 2,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/modules/model/model-gateway.ts", "line": 225, "label": "streamText" },
+        { "path": "apps/server/src/modules/model/model-gateway.ts", "line": 287, "label": "Provider 创建" }
+      ]
+    },
+    {
+      "id": "executor",
+      "type": "external",
+      "label": "Executor 与 Worker Runner",
+      "sublabel": "gRPC · Executor API · OS 子进程",
+      "tag": "外部执行边界",
+      "row": 3,
+      "col": 3,
+      "size": [252, 80],
+      "sources": [
+        { "path": "apps/server/src/modules/executor/client.ts", "line": 110, "label": "gRPC 客户端" },
+        { "path": "apps/executor/src/server.ts", "line": 286, "label": "gRPC 服务" },
+        { "path": "apps/worker-runner/src/main.ts", "label": "子进程执行" }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "lens-core 进程：apps/lens + apps/server",
+      "wraps": ["control-files", "access", "project-manager", "project-runtime", "events", "store", "agent-runtime", "capability-runtime", "model-gateway"],
+      "pad": 36
+    },
+    {
+      "kind": "region",
+      "label": "单个 Project 的延迟构建运行时",
+      "wraps": ["project-runtime", "agent-runtime", "capability-runtime"],
+      "pad": 20
+    }
+  ],
+  "connections": [
+    { "id": "client-request", "from": "clients", "to": "access", "label": "HTTP", "variant": "security" },
+    { "id": "control-access", "from": "control-files", "to": "access", "label": "pair", "variant": "security", "labelAt": [508, 145] },
+    { "id": "access-project", "from": "access", "to": "project-manager", "label": "Project", "variant": "emphasis", "labelAt": [670, 285] },
+    { "id": "control-project", "from": "control-files", "to": "project-manager", "label": "projects.json", "variant": "dashed" },
+    { "id": "project-build", "from": "project-manager", "to": "project-runtime", "label": "lazy build", "variant": "emphasis" },
+    { "id": "shared-store", "from": "project-manager", "to": "store", "label": "共享资源", "variant": "dashed", "fromSide": "left", "toSide": "top", "via": [[670, 220], [670, 270], [508, 270]], "labelAt": [670, 290] },
+    { "id": "runtime-agent", "from": "project-runtime", "to": "agent-runtime", "label": "Project 组件" },
+    { "id": "agent-store", "from": "agent-runtime", "to": "store", "label": "Run / Attempt", "variant": "emphasis", "labelAt": [604, 415] },
+    { "id": "agent-model", "from": "agent-runtime", "to": "model-gateway", "label": "冻结请求", "variant": "emphasis" },
+    { "id": "gateway-provider", "from": "model-gateway", "to": "providers", "label": "AI SDK", "variant": "emphasis", "labelAt": [830, 545] },
+    { "id": "provider-tools", "from": "providers", "to": "agent-runtime", "label": "Tool block", "variant": "dashed" },
+    { "id": "agent-call", "from": "agent-runtime", "to": "capability-runtime", "label": "LLM Call", "variant": "emphasis", "labelAt": [991, 415] },
+    { "id": "capability-store", "from": "capability-runtime", "to": "store", "label": "Call / Result", "variant": "emphasis", "fromSide": "right", "toSide": "left", "via": [[1330, 350], [1330, 570], [350, 570], [350, 350]], "labelAt": [830, 590] },
+    { "id": "capability-executor", "from": "capability-runtime", "to": "executor", "label": "gRPC Adapter", "variant": "security", "labelAt": [1152, 415] },
+    { "id": "store-events", "from": "store", "to": "events", "label": "commit", "variant": "emphasis", "labelAt": [290, 415] },
+    { "id": "events-sse", "from": "events", "to": "access", "label": "SSE", "variant": "dashed", "labelAt": [350, 285] }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "重构的首要边界",
+      "items": [
+        "ProjectRuntimeManager 分开共享进程资源与 Project 运行时。"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "事实与派生",
+      "items": [
+        "SQLite commit 是事实源；Event、SSE、日志和指标都是派生面。"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "外部适配器",
+      "items": [
+        "Provider、MCP、LSP、Executor 和 Worker 都是外部适配器边界。"
+      ]
+    }
+  ]
+}
