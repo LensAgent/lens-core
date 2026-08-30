@@ -1,0 +1,2031 @@
+{
+  "format": "lens-core-ai-reconstruction-core-symbols-v2",
+  "revision": "016af7f6d29df3360ead85427ebfbac429326b74",
+  "sourceFiles": [
+    "apps/lens/src/launch.ts",
+    "apps/server/src/http/server.ts",
+    "apps/server/src/modules/project/runtime-manager.ts",
+    "apps/server/src/modules/agent/runtime.ts",
+    "apps/server/src/modules/execution/direct-call-runtime.ts",
+    "apps/server/src/modules/store/store.ts",
+    "apps/server/src/modules/events/event-bus.ts"
+  ],
+  "modules": [
+    {
+      "path": "apps/lens/src/launch.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 2,
+          "specifier": "node:net"
+        },
+        {
+          "line": 3,
+          "specifier": "node:path"
+        },
+        {
+          "line": 4,
+          "specifier": "node:https"
+        },
+        {
+          "line": 5,
+          "specifier": "fastify"
+        },
+        {
+          "line": 6,
+          "specifier": "../../server/src/http/server.js"
+        },
+        {
+          "line": 11,
+          "specifier": "../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 17,
+          "specifier": "../../server/src/modules/access/pair-store.js"
+        },
+        {
+          "line": 18,
+          "specifier": "../../server/src/modules/adapters/manifests.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../../server/src/modules/config/runtime.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../../server/src/modules/events/event-bus.js"
+        },
+        {
+          "line": 25,
+          "specifier": "../../server/src/modules/observability/agent-ops.js"
+        },
+        {
+          "line": 26,
+          "specifier": "../../server/src/modules/observability/http-trace.js"
+        },
+        {
+          "line": 27,
+          "specifier": "../../server/src/modules/observability/metrics.js"
+        },
+        {
+          "line": 28,
+          "specifier": "../../server/src/modules/executor/client.js"
+        },
+        {
+          "line": 29,
+          "specifier": "../../server/src/modules/executor/identity.js"
+        },
+        {
+          "line": 30,
+          "specifier": "../../server/src/modules/observability/rotating-jsonl-sink.js"
+        },
+        {
+          "line": 34,
+          "specifier": "../../server/src/modules/observability/structured-log.js"
+        },
+        {
+          "line": 35,
+          "specifier": "../../server/src/modules/project/registry.js"
+        },
+        {
+          "line": 36,
+          "specifier": "../../server/src/modules/project/runtime-manager.js"
+        },
+        {
+          "line": 41,
+          "specifier": "../../server/src/modules/project/types.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 43,
+          "kind": "interface",
+          "name": "LaunchOptions"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/http/server.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:https"
+        },
+        {
+          "line": 2,
+          "specifier": "node:fs"
+        },
+        {
+          "line": 3,
+          "specifier": "fastify"
+        },
+        {
+          "line": 8,
+          "specifier": "@fastify/ajv-compiler"
+        },
+        {
+          "line": 9,
+          "specifier": "@sinclair/typebox"
+        },
+        {
+          "line": 10,
+          "specifier": "@fastify/type-provider-typebox"
+        },
+        {
+          "line": 11,
+          "specifier": "./openapi.js"
+        },
+        {
+          "line": 12,
+          "specifier": "../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 21,
+          "specifier": "../shared/codec.js"
+        },
+        {
+          "line": 22,
+          "specifier": "../modules/access/client-identity.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../modules/access/pair-store.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../modules/agent/runtime.js"
+        },
+        {
+          "line": 25,
+          "specifier": "../modules/capability/registry.js"
+        },
+        {
+          "line": 26,
+          "specifier": "../modules/config/runtime.js"
+        },
+        {
+          "line": 27,
+          "specifier": "../modules/config/schema.js"
+        },
+        {
+          "line": 31,
+          "specifier": "../modules/execution/direct-call-runtime.js"
+        },
+        {
+          "line": 32,
+          "specifier": "../modules/events/event-bus.js"
+        },
+        {
+          "line": 33,
+          "specifier": "../modules/observability/agent-ops.js"
+        },
+        {
+          "line": 34,
+          "specifier": "../modules/observability/http-trace.js"
+        },
+        {
+          "line": 35,
+          "specifier": "../modules/observability/metrics.js"
+        },
+        {
+          "line": 36,
+          "specifier": "../modules/observability/structured-log.js"
+        },
+        {
+          "line": 37,
+          "specifier": "../modules/model/model-profile.js"
+        },
+        {
+          "line": 38,
+          "specifier": "../modules/model/model-gateway.js"
+        },
+        {
+          "line": 42,
+          "specifier": "../modules/project/registry.js"
+        },
+        {
+          "line": 43,
+          "specifier": "../modules/project/runtime-manager.js"
+        },
+        {
+          "line": 44,
+          "specifier": "../modules/project/context.js"
+        },
+        {
+          "line": 45,
+          "specifier": "../modules/project/types.js"
+        },
+        {
+          "line": 46,
+          "specifier": "../modules/executor/client.js"
+        },
+        {
+          "line": 47,
+          "specifier": "../modules/store/store.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 211,
+          "kind": "const",
+          "name": "MaintenanceRunBody"
+        },
+        {
+          "line": 389,
+          "kind": "interface",
+          "name": "ServerConstructorDependencies"
+        },
+        {
+          "line": 406,
+          "kind": "interface",
+          "name": "ServerDependencies"
+        },
+        {
+          "line": 419,
+          "kind": "interface",
+          "name": "ReadinessBlocker"
+        },
+        {
+          "line": 424,
+          "kind": "interface",
+          "name": "ReadinessState"
+        },
+        {
+          "line": 429,
+          "kind": "function",
+          "name": "createReadinessState"
+        },
+        {
+          "line": 433,
+          "kind": "function",
+          "name": "createServer"
+        },
+        {
+          "line": 1989,
+          "kind": "function",
+          "name": "createHealthOnlyServer"
+        },
+        {
+          "line": 2400,
+          "kind": "function",
+          "name": "validateIdempotencyKey"
+        }
+      ],
+      "classMethods": []
+    },
+    {
+      "path": "apps/server/src/modules/agent/runtime.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 14,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../../shared/mutex.js"
+        },
+        {
+          "line": 16,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 17,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 18,
+          "specifier": "../capability/effects.js"
+        },
+        {
+          "line": 19,
+          "specifier": "../capability/core.js"
+        },
+        {
+          "line": 20,
+          "specifier": "../config/runtime.js"
+        },
+        {
+          "line": 21,
+          "specifier": "../config/schema.js"
+        },
+        {
+          "line": 22,
+          "specifier": "../execution/direct-call-runtime.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../execution/direct-call-runtime.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../events/event-bus.js"
+        },
+        {
+          "line": 25,
+          "specifier": "./ir.js"
+        },
+        {
+          "line": 26,
+          "specifier": "./executive-runtime.js"
+        },
+        {
+          "line": 32,
+          "specifier": "../model/model-profile.js"
+        },
+        {
+          "line": 39,
+          "specifier": "../model/compiler.js"
+        },
+        {
+          "line": 45,
+          "specifier": "../model/cache-planner.js"
+        },
+        {
+          "line": 54,
+          "specifier": "../model/prompt-frame.js"
+        },
+        {
+          "line": 55,
+          "specifier": "../model/prompt-budget.js"
+        },
+        {
+          "line": 56,
+          "specifier": "../model/model-gateway.js"
+        },
+        {
+          "line": 57,
+          "specifier": "../context/builder.js"
+        },
+        {
+          "line": 62,
+          "specifier": "../context/projection.js"
+        },
+        {
+          "line": 63,
+          "specifier": "../observability/agent-ops.js"
+        },
+        {
+          "line": 64,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 65,
+          "specifier": "../policy/policy.js"
+        },
+        {
+          "line": 66,
+          "specifier": "../scheduler/concurrency.js"
+        },
+        {
+          "line": 67,
+          "specifier": "../store/store.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 201,
+          "kind": "class",
+          "name": "AgentRuntime"
+        },
+        {
+          "line": 2572,
+          "kind": "function",
+          "name": "buildAgentPrompt"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 250,
+          "name": "kick",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 288,
+          "name": "unconfirmedAttemptIds",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 292,
+          "name": "hasActiveOperations",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 296,
+          "name": "abortAttempts",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 302,
+          "name": "abortAutoReviews",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 308,
+          "name": "previewContextBuild",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 367,
+          "name": "#isFenced",
+          "visibility": "private"
+        },
+        {
+          "line": 371,
+          "name": "#isStoppingOrFenced",
+          "visibility": "private"
+        },
+        {
+          "line": 482,
+          "name": "createSubagent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 489,
+          "name": "#createSubagent",
+          "visibility": "private"
+        },
+        {
+          "line": 682,
+          "name": "#maybeAutomaticCompaction",
+          "visibility": "private"
+        },
+        {
+          "line": 801,
+          "name": "#tryReactiveCompaction",
+          "visibility": "private"
+        },
+        {
+          "line": 1451,
+          "name": "#run",
+          "visibility": "private"
+        },
+        {
+          "line": 2330,
+          "name": "#ptcCallTimeout",
+          "visibility": "private"
+        },
+        {
+          "line": 2455,
+          "name": "#failModelStream",
+          "visibility": "private"
+        },
+        {
+          "line": 2466,
+          "name": "#acceptsRetry",
+          "visibility": "private"
+        },
+        {
+          "line": 2470,
+          "name": "#logUnhandled",
+          "visibility": "private"
+        },
+        {
+          "line": 2481,
+          "name": "#trackController",
+          "visibility": "private"
+        },
+        {
+          "line": 2491,
+          "name": "#abortIfAttemptTerminal",
+          "visibility": "private"
+        },
+        {
+          "line": 2496,
+          "name": "#activeControllerCount",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/events/event-bus.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 6,
+          "specifier": "../../shared/mutex.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 8,
+          "kind": "interface",
+          "name": "RuntimeDigests"
+        },
+        {
+          "line": 14,
+          "kind": "interface",
+          "name": "RuntimeMetadataSnapshot"
+        },
+        {
+          "line": 19,
+          "kind": "interface",
+          "name": "EventSubscription"
+        },
+        {
+          "line": 41,
+          "kind": "interface",
+          "name": "EventPublisher"
+        },
+        {
+          "line": 46,
+          "kind": "class",
+          "name": "EventBus"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 21,
+          "name": "next",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 22,
+          "name": "close",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 42,
+          "name": "updateCommittedRevision",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 43,
+          "name": "publish",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 78,
+          "name": "digestsFor",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 82,
+          "name": "start",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 96,
+          "name": "stop",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 102,
+          "name": "updateCommittedRevision",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 107,
+          "name": "#stateRevisionFor",
+          "visibility": "private"
+        },
+        {
+          "line": 112,
+          "name": "updateMetadata",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 131,
+          "name": "subscribe",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 165,
+          "name": "closeClient",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 178,
+          "name": "publish",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 190,
+          "name": "#enqueue",
+          "visibility": "private"
+        },
+        {
+          "line": 246,
+          "name": "#next",
+          "visibility": "private"
+        },
+        {
+          "line": 268,
+          "name": "#closeSubscriber",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/execution/direct-call-runtime.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 7,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 8,
+          "specifier": "node:fs/promises"
+        },
+        {
+          "line": 9,
+          "specifier": "node:path"
+        },
+        {
+          "line": 10,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 11,
+          "specifier": "../../shared/mutex.js"
+        },
+        {
+          "line": 12,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 13,
+          "specifier": "../capability/core.js"
+        },
+        {
+          "line": 14,
+          "specifier": "../capability/effects.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 16,
+          "specifier": "../scheduler/concurrency.js"
+        },
+        {
+          "line": 17,
+          "specifier": "../store/content-store.js"
+        },
+        {
+          "line": 18,
+          "specifier": "../store/store.js"
+        },
+        {
+          "line": 19,
+          "specifier": "./artifact-coordinator.js"
+        },
+        {
+          "line": 20,
+          "specifier": "./result-normalizer.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 51,
+          "kind": "class",
+          "name": "DirectCallRuntime"
+        },
+        {
+          "line": 464,
+          "kind": "function",
+          "name": "analyzeCapabilityConcurrency"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 84,
+          "name": "updateLimits",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 88,
+          "name": "#isFenced",
+          "visibility": "private"
+        },
+        {
+          "line": 92,
+          "name": "#isStoppingOrFenced",
+          "visibility": "private"
+        },
+        {
+          "line": 106,
+          "name": "unconfirmedCallIds",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 183,
+          "name": "kick",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 232,
+          "name": "cancel",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 236,
+          "name": "#execute",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/project/runtime-manager.ts",
+      "imports": [
+        {
+          "line": 4,
+          "specifier": "node:path"
+        },
+        {
+          "line": 6,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 14,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../access/pair-store.js"
+        },
+        {
+          "line": 16,
+          "specifier": "../agent/runtime.js"
+        },
+        {
+          "line": 17,
+          "specifier": "../adapters/manifests.js"
+        },
+        {
+          "line": 23,
+          "specifier": "../capability/core.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../capability/registry.js"
+        },
+        {
+          "line": 25,
+          "specifier": "../capability/lsp-client.js"
+        },
+        {
+          "line": 26,
+          "specifier": "../config/runtime.js"
+        },
+        {
+          "line": 27,
+          "specifier": "../events/event-bus.js"
+        },
+        {
+          "line": 28,
+          "specifier": "../execution/direct-call-runtime.js"
+        },
+        {
+          "line": 29,
+          "specifier": "../execution/artifact-coordinator.js"
+        },
+        {
+          "line": 30,
+          "specifier": "../mcp/adapter.js"
+        },
+        {
+          "line": 31,
+          "specifier": "../maintenance/controller.js"
+        },
+        {
+          "line": 32,
+          "specifier": "../model/model-gateway.js"
+        },
+        {
+          "line": 33,
+          "specifier": "../observability/agent-ops.js"
+        },
+        {
+          "line": 34,
+          "specifier": "../observability/metrics.js"
+        },
+        {
+          "line": 35,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 36,
+          "specifier": "../store/database.js"
+        },
+        {
+          "line": 37,
+          "specifier": "../store/content-store.js"
+        },
+        {
+          "line": 38,
+          "specifier": "../store/event-log.js"
+        },
+        {
+          "line": 39,
+          "specifier": "../store/store.js"
+        },
+        {
+          "line": 40,
+          "specifier": "../executor/client.js"
+        },
+        {
+          "line": 41,
+          "specifier": "./types.js"
+        },
+        {
+          "line": 42,
+          "specifier": "./registry.js"
+        },
+        {
+          "line": 43,
+          "specifier": "./scoped-event-bus.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 45,
+          "kind": "interface",
+          "name": "ProjectBuildBlocker"
+        },
+        {
+          "line": 59,
+          "kind": "interface",
+          "name": "ProjectRuntimeSharedDeps"
+        },
+        {
+          "line": 233,
+          "kind": "function",
+          "name": "runtimeContractDigestFor"
+        },
+        {
+          "line": 265,
+          "kind": "class",
+          "name": "ProjectRuntimeManager"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 283,
+          "name": "#isClosed",
+          "visibility": "private"
+        },
+        {
+          "line": 287,
+          "name": "get",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 309,
+          "name": "isBuilt",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 313,
+          "name": "buildEagerly",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 317,
+          "name": "startBackground",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 345,
+          "name": "refreshMetadata",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 370,
+          "name": "refreshWorkspace",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 396,
+          "name": "#ensureResources",
+          "visibility": "private"
+        },
+        {
+          "line": 406,
+          "name": "#createResources",
+          "visibility": "private"
+        },
+        {
+          "line": 474,
+          "name": "#build",
+          "visibility": "private"
+        },
+        {
+          "line": 486,
+          "name": "#buildOnce",
+          "visibility": "private"
+        },
+        {
+          "line": 553,
+          "name": "#synchronizeRegistryMetadata",
+          "visibility": "private"
+        },
+        {
+          "line": 574,
+          "name": "#activate",
+          "visibility": "private"
+        },
+        {
+          "line": 592,
+          "name": "#updateMetadataFor",
+          "visibility": "private"
+        },
+        {
+          "line": 620,
+          "name": "#evictIdle",
+          "visibility": "private"
+        },
+        {
+          "line": 638,
+          "name": "#evict",
+          "visibility": "private"
+        },
+        {
+          "line": 657,
+          "name": "closeAll",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 665,
+          "name": "#closeAll",
+          "visibility": "private"
+        },
+        {
+          "line": 709,
+          "name": "#closeRuntime",
+          "visibility": "private"
+        }
+      ]
+    },
+    {
+      "path": "apps/server/src/modules/store/store.ts",
+      "imports": [
+        {
+          "line": 1,
+          "specifier": "node:path"
+        },
+        {
+          "line": 2,
+          "specifier": "../../../../../packages/contracts/src/index.js"
+        },
+        {
+          "line": 15,
+          "specifier": "../../shared/codec.js"
+        },
+        {
+          "line": 24,
+          "specifier": "../../shared/json-schema.js"
+        },
+        {
+          "line": 25,
+          "specifier": "../../shared/mutex.js"
+        },
+        {
+          "line": 26,
+          "specifier": "../events/event-bus.js"
+        },
+        {
+          "line": 27,
+          "specifier": "../execution/artifact-coordinator.js"
+        },
+        {
+          "line": 28,
+          "specifier": "../observability/metrics.js"
+        },
+        {
+          "line": 29,
+          "specifier": "../observability/structured-log.js"
+        },
+        {
+          "line": 30,
+          "specifier": "../context/builder.js"
+        },
+        {
+          "line": 46,
+          "specifier": "../context/projection.js"
+        },
+        {
+          "line": 47,
+          "specifier": "./database.js"
+        },
+        {
+          "line": 48,
+          "specifier": "./event-log.js"
+        }
+      ],
+      "exports": [
+        {
+          "line": 77,
+          "kind": "interface",
+          "name": "AgentDefaults"
+        },
+        {
+          "line": 105,
+          "kind": "interface",
+          "name": "FrontendSessionCreation"
+        },
+        {
+          "line": 110,
+          "kind": "interface",
+          "name": "WorkspaceCreateInput"
+        },
+        {
+          "line": 117,
+          "kind": "interface",
+          "name": "WorkspaceUpdateInput"
+        },
+        {
+          "line": 125,
+          "kind": "interface",
+          "name": "ProjectBootstrapInput"
+        },
+        {
+          "line": 134,
+          "kind": "type",
+          "name": "WorkspacePageWindow"
+        },
+        {
+          "line": 136,
+          "kind": "interface",
+          "name": "DefinitionSnapshot"
+        },
+        {
+          "line": 143,
+          "kind": "interface",
+          "name": "AttemptPreparation"
+        },
+        {
+          "line": 154,
+          "kind": "interface",
+          "name": "ContextBuildSourceOptions"
+        },
+        {
+          "line": 160,
+          "kind": "interface",
+          "name": "ExecutiveSourceSnapshot"
+        },
+        {
+          "line": 190,
+          "kind": "type",
+          "name": "StoreCursorKey"
+        },
+        {
+          "line": 192,
+          "kind": "interface",
+          "name": "StorePageWindow"
+        },
+        {
+          "line": 198,
+          "kind": "type",
+          "name": "TerminalOutcome"
+        },
+        {
+          "line": 199,
+          "kind": "type",
+          "name": "CallWaitReasonValue"
+        },
+        {
+          "line": 201,
+          "kind": "interface",
+          "name": "RunPageFilter"
+        },
+        {
+          "line": 206,
+          "kind": "interface",
+          "name": "CallPageFilter"
+        },
+        {
+          "line": 215,
+          "kind": "interface",
+          "name": "SessionTimelineFilter"
+        },
+        {
+          "line": 221,
+          "kind": "interface",
+          "name": "ArtifactPageFilter"
+        },
+        {
+          "line": 231,
+          "kind": "interface",
+          "name": "StoreWindowedPage"
+        },
+        {
+          "line": 235,
+          "kind": "interface",
+          "name": "CancelRunResult"
+        },
+        {
+          "line": 242,
+          "kind": "interface",
+          "name": "FailModelStreamResult"
+        },
+        {
+          "line": 247,
+          "kind": "interface",
+          "name": "FrontendIngress"
+        },
+        {
+          "line": 254,
+          "kind": "interface",
+          "name": "RunTimelineWindow"
+        },
+        {
+          "line": 260,
+          "kind": "class",
+          "name": "LensStore"
+        },
+        {
+          "line": 10126,
+          "kind": "function",
+          "name": "createProjectScopedStore"
+        },
+        {
+          "line": 10710,
+          "kind": "function",
+          "name": "callSummary"
+        }
+      ],
+      "classMethods": [
+        {
+          "line": 288,
+          "name": "close",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 297,
+          "name": "bootstrapProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 375,
+          "name": "ensureProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 417,
+          "name": "removeProjectIfEmpty",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 476,
+          "name": "workspaceDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 480,
+          "name": "createWorkspace",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 507,
+          "name": "updateWorkspace",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 569,
+          "name": "workspacePathsForProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 574,
+          "name": "resolveWorkspaceForProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 585,
+          "name": "workspacePathsForAgent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 596,
+          "name": "contextItemDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 604,
+          "name": "contextItemsBatch",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 620,
+          "name": "messagesBatch",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 630,
+          "name": "resultsBatch",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 640,
+          "name": "callsBatch",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 650,
+          "name": "runDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 655,
+          "name": "stepDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 660,
+          "name": "stepOutput",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 758,
+          "name": "#runDetailRead",
+          "visibility": "private"
+        },
+        {
+          "line": 777,
+          "name": "#stepDetailRead",
+          "visibility": "private"
+        },
+        {
+          "line": 805,
+          "name": "#stepsPageRead",
+          "visibility": "private"
+        },
+        {
+          "line": 819,
+          "name": "#runCallsPageRead",
+          "visibility": "private"
+        },
+        {
+          "line": 844,
+          "name": "frontendReplay",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 861,
+          "name": "saveFrontendReplay",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 903,
+          "name": "#frontendReplayValue",
+          "visibility": "private"
+        },
+        {
+          "line": 920,
+          "name": "#insertFrontendReplay",
+          "visibility": "private"
+        },
+        {
+          "line": 936,
+          "name": "runtimeOperationSummary",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 967,
+          "name": "storageEntityCounts",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 982,
+          "name": "artifactStorageSummary",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 987,
+          "name": "storageStats",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1038,
+          "name": "projectDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1081,
+          "name": "updateProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1100,
+          "name": "archiveProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1148,
+          "name": "restoreProject",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1168,
+          "name": "createSession",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1198,
+          "name": "#createSessionWrite",
+          "visibility": "private"
+        },
+        {
+          "line": 1215,
+          "name": "updateSession",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1268,
+          "name": "sessionDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1283,
+          "name": "sessionAgents",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1307,
+          "name": "archiveSession",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1351,
+          "name": "restoreSession",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1375,
+          "name": "sessionSnapshot",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1493,
+          "name": "updateTask",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1513,
+          "name": "createAgent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 1518,
+          "name": "#assertCreateAgentInput",
+          "visibility": "private"
+        },
+        {
+          "line": 1524,
+          "name": "#createAgentWrite",
+          "visibility": "private"
+        },
+        {
+          "line": 2242,
+          "name": "beginStep",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2325,
+          "name": "readyRunForAgent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2333,
+          "name": "readyAgentIds",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2347,
+          "name": "queuedDirectCallIds",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2357,
+          "name": "agentIdsForWorkspace",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2364,
+          "name": "hasActiveRuntimeObjects",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2412,
+          "name": "loadedCapabilityDefinitions",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2425,
+          "name": "assignedCapabilityCatalog",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2436,
+          "name": "failStepPreparation",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2472,
+          "name": "contextBuildSource",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2580,
+          "name": "#executiveSourceSnapshot",
+          "visibility": "private"
+        },
+        {
+          "line": 2675,
+          "name": "#previousExecutiveProgress",
+          "visibility": "private"
+        },
+        {
+          "line": 2954,
+          "name": "failAgentAttemptForRetry",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 2983,
+          "name": "startModelAttempt",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3001,
+          "name": "markAttemptContentStarted",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3424,
+          "name": "completeAutoReviewPolicy",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3624,
+          "name": "yieldStepIfReady",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3747,
+          "name": "latestCompletedAgentPrefixManifest",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3761,
+          "name": "modelAttemptDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3797,
+          "name": "archiveTask",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3839,
+          "name": "restoreTask",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3863,
+          "name": "duePurgeTasks",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3887,
+          "name": "artifactFilePaths",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3891,
+          "name": "retryRun",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 3947,
+          "name": "purgeTask",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4266,
+          "name": "cancelRun",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4543,
+          "name": "directCallReplay",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4554,
+          "name": "startCall",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4813,
+          "name": "answerCall",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4924,
+          "name": "callDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 4952,
+          "name": "callExecutionDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5004,
+          "name": "resultDocument",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5023,
+          "name": "artifactDocument",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5027,
+          "name": "artifactMetadata",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5109,
+          "name": "artifactFile",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5124,
+          "name": "includeResult",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5162,
+          "name": "editContext",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5212,
+          "name": "contextOverrides",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5235,
+          "name": "contextOverride",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5341,
+          "name": "deleteContextOverride",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 5532,
+          "name": "#pendingContextSources",
+          "visibility": "private"
+        },
+        {
+          "line": 5571,
+          "name": "#contextItemSource",
+          "visibility": "private"
+        },
+        {
+          "line": 5636,
+          "name": "#messageParts",
+          "visibility": "private"
+        },
+        {
+          "line": 6194,
+          "name": "failCompactionAttempt",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6313,
+          "name": "failAutomaticCompaction",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6732,
+          "name": "projectionDecisionsForAgent",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6764,
+          "name": "projectionDecisionsPage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6837,
+          "name": "agentCapabilityDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6851,
+          "name": "agentCapabilityState",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 6855,
+          "name": "runCallsPage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7100,
+          "name": "taskDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7120,
+          "name": "taskAgents",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7144,
+          "name": "agentDetail",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7158,
+          "name": "messageDocument",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7164,
+          "name": "taskAgentCursorKey",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7170,
+          "name": "modelAttemptCursorKey",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7176,
+          "name": "callCursorKey",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7182,
+          "name": "pendingMessage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7190,
+          "name": "pendingMessagesPage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7259,
+          "name": "cancelPendingMessage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7489,
+          "name": "stepsPage",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7506,
+          "name": "stepAttempts",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7524,
+          "name": "stepPartitions",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7542,
+          "name": "stepCalls",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7561,
+          "name": "snapshot",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 7689,
+          "name": "recoverRuntime",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 8354,
+          "name": "persistPartialModelOutput",
+          "visibility": "public-or-internal"
+        },
+        {
+          "line": 8620,
+          "name": "#enqueueAgentMessage",
+          "visibility": "private"
+        },
+        {
+          "line": 8676,
+          "name": "#appendExistingMessageContext",
+          "visibility": "private"
+        },
+        {
+          "line": 8698,
+          "name": "#contextItemFact",
+          "visibility": "private"
+        },
+        {
+          "line": 9056,
+          "name": "#abortOpenTurnGroups",
+          "visibility": "private"
+        },
+        {
+          "line": 9092,
+          "name": "#insertResult",
+          "visibility": "private"
+        },
+        {
+          "line": 9104,
+          "name": "#ensurePendingRun",
+          "visibility": "private"
+        },
+        {
+          "line": 9115,
+          "name": "#capabilityState",
+          "visibility": "private"
+        },
+        {
+          "line": 9135,
+          "name": "#requireWorkspace",
+          "visibility": "private"
+        },
+        {
+          "line": 9141,
+          "name": "#requireWorkspaceInProject",
+          "visibility": "private"
+        },
+        {
+          "line": 9149,
+          "name": "#defaultWorkspace",
+          "visibility": "private"
+        },
+        {
+          "line": 9157,
+          "name": "#workspacePaths",
+          "visibility": "private"
+        },
+        {
+          "line": 9164,
+          "name": "#workspaceIdForAgent",
+          "visibility": "private"
+        },
+        {
+          "line": 9172,
+          "name": "#workspaceDocument",
+          "visibility": "private"
+        },
+        {
+          "line": 9176,
+          "name": "#replaceWorkspacePaths",
+          "visibility": "private"
+        },
+        {
+          "line": 9185,
+          "name": "#ensureWorkspaceIdle",
+          "visibility": "private"
+        },
+        {
+          "line": 9221,
+          "name": "#requireTask",
+          "visibility": "private"
+        },
+        {
+          "line": 9227,
+          "name": "#requireProject",
+          "visibility": "private"
+        },
+        {
+          "line": 9233,
+          "name": "#requireAggregateSession",
+          "visibility": "private"
+        },
+        {
+          "line": 9241,
+          "name": "#aggregateSessionSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9302,
+          "name": "#requireAgent",
+          "visibility": "private"
+        },
+        {
+          "line": 9308,
+          "name": "#requireSession",
+          "visibility": "private"
+        },
+        {
+          "line": 9314,
+          "name": "#requireSessionByAgent",
+          "visibility": "private"
+        },
+        {
+          "line": 9320,
+          "name": "#requireRun",
+          "visibility": "private"
+        },
+        {
+          "line": 9326,
+          "name": "#requireStep",
+          "visibility": "private"
+        },
+        {
+          "line": 9332,
+          "name": "#requireAttempt",
+          "visibility": "private"
+        },
+        {
+          "line": 9338,
+          "name": "#requireCall",
+          "visibility": "private"
+        },
+        {
+          "line": 9344,
+          "name": "#requireArtifact",
+          "visibility": "private"
+        },
+        {
+          "line": 9350,
+          "name": "#artifactMetadataRow",
+          "visibility": "private"
+        },
+        {
+          "line": 9372,
+          "name": "#requireMessage",
+          "visibility": "private"
+        },
+        {
+          "line": 9378,
+          "name": "#requirePendingMessage",
+          "visibility": "private"
+        },
+        {
+          "line": 9386,
+          "name": "#contextItemDetail",
+          "visibility": "private"
+        },
+        {
+          "line": 9400,
+          "name": "#requireCompleteGroup",
+          "visibility": "private"
+        },
+        {
+          "line": 9410,
+          "name": "#ensureUnlocked",
+          "visibility": "private"
+        },
+        {
+          "line": 9418,
+          "name": "#ensureGroupUnlocked",
+          "visibility": "private"
+        },
+        {
+          "line": 9426,
+          "name": "#compactionBoundary",
+          "visibility": "private"
+        },
+        {
+          "line": 9432,
+          "name": "#incrementContextRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9438,
+          "name": "#agentIdForSession",
+          "visibility": "private"
+        },
+        {
+          "line": 9442,
+          "name": "#contextRevisionResponse",
+          "visibility": "private"
+        },
+        {
+          "line": 9454,
+          "name": "#appendMessageToGroup",
+          "visibility": "private"
+        },
+        {
+          "line": 9492,
+          "name": "#liveRun",
+          "visibility": "private"
+        },
+        {
+          "line": 9498,
+          "name": "#ensureTaskActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9502,
+          "name": "#ensureProjectActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9508,
+          "name": "#ensureAggregateSessionActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9514,
+          "name": "#ensureAgentAggregateSessionActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9522,
+          "name": "#ensureRuntimeSessionActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9528,
+          "name": "#ensureCallAggregateSessionActive",
+          "visibility": "private"
+        },
+        {
+          "line": 9542,
+          "name": "#expectRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9548,
+          "name": "#taskSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9552,
+          "name": "#agentSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9566,
+          "name": "#runSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9570,
+          "name": "#stepSummary",
+          "visibility": "private"
+        },
+        {
+          "line": 9576,
+          "name": "#stateRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9580,
+          "name": "#collectionRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9587,
+          "name": "#bumpCollectionRevision",
+          "visibility": "private"
+        },
+        {
+          "line": 9665,
+          "name": "#appendEventLog",
+          "visibility": "private"
+        },
+        {
+          "line": 9684,
+          "name": "#logCommittedRuntimeChanges",
+          "visibility": "private"
+        },
+        {
+          "line": 9832,
+          "name": "#collectionKeysForChanges",
+          "visibility": "private"
+        },
+        {
+          "line": 9893,
+          "name": "#changeWithOwnership",
+          "visibility": "private"
+        },
+        {
+          "line": 9898,
+          "name": "#changeOwnership",
+          "visibility": "private"
+        }
+      ]
+    }
+  ]
+}

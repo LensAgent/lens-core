@@ -1,0 +1,866 @@
+{
+  "format": "lens-core-ai-reconstruction-migration-catalog-v1",
+  "applicationOrder": [
+    "001-core.sql",
+    "002-frontend-api.sql",
+    "003-context-streams.sql",
+    "004-capability-interactions.sql",
+    "005-mcp-mrtr.sql",
+    "006-ptc-parent-call.sql",
+    "007-lifecycle-state-outcome.sql",
+    "008-canonical-lifecycle-authority.sql",
+    "009-project-session-hierarchy.sql",
+    "010-control-surface.sql",
+    "009-workspace-to-project-compat.sql",
+    "011-workspaces.sql",
+    "012-project-workspace-integrity.sql",
+    "013-sessionless-direct-calls.sql"
+  ],
+  "note": "Application order is taken from openDatabase(). Migration 009 compatibility is conditional; Migration 013 has dedicated FK-off handling in applyCallsMigration().",
+  "migrations": [
+    {
+      "path": "migrations/001-core.sql",
+      "sha256": "439540c0144a26535663a1c9fd8baa460a12d0967198139f7581c057f13dfe51",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "CREATE TABLE",
+          "subject": "instance_state"
+        },
+        {
+          "line": 9,
+          "operation": "CREATE TABLE",
+          "subject": "collection_revisions"
+        },
+        {
+          "line": 15,
+          "operation": "CREATE TABLE",
+          "subject": "tasks"
+        },
+        {
+          "line": 26,
+          "operation": "CREATE TABLE",
+          "subject": "agents"
+        },
+        {
+          "line": 44,
+          "operation": "CREATE TABLE",
+          "subject": "agent_sessions"
+        },
+        {
+          "line": 54,
+          "operation": "CREATE TABLE",
+          "subject": "messages"
+        },
+        {
+          "line": 75,
+          "operation": "CREATE TABLE",
+          "subject": "pending_messages"
+        },
+        {
+          "line": 84,
+          "operation": "CREATE TABLE",
+          "subject": "runs"
+        },
+        {
+          "line": 101,
+          "operation": "CREATE TABLE",
+          "subject": "steps"
+        },
+        {
+          "line": 126,
+          "operation": "CREATE TABLE",
+          "subject": "message_ingress_requests"
+        },
+        {
+          "line": 139,
+          "operation": "CREATE TABLE",
+          "subject": "model_attempts"
+        },
+        {
+          "line": 232,
+          "operation": "CREATE TABLE",
+          "subject": "attempt_capability_schemas"
+        },
+        {
+          "line": 242,
+          "operation": "CREATE TABLE",
+          "subject": "call_partitions"
+        },
+        {
+          "line": 255,
+          "operation": "CREATE TABLE",
+          "subject": "calls"
+        },
+        {
+          "line": 323,
+          "operation": "CREATE TABLE",
+          "subject": "attempt_tool_ordinals"
+        },
+        {
+          "line": 339,
+          "operation": "CREATE TABLE",
+          "subject": "results"
+        },
+        {
+          "line": 348,
+          "operation": "CREATE TABLE",
+          "subject": "artifacts"
+        },
+        {
+          "line": 358,
+          "operation": "CREATE TABLE",
+          "subject": "result_artifacts"
+        },
+        {
+          "line": 366,
+          "operation": "CREATE TABLE",
+          "subject": "context_turn_groups"
+        },
+        {
+          "line": 376,
+          "operation": "CREATE TABLE",
+          "subject": "context_items"
+        },
+        {
+          "line": 399,
+          "operation": "CREATE TABLE",
+          "subject": "context_overrides"
+        },
+        {
+          "line": 413,
+          "operation": "CREATE TABLE",
+          "subject": "attempt_side_effect_ledgers"
+        },
+        {
+          "line": 423,
+          "operation": "CREATE TABLE",
+          "subject": "projection_decisions"
+        },
+        {
+          "line": 437,
+          "operation": "CREATE TABLE",
+          "subject": "agent_assigned_capabilities"
+        },
+        {
+          "line": 451,
+          "operation": "CREATE TABLE",
+          "subject": "agent_loaded_capabilities"
+        },
+        {
+          "line": 463,
+          "operation": "CREATE TABLE",
+          "subject": "schema_migrations"
+        },
+        {
+          "line": 471,
+          "operation": "CREATE INDEX",
+          "subject": "idx_agents_task_parent"
+        },
+        {
+          "line": 472,
+          "operation": "CREATE INDEX",
+          "subject": "idx_tasks_archive"
+        },
+        {
+          "line": 473,
+          "operation": "CREATE INDEX",
+          "subject": "idx_pending_session_seq"
+        },
+        {
+          "line": 474,
+          "operation": "CREATE INDEX",
+          "subject": "idx_context_session_ordinal"
+        },
+        {
+          "line": 475,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_messages_client_request"
+        },
+        {
+          "line": 477,
+          "operation": "CREATE INDEX",
+          "subject": "idx_context_group"
+        },
+        {
+          "line": 478,
+          "operation": "CREATE INDEX",
+          "subject": "idx_steps_run_status"
+        },
+        {
+          "line": 479,
+          "operation": "CREATE INDEX",
+          "subject": "idx_attempts_step_order"
+        },
+        {
+          "line": 480,
+          "operation": "CREATE INDEX",
+          "subject": "idx_attempts_operation_order"
+        },
+        {
+          "line": 481,
+          "operation": "CREATE INDEX",
+          "subject": "idx_partitions_step_order"
+        },
+        {
+          "line": 482,
+          "operation": "CREATE INDEX",
+          "subject": "idx_calls_partition_state"
+        },
+        {
+          "line": 483,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_calls_attempt_ordinal"
+        },
+        {
+          "line": 484,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_calls_provider_id"
+        },
+        {
+          "line": 485,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_calls_direct_request"
+        },
+        {
+          "line": 487,
+          "operation": "CREATE INDEX",
+          "subject": "idx_calls_session"
+        },
+        {
+          "line": 489,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_one_live_run_per_session"
+        },
+        {
+          "line": 491,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_one_live_attempt_per_step"
+        },
+        {
+          "line": 493,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_one_live_attempt_per_operation"
+        }
+      ]
+    },
+    {
+      "path": "migrations/002-frontend-api.sql",
+      "sha256": "9ce3d4757c1d8387f6d7ea472fa11cd45ab22e7d3d0bbc367aee051733a00407",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "CREATE TABLE",
+          "subject": "frontend_ingress_requests"
+        },
+        {
+          "line": 14,
+          "operation": "CREATE INDEX",
+          "subject": "idx_frontend_ingress_task"
+        }
+      ]
+    },
+    {
+      "path": "migrations/003-context-streams.sql",
+      "sha256": "1f6e58a2b19553e26cb4cd5b88248edf61144f418cec9263353da00cc6d17599",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "ALTER TABLE",
+          "subject": "model_attempts"
+        },
+        {
+          "line": 5,
+          "operation": "ALTER TABLE",
+          "subject": "model_attempts"
+        },
+        {
+          "line": 7,
+          "operation": "ALTER TABLE",
+          "subject": "model_attempts"
+        },
+        {
+          "line": 9,
+          "operation": "ALTER TABLE",
+          "subject": "model_attempts"
+        },
+        {
+          "line": 12,
+          "operation": "ALTER TABLE",
+          "subject": "projection_decisions"
+        },
+        {
+          "line": 14,
+          "operation": "ALTER TABLE",
+          "subject": "projection_decisions"
+        },
+        {
+          "line": 16,
+          "operation": "ALTER TABLE",
+          "subject": "projection_decisions"
+        },
+        {
+          "line": 18,
+          "operation": "ALTER TABLE",
+          "subject": "projection_decisions"
+        },
+        {
+          "line": 20,
+          "operation": "ALTER TABLE",
+          "subject": "projection_decisions"
+        },
+        {
+          "line": 21,
+          "operation": "ALTER TABLE",
+          "subject": "projection_decisions"
+        }
+      ]
+    },
+    {
+      "path": "migrations/004-capability-interactions.sql",
+      "sha256": "ccb1a278d03bfd2495383fb2536f7936b3f3dc4a3d8d3c848af98d5c759256fc",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "ALTER TABLE",
+          "subject": "calls"
+        },
+        {
+          "line": 5,
+          "operation": "CREATE TABLE",
+          "subject": "agent_plans"
+        }
+      ]
+    },
+    {
+      "path": "migrations/005-mcp-mrtr.sql",
+      "sha256": "82c522cf84103ca89f31a3c883ad2cc84ebbb7275de39090153bb2c18db441cc",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "ALTER TABLE",
+          "subject": "calls"
+        }
+      ]
+    },
+    {
+      "path": "migrations/006-ptc-parent-call.sql",
+      "sha256": "86633a29948be154dc6bf5b5be7270593cd0cdc7ff06d44c565850320326e9c3",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "ALTER TABLE",
+          "subject": "calls"
+        },
+        {
+          "line": 5,
+          "operation": "CREATE INDEX",
+          "subject": "calls_parent_call_id_idx"
+        }
+      ]
+    },
+    {
+      "path": "migrations/007-lifecycle-state-outcome.sql",
+      "sha256": "a433e4d13a89bcb76bb3154a18c1b97f9ea5cd3b399c3e83bbb86049464b5d3b",
+      "operations": [
+        {
+          "line": 7,
+          "operation": "ALTER TABLE",
+          "subject": "runs"
+        },
+        {
+          "line": 9,
+          "operation": "ALTER TABLE",
+          "subject": "runs"
+        },
+        {
+          "line": 12,
+          "operation": "ALTER TABLE",
+          "subject": "steps"
+        },
+        {
+          "line": 14,
+          "operation": "ALTER TABLE",
+          "subject": "steps"
+        },
+        {
+          "line": 17,
+          "operation": "ALTER TABLE",
+          "subject": "model_attempts"
+        },
+        {
+          "line": 19,
+          "operation": "ALTER TABLE",
+          "subject": "model_attempts"
+        },
+        {
+          "line": 22,
+          "operation": "ALTER TABLE",
+          "subject": "calls"
+        },
+        {
+          "line": 24,
+          "operation": "ALTER TABLE",
+          "subject": "calls"
+        },
+        {
+          "line": 84,
+          "operation": "CREATE TRIGGER",
+          "subject": "runs_sync_lifecycle_insert"
+        },
+        {
+          "line": 104,
+          "operation": "CREATE TRIGGER",
+          "subject": "runs_sync_lifecycle_update"
+        },
+        {
+          "line": 124,
+          "operation": "CREATE TRIGGER",
+          "subject": "steps_sync_lifecycle_insert"
+        },
+        {
+          "line": 143,
+          "operation": "CREATE TRIGGER",
+          "subject": "steps_sync_lifecycle_update"
+        },
+        {
+          "line": 162,
+          "operation": "CREATE TRIGGER",
+          "subject": "model_attempts_sync_lifecycle_insert"
+        },
+        {
+          "line": 181,
+          "operation": "CREATE TRIGGER",
+          "subject": "model_attempts_sync_lifecycle_update"
+        },
+        {
+          "line": 200,
+          "operation": "CREATE TRIGGER",
+          "subject": "calls_sync_lifecycle_insert"
+        },
+        {
+          "line": 219,
+          "operation": "CREATE TRIGGER",
+          "subject": "calls_sync_lifecycle_update"
+        },
+        {
+          "line": 238,
+          "operation": "CREATE INDEX",
+          "subject": "idx_runs_state"
+        },
+        {
+          "line": 239,
+          "operation": "CREATE INDEX",
+          "subject": "idx_steps_run_state"
+        },
+        {
+          "line": 240,
+          "operation": "CREATE INDEX",
+          "subject": "idx_attempts_step_state"
+        },
+        {
+          "line": 241,
+          "operation": "CREATE INDEX",
+          "subject": "idx_calls_lifecycle_state"
+        }
+      ]
+    },
+    {
+      "path": "migrations/008-canonical-lifecycle-authority.sql",
+      "sha256": "2125810f4529d71c0aae33e1f06699535e79d56da69cbe287229a88b66487b92",
+      "operations": [
+        {
+          "line": 6,
+          "operation": "DROP TRIGGER",
+          "subject": "IF"
+        },
+        {
+          "line": 7,
+          "operation": "DROP TRIGGER",
+          "subject": "IF"
+        },
+        {
+          "line": 8,
+          "operation": "DROP TRIGGER",
+          "subject": "IF"
+        },
+        {
+          "line": 9,
+          "operation": "DROP TRIGGER",
+          "subject": "IF"
+        },
+        {
+          "line": 10,
+          "operation": "DROP TRIGGER",
+          "subject": "IF"
+        },
+        {
+          "line": 11,
+          "operation": "DROP TRIGGER",
+          "subject": "IF"
+        },
+        {
+          "line": 12,
+          "operation": "DROP TRIGGER",
+          "subject": "IF"
+        },
+        {
+          "line": 13,
+          "operation": "DROP TRIGGER",
+          "subject": "IF"
+        },
+        {
+          "line": 15,
+          "operation": "CREATE TRIGGER",
+          "subject": "runs_sync_legacy_insert"
+        },
+        {
+          "line": 31,
+          "operation": "CREATE TRIGGER",
+          "subject": "runs_sync_legacy_update"
+        },
+        {
+          "line": 47,
+          "operation": "CREATE TRIGGER",
+          "subject": "steps_sync_legacy_insert"
+        },
+        {
+          "line": 62,
+          "operation": "CREATE TRIGGER",
+          "subject": "steps_sync_legacy_update"
+        },
+        {
+          "line": 77,
+          "operation": "CREATE TRIGGER",
+          "subject": "model_attempts_sync_legacy_insert"
+        },
+        {
+          "line": 92,
+          "operation": "CREATE TRIGGER",
+          "subject": "model_attempts_sync_legacy_update"
+        },
+        {
+          "line": 107,
+          "operation": "CREATE TRIGGER",
+          "subject": "calls_sync_legacy_insert"
+        },
+        {
+          "line": 118,
+          "operation": "CREATE TRIGGER",
+          "subject": "calls_sync_legacy_update"
+        },
+        {
+          "line": 133,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_one_live_run_per_session"
+        },
+        {
+          "line": 135,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_one_live_attempt_per_step"
+        },
+        {
+          "line": 137,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_one_live_attempt_per_operation"
+        }
+      ]
+    },
+    {
+      "path": "migrations/009-project-session-hierarchy.sql",
+      "sha256": "1472c3e327e92d5205e0964834e9835369f13311e2c228784b033f9aa6db23e9",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "CREATE TABLE",
+          "subject": "projects"
+        },
+        {
+          "line": 13,
+          "operation": "CREATE TABLE",
+          "subject": "sessions"
+        },
+        {
+          "line": 28,
+          "operation": "ALTER TABLE",
+          "subject": "tasks"
+        },
+        {
+          "line": 35,
+          "operation": "ALTER TABLE",
+          "subject": "agents"
+        },
+        {
+          "line": 76,
+          "operation": "CREATE INDEX",
+          "subject": "idx_tasks_project_archive"
+        },
+        {
+          "line": 78,
+          "operation": "CREATE INDEX",
+          "subject": "idx_sessions_task_order"
+        },
+        {
+          "line": 80,
+          "operation": "CREATE INDEX",
+          "subject": "idx_sessions_project_order"
+        },
+        {
+          "line": 82,
+          "operation": "CREATE INDEX",
+          "subject": "idx_agents_session_order"
+        }
+      ]
+    },
+    {
+      "path": "migrations/009-workspace-to-project-compat.sql",
+      "sha256": "b84d1cc07ffac8a75924736de99f47545192fb41f159189bb5762664b7c46bdc",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "ALTER TABLE",
+          "subject": "workspaces"
+        },
+        {
+          "line": 4,
+          "operation": "ALTER TABLE",
+          "subject": "projects"
+        },
+        {
+          "line": 5,
+          "operation": "ALTER TABLE",
+          "subject": "tasks"
+        },
+        {
+          "line": 6,
+          "operation": "ALTER TABLE",
+          "subject": "sessions"
+        },
+        {
+          "line": 28,
+          "operation": "CREATE INDEX",
+          "subject": "idx_tasks_project_archive"
+        },
+        {
+          "line": 30,
+          "operation": "CREATE INDEX",
+          "subject": "idx_sessions_project_order"
+        }
+      ]
+    },
+    {
+      "path": "migrations/010-control-surface.sql",
+      "sha256": "795d748b03b390f9d2cda7ad9abdf6e7a290246431797aafb37f1e922512b0f9",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "ALTER TABLE",
+          "subject": "agent_sessions"
+        },
+        {
+          "line": 6,
+          "operation": "ALTER TABLE",
+          "subject": "pending_messages"
+        },
+        {
+          "line": 9,
+          "operation": "CREATE INDEX",
+          "subject": "idx_artifacts_created"
+        }
+      ]
+    },
+    {
+      "path": "migrations/011-workspaces.sql",
+      "sha256": "f8f6e6f3bbe7763a3a924a52fd1301ddfbfcf6352a1e5416f2c330f0e540c1cb",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "CREATE TABLE",
+          "subject": "workspaces"
+        },
+        {
+          "line": 14,
+          "operation": "CREATE TABLE",
+          "subject": "workspace_paths"
+        },
+        {
+          "line": 24,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_workspaces_one_default"
+        },
+        {
+          "line": 27,
+          "operation": "CREATE INDEX",
+          "subject": "idx_workspaces_project_order"
+        },
+        {
+          "line": 29,
+          "operation": "CREATE INDEX",
+          "subject": "idx_workspace_paths_workspace_order"
+        },
+        {
+          "line": 32,
+          "operation": "ALTER TABLE",
+          "subject": "agents"
+        }
+      ]
+    },
+    {
+      "path": "migrations/012-project-workspace-integrity.sql",
+      "sha256": "c82678edb837cd52ace26f3bb86e1b20a220ec8fc6b4b7094a53a43faeb39ec3",
+      "operations": [
+        {
+          "line": 3,
+          "operation": "ALTER TABLE",
+          "subject": "calls"
+        },
+        {
+          "line": 12,
+          "operation": "CREATE INDEX",
+          "subject": "idx_calls_workspace_lifecycle"
+        },
+        {
+          "line": 16,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_tasks_project_required_insert"
+        },
+        {
+          "line": 24,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_tasks_project_required_update"
+        },
+        {
+          "line": 32,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_sessions_ownership_insert"
+        },
+        {
+          "line": 42,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_sessions_ownership_update"
+        },
+        {
+          "line": 62,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_agents_ownership_insert"
+        },
+        {
+          "line": 90,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_agents_ownership_update"
+        },
+        {
+          "line": 118,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_direct_calls_workspace_insert"
+        },
+        {
+          "line": 137,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_direct_calls_workspace_update"
+        }
+      ]
+    },
+    {
+      "path": "migrations/013-sessionless-direct-calls.sql",
+      "sha256": "5478a4c479ce06c89dc4ef8906d689fbe33371e64c40a6aea2d51c99c9e5a567",
+      "operations": [
+        {
+          "line": 4,
+          "operation": "DROP TRIGGER",
+          "subject": "trg_direct_calls_workspace_insert;"
+        },
+        {
+          "line": 5,
+          "operation": "DROP TRIGGER",
+          "subject": "trg_direct_calls_workspace_update;"
+        },
+        {
+          "line": 6,
+          "operation": "DROP TRIGGER",
+          "subject": "calls_sync_legacy_insert;"
+        },
+        {
+          "line": 7,
+          "operation": "DROP TRIGGER",
+          "subject": "calls_sync_legacy_update;"
+        },
+        {
+          "line": 9,
+          "operation": "ALTER TABLE",
+          "subject": "calls"
+        },
+        {
+          "line": 11,
+          "operation": "CREATE TABLE",
+          "subject": "calls"
+        },
+        {
+          "line": 104,
+          "operation": "DROP TABLE",
+          "subject": "calls_v12;"
+        },
+        {
+          "line": 106,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_calls_attempt_ordinal"
+        },
+        {
+          "line": 108,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_calls_provider_id"
+        },
+        {
+          "line": 110,
+          "operation": "CREATE UNIQUE INDEX",
+          "subject": "idx_calls_direct_request"
+        },
+        {
+          "line": 113,
+          "operation": "CREATE INDEX",
+          "subject": "idx_calls_partition_state"
+        },
+        {
+          "line": 114,
+          "operation": "CREATE INDEX",
+          "subject": "idx_calls_session"
+        },
+        {
+          "line": 116,
+          "operation": "CREATE INDEX",
+          "subject": "calls_parent_call_id_idx"
+        },
+        {
+          "line": 117,
+          "operation": "CREATE INDEX",
+          "subject": "idx_calls_lifecycle_state"
+        },
+        {
+          "line": 118,
+          "operation": "CREATE INDEX",
+          "subject": "idx_calls_workspace_lifecycle"
+        },
+        {
+          "line": 122,
+          "operation": "CREATE TRIGGER",
+          "subject": "calls_sync_legacy_insert"
+        },
+        {
+          "line": 133,
+          "operation": "CREATE TRIGGER",
+          "subject": "calls_sync_legacy_update"
+        },
+        {
+          "line": 144,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_direct_calls_workspace_insert"
+        },
+        {
+          "line": 162,
+          "operation": "CREATE TRIGGER",
+          "subject": "trg_direct_calls_workspace_update"
+        }
+      ]
+    }
+  ]
+}
