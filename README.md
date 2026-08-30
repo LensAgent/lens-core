@@ -4,7 +4,7 @@
 
 `lens-core` 是 Lens Harness 的后端核心。它在单台设备上为一个用户管理 Task、Agent、Context、模型调用、Capability、Result、持久化和恢复。客户端通过 HTTP API 使用这些能力。
 
-> **状态：v1 核心实现基线。** 仓库包含可运行的 TypeScript/ESM 后端、SQLite migration、HTTP/SSE API 和 Node.js 入口。Level 2 定义行为与不变量，Level 3 定义实现和交付边界。
+> **状态：v1 核心实现基线。** 当前执行行为以项目源码、SQLite migration、配置、脚本和可复核运行结果为准，以项目代码为根。`docs/architecture/` 记录设计意图和验收参考，不是执行基线。
 
 ## 开发与运行
 
@@ -109,7 +109,7 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | 模型输入 | ModelAttempt、稳定 Prompt 分段、可选 Provider Cache 提示 |
 | 通知 | RuntimeEvent、`state_revision`、SSE 握手和有界进程内 AgentOps 诊断；外部日志接收器待定 |
 
-具体库是 v1 默认实现。替代实现必须遵守公开 Port 和 Level 2 不变量。
+具体库是当前代码使用的实现。替代实现是否可用，以公开 Port、代码行为和运行验证为准；Architecture 只提供设计参考。
 
 启用完整 Event Log 后，可以用 `pnpm run storage:rebuild -- --event-log data/lens.events.jsonl --output data/rebuilt.db` 生成独立 SQLite projection。该日志是可选兼容层，不是运行时事实源；本地默认不引入 PostgreSQL 或 MySQL Server。
 
@@ -117,9 +117,10 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 
 | 目的 | 文档 |
 |---|---|
-| 理解端到端主路径 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
-| 确认系统行为和不变量 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
-| 查看 TypeScript、HTTP、数据库和事务设计 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
+| 确认当前执行行为 | 项目源码、`packages/` 合同、SQLite migration、配置、脚本和运行结果 |
+| 理解端到端设计意图 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
+| 对照行为、不变量和验收意图 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
+| 对照 TypeScript、HTTP、数据库和事务设计 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
 | 查看完整核心 HTTP Route 合同 | [02A HTTP Route Schema](./docs/architecture/harness-level3/02a-http-route-schemas.md) |
 | 追踪前端合同、实现和测试证据 | [Frontend Contract Traceability](./docs/architecture/frontend-contract-traceability.md) |
 | 按实现领域读取 Level 3 | [Level 3 分册目录](./docs/architecture/harness-level3/) |
@@ -128,7 +129,7 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | 查看编码 Agent 规则 | [AGENTS.md](./AGENTS.md) |
 | 查看 Claude Code 入口 | [CLAUDE.md](./CLAUDE.md) |
 
-Level 2 定义系统行为和不变量。Level 3 定义实现方法。Level 1 只提供总览。发生冲突时采用 Level 2。
+Architecture 文档用于设计对照，不是执行基线。与源码、migration、配置或运行结果冲突时，以项目代码为根，并把差异视为文档偏差。
 
 ## 许可证
 

@@ -2,6 +2,8 @@
 
 # 05 调用、执行和 Result
 
+状态：设计参考，不是当前执行基线。实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
+
 本册定义 Capability、Policy、Tool block、资源冲突、有序分区、Adapter、Worker 和 Result。
 
 本册使用 canonical lifecycle 字段描述运行时状态：Run 使用 `state=READY|RUNNING|WAITING|TERMINAL` 和独立 `outcome`；Step 使用 `state=RUNNING|WAITING|TERMINAL` 和独立 `outcome`；ModelAttempt 使用 `state=PREPARED|RUNNING|TERMINAL` 和独立 `outcome`；Call 使用 `state=WAITING|QUEUED|RUNNING|TERMINAL`、`wait_reason`、独立 `outcome` 和可空的 `yielded_at`。Migration 007 添加并 backfill canonical 列；migration 008 起 Store 只以 canonical 字段作为 guard、query 和 mutation authority，canonical-to-legacy trigger 维护 `runs.status`、`steps.status`、`model_attempts.status` 和旧 `calls.state` shadow。API、Snapshot、RuntimeEvent 和新实现不得以旧列驱动状态。

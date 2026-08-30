@@ -9,21 +9,20 @@
 1. 完整读取 [AGENTS.md](./AGENTS.md)。
 2. 完整读取 [CONTEXT.md](./CONTEXT.md)。
 3. 检查工作树中的现有修改。
-4. 按改动范围读取 Level 1、Level 2 和对应的 Level 3 分册。
+4. 按改动范围读取源码、contracts、migration、配置和脚本；按需读取 Level 1、Level 2 和对应的 Level 3 分册作为设计参考。
 5. 确认目标文件和验证方法。
 
 不得只根据本文件推断系统行为。本文件不复制 `AGENTS.md` 的全部规则。
 
-## 规范顺序
+## 执行基线与文档角色
 
 | 用途 | 来源 |
 |---|---|
-| 系统行为、不变量和验收 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
-| 实现、协议、数据和测试 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
-| 端到端总览 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
-| 统一术语 | [CONTEXT.md](./CONTEXT.md) |
+| 当前执行行为 | 项目源码、`packages/` 合同、SQLite migration、配置、脚本和运行结果 |
+| 设计意图与验收参考 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md)、[Level 2 架构](./docs/architecture/harness-level2-architecture.md)、[Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
+| 统一术语 | [CONTEXT.md](./CONTEXT.md)，仅作索引 |
 
-Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 不是当前规范。
+Architecture 不是执行基线。与代码冲突时，以代码确认当前行为，并将差异视为文档偏差。`waste/` 不是当前规范。
 
 ## Claude Code 约束
 
@@ -44,12 +43,12 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。`waste/` 不是当�
 
 1. 使用最小改动完成请求。
 2. 保留现有文件结构和用户修改。
-3. 为行为变化更新对应 Architecture。
+3. 以代码实现和运行证据确认行为；确认后按需同步对应 Architecture。
 4. 为实现变化增加对应测试。
 5. 使用仓库实际存在的命令验证。
 6. 在交付前检查差异、链接、术语和状态机。
 
-当前仓库只有架构基线。实现加入前，文档一致性、SQL、链接和 Markdown 结构检查是主要验证。
+当前仓库包含可运行实现。类型检查、lint、build、secret scan 和文档结构检查只能覆盖各自范围；动态行为仍以实际代码路径和运行验证为准。
 
 ## Skill/MCP 使用规则
 

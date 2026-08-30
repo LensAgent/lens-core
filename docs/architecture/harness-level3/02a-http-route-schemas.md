@@ -2,7 +2,7 @@
 
 # 02A HTTP Route Schema
 
-状态：本册是 [02 HTTP 与 Access](./02-http-access-contracts.md) 的规范性组成部分。02 定义传输、客户端白名单和处理顺序。本册定义核心 Route 的请求、响应、分页和错误。Level 2 冲突时采用 Level 2。
+状态：设计参考，不是当前执行基线。本册是 [02 HTTP 与 Access](./02-http-access-contracts.md) 的设计组成部分，记录核心 Route 的请求、响应、分页和错误。实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
 
 ## 1. Wire 规则
 

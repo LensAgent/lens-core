@@ -6,19 +6,18 @@
 
 ## 项目状态
 
-`lens-core` 是 Lens Harness 的后端核心仓库。仓库包含 TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server 和 Node.js 入口；架构文档仍是行为与验收依据。历史测试文档保留用于追溯，不代表当前仓库必须保留测试套件。
+`lens-core` 是 Lens Harness 的后端核心仓库。仓库包含 TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server 和 Node.js 入口。当前执行基线是项目代码及其配套的 migration、配置、脚本和可复核运行结果；以项目代码为根。`docs/architecture/` 只记录设计意图和验收参考，不是执行基线。历史测试文档保留用于追溯，不代表当前仓库必须保留测试套件。
 
 v1 声明支持 Windows、Linux 和 macOS。Windows 11 x64 与 Linux x64 是当前验收架构；macOS 按现有 `darwin-x64` 和 `darwin-arm64` Adapter Manifest 分别验收。不得把未验收的其他 CPU 架构写成已支持。
 
-## 规范优先级
+## 执行基线与文档角色
 
-1. 使用 [Level 2 架构](./docs/architecture/harness-level2-architecture.md) 判断系统行为、不变量和验收边界。
-2. 使用 [Level 3 架构](./docs/architecture/harness-level3-architecture.md) 判断 TypeScript、HTTP、数据库、事务、测试和交付实现。
-3. 使用 [Level 1 架构](./docs/architecture/harness-level1-architecture.md) 理解端到端主路径。
-4. 使用 [CONTEXT.md](./CONTEXT.md) 统一术语。
-5. 把 `waste/` 视为历史资料。不得把其中内容当作当前规范。
+- 以项目源码、`packages/` 合同、SQLite migration、配置 Schema、`package.json` 脚本和可复核运行结果判断当前实际行为。
+- 使用 [Level 1 架构](./docs/architecture/harness-level1-architecture.md)、[Level 2 架构](./docs/architecture/harness-level2-architecture.md) 和 [Level 3 架构](./docs/architecture/harness-level3-architecture.md) 了解设计意图、术语和验收问题。它们不是执行基线，也不能证明代码已经实现其中的行为。
+- 使用 [CONTEXT.md](./CONTEXT.md) 统一术语，不把它当作实现合同。
+- 把 `waste/` 视为历史资料。不得把其中内容当作当前规范。
 
-Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突时，必须说明冲突和影响。不得静默选择。
+Architecture 与代码冲突时，以代码确认当前实际行为，并把差异记录为文档偏差。不得仅为符合 Architecture 而假设或修改未被用户要求实现的行为；如果用户明确要求实现设计意图，才按请求修改代码并同步文档。
 
 ## 按改动选读
 
@@ -34,7 +33,9 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 | 错误、Snapshot、RuntimeEvent、日志、指标 | [07 错误、事件和监控](./docs/architecture/harness-level3/07-errors-events-observability.md) |
 | 测试、性能、兼容和发布 | [08 测试与交付](./docs/architecture/harness-level3/08-testing-and-delivery.md) |
 
-## 架构硬约束
+## 架构设计意图（非执行基线）
+
+以下条目摘要自 Architecture，仅用于对照实现和识别文档偏差。它们不是当前执行约束，也不证明代码已经实现对应行为；与代码冲突时，以代码为准。
 
 - Access 只根据 pair 文件中的客户端标识或浏览器指纹放行。该机制是设备白名单，不是强身份认证。
 - loopback 和 LAN 都允许 HTTP 或 HTTPS。启用 TLS 时不得静默回退到 HTTP。
@@ -62,13 +63,13 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - v1 不包含 Plugin Runtime、Plugin SDK、插件配置、插件 Route、插件 migration 或 `Context Build Hook`。插件属于 v2+ 候选能力。
 - Worker 使用普通 OS 子进程。实现不得声称它提供 OS Sandbox。
 - Server shutdown 先停止 ingress 和新派发，再发送取消并等待宽限期，最后提交可确认终态。无法确认的对象留给 Recovery。v1 不实现进程级单实例互斥。
-- Level 2 的 I1-I14 和 A1-A14 是实现与验收边界。
+- Level 2 的 I1-I14 和 A1-A14 是设计与验收参考。
 
 ## 工作步骤
 
 1. 检查工作树和目标文件的现有修改。
-2. 读取本次范围对应的 Architecture。
-3. 确认本次改动影响 Level 1、Level 2 或 Level 3。
+2. 读取本次范围对应的源码、contracts、migration、配置和脚本。
+3. 按需读取对应 Architecture 作为设计参考，并确认代码与文档的差异。
 4. 只修改完成请求所需的文件。
 5. 不主动编写防御性测试代码；只有用户明确要求恢复或维护测试、或现有质量门禁仍明确要求时，才增加对应层次的测试。
 6. 使用仓库实际存在的脚本验证。
@@ -94,16 +95,17 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - Worker 超时、取消、输出限制、Result、Artifact 或 `outcome_unknown`。
 - Automatic Compaction 失败、显式 Run retry 或 Server shutdown。
 
-发布条件见 [08 测试与交付](./docs/architecture/harness-level3/08-testing-and-delivery.md)。不得用一种测试替代另一种测试。
+发布条件的设计参考见 [08 测试与交付](./docs/architecture/harness-level3/08-testing-and-delivery.md)。不得用一种测试替代另一种测试。
 
 ## 文档规则
 
 - 使用 [CONTEXT.md](./CONTEXT.md) 中的当前术语。
 - 保留代码、标识符、状态值、路径、API 名称和字面量。
-- 行为或不变量变化时，必须先更新或同时更新 Level 2。
-- Schema、事务或测试变化时，必须更新对应 Level 3 分册。
-- 主路径变化时，必须同步 Level 1。
-- 根文档只保留稳定入口和摘要。易变细节必须链接到 Architecture。
+- 代码、Schema、migration、配置和运行结果是行为记录的根；文档不能反向证明代码已实现某个行为。
+- 确认代码行为变化后，按需同步对应 Architecture；文档同步用于记录已确认的实现，不是代码执行的前置条件。
+- Schema、事务或测试实现变化时，按需更新对应 Level 3 分册。
+- 主路径变化时，按需同步 Level 1；术语变化时同步 `CONTEXT.md`。
+- 根文档只保留稳定入口和摘要。易变细节可以链接到 Architecture，但必须说明其设计参考属性。
 - 不得直接删除历史文档。迁移内容时，必须更新 [waste/manifest.md](./waste/manifest.md)。
 - 不得把 `waste/` 中的旧机制或旧术语重新写入当前规范。
 
@@ -121,7 +123,7 @@ Level 3 或 Level 1 与 Level 2 冲突时，采用 Level 2。发现其他冲突�
 - 完成 Tool block 的解析、Call 持久化和顺序分区必须保留原始 `call_ordinal`。
 - Claim admission 与 `QUEUED -> EXECUTING` CAS 必须位于同一个进程内临界区。
 
-状态机、事务原子性或顺序规则不明确时，先查 Architecture。不得自行补充另一套机制。
+状态机、事务原子性或顺序规则不明确时，先查源码、migration 和现有运行路径，再查 Architecture 作为设计参考。不得根据 Architecture 自行补充代码未实现的机制。
 
 ## Skill/MCP 使用规则
 

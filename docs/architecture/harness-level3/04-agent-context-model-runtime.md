@@ -2,6 +2,8 @@
 
 # 04 Agent、Context 与 Model Runtime
 
+状态：设计参考，不是当前执行基线。实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
+
 本册定义 Task、Agent、PendingMessage、Run、Step、ModelAttempt、Context、Fork、Compaction 和模型流。
 
 ## 1. Task 与 Agent

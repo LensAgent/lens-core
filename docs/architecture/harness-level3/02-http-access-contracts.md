@@ -2,6 +2,8 @@
 
 # 02 HTTP 与 Access
 
+状态：设计参考，不是当前执行基线。实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
+
 本册定义监听方式、客户端标识、pair 文件、HTTP Route、Snapshot 和 SSE。
 
 ## 1. 网络绑定
@@ -194,7 +196,7 @@ Session 创建、Direct Call、用户 Message 入队和 CORE-10 至 CORE-12 的 
 
 ## 6. Route
 
-核心 Route 的请求、响应、分页、状态码和稳定错误码见 [02A HTTP Route Schema](./02a-http-route-schemas.md)。本册只定义传输和 Access 规则。02A 是本册的规范性组成部分。
+核心 Route 的请求、响应、分页、状态码和稳定错误码见 [02A HTTP Route Schema](./02a-http-route-schemas.md)。本册只记录传输和 Access 设计。02A 是本册的设计参考组成部分。
 
 | 领域 | 入口 |
 |---|---|

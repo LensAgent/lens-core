@@ -2,6 +2,8 @@
 
 # 08 测试与交付
 
+状态：设计参考，不是当前执行基线。实际执行行为以项目源码、migration、配置、脚本和可复核运行结果为准。
+
 本册定义测试层次、关键属性、Node/Bun 兼容、恢复验证和发布条件。
 
 当前仓库使用 `pnpm@11.16.0`，锁文件格式为 `9.0`。实际验证命令以 `package.json` 和 `pnpm-lock.yaml` 为准，包括 `pnpm run typecheck`、`pnpm run lint`、`pnpm run build` 和 `pnpm run secret-scan`。文档改动还必须执行术语、链接、围栏和 `git diff --check` 检查。
