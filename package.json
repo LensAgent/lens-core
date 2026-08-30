@@ -10,28 +10,13 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "dev": "tsx apps/lens/src/entry/node.ts",
-    "dev:executor": "tsx apps/executor/src/server.ts",
     "start": "node dist/apps/lens/src/entry/node.js",
-    "storage:rebuild": "tsx apps/lens/src/storage-rebuild.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint .",
-    "test": "tsx --test apps/server/test/*.test.ts",
-    "secret-scan": "node scripts/secret-scan.mjs"
+    "lint": "eslint ."
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "4.0.30",
-    "@ai-sdk/openai": "4.0.30",
-    "@ai-sdk/openai-compatible": "3.0.23",
-    "@fastify/ajv-compiler": "4.0.5",
-    "@fastify/type-provider-typebox": "6.1.0",
-    "@grpc/grpc-js": "^1.14.4",
-    "@grpc/proto-loader": "^0.8.1",
-    "@sinclair/typebox": "0.34.52",
-    "ai": "7.0.52",
-    "ajv": "8.20.0",
     "better-sqlite3": "13.0.3",
     "fastify": "5.11.2",
-    "json-canonicalize": "2.0.0",
     "jsonc-parser": "3.3.1"
   },
   "devDependencies": {
