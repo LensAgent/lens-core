@@ -1,0 +1,342 @@
+export const schema = `
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS instance (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  epoch TEXT NOT NULL,
+  state_revision INTEGER NOT NULL CHECK (state_revision >= 0),
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  archived_at TEXT,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS workspaces (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(project_id, name)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS workspace_default ON workspaces(project_id) WHERE is_default = 1;
+
+CREATE TABLE IF NOT EXISTS workspace_paths (
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  path TEXT NOT NULL,
+  PRIMARY KEY(workspace_id, ordinal),
+  UNIQUE(workspace_id, path)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  archived_at TEXT,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  archived_at TEXT,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agents (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
+  parent_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('IDLE', 'RUNNING', 'WAITING', 'STOPPED')),
+  model TEXT NOT NULL,
+  model_reasoning_effort TEXT NOT NULL,
+  policy_preset TEXT NOT NULL,
+  context_revision INTEGER NOT NULL CHECK (context_revision >= 0),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  source_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  role TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
+  content TEXT NOT NULL,
+  metadata_json TEXT,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS pending_messages (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  source_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  content TEXT NOT NULL,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(agent_id, ordinal)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  goal_message_ids_json TEXT NOT NULL DEFAULT '[]',
+  initial_step_pending INTEGER NOT NULL DEFAULT 0 CHECK (initial_step_pending IN (0, 1)),
+  state TEXT NOT NULL CHECK (state IN ('READY', 'RUNNING', 'WAITING', 'TERMINAL')),
+  outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
+  error_code TEXT,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS steps (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  turn_group_id TEXT NOT NULL REFERENCES context_turn_groups(id) ON DELETE RESTRICT,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  state TEXT NOT NULL CHECK (state IN ('RUNNING', 'WAITING', 'TERMINAL')),
+  outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
+  error_code TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(run_id, ordinal)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS model_attempts (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  step_id TEXT REFERENCES steps(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('agent', 'compaction')),
+  sequence INTEGER NOT NULL CHECK (sequence >= 0),
+  model TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('PREPARED', 'RUNNING', 'TERMINAL')),
+  outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
+  profile_id TEXT NOT NULL,
+  profile_version INTEGER NOT NULL CHECK (profile_version >= 1),
+  profile_digest TEXT NOT NULL,
+  config_digest TEXT NOT NULL,
+  context_revision INTEGER NOT NULL CHECK (context_revision >= 0),
+  request_digest TEXT NOT NULL,
+  preparation_json TEXT NOT NULL,
+  usage_json TEXT,
+  error_code TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(agent_id, kind, sequence)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS attempt_capabilities (
+  attempt_id TEXT NOT NULL REFERENCES model_attempts(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  capability_id TEXT NOT NULL,
+  schema_json TEXT NOT NULL,
+  PRIMARY KEY(attempt_id, ordinal),
+  UNIQUE(attempt_id, capability_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS attempt_tool_ordinals (
+  attempt_id TEXT NOT NULL REFERENCES model_attempts(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  provider_tool_id TEXT,
+  complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
+  PRIMARY KEY(attempt_id, ordinal)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS call_partitions (
+  id TEXT PRIMARY KEY,
+  step_id TEXT NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  mode TEXT NOT NULL CHECK (mode IN ('parallel', 'serial')),
+  created_at TEXT NOT NULL,
+  UNIQUE(step_id, ordinal)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS calls (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
+  agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  step_id TEXT REFERENCES steps(id) ON DELETE CASCADE,
+  attempt_id TEXT REFERENCES model_attempts(id) ON DELETE CASCADE,
+  partition_id TEXT REFERENCES call_partitions(id) ON DELETE CASCADE,
+  parent_call_id TEXT REFERENCES calls(id) ON DELETE CASCADE,
+  source TEXT NOT NULL CHECK (source IN ('user', 'llm', 'program')),
+  capability_id TEXT NOT NULL,
+  provider_call_id TEXT,
+  call_ordinal INTEGER CHECK (call_ordinal >= 0),
+  input_json TEXT NOT NULL,
+  effect TEXT NOT NULL CHECK (effect IN ('read_only', 'workspace_write', 'external', 'full')),
+  policy TEXT CHECK (policy IN ('read_only', 'workspace_write', 'external', 'ask', 'auto_approve', 'full_access')),
+  state TEXT NOT NULL CHECK (state IN ('WAITING', 'QUEUED', 'RUNNING', 'TERMINAL')),
+  wait_reason TEXT CHECK (wait_reason IN ('user_input', 'policy_review')),
+  outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
+  outcome_unknown INTEGER NOT NULL CHECK (outcome_unknown IN (0, 1)),
+  auto_review_passed INTEGER CHECK (auto_review_passed IN (0, 1)),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(attempt_id, call_ordinal)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS calls_by_provider_call ON calls(attempt_id, provider_call_id) WHERE provider_call_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS results (
+  id TEXT PRIMARY KEY,
+  call_id TEXT NOT NULL UNIQUE REFERENCES calls(id) ON DELETE CASCADE,
+  outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
+  content_json TEXT NOT NULL,
+  truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+  error_code TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  media_type TEXT NOT NULL,
+  relative_path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+  created_at TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS artifact_identity ON artifacts(project_id, sha256, name, media_type);
+CREATE INDEX IF NOT EXISTS artifacts_by_path ON artifacts(relative_path);
+
+CREATE TABLE IF NOT EXISTS result_artifacts (
+  result_id TEXT NOT NULL REFERENCES results(id) ON DELETE CASCADE,
+  artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE RESTRICT,
+  PRIMARY KEY(result_id, artifact_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS context_turn_groups (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('turn', 'compaction', 'included', 'ledger')),
+  state TEXT NOT NULL CHECK (state IN ('OPEN', 'COMPLETE', 'ABORTED')),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  completed_at TEXT,
+  UNIQUE(agent_id, ordinal)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS context_items (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  turn_group_id TEXT NOT NULL REFERENCES context_turn_groups(id) ON DELETE CASCADE,
+  turn_group_ordinal INTEGER NOT NULL CHECK (turn_group_ordinal >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('message', 'tool_calls', 'result', 'compaction')),
+  source_id TEXT NOT NULL,
+  role TEXT CHECK (role IN ('system', 'user', 'assistant', 'tool')),
+  content TEXT NOT NULL,
+  tool_call_id TEXT,
+  tool_name TEXT,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  visible INTEGER NOT NULL CHECK (visible IN (0, 1)),
+  locked INTEGER NOT NULL CHECK (locked IN (0, 1)),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(agent_id, ordinal),
+  UNIQUE(turn_group_id, turn_group_ordinal)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS context_overrides (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('agent', 'message', 'result', 'artifact')),
+  target_id TEXT NOT NULL,
+  instructions TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(agent_id, target_kind, target_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS projection_decisions (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  attempt_id TEXT REFERENCES model_attempts(id) ON DELETE CASCADE,
+  stage TEXT NOT NULL,
+  source_tokens INTEGER NOT NULL CHECK (source_tokens >= 0),
+  projected_tokens INTEGER NOT NULL CHECK (projected_tokens >= 0),
+  details_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS capability_assignments (
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  capability_id TEXT NOT NULL,
+  policy TEXT NOT NULL CHECK (policy IN ('read_only', 'workspace_write', 'external', 'ask', 'auto_approve', 'full_access')),
+  assigned_at TEXT NOT NULL,
+  PRIMARY KEY(agent_id, capability_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS capability_loads (
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  capability_id TEXT NOT NULL,
+  loaded_at TEXT NOT NULL,
+  PRIMARY KEY(agent_id, capability_id),
+  FOREIGN KEY(agent_id, capability_id) REFERENCES capability_assignments(agent_id, capability_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_plans (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  items_json TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS ingress_requests (
+  client_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(client_id, key)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS side_effect_ledgers (
+  id TEXT PRIMARY KEY,
+  step_id TEXT NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS tasks_by_project ON tasks(project_id, archived_at, updated_at DESC);
+CREATE INDEX IF NOT EXISTS sessions_by_task ON sessions(task_id, archived_at, updated_at DESC);
+CREATE INDEX IF NOT EXISTS agents_by_session ON agents(session_id, parent_agent_id, created_at);
+CREATE INDEX IF NOT EXISTS pending_by_agent ON pending_messages(agent_id, ordinal);
+CREATE INDEX IF NOT EXISTS runs_by_agent ON runs(agent_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS one_live_run_per_agent ON runs(agent_id) WHERE state != 'TERMINAL';
+CREATE INDEX IF NOT EXISTS attempts_by_step ON model_attempts(step_id, sequence);
+CREATE INDEX IF NOT EXISTS calls_by_project ON calls(project_id, state, created_at DESC);
+CREATE INDEX IF NOT EXISTS context_by_agent ON context_items(agent_id, ordinal);
+CREATE INDEX IF NOT EXISTS artifacts_by_project ON artifacts(project_id, created_at DESC);
+`

@@ -1,0 +1,128 @@
+import type { ConfigRuntime } from '../config/runtime.js'
+import type { Store } from '../store/store.js'
+import type { ArtifactStore } from './artifacts.js'
+import type { RegisteredCapability } from './capabilities.js'
+import { CapabilityRegistry } from './capabilities.js'
+import type { Scheduler } from './scheduler.js'
+import type { AiModelGateway } from './model.js'
+import type { AutoReviewer } from './review.js'
+import { CallRuntime } from './calls.js'
+import { ContextEngine } from './context.js'
+import { AgentRuntime } from './agent.js'
+import { KernelAdapter, kernelCapabilities } from './kernel-capabilities.js'
+import { workspaceSkills } from './skills.js'
+import { coreManifests, manifestSetDigest, type AdapterTarget } from './manifests.js'
+import type { EventBus } from './events.js'
+
+export interface ProjectRuntime {
+  readonly projectId: string
+  readonly registry: CapabilityRegistry
+  readonly calls: CallRuntime
+  readonly context: ContextEngine
+  readonly agents: AgentRuntime
+  contractDigest(): string
+  refreshSkills(): void
+}
+
+export class ProjectRuntimes {
+  readonly #runtimes = new Map<string, { readonly runtime: ProjectRuntime; lastAccessedAt: number }>()
+  #evictionTimer: NodeJS.Timeout | undefined
+  #closed = false
+
+  constructor(
+    readonly store: Store,
+    readonly config: ConfigRuntime,
+    readonly scheduler: Scheduler,
+    readonly artifacts: ArtifactStore,
+    readonly models: AiModelGateway,
+    readonly reviewer: AutoReviewer,
+    readonly sharedCapabilities: readonly RegisteredCapability[],
+    readonly target: AdapterTarget,
+    readonly events: EventBus,
+    readonly pinnedProjectId: string
+  ) {}
+
+  get(projectId: string): ProjectRuntime {
+    if (this.#closed) throw new Error('Project runtimes are closed.')
+    this.store.getProject(projectId)
+    const existing = this.#runtimes.get(projectId)
+    if (existing !== undefined) {
+      existing.lastAccessedAt = Date.now()
+      return existing.runtime
+    }
+    const runtime = this.#build(projectId)
+    this.#runtimes.set(projectId, { runtime, lastAccessedAt: Date.now() })
+    return runtime
+  }
+
+  refresh(projectId: string): void {
+    this.#runtimes.get(projectId)?.runtime.refreshSkills()
+  }
+
+  startIdleEviction(maxIdleMs = 30 * 60 * 1000): void {
+    if (this.#evictionTimer !== undefined || this.#closed) return
+    this.#evictionTimer = setInterval(() => { void this.#evictIdle(maxIdleMs) }, Math.min(maxIdleMs, 5 * 60 * 1000))
+    this.#evictionTimer.unref()
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true
+    if (this.#evictionTimer !== undefined) clearInterval(this.#evictionTimer)
+    this.#evictionTimer = undefined
+    const runtimes = [...this.#runtimes.values()].map((entry) => entry.runtime)
+    this.#runtimes.clear()
+    await Promise.allSettled(runtimes.flatMap((runtime) => [runtime.agents.close(), runtime.calls.close()]))
+  }
+
+  async #evictIdle(maxIdleMs: number): Promise<void> {
+    const timestamp = Date.now()
+    for (const [projectId, entry] of this.#runtimes) {
+      if (this.#closed || projectId === this.pinnedProjectId || timestamp - entry.lastAccessedAt < maxIdleMs) continue
+      if (this.store.hasActiveRuntimeObjects(projectId)) {
+        entry.lastAccessedAt = timestamp
+        continue
+      }
+      const lastAccessedAt = entry.lastAccessedAt
+      await Promise.allSettled([entry.runtime.agents.close(), entry.runtime.calls.close()])
+      if (entry.lastAccessedAt === lastAccessedAt && !this.store.hasActiveRuntimeObjects(projectId)) this.#runtimes.delete(projectId)
+    }
+  }
+
+  #build(projectId: string): ProjectRuntime {
+    const registry = new CapabilityRegistry(this.target)
+    for (const capability of this.sharedCapabilities) registry.register(capability)
+    const context = new ContextEngine(this.store, registry)
+    const calls = new CallRuntime(this.store, registry, this.scheduler, this.artifacts, this.events)
+    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events)
+    const kernel = new KernelAdapter(
+      this.store,
+      registry,
+      this.config,
+      (targetProjectId, agentId) => this.get(targetProjectId).agents.wake(targetProjectId, agentId),
+      (targetProjectId, input, signal) => this.get(targetProjectId).agents.createSubagent(targetProjectId, input, signal)
+    )
+    for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+    const refreshSkills = (): void => {
+      registry.removeKind('skill')
+      const paths = this.store.listWorkspaces(projectId).flatMap((workspace) => {
+        const value = workspace.paths
+        return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
+      })
+      for (const capability of workspaceSkills(paths)) registry.register(capability)
+    }
+    refreshSkills()
+    for (const callId of this.store.queuedDirectCallIds(projectId)) calls.dispatch(projectId, callId)
+    return {
+      projectId,
+      registry,
+      calls,
+      context,
+      agents,
+      refreshSkills,
+      contractDigest: () => manifestSetDigest([
+        ...coreManifests(this.config.current.config),
+        ...registry.manifests()
+      ], this.target)
+    }
+  }
+}

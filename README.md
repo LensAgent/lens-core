@@ -4,7 +4,7 @@
 
 `lens-core` 是 Lens Harness 的后端核心。它在单台设备上为一个用户管理 Task、Agent、Context、模型调用、Capability、Result、持久化和恢复。客户端通过 HTTP API 使用这些能力。
 
-> **状态：v1 核心实现基线。** 当前执行行为以项目源码、SQLite migration、配置、脚本和可复核运行结果为准，以项目代码为根。`docs/architecture/` 记录设计意图和验收参考，不是执行基线。
+> **状态：v1 核心实现基线。** 当前执行行为以项目源码、`apps/lens/src/store/schema.ts`、配置、脚本和可复核运行结果为准，以项目代码为根。当前早期开发版本直接创建新 Schema，不包含兼容或 migration 路径。`docs/architecture/` 记录设计意图和验收参考，不是执行基线。
 
 ## 开发与运行
 
@@ -44,7 +44,7 @@ EXECUTOR_ALLOWED_PARENT_DIR="$HOME" EXECUTOR_AUTO_VERIFY=true pnpm run dev:execu
 - 每个 Call 只保存一个规范化 Result。Context 可以引用 Result 和 Artifact。
 - Server 启动时把中断的执行标记为 `INTERRUPTED`。系统不自动重试。
 - Runtime Snapshot 只返回当前运行状态。终态历史使用分页 Route，终态 Task 可以归档和受控清理。
-- 持久化优先使用 SQLite WAL 和单一 Store Actor。可选 `persistence.eventLog` 只作为提交后 replay/rebuild 兼容日志；可选 `persistence.contentStore.mode=content_addressed` 复用相同 Artifact bytes。两者都不替代 SQLite Canonical State。
+- 持久化使用 SQLite WAL 和唯一 Store Adapter。可选 `persistence.eventLog` 只记录提交后的完整状态，用于独立 replay/rebuild；可选 `persistence.contentStore.mode=content_addressed` 复用相同 Artifact bytes。两者都不替代 SQLite Canonical State。
 
 ## 主路径
 
@@ -101,7 +101,7 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | v1 平台 | Windows、Linux、macOS；当前验收为 Windows 11 x64、Linux x64、`darwin-x64`、`darwin-arm64` |
 | HTTP | Fastify、TypeBox、Ajv |
 | 状态存储 | SQLite WAL、单连接 Store Actor |
-| 兼容存储 | 可选 hash-chained SQLite transaction log、可选 Artifact content-addressed layout；默认关闭/使用现有文件布局 |
+| 可选持久化 | hash-chained 完整状态 Event Log、Artifact content-addressed layout；默认关闭/使用普通文件布局 |
 | Provider | AI SDK Provider 包、`provider/model` 和统一 Runtime Role |
 | Tokenizer | 永久本地 Universal TEL；expected/safe 近似，不用于 exact tokenizer 或 billing |
 | Worker | 普通 OS 子进程、超时、取消和输出限制 |
@@ -111,13 +111,14 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 
 具体库是当前代码使用的实现。替代实现是否可用，以公开 Port、代码行为和运行验证为准；Architecture 只提供设计参考。
 
-启用完整 Event Log 后，可以用 `pnpm run storage:rebuild -- --event-log data/lens.events.jsonl --output data/rebuilt.db` 生成独立 SQLite projection。该日志是可选兼容层，不是运行时事实源；本地默认不引入 PostgreSQL 或 MySQL Server。
+启用完整 Event Log 后，可以用 `pnpm run storage:rebuild -- --event-log data/lens.events.jsonl --output data/rebuilt.db` 生成独立 SQLite projection。该日志不是运行时事实源；本地默认不引入 PostgreSQL 或 MySQL Server。
 
 ## 文档入口
 
 | 目的 | 文档 |
 |---|---|
-| 确认当前执行行为 | 项目源码、`packages/` 合同、SQLite migration、配置、脚本和运行结果 |
+| 确认当前执行行为 | 项目源码、`packages/` 合同、`apps/lens/src/store/schema.ts`、配置、脚本和运行结果 |
+| 查看本次完整重写的实现地图与运行证据 | [2026-09-01 当前重写实现](./docs/2026-09-01-01/current-rewrite-implementation.md) |
 | 理解端到端设计意图 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
 | 对照行为、不变量和验收意图 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
 | 对照 TypeScript、HTTP、数据库和事务设计 | [Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
@@ -129,7 +130,7 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 | 查看编码 Agent 规则 | [AGENTS.md](./AGENTS.md) |
 | 查看 Claude Code 入口 | [CLAUDE.md](./CLAUDE.md) |
 
-Architecture 文档用于设计对照，不是执行基线。与源码、migration、配置或运行结果冲突时，以项目代码为根，并把差异视为文档偏差。
+Architecture 文档用于设计对照，不是执行基线。与源码、直接 Schema、配置或运行结果冲突时，以项目代码为根，并把差异视为文档偏差。
 
 ## 许可证
 

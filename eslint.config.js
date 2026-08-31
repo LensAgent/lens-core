@@ -21,7 +21,7 @@ export default defineConfig(
     }
   },
   {
-    files: ['apps/server/src/http/server.ts'],
+    files: ['apps/lens/src/http/server.ts'],
     rules: { '@typescript-eslint/require-await': 'off' }
   },
   {

@@ -1,0 +1,178 @@
+import { Type, type Static } from '@sinclair/typebox'
+
+const NullableString = Type.Union([Type.String({ minLength: 1 }), Type.Null()])
+const PositiveInteger = Type.Integer({ minimum: 1 })
+const Secret = Type.Union([
+  Type.String({ minLength: 1 }),
+  Type.Object({ env: Type.String({ minLength: 1 }), optional: Type.Optional(Type.Boolean()) }, { additionalProperties: false })
+])
+const Routing = Type.Object({
+  retryMaxAttempts: Type.Integer({ minimum: 1, maximum: 10 }),
+  fallback: Type.Array(Type.String({ minLength: 3 }))
+}, { additionalProperties: false })
+const Role = Type.Object({
+  model: NullableString,
+  modelReasoningEffort: NullableString,
+  policyPreset: NullableString,
+  capabilities: Type.Array(Type.String({ minLength: 1 })),
+  contextStrategy: NullableString,
+  providerRouting: Routing
+}, { additionalProperties: false })
+
+const SegmentStability = Type.Union([Type.Literal('stable'), Type.Literal('dynamic'), Type.Literal('unknown')])
+export const ModelHarnessProfileSchema = Type.Object({
+  version: PositiveInteger,
+  systemPrompt: Type.Object({
+    sourceVersion: Type.String({ minLength: 1 }),
+    content: Type.String({ minLength: 1 }),
+    container: Type.Literal('system')
+  }, { additionalProperties: false }),
+  context: Type.Object({
+    segmentOrder: Type.Array(Type.String({ minLength: 1 }), { minItems: 1, uniqueItems: true }),
+    preserveProviderVisibleOrder: Type.Literal(true),
+    allowExternalTransforms: Type.Literal(false)
+  }, { additionalProperties: false }),
+  semantics: Type.Object({
+    reasoningStateRoundTrip: Type.Union([Type.Literal('required'), Type.Literal('optional'), Type.Literal('forbidden')]),
+    thinkingContinuation: Type.Union([Type.Literal('required'), Type.Literal('optional'), Type.Literal('forbidden')]),
+    toolResultOrder: Type.Literal('call_ordinal'),
+    structuredOutput: Type.Union([Type.Literal('supported'), Type.Literal('unsupported')]),
+    toolDescriptionStyle: Type.String({ minLength: 1 }),
+    recoveryConstraints: Type.Object({
+      partialResponseResume: Type.Literal('forbidden'),
+      preserveReasoningState: Type.Boolean()
+    }, { additionalProperties: false })
+  }, { additionalProperties: false }),
+  ptc: Type.Optional(Type.Object({
+    enabledByDefault: Type.Boolean(),
+    maxToolCalls: PositiveInteger,
+    schemaVersion: Type.String({ minLength: 1 }),
+    instruction: Type.String({ minLength: 1 })
+  }, { additionalProperties: false })),
+  effort: Type.Object({
+    allowed: Type.Array(Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:-]+$' }), { minItems: 1, uniqueItems: true }),
+    default: Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:-]+$' })
+  }, { additionalProperties: false }),
+  cache: Type.Object({
+    enabledByDefault: Type.Boolean(),
+    minimumEligiblePrefixTokens: PositiveInteger,
+    maximumBreakpoints: Type.Integer({ minimum: 0 }),
+    segmentStability: Type.Record(Type.String(), SegmentStability)
+  }, { additionalProperties: false })
+}, { additionalProperties: false })
+
+export const ConfigSchema = Type.Object({
+  listen: Type.Object({ host: Type.String({ minLength: 1 }), port: Type.Integer({ minimum: 1, maximum: 65535 }) }, { additionalProperties: false }),
+  tls: Type.Object({ enabled: Type.Boolean(), certFile: NullableString, keyFile: NullableString }, { additionalProperties: false }),
+  database: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+  pairPath: Type.Optional(Type.String({ minLength: 1, default: 'config/pair.json' })),
+  executor: Type.Object({
+    address: Type.String({ minLength: 1 }),
+    identityPath: Type.Optional(Type.String({ minLength: 1 })),
+    tls: Type.Optional(Type.Object({
+      enabled: Type.Boolean(),
+      caFile: Type.Optional(Type.String({ minLength: 1 })),
+      certFile: Type.Optional(Type.String({ minLength: 1 })),
+      keyFile: Type.Optional(Type.String({ minLength: 1 }))
+    }, { additionalProperties: false }))
+  }, { additionalProperties: false }),
+  artifacts: Type.Object({ directory: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+  persistence: Type.Optional(Type.Object({
+    eventLog: Type.Optional(Type.Object({
+      enabled: Type.Boolean(), path: Type.String({ minLength: 1 }), fsync: Type.Boolean()
+    }, { additionalProperties: false })),
+    contentStore: Type.Optional(Type.Object({ mode: Type.Union([Type.Literal('filesystem'), Type.Literal('content_addressed')]) }, { additionalProperties: false }))
+  }, { additionalProperties: false })),
+  observability: Type.Optional(Type.Object({
+    logs: Type.Optional(Type.Object({
+      enabled: Type.Boolean(),
+      path: Type.String({ minLength: 1 }),
+      maxFileBytes: PositiveInteger,
+      maxFiles: PositiveInteger,
+      retentionDays: PositiveInteger
+    }, { additionalProperties: false })),
+    traces: Type.Optional(Type.Object({ capacity: PositiveInteger }, { additionalProperties: false }))
+  }, { additionalProperties: false })),
+  mcpServers: Type.Optional(Type.Record(Type.String({ pattern: '^[a-z0-9][a-z0-9._-]{0,63}$' }), Type.Object({
+    endpoint: Type.String({ minLength: 1 }),
+    headers: Type.Optional(Type.Record(Type.String(), Secret)),
+    timeoutMs: Type.Optional(PositiveInteger),
+    outputLimitBytes: Type.Optional(PositiveInteger)
+  }, { additionalProperties: false }))),
+  lspServers: Type.Optional(Type.Record(Type.String({ pattern: '^[a-z0-9][a-z0-9._-]{0,63}$' }), Type.Object({
+    command: Type.String({ minLength: 1 }),
+    args: Type.Optional(Type.Array(Type.String())),
+    project: Type.Optional(Type.String()),
+    initializationOptions: Type.Optional(Type.Unknown()),
+    maxFrameBytes: Type.Optional(PositiveInteger),
+    maxBufferBytes: Type.Optional(PositiveInteger)
+  }, { additionalProperties: false }))),
+  providers: Type.Record(Type.String({ minLength: 1 }), Type.Object({
+    adapter: Type.Union([
+      Type.Literal('@ai-sdk/openai'),
+      Type.Literal('@ai-sdk/anthropic'),
+      Type.Literal('@ai-sdk/openai-compatible')
+    ]),
+    options: Type.Object({
+      apiKey: Type.Optional(Secret),
+      baseURL: Type.Optional(Type.String({ minLength: 1 })),
+      headers: Type.Optional(Type.Record(Type.String(), Type.String()))
+    }, { additionalProperties: false }),
+    models: Type.Record(Type.String({ minLength: 1 }), Type.Object({
+      contextWindowTokens: PositiveInteger,
+      wireModel: Type.Optional(Type.String({ minLength: 1 })),
+      harnessProfile: Type.Optional(Type.String({ minLength: 1 })),
+      usageReliable: Type.Optional(Type.Boolean()),
+      cacheSupported: Type.Optional(Type.Boolean()),
+      programmaticToolCallingSupported: Type.Optional(Type.Boolean())
+    }, { additionalProperties: false }))
+  }, { additionalProperties: false })),
+  modelHarnessProfiles: Type.Optional(Type.Record(Type.String({ minLength: 1 }), ModelHarnessProfileSchema)),
+  roles: Type.Object({ agent: Role, subagent: Role, compactor: Role, 'auto-review': Role }, { additionalProperties: false }),
+  tokenizer: Type.Object({ mode: Type.Literal('universal_tel'), version: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
+  policyPresets: Type.Record(Type.String({ minLength: 1 }), Type.Object({
+    capabilities: Type.Record(Type.String(), Type.Union([
+      Type.Literal('read_only'), Type.Literal('workspace_write'), Type.Literal('external'),
+      Type.Literal('ask'), Type.Literal('auto_approve'), Type.Literal('full_access')
+    ]))
+  }, { additionalProperties: false })),
+  concurrency: Type.Object({ instanceMax: PositiveInteger, perStepMax: PositiveInteger, perAdapterMax: PositiveInteger }, { additionalProperties: false }),
+  worker: Type.Object({ timeoutMs: PositiveInteger, outputLimitBytes: PositiveInteger }, { additionalProperties: false }),
+  contextBudget: Type.Optional(Type.Object({ outputReserveTokens: PositiveInteger, safetyMarginTokens: PositiveInteger }, { additionalProperties: false })),
+  capabilityInput: Type.Optional(Type.Object({ catalogMaxTokens: PositiveInteger, searchResultMaxTokens: PositiveInteger }, { additionalProperties: false })),
+  contextProjection: Type.Optional(Type.Object({
+    toolResultMaxTokens: Type.Optional(PositiveInteger),
+    snip: Type.Optional(Type.Object({ triggerTokens: PositiveInteger, retainedTokens: PositiveInteger }, { additionalProperties: false })),
+    microcompact: Type.Optional(Type.Object({ triggerTokens: PositiveInteger, projectedTokens: PositiveInteger }, { additionalProperties: false })),
+    contextCollapse: Type.Optional(Type.Object({ triggerTokens: PositiveInteger, projectedTokens: PositiveInteger }, { additionalProperties: false })),
+    stageVersion: Type.Optional(Type.String({ minLength: 1 }))
+  }, { additionalProperties: false })),
+  compaction: Type.Optional(Type.Object({
+    preservedSegmentTokens: PositiveInteger,
+    preservedSegmentBytes: PositiveInteger,
+    summaryMaxTokens: PositiveInteger
+  }, { additionalProperties: false })),
+  autoReview: Type.Object({ timeoutMs: PositiveInteger, goalMaxBytes: PositiveInteger }, { additionalProperties: false }),
+  executive: Type.Object({
+    verification: Type.Array(Type.Object({
+      id: Type.String({ minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }),
+      description: Type.String({ minLength: 1, maxLength: 4096 })
+    }, { additionalProperties: false }), { maxItems: 128 })
+  }, { additionalProperties: false }),
+  providerPromptCache: Type.Optional(Type.Object({
+    enabled: Type.Boolean(), minimumEligiblePrefixTokens: PositiveInteger, maximumBreakpoints: Type.Integer({ minimum: 0 })
+  }, { additionalProperties: false })),
+  historyRetention: Type.Object({
+    purgeMode: Type.Union([Type.Literal('manual'), Type.Literal('after_days')]),
+    purgeArchivedAfterDays: Type.Union([PositiveInteger, Type.Null()])
+  }, { additionalProperties: false }),
+  snapshot: Type.Object({ maxRuntimeEntities: PositiveInteger, pageSizeDefault: PositiveInteger, pageSizeMax: PositiveInteger }, { additionalProperties: false }),
+  sse: Type.Object({
+    heartbeatIntervalMs: Type.Integer({ minimum: 1000, maximum: 60000 }),
+    maxBufferedEvents: Type.Integer({ minimum: 16, maximum: 10000 }),
+    maxBufferedBytes: Type.Integer({ minimum: 65536, maximum: 16777216 })
+  }, { additionalProperties: false })
+}, { additionalProperties: false })
+
+export type HarnessConfig = Static<typeof ConfigSchema>
+export type ModelHarnessProfile = Static<typeof ModelHarnessProfileSchema>
