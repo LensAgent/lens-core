@@ -1,6 +1,6 @@
-# Lens Core Current-System Diagrams
+# Lens Core Pre-Rewrite System Diagrams
 
-This package is a source-grounded reconstruction aid for the current `lens-core` implementation at revision `7081d016f6573be98d9c4a3ed3af9d4fe5c7a95c`. It records the code that exists in this revision, not the larger historical design described under `docs/architecture/`.
+This package is a source-grounded reconstruction aid for the pre-rewrite `lens-core` implementation at revision `7081d016f6573be98d9c4a3ed3af9d4fe5c7a95c`. It records that captured revision and is no longer a map of the source after the 2026-09-01 full rewrite. Use [the current rewrite implementation record](../2026-09-01-01/current-rewrite-implementation.md) for present code paths.
 
 Open the HTML files directly in a browser. Each HTML is a self-contained Archify viewer with theme selection, zoom, search, focused views, and export. The adjacent JSON is its editable Archify specification. Do not edit a delivered JSON and retain the JSON/HTML/visual-check artifacts as one set.
 

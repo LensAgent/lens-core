@@ -1,0 +1,354 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { watch, type FSWatcher } from 'node:fs'
+import { readFile, rename, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path'
+import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv'
+import { canonicalize } from 'json-canonicalize'
+import { parse, type ParseError } from 'jsonc-parser'
+import { fail, type Json } from '../core/domain.js'
+import { ConfigSchema, type HarnessConfig } from './schema.js'
+
+export interface ConfigSnapshot {
+  readonly config: HarnessConfig
+  readonly digest: string
+  readonly fileDigest: string
+  readonly metadataRevision: number
+  readonly pendingRestart: boolean
+  readonly error: string | null
+}
+
+export interface ConfigDocument {
+  readonly content: string | null
+  readonly contentOmitted: boolean
+  readonly fileSizeBytes: number
+  readonly fileDigest: string
+  readonly activeConfigDigest: string
+  readonly fileValid: boolean
+  readonly validationErrors: readonly Json[]
+  readonly pendingRestart: boolean
+}
+
+export class ConfigRuntime {
+  readonly path: string
+  readonly #validate: ValidateFunction<HarnessConfig>
+  #snapshot: ConfigSnapshot | undefined
+  #watcher: FSWatcher | undefined
+  #reloadTail: Promise<void> = Promise.resolve()
+
+  constructor(root: string, path = 'config/lens.jsonc') {
+    this.path = resolve(root, path)
+    this.#validate = new Ajv({ allErrors: true, strict: false }).compile<HarnessConfig>(ConfigSchema)
+  }
+
+  get current(): ConfigSnapshot {
+    if (this.#snapshot === undefined) fail('CONFIG_UNAVAILABLE', 503, 'Configuration has not been loaded.')
+    return this.#snapshot
+  }
+
+  async load(): Promise<ConfigSnapshot> {
+    let source: string
+    try {
+      source = await readFile(this.path, 'utf8')
+    } catch (error) {
+      fail('CONFIG_INVALID', 503, 'The configuration file could not be read.', { reason: message(error) })
+    }
+    const previous = this.#snapshot
+    const fileDigest = hash(source)
+    if (previous?.fileDigest === fileDigest) return previous
+    const candidate = this.parse(source)
+    const config = previous === undefined ? candidate : effective(previous.config, candidate)
+    const next: ConfigSnapshot = {
+      config,
+      digest: hash(canonicalize(config)),
+      fileDigest,
+      metadataRevision: (previous?.metadataRevision ?? 0) + 1,
+      pendingRestart: previous === undefined ? false : restartChanged(previous.config, candidate),
+      error: null
+    }
+    this.#snapshot = next
+    return next
+  }
+
+  parse(source: string): HarnessConfig {
+    const errors: ParseError[] = []
+    const document = parse(source, errors, { allowTrailingComma: true }) as unknown
+    if (errors.length > 0 || !this.#validate(document)) {
+      fail('CONFIG_INVALID', 400, 'The configuration is invalid.', { issues: issues(errors, this.#validate.errors) })
+    }
+    const semantic = semanticIssues(document)
+    if (semantic.length > 0) fail('CONFIG_INVALID', 400, 'The configuration is invalid.', { issues: semantic })
+    return document
+  }
+
+  validate(source: string): { readonly valid: boolean; readonly normalizedDigest: string | null; readonly errors: readonly Json[] } {
+    try {
+      const config = this.parse(source)
+      return { valid: true, normalizedDigest: hash(canonicalize(config)), errors: [] }
+    } catch (error) {
+      return { valid: false, normalizedDigest: null, errors: validationDetails(error) }
+    }
+  }
+
+  replace(source: string, expectedFileDigest: string): Promise<ConfigSnapshot> {
+    if (expectedFileDigest !== this.current.fileDigest) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
+    const persisted = restoreSecrets(source, this.current.config)
+    this.parse(persisted)
+    const operation = this.#reloadTail.then(async () => {
+      const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
+      await writeFile(temporary, persisted, 'utf8')
+      await rename(temporary, this.path)
+      return this.load()
+    })
+    this.#reloadTail = operation.then(() => undefined, () => undefined)
+    return operation
+  }
+
+  start(onChange: (snapshot: ConfigSnapshot) => void): void {
+    this.#watcher = watch(dirname(this.path), (_event, filename) => {
+      if (filename !== null && filename !== basename(this.path)) return
+      this.#reloadTail = this.#reloadTail.then(async () => {
+        try {
+          const previous = this.current
+          const next = await this.load()
+          if (next !== previous) onChange(next)
+        } catch (error) {
+          const current = this.current
+          const source = await readFile(this.path, 'utf8').catch(() => '')
+          const next: ConfigSnapshot = {
+            ...current,
+            fileDigest: hash(source),
+            metadataRevision: current.metadataRevision + 1,
+            error: message(error)
+          }
+          this.#snapshot = next
+          onChange(next)
+        }
+      })
+    })
+  }
+
+  close(): void {
+    this.#watcher?.close()
+    this.#watcher = undefined
+  }
+
+  publicConfig(): Json {
+    return redact(this.current.config) as Json
+  }
+
+  document(): ConfigDocument {
+    const snapshot = this.current
+    const content = snapshot.error === null ? `${JSON.stringify(this.publicConfig(), null, 2)}\n` : null
+    return {
+      content,
+      contentOmitted: content === null,
+      fileSizeBytes: content === null ? 0 : Buffer.byteLength(content),
+      fileDigest: snapshot.fileDigest,
+      activeConfigDigest: snapshot.digest,
+      fileValid: snapshot.error === null,
+      validationErrors: snapshot.error === null ? [] : [{ message: snapshot.error }],
+      pendingRestart: snapshot.pendingRestart
+    }
+  }
+}
+
+export function resolveSecret(value: string | { readonly env: string; readonly optional?: boolean } | undefined): string | undefined {
+  if (typeof value === 'string') return value
+  if (value === undefined) return undefined
+  const secret = process.env[value.env]
+  if ((secret === undefined || secret.length === 0) && value.optional !== true) {
+    fail('MODEL_CREDENTIAL_MISSING', 503, `Environment variable ${value.env} is required.`)
+  }
+  return secret
+}
+
+function redact(value: unknown, key = '', headerValue = false): unknown {
+  if (typeof value === 'string' && (key === 'apiKey' || headerValue)) return '[redacted]'
+  if (Array.isArray(value)) return value.map((entry) => redact(entry, '', headerValue))
+  if (typeof value !== 'object' || value === null) return value
+  return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => [
+    entryKey,
+    redact(entry, entryKey, headerValue || key === 'headers')
+  ]))
+}
+
+function restoreSecrets(source: string, current: HarnessConfig): string {
+  const candidate = parse(source) as unknown
+  if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) return source
+  let changed = false
+  const document = candidate as Record<string, unknown>
+  const providers = record(document.providers)
+  for (const [providerId, provider] of Object.entries(providers ?? {})) {
+    const options = record(record(provider)?.options)
+    if (options?.apiKey !== '[redacted]') continue
+    const existing = current.providers[providerId]?.options.apiKey
+    if (existing !== undefined) {
+      options.apiKey = existing
+      changed = true
+    }
+  }
+  const servers = record(document.mcpServers)
+  for (const [serverId, server] of Object.entries(servers ?? {})) {
+    const headers = record(record(server)?.headers)
+    if (headers === null) continue
+    for (const [name, value] of Object.entries(headers)) {
+      if (value !== '[redacted]') continue
+      const existing = current.mcpServers?.[serverId]?.headers?.[name]
+      if (existing !== undefined) {
+        headers[name] = existing
+        changed = true
+      }
+    }
+  }
+  return changed ? `${JSON.stringify(document, null, 2)}\n` : source
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+
+function hash(value: string): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function issues(parseErrors: readonly ParseError[], validationErrors: readonly ErrorObject[] | null | undefined): Json {
+  return [
+    ...parseErrors.map((error) => ({ kind: 'parse', offset: error.offset, length: error.length })),
+    ...(validationErrors ?? []).map((error) => ({ kind: 'schema', path: error.instancePath, message: error.message ?? 'invalid' }))
+  ]
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function validationDetails(error: unknown): readonly Json[] {
+  if (typeof error === 'object' && error !== null && 'details' in error) {
+    const details = error.details
+    if (typeof details === 'object' && details !== null && !Array.isArray(details) && 'issues' in details && Array.isArray(details.issues)) return details.issues as readonly Json[]
+  }
+  return [{ message: message(error) }]
+}
+
+function semanticIssues(config: HarnessConfig): Json[] {
+  const result: Json[] = []
+  const issue = (path: string, messageValue: string): void => { result.push({ kind: 'semantic', path, message: messageValue }) }
+  const profiles = new Set(Object.keys(config.modelHarnessProfiles ?? {}))
+  for (const [profileId, profile] of Object.entries(config.modelHarnessProfiles ?? {})) {
+    if (!profile.effort.allowed.includes(profile.effort.default)) issue(`/modelHarnessProfiles/${profileId}/effort/default`, 'The default effort is not allowed by the profile.')
+  }
+  for (const [providerId, provider] of Object.entries(config.providers)) {
+    if (!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(providerId)) issue(`/providers/${providerId}`, 'Provider ID is invalid.')
+    if (provider.adapter === '@ai-sdk/openai-compatible' && provider.options.baseURL === undefined) issue(`/providers/${providerId}/options/baseURL`, 'OpenAI-compatible providers require baseURL.')
+    for (const [modelId, model] of Object.entries(provider.models)) {
+      if (modelId.length === 0 || modelId.includes('\n')) issue(`/providers/${providerId}/models/${modelId}`, 'Model ID is invalid.')
+      if (model.harnessProfile !== undefined && !profiles.has(model.harnessProfile)) issue(`/providers/${providerId}/models/${modelId}/harnessProfile`, 'Model Harness Profile does not exist.')
+    }
+  }
+  for (const [roleName, role] of Object.entries(config.roles)) {
+    const agentRole = roleName === 'agent' || roleName === 'subagent'
+    const model = role.model === null ? undefined : configuredModel(config, role.model)
+    if (model === undefined) issue(`/roles/${roleName}/model`, 'Role model is not configured.')
+    if (role.modelReasoningEffort === null) issue(`/roles/${roleName}/modelReasoningEffort`, 'Role reasoning effort is required.')
+    else {
+      const allowed = model?.harnessProfile === undefined
+        ? ['none', 'minimal', 'low', 'medium', 'high']
+        : config.modelHarnessProfiles?.[model.harnessProfile]?.effort.allowed ?? []
+      if (!allowed.includes(role.modelReasoningEffort)) issue(`/roles/${roleName}/modelReasoningEffort`, 'Role reasoning effort is not allowed by the Model Harness Profile.')
+    }
+    if (agentRole && (role.policyPreset === null || config.policyPresets[role.policyPreset] === undefined)) issue(`/roles/${roleName}/policyPreset`, 'Agent roles require an existing Policy preset.')
+    if ((agentRole || roleName === 'compactor') && role.contextStrategy !== 'default') issue(`/roles/${roleName}/contextStrategy`, 'The v1 Context Strategy is default.')
+    if (roleName === 'compactor' && (role.policyPreset !== null || role.capabilities.length > 0)) issue(`/roles/${roleName}`, 'Compactor has no Policy or Capabilities.')
+    if (roleName === 'auto-review' && (role.policyPreset !== null || role.capabilities.length > 0 || role.contextStrategy !== null)) issue(`/roles/${roleName}`, 'Auto Review has no Policy, Capabilities or Context Strategy.')
+    if (new Set(role.providerRouting.fallback).size !== role.providerRouting.fallback.length) issue(`/roles/${roleName}/providerRouting/fallback`, 'Fallback models must be unique.')
+    for (const reference of role.providerRouting.fallback) {
+      if (configuredModel(config, reference) === undefined) issue(`/roles/${roleName}/providerRouting/fallback`, `Fallback model ${reference} is not configured.`)
+    }
+  }
+  for (const [serverId, server] of Object.entries(config.mcpServers ?? {})) {
+    let endpoint: URL | null = null
+    try { endpoint = new URL(server.endpoint) } catch { issue(`/mcpServers/${serverId}/endpoint`, 'MCP endpoint must be an absolute URL.') }
+    if (endpoint !== null && (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username.length > 0 || endpoint.password.length > 0)) issue(`/mcpServers/${serverId}/endpoint`, 'MCP endpoint must be HTTP(S) without URL credentials.')
+    for (const [name, value] of Object.entries(server.headers ?? {})) {
+      const lower = name.toLowerCase()
+      if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/u.test(name) || ['content-type', 'accept', 'mcp-protocol-version'].includes(lower)) issue(`/mcpServers/${serverId}/headers/${name}`, 'MCP header name is invalid or reserved.')
+      if (typeof value === 'string' && hasControl(value)) issue(`/mcpServers/${serverId}/headers/${name}`, 'MCP header value contains control characters.')
+    }
+  }
+  if (config.tls.enabled && (config.tls.certFile === null || config.tls.keyFile === null)) issue('/tls', 'TLS requires certFile and keyFile.')
+  const executorTls = config.executor.tls
+  if (executorTls?.enabled === true && ((executorTls.certFile === undefined) !== (executorTls.keyFile === undefined))) issue('/executor/tls', 'Executor client certificate and key must be configured together.')
+  if (config.historyRetention.purgeMode === 'after_days' && config.historyRetention.purgeArchivedAfterDays === null) issue('/historyRetention', 'Automatic purge requires purgeArchivedAfterDays.')
+  if (config.snapshot.pageSizeMax > 500 || config.snapshot.pageSizeDefault > config.snapshot.pageSizeMax) issue('/snapshot', 'Snapshot page sizes are inconsistent or exceed 500.')
+  const projection = config.contextProjection
+  if (projection?.snip !== undefined && projection.snip.retainedTokens > projection.snip.triggerTokens) issue('/contextProjection/snip', 'Retained tokens exceed the trigger.')
+  if (projection?.microcompact !== undefined && projection.microcompact.projectedTokens > projection.microcompact.triggerTokens) issue('/contextProjection/microcompact', 'Projected tokens exceed the trigger.')
+  if (projection?.contextCollapse !== undefined && projection.contextCollapse.projectedTokens > projection.contextCollapse.triggerTokens) issue('/contextProjection/contextCollapse', 'Projected tokens exceed the trigger.')
+  const logPath = config.observability?.logs?.path
+  if (logPath !== undefined && (isAbsolute(logPath) || normalize(logPath).split(/[\\/]/u).includes('..'))) issue('/observability/logs/path', 'Log path must stay inside the project root.')
+  const verification = config.executive.verification.map((entry) => entry.id)
+  if (new Set(verification).size !== verification.length) issue('/executive/verification', 'Verification IDs must be unique.')
+  return result
+}
+
+function configuredModel(config: HarnessConfig, reference: string): HarnessConfig['providers'][string]['models'][string] | undefined {
+  const separator = reference.indexOf('/')
+  if (separator <= 0 || separator === reference.length - 1) return undefined
+  return config.providers[reference.slice(0, separator)]?.models[reference.slice(separator + 1)]
+}
+
+function hasControl(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code <= 31 || code === 127) return true
+  }
+  return false
+}
+
+function effective(current: HarnessConfig, candidate: HarnessConfig): HarnessConfig {
+  const hot = { ...candidate }
+  delete hot.pairPath
+  delete hot.persistence
+  delete hot.observability
+  delete hot.mcpServers
+  delete hot.lspServers
+  return {
+    ...hot,
+    listen: current.listen,
+    tls: current.tls,
+    database: current.database,
+    executor: current.executor,
+    artifacts: current.artifacts,
+    ...(current.pairPath === undefined ? {} : { pairPath: current.pairPath }),
+    ...(current.persistence === undefined ? {} : { persistence: current.persistence }),
+    ...(current.observability === undefined ? {} : { observability: current.observability }),
+    ...(current.mcpServers === undefined ? {} : { mcpServers: current.mcpServers }),
+    ...(current.lspServers === undefined ? {} : { lspServers: current.lspServers })
+  }
+}
+
+function restartChanged(current: HarnessConfig, candidate: HarnessConfig): boolean {
+  return JSON.stringify({
+    listen: current.listen,
+    tls: current.tls,
+    database: current.database,
+    executor: current.executor,
+    artifacts: current.artifacts,
+    pairPath: current.pairPath,
+    persistence: current.persistence,
+    observability: current.observability,
+    mcpServers: current.mcpServers,
+    lspServers: current.lspServers
+  }) !== JSON.stringify({
+    listen: candidate.listen,
+    tls: candidate.tls,
+    database: candidate.database,
+    executor: candidate.executor,
+    artifacts: candidate.artifacts,
+    pairPath: candidate.pairPath,
+    persistence: candidate.persistence,
+    observability: candidate.observability,
+    mcpServers: candidate.mcpServers,
+    lspServers: candidate.lspServers
+  })
+}

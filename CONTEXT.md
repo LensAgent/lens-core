@@ -2,13 +2,13 @@
 
 # Lens 统一语境
 
-本文汇总 `lens-core` 的统一术语、状态和对象关系，用于检索和沟通。本文不是实现合同；当前执行行为以项目源码、migration、配置和可复核运行结果为准。
+本文汇总 `lens-core` 的统一术语、状态和对象关系，用于检索和沟通。本文不是实现合同；当前执行行为以项目源码、`apps/lens/src/store/schema.ts`、配置和可复核运行结果为准。2026-09-01 完整重写直接创建新 Schema，不读取旧 migration；本文件保留的更细设计术语只作为设计语境。
 
 ## 执行基线与文档角色
 
 | 文档 | 作用 |
 |---|---|
-| 项目源码、`packages/` 合同、SQLite migration、配置、脚本和运行结果 | 当前执行基线，以项目代码为根 |
+| 项目源码、`packages/` 合同、`apps/lens/src/store/schema.ts`、配置、脚本和运行结果 | 当前执行基线，以项目代码为根 |
 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md)、[Level 2 架构](./docs/architecture/harness-level2-architecture.md)、[Level 3 架构](./docs/architecture/harness-level3-architecture.md) | 设计意图和验收参考，不是执行基线 |
 | `CONTEXT.md` | 术语索引，不替代代码或 Architecture |
 
@@ -317,7 +317,7 @@ Architecture 与代码冲突时，以代码确认当前行为，并记录文档�
 
 **`outcome_unknown`**：Call 已派发，但 Harness 无法确认副作用结果。系统不得自动重试该 Call。
 
-Migration 007 把旧 Run/Step/ModelAttempt `status` 和 Call `state` 投影为 canonical 生命周期字段。Migration 008 起，Store 只以 Run/Step/ModelAttempt `state/outcome` 和 Call `lifecycle_state/wait_reason/outcome/yielded_at` 决策和写入；canonical-to-legacy trigger 只维护兼容 shadow。legacy-only mutation 不得反向改变 canonical 状态。旧 Call CHECK 仍在，因此 canonical Call 进入终态时必须在同一 SQL statement 中同时写入兼容 `state='COMPLETED'` 和非空 `outcome`，随后 trigger 再投影 `COMPLETED|YIELDED`。
+当前直接 Schema 只保存 canonical 生命周期。Run、Step、ModelAttempt 使用 `state/outcome`；Call 使用 `state/wait_reason/outcome`、`outcome_unknown` 和独立 `revision`。没有 legacy shadow、canonical-to-legacy trigger 或旧 migration 状态列。
 
 ## Result、事件与恢复
 

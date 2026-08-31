@@ -1,0 +1,212 @@
+import { jsonValue } from '../core/codec.js'
+import { UserInputRequiredError, fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
+import type { ConfigRuntime } from '../config/runtime.js'
+import type { Document, Store } from '../store/store.js'
+import type { RegisteredCapability, CapabilityRegistry } from './capabilities.js'
+import { capabilityManifest } from './manifests.js'
+
+export class KernelAdapter implements CapabilityAdapter {
+  readonly id = 'kernel'
+
+  constructor(
+    readonly store: Store,
+    readonly registry: CapabilityRegistry,
+    readonly config: ConfigRuntime,
+    readonly wakeAgent: (projectId: string, agentId: string) => void,
+    readonly createSubagent: (projectId: string, input: {
+      readonly parentAgentId: string
+      readonly name: string
+      readonly forkContext: 'full' | 'compact' | 'none'
+      readonly model?: string
+      readonly modelReasoningEffort?: string
+      readonly initialPrompt?: string
+      readonly initialMessage?: string
+    }, signal: AbortSignal) => Promise<Document>
+  ) {}
+
+  execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
+    const envelope = object(invocation.arguments)
+    const input = envelope.arguments === undefined
+      ? envelope
+      : { ...object(jsonValue(envelope.arguments)), ...(envelope.answer === undefined ? {} : { answer: envelope.answer }) }
+    if (invocation.capabilityId === 'system_echo') return output(jsonValue(input))
+    if (invocation.capabilityId === 'programmatic_tool_run') fail('ADAPTER_INCOMPATIBLE', 503, 'Programmatic Tool Calling must be executed by a supported Provider.')
+    if (invocation.capabilityId === 'capability_search') {
+      const assigned = invocation.agentId === null
+        ? null
+        : new Set(this.store.listCapabilities(invocation.projectId, invocation.agentId).map((entry) => string(entry.capability_id)))
+      const matches = this.registry.search(text(input.query, 'query'), optionalInteger(input.limit) ?? 20)
+        .filter((entry) => assigned === null || assigned.has(entry.id))
+      const requested = optionalStrings(input.load)
+      if (requested.some((capabilityId) => !matches.some((entry) => entry.id === capabilityId))) {
+        fail('CAPABILITY_ARGUMENT_INVALID', 400, 'A requested Capability was not returned by this search.')
+      }
+      if (requested.length > 0) {
+        const agentId = invocation.agentId
+        if (agentId === null) fail('AGENT_REQUIRED', 409, 'Loading a Capability requires an Agent.')
+        this.store.loadCapabilities(invocation.projectId, agentId, Object.fromEntries(requested.map((capabilityId) => {
+          const definition = this.registry.get(capabilityId)
+          return [capabilityId, definition.effect === 'read_only' ? 'read_only' : 'ask']
+        })))
+      }
+      return output({ matches: matches as unknown as Json, loaded: requested, effective_from: 'next_eligible_model_attempt' })
+    }
+    const agentId = invocation.agentId
+    if (agentId === null) fail('AGENT_REQUIRED', 409, 'This Capability requires an Agent.')
+    if (invocation.capabilityId === 'update_plan' || invocation.capabilityId === 'update_todo') {
+      return output(this.store.updatePlan(invocation.projectId, agentId, jsonValue(input.items ?? [])))
+    }
+    if (invocation.capabilityId === 'ask_user') {
+      if (input.answer === undefined) throw new UserInputRequiredError({
+        kind: 'question',
+        question: text(input.question, 'question'),
+        options: jsonValue(input.options ?? []),
+        allow_freeform: input.allow_freeform !== false,
+        multi_select: input.multi_select === true
+      })
+      return output({ answer: jsonValue(input.answer) })
+    }
+    if (invocation.capabilityId === 'compact') {
+      const document = this.store.compactContext(invocation.projectId, agentId, text(input.summary, 'summary'), integer(input.preserve_from_ordinal, 'preserve_from_ordinal'))
+      return output(document)
+    }
+    if (invocation.capabilityId === 'subagent_create') return this.#createSubagent(invocation.projectId, agentId, input, invocation.signal)
+    if (invocation.capabilityId === 'subagent_message') return this.#messageSubagent(invocation.projectId, agentId, input)
+    if (invocation.capabilityId === 'subagent_broadcast') return this.#broadcast(invocation.projectId, agentId, input)
+    if (invocation.capabilityId === 'subagent_wait') {
+      return this.store.waitForSubagent(
+        invocation.projectId,
+        agentId,
+        text(input.target_agent_id, 'target_agent_id'),
+        optionalInteger(input.timeout_ms) ?? 30000,
+        invocation.signal
+      ).then(output)
+    }
+    if (invocation.capabilityId === 'slash_command_list') {
+      return output({ commands: this.registry.list().filter((entry) => entry.kind === 'command').map((entry) => ({ name: `/${entry.id}`, capability_id: entry.id, description: entry.description })) })
+    }
+    if (invocation.capabilityId === 'slash_command_run') {
+      const commandId = text(input.command, 'command').replace(/^\/+/, '')
+      const definition = this.registry.find(commandId)
+      if (definition?.kind !== 'command') fail('SLASH_COMMAND_NOT_FOUND', 404, 'The requested slash command is not registered.')
+      return this.registry.execute({ ...invocation, capabilityId: commandId, arguments: jsonValue(input.arguments ?? {}) })
+    }
+    fail('CAPABILITY_NOT_FOUND', 404, 'The Kernel Capability does not exist.')
+  }
+
+  #createSubagent(projectId: string, parentAgentId: string, input: Readonly<Record<string, unknown>>, signal: AbortSignal): Promise<CapabilityOutput> {
+    const forkContext = input.forkContext
+    if (forkContext !== 'full' && forkContext !== 'compact' && forkContext !== 'none') fail('INVALID_INPUT', 400, 'forkContext is required.')
+    return this.createSubagent(projectId, {
+      parentAgentId,
+      name: text(input.name, 'name'),
+      forkContext,
+      ...(typeof input.model === 'string' ? { model: input.model } : {}),
+      ...(typeof input.modelReasoningEffort === 'string' ? { modelReasoningEffort: input.modelReasoningEffort } : {}),
+      ...(typeof input.initialPrompt === 'string' ? { initialPrompt: input.initialPrompt } : {}),
+      ...(typeof input.message === 'string' ? { initialMessage: input.message } : {})
+    }, signal).then(output)
+  }
+
+  #messageSubagent(projectId: string, sourceAgentId: string, input: Readonly<Record<string, unknown>>): Promise<CapabilityOutput> {
+    const targetId = text(input.agent_id, 'agent_id')
+    if (this.store.getAgent(projectId, targetId).parent_agent_id !== sourceAgentId) fail('SUBAGENT_TARGET_INVALID', 422, 'The target is not a direct child Agent.')
+    const message = this.store.enqueueMessage(projectId, targetId, text(input.content, 'content'), sourceAgentId)
+    this.wakeAgent(projectId, targetId)
+    return output(message)
+  }
+
+  #broadcast(projectId: string, sourceAgentId: string, input: Readonly<Record<string, unknown>>): Promise<CapabilityOutput> {
+    const source = this.store.getAgent(projectId, sourceAgentId)
+    const content = text(input.content, 'content')
+    const targets = this.store.listAgents(projectId, 'task_id', string(source.task_id)).filter((entry) => entry.parent_agent_id === sourceAgentId)
+    const messages = targets.map((target) => {
+      const targetId = string(target.id)
+      const message = this.store.enqueueMessage(projectId, targetId, content, sourceAgentId)
+      this.wakeAgent(projectId, targetId)
+      return message.message
+    })
+    return output({ messages })
+  }
+}
+
+export function kernelCapabilities(adapter: KernelAdapter): readonly RegisteredCapability[] {
+  return definitions.map((definition) => ({
+    definition,
+    adapter,
+    manifest: capabilityManifest(definition),
+    claims: () => definition.effect === 'read_only' ? [] : [{ resource: `agent:${definition.id}`, mode: 'write' }]
+  }))
+}
+
+const stringSchema = { type: 'string', minLength: 1 } as const
+const integerSchema = { type: 'integer', minimum: 0 } as const
+const kernelOutputLimits: Readonly<Record<string, number>> = {
+  programmatic_tool_run: 1048576, system_echo: 1048576, compact: 1048576, slash_command_list: 524288, slash_command_run: 1048576
+}
+
+const definitions: readonly CapabilityDefinition[] = [
+  definition('capability_search', 'Search capabilities', 'Find and load capabilities available to the Agent.', 'read_only', { query: stringSchema, limit: integerSchema, load: { type: 'array', items: stringSchema } }, ['query']),
+  definition('programmatic_tool_run', 'Run hosted tool program', 'Coordinate frozen capabilities in the Provider hosted program runtime.', 'full', { program: stringSchema, capabilityIds: { type: 'array', items: stringSchema } }, ['program', 'capabilityIds']),
+  definition('system_echo', 'Echo', 'Return the supplied JSON input.', 'read_only', {}, []),
+  definition('update_plan', 'Update plan', 'Replace the Agent plan items.', 'workspace_write', { items: { type: 'array' } }, ['items']),
+  definition('update_todo', 'Update todo', 'Replace the Agent todo items.', 'workspace_write', { items: { type: 'array' } }, ['items']),
+  definition('ask_user', 'Ask user', 'Pause until the user supplies an answer.', 'read_only', {
+    question: stringSchema,
+    options: { type: 'array', maxItems: 100, items: { type: 'object', additionalProperties: false, properties: { label: stringSchema, value: stringSchema, description: { type: 'string' } }, required: ['label', 'value'] } },
+    allow_freeform: { type: 'boolean' },
+    multi_select: { type: 'boolean' }
+  }, ['question']),
+  definition('compact', 'Compact context', 'Append a Context compaction summary.', 'workspace_write', { summary: stringSchema, preserve_from_ordinal: integerSchema }, ['summary', 'preserve_from_ordinal'], 'command'),
+  definition('subagent_create', 'Create subagent', 'Create a child Agent in the same Task.', 'workspace_write', {
+    name: stringSchema,
+    forkContext: { type: 'string', enum: ['full', 'compact', 'none'] },
+    model: stringSchema,
+    modelReasoningEffort: stringSchema,
+    initialPrompt: stringSchema,
+    message: stringSchema
+  }, ['name', 'forkContext']),
+  definition('subagent_message', 'Message subagent', 'Send a copied Message to one child Agent.', 'workspace_write', { agent_id: stringSchema, content: stringSchema }, ['agent_id', 'content']),
+  definition('subagent_broadcast', 'Broadcast to subagents', 'Send a copied Message to every direct child Agent.', 'workspace_write', { content: stringSchema }, ['content']),
+  definition('subagent_wait', 'Wait for subagent', 'Wait for a Subagent message or terminal state.', 'read_only', { target_agent_id: stringSchema, timeout_ms: { type: 'integer', minimum: 1, maximum: 120000 } }, ['target_agent_id']),
+  definition('slash_command_list', 'List slash commands', 'List available control commands.', 'read_only', {}, []),
+  definition('slash_command_run', 'Run slash command', 'Run a control command.', 'workspace_write', { command: stringSchema }, ['command'])
+]
+
+function definition(id: string, title: string, description: string, effect: CapabilityDefinition['effect'], properties: Readonly<Record<string, Json>>, required: readonly string[], kind: CapabilityDefinition['kind'] = 'tool'): CapabilityDefinition {
+  return { id, title, description, effect, adapterId: 'kernel', loadMode: 'eager', outputLimitBytes: kernelOutputLimits[id] ?? 262144, defaultAssignment: 'all_new_agents', kind, inputSchema: { type: 'object', additionalProperties: true, properties, required } }
+}
+
+function output(content: Json | Document): Promise<CapabilityOutput> {
+  return Promise.resolve({ content: content as Json })
+}
+
+function object(value: Json): Readonly<Record<string, unknown>> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) fail('INVALID_INPUT', 400, 'Capability input must be an object.')
+  return value as Readonly<Record<string, unknown>>
+}
+
+function text(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value.length === 0) fail('INVALID_INPUT', 400, `${field} must be a non-empty string.`)
+  return value
+}
+
+function integer(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) fail('INVALID_INPUT', 400, `${field} must be a non-negative integer.`)
+  return value
+}
+
+function optionalInteger(value: unknown): number | undefined {
+  return value === undefined ? undefined : integer(value, 'limit')
+}
+
+function optionalStrings(value: unknown): readonly string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) fail('INVALID_INPUT', 400, 'load must be a string array.')
+  return value as readonly string[]
+}
+
+function string(value: Json | undefined): string {
+  if (typeof value !== 'string') fail('DATABASE_CORRUPT', 503, 'Agent data is invalid.')
+  return value
+}

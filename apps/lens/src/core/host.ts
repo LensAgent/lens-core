@@ -1,11 +1,23 @@
+import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { AccessControl } from './access.js'
-import { loadConfig } from './config.js'
-import { openDatabase } from './database.js'
-import { EventBus } from './events.js'
-import { CallRunner } from './execution.js'
-import { createServer } from './server.js'
-import { Store } from './store.js'
+import { id } from './codec.js'
+import { PairStore } from './access.js'
+import { ConfigRuntime } from '../config/runtime.js'
+import { openDatabase } from '../store/database.js'
+import { Store } from '../store/store.js'
+import { EventLog } from '../store/event-log.js'
+import { EventBus } from '../runtime/events.js'
+import { Scheduler } from '../runtime/scheduler.js'
+import { ArtifactStore } from '../runtime/artifacts.js'
+import { AiModelGateway } from '../runtime/model.js'
+import { AutoReviewer } from '../runtime/review.js'
+import { ProjectRuntimes } from '../runtime/projects.js'
+import { Observability } from '../runtime/observability.js'
+import { adapterTarget, assertManifestSet, coreManifests } from '../runtime/manifests.js'
+import { ExecutorClient, executorCapabilities } from '../adapters/executor.js'
+import { mcpCapabilities } from '../adapters/mcp.js'
+import { LspPool, lspCapabilities } from '../adapters/lsp.js'
+import { createServer } from '../http/server.js'
 
 export interface LaunchOptions {
   readonly installRoot?: string
@@ -20,28 +32,150 @@ export interface LensRuntime {
 
 export async function launchCore(options: LaunchOptions = {}): Promise<LensRuntime> {
   const root = resolve(options.installRoot ?? process.cwd())
-  const config = await loadConfig(root, options.configPath ?? 'config/lens.jsonc')
-  const access = new AccessControl(root, config.pairPath)
-  await access.load()
-  const events = new EventBus()
-  const store = new Store(openDatabase(root, config.database.path), events)
-  if (store.listProjects(true).length === 0) store.createProject({ name: 'Project', paths: [root] })
-  const calls = new CallRunner(store)
-  const server = createServer({ config, access, store, events, calls })
-  await server.listen({ host: config.listen.host, port: config.listen.port })
+  const config = new ConfigRuntime(root, options.configPath)
+  await config.load()
+  const target = adapterTarget(options.runtime ?? 'node')
+  assertManifestSet(coreManifests(config.current.config), target)
+  const blockers = new Set<string>()
+  const observability = new Observability(root, config.current.config.observability)
+  const events = new EventBus(id('instance'), config.current.config.sse, () => config.current.metadataRevision + pair.metadataRevision)
+  const pair = new PairStore(root, config.current.config.pairPath ?? 'config/pair.json', (clientId) => events.revoke(clientId))
+  try {
+    await pair.load()
+  } catch (error) {
+    blockers.add('pair')
+    observability.record('access', 'pair_load', 'failed', 0, { error_code: errorCode(error) })
+  }
+  const eventLogConfig = config.current.config.persistence?.eventLog
+  const eventLog = eventLogConfig?.enabled === true ? new EventLog(root, eventLogConfig.path, eventLogConfig.fsync) : undefined
+  await eventLog?.load()
+  const store = new Store(openDatabase(root, config.current.config.database.path), events, eventLog)
+  const interrupted = store.recover()
+  if (interrupted.length > 0) observability.record('store', 'recovery', 'success', 0, { interrupted: interrupted.length })
+  const defaultProject = store.defaultProject() ?? store.createProject('Project', [root])
+  const defaultProjectId = string(defaultProject.id)
+
+  const executor = await ExecutorClient.create(root, config)
+  try {
+    await executor.health()
+  } catch (error) {
+    blockers.add('executor')
+    observability.record('executor', 'health', 'failed', 0, { error_code: errorCode(error) })
+  }
+  const scheduler = new Scheduler(config.current.config.concurrency)
+  const artifacts = new ArtifactStore(root, config.current.config.artifacts.directory, store, config.current.config.persistence?.contentStore?.mode ?? 'filesystem')
+  const models = new AiModelGateway(config, target)
+  const reviewer = new AutoReviewer(models, config)
+  const lsp = new LspPool(config.current.config.lspServers ?? {})
+  const sharedCapabilities = [
+    ...executorCapabilities(executor),
+    ...lspCapabilities(config.current.config.lspServers ?? {}, lsp)
+  ]
+  for (const [serverId, serverConfig] of Object.entries(config.current.config.mcpServers ?? {})) {
+    try {
+      sharedCapabilities.push(...await mcpCapabilities(serverId, serverConfig))
+    } catch (error) {
+      blockers.add(`mcp:${serverId}`)
+      observability.record('mcp', 'discover', 'failed', 0, { server_id: serverId, error_code: errorCode(error) })
+    }
+  }
+  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId)
+  runtimes.get(defaultProjectId)
+  runtimes.startIdleEviction()
+  const https = await httpsOptions(root, config)
+  const server = createServer({
+    ...(https === undefined ? {} : { https }),
+    config,
+    pair,
+    store,
+    events,
+    runtime: (projectId) => runtimes.get(projectId),
+    refreshProject: (projectId) => runtimes.refresh(projectId),
+    models,
+    artifacts,
+    observability,
+    executor,
+    defaultProjectId,
+    ready: () => ({ mode: blockers.size === 0 ? 'full' : 'health_only', blockers: [...blockers] })
+  })
+  await server.listen({ ...config.current.config.listen })
+  pair.start((error) => {
+    observability.record('access', 'pair_reload', 'failed', 0, { error_code: errorCode(error) })
+    events.emit(defaultProjectId, store.stateRevision(), 'config.changed', { component: 'pair', error: error.message })
+  })
+  config.start((snapshot) => {
+    scheduler.updateLimits(snapshot.config.concurrency)
+    events.updateLimits(snapshot.config.sse)
+    events.emit(defaultProjectId, store.stateRevision(), 'config.changed', {
+      config_digest: snapshot.digest,
+      file_digest: snapshot.fileDigest,
+      pending_restart: snapshot.pendingRestart,
+      error: snapshot.error
+    })
+  })
+  const maintenanceTimer = setInterval(() => {
+    void runRetention(store, artifacts, config).catch((error: unknown) => {
+      observability.record('maintenance', 'retention', 'failed', 0, { error_code: errorCode(error) })
+    })
+  }, 60 * 60 * 1000)
+  maintenanceTimer.unref()
   let closing: Promise<void> | undefined
   return {
-    url: `http://${config.listen.host}:${config.listen.port}`,
+    url: `${config.current.config.tls.enabled ? 'https' : 'http'}://${config.current.config.listen.host}:${config.current.config.listen.port}`,
     close: () => {
       if (closing !== undefined) return closing
       closing = (async () => {
         const serverClosing = server.close()
-        server.server.closeAllConnections()
-        await serverClosing
+        clearInterval(maintenanceTimer)
+        config.close()
+        pair.close()
+        await runtimes.close()
+        scheduler.close()
         events.close()
-        store.close()
+        await lsp.close()
+        executor.close()
+        await serverClosing
+        await observability.close()
+        await store.close()
       })()
       return closing
     }
   }
+}
+
+async function runRetention(store: Store, artifacts: ArtifactStore, config: ConfigRuntime): Promise<void> {
+  const retention = config.current.config.historyRetention
+  if (retention.purgeMode !== 'after_days' || retention.purgeArchivedAfterDays === null) return
+  const before = new Date(Date.now() - retention.purgeArchivedAfterDays * 24 * 60 * 60 * 1000).toISOString()
+  const projectIds: string[] = []
+  let cursor: string | undefined
+  do {
+    const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, true)
+    for (const project of page.items) {
+      if (typeof project.id === 'string') projectIds.push(project.id)
+    }
+    cursor = page.nextCursor ?? undefined
+  } while (cursor !== undefined)
+  for (const projectId of projectIds) {
+    const purged = store.purgeArchived(projectId, before)
+    const paths = purged.orphaned_artifact_paths
+    if (Array.isArray(paths)) await artifacts.remove(paths.filter((entry): entry is string => typeof entry === 'string'))
+  }
+}
+
+async function httpsOptions(root: string, config: ConfigRuntime): Promise<{ readonly key: Buffer; readonly cert: Buffer } | undefined> {
+  const tls = config.current.config.tls
+  if (!tls.enabled) return undefined
+  if (tls.keyFile === null || tls.certFile === null) throw new Error('TLS keyFile and certFile are required when TLS is enabled.')
+  return { key: await readFile(resolve(root, tls.keyFile)), cert: await readFile(resolve(root, tls.certFile)) }
+}
+
+function string(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('Expected a string value.')
+  return value
+}
+
+function errorCode(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') return error.code
+  return error instanceof Error ? error.name : 'UNKNOWN_ERROR'
 }
