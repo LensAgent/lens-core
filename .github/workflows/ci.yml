@@ -18,11 +18,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  node-build:
-    name: Node 24 / ${{ matrix.label }}
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Secret scan
+        run: node scripts/secret-scan.mjs
+
+  proto-drift:
+    name: executor.proto drift check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: core and executor must carry identical executor.proto copies
+        run: diff core/proto/executor.proto executor/proto/executor.proto
+
+  build:
+    name: ${{ matrix.project }} / Node 24 / ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
+        project: [core, executor]
         include:
           - os: ubuntu-latest
             label: Linux x64
@@ -42,6 +63,9 @@ jobs:
             node_arch: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ${{ matrix.project }}
 
     steps:
       - name: Check out repository
@@ -49,12 +73,15 @@ jobs:
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
+        with:
+          version: 11.16.0
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: pnpm
+          cache-dependency-path: ${{ matrix.project }}/pnpm-lock.yaml
 
       - name: Verify runner target
         env:
@@ -65,9 +92,6 @@ jobs:
           console.error('Unexpected runner: ' + process.platform + '/' + process.arch);
           process.exit(1);
           }"
-
-      - name: Secret scan
-        run: pnpm run secret-scan
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

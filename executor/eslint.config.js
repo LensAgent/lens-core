@@ -3,7 +3,7 @@ import { defineConfig } from 'eslint/config'
 import tseslint from 'typescript-eslint'
 
 export default defineConfig(
-  { ignores: ['dist/**', 'data/**'] },
+  { ignores: ['**/dist/**', '**/data/**'] },
   eslint.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
   {
@@ -18,18 +18,6 @@ export default defineConfig(
       '@typescript-eslint/no-confusing-void-expression': 'off',
       '@typescript-eslint/no-misused-promises': ['error', { checksVoidReturn: false }],
       '@typescript-eslint/restrict-template-expressions': ['error', { allowNumber: true }]
-    }
-  },
-  {
-    files: ['apps/lens/src/http/server.ts'],
-    rules: { '@typescript-eslint/require-await': 'off' }
-  },
-  {
-    files: ['scripts/**/*.mjs'],
-    extends: [tseslint.configs.disableTypeChecked],
-    languageOptions: {
-      parserOptions: { projectService: false },
-      globals: { console: 'readonly', process: 'readonly' }
     }
   }
 )

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
@@ -18,6 +19,11 @@ interface ExecutorIdentity {
   readonly hardwareId: string
 }
 
+// core carries its own copy of executor.proto (core/proto/executor.proto) since core and
+// executor are independent, non-shared projects that only communicate over the gRPC port. If
+// the RPC schema changes, mirror the change in executor/proto/executor.proto.
+const executorProtoPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../proto/executor.proto')
+
 export class ExecutorClient implements CapabilityAdapter {
   readonly id = 'executor'
   readonly #client: DynamicClient
@@ -34,7 +40,7 @@ export class ExecutorClient implements CapabilityAdapter {
 
   static async create(root: string, runtime: ConfigRuntime): Promise<ExecutorClient> {
     const config = runtime.current.config.executor
-    const packageDefinition = protoLoader.loadSync(resolve(root, 'proto/executor.proto'), { keepCase: true, longs: Number, defaults: true, oneofs: true })
+    const packageDefinition = protoLoader.loadSync(executorProtoPath, { keepCase: true, longs: Number, defaults: true, oneofs: true })
     const loaded = grpc.loadPackageDefinition(packageDefinition) as unknown as {
       lens: { executor: { v1: { Executor: grpc.ServiceClientConstructor } } }
     }

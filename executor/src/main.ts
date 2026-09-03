@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { dirname, isAbsolute, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { WorkspaceFiles } from './filesystem.js'
-import { runProcess, processEnvironment } from '../../execution/src/process.js'
+import { runProcess, processEnvironment } from './execution/process.js'
 
 type ObjectValue = Readonly<Record<string, unknown>>
 type UnaryCall = grpc.ServerUnaryCall<ObjectValue, ObjectValue>
@@ -33,7 +34,11 @@ class ExecutorAccess {
   }
 }
 
-const protoPath = resolve(process.cwd(), 'proto/executor.proto')
+// executor owns executor.proto (executor/proto/executor.proto). core keeps its own copy at
+// core/proto/executor.proto since core and executor are independent, non-shared projects. If
+// the RPC schema changes, mirror the change in core/proto/executor.proto.
+const defaultProtoPath = resolve(dirname(fileURLToPath(import.meta.url)), '../proto/executor.proto')
+const protoPath = process.env.EXECUTOR_PROTO_PATH === undefined ? defaultProtoPath : resolve(process.env.EXECUTOR_PROTO_PATH)
 const definition = protoLoader.loadSync(protoPath, { keepCase: true, longs: Number, defaults: true, oneofs: true })
 const loaded = grpc.loadPackageDefinition(definition) as unknown as {
   lens: { executor: { v1: { Executor: { service: grpc.ServiceDefinition } } } }

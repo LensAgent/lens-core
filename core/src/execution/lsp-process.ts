@@ -1,5 +1,4 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { processEnvironment } from './process.js'
 
 interface Pending {
   readonly resolve: (value: unknown) => void
@@ -175,6 +174,25 @@ export class LspProcess {
     for (const pending of this.#pending.values()) pending.reject(error)
     this.#pending.clear()
   }
+}
+
+// Duplicated from executor/src/execution/process.ts (processEnvironment) on purpose: core and
+// executor are independent, non-shared projects. If this allowlist changes, mirror the change
+// in both files.
+function processEnvironment(explicit: Readonly<Record<string, string>> = {}): NodeJS.ProcessEnv {
+  const bootstrap = new Set(['COMSPEC', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'PATH', 'PATHEXT', 'SYSTEMROOT', 'TEMP', 'TMP', 'TMPDIR', 'TZ', 'WINDIR'])
+  const allowed = new Set([...bootstrap, 'APPDATA', 'CI', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'NODE_ENV', 'NO_PROXY', 'USER', 'USERPROFILE', 'USERNAME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'])
+  const normalize = (name: string): string => process.platform === 'win32' ? name.toUpperCase() : name
+  const selected = new Map<string, readonly [string, string]>()
+  for (const [name, value] of Object.entries(process.env)) {
+    const key = normalize(name)
+    if (value !== undefined && bootstrap.has(key)) selected.set(key, [name, value])
+  }
+  for (const [name, value] of Object.entries(explicit)) {
+    const key = normalize(name)
+    if (allowed.has(key)) selected.set(key, [name, value])
+  }
+  return Object.fromEntries(selected.values())
 }
 
 async function terminate(child: ChildProcessWithoutNullStreams): Promise<void> {
