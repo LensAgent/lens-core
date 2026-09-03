@@ -1,6 +1,6 @@
-export * from '../../../../packages/contracts/src/index.js'
+export * from '../contracts/index.js'
 
-import type { Json } from '../../../../packages/contracts/src/index.js'
+import type { Json } from '../contracts/index.js'
 
 export class LensError extends Error {
   constructor(

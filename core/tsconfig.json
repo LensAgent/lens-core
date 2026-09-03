@@ -10,10 +10,11 @@
     "useUnknownInCatchVariables": true,
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,
-    "noEmit": true,
     "resolveJsonModule": true,
+    "skipLibCheck": true,
     "types": ["node"],
-    "skipLibCheck": true
+    "noEmit": true,
+    "rootDir": "src"
   },
-  "include": ["apps/**/*.ts", "packages/**/*.ts"]
+  "include": ["src/**/*.ts"]
 }

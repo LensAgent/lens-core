@@ -13,12 +13,12 @@ dist/
 data/
 artifacts/
 runtime/
-!apps/lens/src/runtime/
-!apps/lens/src/runtime/**
+!core/src/runtime/
+!core/src/runtime/**
 tmp/
 temp/
 .cache/
-config/pair.json
+**/config/pair.json
 *.db
 *.db-shm
 *.db-wal
@@ -37,9 +37,9 @@ playwright-report/
 
 # Local configuration and secrets
 # Any non-example config may contain credentials, private endpoints, or TLS paths.
-config/*
-!config/lens.example.jsonc
-!config/pair.example.json
+**/config/*
+!**/config/lens.example.jsonc
+!**/config/pair.example.json
 secrets/
 credentials/
 **/secrets/
