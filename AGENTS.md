@@ -32,6 +32,7 @@ Architecture 与代码冲突时，以代码确认当前实际行为，并把差�
 | Store Command、事务、Cancel、shutdown、Recovery | [06 事务与恢复](./docs/architecture/harness-level3/06-transactions-and-recovery.md) |
 | 错误、Snapshot、RuntimeEvent、日志、指标 | [07 错误、事件和监控](./docs/architecture/harness-level3/07-errors-events-observability.md) |
 | 测试、性能、兼容和发布 | [08 测试与交付](./docs/architecture/harness-level3/08-testing-and-delivery.md) |
+| 文件变更记录、`revert_call`、Artifact diff/压缩存储 | [09 文件变更记录与 Revert 的存储决策](./docs/architecture/harness-level3/09-file-snapshot-storage-decision.md) |
 
 ## 架构设计意图（非执行基线）
 
