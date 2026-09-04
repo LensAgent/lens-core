@@ -2,29 +2,63 @@
 // to the size of the change, not the whole file) instead of a full copy. A patch reconstructs
 // `before` when applied to the file's current ("after") content. No external diff library: this
 // module only needs to handle plain UTF-8 text, and the rest of the codebase already avoids
-// pulling in dependencies for small, self-contained algorithms (see the wildcard matcher in
-// executor/src/main.ts and the Universal TEL tokenizer).
+// pulling in dependencies for small, self-contained algorithms (see the Universal TEL tokenizer).
 //
 // Patches are opaque JSON strings. Callers must not construct or inspect them directly.
+//
+// A patch is only valid against the exact content it was computed from: operations are positional
+// and carry no context lines or content hash, so applying one to content that has since changed
+// can silently produce wrong output. Verifying that is the caller's responsibility -- see
+// docs/architecture/harness-level3/09-file-snapshot-storage-decision.md section 6.
 
 type Operation =
   | { readonly op: 'keep'; readonly count: number }
   | { readonly op: 'delete'; readonly count: number }
   | { readonly op: 'insert'; readonly lines: readonly string[] }
 
-// Above this many (afterLines * beforeLines) cells, the LCS table would cost too much time/memory
-// to compute; fall back to storing the full "before" content instead of a diff. 16M cells is
-// roughly a 4000-line file diffed against another 4000-line file: ~64MB of transient Uint32Array
-// storage and well under a second, which comfortably covers typical source files while still
-// bounding the worst case (this is a plain O(N*M) LCS table, not the more involved O(N+M)-space
-// Hirschberg algorithm real diff tools use).
+// Above this many cells, the LCS table would cost too much time/memory to compute; fall back to
+// storing the full "before" content instead of a diff. 16M cells is roughly 4000 changed lines
+// against another 4000: ~64MB of transient Uint32Array storage and well under a second, which
+// comfortably covers typical source files while still bounding the worst case (this is a plain
+// O(N*M) LCS table, not the more involved O(N+M)-space Hirschberg algorithm real diff tools use).
+// The bound applies to the *residual* line counts, after the shared head and tail are trimmed.
 const maxLcsCells = 16_000_000
 
 export function createReversePatch(after: string, before: string): string {
   const afterLines = splitLines(after)
   const beforeLines = splitLines(before)
-  if (afterLines.length * beforeLines.length > maxLcsCells) return JSON.stringify({ full: before })
-  return JSON.stringify({ ops: diffLines(afterLines, beforeLines) })
+  // write_file/edit_file almost always rewrite one contiguous region, so trimming the shared head
+  // and tail first (two O(min(N,M)) pointer scans) usually reduces the LCS problem to a handful of
+  // lines. Without it, a one-line change in a 100k-line file would either build a 10^10-cell table
+  // or -- via maxLcsCells -- give up and store the whole file. Both are avoidable.
+  const prefix = commonPrefix(afterLines, beforeLines)
+  const suffix = commonSuffix(afterLines, beforeLines, prefix)
+  const afterMiddle = afterLines.slice(prefix, afterLines.length - suffix)
+  const beforeMiddle = beforeLines.slice(prefix, beforeLines.length - suffix)
+  if (afterMiddle.length * beforeMiddle.length > maxLcsCells) return JSON.stringify({ full: before })
+  const ops: Operation[] = []
+  if (prefix > 0) ops.push({ op: 'keep', count: prefix })
+  ops.push(...diffLines(afterMiddle, beforeMiddle))
+  if (suffix > 0) ops.push({ op: 'keep', count: suffix })
+  // merge() again because trimming can put two keeps next to each other (identical content trims
+  // to nothing in the middle, leaving [keep prefix, keep suffix]).
+  return JSON.stringify({ ops: merge(ops) })
+}
+
+function commonPrefix(a: readonly string[], b: readonly string[]): number {
+  const limit = Math.min(a.length, b.length)
+  let count = 0
+  while (count < limit && a[count] === b[count]) count += 1
+  return count
+}
+
+// `prefix` is subtracted from the limit so the head and tail can never claim the same line twice:
+// at most min(a, b) lines can be shared in total.
+function commonSuffix(a: readonly string[], b: readonly string[], prefix: number): number {
+  const limit = Math.min(a.length, b.length) - prefix
+  let count = 0
+  while (count < limit && a[a.length - 1 - count] === b[b.length - 1 - count]) count += 1
+  return count
 }
 
 export function applyReversePatch(patch: string, current: string): string {

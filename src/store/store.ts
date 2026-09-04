@@ -1113,7 +1113,11 @@ export class Store {
     })
   }
 
-  completeCall(projectId: string, callId: string, outcome: string, content: Json, errorCode: string | null = null, errorMessage: string | null = null, artifacts: readonly string[] = [], truncated = false): { readonly call: Document; readonly result: Document } {
+  // `fileSnapshots` is committed in the same transaction as the terminal state: a Call that
+  // reports a successful file change must never be observable without the record needed to revert
+  // it (the Artifact bytes those entries point at must therefore already be on disk -- see
+  // CallRuntime#fileSnapshotEntries).
+  completeCall(projectId: string, callId: string, outcome: string, content: Json, errorCode: string | null = null, errorMessage: string | null = null, artifacts: readonly string[] = [], truncated = false, fileSnapshots: readonly FileSnapshotEntry[] = []): { readonly call: Document; readonly result: Document } {
     const resultId = id('result')
     const timestamp = now()
     return this.#write(projectId, refs(['call', callId], ['result', resultId]), () => {
@@ -1124,6 +1128,7 @@ export class Store {
         .run(resultId, callId, outcome, json(content), truncated ? 1 : 0, errorCode, errorMessage, timestamp)
       const link = this.#database.prepare('INSERT INTO result_artifacts(result_id, artifact_id) VALUES (?, ?)')
       for (const artifactId of artifacts) link.run(resultId, artifactId)
+      this.#insertFileSnapshots(callId, fileSnapshots, timestamp)
       return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
     })
   }
@@ -1134,27 +1139,6 @@ export class Store {
     owned(call, 'project_id', projectId)
     const artifacts = this.#all(`SELECT a.* FROM artifacts a JOIN result_artifacts ra ON ra.artifact_id = a.id WHERE ra.result_id = ? ORDER BY a.created_at, a.id`, resultId).map(doc)
     return { ...doc(row), artifacts }
-  }
-
-  // Records the pre-Call file state captured by write_file/edit_file so a future revert can
-  // restore it (terminal_command_run/git_run are not tracked). Not part of the Result: never
-  // visible to the model, not subject to a Capability's outputLimitBytes. No-op when entries is
-  // empty.
-  recordFileSnapshots(projectId: string, callId: string, entries: readonly FileSnapshotEntry[]): readonly Document[] {
-    if (entries.length === 0) return []
-    const call = this.#require('calls', callId)
-    owned(call, 'project_id', projectId)
-    const timestamp = now()
-    return this.#write(projectId, refs(['call', callId]), () => {
-      const insert = this.#database.prepare('INSERT INTO call_file_snapshots(id, call_id, relative_path, existed_before, artifact_id, ordinal, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      const inserted: string[] = []
-      entries.forEach((entry, ordinal) => {
-        const snapshotId = id('snapshot')
-        insert.run(snapshotId, callId, entry.relativePath, entry.existedBefore ? 1 : 0, entry.artifactId ?? null, ordinal, timestamp)
-        inserted.push(snapshotId)
-      })
-      return inserted.map((snapshotId) => doc(this.#require('call_file_snapshots', snapshotId)))
-    })
   }
 
   getCallFileSnapshots(projectId: string, callId: string): readonly Document[] {
@@ -1721,6 +1705,19 @@ export class Store {
     this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)`)
       .run(contextId, agentId, turnGroupId, kind, messageId, role, content, this.#nextOrdinal('context_items', 'agent_id', agentId), timestamp, timestamp)
     this.#touchContext(agentId)
+  }
+
+  // Records the pre-Call file state captured by write_file/edit_file so a future revert can
+  // restore it (terminal_command_run/git_run are not tracked). Not part of the Result: never
+  // visible to the model, not subject to a Capability's outputLimitBytes. Private and
+  // transaction-only on purpose: the only caller is completeCall, so the record cannot be
+  // committed separately from the terminal state it belongs to.
+  #insertFileSnapshots(callId: string, entries: readonly FileSnapshotEntry[], timestamp: string): void {
+    if (entries.length === 0) return
+    const insert = this.#database.prepare('INSERT INTO call_file_snapshots(id, call_id, relative_path, existed_before, artifact_id, ordinal, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    entries.forEach((entry, ordinal) => {
+      insert.run(id('snapshot'), callId, entry.relativePath, entry.existedBefore ? 1 : 0, entry.artifactId ?? null, ordinal, timestamp)
+    })
   }
 
   #purgeTaskRows(taskIds: readonly string[]): readonly string[] {
