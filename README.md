@@ -2,33 +2,21 @@
 
 # lens-core
 
-`lens-core` 是 Lens Harness 的后端仓库。它在单台设备上为一个用户管理 Task、Agent、Context、模型调用、Capability、Result、持久化和恢复。客户端通过 HTTP API 使用这些能力。
+`lens-core` 是 Lens Harness 的 Kernel/Server 后端仓库。它在单台设备上为一个用户管理 Task、Agent、Context、模型调用、Capability、Result、持久化和恢复。客户端通过 HTTP API 使用这些能力。
 
 > **状态：v1 核心实现基线。** 当前执行行为以项目源码、`core/src/store/schema.ts`、配置、脚本和可复核运行结果为准，以项目代码为根。当前早期开发版本直接创建新 Schema，不包含兼容或 migration 路径。`docs/architecture/` 记录设计意图和验收参考，不是执行基线。
 
-## 仓库结构
+## 仓库结构与 Executor 的关系
 
-仓库根目录下是两个完全独立的 Node.js 项目，`core/` 和 `executor/`。它们各自拥有自己的 `package.json`、`pnpm-lock.yaml`、`tsconfig.json` 和 `eslint.config.js`，没有共享的根级 workspace、没有相互的源码依赖，只通过 `core/` 作为 gRPC 客户端连接 `executor/` 监听的端口通信：
+本仓库只包含 Kernel/Server（`core/`）。Executor——文件、终端、Git 和搜索 Capability 的唯一校验边界——是完全独立的仓库 [`lens-remote-executor`](https://github.com/LensAgent/lens-remote-executor)：两个仓库没有共享代码、没有共享依赖、没有共享 workspace，只通过 `core/` 作为 gRPC 客户端连接 Executor 监听的端口通信。
 
-| 目录 | 角色 |
-|---|---|
-| `core/` | Kernel/Server（`lens-core`）：Task、Agent、Context、Store、HTTP、Model Gateway，通过 gRPC 客户端调用 Executor |
-| `executor/` | 独立 gRPC 进程（`lens-executor`）：文件、终端、Git 和搜索 Capability 的唯一校验边界 |
-
-两者各自内部组织：
-
-- `core/src/contracts/` — 只读、无 I/O 的类型合同（Adapter/Capability/Domain/Model/Port），仅 `core` 使用。
-- `core/src/execution/lsp-process.ts` — Core 自己的 LSP 子进程管理，不经过 Executor。
-- `executor/src/execution/process.ts` — Executor 自己的终端/Git 子进程运行器。这两份子进程管理代码彼此独立、各自维护，不共享文件。
-- `core/proto/executor.proto` 与 `executor/proto/executor.proto` — 同一份 gRPC 契约的两份独立副本（Executor 是权威来源）。CI 中的 `proto-drift` job 会在两者不一致时失败，防止协议悄悄漂移。
-
-因为 `executor/` 不依赖 `core/` 的任何源码或依赖，`executor/` 目录本身就是可以整体复制到另一台机器、单独 `pnpm install && pnpm run build && pnpm run start` 的完整交付物，不需要本仓库的其他部分。
+- `core/src/contracts/` — 只读、无 I/O 的类型合同（Adapter/Capability/Domain/Model/Port），仅本仓库使用。
+- `core/src/execution/lsp-process.ts` — 本仓库自己的 LSP 子进程管理，不经过 Executor；与 `lens-remote-executor` 的终端/Git 子进程运行器是两份独立维护、不共享文件的实现。
+- `core/proto/executor.proto` — 本仓库分发的 gRPC 契约副本；`lens-remote-executor` 侧维护另一份独立副本。**两份副本目前靠人工保持一致**——修改 RPC 契约时必须同步修改两侧。拆分前两者同处一个仓库时有 CI 的 `proto-drift` job 做字节级比对；拆分后暂时没有跨仓库的等价机制，这是已知的手工同步风险点。
 
 ## 开发与运行
 
 要求 Node.js 24 或更高版本。v1 声明支持 Windows、Linux 和 macOS；当前验收目标为 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
-
-`core/` 和 `executor/` 分别安装、验证和运行：
 
 ```bash
 node scripts/secret-scan.mjs   # 一次性扫描整仓，无需安装依赖
@@ -43,31 +31,19 @@ pnpm run dev
 
 默认配置模板位于 `core/config/lens.example.jsonc`。运行前复制为本地的 `core/config/lens.jsonc`；该本地配置可能包含 Provider API key、私有 `baseURL` 或 TLS 路径，已被 Git 忽略。首次启动会创建 `core/config/pair.json`；未知设备先以 `isVerified=false` 写入，用户确认并改为 `true` 后才允许访问。生产环境需要按配置提供 Provider API key，并根据监听网络决定是否启用 TLS。
 
-Executor 是独立的 gRPC 进程，`cd core && pnpm run dev` 不会自动启动它。本地开发需要单独在另一个终端启动，否则依赖 Executor 的 Route（例如 Project 文件夹浏览）会返回 `EXECUTOR_UNAVAILABLE`：
+Executor 是独立部署的 gRPC 进程，来自 [`lens-remote-executor`](https://github.com/LensAgent/lens-remote-executor) 仓库，`pnpm run dev` 不会自动启动它。本地开发需要单独 clone 该仓库并启动，否则依赖 Executor 的 Route（例如 Project 文件夹浏览）会返回 `EXECUTOR_UNAVAILABLE`：
 
 ```bash
-cd executor
+git clone https://github.com/LensAgent/lens-remote-executor.git
+cd lens-remote-executor
 pnpm install
-pnpm run typecheck
-pnpm run lint
 pnpm run build
 EXECUTOR_ALLOWED_PARENT_DIR="$HOME" EXECUTOR_AUTO_VERIFY=true pnpm run dev
 ```
 
-`EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为 Executor 进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯，并允许为任意目录创建 Project。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 Executor 自身 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。`core/config/lens.jsonc` 的 `executor.address` 必须与 Executor 实际监听地址一致（默认 `127.0.0.1:50051`，对应 `EXECUTOR_PORT`）。`EXECUTOR_PROTO_PATH` 可覆盖 `executor.proto` 的解析路径，未设置时默认使用 `executor/proto/executor.proto`（随 Executor 自身分发，不依赖仓库根目录）。
+`EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为 Executor 进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯，并允许为任意目录创建 Project。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 Executor 自身 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。`core/config/lens.jsonc` 的 `executor.address` 必须与 Executor 实际监听地址一致（默认 `127.0.0.1:50051`，对应 `EXECUTOR_PORT`）。
 
-### 独立部署 Executor 到另一台机器
-
-`executor/` 目录本身即是完整、自包含的交付物：把整个 `executor/` 目录（不含 `node_modules/`、`dist/`）复制到目标机器（Node.js 24+），然后：
-
-```bash
-cd executor
-pnpm install --prod
-pnpm run build
-EXECUTOR_ALLOWED_PARENT_DIR=/srv/workspaces node dist/main.js
-```
-
-目标机器不需要本仓库的 `core/` 或其他任何部分。`EXECUTOR_PROTO_PATH`、`EXECUTOR_PAIR_PATH`、`EXECUTOR_TLS_*` 等环境变量的语义不变；`core/config/lens.jsonc` 中的 `executor.address` 需要指向该 Executor 实际监听的地址。
+Executor 的部署、Capability 校验边界和 Access 细节记录在 [`lens-remote-executor` 的 README](https://github.com/LensAgent/lens-remote-executor#readme)，本仓库不重复维护。
 
 ## 设计要点
 

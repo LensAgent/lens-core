@@ -28,22 +28,11 @@ jobs:
       - name: Secret scan
         run: node scripts/secret-scan.mjs
 
-  proto-drift:
-    name: executor.proto drift check
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-      - name: core and executor must carry identical executor.proto copies
-        run: diff core/proto/executor.proto executor/proto/executor.proto
-
   build:
-    name: ${{ matrix.project }} / Node 24 / ${{ matrix.label }}
+    name: core / Node 24 / ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
-        project: [core, executor]
         include:
           - os: ubuntu-latest
             label: Linux x64
@@ -65,7 +54,7 @@ jobs:
     timeout-minutes: 15
     defaults:
       run:
-        working-directory: ${{ matrix.project }}
+        working-directory: core
 
     steps:
       - name: Check out repository
@@ -81,7 +70,7 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: ${{ matrix.project }}/pnpm-lock.yaml
+          cache-dependency-path: core/pnpm-lock.yaml
 
       - name: Verify runner target
         env:

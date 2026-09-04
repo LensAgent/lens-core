@@ -6,13 +6,13 @@
 
 ## 项目状态
 
-`lens-core` 是 Lens Harness 的后端仓库。仓库根目录下是两个完全独立、没有共享 workspace 或相互源码依赖的 Node.js 项目：`core/`（Kernel/Server，TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server 和 Node.js 入口）和 `executor/`（独立 gRPC 进程，文件/终端/Git/搜索 Capability 的唯一校验边界）。两者只通过 `core/` 作为 gRPC 客户端连接 `executor/` 监听的端口通信；`executor/` 目录本身可以整体复制到另一台机器独立安装、构建和运行。当前执行基线是项目代码及其配套的 migration、配置、脚本和可复核运行结果；以项目代码为根。`docs/architecture/` 只记录设计意图和验收参考，不是执行基线。历史测试文档保留用于追溯，不代表当前仓库必须保留测试套件。
+`lens-core` 是 Lens Harness 的 Kernel/Server 后端仓库（`core/`，TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server 和 Node.js 入口）。Executor——独立 gRPC 进程，文件/终端/Git/搜索 Capability 的唯一校验边界——是完全独立的仓库 [`lens-remote-executor`](https://github.com/LensAgent/lens-remote-executor)，与本仓库没有共享代码、没有共享 workspace、没有相互源码依赖，只通过 gRPC 端口通信。`core/proto/executor.proto` 是本仓库分发的 gRPC 契约副本，`lens-remote-executor` 侧维护另一份独立副本；修改 RPC 契约时必须同步修改两侧，两个仓库分开后没有自动检测这种漂移的 CI 机制。当前执行基线是项目代码及其配套的 migration、配置、脚本和可复核运行结果；以项目代码为根。`docs/architecture/` 只记录设计意图和验收参考，不是执行基线。历史测试文档保留用于追溯，不代表当前仓库必须保留测试套件。
 
 v1 声明支持 Windows、Linux 和 macOS。Windows 11 x64 与 Linux x64 是当前验收架构；macOS 按现有 `darwin-x64` 和 `darwin-arm64` Adapter Manifest 分别验收。不得把未验收的其他 CPU 架构写成已支持。
 
 ## 执行基线与文档角色
 
-- 以项目源码、`core/src/contracts/` 合同、SQLite migration、配置 Schema、`core/package.json`/`executor/package.json` 脚本和可复核运行结果判断当前实际行为。
+- 以项目源码、`core/src/contracts/` 合同、SQLite migration、配置 Schema、`core/package.json` 脚本和可复核运行结果判断当前实际行为。
 - 使用 [Level 1 架构](./docs/architecture/harness-level1-architecture.md)、[Level 2 架构](./docs/architecture/harness-level2-architecture.md) 和 [Level 3 架构](./docs/architecture/harness-level3-architecture.md) 了解设计意图、术语和验收问题。它们不是执行基线，也不能证明代码已经实现其中的行为。
 - 使用 [CONTEXT.md](./CONTEXT.md) 统一术语，不把它当作实现合同。
 - 把 `waste/` 视为历史资料。不得把其中内容当作当前规范。
@@ -75,7 +75,7 @@ Architecture 与代码冲突时，以代码确认当前实际行为，并把差�
 6. 使用仓库实际存在的脚本验证。
 7. 检查最终差异、链接、术语和未提交文件。
 
-必须从 `core/package.json`、`executor/package.json` 和各自的 `pnpm-lock.yaml` 读取实际命令及版本；两个项目没有共享的根级 `package.json`。当前脚本在 `core/` 和 `executor/` 目录下分别执行，均包括 `pnpm run typecheck`、`pnpm run lint`、`pnpm run build` 和 `pnpm run dev`；`core/` 额外有 `pnpm run start` 和 `pnpm run storage:rebuild`。仓库根目录只有 `scripts/secret-scan.mjs`（零依赖，用 `node scripts/secret-scan.mjs` 直接运行，扫描整个仓库）。不得编造其他命令。
+必须从 `core/package.json` 和 `core/pnpm-lock.yaml` 读取实际命令及版本；仓库没有共享的根级 `package.json`。当前脚本在 `core/` 目录下执行，包括 `pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run dev`、`pnpm run start` 和 `pnpm run storage:rebuild`。仓库根目录只有 `scripts/secret-scan.mjs`（零依赖，用 `node scripts/secret-scan.mjs` 直接运行，扫描整个仓库）。不得编造其他命令。Executor（`lens-remote-executor` 仓库）的脚本和命令不在本仓库范围内。
 
 ## 测试与交付
 
