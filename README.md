@@ -4,32 +4,30 @@
 
 `lens-core` 是 Lens Harness 的 Kernel/Server 后端仓库。它在单台设备上为一个用户管理 Task、Agent、Context、模型调用、Capability、Result、持久化和恢复。客户端通过 HTTP API 使用这些能力。
 
-> **状态：v1 核心实现基线。** 当前执行行为以项目源码、`core/src/store/schema.ts`、配置、脚本和可复核运行结果为准，以项目代码为根。当前早期开发版本直接创建新 Schema，不包含兼容或 migration 路径。`docs/architecture/` 记录设计意图和验收参考，不是执行基线。
+> **状态：v1 核心实现基线。** 当前执行行为以项目源码、`src/store/schema.ts`、配置、脚本和可复核运行结果为准，以项目代码为根。当前早期开发版本直接创建新 Schema，不包含兼容或 migration 路径。`docs/architecture/` 记录设计意图和验收参考，不是执行基线。
 
 ## 仓库结构与 Executor 的关系
 
-本仓库只包含 Kernel/Server（`core/`）。Executor——文件、终端、Git 和搜索 Capability 的唯一校验边界——是完全独立的仓库 [`lens-remote-executor`](https://github.com/LensAgent/lens-remote-executor)：两个仓库没有共享代码、没有共享依赖、没有共享 workspace，只通过 `core/` 作为 gRPC 客户端连接 Executor 监听的端口通信。
+本仓库就是 Kernel/Server 本身，仓库根目录直接是一个可安装、构建、运行的 Node.js 项目。Executor——文件、终端、Git 和搜索 Capability 的唯一校验边界——是完全独立的仓库 [`lens-remote-executor`](https://github.com/LensAgent/lens-remote-executor)：两个仓库没有共享代码、没有共享依赖、没有共享 workspace，只通过 gRPC 端口通信。
 
-- `core/src/contracts/` — 只读、无 I/O 的类型合同（Adapter/Capability/Domain/Model/Port），仅本仓库使用。
-- `core/src/execution/lsp-process.ts` — 本仓库自己的 LSP 子进程管理，不经过 Executor；与 `lens-remote-executor` 的终端/Git 子进程运行器是两份独立维护、不共享文件的实现。
-- `core/proto/executor.proto` — 本仓库分发的 gRPC 契约副本；`lens-remote-executor` 侧维护另一份独立副本。**两份副本目前靠人工保持一致**——修改 RPC 契约时必须同步修改两侧。拆分前两者同处一个仓库时有 CI 的 `proto-drift` job 做字节级比对；拆分后暂时没有跨仓库的等价机制，这是已知的手工同步风险点。
+- `src/contracts/` — 只读、无 I/O 的类型合同（Adapter/Capability/Domain/Model/Port），仅本仓库使用。
+- `src/execution/lsp-process.ts` — 本仓库自己的 LSP 子进程管理，不经过 Executor；与 `lens-remote-executor` 的终端/Git 子进程运行器是两份独立维护、不共享文件的实现。
+- `proto/executor.proto` — 本仓库分发的 gRPC 契约副本；`lens-remote-executor` 侧维护另一份独立副本。**两份副本目前靠人工保持一致**——修改 RPC 契约时必须同步修改两侧。拆分前两者同处一个仓库时有 CI 的 `proto-drift` job 做字节级比对；拆分后暂时没有跨仓库的等价机制，这是已知的手工同步风险点。
 
 ## 开发与运行
 
 要求 Node.js 24 或更高版本。v1 声明支持 Windows、Linux 和 macOS；当前验收目标为 Windows 11 x64、Linux x64、macOS `darwin-x64` 和 `darwin-arm64`。
 
 ```bash
-node scripts/secret-scan.mjs   # 一次性扫描整仓，无需安装依赖
-
-cd core
 pnpm install
 pnpm run typecheck
 pnpm run lint
 pnpm run build
+pnpm run secret-scan
 pnpm run dev
 ```
 
-默认配置模板位于 `core/config/lens.example.jsonc`。运行前复制为本地的 `core/config/lens.jsonc`；该本地配置可能包含 Provider API key、私有 `baseURL` 或 TLS 路径，已被 Git 忽略。首次启动会创建 `core/config/pair.json`；未知设备先以 `isVerified=false` 写入，用户确认并改为 `true` 后才允许访问。生产环境需要按配置提供 Provider API key，并根据监听网络决定是否启用 TLS。
+默认配置模板位于 `config/lens.example.jsonc`。运行前复制为本地的 `config/lens.jsonc`；该本地配置可能包含 Provider API key、私有 `baseURL` 或 TLS 路径，已被 Git 忽略。首次启动会创建 `config/pair.json`；未知设备先以 `isVerified=false` 写入，用户确认并改为 `true` 后才允许访问。生产环境需要按配置提供 Provider API key，并根据监听网络决定是否启用 TLS。
 
 Executor 是独立部署的 gRPC 进程，来自 [`lens-remote-executor`](https://github.com/LensAgent/lens-remote-executor) 仓库，`pnpm run dev` 不会自动启动它。本地开发需要单独 clone 该仓库并启动，否则依赖 Executor 的 Route（例如 Project 文件夹浏览）会返回 `EXECUTOR_UNAVAILABLE`：
 
@@ -41,7 +39,7 @@ pnpm run build
 EXECUTOR_ALLOWED_PARENT_DIR="$HOME" EXECUTOR_AUTO_VERIFY=true pnpm run dev
 ```
 
-`EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为 Executor 进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯，并允许为任意目录创建 Project。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 Executor 自身 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。`core/config/lens.jsonc` 的 `executor.address` 必须与 Executor 实际监听地址一致（默认 `127.0.0.1:50051`，对应 `EXECUTOR_PORT`）。
+`EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为 Executor 进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯，并允许为任意目录创建 Project。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 Executor 自身 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。`config/lens.jsonc` 的 `executor.address` 必须与 Executor 实际监听地址一致（默认 `127.0.0.1:50051`，对应 `EXECUTOR_PORT`）。
 
 Executor 的部署、Capability 校验边界和 Access 细节记录在 [`lens-remote-executor` 的 README](https://github.com/LensAgent/lens-remote-executor#readme)，本仓库不重复维护。
 
@@ -127,13 +125,13 @@ Server 可以监听 loopback 或 LAN。两种网络都可以使用 HTTP 或 HTTP
 
 具体库是当前代码使用的实现。替代实现是否可用，以公开 Port、代码行为和运行验证为准；Architecture 只提供设计参考。
 
-启用完整 Event Log 后，可以在 `core/` 目录下用 `pnpm run storage:rebuild -- --event-log data/lens.events.jsonl --output data/rebuilt.db` 生成独立 SQLite projection。该日志不是运行时事实源；本地默认不引入 PostgreSQL 或 MySQL Server。
+启用完整 Event Log 后，可以用 `pnpm run storage:rebuild -- --event-log data/lens.events.jsonl --output data/rebuilt.db` 生成独立 SQLite projection。该日志不是运行时事实源；本地默认不引入 PostgreSQL 或 MySQL Server。
 
 ## 文档入口
 
 | 目的 | 文档 |
 |---|---|
-| 确认当前执行行为 | 项目源码、`core/src/contracts/` 合同、`core/src/store/schema.ts`、配置、脚本和运行结果 |
+| 确认当前执行行为 | 项目源码、`src/contracts/` 合同、`src/store/schema.ts`、配置、脚本和运行结果 |
 | 查看本次完整重写的实现地图与运行证据 | [2026-09-01 当前重写实现](./docs/2026-09-01-01/current-rewrite-implementation.md) |
 | 理解端到端设计意图 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md) |
 | 对照行为、不变量和验收意图 | [Level 2 架构](./docs/architecture/harness-level2-architecture.md) |
