@@ -32,7 +32,8 @@ export interface CapabilityOutput {
   readonly outcome?: 'success' | 'failed'
   readonly errorCode?: string
   // Pre-Call file state for revert. Not Result content: never visible to the model and not
-  // subject to outputLimitBytes. Populated by write_file, edit_file, terminal_command_run, git_run.
+  // subject to outputLimitBytes. Populated by write_file and edit_file only -- see
+  // docs/architecture/harness-level3/09-file-snapshot-storage-decision.md section 1.
   readonly fileSnapshots?: readonly FileSnapshotOutput[]
 }
 
