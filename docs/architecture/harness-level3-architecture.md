@@ -19,7 +19,7 @@
 | Store Command、事务、Cancel、shutdown、Recovery | [06 事务与恢复](harness-level3/06-transactions-and-recovery.md) |
 | 错误、Snapshot、事件、日志 | [07 错误与监控](harness-level3/07-errors-events-observability.md) |
 | 测试、兼容、性能和发布 | [08 测试与交付](harness-level3/08-testing-and-delivery.md) |
-| 文件变更记录、Revert、Artifact diff/压缩存储决策 | [09 文件变更记录与 Revert 的存储决策](harness-level3/09-file-snapshot-storage-decision.md) |
+| 文件变更记录、Revert、文件历史存储归属决策 | [09 文件变更记录与 Revert 的存储决策](harness-level3/09-file-snapshot-storage-decision.md) |
 
 ## 1. 实现目标
 
