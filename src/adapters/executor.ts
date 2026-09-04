@@ -196,10 +196,11 @@ function result(content: Json): CapabilityOutput {
   return { content }
 }
 
-// write_file/edit_file/terminal_command_run/git_run carry pre-Call file state (for a future
-// revert) on the gRPC response, alongside the normal model-visible fields. That file state is
-// stripped out of `content` here and returned as `fileSnapshots` instead: it must never reach the
-// model transcript and must never be subject to the Capability's outputLimitBytes.
+// write_file/edit_file carry pre-Call file state (for a future revert) on the gRPC response,
+// alongside the normal model-visible fields. That file state is stripped out of `content` here
+// and returned as `fileSnapshots` instead: it must never reach the model transcript and must
+// never be subject to the Capability's outputLimitBytes. terminal_command_run/git_run are not
+// tracked for revert -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
 
 function writeResult(content: Json, newContent: string): CapabilityOutput {
   const value = object(content)
@@ -226,30 +227,14 @@ function processResult(content: Json): CapabilityOutput {
   const signal = optionalString(value.signal)
   const exitCode = typeof value.exit_code === 'number' ? value.exit_code : -1
   const failed = exitCode !== 0 || signal !== undefined
-  // changed_files_truncated (the Workspace tree snapshot hit EXECUTOR_SNAPSHOT_MAX_FILES/
-  // EXECUTOR_SNAPSHOT_MAX_FILE_BYTES) is intentionally dropped here: revert_call has no way to
-  // report incompleteness to its caller yet. Wire it through if that becomes necessary.
-  const snapshots = fileChanges(value.changed_files)
   return {
-    content: omit(value, 'changed_files', 'changed_files_truncated') as Json,
-    ...(failed ? { outcome: 'failed', errorCode: signal === 'TIMEOUT' ? 'WORKER_TIMEOUT' : signal === 'CANCELLED' ? 'WORKER_CANCELLED' : 'WORKER_EXIT_NONZERO' } : {}),
-    ...(snapshots.length > 0 ? { fileSnapshots: snapshots } : {})
+    content,
+    ...(failed ? { outcome: 'failed', errorCode: signal === 'TIMEOUT' ? 'WORKER_TIMEOUT' : signal === 'CANCELLED' ? 'WORKER_CANCELLED' : 'WORKER_EXIT_NONZERO' } : {})
   }
 }
 
 function omit(value: Readonly<Record<string, unknown>>, ...keys: readonly string[]): Readonly<Record<string, unknown>> {
   return Object.fromEntries(Object.entries(value).filter(([key]) => !keys.includes(key)))
-}
-
-function fileChanges(value: unknown): readonly FileSnapshotOutput[] {
-  if (!Array.isArray(value)) return []
-  return value.map((entry) => {
-    const record = object(entry as Json)
-    const relativePath = string(record.relative_path)
-    return record.existed_before === true
-      ? { relativePath, existedBefore: true, patch: createReversePatch(text(record.content_after), text(record.content_before)) }
-      : { relativePath, existedBefore: false }
-  })
 }
 
 function object(value: Json): Readonly<Record<string, unknown>> {

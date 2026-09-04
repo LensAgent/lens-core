@@ -6,10 +6,11 @@ import { applyReversePatch } from '../runtime/textdiff.js'
 import type { Document, Store } from '../store/store.js'
 import type { ExecutorClient } from './executor.js'
 
-// Reverts file changes recorded by write_file/edit_file/terminal_command_run/git_run (see
-// ExecutorClient.writeResult/editResult/processResult and CallRuntime#recordFileSnapshots).
-// Registered as a model-visible Capability rather than a maintenance-only Route: an Agent decides
-// when undoing its own previous edits is the right move, the same way it decides to make them.
+// Reverts file changes recorded by write_file/edit_file (see ExecutorClient.writeResult/
+// editResult and CallRuntime#recordFileSnapshots). terminal_command_run/git_run are not tracked
+// -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md. Registered as a
+// model-visible Capability rather than a maintenance-only Route: an Agent decides when undoing
+// its own previous edits is the right move, the same way it decides to make them.
 export class RevertAdapter implements CapabilityAdapter {
   readonly id = 'revert'
 
@@ -70,7 +71,7 @@ export function revertCapabilities(store: Store, artifacts: ArtifactStore, execu
   const definition: CapabilityDefinition = {
     id: 'revert_call',
     title: 'Revert Call',
-    description: 'Restore files to their state before one or more previous write_file, edit_file, terminal_command_run, or git_run Calls. Applied newest-to-oldest.',
+    description: 'Restore files to their state before one or more previous write_file or edit_file Calls. Applied newest-to-oldest. terminal_command_run and git_run changes cannot be reverted.',
     adapterId: adapter.id,
     effect: 'workspace_write',
     loadMode: 'deferred',

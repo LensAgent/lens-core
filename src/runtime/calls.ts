@@ -114,11 +114,13 @@ export class CallRuntime {
     }
   }
 
-  // Persists the pre-Call file state captured by write_file/edit_file/terminal_command_run/
-  // git_run for a future revert. Snapshot bytes (a runtime/textdiff.ts patch, not the raw file
-  // content -- see FileSnapshotOutput) go through the same content-addressed, gzip-on-disk
-  // Artifact store as oversized Result content, but are linked from call_file_snapshots, not
-  // result_artifacts: they must stay out of the model-visible Result and its Artifact list.
+  // Persists the pre-Call file state captured by write_file/edit_file for a future revert
+  // (terminal_command_run/git_run are not tracked -- see
+  // docs/architecture/harness-level3/09-file-snapshot-storage-decision.md). Snapshot bytes (a
+  // runtime/textdiff.ts patch, not the raw file content -- see FileSnapshotOutput) go through the
+  // same content-addressed, gzip-on-disk Artifact store as oversized Result content, but are
+  // linked from call_file_snapshots, not result_artifacts: they must stay out of the model-visible
+  // Result and its Artifact list.
   async #recordFileSnapshots(projectId: string, callId: string, snapshots: readonly FileSnapshotOutput[]): Promise<void> {
     if (snapshots.length === 0) return
     const withContent = snapshots.filter((snapshot) => snapshot.existedBefore)

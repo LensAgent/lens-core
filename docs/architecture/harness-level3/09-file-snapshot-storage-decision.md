@@ -4,16 +4,16 @@
 
 状态：设计参考和决策记录，不是当前执行基线。实际执行行为以项目源码（`src/runtime/textdiff.ts`、`src/runtime/artifacts.ts`、`src/runtime/calls.ts`、`src/adapters/revert.ts`、`src/store/schema.ts` 的 `call_file_snapshots` 表）为准。
 
-本册记录 `write_file`/`edit_file`/`terminal_command_run`/`git_run` 的文件变更记录（用于 `revert_call` Capability）为什么采用"应用层 Artifact + diff + gzip"，而不是常见的"影子 git 仓库"或"提交到用户真实仓库"。这是一次方案比较和取舍记录，不是通用最佳实践声明——结论强绑定 lens-core/lens-remote-executor 当前的进程拓扑。与代码冲突时以代码为根。
+本册记录两个决策：(1) `write_file`/`edit_file` 的文件变更记录（用于 `revert_call` Capability）为什么采用"应用层 Artifact + diff + gzip"，而不是常见的"影子 git 仓库"或"提交到用户真实仓库"；(2) 为什么 `terminal_command_run`/`git_run` 不记录、不可 revert。这是一次方案比较和取舍记录，不是通用最佳实践声明——结论强绑定 lens-core/lens-remote-executor 当前的进程拓扑。与代码冲突时以代码为根。
 
-## 1. 要解决的问题
+## 1. 范围：只记录 write_file/edit_file
 
-Capability 执行会修改 Workspace 中的文件。`revert_call` 需要在事后把一个或多个 Call 造成的文件变更还原，而不依赖调用方记住"之前是什么样"。这要求系统在 Call 执行时就捕获足够信息以便日后还原，覆盖两类情况：
+`revert_call` 只能还原 `write_file`/`edit_file` 造成的变更。`terminal_command_run`/`git_run` **不记录、不可 revert**，这是明确的产品范围决策，不是技术上做不到：
 
-- 确定性的单文件操作（`write_file`/`edit_file`）——可以在 Executor 内直接读到旧内容。
-- 不确定的多文件操作（`terminal_command_run`/`git_run`）——命令可以触达任意路径，只能靠执行前后的 Workspace 树快照比对来发现变更（见 [05 调用、执行和 Result](./05-invocation-execution-result.md)）。
+- `write_file`/`edit_file` 的目标路径是请求参数的一部分，Executor 可以精确读到修改前的内容（`src/filesystem.ts` 的 `write`/`edit`），记录成本是固定的、可预测的。
+- `terminal_command_run`/`git_run` 执行的是任意命令，可以触达调用方从未声明过的任意路径（见根 `README.md`/`AGENTS.md` 关于 Executor 不提供 OS 级沙箱的说明）。要发现"这次命令改了什么"，唯一可靠的办法是在命令执行前后对整个 Workspace 根目录做一次文件树快照并比较差异——这个方案曾经实现过（Executor 侧 `snapshotTree`/`diffSnapshots`，Core 侧把 `changed_files` 转成 patch），但每次终端/Git 调用都要多付出两次全树扫描的时间和内存成本，且成本随 Workspace 大小增长、与"这次命令到底改了几个文件"无关。在明确只需要覆盖 `write_file`/`edit_file` 之后，这部分实现已被移除。
 
-## 2. 考虑过的方案
+## 2. write_file/edit_file 记录方式：考虑过的方案
 
 | 方案 | 例子 | 优点 | 缺点 |
 |---|---|---|---|
@@ -32,7 +32,7 @@ Core 和 Executor 是完全独立的两个仓库/进程，可能运行在不同�
 
 ## 4. 决策
 
-保留当前实现：`lens-remote-executor` 侧在 `write_file`/`edit_file` 时读取旧内容（`src/filesystem.ts` 的 `write`/`edit`），在 `terminal_command_run`/`git_run` 时做执行前后的 Workspace 树快照 diff（`src/filesystem.ts` 的 `snapshotTree`、`src/main.ts` 的 `diffSnapshots`），把 before/after 全量内容通过 gRPC 响应交给 Core；本仓库（Core）侧把 before/after 内容转成 patch（`src/runtime/textdiff.ts`，纯 LCS 行级 diff，无外部依赖），经 gzip 后存进已有的 Artifact 内容寻址存储（`src/runtime/artifacts.ts`），并通过独立的 `call_file_snapshots` 表（`src/store/schema.ts`）——而不是 `result_artifacts`——把它们和产生变更的 Call 关联起来，确保这些数据永远不进入模型可见的 Result 或计入 Capability 的 `outputLimitBytes`。
+保留当前实现：`lens-remote-executor` 侧在 `write_file`/`edit_file` 时读取旧内容（`src/filesystem.ts` 的 `write`/`edit`），把 before/after 全量内容通过 gRPC 响应交给 Core；本仓库（Core）侧把 before/after 内容转成 patch（`src/runtime/textdiff.ts`，纯 LCS 行级 diff，无外部依赖），经 gzip 后存进已有的 Artifact 内容寻址存储（`src/runtime/artifacts.ts`），并通过独立的 `call_file_snapshots` 表（`src/store/schema.ts`）——而不是 `result_artifacts`——把它们和产生变更的 Call 关联起来，确保这些数据永远不进入模型可见的 Result 或计入 Capability 的 `outputLimitBytes`。`terminal_command_run`/`git_run` 完全不参与这套机制（见第 1 节）。
 
 这个方案的核心优势是"零新增运行时依赖"：不需要 `git` 二进制、不需要 Executor 持有状态、不需要 Workspace 是一个仓库，且和现有的 Call/Result/Artifact 数据模型（见 [05 调用、执行和 Result](./05-invocation-execution-result.md)）自然契合，Revert 粒度精确到 Call。`revert_call` 本身是 `src/adapters/revert.ts` 注册的 Capability，目前未在 05 分册中单独说明，属于已知的文档差距。
 
