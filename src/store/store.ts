@@ -1136,9 +1136,10 @@ export class Store {
     return { ...doc(row), artifacts }
   }
 
-  // Records the pre-Call file state captured by write_file/edit_file/terminal_command_run/git_run
-  // so a future revert can restore it. Not part of the Result: never visible to the model, not
-  // subject to a Capability's outputLimitBytes. No-op when entries is empty.
+  // Records the pre-Call file state captured by write_file/edit_file so a future revert can
+  // restore it (terminal_command_run/git_run are not tracked). Not part of the Result: never
+  // visible to the model, not subject to a Capability's outputLimitBytes. No-op when entries is
+  // empty.
   recordFileSnapshots(projectId: string, callId: string, entries: readonly FileSnapshotEntry[]): readonly Document[] {
     if (entries.length === 0) return []
     const call = this.#require('calls', callId)

@@ -233,11 +233,13 @@ CREATE TABLE IF NOT EXISTS result_artifacts (
   PRIMARY KEY(result_id, artifact_id)
 ) STRICT;
 
--- Per-Call "before" file state for write_file/edit_file/terminal_command_run/git_run, captured so
--- a future revert can restore what a Call changed. Not part of Result content: it is never
--- visible to the model and is not subject to a Capability's outputLimitBytes. existed_before = 0
--- means the file did not exist before the Call (revert deletes it); existed_before = 1 means
--- artifact_id holds the pre-Call file bytes (revert restores them).
+-- Per-Call "before" file state for write_file/edit_file, captured so a future revert can restore
+-- what a Call changed (terminal_command_run/git_run are not tracked -- see
+-- docs/architecture/harness-level3/09-file-snapshot-storage-decision.md). Not part of Result
+-- content: it is never visible to the model and is not subject to a Capability's
+-- outputLimitBytes. existed_before = 0 means the file did not exist before the Call (revert
+-- deletes it); existed_before = 1 means artifact_id holds the pre-Call file bytes (revert
+-- restores them).
 CREATE TABLE IF NOT EXISTS call_file_snapshots (
   id TEXT PRIMARY KEY,
   call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
