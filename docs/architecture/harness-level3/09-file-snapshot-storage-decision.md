@@ -132,3 +132,220 @@ message EditFileResponse {
 ### 6.6 一个更大的备选：把增量计算移到 Executor 侧
 
 如果要同时解决 5.3 的带宽和 4 MiB 问题，可以让 Executor 直接返回增量而不是 `previous_content` 全量。此时**不要**把 `textdiff.ts` 的 LCS opcode 流搬过去——两个仓库各维护一份 LCS 实现，正是 `AGENTS.md` 警告的那类漂移源。应该在 proto 里定义一个简单到不可能实现出分歧的形态，例如 `prefix_len`/`suffix_len`/`before_middle` 三个字段，按字节而不是按行：共同前后缀的长度定义是唯一的，中间段原样传，还原就是 `after[:prefix_len] + before_middle + after[len-suffix_len:]`。这样 after 变成观测值而不是推算值，wire 成本正比于改动大小，按字节还能顺带绕开 5.4 里 diff 环节的 UTF-8 假设（`read_file`/`write_file` 自身的 UTF-8 限制仍然存在）。代价是一次需要协调两侧的契约改动，且 Core 必须保留现有 patch 的读取路径来还原旧快照。
+
+
+
+7 修改意见：
+
+按你这两条意见，这份文档不适合“局部修补”，而应该把核心决策直接翻转。
+
+当前文档选择的是 Core 持有 Artifact/patch/snapshot，Executor 尽量无状态，并且把“Git 会成为 Executor 硬依赖”“Executor 需要持久状态”列为反对影子 Git 的关键理由。 现在你明确接受：
+
+文件修改相关的 artifact / snapshot / history 全部归 Executor 持有；Executor 可以依赖 Git。
+
+那么原第 3、4、6 节的主要前提都已经失效。尤其没必要继续做当前第 6 节那种“Executor 算 SHA256 → Core 继续自己推算 after → Core 存 patch”的折中方案。当前文档自己已经指出这个架构存在 after 推算、4 MiB wire、UTF-8 patch、revert 顺序等问题。
+
+我建议的新架构
+
+最合理的边界变成：
+
+Core 管 Call 语义；Executor 管文件事实。
+
+也就是说，Core 仍然负责 call_id、Agent/Task、权限、选择“要 revert 哪个 Call”等业务语义；但是：
+
+Core
+  │
+  │ write_file(call_id, workspace_id, ...)
+  ▼
+Executor
+  ├─ Workspace
+  │    └─ 实际文件
+  │
+  └─ Executor State
+       ├─ file-history metadata
+       └─ Git object/history store
+
+文件修改前后的内容、hash、存在性、修改顺序、snapshot、revert 数据都不再回传给 Core 保存。
+
+这里我反而不建议简单做一个隐藏 .git 放进 Workspace。更好的实现是 Executor 自己管理一个位于 Workspace 外部的 bare/history Git repo，例如：
+
+executor-state/
+└─ workspaces/
+   └─ <workspace-id>/
+      ├─ history.git/
+      └─ history.sqlite
+
+这样既利用 Git 的内容寻址、压缩、对象校验和 GC，又完全不碰用户自己的 .git、branch、index、.gitignore、rebase、submodule。
+
+而且对于目前只支持 write_file/edit_file revert 的范围，没必要对整个 Workspace 做 Git snapshot。Executor 已经确切知道哪个路径被修改，只存被修改文件的 before/after blob 即可。
+
+一次 write/edit 的推荐流程
+
+Executor 收到 call_id 后：
+
+read exact before bytes
+        │
+        ├── before object
+        │
+compute exact after bytes
+        │
+        ├── after object
+        ▼
+persist PREPARED history record
+        │
+        ▼
+atomic filesystem write
+        │
+        ▼
+mark history record COMMITTED
+
+记录大概只需要：
+
+call_id
+workspace_id
+sequence
+path
+existed_before
+before_oid
+after_oid
+status
+created_at
+
+如果一个 Call 将来能修改多个文件，则一个 call_id 对应一个 change group。
+
+这里的关键变化是：after 不再由 Core 推算，而是 Executor 自己产生并实际写盘的那份 bytes。
+
+因此当前 5.2 的根本问题直接消失，而不是再靠 SHA256 检查 Core 是否猜对。当前第 4 节明确说明 Core 现在需要重放 edit_file 来推算 after，这正是文档自己认为最脆弱的一环。
+
+Git 建议怎么用
+
+我倾向于把方案称作：
+
+Executor-local Git-backed File History
+
+而不是“shadow git workspace”。
+
+Git 在这里首先承担 CAS / snapshot storage，不是承担用户源码版本管理。
+
+如果只是：
+
+git hash-object -w
+
+然后把 OID 放 SQLite，之后直接跑 git gc 是有坑的——因为没有 Git ref 可达的对象可能被 prune。
+
+所以建议每个有效 change record 最终对应一个 Git commit/ref，或者构造一个 synthetic tree，把 before/after blobs 变成 reachable objects。例如概念上：
+
+refs/lens/calls/<call-id>
+          │
+        commit
+          │
+         tree
+       /      \
+   before     after
+
+真实实现可以再优化为一个 manifest + 多文件 blobs。
+
+这样 Git 自己就能安全 pack、delta、gc，同时完全不需要把 Workspace 变成 Git repo。
+
+这篇文档具体怎么改
+当前章节	建议
+开头决策摘要	从“为什么采用 Core Artifact + diff + gzip”改成“为什么文件历史由 Executor 独占，并采用 Git-backed storage”
+§1 Scope	保留 write_file/edit_file 可 revert、terminal/git 不 revert；增加“所有 file-history state 均归 Executor”
+§2 方案比较	新增并选中 Executor-local Git history store；Core Artifact+diff 改为旧方案
+§3	基本重写。当前 3.2“不能接受 Git 硬依赖”和 3.3“Executor 必须无状态”应删除
+§3.1	不再说 revert 天然属于 Core；改成 Core 负责选择 Call，Executor 负责存储和执行文件级 revert
+§3.4	“不能污染用户真实仓库”继续保留，而且成为采用独立 bare repo 的理由
+§4 Decision	完全重写为 Executor-local history 数据流
+§5.1	“patch 没内容校验”变成旧架构被淘汰的理由；新设计按 after OID 强校验
+§5.2	删除作为现存问题；Executor 不再让 Core 推算 after
+§5.3	基本解决：previous_content 不再过 gRPC
+§5.4	Git blob 按 bytes 存储后，snapshot 层不再受 UTF-8 diff 限制
+§5.5	建议顺手解决：revert 本身也作为一次 Executor mutation 记录，因此可以 undo revert
+§5.6	不再依赖 created_at + call_ordinal；Executor 为 Workspace 分配持久化单调 sequence
+§6 SHA256 proposal	整节删除/降级为旧方案；换成 Executor History Store 的契约设计
+新增章节	crash consistency、RPC retry/idempotency、GC/retention、workspace identity、Executor migration
+
+当前 §6 的 SHA256 方案实际上是在尽量修补 Core-side patch 架构，并且仍需要两仓库协议同步。 如果已经决定把历史真正下沉 Executor，就没有必要再背这个复杂度。
+
+gRPC 我也建议顺带调整
+
+不要再返回：
+
+previous_content
+
+甚至 Core 都不一定需要知道 snapshot_id。
+
+直接让所有 mutating RPC 带一个稳定的：
+
+string call_id;
+string workspace_id;
+
+Executor 自己用：
+
+(workspace_id, call_id)
+
+作为历史主键即可。
+
+于是：
+
+Core:
+revert_call(call_id)
+
+↓
+
+Executor RPC:
+RevertCall(workspace_id, call_id)
+
+Executor 查自己的 history，先做完整 preflight：
+
+current OID == recorded after OID ?
+
+全部通过才开始恢复。
+
+不相等：
+
+REVERT_CONFLICT
+
+默认拒绝，不做盲 patch。
+
+只有明确的 force=true 才允许覆盖。
+
+这比当前 applyReversePatch 的“行数碰巧一致就可能静默写错”安全得多。该风险正是当前文档 5.1 指出的核心问题。
+
+还有一个我认为很值得同时纳入的变化：幂等
+
+既然 Executor 已经有持久状态，就可以解决远程 RPC 最讨厌的一类问题：
+
+Executor 已经写成功
+        ↓
+网络断开
+        ↓
+Core 没收到 response
+        ↓
+Core retry
+
+现在可以按 call_id 做真正的 executor-side idempotency。
+
+同一个：
+
+workspace_id + call_id + request digest
+
+再次到来时，直接返回已经完成的结果，而不是再次 edit/write。
+
+这实际上是把“Executor 有状态”从原文所谓的缺点，变成 standalone remote executor 的一个重要可靠性能力。
+
+有一点我建议不要随这次一起扩大：terminal_command_run/git_run 的任意文件修改追踪。
+
+“允许 Git 作为依赖”并不意味着 arbitrary shell command suddenly 能低成本可靠 revert。要发现任意命令碰过哪些文件，仍然基本需要工作树扫描或更强的 OS sandbox/file tracing；当前文档对此的分析仍然成立。
+
+所以第一阶段最好仍然是：
+
+write_file/edit_file
+    → 强保证、Executor 持久化、可 revert
+
+terminal_command_run/git_run
+    → 不承诺 snapshot/revert
+
+这样改完以后，这篇 ADR 的整体逻辑会清楚很多：不是“Core 如何保存远端文件的 patch”，而是“文件历史天然跟随持有文件系统的 Executor；Core 只持有调用语义”。
+
+我会优先采用这个边界。
