@@ -7,7 +7,7 @@ import type { Document, Store } from '../store/store.js'
 import type { ExecutorClient } from './executor.js'
 
 // Reverts file changes recorded by write_file/edit_file (see ExecutorClient.writeResult/
-// editResult and CallRuntime#recordFileSnapshots). terminal_command_run/git_run are not tracked
+// editResult and CallRuntime#fileSnapshotEntries). terminal_command_run/git_run are not tracked
 // -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md. Registered as a
 // model-visible Capability rather than a maintenance-only Route: an Agent decides when undoing
 // its own previous edits is the right move, the same way it decides to make them.
@@ -24,7 +24,18 @@ export class RevertAdapter implements CapabilityAdapter {
     const calls = callIds.map((callId) => this.store.getCall(invocation.projectId, callId))
     // Reverted newest-to-oldest: if several Calls touched the same path, the oldest Call's
     // "before" state naturally ends up as the final write, which is the correct undo order.
-    const ordered = [...calls].sort((left, right) => string(right.created_at).localeCompare(string(left.created_at)))
+    // created_at alone cannot establish that order -- it has millisecond resolution and every Call
+    // parsed out of one ModelAttempt is created in a tight loop, so ties are normal, and a tie
+    // silently falls back to the order the model happened to list call_ids in. call_ordinal breaks
+    // ties in LLM Tool choice order, which for Calls contending over one path is also their
+    // dispatch order (same-resource write claims serialize, and partitions run in generation
+    // order). Direct Calls have no call_ordinal and sort last within a millisecond: deterministic,
+    // but still a guess -- see section 6 of the storage decision doc for the content hash that
+    // turns a wrong guess into a refusal instead of a corrupt file.
+    const ordered = [...calls].sort((left, right) => {
+      const byTime = string(right.created_at).localeCompare(string(left.created_at))
+      return byTime !== 0 ? byTime : callOrdinal(right) - callOrdinal(left)
+    })
     const revertedCalls: Json[] = []
     for (const call of ordered) {
       const callId = string(call.id)
@@ -44,6 +55,8 @@ export class RevertAdapter implements CapabilityAdapter {
   async #revertOne(projectId: string, workspacePaths: readonly string[], fullAccess: boolean, snapshot: Document, signal: AbortSignal): Promise<Json> {
     const relativePath = string(snapshot.relative_path)
     if (snapshot.existed_before !== true) {
+      // Unconditional: nothing recorded here can tell whether the path still holds what the Call
+      // created. See section 6 of the storage decision doc for the hash that would gate this.
       await this.executor.call('deleteFile', { workspace_paths: workspacePaths, path: relativePath, full_access: fullAccess }, 30000, signal)
       return { relative_path: relativePath, action: 'deleted' }
     }
@@ -51,10 +64,13 @@ export class RevertAdapter implements CapabilityAdapter {
     if (artifactId === undefined) fail('DATABASE_CORRUPT', 503, 'A file snapshot is missing its Artifact.')
     const artifact = this.store.getArtifact(projectId, artifactId)
     const patch = (await this.artifacts.read(artifact)).toString('utf8')
-    // The patch reconstructs the pre-Call content from the file's current content (see
-    // runtime/textdiff.ts): read what is on disk right now rather than assuming nothing else has
-    // touched the path since the snapshot was taken. When several requested Calls touched the
-    // same path, this naturally chains correctly across the newest-to-oldest loop in execute().
+    // The patch reconstructs the pre-Call content from the content the Call left behind (see
+    // runtime/textdiff.ts), so read the file as it is now: when several of the requested Calls
+    // touched the same path, that chains correctly across the newest-to-oldest loop in execute().
+    // Reading current content is NOT a defence against edits made outside those Calls -- the patch
+    // is positional, so content that has diverged from what this Call wrote gets patched blindly.
+    // Detecting that needs a recorded content hash, which does not exist yet: see section 6 of
+    // docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
     const common = { workspace_paths: workspacePaths, path: relativePath, full_access: fullAccess }
     const currentResponse = object(await this.executor.call('readFile', common, 30000, signal))
     // readFile silently truncates past its internal byte cap; applying the patch to a truncated
@@ -106,6 +122,10 @@ function string(value: unknown): string {
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function callOrdinal(call: Document): number {
+  return typeof call.call_ordinal === 'number' ? call.call_ordinal : -1
 }
 
 function stringArray(value: unknown): readonly string[] {
