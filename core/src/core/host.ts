@@ -17,6 +17,7 @@ import { adapterTarget, assertManifestSet, coreManifests } from '../runtime/mani
 import { ExecutorClient, executorCapabilities } from '../adapters/executor.js'
 import { mcpCapabilities } from '../adapters/mcp.js'
 import { LspPool, lspCapabilities } from '../adapters/lsp.js'
+import { revertCapabilities } from '../adapters/revert.js'
 import { createServer } from '../http/server.js'
 
 export interface LaunchOptions {
@@ -69,7 +70,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const lsp = new LspPool(config.current.config.lspServers ?? {})
   const sharedCapabilities = [
     ...executorCapabilities(executor),
-    ...lspCapabilities(config.current.config.lspServers ?? {}, lsp)
+    ...lspCapabilities(config.current.config.lspServers ?? {}, lsp),
+    ...revertCapabilities(store, artifacts, executor)
   ]
   for (const [serverId, serverConfig] of Object.entries(config.current.config.mcpServers ?? {})) {
     try {
