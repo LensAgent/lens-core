@@ -13,6 +13,12 @@ interface PageOptions {
   readonly limit: number
 }
 
+export interface FileSnapshotEntry {
+  readonly relativePath: string
+  readonly existedBefore: boolean
+  readonly artifactId?: string
+}
+
 interface AgentCreate {
   readonly taskId: string
   readonly sessionId: string
@@ -1130,6 +1136,32 @@ export class Store {
     return { ...doc(row), artifacts }
   }
 
+  // Records the pre-Call file state captured by write_file/edit_file/terminal_command_run/git_run
+  // so a future revert can restore it. Not part of the Result: never visible to the model, not
+  // subject to a Capability's outputLimitBytes. No-op when entries is empty.
+  recordFileSnapshots(projectId: string, callId: string, entries: readonly FileSnapshotEntry[]): readonly Document[] {
+    if (entries.length === 0) return []
+    const call = this.#require('calls', callId)
+    owned(call, 'project_id', projectId)
+    const timestamp = now()
+    return this.#write(projectId, refs(['call', callId]), () => {
+      const insert = this.#database.prepare('INSERT INTO call_file_snapshots(id, call_id, relative_path, existed_before, artifact_id, ordinal, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      const inserted: string[] = []
+      entries.forEach((entry, ordinal) => {
+        const snapshotId = id('snapshot')
+        insert.run(snapshotId, callId, entry.relativePath, entry.existedBefore ? 1 : 0, entry.artifactId ?? null, ordinal, timestamp)
+        inserted.push(snapshotId)
+      })
+      return inserted.map((snapshotId) => doc(this.#require('call_file_snapshots', snapshotId)))
+    })
+  }
+
+  getCallFileSnapshots(projectId: string, callId: string): readonly Document[] {
+    const call = this.#require('calls', callId)
+    owned(call, 'project_id', projectId)
+    return this.#all('SELECT * FROM call_file_snapshots WHERE call_id = ? ORDER BY ordinal', callId).map(doc)
+  }
+
   includeResult(projectId: string, resultId: string, agentId: string, expectedContextRevision: number): Document {
     const result = this.getResult(projectId, resultId)
     const contextId = id('context')
@@ -1549,7 +1581,7 @@ export class Store {
   storageStats(): Document {
     const pageCount = Number(this.#one('PRAGMA page_count').page_count)
     const pageSize = Number(this.#one('PRAGMA page_size').page_size)
-    const tables = ['projects', 'workspaces', 'tasks', 'sessions', 'agents', 'messages', 'runs', 'steps', 'model_attempts', 'calls', 'results', 'artifacts', 'context_items']
+    const tables = ['projects', 'workspaces', 'tasks', 'sessions', 'agents', 'messages', 'runs', 'steps', 'model_attempts', 'calls', 'results', 'artifacts', 'call_file_snapshots', 'context_items']
     return {
       bytes: pageCount * pageSize,
       tables: Object.fromEntries(tables.map((table) => [table, this.#count(`SELECT COUNT(*) AS count FROM ${table}`)]))
@@ -1560,7 +1592,7 @@ export class Store {
     const tables = [
       'instance', 'projects', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'messages',
       'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
-      'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
+      'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'call_file_snapshots', 'context_turn_groups',
       'context_items', 'context_overrides', 'projection_decisions', 'capability_assignments', 'capability_loads',
       'agent_plans', 'ingress_requests', 'side_effect_ledgers'
     ]
@@ -1696,7 +1728,13 @@ export class Store {
       if (references > 0) fail('TASK_REFERENCED', 409, 'The archived Task has cross-Task Result references.')
     }
     const placeholders = taskIds.map(() => '?').join(',') || "''"
-    const candidateArtifacts = this.#all(`SELECT DISTINCT a.id, a.relative_path FROM artifacts a JOIN result_artifacts ra ON ra.artifact_id = a.id JOIN results r ON r.id = ra.result_id JOIN calls c ON c.id = r.call_id JOIN agents owner ON owner.id = c.agent_id WHERE owner.task_id IN (${placeholders})`, ...taskIds)
+    const candidateArtifacts = this.#all(`
+      SELECT DISTINCT a.id, a.relative_path FROM artifacts a WHERE a.id IN (
+        SELECT ra.artifact_id FROM result_artifacts ra JOIN results r ON r.id = ra.result_id JOIN calls c ON c.id = r.call_id JOIN agents owner ON owner.id = c.agent_id WHERE owner.task_id IN (${placeholders})
+        UNION
+        SELECT cfs.artifact_id FROM call_file_snapshots cfs JOIN calls c ON c.id = cfs.call_id JOIN agents owner ON owner.id = c.agent_id WHERE cfs.artifact_id IS NOT NULL AND owner.task_id IN (${placeholders})
+      )
+    `, ...taskIds, ...taskIds)
     this.#database.prepare(`DELETE FROM calls WHERE agent_id IN (SELECT id FROM agents WHERE task_id IN (${placeholders}))`).run(...taskIds)
     const removeTask = this.#database.prepare('DELETE FROM tasks WHERE id = ?')
     for (const taskId of taskIds) removeTask.run(taskId)
@@ -1704,6 +1742,7 @@ export class Store {
     for (const artifact of candidateArtifacts) {
       const artifactId = String(artifact.id)
       const linked = this.#count('SELECT COUNT(*) AS count FROM result_artifacts WHERE artifact_id = ?', artifactId)
+        + this.#count('SELECT COUNT(*) AS count FROM call_file_snapshots WHERE artifact_id = ?', artifactId)
       const overridden = this.#count(`SELECT COUNT(*) AS count FROM context_overrides WHERE target_kind = 'artifact' AND target_id = ?`, artifactId)
       if (linked !== 0 || overridden !== 0) continue
       const relativePath = String(artifact.relative_path)
@@ -1864,7 +1903,7 @@ function doc(row: Row): Document {
   return result
 }
 
-const booleans = new Set(['is_default', 'visible', 'locked', 'complete', 'loaded', 'truncated', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending'])
+const booleans = new Set(['is_default', 'visible', 'locked', 'complete', 'loaded', 'truncated', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending', 'existed_before'])
 
 function refs(...entries: readonly (readonly [string, string])[]): readonly EntityRef[] {
   return entries.map(([type, entryId]) => ({ type, id: entryId }))

@@ -31,12 +31,23 @@ export interface CapabilityOutput {
   readonly artifacts?: readonly ArtifactOutput[]
   readonly outcome?: 'success' | 'failed'
   readonly errorCode?: string
+  // Pre-Call file state for revert. Not Result content: never visible to the model and not
+  // subject to outputLimitBytes. Populated by write_file, edit_file, terminal_command_run, git_run.
+  readonly fileSnapshots?: readonly FileSnapshotOutput[]
 }
 
 export interface ArtifactOutput {
   readonly name: string
   readonly mediaType: string
   readonly bytes: Uint8Array
+}
+
+export interface FileSnapshotOutput {
+  readonly relativePath: string
+  readonly existedBefore: boolean
+  // Opaque patch (see runtime/textdiff.ts) that reconstructs the pre-Call content when applied to
+  // the file's current (post-Call) content. Present only when existedBefore is true.
+  readonly patch?: string
 }
 
 export interface CapabilityAdapter {
