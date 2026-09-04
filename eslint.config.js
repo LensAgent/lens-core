@@ -23,5 +23,13 @@ export default defineConfig(
   {
     files: ['src/http/server.ts'],
     rules: { '@typescript-eslint/require-await': 'off' }
+  },
+  {
+    files: ['scripts/**/*.mjs'],
+    extends: [tseslint.configs.disableTypeChecked],
+    languageOptions: {
+      parserOptions: { projectService: false },
+      globals: { console: 'readonly', process: 'readonly' }
+    }
   }
 )

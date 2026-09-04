@@ -2,13 +2,13 @@
 
 # Lens 统一语境
 
-本文汇总 `lens-core` 的统一术语、状态和对象关系，用于检索和沟通。本文不是实现合同；当前执行行为以项目源码、`core/src/store/schema.ts`、配置和可复核运行结果为准。2026-09-01 完整重写直接创建新 Schema，不读取旧 migration；本文件保留的更细设计术语只作为设计语境。
+本文汇总 `lens-core` 的统一术语、状态和对象关系，用于检索和沟通。本文不是实现合同；当前执行行为以项目源码、`src/store/schema.ts`、配置和可复核运行结果为准。2026-09-01 完整重写直接创建新 Schema，不读取旧 migration；本文件保留的更细设计术语只作为设计语境。
 
 ## 执行基线与文档角色
 
 | 文档 | 作用 |
 |---|---|
-| 项目源码、`core/src/contracts/` 合同、`core/src/store/schema.ts`、配置、脚本和运行结果 | 当前执行基线，以项目代码为根 |
+| 项目源码、`src/contracts/` 合同、`src/store/schema.ts`、配置、脚本和运行结果 | 当前执行基线，以项目代码为根 |
 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md)、[Level 2 架构](./docs/architecture/harness-level2-architecture.md)、[Level 3 架构](./docs/architecture/harness-level3-architecture.md) | 设计意图和验收参考，不是执行基线 |
 | `CONTEXT.md` | 术语索引，不替代代码或 Architecture |
 
