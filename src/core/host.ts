@@ -18,6 +18,7 @@ import { ExecutorClient, executorCapabilities } from '../adapters/executor.js'
 import { mcpCapabilities } from '../adapters/mcp.js'
 import { LspPool, lspCapabilities } from '../adapters/lsp.js'
 import { revertCapabilities } from '../adapters/revert.js'
+import { applyPurge } from '../runtime/cleanup.js'
 import { createServer } from '../http/server.js'
 
 export interface LaunchOptions {
@@ -71,7 +72,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const sharedCapabilities = [
     ...executorCapabilities(executor),
     ...lspCapabilities(config.current.config.lspServers ?? {}, lsp),
-    ...revertCapabilities(store, artifacts, executor)
+    ...revertCapabilities(store, executor)
   ]
   for (const [serverId, serverConfig] of Object.entries(config.current.config.mcpServers ?? {})) {
     try {
@@ -116,7 +117,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     })
   })
   const maintenanceTimer = setInterval(() => {
-    void runRetention(store, artifacts, config).catch((error: unknown) => {
+    void runRetention(store, artifacts, executor, config).catch((error: unknown) => {
       observability.record('maintenance', 'retention', 'failed', 0, { error_code: errorCode(error) })
     })
   }, 60 * 60 * 1000)
@@ -145,7 +146,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   }
 }
 
-async function runRetention(store: Store, artifacts: ArtifactStore, config: ConfigRuntime): Promise<void> {
+async function runRetention(store: Store, artifacts: ArtifactStore, executor: ExecutorClient, config: ConfigRuntime): Promise<void> {
   const retention = config.current.config.historyRetention
   if (retention.purgeMode !== 'after_days' || retention.purgeArchivedAfterDays === null) return
   const before = new Date(Date.now() - retention.purgeArchivedAfterDays * 24 * 60 * 60 * 1000).toISOString()
@@ -159,9 +160,7 @@ async function runRetention(store: Store, artifacts: ArtifactStore, config: Conf
     cursor = page.nextCursor ?? undefined
   } while (cursor !== undefined)
   for (const projectId of projectIds) {
-    const purged = store.purgeArchived(projectId, before)
-    const paths = purged.orphaned_artifact_paths
-    if (Array.isArray(paths)) await artifacts.remove(paths.filter((entry): entry is string => typeof entry === 'string'))
+    await applyPurge(store.purgeArchived(projectId, before), artifacts, executor)
   }
 }
 

@@ -327,6 +327,10 @@ Architecture 与代码冲突时，以代码确认当前行为，并记录文档�
 
 **Artifact**：Result 或 Context 引用的文件内容。多个 Agent 可以引用同一个 Result 或 Artifact。
 
+**File History**：`write_file`/`edit_file` 每次改动的修改前后字节，由 Executor 持久化在 Workspace 之外、Executor 独占的 Git 对象库中，按 `(workspace_id, call_id)` 定位。它不是 Artifact，也不进入 Result：模型永远看不到它，也不计入 `outputLimitBytes`。Core 不保存文件字节、内容哈希或 patch。
+
+**Revert**：把一个或多个既有 `write_file`/`edit_file` Call 改过的文件还原到该 Call 之前的状态，由 `revert_call` Capability 触发、Executor 执行。还原前对每个路径校验磁盘内容仍是该 Call 写下的那份；不符则整批拒绝并报告冲突，除非显式 `force`。`terminal_command_run`/`git_run` 不记录、不可 revert。revert 自身也是一次被记录的改动，因此可以被 revert。
+
 **Worker**：进程类 Capability 使用的普通 OS 子进程。它支持固定工作目录、超时、取消和输出限制。Harness 不承诺 OS 隔离。
 
 **Runtime Snapshot**：客户端在 SQLite 只读事务中读取的有界运行状态。它包含未归档 Task、当前运行对象、PendingMessage、attention 和关联 revision。终态历史通过分页 Route 读取。

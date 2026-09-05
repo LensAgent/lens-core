@@ -68,6 +68,7 @@ Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 
 | `read_file` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
 | `write_file` | `tool` | `callable_schema` | `deferred` | `workspace_write` | `all_new_agents` |
 | `terminal_command_run` | `tool` | `callable_schema` | `deferred` | `full` | `configured` |
+| `git_run` | `tool` | `callable_schema` | `deferred` | `full` | `configured` |
 | `edit_file` | `tool` | `callable_schema` | `deferred` | `workspace_write` | `all_new_agents` |
 | `glob` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
 | `grep` | `tool` | `callable_schema` | `deferred` | `read_only` | `all_new_agents` |
@@ -77,6 +78,7 @@ Command 必须通过 Tool Definition 暴露给模型。普通文本不能创建 
 | `slash_command_list` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
 | `slash_command_run` | `tool` | `callable_schema` | `eager` | `full` | `all_new_agents` |
 | `subagent_wait` | `tool` | `callable_schema` | `eager` | `read_only` | `all_new_agents` |
+| `revert_call` | `tool` | `callable_schema` | `deferred` | `workspace_write` | `none` |
 
 核心内置 `/compact` 和未来由 Plugin Runtime 注册的 Command 使用 `kind=command`。它们使用 `prompt_instruction` surface，由 `slash_command_run` 解析 `/` 前缀、校验参数并调用已注册 Adapter。Command 只能来自核心程序或 Plugin 注册，不读取工作区文件；未注册命令返回 `SLASH_COMMAND_NOT_FOUND`。
 
@@ -288,6 +290,12 @@ global:<resource>
 ```
 
 Windows 文件键使用规范化绝对路径和不区分大小写的比较。Linux 文件键使用规范化绝对路径和区分大小写的比较。无法确认 symlink、Windows junction、别名或父子目录重叠时，Analyzer 返回不安全。
+
+`claimsConflict`（`src/runtime/capabilities.ts`）实现了其中的两条：文件型资源按父子包含关系判定重叠（声明某个目录的 Call 与声明其中某个文件的 Call 必须冲突），并在文件系统不区分大小写的平台（Windows、macOS）上折叠大小写、在 Linux 上保留大小写。非路径资源（`network`、`mcp:<id>`、`agent:<id>`）只按完全相等匹配。折叠和包含判定只会增加冲突、不会隐藏冲突，符合"无法确定并发安全时使用串行分区"。
+
+**symlink、Windows junction 和别名不在 Claim 层解析，而是在 Executor 层不再需要解析。** Claim 计算必须与 `QUEUED -> EXECUTING` CAS 同处一个同步临界区，不能做 I/O，而且文件在 Executor 上（可能是另一台机器），Core 无论如何都无法自己 realpath。因此正确性不依赖 Claim 的路径精度：Executor 按 `WorkspaceFiles.canonical()` 解析出的真实路径给"读旧内容—记录—写盘—确认"整段加锁（`FileHistory.serialize`），同一个文件的两种拼写因此共用一把锁。Claim 在这里的作用是调度优化，不是同一文件并发写的唯一防线。
+
+`revert_call` 的 Claim 优先使用目标 Call 的 **Result** 里 Executor 报告的 `relative_path`——那是 realpath 解析后的路径，所以通过 symlink 写入的目标与任何其他拼写得到同一个资源名。只有还没有 Result 的 Call 才退回请求参数里的 `path`（朴素解析，看不穿链接）。与 `write_file`/`edit_file` 共用同一个资源命名助手。任何无法解析的目标（未知 Call、非文件 Capability、缺少 `path`、跨 Workspace）都退回 `{ resource: '*', mode: 'write' }`。
 
 Adapter 可以定义自己的资源键，但必须包含 Adapter ID。
 

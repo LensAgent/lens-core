@@ -233,24 +233,10 @@ CREATE TABLE IF NOT EXISTS result_artifacts (
   PRIMARY KEY(result_id, artifact_id)
 ) STRICT;
 
--- Per-Call "before" file state for write_file/edit_file, captured so a future revert can restore
--- what a Call changed (terminal_command_run/git_run are not tracked -- see
--- docs/architecture/harness-level3/09-file-snapshot-storage-decision.md). Not part of Result
--- content: it is never visible to the model and is not subject to a Capability's
--- outputLimitBytes. existed_before = 0 means the file did not exist before the Call (revert
--- deletes it); existed_before = 1 means artifact_id holds the pre-Call file bytes (revert
--- restores them).
-CREATE TABLE IF NOT EXISTS call_file_snapshots (
-  id TEXT PRIMARY KEY,
-  call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
-  relative_path TEXT NOT NULL,
-  existed_before INTEGER NOT NULL CHECK (existed_before IN (0, 1)),
-  artifact_id TEXT REFERENCES artifacts(id) ON DELETE RESTRICT,
-  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-  created_at TEXT NOT NULL,
-  CHECK ((existed_before = 1 AND artifact_id IS NOT NULL) OR (existed_before = 0 AND artifact_id IS NULL))
-) STRICT;
-CREATE INDEX IF NOT EXISTS call_file_snapshots_by_call ON call_file_snapshots(call_id, ordinal);
+-- No table for write_file/edit_file file history: it belongs to the Executor, which owns the files
+-- and therefore the only authoritative view of what they contained. Core keeps Call semantics and
+-- asks the Executor to revert by call_id. See
+-- docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
 
 CREATE TABLE IF NOT EXISTS context_turn_groups (
   id TEXT PRIMARY KEY,

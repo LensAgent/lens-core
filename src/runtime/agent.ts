@@ -453,7 +453,7 @@ export class AgentRuntime {
         assignment = this.store.getCapabilityAssignment(projectId, string(agent.id), block.name)
         if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, `Capability ${block.name} is not loaded.`)
         effect = this.registry.effect(block.name, block.arguments)
-        claims = this.registry.claims(block.name, block.arguments, workspacePaths)
+        claims = this.registry.claims(block.name, { projectId, workspaceId, workspacePaths, arguments: block.arguments })
       } catch (error) {
         const validationPartition = this.store.createPartition(projectId, stepId, 'serial')
         const call = this.store.createCall(projectId, {
@@ -550,7 +550,8 @@ export class AgentRuntime {
     const definition = this.registry.get('programmatic_tool_run')
     const assignment = this.store.getCapabilityAssignment(projectId, string(state.agent.id), definition.id)
     if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, 'Programmatic Tool Calling is not loaded for this Agent.')
-    this.registry.claims(definition.id, argumentsValue, strings(this.store.getWorkspace(projectId, string(state.agent.workspace_id)).paths))
+    const ptcWorkspaceId = string(state.agent.workspace_id)
+    this.registry.claims(definition.id, { projectId, workspaceId: ptcWorkspaceId, workspacePaths: strings(this.store.getWorkspace(projectId, ptcWorkspaceId).paths), arguments: argumentsValue })
     const policy = policyValue(assignment.policy)
     const decision = decidePolicy(policy, definition.effect)
     const partition = this.store.createPartition(projectId, state.stepId, 'serial')
@@ -605,7 +606,8 @@ export class AgentRuntime {
       const assignment = this.store.getCapabilityAssignment(projectId, string(state.agent.id), input.capabilityId)
       policy = policyValue(assignment.policy)
       if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, `Capability ${input.capabilityId} is not loaded.`)
-      this.registry.claims(input.capabilityId, input.arguments, strings(this.store.getWorkspace(projectId, string(state.agent.workspace_id)).paths))
+      const hostedWorkspaceId = string(state.agent.workspace_id)
+      this.registry.claims(input.capabilityId, { projectId, workspaceId: hostedWorkspaceId, workspacePaths: strings(this.store.getWorkspace(projectId, hostedWorkspaceId).paths), arguments: input.arguments })
       effect = this.registry.effect(input.capabilityId, input.arguments)
       if (decidePolicy(policy, effect).state !== 'QUEUED') errorCode = 'POLICY_REQUIRES_DIRECT_CALL'
     } catch (error) {

@@ -38,6 +38,7 @@ Architecture 与代码冲突时，以代码确认当前实际行为，并把差�
 
 以下条目摘要自 Architecture，仅用于对照实现和识别文档偏差。它们不是当前执行约束，也不证明代码已经实现对应行为；与代码冲突时，以代码为准。
 
+- 事实来源按归属划分：Call 语义的事实来源是 Core 的 SQLite；文件事实与文件历史的事实来源是 Executor。`write_file`/`edit_file` 的修改前后字节、内容哈希和顺序全部由 Executor 持久化（Workspace 之外的 Git 对象库），Core 只持有 `call_id` 并通过 `RevertCall` 请求还原；Core 不保存文件字节、内容哈希或 patch。因此 Executor 有持久状态，并要求 PATH 上有 `git`。
 - Access 只根据 pair 文件中的客户端标识或浏览器指纹放行。该机制是设备白名单，不是强身份认证。
 - loopback 和 LAN 都允许 HTTP 或 HTTPS。启用 TLS 时不得静默回退到 HTTP。
 - 一个 Task 可以有多个 Root Agent。Root Agent 和 Subagent 必须使用同一个实体和执行模型。

@@ -39,6 +39,8 @@ pnpm run build
 EXECUTOR_ALLOWED_PARENT_DIR="$HOME" EXECUTOR_AUTO_VERIFY=true pnpm run dev
 ```
 
+Executor 需要 PATH 上有 `git`：`write_file`/`edit_file` 的文件历史由 Executor 独占持有，存在一个 Workspace 之外的 Git 对象库中（`EXECUTOR_STATE_DIR`，默认 `executor-state/`），`revert_call` 通过 `RevertCall` RPC 由 Executor 执行。Core 不保存文件字节、内容哈希或 patch。一个状态目录只允许一个 Executor 进程。历史只在 Core 显式删除时回收（Task 物理删除和 `POST /api/v1/runtime/maintenance/run`），Executor 不自己过期历史。单次 `write_file`/`edit_file` 的内容上限为 8 MiB，gRPC 消息上限两侧同为 16 MiB。
+
 `EXECUTOR_ALLOWED_PARENT_DIR` 限定可浏览/创建 Workspace 的根目录，未设置时默认为 Executor 进程自身的 `cwd()`。使用 `$HOME` 而不是仓库目录，是因为 WebUI 的 "New Project" 文件夹浏览器直接把该目录作为默认起始位置——设为仓库目录会让浏览器只能看到这一个 checkout，设为 `$HOME` 才能匹配原生 Finder/Explorer"默认从主目录开始"的习惯，并允许为任意目录创建 Project。`EXECUTOR_AUTO_VERIFY=true` 仅用于受控本地开发，跳过 Executor 自身 `config/pair.json` 的人工审批；生产部署应省略该变量并手动审批调用方。`config/lens.jsonc` 的 `executor.address` 必须与 Executor 实际监听地址一致（默认 `127.0.0.1:50051`，对应 `EXECUTOR_PORT`）。
 
 Executor 的部署、Capability 校验边界和 Access 细节记录在 [`lens-remote-executor` 的 README](https://github.com/LensAgent/lens-remote-executor#readme)，本仓库不重复维护。
