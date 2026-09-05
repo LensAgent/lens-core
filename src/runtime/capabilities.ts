@@ -1,3 +1,4 @@
+import { isAbsolute, resolve, sep } from 'node:path'
 import { Ajv, type ValidateFunction } from 'ajv'
 import { digest } from '../core/codec.js'
 import { fail, type AdapterManifest, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type EffectScope, type Json } from '../core/domain.js'
@@ -8,12 +9,24 @@ export interface ResourceClaim {
   readonly mode: 'read' | 'write'
 }
 
+// Everything a Capability needs to name the resources it will touch. Deliberately synchronous and
+// Core-local: claim computation feeds Claim admission, which AGENTS.md requires to sit in the same
+// critical section as the QUEUED -> EXECUTING CAS, so it must not do I/O. revert_call needs
+// projectId/workspaceId to resolve its target Calls out of the Store, which is why this is a context
+// object rather than a pair of positional arguments.
+export interface ClaimContext {
+  readonly projectId: string
+  readonly workspaceId: string
+  readonly workspacePaths: readonly string[]
+  readonly arguments: Json
+}
+
 export interface RegisteredCapability {
   readonly definition: CapabilityDefinition
   readonly adapter: CapabilityAdapter
   readonly manifest: AdapterManifest
   effect?(argumentsValue: Json): EffectScope
-  claims(argumentsValue: Json, workspacePaths: readonly string[]): readonly ResourceClaim[]
+  claims(context: ClaimContext): readonly ResourceClaim[]
 }
 
 interface Entry extends RegisteredCapability {
@@ -79,10 +92,12 @@ export class CapabilityRegistry {
       .map(({ entry }) => entry)
   }
 
-  claims(capabilityId: string, argumentsValue: Json, workspacePaths: readonly string[]): readonly ResourceClaim[] {
-    const entry = this.#validated(capabilityId, argumentsValue)
+  // Any failure to work out the resources falls back to a global write claim: AGENTS.md requires the
+  // conservative answer when concurrency safety cannot be determined.
+  claims(capabilityId: string, context: ClaimContext): readonly ResourceClaim[] {
+    const entry = this.#validated(capabilityId, context.arguments)
     try {
-      return entry.claims(argumentsValue, workspacePaths)
+      return entry.claims(context)
     } catch {
       return [{ resource: '*', mode: 'write' }]
     }
@@ -134,9 +149,43 @@ function jsonObject(value: Json): Readonly<Record<string, Json>> | null {
 export function claimsConflict(left: readonly ResourceClaim[], right: readonly ResourceClaim[]): boolean {
   for (const first of left) {
     for (const second of right) {
-      if (first.resource !== '*' && second.resource !== '*' && first.resource !== second.resource) continue
+      if (!resourcesOverlap(first.resource, second.resource)) continue
       if (first.mode === 'write' || second.mode === 'write') return true
     }
   }
   return false
+}
+
+// Two resources overlap when a Call touching one can affect the other. '*' covers everything.
+//
+// Filesystem resources overlap when either contains the other: a Call claiming a directory --
+// terminal_command_run's cwd, or glob/grep over a Workspace root -- must conflict with one claiming a
+// file inside it, even though the strings differ. Exact string equality missed that entirely, so a
+// command running in a directory could execute in parallel with a write to a file under it.
+//
+// Non-path resources (`network`, `mcp:<id>`, `agent:<id>`) only ever match exactly; prefix logic there
+// would make `mcp:a` collide with `mcp:ab`.
+//
+// This is the "父子目录重叠" rule from 05 调用、执行和 Result. It can only add conflicts, never hide
+// one, which is the direction AGENTS.md requires when concurrency safety is uncertain -- at the cost
+// of serializing a Workspace-wide grep against any write in that Workspace.
+function resourcesOverlap(left: string, right: string): boolean {
+  if (left === '*' || right === '*') return true
+  const first = fileKey(left)
+  const second = fileKey(right)
+  if (first === undefined || second === undefined) return left === right
+  return first === second || contains(first, second) || contains(second, first)
+}
+
+// Case folded wherever the platform's filesystem is case-insensitive, so /ws/A.ts and /ws/a.ts are one
+// resource on Windows and macOS but two on Linux. Folding can only add conflicts, so a case-sensitive
+// volume on macOS loses parallelism rather than safety.
+function fileKey(resource: string): string | undefined {
+  if (!isAbsolute(resource)) return undefined
+  const normalized = resolve(resource)
+  return process.platform === 'linux' ? normalized : normalized.toLowerCase()
+}
+
+function contains(parent: string, child: string): boolean {
+  return child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`)
 }

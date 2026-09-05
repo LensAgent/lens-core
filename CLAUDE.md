@@ -18,7 +18,7 @@
 
 | 用途 | 来源 |
 |---|---|
-| 当前执行行为 | 项目源码、`packages/` 合同、SQLite migration、配置、脚本和运行结果 |
+| 当前执行行为 | 项目源码、`src/contracts/` 合同、SQLite migration、配置、脚本和运行结果 |
 | 设计意图与验收参考 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md)、[Level 2 架构](./docs/architecture/harness-level2-architecture.md)、[Level 3 架构](./docs/architecture/harness-level3-architecture.md) |
 | 统一术语 | [CONTEXT.md](./CONTEXT.md)，仅作索引 |
 

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, relative, resolve, sep } from 'node:path'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import { fail, type ArtifactOutput, type Json } from '../core/domain.js'
 import type { Document, Store } from '../store/store.js'
 
@@ -11,6 +12,9 @@ export class ArtifactStore {
     this.root = resolve(root, directory)
   }
 
+  // Bytes are gzipped on disk; `sha256`/`size_bytes` describe the original, uncompressed content
+  // (so identical logical content still dedups by hash regardless of compression, and API
+  // consumers see the size they'll actually get back from read()) rather than the stored form.
   async save(projectId: string, artifacts: readonly ArtifactOutput[]): Promise<readonly string[]> {
     const ids: string[] = []
     for (const artifact of artifacts) {
@@ -21,7 +25,7 @@ export class ArtifactStore {
       const path = this.resolve(relativePath)
       await mkdir(dirname(path), { recursive: true })
       const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temporary, artifact.bytes)
+      await writeFile(temporary, gzipSync(artifact.bytes))
       await rename(temporary, path)
       const document = this.store.createArtifact(projectId, {
         name: artifact.name,
@@ -35,8 +39,8 @@ export class ArtifactStore {
     return ids
   }
 
-  read(artifact: Document): Promise<Buffer> {
-    return readFile(this.resolve(string(artifact.relative_path)))
+  async read(artifact: Document): Promise<Buffer> {
+    return gunzipSync(await readFile(this.resolve(string(artifact.relative_path))))
   }
 
   async remove(relativePaths: readonly string[]): Promise<{ readonly deleted: number; readonly failed: number }> {

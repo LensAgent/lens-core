@@ -1350,6 +1350,33 @@ export interface CallDecisionResponse {
   readonly result: ResultDocument | null
 }
 
+// CALL-08. 预览 revert_call 会对这些 Call 做什么，不实际执行。call_ids 必须属于同一个 Workspace：
+// Executor 按 (workspace_id, call_id) 存历史，跨 Workspace 的请求会被拒绝而不是返回"没有历史"。
+export interface RevertPreviewRequest {
+  readonly call_ids: readonly string[]
+}
+
+// revertable 是一个快照，不是承诺：任何后续写入都可能让它失效，revert 自己会重新模拟一遍。
+// conflicts 为空且 files 非空时 revertable 为 true。
+export interface RevertPreviewResponse {
+  readonly revertable: boolean
+  // 按将要还原的顺序（sequence 降序，最新的在前）。
+  readonly calls: readonly {
+    readonly call_id: string
+    readonly found: boolean
+    readonly status: 'PREPARED' | 'COMMITTED' | 'ABORTED' | 'UNKNOWN' | ''
+    readonly sequence: number
+    readonly paths: readonly string[]
+  }[]
+  readonly conflicts: readonly {
+    readonly call_id: string
+    readonly path: string
+    readonly reason: 'content_changed' | 'unresolved' | 'missing_record' | 'no_history' | 'outside_workspace'
+  }[]
+  // 如果现在执行 revert，每个路径的净效果。
+  readonly files: readonly { readonly path: string; readonly action: 'restored' | 'deleted' }[]
+}
+
 export interface ResultDocument {
   readonly result_id: string
   readonly call_id: string
@@ -1738,6 +1765,7 @@ export interface RuntimeStorageStats {
 | MAINT-01 | POST | `/api/v1/runtime/maintenance/run` | `MaintenanceRunRequest` | `MaintenanceRunResponse` |
 | CORE-21 | GET | `/api/v1/runtime/storage` | 无 | `RuntimeStorageStats` |
 | CALL-07 | POST | `/api/v1/calls/:call_id/answer` | `AnswerCallRequest` | `CallDecisionResponse` |
+| CALL-08 | POST | `/api/v1/calls/revert-preview` | `RevertPreviewRequest` | `RevertPreviewResponse` |
 | CORE-22 | GET | `/api/v1/runtime/logs` | `RuntimeRecordQuery` | `RuntimeRecordWindow<StructuredLogRecord>` |
 | CORE-23 | GET | `/api/v1/runtime/agent-ops` | `RuntimeRecordQuery` | `RuntimeRecordWindow<AgentOpsRecord>` |
 | CORE-24 | PATCH | `/api/v1/tasks/:task_id` | `UpdateTaskRequest` | `TaskSummary` |

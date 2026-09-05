@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
@@ -18,6 +19,19 @@ interface ExecutorIdentity {
   readonly hardwareId: string
 }
 
+// core carries its own copy of executor.proto (core/proto/executor.proto) since core and
+// executor are independent, non-shared projects that only communicate over the gRPC port. If
+// the RPC schema changes, mirror the change in executor/proto/executor.proto.
+const executorProtoPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../proto/executor.proto')
+
+// Set explicitly instead of inheriting @grpc/grpc-js's 4 MiB receive default. Keep in step with the
+// same constant in lens-remote-executor's src/main.ts: the Executor's server-side receive limit is
+// what actually bounds a write_file request, so both sides have to agree.
+const maxMessageBytes = 16 * 1024 * 1024
+// Rejected in Core with a usable message rather than letting the transport fail with
+// RESOURCE_EXHAUSTED. Below maxMessageBytes so the rest of the request always fits.
+const contentLimitBytes = 8 * 1024 * 1024
+
 export class ExecutorClient implements CapabilityAdapter {
   readonly id = 'executor'
   readonly #client: DynamicClient
@@ -34,13 +48,14 @@ export class ExecutorClient implements CapabilityAdapter {
 
   static async create(root: string, runtime: ConfigRuntime): Promise<ExecutorClient> {
     const config = runtime.current.config.executor
-    const packageDefinition = protoLoader.loadSync(resolve(root, 'proto/executor.proto'), { keepCase: true, longs: Number, defaults: true, oneofs: true })
+    const packageDefinition = protoLoader.loadSync(executorProtoPath, { keepCase: true, longs: Number, defaults: true, oneofs: true })
     const loaded = grpc.loadPackageDefinition(packageDefinition) as unknown as {
       lens: { executor: { v1: { Executor: grpc.ServiceClientConstructor } } }
     }
     const credentials = await channelCredentials(root, config)
     const clientIdentity = config.identityPath === undefined ? undefined : await loadIdentity(resolve(root, config.identityPath))
-    return new ExecutorClient(new loaded.lens.executor.v1.Executor(config.address, credentials) as DynamicClient, runtime, clientIdentity)
+    const options = { 'grpc.max_receive_message_length': maxMessageBytes, 'grpc.max_send_message_length': maxMessageBytes }
+    return new ExecutorClient(new loaded.lens.executor.v1.Executor(config.address, credentials, options) as DynamicClient, runtime, clientIdentity)
   }
 
   close(): void {
@@ -67,13 +82,35 @@ export class ExecutorClient implements CapabilityAdapter {
     return this.call('validateWorkspacePaths', { workspace_paths: paths, create_if_missing: createIfMissing }, 30000, signal)
   }
 
+  // Drops the Executor's file history for Calls that Core has physically deleted, so revertable
+  // state does not outlive the Call it belongs to. Called after the purge transaction commits --
+  // never from inside a Store transaction.
+  deleteCallHistory(workspaceId: string, callIds: readonly string[], signal?: AbortSignal): Promise<Json> {
+    return this.call('deleteCallHistory', { workspace_id: workspaceId, call_ids: callIds }, 120000, signal)
+  }
+
+  // What revert_call would do to these Calls right now, without doing it. The answer can be
+  // invalidated by any later write, so it is a preview for the user -- not a permission the
+  // subsequent revert relies on. The Executor re-simulates when the revert actually runs.
+  describeCallHistory(workspaceId: string, callIds: readonly string[], workspacePaths: readonly string[], fullAccess: boolean, signal?: AbortSignal): Promise<Json> {
+    return this.call('describeCallHistory', { workspace_paths: workspacePaths, workspace_id: workspaceId, call_ids: callIds, full_access: fullAccess }, 30000, signal)
+  }
+
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const input = object(invocation.arguments)
     const common = { workspace_paths: invocation.workspacePaths, full_access: invocation.fullAccess === true }
     const worker = this.config.current.config.worker
+    // write_file/edit_file carry the Workspace and Call identity so the Executor can record the
+    // change in its own file history for a later revert_call. Core never sees the file bytes or
+    // their object ids -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
+    const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
     if (invocation.capabilityId === 'read_file') return result(await this.call('readFile', { ...common, path: string(input.path) }, 30000, invocation.signal))
-    if (invocation.capabilityId === 'write_file') return result(await this.call('writeFile', { ...common, path: string(input.path), content: text(input.content) }, 30000, invocation.signal))
-    if (invocation.capabilityId === 'edit_file') return result(await this.call('editFile', { ...common, path: string(input.path), old_string: string(input.old_string), new_string: text(input.new_string), replace_all: input.replace_all === true }, 30000, invocation.signal))
+    if (invocation.capabilityId === 'write_file') {
+      return result(await this.call('writeFile', { ...common, ...change, path: string(input.path), content: bounded(text(input.content), 'content') }, 30000, invocation.signal))
+    }
+    if (invocation.capabilityId === 'edit_file') {
+      return result(await this.call('editFile', { ...common, ...change, path: string(input.path), old_string: string(input.old_string), new_string: bounded(text(input.new_string), 'new_string'), replace_all: input.replace_all === true }, 30000, invocation.signal))
+    }
     if (invocation.capabilityId === 'glob') return result(await this.call('glob', { ...common, pattern: string(input.pattern), path: optionalString(input.path) ?? '.', include_hidden: input.include_hidden === true, max_results: optionalNumber(input.max_results) ?? 1000 }, 30000, invocation.signal))
     if (invocation.capabilityId === 'grep') return result(await this.call('grep', {
       ...common,
@@ -117,7 +154,7 @@ export function executorCapabilities(adapter: ExecutorClient): readonly Register
     definition,
     adapter,
     manifest: capabilityManifest(definition),
-    claims: (input, paths) => claims(definition.id, object(input), paths)
+    claims: (context) => claims(definition.id, object(context.arguments), context.workspacePaths)
   }))
 }
 
@@ -143,10 +180,16 @@ const definitions: readonly CapabilityDefinition[] = [
 
 function claims(capabilityId: string, input: Readonly<Record<string, unknown>>, paths: readonly string[]): readonly ResourceClaim[] {
   if (capabilityId === 'internet_search') return [{ resource: 'network', mode: 'read' }]
-  const root = paths[0] ?? '*'
   const path = optionalString(input.path) ?? optionalString(input.cwd) ?? '.'
-  const resource = isAbsolute(path) ? resolve(path) : resolve(root, path)
-  return [{ resource, mode: ['write_file', 'edit_file', 'terminal_command_run', 'git_run'].includes(capabilityId) ? 'write' : 'read' }]
+  return [{ resource: pathResource(path, paths), mode: ['write_file', 'edit_file', 'terminal_command_run', 'git_run'].includes(capabilityId) ? 'write' : 'read' }]
+}
+
+// The resource name a file Capability claims for a path. Shared so revert_call names the same
+// resource its target write_file/edit_file Calls named -- claims only detect conflicts if both sides
+// spell the resource identically. Note this is a naive resolve, not a realpath: the vocabulary is
+// internally consistent rather than canonical, which is what conflict detection needs.
+export function pathResource(path: string, workspacePaths: readonly string[]): string {
+  return isAbsolute(path) ? resolve(path) : resolve(workspacePaths[0] ?? '*', path)
 }
 
 async function channelCredentials(root: string, config: HarnessConfig['executor']): Promise<grpc.ChannelCredentials> {
@@ -179,6 +222,12 @@ function definition(id: string, title: string, description: string, effect: Capa
 
 function result(content: Json): CapabilityOutput {
   return { content }
+}
+
+function bounded(value: string, field: string): string {
+  const bytes = Buffer.byteLength(value, 'utf8')
+  if (bytes > contentLimitBytes) fail('CALL_ARGUMENTS_INVALID', 422, `${field} is ${bytes} bytes, above the ${contentLimitBytes} byte limit for a single Call.`)
+  return value
 }
 
 function processResult(content: Json): CapabilityOutput {

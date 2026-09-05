@@ -18,7 +18,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  node-build:
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Secret scan
+        run: node scripts/secret-scan.mjs
+
+  build:
     name: Node 24 / ${{ matrix.label }}
     strategy:
       fail-fast: false
@@ -49,6 +59,8 @@ jobs:
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
+        with:
+          version: 11.16.0
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -65,9 +77,6 @@ jobs:
           console.error('Unexpected runner: ' + process.platform + '/' + process.arch);
           process.exit(1);
           }"
-
-      - name: Secret scan
-        run: pnpm run secret-scan
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

@@ -13,8 +13,8 @@ dist/
 data/
 artifacts/
 runtime/
-!apps/lens/src/runtime/
-!apps/lens/src/runtime/**
+!src/runtime/
+!src/runtime/**
 tmp/
 temp/
 .cache/

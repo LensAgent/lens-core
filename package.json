@@ -2,18 +2,16 @@
   "name": "lens-core",
   "version": "0.1.0",
   "private": true,
-  "packageManager": "pnpm@11.16.0",
   "type": "module",
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "dev": "tsx apps/lens/src/entry/node.ts",
-    "dev:executor": "tsx apps/executor/src/main.ts",
-    "start": "node dist/apps/lens/src/entry/node.js",
-    "storage:rebuild": "tsx apps/lens/src/entry/rebuild.ts",
-    "typecheck": "tsc --noEmit",
+    "dev": "tsx src/entry/node.ts",
+    "start": "node dist/entry/node.js",
+    "storage:rebuild": "tsx src/entry/rebuild.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "secret-scan": "node scripts/secret-scan.mjs"
   },

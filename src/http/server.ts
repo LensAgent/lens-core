@@ -1,3 +1,4 @@
+import { applyPurge } from '../runtime/cleanup.js'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type HTTPMethods, type RouteHandlerMethod } from 'fastify'
 import { digest, expectedRevision, integer, jsonValue, optionalText, record, text } from '../core/codec.js'
 import { LensError, fail, type Json, type TrustedIngress } from '../core/domain.js'
@@ -173,9 +174,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('POST', '/api/v1/tasks/:task_id/restore', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), false) }))
   route('DELETE', '/api/v1/tasks/:task_id', async (request) => {
     const purged = dependencies.store.deleteTask(project(request), param(request, 'task_id'), queryRevision(request))
-    const paths = purged.orphaned_artifact_paths
-    if (!Array.isArray(paths) || paths.some((entry) => typeof entry !== 'string')) fail('DATABASE_CORRUPT', 503, 'Task purge returned invalid Artifact paths.')
-    await dependencies.artifacts.remove(paths as readonly string[])
+    await applyPurge(purged, dependencies.artifacts, dependencies.executor)
     return { data: { ok: true } }
   })
   route('GET', '/api/v1/tasks/:task_id/sessions', (request) => ({ data: dependencies.store.listSessions(project(request), param(request, 'task_id'), page(request), query(request).archived === 'all') }))
@@ -415,6 +414,28 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('POST', '/api/v1/results/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getResult(project(request), entry)) }))
   route('POST', '/api/v1/calls/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getCall(project(request), entry)) }))
 
+  // What revert_call would do to these Calls, without doing it. POST because the input is a set of
+  // Call ids; it writes nothing. The answer is a preview: any later write can invalidate it, and the
+  // revert re-checks for itself, so it must not be treated as a promise that the revert will succeed.
+  route('POST', '/api/v1/calls/revert-preview', async (request) => {
+    const projectId = project(request)
+    const callIds = [...new Set(strings(body(request).call_ids, 'call_ids'))]
+    if (callIds.length === 0) fail('INVALID_INPUT', 400, 'call_ids must not be empty.')
+    const workspaceIds = new Set(callIds.map((callId) => {
+      const value = dependencies.store.getCall(projectId, callId).workspace_id
+      if (typeof value !== 'string') fail('DATABASE_CORRUPT', 503, 'A Call is missing its Workspace.')
+      return value
+    }))
+    // The Executor keys history by (workspace_id, call_id), so one request covers one Workspace.
+    // Rejecting here turns what would otherwise look like missing history into a clear error.
+    if (workspaceIds.size > 1) fail('INVALID_INPUT', 400, 'call_ids must all belong to one Workspace.')
+    const workspaceId = [...workspaceIds][0] ?? ''
+    const workspace = dependencies.store.getWorkspace(projectId, workspaceId)
+    const paths = workspace.paths
+    if (!Array.isArray(paths) || paths.some((entry) => typeof entry !== 'string')) fail('DATABASE_CORRUPT', 503, 'Workspace paths are invalid.')
+    return { data: await dependencies.executor.describeCallHistory(workspaceId, callIds, paths as readonly string[], false) }
+  })
+
   route('POST', '/api/v1/agents/:agent_id/subagents', async (request, reply) => {
     const projectId = project(request)
     const parentId = param(request, 'agent_id')
@@ -477,9 +498,9 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/runtime/operations', (request) => ({ data: { calls: dependencies.store.listCalls(project(request), { limit: dependencies.config.current.config.snapshot.pageSizeMax }, { state: 'RUNNING' }) } }))
   route('POST', '/api/v1/runtime/maintenance/run', async (request) => {
     const purged = dependencies.store.purgeArchived(project(request), optionalText(body(request).before, 'before') ?? new Date().toISOString())
-    const paths = purged.orphaned_artifact_paths
-    if (!Array.isArray(paths) || paths.some((entry) => typeof entry !== 'string')) fail('DATABASE_CORRUPT', 503, 'Maintenance returned invalid Artifact paths.')
-    return { data: { ...purged, files: await dependencies.artifacts.remove(paths as readonly string[]) } }
+    const files = await applyPurge(purged, dependencies.artifacts, dependencies.executor)
+    // purged_calls is an instruction for applyPurge, not part of the Route response.
+    return { data: { purged_tasks: purged.purged_tasks, orphaned_artifact_paths: purged.orphaned_artifact_paths, files } }
   })
   route('GET', '/api/v1/runtime/storage', () => ({ data: dependencies.store.storageStats() }))
 

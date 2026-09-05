@@ -6,13 +6,13 @@
 
 ## 项目状态
 
-`lens-core` 是 Lens Harness 的后端核心仓库。仓库包含 TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server 和 Node.js 入口。当前执行基线是项目代码及其配套的 migration、配置、脚本和可复核运行结果；以项目代码为根。`docs/architecture/` 只记录设计意图和验收参考，不是执行基线。历史测试文档保留用于追溯，不代表当前仓库必须保留测试套件。
+`lens-core` 是 Lens Harness 的 Kernel/Server 后端仓库，TypeScript/ESM 实现、SQLite migration、HTTP/SSE Server 和 Node.js 入口都在仓库根目录下。Executor——独立 gRPC 进程，文件/终端/Git/搜索 Capability 的唯一校验边界——是完全独立的仓库 [`lens-remote-executor`](https://github.com/LensAgent/lens-remote-executor)，与本仓库没有共享代码、没有共享 workspace、没有相互源码依赖，只通过 gRPC 端口通信。`proto/executor.proto` 是本仓库分发的 gRPC 契约副本，`lens-remote-executor` 侧维护另一份独立副本；修改 RPC 契约时必须同步修改两侧，两个仓库分开后没有自动检测这种漂移的 CI 机制。当前执行基线是项目代码及其配套的 migration、配置、脚本和可复核运行结果；以项目代码为根。`docs/architecture/` 只记录设计意图和验收参考，不是执行基线。历史测试文档保留用于追溯，不代表当前仓库必须保留测试套件。
 
 v1 声明支持 Windows、Linux 和 macOS。Windows 11 x64 与 Linux x64 是当前验收架构；macOS 按现有 `darwin-x64` 和 `darwin-arm64` Adapter Manifest 分别验收。不得把未验收的其他 CPU 架构写成已支持。
 
 ## 执行基线与文档角色
 
-- 以项目源码、`packages/` 合同、SQLite migration、配置 Schema、`package.json` 脚本和可复核运行结果判断当前实际行为。
+- 以项目源码、`src/contracts/` 合同、SQLite migration、配置 Schema、`package.json` 脚本和可复核运行结果判断当前实际行为。
 - 使用 [Level 1 架构](./docs/architecture/harness-level1-architecture.md)、[Level 2 架构](./docs/architecture/harness-level2-architecture.md) 和 [Level 3 架构](./docs/architecture/harness-level3-architecture.md) 了解设计意图、术语和验收问题。它们不是执行基线，也不能证明代码已经实现其中的行为。
 - 使用 [CONTEXT.md](./CONTEXT.md) 统一术语，不把它当作实现合同。
 - 把 `waste/` 视为历史资料。不得把其中内容当作当前规范。
@@ -32,11 +32,13 @@ Architecture 与代码冲突时，以代码确认当前实际行为，并把差�
 | Store Command、事务、Cancel、shutdown、Recovery | [06 事务与恢复](./docs/architecture/harness-level3/06-transactions-and-recovery.md) |
 | 错误、Snapshot、RuntimeEvent、日志、指标 | [07 错误、事件和监控](./docs/architecture/harness-level3/07-errors-events-observability.md) |
 | 测试、性能、兼容和发布 | [08 测试与交付](./docs/architecture/harness-level3/08-testing-and-delivery.md) |
+| 文件变更记录、`revert_call`、文件历史存储归属 | [09 文件变更记录与 Revert 的存储决策](./docs/architecture/harness-level3/09-file-snapshot-storage-decision.md) |
 
 ## 架构设计意图（非执行基线）
 
 以下条目摘要自 Architecture，仅用于对照实现和识别文档偏差。它们不是当前执行约束，也不证明代码已经实现对应行为；与代码冲突时，以代码为准。
 
+- 事实来源按归属划分：Call 语义的事实来源是 Core 的 SQLite；文件事实与文件历史的事实来源是 Executor。`write_file`/`edit_file` 的修改前后字节、内容哈希和顺序全部由 Executor 持久化（Workspace 之外的 Git 对象库），Core 只持有 `call_id` 并通过 `RevertCall` 请求还原；Core 不保存文件字节、内容哈希或 patch。因此 Executor 有持久状态，并要求 PATH 上有 `git`。
 - Access 只根据 pair 文件中的客户端标识或浏览器指纹放行。该机制是设备白名单，不是强身份认证。
 - loopback 和 LAN 都允许 HTTP 或 HTTPS。启用 TLS 时不得静默回退到 HTTP。
 - 一个 Task 可以有多个 Root Agent。Root Agent 和 Subagent 必须使用同一个实体和执行模型。
@@ -75,7 +77,7 @@ Architecture 与代码冲突时，以代码确认当前实际行为，并把差�
 6. 使用仓库实际存在的脚本验证。
 7. 检查最终差异、链接、术语和未提交文件。
 
-必须从 `package.json` 和 `pnpm-lock.yaml` 读取实际命令及版本。当前脚本包括 `pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run secret-scan`、`pnpm run dev` 和 `pnpm start`；不得编造其他命令。
+必须从 `package.json` 和 `pnpm-lock.yaml` 读取实际命令及版本。当前脚本包括 `pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run secret-scan`、`pnpm run dev`、`pnpm run start` 和 `pnpm run storage:rebuild`。不得编造其他命令。Executor（`lens-remote-executor` 仓库）的脚本和命令不在本仓库范围内。
 
 ## 测试与交付
 

@@ -233,6 +233,11 @@ CREATE TABLE IF NOT EXISTS result_artifacts (
   PRIMARY KEY(result_id, artifact_id)
 ) STRICT;
 
+-- No table for write_file/edit_file file history: it belongs to the Executor, which owns the files
+-- and therefore the only authoritative view of what they contained. Core keeps Call semantics and
+-- asks the Executor to revert by call_id. See
+-- docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
+
 CREATE TABLE IF NOT EXISTS context_turn_groups (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,

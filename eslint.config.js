@@ -3,7 +3,7 @@ import { defineConfig } from 'eslint/config'
 import tseslint from 'typescript-eslint'
 
 export default defineConfig(
-  { ignores: ['dist/**', 'data/**'] },
+  { ignores: ['**/dist/**', '**/data/**'] },
   eslint.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
   {
@@ -21,7 +21,7 @@ export default defineConfig(
     }
   },
   {
-    files: ['apps/lens/src/http/server.ts'],
+    files: ['src/http/server.ts'],
     rules: { '@typescript-eslint/require-await': 'off' }
   },
   {

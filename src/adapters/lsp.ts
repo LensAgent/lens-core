@@ -3,7 +3,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
-import { LspProcess } from '../../../execution/src/lsp-process.js'
+import { LspProcess } from '../execution/lsp-process.js'
 import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
 
@@ -124,7 +124,7 @@ export function lspCapabilities(config: NonNullable<HarnessConfig['lspServers']>
     adapter,
     manifest: capabilityManifest(definition, ['read_only', 'workspace_write']),
     effect: (input) => writeMethods.has(string(object(input).method)) ? 'workspace_write' : 'read_only',
-    claims: (input: Json, paths: readonly string[]) => [{ resource: paths[0] ?? '*', mode: writeMethods.has(string(object(input).method)) ? 'write' : 'read' }]
+    claims: (context) => [{ resource: context.workspacePaths[0] ?? '*', mode: writeMethods.has(string(object(context.arguments).method)) ? 'write' : 'read' }]
   }]
 }
 

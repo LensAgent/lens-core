@@ -302,7 +302,7 @@ export class Store {
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
       if (current.archived_at === null) fail('TASK_NOT_ARCHIVED', 409, 'Archive the Task before deleting it.')
-      return { orphaned_artifact_paths: this.#purgeTaskRows([taskId]) }
+      return this.#purgeTaskRows([taskId])
     })
   }
 
@@ -1570,7 +1570,7 @@ export class Store {
   purgeArchived(projectId: string, before: string): Document {
     return this.#write(projectId, refs(['maintenance', projectId]), () => {
       const tasks = this.#all('SELECT id FROM tasks WHERE project_id = ? AND archived_at IS NOT NULL AND archived_at < ?', projectId, before).map((row) => String(row.id))
-      return { purged_tasks: tasks.length, orphaned_artifact_paths: this.#purgeTaskRows(tasks) }
+      return { purged_tasks: tasks.length, ...this.#purgeTaskRows(tasks) }
     })
   }
 
@@ -1690,13 +1690,22 @@ export class Store {
     this.#touchContext(agentId)
   }
 
-  #purgeTaskRows(taskIds: readonly string[]): readonly string[] {
+  // Returns what the caller still has to clean up outside the transaction: Artifact files on disk,
+  // and the Calls whose file history the Executor is still holding. Neither can happen in here --
+  // Store transactions do no file or network I/O.
+  #purgeTaskRows(taskIds: readonly string[]): { readonly orphaned_artifact_paths: readonly string[]; readonly purged_calls: readonly Json[] } {
     for (const taskId of taskIds) {
       const references = this.#count(`SELECT COUNT(*) AS count FROM context_items ci JOIN agents target ON target.id = ci.agent_id WHERE ci.kind = 'result' AND target.task_id != ? AND ci.source_id IN (SELECT r.id FROM results r JOIN calls c ON c.id = r.call_id WHERE c.agent_id IN (SELECT id FROM agents WHERE task_id = ?))`, taskId, taskId)
       if (references > 0) fail('TASK_REFERENCED', 409, 'The archived Task has cross-Task Result references.')
     }
     const placeholders = taskIds.map(() => '?').join(',') || "''"
-    const candidateArtifacts = this.#all(`SELECT DISTINCT a.id, a.relative_path FROM artifacts a JOIN result_artifacts ra ON ra.artifact_id = a.id JOIN results r ON r.id = ra.result_id JOIN calls c ON c.id = r.call_id JOIN agents owner ON owner.id = c.agent_id WHERE owner.task_id IN (${placeholders})`, ...taskIds)
+    const purgedCalls = this.#all(`SELECT id, workspace_id FROM calls WHERE agent_id IN (SELECT id FROM agents WHERE task_id IN (${placeholders}))`, ...taskIds)
+      .map((row) => ({ call_id: String(row.id), workspace_id: String(row.workspace_id) }))
+    const candidateArtifacts = this.#all(`
+      SELECT DISTINCT a.id, a.relative_path FROM artifacts a WHERE a.id IN (
+        SELECT ra.artifact_id FROM result_artifacts ra JOIN results r ON r.id = ra.result_id JOIN calls c ON c.id = r.call_id JOIN agents owner ON owner.id = c.agent_id WHERE owner.task_id IN (${placeholders})
+      )
+    `, ...taskIds)
     this.#database.prepare(`DELETE FROM calls WHERE agent_id IN (SELECT id FROM agents WHERE task_id IN (${placeholders}))`).run(...taskIds)
     const removeTask = this.#database.prepare('DELETE FROM tasks WHERE id = ?')
     for (const taskId of taskIds) removeTask.run(taskId)
@@ -1710,7 +1719,7 @@ export class Store {
       this.#database.prepare('DELETE FROM artifacts WHERE id = ?').run(artifactId)
       if (this.#count('SELECT COUNT(*) AS count FROM artifacts WHERE relative_path = ?', relativePath) === 0) orphanedPaths.add(relativePath)
     }
-    return [...orphanedPaths]
+    return { orphaned_artifact_paths: [...orphanedPaths], purged_calls: purgedCalls }
   }
 
   #insertContextMessage(
@@ -1864,7 +1873,7 @@ function doc(row: Row): Document {
   return result
 }
 
-const booleans = new Set(['is_default', 'visible', 'locked', 'complete', 'loaded', 'truncated', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending'])
+const booleans = new Set(['is_default', 'visible', 'locked', 'complete', 'loaded', 'truncated', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending', 'existed_before'])
 
 function refs(...entries: readonly (readonly [string, string])[]): readonly EntityRef[] {
   return entries.map(([type, entryId]) => ({ type, id: entryId }))

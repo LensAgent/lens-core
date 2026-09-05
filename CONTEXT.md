@@ -2,13 +2,13 @@
 
 # Lens 统一语境
 
-本文汇总 `lens-core` 的统一术语、状态和对象关系，用于检索和沟通。本文不是实现合同；当前执行行为以项目源码、`apps/lens/src/store/schema.ts`、配置和可复核运行结果为准。2026-09-01 完整重写直接创建新 Schema，不读取旧 migration；本文件保留的更细设计术语只作为设计语境。
+本文汇总 `lens-core` 的统一术语、状态和对象关系，用于检索和沟通。本文不是实现合同；当前执行行为以项目源码、`src/store/schema.ts`、配置和可复核运行结果为准。2026-09-01 完整重写直接创建新 Schema，不读取旧 migration；本文件保留的更细设计术语只作为设计语境。
 
 ## 执行基线与文档角色
 
 | 文档 | 作用 |
 |---|---|
-| 项目源码、`packages/` 合同、`apps/lens/src/store/schema.ts`、配置、脚本和运行结果 | 当前执行基线，以项目代码为根 |
+| 项目源码、`src/contracts/` 合同、`src/store/schema.ts`、配置、脚本和运行结果 | 当前执行基线，以项目代码为根 |
 | [Level 1 架构](./docs/architecture/harness-level1-architecture.md)、[Level 2 架构](./docs/architecture/harness-level2-architecture.md)、[Level 3 架构](./docs/architecture/harness-level3-architecture.md) | 设计意图和验收参考，不是执行基线 |
 | `CONTEXT.md` | 术语索引，不替代代码或 Architecture |
 
@@ -326,6 +326,10 @@ Architecture 与代码冲突时，以代码确认当前行为，并记录文档�
 普通 Call 的 Adapter 错误、validation error、超时、非零退出或 Result normalizer 错误都必须形成规范化 Result，并使用对应 `outcome`。只要模型流本身仍可完成，该失败不终结 Step 或 Run。系统等待本 Step 全部 Call 终态，再整批 Yield。
 
 **Artifact**：Result 或 Context 引用的文件内容。多个 Agent 可以引用同一个 Result 或 Artifact。
+
+**File History**：`write_file`/`edit_file` 每次改动的修改前后字节，由 Executor 持久化在 Workspace 之外、Executor 独占的 Git 对象库中，按 `(workspace_id, call_id)` 定位。它不是 Artifact，也不进入 Result：模型永远看不到它，也不计入 `outputLimitBytes`。Core 不保存文件字节、内容哈希或 patch。
+
+**Revert**：把一个或多个既有 `write_file`/`edit_file` Call 改过的文件还原到该 Call 之前的状态，由 `revert_call` Capability 触发、Executor 执行。还原前对每个路径校验磁盘内容仍是该 Call 写下的那份；不符则整批拒绝并报告冲突，除非显式 `force`。`terminal_command_run`/`git_run` 不记录、不可 revert。revert 自身也是一次被记录的改动，因此可以被 revert。
 
 **Worker**：进程类 Capability 使用的普通 OS 子进程。它支持固定工作目录、超时、取消和输出限制。Harness 不承诺 OS 隔离。
 

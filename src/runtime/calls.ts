@@ -64,7 +64,7 @@ export class CallRuntime {
       const workspacePaths = strings(workspace.paths)
       const argumentsValue = jsonValue(call.input)
       const validationArguments = originalArguments(argumentsValue)
-      const claims = this.registry.claims(capabilityId, validationArguments, workspacePaths)
+      const claims = this.registry.claims(capabilityId, { projectId, workspaceId: string(call.workspace_id), workspacePaths, arguments: validationArguments })
       const executionSignal = await this.scheduler.acquire(
         callId,
         definition.adapterId,
@@ -81,6 +81,7 @@ export class CallRuntime {
         capabilityId,
         arguments: capabilityId === 'ask_user' || capabilityId.startsWith('mcp:') ? argumentsValue : validationArguments,
         workspacePaths,
+        workspaceId: string(call.workspace_id),
         ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
         signal: executionSignal
       }, validationArguments)
