@@ -124,6 +124,8 @@ Project Registry 的 `project_id` 使用 `project:<uuid>` 领域格式，但自�
 
 Executor 是 Workspace 路径的唯一校验边界。Project 创建和 Workspace 创建/更新先由 Executor 校验目录存在性、允许父目录、真实路径和去重，再把已解析路径交给 Registry 或 Store；Store transaction 不调用 Executor。文件、命令、Git、glob、grep、LSP 和并发 Resource Claim 都必须接收绑定 Agent 的 ordered Workspace paths。Root Agent 默认绑定 Project 默认 Workspace，Subagent/Fork 继承来源 Agent Workspace，空闲 Agent 才能切换到同一 Project 的其他 Workspace。Direct Call 没有 Agent 时使用 Project 默认 Workspace。
 
+Executor 持有跨请求状态：`write_file`/`edit_file` 的文件历史存放在 Workspace 之外、由 Executor 独占的 Git 对象库中（`EXECUTOR_STATE_DIR`），`revert_call` 通过 `RevertCall` 由 Executor 执行。Core 不保存文件字节、内容哈希或 patch，只持有 `call_id`。一个状态目录只允许一个 Executor 进程，`git` 因此是 Executor 的部署前置条件。设计与取舍见 [09 文件变更记录与 Revert 的存储决策](./09-file-snapshot-storage-decision.md)。
+
 `projects.root` 和安装根目录不是同一概念。前者只是迁移兼容列并固定为 `.`；后者用于配置、migration、SQLite 和进程级共享资源。Workspace 路径边界由 Executor 的真实路径检查提供，不构成 OS Sandbox。
 
 ## 5. 依赖方向

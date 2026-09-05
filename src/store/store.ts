@@ -13,12 +13,6 @@ interface PageOptions {
   readonly limit: number
 }
 
-export interface FileSnapshotEntry {
-  readonly relativePath: string
-  readonly existedBefore: boolean
-  readonly artifactId?: string
-}
-
 interface AgentCreate {
   readonly taskId: string
   readonly sessionId: string
@@ -308,7 +302,7 @@ export class Store {
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
       if (current.archived_at === null) fail('TASK_NOT_ARCHIVED', 409, 'Archive the Task before deleting it.')
-      return { orphaned_artifact_paths: this.#purgeTaskRows([taskId]) }
+      return this.#purgeTaskRows([taskId])
     })
   }
 
@@ -1113,11 +1107,7 @@ export class Store {
     })
   }
 
-  // `fileSnapshots` is committed in the same transaction as the terminal state: a Call that
-  // reports a successful file change must never be observable without the record needed to revert
-  // it (the Artifact bytes those entries point at must therefore already be on disk -- see
-  // CallRuntime#fileSnapshotEntries).
-  completeCall(projectId: string, callId: string, outcome: string, content: Json, errorCode: string | null = null, errorMessage: string | null = null, artifacts: readonly string[] = [], truncated = false, fileSnapshots: readonly FileSnapshotEntry[] = []): { readonly call: Document; readonly result: Document } {
+  completeCall(projectId: string, callId: string, outcome: string, content: Json, errorCode: string | null = null, errorMessage: string | null = null, artifacts: readonly string[] = [], truncated = false): { readonly call: Document; readonly result: Document } {
     const resultId = id('result')
     const timestamp = now()
     return this.#write(projectId, refs(['call', callId], ['result', resultId]), () => {
@@ -1128,7 +1118,6 @@ export class Store {
         .run(resultId, callId, outcome, json(content), truncated ? 1 : 0, errorCode, errorMessage, timestamp)
       const link = this.#database.prepare('INSERT INTO result_artifacts(result_id, artifact_id) VALUES (?, ?)')
       for (const artifactId of artifacts) link.run(resultId, artifactId)
-      this.#insertFileSnapshots(callId, fileSnapshots, timestamp)
       return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
     })
   }
@@ -1139,12 +1128,6 @@ export class Store {
     owned(call, 'project_id', projectId)
     const artifacts = this.#all(`SELECT a.* FROM artifacts a JOIN result_artifacts ra ON ra.artifact_id = a.id WHERE ra.result_id = ? ORDER BY a.created_at, a.id`, resultId).map(doc)
     return { ...doc(row), artifacts }
-  }
-
-  getCallFileSnapshots(projectId: string, callId: string): readonly Document[] {
-    const call = this.#require('calls', callId)
-    owned(call, 'project_id', projectId)
-    return this.#all('SELECT * FROM call_file_snapshots WHERE call_id = ? ORDER BY ordinal', callId).map(doc)
   }
 
   includeResult(projectId: string, resultId: string, agentId: string, expectedContextRevision: number): Document {
@@ -1566,7 +1549,7 @@ export class Store {
   storageStats(): Document {
     const pageCount = Number(this.#one('PRAGMA page_count').page_count)
     const pageSize = Number(this.#one('PRAGMA page_size').page_size)
-    const tables = ['projects', 'workspaces', 'tasks', 'sessions', 'agents', 'messages', 'runs', 'steps', 'model_attempts', 'calls', 'results', 'artifacts', 'call_file_snapshots', 'context_items']
+    const tables = ['projects', 'workspaces', 'tasks', 'sessions', 'agents', 'messages', 'runs', 'steps', 'model_attempts', 'calls', 'results', 'artifacts', 'context_items']
     return {
       bytes: pageCount * pageSize,
       tables: Object.fromEntries(tables.map((table) => [table, this.#count(`SELECT COUNT(*) AS count FROM ${table}`)]))
@@ -1577,7 +1560,7 @@ export class Store {
     const tables = [
       'instance', 'projects', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'messages',
       'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
-      'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'call_file_snapshots', 'context_turn_groups',
+      'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
       'context_items', 'context_overrides', 'projection_decisions', 'capability_assignments', 'capability_loads',
       'agent_plans', 'ingress_requests', 'side_effect_ledgers'
     ]
@@ -1587,7 +1570,7 @@ export class Store {
   purgeArchived(projectId: string, before: string): Document {
     return this.#write(projectId, refs(['maintenance', projectId]), () => {
       const tasks = this.#all('SELECT id FROM tasks WHERE project_id = ? AND archived_at IS NOT NULL AND archived_at < ?', projectId, before).map((row) => String(row.id))
-      return { purged_tasks: tasks.length, orphaned_artifact_paths: this.#purgeTaskRows(tasks) }
+      return { purged_tasks: tasks.length, ...this.#purgeTaskRows(tasks) }
     })
   }
 
@@ -1707,32 +1690,22 @@ export class Store {
     this.#touchContext(agentId)
   }
 
-  // Records the pre-Call file state captured by write_file/edit_file so a future revert can
-  // restore it (terminal_command_run/git_run are not tracked). Not part of the Result: never
-  // visible to the model, not subject to a Capability's outputLimitBytes. Private and
-  // transaction-only on purpose: the only caller is completeCall, so the record cannot be
-  // committed separately from the terminal state it belongs to.
-  #insertFileSnapshots(callId: string, entries: readonly FileSnapshotEntry[], timestamp: string): void {
-    if (entries.length === 0) return
-    const insert = this.#database.prepare('INSERT INTO call_file_snapshots(id, call_id, relative_path, existed_before, artifact_id, ordinal, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    entries.forEach((entry, ordinal) => {
-      insert.run(id('snapshot'), callId, entry.relativePath, entry.existedBefore ? 1 : 0, entry.artifactId ?? null, ordinal, timestamp)
-    })
-  }
-
-  #purgeTaskRows(taskIds: readonly string[]): readonly string[] {
+  // Returns what the caller still has to clean up outside the transaction: Artifact files on disk,
+  // and the Calls whose file history the Executor is still holding. Neither can happen in here --
+  // Store transactions do no file or network I/O.
+  #purgeTaskRows(taskIds: readonly string[]): { readonly orphaned_artifact_paths: readonly string[]; readonly purged_calls: readonly Json[] } {
     for (const taskId of taskIds) {
       const references = this.#count(`SELECT COUNT(*) AS count FROM context_items ci JOIN agents target ON target.id = ci.agent_id WHERE ci.kind = 'result' AND target.task_id != ? AND ci.source_id IN (SELECT r.id FROM results r JOIN calls c ON c.id = r.call_id WHERE c.agent_id IN (SELECT id FROM agents WHERE task_id = ?))`, taskId, taskId)
       if (references > 0) fail('TASK_REFERENCED', 409, 'The archived Task has cross-Task Result references.')
     }
     const placeholders = taskIds.map(() => '?').join(',') || "''"
+    const purgedCalls = this.#all(`SELECT id, workspace_id FROM calls WHERE agent_id IN (SELECT id FROM agents WHERE task_id IN (${placeholders}))`, ...taskIds)
+      .map((row) => ({ call_id: String(row.id), workspace_id: String(row.workspace_id) }))
     const candidateArtifacts = this.#all(`
       SELECT DISTINCT a.id, a.relative_path FROM artifacts a WHERE a.id IN (
         SELECT ra.artifact_id FROM result_artifacts ra JOIN results r ON r.id = ra.result_id JOIN calls c ON c.id = r.call_id JOIN agents owner ON owner.id = c.agent_id WHERE owner.task_id IN (${placeholders})
-        UNION
-        SELECT cfs.artifact_id FROM call_file_snapshots cfs JOIN calls c ON c.id = cfs.call_id JOIN agents owner ON owner.id = c.agent_id WHERE cfs.artifact_id IS NOT NULL AND owner.task_id IN (${placeholders})
       )
-    `, ...taskIds, ...taskIds)
+    `, ...taskIds)
     this.#database.prepare(`DELETE FROM calls WHERE agent_id IN (SELECT id FROM agents WHERE task_id IN (${placeholders}))`).run(...taskIds)
     const removeTask = this.#database.prepare('DELETE FROM tasks WHERE id = ?')
     for (const taskId of taskIds) removeTask.run(taskId)
@@ -1740,14 +1713,13 @@ export class Store {
     for (const artifact of candidateArtifacts) {
       const artifactId = String(artifact.id)
       const linked = this.#count('SELECT COUNT(*) AS count FROM result_artifacts WHERE artifact_id = ?', artifactId)
-        + this.#count('SELECT COUNT(*) AS count FROM call_file_snapshots WHERE artifact_id = ?', artifactId)
       const overridden = this.#count(`SELECT COUNT(*) AS count FROM context_overrides WHERE target_kind = 'artifact' AND target_id = ?`, artifactId)
       if (linked !== 0 || overridden !== 0) continue
       const relativePath = String(artifact.relative_path)
       this.#database.prepare('DELETE FROM artifacts WHERE id = ?').run(artifactId)
       if (this.#count('SELECT COUNT(*) AS count FROM artifacts WHERE relative_path = ?', relativePath) === 0) orphanedPaths.add(relativePath)
     }
-    return [...orphanedPaths]
+    return { orphaned_artifact_paths: [...orphanedPaths], purged_calls: purgedCalls }
   }
 
   #insertContextMessage(

@@ -1,6 +1,5 @@
-import { basename } from 'node:path'
-import { LensError, UserInputRequiredError, fail, type FileSnapshotOutput, type Json } from '../core/domain.js'
-import type { Document, FileSnapshotEntry, Store } from '../store/store.js'
+import { LensError, UserInputRequiredError, fail, type Json } from '../core/domain.js'
+import type { Document, Store } from '../store/store.js'
 import type { ArtifactStore } from './artifacts.js'
 import type { CapabilityRegistry } from './capabilities.js'
 import type { Scheduler } from './scheduler.js'
@@ -65,7 +64,7 @@ export class CallRuntime {
       const workspacePaths = strings(workspace.paths)
       const argumentsValue = jsonValue(call.input)
       const validationArguments = originalArguments(argumentsValue)
-      const claims = this.registry.claims(capabilityId, validationArguments, workspacePaths)
+      const claims = this.registry.claims(capabilityId, { projectId, workspaceId: string(call.workspace_id), workspacePaths, arguments: validationArguments })
       const executionSignal = await this.scheduler.acquire(
         callId,
         definition.adapterId,
@@ -82,15 +81,15 @@ export class CallRuntime {
         capabilityId,
         arguments: capabilityId === 'ask_user' || capabilityId.startsWith('mcp:') ? argumentsValue : validationArguments,
         workspacePaths,
+        workspaceId: string(call.workspace_id),
         ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
         signal: executionSignal
       }, validationArguments)
       const normalized = normalizeOutput(output, definition.outputLimitBytes)
       const artifactIds = await this.artifacts.save(projectId, normalized.artifacts)
-      const fileSnapshots = await this.#fileSnapshotEntries(projectId, output.fileSnapshots ?? [])
       if (this.store.getCall(projectId, callId).state === 'RUNNING') {
         const outcome = output.outcome ?? 'success'
-        this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, artifactIds, normalized.truncated, fileSnapshots)
+        this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, artifactIds, normalized.truncated)
       }
     } catch (error) {
       let current = this.store.getCall(projectId, callId)
@@ -112,37 +111,6 @@ export class CallRuntime {
     } finally {
       if (acquired) this.scheduler.release(callId)
     }
-  }
-
-  // Stores the pre-Call file state captured by write_file/edit_file for a future revert
-  // (terminal_command_run/git_run are not tracked -- see
-  // docs/architecture/harness-level3/09-file-snapshot-storage-decision.md). Snapshot bytes (a
-  // runtime/textdiff.ts patch, not the raw file content -- see FileSnapshotOutput) go through the
-  // same content-addressed, gzip-on-disk Artifact store as oversized Result content, but are
-  // linked from call_file_snapshots, not result_artifacts: they must stay out of the model-visible
-  // Result and its Artifact list.
-  //
-  // Only the Artifact bytes are written here. The rows that reference them are inserted by
-  // completeCall, inside the transaction that makes the Call TERMINAL: writing the file change and
-  // being able to revert it must become visible together, or a crash in between would leave a
-  // successful Call whose change is on disk and permanently unrevertable, with nothing recorded to
-  // detect that from. Artifact bytes are safe to write early -- an unreferenced Artifact is
-  // recoverable garbage, a missing snapshot row is not.
-  async #fileSnapshotEntries(projectId: string, snapshots: readonly FileSnapshotOutput[]): Promise<readonly FileSnapshotEntry[]> {
-    if (snapshots.length === 0) return []
-    const withContent = snapshots.filter((snapshot) => snapshot.existedBefore)
-    const artifactIds = await this.artifacts.save(projectId, withContent.map((snapshot) => ({
-      name: basename(snapshot.relativePath) || 'file',
-      mediaType: 'application/x-lens-file-patch',
-      bytes: Buffer.from(snapshot.patch ?? '', 'utf8')
-    })))
-    let index = 0
-    return snapshots.map((snapshot) => {
-      if (!snapshot.existedBefore) return { relativePath: snapshot.relativePath, existedBefore: false }
-      const artifactId = artifactIds[index++]
-      if (artifactId === undefined) fail('DATABASE_CORRUPT', 503, 'A file snapshot artifact is missing.')
-      return { relativePath: snapshot.relativePath, existedBefore: true, artifactId }
-    })
   }
 }
 

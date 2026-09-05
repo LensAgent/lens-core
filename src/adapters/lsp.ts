@@ -124,7 +124,7 @@ export function lspCapabilities(config: NonNullable<HarnessConfig['lspServers']>
     adapter,
     manifest: capabilityManifest(definition, ['read_only', 'workspace_write']),
     effect: (input) => writeMethods.has(string(object(input).method)) ? 'workspace_write' : 'read_only',
-    claims: (input: Json, paths: readonly string[]) => [{ resource: paths[0] ?? '*', mode: writeMethods.has(string(object(input).method)) ? 'write' : 'read' }]
+    claims: (context) => [{ resource: context.workspacePaths[0] ?? '*', mode: writeMethods.has(string(object(context.arguments).method)) ? 'write' : 'read' }]
   }]
 }
 
