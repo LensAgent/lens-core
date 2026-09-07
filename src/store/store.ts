@@ -747,7 +747,26 @@ export class Store {
   getMessage(projectId: string, messageId: string): Document {
     const row = this.#require('messages', messageId)
     this.#ownedAgent(String(row.agent_id), projectId)
-    return doc(row)
+    return this.#message(doc(row))
+  }
+
+  /**
+   * 02A `MessageDocument`. The column is `content` but the documented body field is `body_text`,
+   * which is what a client renders, so message bodies arrived under a name nobody reads. `origin`
+   * distinguishes a model turn from a user turn and from one Agent writing to another; it is
+   * derived from the role and `source_agent_id` rather than stored.
+   */
+  #message(message: Document): Document {
+    const role = stringField(message.role)
+    const fromAgent = typeof message.source_agent_id === 'string'
+    return {
+      ...message,
+      body_text: typeof message.content === 'string' ? message.content : '',
+      origin: fromAgent ? 'agent' : role === 'assistant' ? 'llm' : role === 'system' ? 'system' : role === 'tool' ? 'agent' : 'user',
+      origin_agent_id: typeof message.source_agent_id === 'string' ? message.source_agent_id : null,
+      // No column carries structured model output yet; `null` says so rather than reusing metadata.
+      structured: null
+    }
   }
 
   enqueueMessage(projectId: string, agentId: string, content: string, sourceAgentId?: string, ingress?: IngressCommand): { readonly message: Document; readonly pending: Document; readonly run: Document } {

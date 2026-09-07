@@ -457,10 +457,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       .send(content)
   })
 
-  route('POST', '/api/v1/context-items/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getContextItem(project(request), entry)) }))
-  route('POST', '/api/v1/messages/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getMessage(project(request), entry)) }))
-  route('POST', '/api/v1/results/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getResult(project(request), entry)) }))
-  route('POST', '/api/v1/calls/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getCall(project(request), entry)) }))
+  route('POST', '/api/v1/context-items/batch', (request) => ({ data: batchRead(request, 'context_item_ids', (id) => dependencies.store.getContextItem(project(request), id), dependencies) }))
+  route('POST', '/api/v1/messages/batch', (request) => ({ data: batchRead(request, 'message_ids', (id) => dependencies.store.getMessage(project(request), id), dependencies) }))
+  route('POST', '/api/v1/results/batch', (request) => ({ data: batchRead(request, 'result_ids', (id) => dependencies.store.getResult(project(request), id), dependencies) }))
+  route('POST', '/api/v1/calls/batch', (request) => ({ data: batchRead(request, 'call_ids', (id) => dependencies.store.getCall(project(request), id), dependencies) }))
 
   // What revert_call would do to these Calls, without doing it. POST because the input is a set of
   // Call ids; it writes nothing. The answer is a preview: any later write can invalidate it, and the
@@ -881,6 +881,43 @@ function archiveMode(request: FastifyRequest): 'active' | 'archived' | 'all' {
   return value === 'archived' || value === 'all' ? value : 'active'
 }
 
+/** The documented id field for a batch read Route, which names the entity rather than using `ids`. */
+function batchIdField(path: string): string {
+  if (path === '/api/v1/context-items/batch') return 'context_item_ids'
+  if (path === '/api/v1/messages/batch') return 'message_ids'
+  if (path === '/api/v1/results/batch') return 'result_ids'
+  return 'call_ids'
+}
+
+/**
+ * 02A `BatchReadResponse<T>`. An id that does not resolve belongs in `missing_ids` rather than
+ * failing the whole batch: the caller asked about a set, and one deleted member should not cost it
+ * the rest.
+ */
+function batchRead(
+  request: FastifyRequest,
+  field: string,
+  read: (id: string) => Json,
+  dependencies: Dependencies
+): Readonly<Record<string, Json>> {
+  const items: Json[] = []
+  const missing: string[] = []
+  for (const id of strings(body(request)[field], field)) {
+    try {
+      items.push(read(id))
+    } catch (error) {
+      if (error instanceof LensError && error.status === 404) missing.push(id)
+      else throw error
+    }
+  }
+  return {
+    items,
+    missing_ids: missing,
+    state_revision: String(dependencies.store.stateRevision()),
+    generated_at: new Date().toISOString()
+  }
+}
+
 function recordWindow(items: readonly RuntimeRecord[], limit: number): Readonly<Record<string, Json>> {
   return {
     items: items as unknown as Json,
@@ -1010,7 +1047,10 @@ function requestBody(method: string, path: string): Json | null {
   if (/\/calls\/:call_id\/(?:approve|reject|cancel)$/.test(path)) return objectSchema({ expected_revision: revisionSchema }, ['expected_revision'])
   if (path.endsWith('/calls/:call_id/answer')) return objectSchema({ expected_revision: revisionSchema, answer: {} }, ['expected_revision', 'answer'])
   if (path.endsWith('/results/:result_id/include')) return objectSchema({ agent_id: stringSchema, expected_context_revision: revisionSchema }, ['agent_id', 'expected_context_revision'])
-  if (path.endsWith('/batch')) return objectSchema({ ids: stringArraySchema }, ['ids'])
+  if (path.endsWith('/batch')) {
+    const field = batchIdField(path)
+    return objectSchema({ [field]: stringArraySchema }, [field])
+  }
   if (path.endsWith('/subagents')) return objectSchema({
     name: stringSchema,
     fork_context: { type: 'string', enum: ['full', 'compact', 'none'] },
