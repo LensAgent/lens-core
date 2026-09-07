@@ -1,0 +1,170 @@
+{
+  "recordedAt": "2026-09-07T14:28:05.001Z",
+  "node": "v24.16.0",
+  "synchronousMs": 2800.3377,
+  "timerDelayMs": 2800.8285,
+  "hottest": [
+    {
+      "frame": {
+        "functionName": "estimateTokens",
+        "scriptId": "418",
+        "url": "src/runtime/tokenizer.ts",
+        "lineNumber": 0,
+        "columnNumber": 137
+      },
+      "sampledSelfMs": 1024.468
+    },
+    {
+      "frame": {
+        "functionName": "prepareSource",
+        "scriptId": "417",
+        "url": "src/runtime/context.ts",
+        "lineNumber": 0,
+        "columnNumber": 658
+      },
+      "sampledSelfMs": 790.349
+    },
+    {
+      "frame": {
+        "functionName": "RegExp: [a-zA-Z0-9_]",
+        "scriptId": "0",
+        "url": "",
+        "lineNumber": -1,
+        "columnNumber": -1
+      },
+      "sampledSelfMs": 459.193
+    },
+    {
+      "frame": {
+        "functionName": "",
+        "scriptId": "196",
+        "url": "docs/2026-09-07-01/benchmarks/profile.mjs",
+        "lineNumber": -1,
+        "columnNumber": -1
+      },
+      "sampledSelfMs": 139.606
+    },
+    {
+      "frame": {
+        "functionName": "RegExp: \\s",
+        "scriptId": "0",
+        "url": "",
+        "lineNumber": -1,
+        "columnNumber": -1
+      },
+      "sampledSelfMs": 102.929
+    },
+    {
+      "frame": {
+        "functionName": "estimateRequest",
+        "scriptId": "418",
+        "url": "src/runtime/tokenizer.ts",
+        "lineNumber": 0,
+        "columnNumber": 682
+      },
+      "sampledSelfMs": 100.969
+    },
+    {
+      "frame": {
+        "functionName": "estimateTokens",
+        "scriptId": "418",
+        "url": "src/runtime/tokenizer.ts",
+        "lineNumber": 0,
+        "columnNumber": 137
+      },
+      "sampledSelfMs": 87.042
+    },
+    {
+      "frame": {
+        "functionName": "(garbage collector)",
+        "scriptId": "0",
+        "url": "",
+        "lineNumber": -1,
+        "columnNumber": -1
+      },
+      "sampledSelfMs": 72.447
+    },
+    {
+      "frame": {
+        "functionName": "post",
+        "scriptId": "197",
+        "url": "node:inspector",
+        "lineNumber": 114,
+        "columnNumber": 6
+      },
+      "sampledSelfMs": 26.998
+    },
+    {
+      "frame": {
+        "functionName": "RegExp: [a-zA-Z0-9_]",
+        "scriptId": "0",
+        "url": "",
+        "lineNumber": -1,
+        "columnNumber": -1
+      },
+      "sampledSelfMs": 15.467
+    },
+    {
+      "frame": {
+        "functionName": "RegExp: \\s",
+        "scriptId": "0",
+        "url": "",
+        "lineNumber": -1,
+        "columnNumber": -1
+      },
+      "sampledSelfMs": 4.924
+    },
+    {
+      "frame": {
+        "functionName": "dispatch",
+        "scriptId": "0",
+        "url": "",
+        "lineNumber": -1,
+        "columnNumber": -1
+      },
+      "sampledSelfMs": 1.54
+    },
+    {
+      "frame": {
+        "functionName": "_serialize",
+        "scriptId": "451",
+        "url": "node_modules/.pnpm/json-canonicalize@2.0.0/node_modules/json-canonicalize/bundles/index.umd.js",
+        "lineNumber": 7,
+        "columnNumber": 23
+      },
+      "sampledSelfMs": 1.512
+    },
+    {
+      "frame": {
+        "functionName": "first",
+        "scriptId": "417",
+        "url": "src/runtime/context.ts",
+        "lineNumber": 8,
+        "columnNumber": 722
+      },
+      "sampledSelfMs": 1.244
+    },
+    {
+      "frame": {
+        "functionName": "__name",
+        "scriptId": "418",
+        "url": "src/runtime/tokenizer.ts",
+        "lineNumber": 0,
+        "columnNumber": 47
+      },
+      "sampledSelfMs": 1.199
+    }
+  ],
+  "concurrency": [
+    {
+      "limit": 1,
+      "observedMax": 1,
+      "elapsedMs": 295.7319000000002
+    },
+    {
+      "limit": 4,
+      "observedMax": 4,
+      "elapsedMs": 73.69730000000027
+    }
+  ]
+}
