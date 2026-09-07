@@ -60,6 +60,37 @@ export class CapabilityRegistry {
     return [...this.#entries.values()].map((entry) => entry.definition).sort((left, right) => left.id.localeCompare(right.id))
   }
 
+  /**
+   * `CAP-01` `CapabilityCatalogEntry`: the documented, safe projection of the Registry.
+   *
+   * The Route used to return the internal `CapabilityDefinition` instead, which both used
+   * camelCase names the contract does not define -- so a client reading `capability_id`,
+   * `short_description` or `load_mode` got nothing -- and published the adapter id, the input JSON
+   * Schema and the output limit, none of which the catalog entry contains. Ordering follows 02A:
+   * `kind`, then `capability_id`, then `definition_version`.
+   */
+  catalog(): readonly Readonly<Record<string, Json>>[] {
+    return [...this.#entries.values()]
+      .map((entry) => ({
+        capability_id: entry.definition.id,
+        kind: entry.definition.kind ?? 'tool',
+        name: entry.definition.title,
+        short_description: entry.definition.description,
+        // The definition carries no hint list; an empty array states that rather than inventing
+        // tokens that would then rank search results.
+        search_hints: [] as readonly string[],
+        load_mode: entry.definition.loadMode,
+        model_surfaces: entry.definition.promptText === undefined
+          ? ['callable_schema']
+          : ['callable_schema', 'prompt_instruction'],
+        definition_version: entry.manifest.version,
+        definition_digest: entry.manifest.configSchemaDigest
+      }))
+      .sort((left, right) => left.kind.localeCompare(right.kind)
+        || left.capability_id.localeCompare(right.capability_id)
+        || left.definition_version.localeCompare(right.definition_version))
+  }
+
   manifests(): readonly AdapterManifest[] {
     return [...this.#entries.values()].map((entry) => entry.manifest).sort((left, right) => left.id.localeCompare(right.id))
   }

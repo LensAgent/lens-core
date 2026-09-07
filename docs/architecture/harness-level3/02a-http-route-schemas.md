@@ -361,6 +361,10 @@ export interface TaskSummary extends Revisioned {
   readonly task_id: string
   readonly project_id: string
   readonly title: string
+  // Task 触碰的 Workspace，按 workspace_id 升序。Task 自己没有 Workspace 字段，绑定在
+  // agents.workspace_id 上；一个 Task 可以有多个 Root Agent，因此这里是集合而不是单值，
+  // 没有 Agent 的 Task 返回空数组。Server 对整页一次解析，客户端不得按 Task 逐个查询。
+  readonly workspace_ids: readonly string[]
   readonly archived_at: string | null
   readonly purge_after: string | null
   readonly created_at: string
