@@ -10,6 +10,24 @@ import type { HarnessConfig } from '../config/schema.js'
 import type { RegisteredCapability, ResourceClaim } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
 
+/**
+ * Carries the Executor's gRPC status alongside the message. Without it every failure looked the
+ * same to callers, so a path the Executor deliberately rejected was reported as the Executor
+ * being unavailable -- a 503 marked retryable for a request that can never succeed.
+ */
+export class ExecutorCallError extends Error {
+  constructor(message: string, readonly grpcCode: number) {
+    super(message)
+    this.name = 'ExecutorCallError'
+  }
+
+  /** True when the Executor answered and refused, rather than failing to answer. */
+  get refused(): boolean {
+    return [grpc.status.INVALID_ARGUMENT, grpc.status.NOT_FOUND, grpc.status.ALREADY_EXISTS,
+      grpc.status.PERMISSION_DENIED, grpc.status.FAILED_PRECONDITION, grpc.status.OUT_OF_RANGE].includes(this.grpcCode)
+  }
+}
+
 type ObjectValue = Readonly<Record<string, unknown>>
 type Unary = (request: ObjectValue, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: ObjectValue) => void) => grpc.ClientUnaryCall
 type DynamicClient = grpc.Client & Readonly<Record<string, Unary>>
@@ -141,7 +159,7 @@ export class ExecutorClient implements CapabilityAdapter {
     if (invoke === undefined) fail('EXECUTOR_PROTOCOL_ERROR', 503, `Executor RPC ${method} is unavailable.`)
     return new Promise((resolveResult, reject) => {
       const call = invoke.call(this.#client, request, this.#metadata, { deadline: Date.now() + timeoutMs }, (error, response) => {
-        if (error !== null) reject(new Error(error.details || error.message))
+        if (error !== null) reject(new ExecutorCallError(error.details || error.message, error.code))
         else resolveResult(jsonValue(response))
       })
       signal?.addEventListener('abort', () => call.cancel(), { once: true })
