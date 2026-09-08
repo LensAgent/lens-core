@@ -1,0 +1,58 @@
+{
+  "recordedAt": "2026-09-08T01:13:57.139310+00:00",
+  "zipSha256": "c706c19d8fa1d12f122fdaec2c727ee9d0198f271439d49e5ab55df3a00ac38f",
+  "zipBytes": 71812,
+  "packFileCount": 33,
+  "verifiedChecksumEntries": 32,
+  "verifiedSourceFiles": 5,
+  "baseline": "98e8763c8f8ec2b12cc99cbf8db328b32a4a745f",
+  "currentHead": "12eb62cb14f5ebb692189ac157351ca2eb9f1a95",
+  "environment": {
+    "node": "v24.16.0",
+    "platform": "win32",
+    "arch": "x64",
+    "typescript": "5.9.3"
+  },
+  "commands": [
+    {
+      "command": [
+        "probes/run.cjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "command": [
+        "probes/cancellation-ablation.cjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "command": [
+        "probes/measure-context.cjs"
+      ],
+      "exitCode": 0
+    },
+    {
+      "command": [
+        "evals/analyze_pairs.py",
+        "--self-test"
+      ],
+      "exitCode": 0
+    }
+  ],
+  "same21ProbeFindings": true,
+  "same36ProtocolCases": true,
+  "toolExecutionsInFourArms": [
+    1,
+    1,
+    1,
+    0
+  ],
+  "modelCalls": 0,
+  "limits": [
+    "External Store/Adapter/Registry fixtures remain; not complete supported-runtime E2E.",
+    "Copied probe warning text still says Node22; actual environment fields and this receipt are authoritative.",
+    "No production patches applied; prototype outcomes do not validate the production state machine.",
+    "No model-quality or competitor performance benchmark; no fixture.py full corpus rerun."
+  ]
+}

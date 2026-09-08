@@ -1,0 +1,45 @@
+{
+  "kind": "2x2 deterministic mechanism ablation; NOT model task performance",
+  "baseline": "98e8763c8f8ec2b12cc99cbf8db328b32a4a745f",
+  "cells": [
+    {
+      "schedulerPatch": false,
+      "callRuntimePatch": false,
+      "toolExecutions": 1,
+      "outcome": "success",
+      "signalAbortedAtToolEntry": false,
+      "schedulerListenersAfter20Releases": 20
+    },
+    {
+      "schedulerPatch": false,
+      "callRuntimePatch": true,
+      "toolExecutions": 1,
+      "outcome": "success",
+      "signalAbortedAtToolEntry": false,
+      "schedulerListenersAfter20Releases": 20
+    },
+    {
+      "schedulerPatch": true,
+      "callRuntimePatch": false,
+      "toolExecutions": 1,
+      "outcome": "success",
+      "signalAbortedAtToolEntry": false,
+      "schedulerListenersAfter20Releases": 0
+    },
+    {
+      "schedulerPatch": true,
+      "callRuntimePatch": true,
+      "toolExecutions": 0,
+      "outcome": "cancelled",
+      "signalAbortedAtToolEntry": null,
+      "schedulerListenersAfter20Releases": 0
+    }
+  ],
+  "checksPassed": true,
+  "productionFilesModified": false,
+  "limits": [
+    "Store is a fixture.",
+    "Patches only touch in-memory copies; not typechecked against the complete repo.",
+    "Existing catch still briefly transitions QUEUED to RUNNING for cancellation bookkeeping; this prototype does not fix the terminal state contract."
+  ]
+}

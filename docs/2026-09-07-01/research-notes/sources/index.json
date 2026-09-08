@@ -1,0 +1,127 @@
+[
+  {
+    "id": "claude-loop",
+    "url": "https://code.claude.com/docs/en/how-claude-code-works.md",
+    "finalUrl": "https://code.claude.com/docs/en/how-claude-code-works.md",
+    "status": 200,
+    "bytes": 19609,
+    "sha256": "30758f2ce7d306277e3587329033d17656993b4643ae83f69308d02ace197dde",
+    "textFile": "sources/claude-loop.txt",
+    "retrievedAt": "2026-09-07T14:23:43.590Z"
+  },
+  {
+    "id": "claude-subagents",
+    "url": "https://code.claude.com/docs/en/sub-agents.md",
+    "finalUrl": "https://code.claude.com/docs/en/sub-agents.md",
+    "status": 200,
+    "bytes": 112487,
+    "sha256": "641e28dea991fa747c250944308f1d4fe86785345992c2da3254394d6cd4b982",
+    "textFile": "sources/claude-subagents.txt",
+    "retrievedAt": "2026-09-07T14:23:44.065Z"
+  },
+  {
+    "id": "claude-sandbox",
+    "url": "https://code.claude.com/docs/en/sandboxing.md",
+    "finalUrl": "https://code.claude.com/docs/en/sandboxing.md",
+    "status": 200,
+    "bytes": 74089,
+    "sha256": "5c28e9a9c0bc1b9cc9f906851f326e6800acec2197d94ef085ac84a95889f0bd",
+    "textFile": "sources/claude-sandbox.txt",
+    "retrievedAt": "2026-09-07T14:23:44.705Z"
+  },
+  {
+    "id": "langgraph-persistence",
+    "url": "https://docs.langchain.com/oss/python/langgraph/persistence.md",
+    "finalUrl": "https://docs.langchain.com/oss/python/langgraph/persistence.md",
+    "status": 200,
+    "bytes": 5881,
+    "sha256": "5b655d1b9a0a354aeac59b382f71f82a068a5edf48584be931967d5b59b7da06",
+    "textFile": "sources/langgraph-persistence.txt",
+    "retrievedAt": "2026-09-07T14:23:46.004Z"
+  },
+  {
+    "id": "langgraph-durable",
+    "url": "https://docs.langchain.com/oss/python/langgraph/durable-execution.md",
+    "finalUrl": "https://docs.langchain.com/oss/python/langgraph/persistence.md",
+    "status": 200,
+    "bytes": 5881,
+    "sha256": "5b655d1b9a0a354aeac59b382f71f82a068a5edf48584be931967d5b59b7da06",
+    "textFile": "sources/langgraph-durable.txt",
+    "retrievedAt": "2026-09-07T14:23:47.294Z"
+  },
+  {
+    "id": "opencode-agents",
+    "url": "https://opencode.ai/docs/agents/",
+    "finalUrl": "https://opencode.ai/docs/agents/",
+    "status": 200,
+    "bytes": 179603,
+    "sha256": "229fedd07f87d528b9de8071de110a97d453ad8f0eb6062545240ce658cbb099",
+    "textFile": "sources/opencode-agents.txt",
+    "retrievedAt": "2026-09-07T14:23:48.140Z"
+  },
+  {
+    "id": "opencode-permissions",
+    "url": "https://opencode.ai/docs/permissions/",
+    "finalUrl": "https://opencode.ai/docs/permissions/",
+    "status": 200,
+    "bytes": 88665,
+    "sha256": "fb17ad53470e9a783000cb7b4755d8f0e69637dd04682aeee5338a80f5fbf9e0",
+    "textFile": "sources/opencode-permissions.txt",
+    "retrievedAt": "2026-09-07T14:23:48.534Z"
+  },
+  {
+    "id": "aider-repomap",
+    "url": "https://aider.chat/docs/repomap.html",
+    "finalUrl": "https://aider.chat/docs/repomap.html",
+    "status": 200,
+    "bytes": 30519,
+    "sha256": "77708d7004b0755018668f7db831cb09b7cb5883da4e46d90bd65fe5683b07f0",
+    "textFile": "sources/aider-repomap.txt",
+    "retrievedAt": "2026-09-07T14:23:52.082Z"
+  },
+  {
+    "id": "aider-testing",
+    "url": "https://aider.chat/docs/usage/lint-test.html",
+    "finalUrl": "https://aider.chat/docs/usage/lint-test.html",
+    "status": 200,
+    "bytes": 31963,
+    "sha256": "7969f349eda044e32faea3703e62669417c881958793944dea7a920dffa5b58d",
+    "textFile": "sources/aider-testing.txt",
+    "retrievedAt": "2026-09-07T14:23:53.283Z"
+  },
+  {
+    "id": "pydantic-agents",
+    "url": "https://ai.pydantic.dev/agents/",
+    "finalUrl": "https://pydantic.dev/docs/ai/core-concepts/agent/",
+    "status": 200,
+    "bytes": 316064,
+    "sha256": "b925280cb44031501b1555aaad59318bea36b80c3864a457cb853fe8adc6c7cd",
+    "textFile": "sources/pydantic-agents.txt",
+    "retrievedAt": "2026-09-07T14:23:54.322Z"
+  },
+  {
+    "id": "pydantic-output",
+    "url": "https://ai.pydantic.dev/output/",
+    "finalUrl": "https://pydantic.dev/docs/ai/core-concepts/output/",
+    "status": 200,
+    "bytes": 239041,
+    "sha256": "d21dedc6e148b8ec2f80c6ba169232cfc516fe0addae38c1b9ce0a0990259626",
+    "textFile": "sources/pydantic-output.txt",
+    "retrievedAt": "2026-09-07T14:23:54.647Z"
+  },
+  {
+    "id": "codex-sandbox",
+    "url": "https://learn.chatgpt.com/docs/agent-approvals-security.md",
+    "error": "TypeError: fetch failed"
+  },
+  {
+    "id": "codex-subagents",
+    "url": "https://developers.openai.com/codex/subagents.md",
+    "finalUrl": "https://developers.openai.com/codex/subagents.md",
+    "status": 403,
+    "bytes": 59,
+    "sha256": "9f340111ee604da80f01c0f25222a78375c6c4f94a17da3e62e6e7fd6fe81722",
+    "textFile": "sources/codex-subagents.txt",
+    "retrievedAt": "2026-09-07T14:23:55.254Z"
+  }
+]

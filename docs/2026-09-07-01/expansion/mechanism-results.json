@@ -1,0 +1,59 @@
+{
+  "recordedAt": "2026-09-08T00:06:38.985Z",
+  "node": "v24.16.0",
+  "modelCalls": 0,
+  "rows": [
+    {
+      "id": "upstream-hashline-stale-reference",
+      "type": "executed-upstream-pure-function",
+      "staleRejected": true
+    },
+    {
+      "id": "upstream-hashline-collision-counterexample",
+      "type": "executed-upstream-pure-function",
+      "first": "const value = 12;",
+      "second": "const value = 14;",
+      "hash": "HX",
+      "validatorAcceptedDifferentContent": true
+    },
+    {
+      "id": "artifact-retrieval-prototype",
+      "type": "production-storage-plus-research-only-tool-design",
+      "originalBytes": 96534,
+      "lensInlineContent": null,
+      "prototypePreviewBytes": 225,
+      "retrievedDiagnostic": true,
+      "roundTripJsonEqual": true,
+      "canonicalArtifactHashMatches": true,
+      "note": "The user-facing retrieval tool is not implemented in Lens; this probe calls ArtifactStore directly. Original JSON lexical key order is not preserved by normalization."
+    },
+    {
+      "id": "visible-working-state-prototype",
+      "type": "production-projection-plus-research-only-state",
+      "beforeConstraintAvailable": false,
+      "afterConstraintAvailable": true,
+      "estimatedSafeTokens": 228,
+      "note": "Byte availability only; not evidence that a model follows the constraint."
+    },
+    {
+      "id": "tool-schema-loading-sensitivity",
+      "type": "synthetic-frame-measurement",
+      "fullCatalogSafe": 66885,
+      "selected8Safe": 1080,
+      "note": "Selection is oracle-provided; discovery recall and model tool choice are not measured."
+    },
+    {
+      "id": "stable-prefix-byte-proof",
+      "type": "synthetic-layout",
+      "dynamicFirstCommonBytes": 5,
+      "stableFirstCommonBytes": 8405,
+      "note": "Not provider cache-hit tokens or billing savings."
+    },
+    {
+      "id": "verification-freshness-counterexample",
+      "type": "deterministic-policy-example",
+      "everPassedAccepts": true,
+      "revisionBoundAccepts": false
+    }
+  ]
+}

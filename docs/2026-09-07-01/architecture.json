@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": { "title": "Lens Harness 实际执行架构", "locale": "zh-CN", "quality_profile": "showcase", "repository": { "url": "https://github.com/LensAgent/lens-core", "revision": "3b974c47f84ca154e748b9ee02b62ee2384ddbbe" } },
+  "components": [
+    { "id": "ingress", "type": "security", "label": "HTTP / Access", "sublabel": "设备白名单 · 用户输入", "pos": [40, 260], "size": [190, 80], "sources": [{ "path": "src/http/server.ts", "line": 37 }] },
+    { "id": "agent", "type": "backend", "label": "AgentRuntime", "sublabel": "Run → Step → Attempt", "pos": [390, 260], "size": [210, 80], "sources": [{ "path": "src/runtime/agent.ts", "line": 156 }] },
+    { "id": "context", "type": "backend", "label": "ContextEngine", "sublabel": "投影 · 预算 · Compaction", "pos": [770, 260], "size": [220, 80], "sources": [{ "path": "src/runtime/context.ts", "line": 42 }] },
+    { "id": "model", "type": "cloud", "label": "Model Gateway", "sublabel": "AI SDK → Provider", "pos": [1140, 260], "size": [200, 80], "sources": [{ "path": "src/runtime/model.ts", "line": 40 }] },
+    { "id": "store", "type": "database", "label": "Store / SQLite", "sublabel": "事务 · Context · Result", "pos": [390, 40], "size": [210, 80], "sources": [{ "path": "src/store/store.ts", "line": 1607 }] },
+    { "id": "events", "type": "messagebus", "label": "EventBus / SSE", "sublabel": "已提交状态的派生通知", "pos": [40, 40], "size": [190, 80], "sources": [{ "path": "src/runtime/events.ts", "line": 42 }] },
+    { "id": "calls", "type": "backend", "label": "CallRuntime", "sublabel": "Policy · 分区 · Yield", "pos": [390, 510], "size": [210, 80], "sources": [{ "path": "src/runtime/calls.ts", "line": 57 }] },
+    { "id": "scheduler", "type": "backend", "label": "Scheduler", "sublabel": "全实例 Claim + 并发限额", "pos": [770, 510], "size": [220, 80], "sources": [{ "path": "src/runtime/scheduler.ts", "line": 32 }] },
+    { "id": "adapters", "type": "external", "label": "Capability Adapters", "sublabel": "Executor gRPC · MCP · LSP", "pos": [1140, 510], "size": [200, 80], "sources": [{ "path": "src/core/host.ts", "line": 73 }] }
+  ],
+  "connections": [
+    { "from": "ingress", "to": "agent", "label": "入队 / wake" },
+    { "from": "agent", "to": "context", "label": "prepare" },
+    { "from": "context", "to": "model", "label": "messages + tools" },
+    { "from": "agent", "to": "store", "label": "事实读写" },
+    { "from": "store", "to": "events", "label": "commit 后 publish" },
+    { "from": "agent", "to": "calls", "label": "工具执行 / 等待", "labelAt": [495, 425] },
+    { "from": "calls", "to": "scheduler", "label": "acquire + CAS" },
+    { "from": "scheduler", "to": "adapters", "label": "受控派发" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "下一轮模型输入", "items": ["Adapter 输出经 Result 规范化与 Artifact 存储", "按 call_ordinal Yield 后，Agent 重建 Context"] },
+    { "dot": "cyan", "title": "进程与所有权", "items": ["Core 持有 SQLite 与 Agent 调度", "独立 Executor 持有文件执行与修改历史"] },
+    { "dot": "rose", "title": "阅读边界", "items": ["图中连接表示主要调用方向，不是完整时序", "源码基线 3b974c4；详细回路见 runtime-flow.md"] }
+  ]
+}
