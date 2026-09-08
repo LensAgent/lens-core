@@ -1,0 +1,189 @@
+[
+  {
+    "id": "react",
+    "url": "https://arxiv.org/abs/2210.03629",
+    "finalUrl": "https://arxiv.org/abs/2210.03629",
+    "status": 200,
+    "title": "[2210.03629] ReAct: Synergizing Reasoning and Acting in Language Models",
+    "scope": "abstract",
+    "sha256": "66a324b6bf6075b6534db3df10867474023791818c05099d5d6e7e776a624d87",
+    "characters": 1629,
+    "retrievedAt": "2026-09-07T23:47:37.677157+00:00"
+  },
+  {
+    "id": "reflexion",
+    "url": "https://arxiv.org/abs/2303.11366",
+    "finalUrl": "https://arxiv.org/abs/2303.11366",
+    "status": 200,
+    "title": "[2303.11366] Reflexion: Language Agents with Verbal Reinforcement Learning",
+    "scope": "abstract",
+    "sha256": "b218d29df0a0b750337cbaddef0568f0c9fc209590e8a2e9bbf92b7269a27059",
+    "characters": 1358,
+    "retrievedAt": "2026-09-07T23:47:37.667234+00:00"
+  },
+  {
+    "id": "self-refine",
+    "url": "https://arxiv.org/abs/2303.17651",
+    "finalUrl": "https://arxiv.org/abs/2303.17651",
+    "status": 200,
+    "title": "[2303.17651] Self-Refine: Iterative Refinement with Self-Feedback",
+    "scope": "abstract",
+    "sha256": "626360a4c312ff51d381308d03fcbb8c931912f90b6956f9843fb185e5f1100f",
+    "characters": 1190,
+    "retrievedAt": "2026-09-07T23:47:37.667234+00:00"
+  },
+  {
+    "id": "llmcompiler",
+    "url": "https://arxiv.org/abs/2312.04511",
+    "finalUrl": "https://arxiv.org/abs/2312.04511",
+    "status": 200,
+    "title": "[2312.04511] An LLM Compiler for Parallel Function Calling",
+    "scope": "abstract",
+    "sha256": "adaa0923d91cc3777f2b2437b807241f6c4ac3fc13374664ff1904c184799bc1",
+    "characters": 1441,
+    "retrievedAt": "2026-09-07T23:47:37.667234+00:00"
+  },
+  {
+    "id": "swe-agent",
+    "url": "https://arxiv.org/abs/2405.15793",
+    "finalUrl": "https://arxiv.org/abs/2405.15793",
+    "status": 200,
+    "title": "[2405.15793] SWE-agent: Agent-Computer Interfaces Enable Automated Software Engineering",
+    "scope": "abstract",
+    "sha256": "1589f706b0380d637196a65970b23cb89037465fe6d883af1007e34a41d8bdbf",
+    "characters": 1215,
+    "retrievedAt": "2026-09-07T23:47:38.074701+00:00"
+  },
+  {
+    "id": "lost-in-middle",
+    "url": "https://arxiv.org/abs/2307.03172",
+    "finalUrl": "https://arxiv.org/abs/2307.03172",
+    "status": 200,
+    "title": "[2307.03172] Lost in the Middle: How Language Models Use Long Contexts",
+    "scope": "abstract",
+    "sha256": "af63ac4b31d2d47748f3ad62081349ff820ca488c577888c8b0289545915c275",
+    "characters": 1006,
+    "retrievedAt": "2026-09-07T23:47:38.081875+00:00"
+  },
+  {
+    "id": "test-time-compute",
+    "url": "https://arxiv.org/abs/2408.03314",
+    "finalUrl": "https://arxiv.org/abs/2408.03314",
+    "status": 200,
+    "title": "[2408.03314] Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters",
+    "scope": "abstract",
+    "sha256": "c38ea95eb2e29a5154f502608d5abea49cfddaf6b74674bb3cd42a5fd6d16086",
+    "characters": 1799,
+    "retrievedAt": "2026-09-07T23:47:38.081875+00:00"
+  },
+  {
+    "id": "gepa",
+    "url": "https://arxiv.org/abs/2507.19457",
+    "finalUrl": "https://arxiv.org/abs/2507.19457",
+    "status": 200,
+    "title": "[2507.19457] GEPA: Reflective Prompt Evolution Can Outperform Reinforcement Learning",
+    "scope": "abstract",
+    "sha256": "d4574104242a5ca5f59ff0632ef2781027b32cb8c9bfc15cd45dfb1606df2703",
+    "characters": 1343,
+    "retrievedAt": "2026-09-07T23:47:38.081875+00:00"
+  },
+  {
+    "id": "ace",
+    "url": "https://arxiv.org/abs/2510.04618",
+    "finalUrl": "https://arxiv.org/abs/2510.04618",
+    "status": 200,
+    "title": "[2510.04618] Agentic Context Engineering: Evolving Contexts for Self-Improving Language Models",
+    "scope": "abstract",
+    "sha256": "941443b32996ccfa8191e45e5100f97d6ce15cd01c303d47c9ae3c17819f4e17",
+    "characters": 1512,
+    "retrievedAt": "2026-09-07T23:47:38.482424+00:00"
+  },
+  {
+    "id": "rlm",
+    "url": "https://arxiv.org/abs/2512.24601",
+    "finalUrl": "https://arxiv.org/abs/2512.24601",
+    "status": 200,
+    "title": "[2512.24601] Recursive Language Models",
+    "scope": "abstract",
+    "sha256": "f5da2dbb4e9ccab4aa236c0de4b1cfc4a36302e34240fe7dc2e0ed379ca00ee9",
+    "characters": 1134,
+    "retrievedAt": "2026-09-07T23:47:38.452791+00:00"
+  },
+  {
+    "id": "deepseek-thinking",
+    "url": "https://api-docs.deepseek.com/guides/thinking_mode",
+    "finalUrl": "https://api-docs.deepseek.com/guides/thinking_mode/",
+    "status": 200,
+    "title": "Thinking Mode | DeepSeek API Docs",
+    "scope": "page-text",
+    "sha256": "f28c43248d26db1f27af0cb082abb00326c957d560d33a21839736edd1d10724",
+    "characters": 11896,
+    "retrievedAt": "2026-09-07T23:47:39.864475+00:00"
+  },
+  {
+    "id": "deepseek-cache",
+    "url": "https://api-docs.deepseek.com/guides/kv_cache",
+    "finalUrl": "https://api-docs.deepseek.com/guides/kv_cache/",
+    "status": 200,
+    "title": "Context Caching | DeepSeek API Docs",
+    "scope": "page-text",
+    "sha256": "1ccdf5810db8dbcba160e69cfe2ae5a7e49ce3d3e8ca3b8fe719ca30d9b99183",
+    "characters": 5746,
+    "retrievedAt": "2026-09-07T23:47:39.737258+00:00"
+  },
+  {
+    "id": "anthropic-tools",
+    "url": "https://www.anthropic.com/engineering/advanced-tool-use",
+    "finalUrl": "https://www.anthropic.com/engineering/advanced-tool-use",
+    "status": 200,
+    "title": "Introducing advanced tool use on the Claude Developer Platform \\ Anthropic",
+    "scope": "page-text",
+    "sha256": "b6a0683665d971ed48df4293309603afb949ba1001c2d9f27fa7137d1c84fe73",
+    "characters": 24570,
+    "retrievedAt": "2026-09-07T23:47:39.159259+00:00"
+  },
+  {
+    "id": "anthropic-context",
+    "url": "https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents",
+    "finalUrl": "https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents",
+    "status": 200,
+    "title": "Effective context engineering for AI agents \\ Anthropic",
+    "scope": "page-text",
+    "sha256": "17ff471f56190ff913db6aacb64280261d38f36bd844cc8a20417a9ee7a80664",
+    "characters": 22814,
+    "retrievedAt": "2026-09-07T23:47:39.136051+00:00"
+  },
+  {
+    "id": "claude-skills",
+    "url": "https://code.claude.com/docs/en/skills.md",
+    "finalUrl": "https://code.claude.com/docs/en/skills.md",
+    "status": 200,
+    "title": "Extend Claude with skills",
+    "scope": "markdown-page",
+    "sha256": "db1889b7202f027251ffaceef80e889941f6bf6110d1d80a75f89d6cb39f13fa",
+    "characters": 100533,
+    "retrievedAt": "2026-09-07T23:47:39.920428+00:00"
+  },
+  {
+    "id": "claude-memory",
+    "url": "https://code.claude.com/docs/en/memory.md",
+    "finalUrl": "https://code.claude.com/docs/en/memory.md",
+    "status": 200,
+    "title": "How Claude remembers your project",
+    "scope": "markdown-page",
+    "sha256": "20fc80cfc8a59ed983f36887690e609bda37db74692ff8fff5ea57b0ddb8e69d",
+    "characters": 37280,
+    "retrievedAt": "2026-09-07T23:47:39.686745+00:00"
+  },
+  {
+    "id": "self-correction-limits",
+    "url": "https://arxiv.org/abs/2310.01798",
+    "finalUrl": "https://arxiv.org/abs/2310.01798",
+    "status": 200,
+    "title": "[2310.01798] Large Language Models Cannot Self-Correct Reasoning Yet",
+    "scope": "abstract",
+    "sha256": "b9a6cee520360f2c1b86754737bf469c7d9110545b158f1c59a3197a731e78fa",
+    "characters": 1051,
+    "retrievedAt": "2026-09-07T23:52:59.818852+00:00"
+  }
+]

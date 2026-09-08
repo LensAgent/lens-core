@@ -1,5 +1,7 @@
 # 与六个代表性 Harness 的比较
 
+> **2026-09-08 扩展**：[竞品深读、26 项能力缺口与 LLM 能力增强方案](expansion/README.md)。新增固定版本源码证据、机制实验和真实任务评估设计。
+
 比较对象：Codex、Claude Code、OpenCode、Aider、LangGraph、PydanticAI。前四项代表用户直接使用的编码 Harness，后两项代表可编程 agent runtime。不能把 SDK 缺少默认 shell sandbox 与编码产品的缺少 sandbox 同等扣分。Lens 代码基线固定；外部材料为 2026-09-07 获取的一手文档快照，未固定外部 release，也未运行横向性能 benchmark。
 
 ## 一手资料
