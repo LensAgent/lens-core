@@ -21,10 +21,24 @@ export interface EntityRef {
   readonly id: string
 }
 
+/**
+ * 07 `ChangedEntityRef`, plus the internal `type`/`id` the publisher already used. A subscriber
+ * needs `read_route` to know what to re-read and `owner_id` to refresh the owning view.
+ */
+export interface ChangedEntity extends EntityRef {
+  readonly entity_type: string
+  readonly entity_id: string
+  readonly owner_id: string | null
+  readonly read_route: string
+  readonly revision: number | null
+  readonly change: 'created' | 'updated' | 'deleted'
+  readonly project_id?: string
+}
+
 export interface ChangeSet {
   readonly projectId: string
   readonly stateRevision: number
-  readonly changes: readonly EntityRef[]
+  readonly changes: readonly ChangedEntity[]
 }
 
 export interface Page<T> {
