@@ -988,7 +988,7 @@ export class Store {
       agent_id: agentId,
       session: this.#agentRuntime(agent),
       active_step_id: activeStep === undefined ? null : String(activeStep.id),
-      error: typeof run.error_code === 'string' ? { code: run.error_code, message: null, retryable: false } : null,
+      error: typeof run.error_code === 'string' ? { code: run.error_code, message: run.error_code } : null,
       state_revision: String(this.stateRevision())
     }
   }

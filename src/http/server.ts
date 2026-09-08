@@ -281,7 +281,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const current = dependencies.store.getAgent(project(request), param(request, 'agent_id'))
     return { data: dependencies.store.updateAgent(project(request), param(request, 'agent_id'), expectedRevision(input.expected_revision), {
       name: optionalText(input.name, 'name', 256) ?? stringValue(current.name),
-      model: optionalText(input.model, 'model') ?? stringValue(current.model),
+      model: optionalText(input.model_reference, 'model_reference') ?? stringValue(current.model),
       modelReasoningEffort: optionalText(input.model_reasoning_effort, 'model_reasoning_effort') ?? stringValue(current.model_reasoning_effort),
       policyPreset: optionalText(input.policy_preset, 'policy_preset') ?? stringValue(current.policy_preset)
     }) }
@@ -1024,7 +1024,7 @@ function requestBody(method: string, path: string): Json | null {
   }, ['title'])
   if (path === '/api/v1/sessions/:session_id') return objectSchema({ title: stringSchema, expected_revision: revisionSchema }, ['title', 'expected_revision'])
   if (path === '/api/v1/tasks/:task_id/agents' || path === '/api/v1/sessions/:session_id/agents') return agentBody()
-  if (path === '/api/v1/agents/:agent_id') return objectSchema({ name: stringSchema, model: stringSchema, model_reasoning_effort: stringSchema, policy_preset: stringSchema, expected_revision: revisionSchema }, ['expected_revision'])
+  if (path === '/api/v1/agents/:agent_id') return objectSchema({ name: stringSchema, model_reference: stringSchema, model_reasoning_effort: stringSchema, policy_preset: stringSchema, expected_revision: revisionSchema }, ['expected_revision'])
   if (path === '/api/v1/agents/:agent_id/messages') return objectSchema({ text: stringSchema }, ['text'])
   if (path === '/api/v1/agents/:agent_id/cancel' || path.endsWith('/retry') || path.endsWith('/capabilities/refresh')) return null
   if (path === '/api/v1/pending-messages/:pending_message_id') return objectSchema({ text: stringSchema, expected_revision: revisionSchema }, ['text', 'expected_revision'])
