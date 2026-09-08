@@ -1405,9 +1405,17 @@ export class Store {
     return this.#page('SELECT * FROM artifacts WHERE project_id = ?', [projectId], options, 'created_at DESC, id DESC')
   }
 
-  listContext(projectId: string, agentId: string, options: PageOptions): Page<Document> {
+  /**
+   * 02A `ContextPageQuery.direction`. `backward` walks from the newest item towards the oldest,
+   * which is what a transcript needs: the first page is the latest turn, and paging loads history.
+   * `forward` walks in ordinal order for an audit view. The parameter was ignored and every caller
+   * got ordinal order, so the chat rendered its newest turn first and, past one page, would have
+   * paged away from the conversation instead of into its history.
+   */
+  listContext(projectId: string, agentId: string, options: PageOptions, direction: 'forward' | 'backward' = 'forward'): Page<Document> {
     this.getAgent(projectId, agentId)
-    return this.#page('SELECT * FROM context_items WHERE agent_id = ?', [agentId], options, 'ordinal ASC, id ASC')
+    const order = direction === 'backward' ? 'ordinal DESC, id DESC' : 'ordinal ASC, id ASC'
+    return this.#page('SELECT * FROM context_items WHERE agent_id = ?', [agentId], options, order)
   }
 
   contextSource(projectId: string, agentId: string): { readonly agent: Document; readonly items: readonly Document[]; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
