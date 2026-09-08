@@ -1,5 +1,5 @@
 import { digest, id, json, now, parseJson } from '../core/codec.js'
-import { fail, type ChangeSet, type EntityRef, type Json, type Page } from '../core/domain.js'
+import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type Page } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
 import { policyPrompt } from '../runtime/policy.js'
 import type { Sqlite } from './database.js'
@@ -1854,9 +1854,42 @@ export class Store {
     })
     const result = transaction()
     this.#eventLog?.append(result.stateRevision, this.exportState())
-    const change: ChangeSet = { projectId, stateRevision: result.stateRevision, changes }
+    // Resolved after the transaction commits: the owner and revision are read from the state the
+    // subscriber is about to see, and an entity that is gone is reported as deleted.
+    const change: ChangeSet = {
+      projectId,
+      stateRevision: result.stateRevision,
+      changes: changes.map((entry) => this.#describeChange(entry))
+    }
     this.#events.publish(change)
     return result.value
+  }
+
+  /**
+   * 07 `ChangedEntityRef`. The event carried only `{ type, id }`, so `read_route` was undefined and
+   * a subscriber had nothing to re-read -- live invalidation could not work at all -- while the
+   * absent `owner_id` threw inside the subscriber's handler and stopped the stream outright.
+   *
+   * `change` distinguishes `deleted` from `updated` by whether the row survived the transaction.
+   * `created` is not distinguished: nothing records it, and a subscriber re-reads either way.
+   */
+  #describeChange(entry: EntityRef): ChangedEntity {
+    const owner = OWNERSHIP[entry.type]
+    const row = TABLE_BY_ENTITY[entry.type] === undefined
+      ? undefined
+      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE id = ?`, entry.id)[0]
+    const ownerId = owner === undefined || row === undefined ? null : row[owner.column]
+    return {
+      type: entry.type,
+      id: entry.id,
+      entity_type: entry.type,
+      entity_id: entry.id,
+      owner_id: typeof ownerId === 'string' ? ownerId : null,
+      read_route: readRouteFor(entry.type, entry.id),
+      revision: typeof row?.revision === 'number' ? row.revision : null,
+      change: row === undefined && TABLE_BY_ENTITY[entry.type] !== undefined ? 'deleted' : 'updated',
+      ...(projectIdOf(row) === undefined ? {} : { project_id: projectIdOf(row) as string })
+    }
   }
 
   #insertAgent(projectId: string, agentId: string, input: AgentCreate, timestamp: string): Document {
@@ -2152,6 +2185,48 @@ function doc(row: Row): Document {
 }
 
 const booleans = new Set(['is_default', 'visible', 'locked', 'complete', 'loaded', 'truncated', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending', 'existed_before'])
+
+/** The table each published entity type lives in, used to resolve its owner and revision. */
+const TABLE_BY_ENTITY: Readonly<Record<string, string | undefined>> = {
+  project: 'projects', workspace: 'workspaces', task: 'tasks', session: 'sessions', agent: 'agents',
+  pending_message: 'pending_messages', run: 'runs', step: 'steps', model_attempt: 'model_attempts',
+  call: 'calls', message: 'messages', context_item: 'context_items',
+  context_override: 'context_overrides', result: 'results', artifact: 'artifacts'
+}
+
+/** The column naming each entity's owner, which a subscriber uses to refresh the owning view. */
+const OWNERSHIP: Readonly<Record<string, { readonly column: string } | undefined>> = {
+  workspace: { column: 'project_id' }, task: { column: 'project_id' }, session: { column: 'task_id' },
+  agent: { column: 'session_id' }, pending_message: { column: 'agent_id' }, run: { column: 'agent_id' },
+  step: { column: 'run_id' }, model_attempt: { column: 'step_id' }, call: { column: 'step_id' },
+  message: { column: 'agent_id' }, context_item: { column: 'agent_id' },
+  context_override: { column: 'agent_id' }, result: { column: 'call_id' }, artifact: { column: 'project_id' }
+}
+
+/** The Route a subscriber re-reads for a changed entity. */
+function readRouteFor(type: string, entityId: string): string {
+  const routes: Readonly<Record<string, string | undefined>> = {
+    project: `/api/v1/projects/${entityId}`,
+    task: `/api/v1/tasks/${entityId}`,
+    session: `/api/v1/sessions/${entityId}`,
+    agent: `/api/v1/agents/${entityId}`,
+    pending_message: `/api/v1/pending-messages/${entityId}`,
+    run: `/api/v1/runs/${entityId}`,
+    step: `/api/v1/steps/${entityId}`,
+    model_attempt: `/api/v1/model-attempts/${entityId}`,
+    call: `/api/v1/calls/${entityId}`,
+    message: `/api/v1/messages/${entityId}`,
+    context_item: `/api/v1/context/${entityId}`,
+    context_override: `/api/v1/context-overrides/${entityId}`,
+    result: `/api/v1/results/${entityId}`,
+    artifact: `/api/v1/artifacts/${entityId}/metadata`
+  }
+  return routes[type] ?? `/api/v1/${type}/${entityId}`
+}
+
+function projectIdOf(row: Row | undefined): string | undefined {
+  return typeof row?.project_id === 'string' ? row.project_id : undefined
+}
 
 function refs(...entries: readonly (readonly [string, string])[]): readonly EntityRef[] {
   return entries.map(([type, entryId]) => ({ type, id: entryId }))
