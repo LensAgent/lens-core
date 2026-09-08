@@ -336,7 +336,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/steps/:step_id/partitions', (request) => ({ data: dependencies.store.listPartitions(project(request), param(request, 'step_id'), page(request)) }))
   route('GET', '/api/v1/steps/:step_id/calls', (request) => ({ data: dependencies.store.listCalls(project(request), page(request), { stepId: param(request, 'step_id') }) }))
 
-  route('GET', '/api/v1/agents/:agent_id/context', (request) => ({ data: dependencies.store.listContext(project(request), param(request, 'agent_id'), page(request)) }))
+  route('GET', '/api/v1/agents/:agent_id/context', (request) => ({ data: dependencies.store.listContext(project(request), param(request, 'agent_id'), page(request), pageDirection(request)) }))
   route('GET', '/api/v1/context/:context_item_id', (request) => ({ data: dependencies.store.getContextItem(project(request), param(request, 'context_item_id')) }))
   route('PATCH', '/api/v1/context/:context_item_id', (request) => ({ data: dependencies.store.updateContextItem(project(request), param(request, 'context_item_id'), expectedRevision(body(request).expected_revision), text(body(request).body_text, 'body_text')) }))
   route('GET', '/api/v1/agents/:agent_id/context/override-targets', (request) => ({ data: dependencies.store.contextSource(project(request), param(request, 'agent_id')).items }))
@@ -879,6 +879,11 @@ function wholePage(items: readonly unknown[], dependencies: Dependencies): Reado
 function archiveMode(request: FastifyRequest): 'active' | 'archived' | 'all' {
   const value = query(request).archive
   return value === 'archived' || value === 'all' ? value : 'active'
+}
+
+/** 02A `ContextPageQuery.direction`; anything unrecognised falls back to ordinal order. */
+function pageDirection(request: FastifyRequest): 'forward' | 'backward' {
+  return query(request).direction === 'backward' ? 'backward' : 'forward'
 }
 
 /** The documented id field for a batch read Route, which names the entity rather than using `ids`. */
