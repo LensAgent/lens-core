@@ -662,8 +662,14 @@ export class Store {
     const session = this.getSession(projectId, sessionId)
     const agents = this.listAgents(projectId, 'session_id', sessionId)
     const agentIds = agents.map((entry) => stringField(entry.id))
-    const runs = agentIds.flatMap((agentId) => this.#all('SELECT * FROM runs WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId).map(doc))
-    const calls = agentIds.flatMap((agentId) => this.#all('SELECT * FROM calls WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId).map(doc))
+    // The Snapshot feeds the Session side panel, which renders the same `RunSummary` and `CallSummary`
+    // the paged Routes return -- so it projects them the same way. Raw rows here meant that panel read
+    // `requested_capability` and `status` off records that never carried either.
+    const runs = agentIds
+      .flatMap((agentId) => this.#all('SELECT * FROM runs WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId).map(doc))
+      .map((run) => this.#runSummary(run))
+    const calls = this.#callSummaries(agentIds
+      .flatMap((agentId) => this.#all('SELECT * FROM calls WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId).map(doc)))
     return { revision: this.stateRevision(), session, agents, runs, calls }
   }
 
@@ -1258,11 +1264,120 @@ export class Store {
     })
   }
 
+  /**
+   * The stored Call row plus its Result, as the Runtime reads it: flat, physical column names,
+   * `state` and `outcome` separate. Every scheduling and dispatch path in `src/runtime` switches on
+   * this shape, so it is deliberately not the documented wire shape -- see `callDetail` and
+   * `callSummary` for those.
+   */
   getCall(projectId: string, callId: string): Document {
+    const call = this.#callRow(projectId, callId)
+    const result = this.#database.prepare('SELECT * FROM results WHERE call_id = ?').get(callId) as Row | undefined
+    return { ...call, result: result === undefined ? null : doc(result) }
+  }
+
+  #callRow(projectId: string, callId: string): Document {
     const row = this.#require('calls', callId)
     owned(row, 'project_id', projectId)
-    const result = this.#database.prepare('SELECT * FROM results WHERE call_id = ?').get(callId) as Row | undefined
-    return { ...doc(row), result: result === undefined ? null : doc(result) }
+    return doc(row)
+  }
+
+  /** 02A `CallSummary` for one Call. */
+  callSummary(projectId: string, callId: string): Document {
+    const call = this.#callRow(projectId, callId)
+    return this.#callSummaries([call])[0] ?? call
+  }
+
+  /**
+   * 02A `CallDetail`. `concurrency` is absent rather than invented: resource claims live only in the
+   * in-process scheduler (`runtime/scheduler.ts`) and are never persisted, so the Store cannot say
+   * whether a Call was judged concurrency-safe. Reporting `{ safe: true, claims: [] }` would be a
+   * claim no code made.
+   */
+  callDetail(projectId: string, callId: string): Document {
+    const call = this.#callRow(projectId, callId)
+    const result = this.#database.prepare('SELECT id FROM results WHERE call_id = ?').get(callId) as Row | undefined
+    const summary = this.#callSummaries([call])[0] ?? {}
+    const input = jsonRecord(call.input)
+    return {
+      id: call.id ?? null,
+      call_id: call.id ?? null,
+      summary,
+      provider_call_id: call.provider_call_id ?? null,
+      // `input_json` holds the arguments directly, except once a user answer has been merged in, when
+      // it becomes `{ arguments, answer }` -- the same test `answerCall` makes before rewriting it.
+      arguments: input !== null && 'arguments' in input ? input.arguments ?? null : call.input ?? null,
+      user_prompt: summary.user_prompt ?? null,
+      result_id: result === undefined ? null : String(result.id),
+      agent_id: call.agent_id ?? null
+    }
+  }
+
+  /**
+   * 02A `CallSummary`. The stored row uses physical column names and splits the lifecycle across
+   * `state`, `wait_reason` and `outcome`; the documented Summary renames `effect`/`policy` to
+   * `effect_scope`/`policy_value` and adds `legacy_state` as the single projection older clients
+   * switch on. `arguments` is deliberately not here -- it belongs to `CallDetail`, and a page of a
+   * hundred Calls carrying every argument object is payload nothing listing them reads.
+   *
+   * `requested_capability` and `capability_id` are one column: nothing records a
+   * requested-but-unresolved Capability, so both project the stored value instead of one of them
+   * guessing. `yielded_at` has no column at all, so it stays null and `legacy_state` never reports
+   * `YIELDED`.
+   */
+  #callSummary(call: Document, partition: Document | null, result: Document | null): Document {
+    const capability = call.capability_id ?? null
+    return {
+      id: call.id ?? null,
+      call_id: call.id ?? null,
+      project_id: call.project_id ?? null,
+      source: call.source ?? null,
+      workspace_id: call.workspace_id ?? null,
+      agent_id: call.agent_id ?? null,
+      step_id: call.step_id ?? null,
+      attempt_id: call.attempt_id ?? null,
+      partition_id: call.partition_id ?? null,
+      partition_ordinal: partition?.ordinal ?? null,
+      partition_kind: partition?.mode ?? null,
+      call_ordinal: call.call_ordinal ?? null,
+      requested_capability: capability,
+      capability_id: capability,
+      policy_value: call.policy ?? null,
+      effect_scope: call.effect ?? null,
+      parent_call_id: call.parent_call_id ?? null,
+      state: call.state ?? null,
+      wait_reason: call.wait_reason ?? null,
+      legacy_state: legacyCallState(call),
+      auto_review_passed: call.auto_review_passed ?? null,
+      user_prompt: jsonRecord(jsonRecord(call.input)?.prompt),
+      outcome: call.outcome ?? null,
+      outcome_unknown: call.outcome_unknown === true,
+      yielded_at: null,
+      error_code: result?.error_code ?? null,
+      revision: call.revision ?? null,
+      created_at: call.created_at ?? null,
+      updated_at: call.updated_at ?? null
+    }
+  }
+
+  /**
+   * Two queries for a whole page rather than two per Call: `partition_ordinal`/`partition_kind` live
+   * on `call_partitions` and `error_code` on `results`, and both are documented `CallSummary` fields.
+   */
+  #callSummaries(calls: readonly Document[]): readonly Document[] {
+    const partitions = this.#byId('call_partitions', 'id', ids(calls, 'partition_id'))
+    const results = this.#byId('results', 'call_id', ids(calls, 'id'))
+    return calls.map((call) => this.#callSummary(
+      call,
+      typeof call.partition_id === 'string' ? partitions.get(call.partition_id) ?? null : null,
+      typeof call.id === 'string' ? results.get(call.id) ?? null : null
+    ))
+  }
+
+  #byId(table: string, column: string, keys: readonly string[]): ReadonlyMap<string, Document> {
+    if (keys.length === 0) return new Map()
+    const rows = this.#all(`SELECT * FROM ${table} WHERE ${column} IN (${keys.map(() => '?').join(', ')})`, ...keys)
+    return new Map(rows.map((row) => [String(row[column]), doc(row)]))
   }
 
   listCalls(projectId: string, options: PageOptions, filters: { readonly stepId?: string; readonly state?: string } = {}): Page<Document> {
@@ -1277,7 +1392,8 @@ export class Store {
       clauses.push('state = ?')
       parameters.push(filters.state)
     }
-    return this.#page(`SELECT * FROM calls WHERE ${clauses.join(' AND ')}`, parameters, options)
+    const page = this.#page(`SELECT * FROM calls WHERE ${clauses.join(' AND ')}`, parameters, options)
+    return { ...page, items: this.#callSummaries(page.items) }
   }
 
   activeCallIds(projectId: string, agentId: string): readonly string[] {
@@ -1397,12 +1513,45 @@ export class Store {
     })
   }
 
+  /**
+   * The stored Result plus its full Artifact rows, as `includeResult` reads it when it copies a
+   * Result into a Context. Not the wire shape -- see `resultDocument`.
+   */
   getResult(projectId: string, resultId: string): Document {
     const row = this.#require('results', resultId)
     const call = this.#require('calls', String(row.call_id))
     owned(call, 'project_id', projectId)
     const artifacts = this.#all(`SELECT a.* FROM artifacts a JOIN result_artifacts ra ON ra.artifact_id = a.id WHERE ra.result_id = ? ORDER BY a.created_at, a.id`, resultId).map(doc)
     return { ...doc(row), artifacts }
+  }
+
+  /**
+   * 02A `ResultDocument`. One `content_json` column becomes `text` or `structured` according to its
+   * JSON type, which is the same split `normalizeOutput` makes when it decides what to store: a
+   * Capability producing prose stores a string, one producing records stores an object or array, and
+   * either is `null` here when the payload was too large to inline and became an Artifact instead.
+   * That is why a client reading a large Result has to fall back to `artifact_ids` and ART-01.
+   *
+   * `error_code` stays off the wire here because the documented shape does not carry it; a failed
+   * Call reports its code on `CallSummary.error_code`.
+   */
+  resultDocument(projectId: string, resultId: string): Document {
+    const result = this.getResult(projectId, resultId)
+    const content = result.content ?? null
+    const artifacts: readonly Json[] = Array.isArray(result.artifacts) ? (result.artifacts as readonly Json[]) : []
+    return {
+      id: result.id ?? null,
+      result_id: result.id ?? null,
+      call_id: result.call_id ?? null,
+      outcome: result.outcome ?? null,
+      text: typeof content === 'string' ? content : null,
+      structured: typeof content === 'object' ? content : null,
+      artifact_ids: artifacts
+        .map((artifact) => jsonRecord(artifact)?.id)
+        .filter((value): value is string => typeof value === 'string'),
+      truncated: result.truncated === true,
+      created_at: result.created_at ?? null
+    }
   }
 
   includeResult(projectId: string, resultId: string, agentId: string, expectedContextRevision: number): Document {
@@ -2211,6 +2360,24 @@ export class Store {
     const items = rows.slice(0, options.limit).map(doc)
     return { items, nextCursor: rows.length > options.limit ? encodeCursor(offset + options.limit, revision, scope) : null, collectionRevision: revision }
   }
+}
+
+/**
+ * The `CallSummary.legacy_state` projection of the canonical `state`/`wait_reason` pair, per 02A §287.
+ * `YIELDED` is unreachable: nothing stores a yielded flag or timestamp, so a terminal Call reports
+ * `COMPLETED` regardless of outcome, exactly as the physical column allows.
+ */
+function legacyCallState(call: Document): string {
+  const state = call.state
+  if (state === 'WAITING') return call.wait_reason === 'user_input' ? 'WAITING_USER' : 'WAITING_REVIEW'
+  if (state === 'RUNNING') return 'EXECUTING'
+  if (state === 'TERMINAL') return 'COMPLETED'
+  return 'QUEUED'
+}
+
+/** The distinct non-null string values of one field across a page of documents. */
+function ids(documents: readonly Document[], field: string): readonly string[] {
+  return [...new Set(documents.map((entry) => entry[field]).filter((value): value is string => typeof value === 'string'))]
 }
 
 function doc(row: Row): Document {
