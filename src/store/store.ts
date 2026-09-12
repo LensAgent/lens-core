@@ -439,16 +439,21 @@ export class Store {
        WHERE a.session_id = ? AND r.state <> 'TERMINAL'`,
       sessionId
     )
-    const failed = this.#count(
-      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
-       WHERE a.session_id = ? AND r.state = 'TERMINAL' AND r.outcome IN ('failed', 'interrupted')`,
+    // The outcome of the most recent Run, not a count of every Run that ever failed. Counting made the
+    // status permanent: one failed Run pinned a Session to `failed` for the rest of its life, however
+    // many successful Runs followed, because a count of past failures never goes down. A status badge
+    // answers "what happened last", so that is what this reads.
+    //
+    // A cancelled last Run reports `ready`: the user stopped it deliberately, which is neither a
+    // failure nor a completion, and the Session is ready for the next message. `interrupted` does
+    // report `failed` -- nothing chose that, the Run was cut off.
+    const latest = this.#all(
+      `SELECT r.outcome FROM runs r JOIN agents a ON a.id = r.agent_id
+       WHERE a.session_id = ? AND r.state = 'TERMINAL'
+       ORDER BY r.created_at DESC, r.id DESC LIMIT 1`,
       sessionId
-    )
-    const finished = this.#count(
-      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
-       WHERE a.session_id = ? AND r.state = 'TERMINAL' AND r.outcome = 'success'`,
-      sessionId
-    )
+    )[0]
+    const outcome = latest === undefined ? null : String(latest.outcome)
     return {
       ...session,
       project_id: projectId,
@@ -460,9 +465,9 @@ export class Store {
           ? 'running'
           : waiting > 0
             ? 'waiting'
-            : failed > 0
+            : outcome === 'failed' || outcome === 'interrupted'
               ? 'failed'
-              : finished > 0
+              : outcome === 'success'
                 ? 'completed'
                 : 'ready'
     }
