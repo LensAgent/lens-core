@@ -184,6 +184,23 @@ const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, inte
 const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultAssignment']>> = {
   read_file: 'all_new_agents', write_file: 'all_new_agents', edit_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents', open_in_file_manager: 'none'
 }
+
+/**
+ * The read-only file loop, loaded for every new Agent rather than discovered.
+ *
+ * Every Executor Capability used to be `deferred`, so a new Agent's loaded set held no way to see the
+ * Workspace at all. Deferred loading is meant to keep rarely-used tool schemas out of the prompt, and
+ * for `git_run` or `internet_search` that is right -- but an Agent cannot decide whether it needs to
+ * look at the files before it has looked at the files. Asked "does a PowerShell script run during the
+ * VM build", one searched the catalogue for a VM-build capability, found none, and asked the user to
+ * describe their setup -- while the answer sat in a Packer template two `glob` calls away. The failure
+ * is structural, not a bad guess: discovery only works when the Agent knows what to look for, and the
+ * first question about an unfamiliar Workspace is exactly when it does not.
+ *
+ * Three schemas is the whole cost. Writing, running commands and reaching the network stay deferred:
+ * those are decisions an Agent makes *after* reading, when it does know what it is looking for.
+ */
+const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'glob', 'grep'])
 const definitions: readonly CapabilityDefinition[] = [
   definition('read_file', 'Read file', 'Read UTF-8 file content inside the Workspace.', 'read_only', { path: stringSchema }, ['path']),
   definition('write_file', 'Write file', 'Write UTF-8 file content inside the Workspace.', 'workspace_write', { path: stringSchema, content: { type: 'string' } }, ['path', 'content']),
@@ -235,7 +252,7 @@ async function loadIdentity(path: string): Promise<ExecutorIdentity> {
 }
 
 function definition(id: string, title: string, description: string, effect: CapabilityDefinition['effect'], properties: Readonly<Record<string, Json>>, required: readonly string[]): CapabilityDefinition {
-  return { id, title, description, effect, adapterId: 'executor', loadMode: 'deferred', outputLimitBytes: outputLimits[id] ?? 1048576, defaultAssignment: defaultAssignments[id] ?? 'configured', inputSchema: { type: 'object', additionalProperties: false, properties, required } }
+  return { id, title, description, effect, adapterId: 'executor', loadMode: eagerCapabilities.has(id) ? 'eager' : 'deferred', outputLimitBytes: outputLimits[id] ?? 1048576, defaultAssignment: defaultAssignments[id] ?? 'configured', inputSchema: { type: 'object', additionalProperties: false, properties, required } }
 }
 
 function result(content: Json): CapabilityOutput {
