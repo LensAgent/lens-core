@@ -220,8 +220,13 @@ export class Store {
     return this.#write(projectId, refs(['workspace', workspaceId]), () => {
       this.#activeProject(projectId)
       if (makeDefault) this.#database.prepare('UPDATE workspaces SET is_default = 0 WHERE project_id = ?').run(projectId)
-      this.#database.prepare(`INSERT INTO workspaces(id, project_id, name, is_default, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)`)
-        .run(workspaceId, projectId, name, makeDefault ? 1 : 0, timestamp, timestamp)
+      // `UNIQUE(project_id, name)` is a rejected input, not a storage failure. Left to escape it
+      // surfaced as INTERNAL_ERROR 500 marked retryable, which told the caller to repeat a request
+      // that can never succeed and blamed the Server for the client's name.
+      uniqueName(name, () => {
+        this.#database.prepare(`INSERT INTO workspaces(id, project_id, name, is_default, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)`)
+          .run(workspaceId, projectId, name, makeDefault ? 1 : 0, timestamp, timestamp)
+      })
       this.#replaceWorkspacePaths(workspaceId, paths)
       return this.getWorkspace(projectId, workspaceId)
     })
@@ -234,8 +239,10 @@ export class Store {
       this.#expect(current, expectedRevision)
       if (!makeDefault && Number(current.is_default) === 1) fail('DEFAULT_WORKSPACE_REQUIRED', 409, 'Select another default Workspace first.')
       if (makeDefault) this.#database.prepare('UPDATE workspaces SET is_default = 0 WHERE project_id = ?').run(projectId)
-      this.#database.prepare(`UPDATE workspaces SET name = ?, is_default = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(name, makeDefault ? 1 : 0, now(), workspaceId)
+      uniqueName(name, () => {
+        this.#database.prepare(`UPDATE workspaces SET name = ?, is_default = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+          .run(name, makeDefault ? 1 : 0, now(), workspaceId)
+      })
       this.#replaceWorkspacePaths(workspaceId, paths)
       return this.getWorkspace(projectId, workspaceId)
     })
@@ -2226,6 +2233,22 @@ function readRouteFor(type: string, entityId: string): string {
 
 function projectIdOf(row: Row | undefined): string | undefined {
   return typeof row?.project_id === 'string' ? row.project_id : undefined
+}
+
+/**
+ * Turns a duplicate Workspace name into the rejection it is. `WORKSPACE_NAME_INVALID` is the closest
+ * documented code -- 07 lists no duplicate-name code -- so the message carries the detail.
+ */
+function uniqueName(name: string, write: () => void): void {
+  try {
+    write()
+  } catch (error) {
+    const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+    if (code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      fail('WORKSPACE_NAME_INVALID', 422, `A Workspace named ${name} already exists in this Project.`)
+    }
+    throw error
+  }
 }
 
 function refs(...entries: readonly (readonly [string, string])[]): readonly EntityRef[] {
