@@ -60,8 +60,10 @@ export class CallRuntime {
     try {
       const capabilityId = string(call.capability_id)
       const definition = this.registry.get(capabilityId)
-      const workspace = this.store.getWorkspace(projectId, string(call.workspace_id))
-      const workspacePaths = strings(workspace.paths)
+      // Every Workspace in the Project, the Call's own first. A Project is one working set: an
+      // Agent bound to one folder can still read and search the others, which is what makes a Skill
+      // in one Workspace able to act on data in another.
+      const workspacePaths = this.store.projectWorkspacePaths(projectId, string(call.workspace_id))
       const argumentsValue = jsonValue(call.input)
       const validationArguments = originalArguments(argumentsValue)
       const claims = this.registry.claims(capabilityId, { projectId, workspaceId: string(call.workspace_id), workspacePaths, arguments: validationArguments })
@@ -127,11 +129,6 @@ function string(value: Json | undefined): string {
 
 function optionalString(value: Json | undefined): string | undefined {
   return typeof value === 'string' ? value : undefined
-}
-
-function strings(value: Json | undefined): readonly string[] {
-  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) fail('DATABASE_CORRUPT', 503, 'Workspace paths are invalid.')
-  return value as readonly string[]
 }
 
 function jsonValue(value: Json | undefined): Json {

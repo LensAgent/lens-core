@@ -478,10 +478,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     // Rejecting here turns what would otherwise look like missing history into a clear error.
     if (workspaceIds.size > 1) fail('INVALID_INPUT', 400, 'call_ids must all belong to one Workspace.')
     const workspaceId = [...workspaceIds][0] ?? ''
-    const workspace = dependencies.store.getWorkspace(projectId, workspaceId)
-    const paths = workspace.paths
-    if (!Array.isArray(paths) || paths.some((entry) => typeof entry !== 'string')) fail('DATABASE_CORRUPT', 503, 'Workspace paths are invalid.')
-    return { data: await dependencies.executor.describeCallHistory(workspaceId, callIds, paths as readonly string[], false) }
+    const paths = dependencies.store.projectWorkspacePaths(projectId, workspaceId)
+    return { data: await dependencies.executor.describeCallHistory(workspaceId, callIds, paths, false) }
   })
 
   route('POST', '/api/v1/agents/:agent_id/subagents', async (request, reply) => {
