@@ -153,7 +153,7 @@ async function runRetention(store: Store, artifacts: ArtifactStore, executor: Ex
   const projectIds: string[] = []
   let cursor: string | undefined
   do {
-    const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, true)
+    const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
     for (const project of page.items) {
       if (typeof project.id === 'string') projectIds.push(project.id)
     }

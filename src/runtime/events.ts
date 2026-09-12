@@ -42,8 +42,18 @@ export class EventBus {
   }
 
   publish(change: ChangeSet): void {
+    // Publishes the whole `ChangedEntityRef`. This used to reproject each entry down to
+    // `{ type, id }`, which discarded the `read_route` a subscriber needs to know what changed.
     this.emit(change.projectId, change.stateRevision, 'entity.changed', {
-      changes: change.changes.map((entry) => ({ type: entry.type, id: entry.id }))
+      changes: change.changes.map((entry) => ({
+        entity_type: entry.entity_type,
+        entity_id: entry.entity_id,
+        owner_id: entry.owner_id,
+        read_route: entry.read_route,
+        revision: entry.revision,
+        change: entry.change,
+        ...(entry.project_id === undefined ? {} : { project_id: entry.project_id })
+      }))
     })
   }
 

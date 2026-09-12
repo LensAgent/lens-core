@@ -1,5 +1,5 @@
 import { digest, id, json, now, parseJson } from '../core/codec.js'
-import { fail, type ChangeSet, type EntityRef, type Json, type Page } from '../core/domain.js'
+import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type Page } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
 import { policyPrompt } from '../runtime/policy.js'
 import type { Sqlite } from './database.js'
@@ -149,8 +149,14 @@ export class Store {
     return interrupted
   }
 
-  listProjects(options: PageOptions, archived = false): Page<Document> {
-    return this.#page(`SELECT * FROM projects WHERE (? = 1 OR archived_at IS NULL)`, [archived ? 1 : 0], options)
+  /**
+   * 02A `ProjectPageQuery.archive`: `active` hides archived Projects, `archived` shows only those,
+   * `all` shows both. The Route previously read a differently spelled parameter, so the documented
+   * one silently had no effect and archived Projects were unreachable through the API.
+   */
+  listProjects(options: PageOptions, archive: 'active' | 'archived' | 'all' = 'active'): Page<Document> {
+    const clause = archive === 'all' ? '1 = 1' : archive === 'archived' ? 'archived_at IS NOT NULL' : 'archived_at IS NULL'
+    return this.#page(`SELECT * FROM projects WHERE ${clause}`, [], options)
   }
 
   defaultProject(): Document | null {
@@ -247,7 +253,17 @@ export class Store {
 
   listTasks(projectId: string, options: PageOptions, archived = false): Page<Document> {
     this.#require('projects', projectId)
-    return this.#page(`SELECT * FROM tasks WHERE project_id = ? AND (? = 1 OR archived_at IS NULL)`, [projectId, archived ? 1 : 0], options)
+    const page = this.#page(`SELECT * FROM tasks WHERE project_id = ? AND (? = 1 OR archived_at IS NULL)`, [projectId, archived ? 1 : 0], options)
+    const workspaces = this.#taskWorkspaceIds(page.items.map((task) => stringField(task.id)))
+    return {
+      ...page,
+      items: page.items.map((task) => ({
+        ...task,
+        workspace_ids: workspaces.get(stringField(task.id)) ?? [],
+        // Documented as nullable; retention has no per-Task column, so it is always absent today.
+        purge_after: task.purge_after ?? null
+      }))
+    }
   }
 
   listAllTasks(projectId: string, options: PageOptions, archived = false): Page<Document> {
@@ -257,7 +273,43 @@ export class Store {
   getTask(projectId: string, taskId: string): Document {
     const row = this.#require('tasks', taskId)
     owned(row, 'project_id', projectId)
-    return doc(row)
+    return {
+      ...doc(row),
+      workspace_ids: this.#taskWorkspaceIds([taskId]).get(taskId) ?? [],
+      purge_after: doc(row).purge_after ?? null
+    }
+  }
+
+  /**
+   * A Project's Task/Session totals. `Page` carries no total, so without this a client had to walk
+   * every page to show a count.
+   */
+  projectDetail(projectId: string): Document {
+    const project = this.getProject(projectId)
+    return {
+      project,
+      task_count: this.#count('SELECT COUNT(*) AS count FROM tasks WHERE project_id = ?', projectId),
+      active_task_count: this.#count('SELECT COUNT(*) AS count FROM tasks WHERE project_id = ? AND archived_at IS NULL', projectId),
+      session_count: this.#count('SELECT COUNT(*) AS count FROM sessions s JOIN tasks t ON t.id = s.task_id WHERE t.project_id = ?', projectId)
+    }
+  }
+
+  /**
+   * 02A `TaskDetail`. The Route returned a bare `TaskSummary`, so a client reading `task.title`
+   * dereferenced `undefined` and the view crashed. Counts are derived, not stored.
+   */
+  taskDetail(projectId: string, taskId: string): Document {
+    const task = this.getTask(projectId, taskId)
+    return {
+      task,
+      root_agent_count: this.#count('SELECT COUNT(*) AS count FROM agents WHERE task_id = ? AND parent_agent_id IS NULL', taskId),
+      total_agent_count: this.#count('SELECT COUNT(*) AS count FROM agents WHERE task_id = ?', taskId),
+      active_run_count: this.#count(
+        `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
+         WHERE a.task_id = ? AND r.state <> 'TERMINAL'`,
+        taskId
+      )
+    }
   }
 
   createTask(projectId: string, title: string): Document {
@@ -308,13 +360,152 @@ export class Store {
 
   listSessions(projectId: string, taskId: string, options: PageOptions, archived = false): Page<Document> {
     this.getTask(projectId, taskId)
-    return this.#page(`SELECT * FROM sessions WHERE task_id = ? AND (? = 1 OR archived_at IS NULL)`, [taskId, archived ? 1 : 0], options)
+    const page = this.#page(`SELECT * FROM sessions WHERE task_id = ? AND (? = 1 OR archived_at IS NULL)`, [taskId, archived ? 1 : 0], options)
+    return { ...page, items: page.items.map((session) => this.#sessionSummary(session, projectId)) }
   }
 
   getSession(projectId: string, sessionId: string): Document {
     const row = this.#require('sessions', sessionId)
     this.#ownedTask(String(row.task_id), projectId)
-    return doc(row)
+    return this.#sessionSummary(doc(row), projectId)
+  }
+
+  /**
+   * 02A `SessionSummary`. The stored row holds only title, timestamps and revision; `project_id`,
+   * `root_agent_id`, `active_run_count` and `status` are derived. They were absent from the wire
+   * entirely, so the rail showed every Session as "Ready" and its live indicator never lit.
+   */
+  #sessionSummary(session: Document, projectId: string): Document {
+    const sessionId = stringField(session.id)
+    const rootAgent = this.#all(
+      'SELECT id FROM agents WHERE session_id = ? AND parent_agent_id IS NULL ORDER BY created_at, id LIMIT 1',
+      sessionId
+    )[0]
+    const running = this.#count(
+      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
+       WHERE a.session_id = ? AND r.state = 'RUNNING'`,
+      sessionId
+    )
+    const waiting = this.#count(
+      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
+       WHERE a.session_id = ? AND r.state = 'WAITING'`,
+      sessionId
+    )
+    const pending = this.#count(
+      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
+       WHERE a.session_id = ? AND r.state <> 'TERMINAL'`,
+      sessionId
+    )
+    const failed = this.#count(
+      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
+       WHERE a.session_id = ? AND r.state = 'TERMINAL' AND r.outcome IN ('failed', 'interrupted')`,
+      sessionId
+    )
+    const finished = this.#count(
+      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
+       WHERE a.session_id = ? AND r.state = 'TERMINAL' AND r.outcome = 'success'`,
+      sessionId
+    )
+    return {
+      ...session,
+      project_id: projectId,
+      root_agent_id: rootAgent === undefined ? null : String(rootAgent.id),
+      active_run_count: pending,
+      status: session.archived_at !== null
+        ? 'archived'
+        : running > 0
+          ? 'running'
+          : waiting > 0
+            ? 'waiting'
+            : failed > 0
+              ? 'failed'
+              : finished > 0
+                ? 'completed'
+                : 'ready'
+    }
+  }
+
+  /**
+   * 02A `SessionDetail`. The Route returned a bare `SessionSummary`, so `root_agent` was absent and
+   * a client reading the active Agent's Workspace dereferenced `undefined`.
+   */
+  sessionDetail(projectId: string, sessionId: string): Document {
+    const session = this.getSession(projectId, sessionId)
+    const rootAgentId = session.root_agent_id
+    const rootAgent = typeof rootAgentId === 'string' ? this.getAgent(projectId, rootAgentId) : null
+    return {
+      session,
+      root_agent: rootAgent,
+      runtime: rootAgent === null ? null : this.#agentRuntime(rootAgent),
+      active_run: rootAgent === null ? null : this.#activeRun(stringField(rootAgent.id)),
+      state_revision: String(this.stateRevision())
+    }
+  }
+
+  /** 02A `AgentDetail`. */
+  agentDetail(projectId: string, agentId: string): Document {
+    const agent = this.getAgent(projectId, agentId)
+    return {
+      agent,
+      session: this.#agentRuntime(agent),
+      active_run: this.#activeRun(agentId)
+    }
+  }
+
+  /**
+   * 02A `AgentSessionRuntimeSummary`. Only `context_revision` is stored today; the Work Context and
+   * token-estimate fields have no column yet, so they report `null` rather than a fabricated value.
+   */
+  #agentRuntime(agent: Document): Document {
+    const agentId = stringField(agent.id)
+    const pending = this.#all('SELECT COUNT(*) AS count, MAX(ordinal) AS high FROM pending_messages WHERE agent_id = ?', agentId)[0]
+    return {
+      session_id: agent.session_id ?? null,
+      agent_session_id: agentId,
+      agent_id: agentId,
+      context_revision: agent.context_revision ?? 0,
+      context_high_water: this.#count('SELECT COUNT(*) AS count FROM context_items WHERE agent_id = ?', agentId),
+      pending_seq_high_water: Number(pending?.high ?? 0),
+      pending_revision: Number(pending?.count ?? 0),
+      work_context_revision: null,
+      work_context_digest: null,
+      request_context_frame_digest: null,
+      token_estimate: null
+    }
+  }
+
+  /** The newest run for an Agent that has not reached `TERMINAL`, as 02A `RunSummary`. */
+  #activeRun(agentId: string): Document | null {
+    const row = this.#all(
+      `SELECT * FROM runs WHERE agent_id = ? AND state <> 'TERMINAL' ORDER BY created_at DESC, id DESC LIMIT 1`,
+      agentId
+    )[0]
+    return row === undefined ? null : this.#runSummary(doc(row))
+  }
+
+  /**
+   * 02A `RunSummary`. The stored row keeps `state` and `outcome` separate; `status` is the single
+   * documented projection of the two, and clients switch on it.
+   */
+  #runSummary(run: Document): Document {
+    const state = stringField(run.state)
+    const outcome = typeof run.outcome === 'string' ? run.outcome : null
+    const terminal: Readonly<Record<string, string>> = {
+      success: 'COMPLETED', failed: 'FAILED', cancelled: 'CANCELLED', interrupted: 'INTERRUPTED'
+    }
+    return {
+      ...run,
+      run_id: run.id ?? null,
+      session_id: run.agent_id ?? null,
+      agent_session_id: run.agent_id ?? null,
+      retry_of_run_id: run.retry_of_run_id ?? null,
+      initial_step_pending: run.initial_step_pending === 1,
+      tool_continuation_pending: false,
+      status: state === 'TERMINAL' && outcome !== null ? terminal[outcome] ?? 'FAILED' : state,
+      started_at: run.started_at ?? null,
+      ended_at: run.ended_at ?? null,
+      error_code: run.error_code ?? null
+    }
   }
 
   createSession(projectId: string, taskId: string, title: string, ingress?: IngressCommand): Document {
@@ -556,7 +747,26 @@ export class Store {
   getMessage(projectId: string, messageId: string): Document {
     const row = this.#require('messages', messageId)
     this.#ownedAgent(String(row.agent_id), projectId)
-    return doc(row)
+    return this.#message(doc(row))
+  }
+
+  /**
+   * 02A `MessageDocument`. The column is `content` but the documented body field is `body_text`,
+   * which is what a client renders, so message bodies arrived under a name nobody reads. `origin`
+   * distinguishes a model turn from a user turn and from one Agent writing to another; it is
+   * derived from the role and `source_agent_id` rather than stored.
+   */
+  #message(message: Document): Document {
+    const role = stringField(message.role)
+    const fromAgent = typeof message.source_agent_id === 'string'
+    return {
+      ...message,
+      body_text: typeof message.content === 'string' ? message.content : '',
+      origin: fromAgent ? 'agent' : role === 'assistant' ? 'llm' : role === 'system' ? 'system' : role === 'tool' ? 'agent' : 'user',
+      origin_agent_id: typeof message.source_agent_id === 'string' ? message.source_agent_id : null,
+      // No column carries structured model output yet; `null` says so rather than reusing metadata.
+      structured: null
+    }
   }
 
   enqueueMessage(projectId: string, agentId: string, content: string, sourceAgentId?: string, ingress?: IngressCommand): { readonly message: Document; readonly pending: Document; readonly run: Document } {
@@ -758,13 +968,35 @@ export class Store {
 
   listRuns(projectId: string, agentId: string, options: PageOptions): Page<Document> {
     this.getAgent(projectId, agentId)
-    return this.#page('SELECT * FROM runs WHERE agent_id = ?', [agentId], options)
+    const page = this.#page('SELECT * FROM runs WHERE agent_id = ?', [agentId], options)
+    return { ...page, items: page.items.map((run) => this.#runSummary(run)) }
+  }
+
+  /** 02A `RunDetail`. */
+  runDetail(projectId: string, runId: string): Document {
+    const row = this.#require('runs', runId)
+    const agentId = String(row.agent_id)
+    this.#ownedAgent(agentId, projectId)
+    const agent = this.getAgent(projectId, agentId)
+    const activeStep = this.#all(
+      `SELECT id FROM steps WHERE run_id = ? AND state <> 'TERMINAL' ORDER BY created_at DESC, id DESC LIMIT 1`,
+      runId
+    )[0]
+    const run = this.#runSummary(doc(row))
+    return {
+      run,
+      agent_id: agentId,
+      session: this.#agentRuntime(agent),
+      active_step_id: activeStep === undefined ? null : String(activeStep.id),
+      error: typeof run.error_code === 'string' ? { code: run.error_code, message: run.error_code } : null,
+      state_revision: String(this.stateRevision())
+    }
   }
 
   getRun(projectId: string, runId: string): Document {
     const row = this.#require('runs', runId)
     this.#ownedAgent(String(row.agent_id), projectId)
-    return doc(row)
+    return this.#runSummary(doc(row))
   }
 
   getRunGoal(projectId: string, runId: string): Document {
@@ -1168,12 +1400,22 @@ export class Store {
 
   listArtifacts(projectId: string, options: PageOptions): Page<Document> {
     this.getProject(projectId)
-    return this.#page('SELECT * FROM artifacts WHERE project_id = ?', [projectId], options)
+    // Explicit order: the shared pager defaults to `updated_at`, which this table does not have
+    // (see schema.ts), so the default made every request fail with a SQLite error surfaced as 500.
+    return this.#page('SELECT * FROM artifacts WHERE project_id = ?', [projectId], options, 'created_at DESC, id DESC')
   }
 
-  listContext(projectId: string, agentId: string, options: PageOptions): Page<Document> {
+  /**
+   * 02A `ContextPageQuery.direction`. `backward` walks from the newest item towards the oldest,
+   * which is what a transcript needs: the first page is the latest turn, and paging loads history.
+   * `forward` walks in ordinal order for an audit view. The parameter was ignored and every caller
+   * got ordinal order, so the chat rendered its newest turn first and, past one page, would have
+   * paged away from the conversation instead of into its history.
+   */
+  listContext(projectId: string, agentId: string, options: PageOptions, direction: 'forward' | 'backward' = 'forward'): Page<Document> {
     this.getAgent(projectId, agentId)
-    return this.#page('SELECT * FROM context_items WHERE agent_id = ?', [agentId], options, 'ordinal ASC, id ASC')
+    const order = direction === 'backward' ? 'ordinal DESC, id DESC' : 'ordinal ASC, id ASC'
+    return this.#page('SELECT * FROM context_items WHERE agent_id = ?', [agentId], options, order)
   }
 
   contextSource(projectId: string, agentId: string): { readonly agent: Document; readonly items: readonly Document[]; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
@@ -1612,9 +1854,42 @@ export class Store {
     })
     const result = transaction()
     this.#eventLog?.append(result.stateRevision, this.exportState())
-    const change: ChangeSet = { projectId, stateRevision: result.stateRevision, changes }
+    // Resolved after the transaction commits: the owner and revision are read from the state the
+    // subscriber is about to see, and an entity that is gone is reported as deleted.
+    const change: ChangeSet = {
+      projectId,
+      stateRevision: result.stateRevision,
+      changes: changes.map((entry) => this.#describeChange(entry))
+    }
     this.#events.publish(change)
     return result.value
+  }
+
+  /**
+   * 07 `ChangedEntityRef`. The event carried only `{ type, id }`, so `read_route` was undefined and
+   * a subscriber had nothing to re-read -- live invalidation could not work at all -- while the
+   * absent `owner_id` threw inside the subscriber's handler and stopped the stream outright.
+   *
+   * `change` distinguishes `deleted` from `updated` by whether the row survived the transaction.
+   * `created` is not distinguished: nothing records it, and a subscriber re-reads either way.
+   */
+  #describeChange(entry: EntityRef): ChangedEntity {
+    const owner = OWNERSHIP[entry.type]
+    const row = TABLE_BY_ENTITY[entry.type] === undefined
+      ? undefined
+      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE id = ?`, entry.id)[0]
+    const ownerId = owner === undefined || row === undefined ? null : row[owner.column]
+    return {
+      type: entry.type,
+      id: entry.id,
+      entity_type: entry.type,
+      entity_id: entry.id,
+      owner_id: typeof ownerId === 'string' ? ownerId : null,
+      read_route: readRouteFor(entry.type, entry.id),
+      revision: typeof row?.revision === 'number' ? row.revision : null,
+      change: row === undefined && TABLE_BY_ENTITY[entry.type] !== undefined ? 'deleted' : 'updated',
+      ...(projectIdOf(row) === undefined ? {} : { project_id: projectIdOf(row) as string })
+    }
   }
 
   #insertAgent(projectId: string, agentId: string, input: AgentCreate, timestamp: string): Document {
@@ -1786,10 +2061,24 @@ export class Store {
     return { ...doc(row), paths }
   }
 
+  /**
+   * 02A `AgentSummary`. `is_subagent` and `subagent_list` are derived rather than stored, per the
+   * architecture. `project_id`, `aggregate_session_id` and `model_reference` were absent from the
+   * wire: the column is named `model`, and the other two live one join away, so a client reading
+   * the documented names saw nothing.
+   */
   #agent(row: Row): Document {
     const agentId = String(row.id)
     const children = this.#all('SELECT id FROM agents WHERE parent_agent_id = ? ORDER BY created_at, id', agentId).map((entry) => String(entry.id))
-    return { ...doc(row), is_subagent: row.parent_agent_id !== null, subagent_list: children }
+    const owner = this.#all('SELECT project_id FROM tasks WHERE id = ?', String(row.task_id))[0]
+    return {
+      ...doc(row),
+      project_id: owner === undefined ? null : String(owner.project_id),
+      aggregate_session_id: typeof row.session_id === 'string' ? row.session_id : null,
+      model_reference: typeof row.model === 'string' ? row.model : null,
+      is_subagent: row.parent_agent_id !== null,
+      subagent_list: children
+    }
   }
 
   #replaceWorkspacePaths(workspaceId: string, paths: readonly string[]): void {
@@ -1837,6 +2126,28 @@ export class Store {
     return row
   }
 
+  /**
+   * The Workspaces a Task touches, keyed by Task. A Task has no Workspace of its own -- the
+   * binding is `agents.workspace_id` -- and a Task may hold several Root Agents, so the answer is
+   * a set rather than one value. Resolved in a single statement for the whole page: doing it per
+   * Task is the N+1 that the sidebar previously paid for a Workspace grouping key.
+   */
+  #taskWorkspaceIds(taskIds: readonly string[]): ReadonlyMap<string, string[]> {
+    const result = new Map<string, string[]>()
+    if (taskIds.length === 0) return result
+    const rows = this.#all(
+      `SELECT DISTINCT task_id, workspace_id FROM agents WHERE task_id IN (${taskIds.map(() => '?').join(', ')}) ORDER BY workspace_id`,
+      ...taskIds
+    )
+    for (const row of rows) {
+      const key = String(row.task_id)
+      const existing = result.get(key)
+      if (existing === undefined) result.set(key, [String(row.workspace_id)])
+      else existing.push(String(row.workspace_id))
+    }
+    return result
+  }
+
   #all(sql: string, ...parameters: readonly unknown[]): Row[] {
     return this.#database.prepare(sql).all(...parameters) as Row[]
   }
@@ -1874,6 +2185,48 @@ function doc(row: Row): Document {
 }
 
 const booleans = new Set(['is_default', 'visible', 'locked', 'complete', 'loaded', 'truncated', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending', 'existed_before'])
+
+/** The table each published entity type lives in, used to resolve its owner and revision. */
+const TABLE_BY_ENTITY: Readonly<Record<string, string | undefined>> = {
+  project: 'projects', workspace: 'workspaces', task: 'tasks', session: 'sessions', agent: 'agents',
+  pending_message: 'pending_messages', run: 'runs', step: 'steps', model_attempt: 'model_attempts',
+  call: 'calls', message: 'messages', context_item: 'context_items',
+  context_override: 'context_overrides', result: 'results', artifact: 'artifacts'
+}
+
+/** The column naming each entity's owner, which a subscriber uses to refresh the owning view. */
+const OWNERSHIP: Readonly<Record<string, { readonly column: string } | undefined>> = {
+  workspace: { column: 'project_id' }, task: { column: 'project_id' }, session: { column: 'task_id' },
+  agent: { column: 'session_id' }, pending_message: { column: 'agent_id' }, run: { column: 'agent_id' },
+  step: { column: 'run_id' }, model_attempt: { column: 'step_id' }, call: { column: 'step_id' },
+  message: { column: 'agent_id' }, context_item: { column: 'agent_id' },
+  context_override: { column: 'agent_id' }, result: { column: 'call_id' }, artifact: { column: 'project_id' }
+}
+
+/** The Route a subscriber re-reads for a changed entity. */
+function readRouteFor(type: string, entityId: string): string {
+  const routes: Readonly<Record<string, string | undefined>> = {
+    project: `/api/v1/projects/${entityId}`,
+    task: `/api/v1/tasks/${entityId}`,
+    session: `/api/v1/sessions/${entityId}`,
+    agent: `/api/v1/agents/${entityId}`,
+    pending_message: `/api/v1/pending-messages/${entityId}`,
+    run: `/api/v1/runs/${entityId}`,
+    step: `/api/v1/steps/${entityId}`,
+    model_attempt: `/api/v1/model-attempts/${entityId}`,
+    call: `/api/v1/calls/${entityId}`,
+    message: `/api/v1/messages/${entityId}`,
+    context_item: `/api/v1/context/${entityId}`,
+    context_override: `/api/v1/context-overrides/${entityId}`,
+    result: `/api/v1/results/${entityId}`,
+    artifact: `/api/v1/artifacts/${entityId}/metadata`
+  }
+  return routes[type] ?? `/api/v1/${type}/${entityId}`
+}
+
+function projectIdOf(row: Row | undefined): string | undefined {
+  return typeof row?.project_id === 'string' ? row.project_id : undefined
+}
 
 function refs(...entries: readonly (readonly [string, string])[]): readonly EntityRef[] {
   return entries.map(([type, entryId]) => ({ type, id: entryId }))

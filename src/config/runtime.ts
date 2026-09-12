@@ -13,19 +13,21 @@ export interface ConfigSnapshot {
   readonly digest: string
   readonly fileDigest: string
   readonly metadataRevision: number
-  readonly pendingRestart: boolean
+  readonly pendingRestart: readonly string[]
+  readonly appliedHot: readonly string[]
   readonly error: string | null
 }
 
 export interface ConfigDocument {
   readonly content: string | null
-  readonly contentOmitted: boolean
-  readonly fileSizeBytes: number
-  readonly fileDigest: string
-  readonly activeConfigDigest: string
-  readonly fileValid: boolean
-  readonly validationErrors: readonly Json[]
-  readonly pendingRestart: boolean
+  readonly content_omitted: boolean
+  readonly file_size_bytes: string
+  readonly file_digest: string
+  readonly active_config_digest: string
+  readonly file_valid: boolean
+  readonly validation_errors: readonly Json[]
+  readonly applied_hot: readonly string[]
+  readonly pending_restart: readonly string[]
 }
 
 export class ConfigRuntime {
@@ -62,7 +64,8 @@ export class ConfigRuntime {
       digest: hash(canonicalize(config)),
       fileDigest,
       metadataRevision: (previous?.metadataRevision ?? 0) + 1,
-      pendingRestart: previous === undefined ? false : restartChanged(previous.config, candidate),
+      pendingRestart: previous === undefined ? [] : restartPending(previous.config, candidate),
+      appliedHot: previous === undefined ? [] : appliedHot(previous.config, candidate),
       error: null
     }
     this.#snapshot = next
@@ -80,12 +83,12 @@ export class ConfigRuntime {
     return document
   }
 
-  validate(source: string): { readonly valid: boolean; readonly normalizedDigest: string | null; readonly errors: readonly Json[] } {
+  validate(source: string): { readonly valid: boolean; readonly normalized_digest: string | null; readonly errors: readonly Json[] } {
     try {
       const config = this.parse(source)
-      return { valid: true, normalizedDigest: hash(canonicalize(config)), errors: [] }
+      return { valid: true, normalized_digest: hash(canonicalize(config)), errors: [] }
     } catch (error) {
-      return { valid: false, normalizedDigest: null, errors: validationDetails(error) }
+      return { valid: false, normalized_digest: null, errors: validationDetails(error) }
     }
   }
 
@@ -141,13 +144,19 @@ export class ConfigRuntime {
     const content = snapshot.error === null ? `${JSON.stringify(this.publicConfig(), null, 2)}\n` : null
     return {
       content,
-      contentOmitted: content === null,
-      fileSizeBytes: content === null ? 0 : Buffer.byteLength(content),
-      fileDigest: snapshot.fileDigest,
-      activeConfigDigest: snapshot.digest,
-      fileValid: snapshot.error === null,
-      validationErrors: snapshot.error === null ? [] : [{ message: snapshot.error }],
-      pendingRestart: snapshot.pendingRestart
+      content_omitted: content === null,
+      // Documented as a decimal string, like the revisions, so a client never has to guess
+      // whether a large size arrived as a number.
+      file_size_bytes: String(content === null ? 0 : Buffer.byteLength(content)),
+      file_digest: snapshot.fileDigest,
+      active_config_digest: snapshot.digest,
+      file_valid: snapshot.error === null,
+      // `SchemaIssue` carries a path and a stable code beside the message.
+      validation_errors: snapshot.error === null
+        ? []
+        : [{ path: '/', code: 'CONFIG_INVALID', message: snapshot.error }],
+      applied_hot: snapshot.appliedHot,
+      pending_restart: snapshot.pendingRestart
     }
   }
 }
@@ -327,28 +336,22 @@ function effective(current: HarnessConfig, candidate: HarnessConfig): HarnessCon
   }
 }
 
-function restartChanged(current: HarnessConfig, candidate: HarnessConfig): boolean {
-  return JSON.stringify({
-    listen: current.listen,
-    tls: current.tls,
-    database: current.database,
-    executor: current.executor,
-    artifacts: current.artifacts,
-    pairPath: current.pairPath,
-    persistence: current.persistence,
-    observability: current.observability,
-    mcpServers: current.mcpServers,
-    lspServers: current.lspServers
-  }) !== JSON.stringify({
-    listen: candidate.listen,
-    tls: candidate.tls,
-    database: candidate.database,
-    executor: candidate.executor,
-    artifacts: candidate.artifacts,
-    pairPath: candidate.pairPath,
-    persistence: candidate.persistence,
-    observability: candidate.observability,
-    mcpServers: candidate.mcpServers,
-    lspServers: candidate.lspServers
-  })
+/**
+ * The settings whose values only take effect after a restart, as documented by 02A
+ * `pending_restart`. Returns the changed setting names rather than a flag so a client can say
+ * which ones are waiting.
+ */
+const RESTART_SETTINGS = ['listen', 'tls', 'database', 'executor', 'artifacts', 'pairPath', 'persistence', 'observability', 'mcpServers', 'lspServers'] as const
+
+function restartPending(current: HarnessConfig, candidate: HarnessConfig): readonly string[] {
+  return RESTART_SETTINGS.filter((key) => JSON.stringify(current[key]) !== JSON.stringify(candidate[key]))
+}
+
+/** Settings that changed and are live now, i.e. the changed settings that are not restart-only. */
+function appliedHot(current: HarnessConfig, candidate: HarnessConfig): readonly string[] {
+  const restartOnly = new Set<string>(RESTART_SETTINGS)
+  return [...new Set([...Object.keys(current), ...Object.keys(candidate)])]
+    .filter((key) => !restartOnly.has(key))
+    .filter((key) => JSON.stringify(current[key as keyof HarnessConfig]) !== JSON.stringify(candidate[key as keyof HarnessConfig]))
+    .sort()
 }

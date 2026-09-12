@@ -1,11 +1,13 @@
 import { applyPurge } from '../runtime/cleanup.js'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type HTTPMethods, type RouteHandlerMethod } from 'fastify'
 import { digest, expectedRevision, integer, jsonValue, optionalText, record, text } from '../core/codec.js'
-import { LensError, fail, type Json, type TrustedIngress } from '../core/domain.js'
+import { LensError, fail, type Json, type RuntimeEvent, type TrustedIngress } from '../core/domain.js'
 import type { PairStore } from '../core/access.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { IngressCommand, Store } from '../store/store.js'
+import { ExecutorCallError } from '../adapters/executor.js'
 import type { EventBus } from '../runtime/events.js'
+import type { RuntimeRecord } from '../runtime/observability.js'
 import type { AiModelGateway } from '../runtime/model.js'
 import type { ProjectRuntime } from '../runtime/projects.js'
 import type { ArtifactStore } from '../runtime/artifacts.js'
@@ -42,7 +44,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
 
   app.setErrorHandler((error, request, reply) => {
     const failure = error instanceof LensError ? error
-      : typeof error === 'object' && error !== null && 'validation' in error ? new LensError('SCHEMA_INVALID', 400, 'The request does not match the Route Schema.')
+      : typeof error === 'object' && error !== null && 'validation' in error ? new LensError('SCHEMA_INVALID', 400, 'The request does not match the Route Schema.', schemaDetails(error))
         : fastifyRequestError(error) ?? new LensError('INTERNAL_ERROR', 500, 'An internal error occurred.')
     if (failure.code === 'INTERNAL_ERROR') {
       dependencies.observability.record('http', 'unhandled', 'failed', 0, {
@@ -50,7 +52,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
         error_code: typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code : null
       })
     }
-    void reply.status(failure.status).send({ error: { code: failure.code, message: failure.message, details: failure.details }, request_id: request.id })
+    void reply.status(failure.status).send({
+      error: { code: failure.code, message: failure.message, retryable: retryableFailure(failure.status), details: failure.details },
+      correlation_id: request.id
+    })
   })
 
   app.addHook('onRequest', async (request) => {
@@ -60,15 +65,48 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     if (readiness.mode !== 'full') fail('RUNTIME_NOT_READY', 503, 'Lens Core is not ready.', { blockers: readiness.blockers })
     const ingress = await dependencies.pair.authorize(request.headers, dependencies.config.current.config.tls.enabled ? 'https' : 'http', request.id)
     const projectId = resolveProjectId(request, dependencies.defaultProjectId)
-    dependencies.store.getProject(projectId)
+    // Name the Project that was not found. An anonymous 404 here is indistinguishable from a
+    // missing Route, and the id is supplied by the caller in a header, so echoing it back is
+    // the fastest way to see a stale or malformed scope.
+    try {
+      dependencies.store.getProject(projectId)
+    } catch (error) {
+      if (error instanceof LensError && error.code === 'PROJECT_NOT_FOUND') {
+        fail('PROJECT_NOT_FOUND', 404, `Project ${projectId} does not exist.`, { project_id: projectId })
+      }
+      throw error
+    }
     dependencies.runtime(projectId)
     rejectReservedFields(request.body)
     contexts.set(request, { ingress, projectId })
   })
 
+  // Every JSON envelope carries the correlation id. 02a-http-route-schemas.md defines
+  // SuccessEnvelope/ErrorEnvelope as `{ data | error, correlation_id }`, and clients use it
+  // to tie a response back to a request. Injected here rather than in each handler so a new
+  // Route cannot forget it: handlers keep returning plain `{ data }`.
+  app.addHook('preSerialization', async (request, _reply, payload) => {
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return payload
+    const envelope = payload as Record<string, unknown>
+    if (!('data' in envelope) && !('error' in envelope)) return payload
+    const normalized = 'data' in envelope ? { ...envelope, data: wireShape(envelope.data) } : envelope
+    if (typeof normalized.correlation_id === 'string') return normalized
+    return { ...normalized, correlation_id: request.id }
+  })
+
   app.addHook('onResponse', (request, reply, done) => {
     const started = starts.get(request) ?? performance.now()
-    dependencies.observability.record('http', routePath(request), reply.statusCode < 400 ? 'success' : 'failed', performance.now() - started, { status: reply.statusCode })
+    // The caller's requested scope is logged on failures. Without it a 404 on a Project-scoped
+    // Route is indistinguishable from a missing Route, and the scope arrives in a header the
+    // Server cannot otherwise account for after the fact.
+    // The scope can arrive as a header or, for the SSE Route, as a query parameter.
+    const headerScope = request.headers['x-lens-project-id']
+    const queryScope = (request.query as Readonly<Record<string, unknown>>).project_id
+    const scope = typeof headerScope === 'string' ? headerScope : typeof queryScope === 'string' ? queryScope : undefined
+    dependencies.observability.record('http', routePath(request), reply.statusCode < 400 ? 'success' : 'failed', performance.now() - started, {
+      status: reply.statusCode,
+      ...(reply.statusCode >= 400 && typeof scope === 'string' ? { requested_project_id: scope } : {})
+    })
     done()
   })
 
@@ -95,11 +133,22 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     }
   }
 
-  route('GET', '/health/live', () => ({ data: { status: 'live' } }))
+  route('GET', '/health/live', () => ({ data: { status: 'live', instance_epoch: dependencies.events.instanceEpoch } }))
   route('GET', '/health/ready', (_request, reply) => {
     const ready = dependencies.ready()
     if (ready.mode !== 'full') return reply.status(503).send({ error: { code: 'RUNTIME_NOT_READY', message: 'Lens Core is not ready.', details: { blockers: ready.blockers } } })
-    return { data: { status: 'ready', state_revision: dependencies.store.stateRevision(), metadata_revision: metadataRevision(dependencies) } }
+    return {
+      data: {
+        status: 'ready',
+        state_revision: String(dependencies.store.stateRevision()),
+        metadata_revision: String(metadataRevision(dependencies)),
+        config_digest: dependencies.config.current.digest,
+        pair_digest: dependencies.pair.pairDigest,
+        runtime_contract_digest: dependencies.runtime(dependencies.defaultProjectId).contractDigest(),
+        pending_restart: dependencies.config.current.pendingRestart,
+        access_contract: accessContract(dependencies)
+      }
+    }
   })
 
   route('GET', '/api/v1/openapi.json', () => openapi(specs))
@@ -113,34 +162,35 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     await dependencies.config.replace(text(input.content, 'content', 4 * 1024 * 1024), text(input.expected_file_digest, 'expected_file_digest'))
     return { data: dependencies.config.document(), meta: configMeta(dependencies) }
   })
-  route('GET', '/api/v1/config/options', (request) => ({ data: { providers: Object.keys(dependencies.config.current.config.providers), policy_presets: Object.keys(dependencies.config.current.config.policyPresets), capabilities: dependencies.runtime(project(request)).registry.list().map((entry) => entry.id) } }))
-  route('GET', '/api/v1/capabilities', (request) => ({ data: dependencies.runtime(project(request)).registry.list() }))
+  route('GET', '/api/v1/config/options', (request) => ({ data: configOptions(dependencies, project(request)) }))
+  route('GET', '/api/v1/capabilities', (request) => {
+    // 02A: Page<CapabilityCatalogEntry>. A bare array shares no shape with that, so a client
+    // reading `items` got undefined and `items.length` threw during render. The catalog is not
+    // paginated in practice, so the envelope reports the whole set in one page.
+    return { data: wholePage(dependencies.runtime(project(request)).registry.catalog(), dependencies) }
+  })
   route('GET', '/api/v1/capabilities/:capability_id', (request) => ({ data: dependencies.runtime(project(request)).registry.get(param(request, 'capability_id')) }))
 
-  route('GET', '/api/v1/projects', (request) => ({ data: dependencies.store.listProjects(page(request), query(request).archived === 'all') }))
+  route('GET', '/api/v1/projects', (request) => ({ data: dependencies.store.listProjects(page(request), archiveMode(request)) }))
   route('GET', '/api/v1/projects/browse', async (request, reply) => ({ data: await dependencies.executor.browse(optionalText(query(request).path, 'path') ?? process.cwd(), clientSignal(request, reply)) }))
   route('POST', '/api/v1/projects/browse/open', async (request, reply) => ({ data: await dependencies.executor.open(paths(body(request).workspace_paths), text(body(request).path, 'path'), clientSignal(request, reply)) }))
   route('POST', '/api/v1/projects/choose-folder', async (request, reply) => ({ data: await dependencies.executor.chooseFolder(optionalText(body(request).initial_path, 'initial_path'), clientSignal(request, reply)) }))
   route('POST', '/api/v1/projects', async (request, reply) => {
     const input = body(request)
     const workspacePaths = paths(input.workspace_paths ?? input.paths)
-    const validation = await dependencies.executor.validatePaths(workspacePaths).catch(() => {
-      fail('EXECUTOR_UNAVAILABLE', 503, 'Executor could not validate the Workspace paths.')
-    })
+    const validation = await validateWorkspacePaths(dependencies, workspacePaths, input.create_if_missing === true)
     return reply.status(201).send({ data: dependencies.store.createProject(text(input.name, 'name', 256), validatedWorkspacePaths(validation)) })
   })
-  route('GET', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.getProject(param(request, 'project_id')) }))
+  route('GET', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.projectDetail(param(request, 'project_id')) }))
   route('PATCH', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.updateProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), text(body(request).name, 'name', 256)) }))
   route('POST', '/api/v1/projects/:project_id/archive', (request) => ({ data: dependencies.store.archiveProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), true) }))
   route('POST', '/api/v1/projects/:project_id/restore', (request) => ({ data: dependencies.store.archiveProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), false) }))
-  route('GET', '/api/v1/projects/:project_id/workspaces', (request) => ({ data: dependencies.store.listWorkspaces(param(request, 'project_id')) }))
+  route('GET', '/api/v1/projects/:project_id/workspaces', (request) => ({ data: wholePage(dependencies.store.listWorkspaces(param(request, 'project_id')), dependencies) }))
   route('POST', '/api/v1/projects/:project_id/workspaces', async (request, reply) => {
     const projectId = param(request, 'project_id')
     const input = body(request)
     const workspacePaths = paths(input.paths)
-    const validation = await dependencies.executor.validatePaths(workspacePaths).catch(() => {
-      fail('EXECUTOR_UNAVAILABLE', 503, 'Executor could not validate the Workspace paths.')
-    })
+    const validation = await validateWorkspacePaths(dependencies, workspacePaths, input.create_if_missing === true)
     const workspace = dependencies.store.createWorkspace(projectId, text(input.name, 'name', 256), validatedWorkspacePaths(validation), input.is_default === true)
     dependencies.refreshProject(projectId)
     return reply.status(201).send({ data: workspace })
@@ -150,9 +200,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const projectId = param(request, 'project_id')
     const input = body(request)
     const workspacePaths = paths(input.paths)
-    const validation = await dependencies.executor.validatePaths(workspacePaths).catch(() => {
-      fail('EXECUTOR_UNAVAILABLE', 503, 'Executor could not validate the Workspace paths.')
-    })
+    const validation = await validateWorkspacePaths(dependencies, workspacePaths, input.create_if_missing === true)
     const workspace = dependencies.store.updateWorkspace(projectId, param(request, 'workspace_id'), expectedRevision(input.expected_revision), text(input.name, 'name', 256), validatedWorkspacePaths(validation), input.is_default === true)
     dependencies.refreshProject(projectId)
     return { data: workspace }
@@ -168,7 +216,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
 
   route('GET', '/api/v1/tasks', (request) => ({ data: dependencies.store.listAllTasks(project(request), page(request), query(request).archived === 'all') }))
   route('POST', '/api/v1/tasks', (request, reply) => reply.status(201).send({ data: dependencies.store.createTask(project(request), text(body(request).title, 'title', 256)) }))
-  route('GET', '/api/v1/tasks/:task_id', (request) => ({ data: dependencies.store.getTask(project(request), param(request, 'task_id')) }))
+  route('GET', '/api/v1/tasks/:task_id', (request) => ({ data: dependencies.store.taskDetail(project(request), param(request, 'task_id')) }))
   route('PATCH', '/api/v1/tasks/:task_id', (request) => ({ data: dependencies.store.updateTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), text(body(request).title, 'title', 256)) }))
   route('POST', '/api/v1/tasks/:task_id/archive', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), true) }))
   route('POST', '/api/v1/tasks/:task_id/restore', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), false) }))
@@ -212,35 +260,35 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     if (agent !== null && typeof agent.id === 'string' && created.run !== null) dependencies.runtime(projectId).agents.wake(projectId, agent.id)
     return reply.status(201).send({ data: created })
   })
-  route('GET', '/api/v1/tasks/:task_id/agents', (request) => ({ data: dependencies.store.listAgents(project(request), 'task_id', param(request, 'task_id')) }))
+  route('GET', '/api/v1/tasks/:task_id/agents', (request) => ({ data: wholePage(dependencies.store.listAgents(project(request), 'task_id', param(request, 'task_id')), dependencies) }))
   route('POST', '/api/v1/tasks/:task_id/agents', (request, reply) => reply.status(201).send({ data: createAgent(dependencies, project(request), param(request, 'task_id'), body(request)) }))
 
-  route('GET', '/api/v1/sessions/:session_id', (request) => ({ data: dependencies.store.getSession(project(request), param(request, 'session_id')) }))
+  route('GET', '/api/v1/sessions/:session_id', (request) => ({ data: dependencies.store.sessionDetail(project(request), param(request, 'session_id')) }))
   route('PATCH', '/api/v1/sessions/:session_id', (request) => ({ data: dependencies.store.updateSession(project(request), param(request, 'session_id'), expectedRevision(body(request).expected_revision), text(body(request).title, 'title', 256)) }))
   route('POST', '/api/v1/sessions/:session_id/archive', (request) => ({ data: dependencies.store.archiveSession(project(request), param(request, 'session_id'), expectedRevision(body(request).expected_revision), true) }))
   route('POST', '/api/v1/sessions/:session_id/restore', (request) => ({ data: dependencies.store.archiveSession(project(request), param(request, 'session_id'), expectedRevision(body(request).expected_revision), false) }))
   route('GET', '/api/v1/sessions/:session_id/snapshot', (request) => ({ data: dependencies.store.sessionSnapshot(project(request), param(request, 'session_id')) }))
   route('GET', '/api/v1/sessions/:session_id/timeline', (request) => ({ data: dependencies.store.sessionTimeline(project(request), param(request, 'session_id'), page(request)) }))
-  route('GET', '/api/v1/sessions/:session_id/agents', (request) => ({ data: dependencies.store.listAgents(project(request), 'session_id', param(request, 'session_id')) }))
+  route('GET', '/api/v1/sessions/:session_id/agents', (request) => ({ data: wholePage(dependencies.store.listAgents(project(request), 'session_id', param(request, 'session_id')), dependencies) }))
   route('POST', '/api/v1/sessions/:session_id/agents', (request, reply) => {
     const session = dependencies.store.getSession(project(request), param(request, 'session_id'))
     return reply.status(201).send({ data: createAgent(dependencies, project(request), stringValue(session.task_id), { ...body(request), session_id: session.id }) })
   })
 
-  route('GET', '/api/v1/agents/:agent_id', (request) => ({ data: dependencies.store.getAgent(project(request), param(request, 'agent_id')) }))
+  route('GET', '/api/v1/agents/:agent_id', (request) => ({ data: dependencies.store.agentDetail(project(request), param(request, 'agent_id')) }))
   route('PATCH', '/api/v1/agents/:agent_id', (request) => {
     const input = body(request)
     const current = dependencies.store.getAgent(project(request), param(request, 'agent_id'))
     return { data: dependencies.store.updateAgent(project(request), param(request, 'agent_id'), expectedRevision(input.expected_revision), {
       name: optionalText(input.name, 'name', 256) ?? stringValue(current.name),
-      model: optionalText(input.model, 'model') ?? stringValue(current.model),
+      model: optionalText(input.model_reference, 'model_reference') ?? stringValue(current.model),
       modelReasoningEffort: optionalText(input.model_reasoning_effort, 'model_reasoning_effort') ?? stringValue(current.model_reasoning_effort),
       policyPreset: optionalText(input.policy_preset, 'policy_preset') ?? stringValue(current.policy_preset)
     }) }
   })
   route('POST', '/api/v1/agents/:agent_id/messages', (request, reply) => {
     const agentId = param(request, 'agent_id')
-    const content = text(body(request).content, 'content')
+    const content = text(body(request).text, 'text')
     const command = ingressCommand(request, 'message.create', { agent_id: agentId, content }, 'MESSAGE_REQUEST_KEY_REQUIRED')
     const created = dependencies.store.enqueueMessage(project(request), agentId, content, undefined, command)
     dependencies.runtime(project(request)).agents.wake(project(request), agentId)
@@ -259,7 +307,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/messages/:message_id', (request) => ({ data: dependencies.store.getMessage(project(request), param(request, 'message_id')) }))
   route('GET', '/api/v1/pending-messages/:pending_message_id', (request) => ({ data: dependencies.store.getPending(project(request), param(request, 'pending_message_id')) }))
   route('GET', '/api/v1/agents/:agent_id/pending-messages', (request) => ({ data: dependencies.store.listPending(project(request), param(request, 'agent_id'), page(request)) }))
-  route('PATCH', '/api/v1/pending-messages/:pending_message_id', (request) => ({ data: dependencies.store.updatePending(project(request), param(request, 'pending_message_id'), expectedRevision(body(request).expected_revision), text(body(request).content, 'content')) }))
+  route('PATCH', '/api/v1/pending-messages/:pending_message_id', (request) => ({ data: dependencies.store.updatePending(project(request), param(request, 'pending_message_id'), expectedRevision(body(request).expected_revision), text(body(request).text, 'text')) }))
   route('DELETE', '/api/v1/pending-messages/:pending_message_id', (request) => {
     dependencies.store.deletePending(project(request), param(request, 'pending_message_id'), queryRevision(request))
     return { data: { ok: true } }
@@ -273,7 +321,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/agents/:agent_id/capabilities/:capability_id', (request) => ({ data: { assignment: dependencies.store.getCapabilityAssignment(project(request), param(request, 'agent_id'), param(request, 'capability_id')), definition: dependencies.runtime(project(request)).registry.get(param(request, 'capability_id')) } }))
 
   route('GET', '/api/v1/agents/:agent_id/runs', (request) => ({ data: dependencies.store.listRuns(project(request), param(request, 'agent_id'), page(request)) }))
-  route('GET', '/api/v1/runs/:run_id', (request) => ({ data: dependencies.store.getRun(project(request), param(request, 'run_id')) }))
+  route('GET', '/api/v1/runs/:run_id', (request) => ({ data: dependencies.store.runDetail(project(request), param(request, 'run_id')) }))
   route('GET', '/api/v1/runs/:run_id/steps', (request) => ({ data: dependencies.store.listSteps(project(request), param(request, 'run_id'), page(request)) }))
   route('GET', '/api/v1/runs/:run_id/timeline', (request) => ({ data: dependencies.store.runTimeline(project(request), param(request, 'run_id'), page(request)) }))
   route('GET', '/api/v1/steps/:step_id', (request) => ({ data: dependencies.store.getStep(project(request), param(request, 'step_id')) }))
@@ -288,9 +336,9 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/steps/:step_id/partitions', (request) => ({ data: dependencies.store.listPartitions(project(request), param(request, 'step_id'), page(request)) }))
   route('GET', '/api/v1/steps/:step_id/calls', (request) => ({ data: dependencies.store.listCalls(project(request), page(request), { stepId: param(request, 'step_id') }) }))
 
-  route('GET', '/api/v1/agents/:agent_id/context', (request) => ({ data: dependencies.store.listContext(project(request), param(request, 'agent_id'), page(request)) }))
+  route('GET', '/api/v1/agents/:agent_id/context', (request) => ({ data: dependencies.store.listContext(project(request), param(request, 'agent_id'), page(request), pageDirection(request)) }))
   route('GET', '/api/v1/context/:context_item_id', (request) => ({ data: dependencies.store.getContextItem(project(request), param(request, 'context_item_id')) }))
-  route('PATCH', '/api/v1/context/:context_item_id', (request) => ({ data: dependencies.store.updateContextItem(project(request), param(request, 'context_item_id'), expectedRevision(body(request).expected_revision), text(body(request).content, 'content')) }))
+  route('PATCH', '/api/v1/context/:context_item_id', (request) => ({ data: dependencies.store.updateContextItem(project(request), param(request, 'context_item_id'), expectedRevision(body(request).expected_revision), text(body(request).body_text, 'body_text')) }))
   route('GET', '/api/v1/agents/:agent_id/context/override-targets', (request) => ({ data: dependencies.store.contextSource(project(request), param(request, 'agent_id')).items }))
   route('GET', '/api/v1/agents/:agent_id/context-overrides', (request) => ({ data: dependencies.store.listOverrides(project(request), param(request, 'agent_id'), page(request)) }))
   route('POST', '/api/v1/context-overrides', (request, reply) => reply.status(201).send({ data: dependencies.store.createOverride(project(request), text(body(request).agent_id, 'agent_id'), text(body(request).target_kind, 'target_kind'), text(body(request).target_id, 'target_id'), text(body(request).instructions, 'instructions')) }))
@@ -409,10 +457,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       .send(content)
   })
 
-  route('POST', '/api/v1/context-items/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getContextItem(project(request), entry)) }))
-  route('POST', '/api/v1/messages/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getMessage(project(request), entry)) }))
-  route('POST', '/api/v1/results/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getResult(project(request), entry)) }))
-  route('POST', '/api/v1/calls/batch', (request) => ({ data: strings(body(request).ids, 'ids').map((entry) => dependencies.store.getCall(project(request), entry)) }))
+  route('POST', '/api/v1/context-items/batch', (request) => ({ data: batchRead(request, 'context_item_ids', (id) => dependencies.store.getContextItem(project(request), id), dependencies) }))
+  route('POST', '/api/v1/messages/batch', (request) => ({ data: batchRead(request, 'message_ids', (id) => dependencies.store.getMessage(project(request), id), dependencies) }))
+  route('POST', '/api/v1/results/batch', (request) => ({ data: batchRead(request, 'result_ids', (id) => dependencies.store.getResult(project(request), id), dependencies) }))
+  route('POST', '/api/v1/calls/batch', (request) => ({ data: batchRead(request, 'call_ids', (id) => dependencies.store.getCall(project(request), id), dependencies) }))
 
   // What revert_call would do to these Calls, without doing it. POST because the input is a set of
   // Call ids; it writes nothing. The answer is a preview: any later write can invalidate it, and the
@@ -469,7 +517,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const parentId = param(request, 'agent_id')
     const input = body(request)
     const target = text(input.target_agent_id, 'target_agent_id')
-    const content = text(input.content, 'content')
+    const content = text(input.message, 'message')
     const command = ingressCommand(request, 'subagent.message', { parent_agent_id: parentId, target_agent_id: target, content }, 'IDEMPOTENCY_KEY_INVALID')
     const result = dependencies.store.enqueueSubagentMessage(projectId, parentId, target, content, command)
     dependencies.runtime(projectId).agents.wake(projectId, target)
@@ -478,7 +526,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('POST', '/api/v1/agents/:agent_id/subagent-broadcasts', (request, reply) => {
     const projectId = project(request)
     const parentId = param(request, 'agent_id')
-    const content = text(body(request).content, 'content')
+    const content = text(body(request).message, 'message')
     const command = ingressCommand(request, 'subagent.broadcast', { parent_agent_id: parentId, content }, 'IDEMPOTENCY_KEY_INVALID')
     const created = dependencies.store.broadcastSubagentMessage(projectId, parentId, content, command)
     const parent = dependencies.store.getAgent(projectId, parentId)
@@ -488,12 +536,28 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     return reply.status(202).send({ data: created })
   })
 
-  route('GET', '/api/v1/snapshot', (request) => ({ data: dependencies.store.snapshot(project(request), dependencies.config.current.config.snapshot.maxRuntimeEntities), meta: runtimeMeta(dependencies, project(request)) }))
+  route('GET', '/api/v1/snapshot', (request) => {
+    const projectId = project(request)
+    const snapshot = dependencies.store.snapshot(projectId, dependencies.config.current.config.snapshot.maxRuntimeEntities)
+    return {
+      data: {
+        instance_epoch: dependencies.events.instanceEpoch,
+        state_revision: String(dependencies.store.stateRevision()),
+        generated_at: new Date().toISOString(),
+        ...runtimeMeta(dependencies, projectId),
+        ...snapshot
+      },
+      meta: runtimeMeta(dependencies, projectId)
+    }
+  })
   route('GET', '/api/v1/events', async (request, reply) => streamEvents(dependencies, contexts.get(request), reply, request))
   route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats() } }))
-  route('GET', '/api/v1/runtime/logs', (request) => ({ data: dependencies.observability.logs(page(request).limit) }))
-  route('GET', '/api/v1/runtime/agent-ops', (request) => ({ data: dependencies.observability.agentOps(page(request).limit) }))
-  route('GET', '/api/v1/runtime/traces', (request) => ({ data: dependencies.observability.traces(page(request).limit) }))
+  // The three diagnostic windows are documented as RuntimeRecordWindow<T>, not bare arrays.
+  // They are bounded in-process buffers with no replay, so `next_sequence` is the highest
+  // sequence returned and `has_more` reports whether the window filled the requested limit.
+  route('GET', '/api/v1/runtime/logs', (request) => ({ data: recordWindow(dependencies.observability.logs(page(request).limit), page(request).limit) }))
+  route('GET', '/api/v1/runtime/agent-ops', (request) => ({ data: recordWindow(dependencies.observability.agentOps(page(request).limit), page(request).limit) }))
+  route('GET', '/api/v1/runtime/traces', (request) => ({ data: recordWindow(dependencies.observability.traces(page(request).limit), page(request).limit) }))
   route('GET', '/api/v1/runtime/metrics', (_request, reply) => reply.type('text/plain; version=0.0.4').send(dependencies.observability.metrics()))
   route('GET', '/api/v1/runtime/operations', (request) => ({ data: { calls: dependencies.store.listCalls(project(request), { limit: dependencies.config.current.config.snapshot.pageSizeMax }, { state: 'RUNNING' }) } }))
   route('POST', '/api/v1/runtime/maintenance/run', async (request) => {
@@ -598,19 +662,33 @@ async function streamEvents(dependencies: Dependencies, context: RequestContext 
   const controller = new AbortController()
   request.raw.once('close', () => controller.abort())
   let sequence = 0
-  const send = (event: string, data: Json): void => {
+  /**
+   * Writes one SSE frame. `kind` and `occurred_at` go in the JSON body, not only in the
+   * `event:` line: RuntimeEventBase (07 分册) defines them as part of the wire envelope, and
+   * a consumer reading the body cannot dispatch on an event name it never sees. Transport
+   * framing and payload have to agree.
+   */
+  const send = (kind: RuntimeEvent['type'], data: Json): void => {
     sequence += 1
-    const envelope = { sequence, subscription_id: subscription.id, instance_epoch: dependencies.events.instanceEpoch }
-    const value = jsonObject(data) ? { ...data, ...envelope } : { data, ...envelope }
-    reply.raw.write(`id: ${sequence}\nevent: ${event}\ndata: ${JSON.stringify(value)}\n\n`)
+    const envelope = {
+      kind,
+      sequence,
+      subscription_id: subscription.id,
+      instance_epoch: dependencies.events.instanceEpoch,
+      occurred_at: new Date().toISOString()
+    }
+    const value = jsonObject(data) ? { ...envelope, ...data, kind, sequence } : { data, ...envelope }
+    reply.raw.write(`id: ${sequence}\nevent: ${kind}\ndata: ${JSON.stringify(value)}\n\n`)
   }
-  send('subscription.ready', {
+  // Handshake and keepalive are notices carrying a `code`, not event kinds of their own.
+  send('runtime.notice', {
+    code: 'subscription.ready',
     subscription_id: subscription.id,
     instance_epoch: dependencies.events.instanceEpoch,
-    state_revision: dependencies.store.stateRevision(),
+    state_revision: String(dependencies.store.stateRevision()),
     ...runtimeMeta(dependencies, context.projectId)
   })
-  const heartbeat = setInterval(() => send('heartbeat', { state_revision: dependencies.store.stateRevision(), ...runtimeMeta(dependencies, context.projectId) }), dependencies.config.current.config.sse.heartbeatIntervalMs)
+  const heartbeat = setInterval(() => send('runtime.notice', { code: 'heartbeat', state_revision: String(dependencies.store.stateRevision()), ...runtimeMeta(dependencies, context.projectId) }), dependencies.config.current.config.sse.heartbeatIntervalMs)
   try {
     for (;;) {
       const event = await subscription.next(controller.signal)
@@ -618,8 +696,8 @@ async function streamEvents(dependencies: Dependencies, context: RequestContext 
       send(event.type, {
         event_id: event.id,
         project_id: event.projectId,
-        state_revision: event.stateRevision,
-        metadata_revision: event.metadataRevision,
+        state_revision: String(event.stateRevision),
+        metadata_revision: String(event.metadataRevision),
         occurred_at: event.occurredAt,
         ...(jsonObject(event.payload) ? event.payload : { payload: event.payload })
       })
@@ -633,18 +711,231 @@ async function streamEvents(dependencies: Dependencies, context: RequestContext 
 
 function runtimeMeta(dependencies: Dependencies, projectId: string): Readonly<Record<string, Json>> {
   return {
-    metadata_revision: metadataRevision(dependencies),
+    metadata_revision: String(metadataRevision(dependencies)),
     config_digest: dependencies.config.current.digest,
     pair_digest: dependencies.pair.pairDigest,
-    runtime_contract_digest: dependencies.runtime(projectId).contractDigest()
+    runtime_contract_digest: dependencies.runtime(projectId).contractDigest(),
+    access_contract: accessContract(dependencies)
   }
+}
+
+/**
+ * 02A `AccessContractSummary`. `mode` reports the listener reach, which is what a client needs in
+ * order to explain why a request was refused: the pair file gates every non-health Route, so a
+ * loopback-only listener and a LAN listener refuse different callers.
+ */
+function accessContract(dependencies: Dependencies): Readonly<Record<string, Json>> {
+  const host = dependencies.config.current.config.listen.host
+  const loopback = host === '127.0.0.1' || host === '::1' || host === 'localhost'
+  return {
+    provider: 'core',
+    mode: loopback ? 'loopback' : 'lan',
+    compatibility_deviations: []
+  }
+}
+
+/**
+ * CORE-15. 02A defines this as the catalog a client needs to offer model, reasoning-effort,
+ * Runtime Role and Policy choices: `models`, `model_profiles`, `roles`, `policy_presets` and
+ * `effect_scope_descriptions`, plus the digest and catalog revision it was derived from.
+ *
+ * The previous implementation returned three flat string arrays (`providers`, `policy_presets`,
+ * `capabilities`) instead, which shares only a field *name* with the contract and none of its
+ * shape. A client reading `roles` or `models` got `undefined`, and calling `.find` on it threw
+ * during render.
+ *
+ * Every value is derived from the validated config document, so this adds no new source of
+ * truth. Reasoning efforts follow the same rule the config validator applies: a Model Harness
+ * Profile constrains them when one is attached, otherwise the full ladder is allowed.
+ */
+const EFFORT_LADDER: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high']
+
+const EFFECT_SCOPE_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  read_only: 'Reads Workspace state without changing it.',
+  workspace_write: 'Creates or modifies files inside the Workspace.',
+  external: 'Reaches a network or another external system.',
+  full: 'Runs an arbitrary command with the account\'s own permissions. Not sandboxed.'
+}
+
+const POLICY_VALUE_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  read_only: 'Allowed when the Capability only reads.',
+  workspace_write: 'Allowed to write inside the Workspace.',
+  external: 'Allowed to reach external systems.',
+  ask: 'Requires explicit approval for each Call.',
+  auto_approve: 'Approved automatically after Policy review.',
+  full_access: 'Allowed without Workspace containment.'
+}
+
+function configOptions(dependencies: Dependencies, projectId: string): Readonly<Record<string, Json>> {
+  const config = dependencies.config.current.config
+  const profiles = config.modelHarnessProfiles ?? {}
+  const efforts = (harnessProfile: string | undefined): readonly string[] => harnessProfile === undefined
+    ? EFFORT_LADDER
+    : profiles[harnessProfile]?.effort.allowed ?? []
+  const models = Object.entries(config.providers).flatMap(([providerId, provider]) =>
+    Object.entries(provider.models).map(([modelId, model]) => {
+      const allowed = efforts(model.harnessProfile)
+      return {
+        model_reference: `${providerId}/${modelId}`,
+        allowed_reasoning_efforts: allowed,
+        default_reasoning_effort: model.harnessProfile === undefined
+          ? 'medium'
+          : profiles[model.harnessProfile]?.effort.default ?? allowed[0] ?? 'medium',
+        harness_profile_id: model.harnessProfile ?? '',
+        harness_profile_version: model.harnessProfile === undefined ? 0 : profiles[model.harnessProfile]?.version ?? 0,
+        context_window_tokens: model.contextWindowTokens,
+        usage_reliable: model.usageReliable ?? null,
+        cache_supported: model.cacheSupported ?? null
+      }
+    }))
+  return {
+    config_digest: dependencies.config.current.digest,
+    catalog_revision: String(metadataRevision(dependencies)),
+    models,
+    model_profiles: Object.entries(profiles).map(([id, profile]) => ({
+      id,
+      version: profile.version,
+      allowed_reasoning_efforts: profile.effort.allowed,
+      default_reasoning_effort: profile.effort.default,
+      reasoning_state_round_trip: profile.semantics.reasoningStateRoundTrip,
+      thinking_continuation: profile.semantics.thinkingContinuation,
+      structured_output: profile.semantics.structuredOutput,
+      cache_enabled_by_default: profile.cache.enabledByDefault
+    })),
+    roles: Object.entries(config.roles).map(([role, value]) => ({
+      role,
+      default_model_reference: value.model ?? '',
+      default_reasoning_effort: value.modelReasoningEffort ?? '',
+      fallback_model_references: value.providerRouting.fallback,
+      policy_preset: value.policyPreset
+    })),
+    policy_presets: Object.entries(config.policyPresets).map(([name, preset]) => ({
+      name,
+      values: preset.capabilities,
+      value_descriptions: POLICY_VALUE_DESCRIPTIONS
+    })),
+    effect_scope_descriptions: EFFECT_SCOPE_DESCRIPTIONS,
+    // Retained alongside the contract fields: existing callers read these, and dropping them
+    // would trade one breakage for another.
+    providers: Object.keys(config.providers),
+    capabilities: dependencies.runtime(projectId).registry.list().map((entry) => entry.id)
+  } as Readonly<Record<string, Json>>
+}
+
+/**
+ * Fastify's validation output, reduced to the fields a client can act on. Without this a schema
+ * rejection reported only that the request did not match, which gave no way to tell which field
+ * was at fault -- the reason a documented-but-unlisted property looked like a client bug.
+ */
+function schemaDetails(error: object): Readonly<Record<string, Json>> {
+  const validation = 'validation' in error ? error.validation : undefined
+  if (!Array.isArray(validation)) return {}
+  return {
+    issues: validation.slice(0, 10).map((issue: unknown) => {
+      const entry = typeof issue === 'object' && issue !== null ? issue as Readonly<Record<string, unknown>> : {}
+      return {
+        path: typeof entry.instancePath === 'string' && entry.instancePath.length > 0 ? entry.instancePath : '/',
+        rule: typeof entry.keyword === 'string' ? entry.keyword : 'unknown',
+        message: typeof entry.message === 'string' ? entry.message : 'The value is not valid.',
+        ...(typeof entry.params === 'object' && entry.params !== null
+          ? { property: (entry.params as Readonly<Record<string, unknown>>).additionalProperty ?? null }
+          : {})
+      }
+    })
+  } as Readonly<Record<string, Json>>
+}
+
+/**
+ * Workspace path validation lives in the Executor, which is the only component that may resolve a
+ * path. A refusal is the client's problem (`WORKSPACE_PATH_INVALID`, 422, permanent); only a
+ * failure to answer is the Executor's (`EXECUTOR_UNAVAILABLE`, 503, retryable). Collapsing both
+ * into the latter told the user to retry a path that would always be rejected, and hid the reason.
+ */
+async function validateWorkspacePaths(dependencies: Dependencies, workspacePaths: readonly string[], createIfMissing: boolean): Promise<Json> {
+  try {
+    return await dependencies.executor.validatePaths(workspacePaths, undefined, createIfMissing)
+  } catch (error) {
+    if (error instanceof ExecutorCallError && error.refused) {
+      fail('WORKSPACE_PATH_INVALID', 422, error.message, { workspace_paths: [...workspacePaths] })
+    }
+    fail('EXECUTOR_UNAVAILABLE', 503, 'Executor could not validate the Workspace paths.')
+  }
+}
+
+/**
+ * Wraps a collection the Store returns whole in the documented `Page<T>` envelope. These
+ * collections are bounded by their parent (a Project's Workspaces, a Task's Agents), so there is
+ * no cursor to hand out; the shape still has to match, because clients read `items`.
+ */
+function wholePage(items: readonly unknown[], dependencies: Dependencies): Readonly<Record<string, Json>> {
+  return {
+    items: items as Json,
+    next_cursor: null,
+    collection_revision: String(dependencies.store.stateRevision())
+  }
+}
+
+/** 02A `ProjectPageQuery.archive`. An unrecognised value falls back to the documented default. */
+function archiveMode(request: FastifyRequest): 'active' | 'archived' | 'all' {
+  const value = query(request).archive
+  return value === 'archived' || value === 'all' ? value : 'active'
+}
+
+/** 02A `ContextPageQuery.direction`; anything unrecognised falls back to ordinal order. */
+function pageDirection(request: FastifyRequest): 'forward' | 'backward' {
+  return query(request).direction === 'backward' ? 'backward' : 'forward'
+}
+
+/** The documented id field for a batch read Route, which names the entity rather than using `ids`. */
+function batchIdField(path: string): string {
+  if (path === '/api/v1/context-items/batch') return 'context_item_ids'
+  if (path === '/api/v1/messages/batch') return 'message_ids'
+  if (path === '/api/v1/results/batch') return 'result_ids'
+  return 'call_ids'
+}
+
+/**
+ * 02A `BatchReadResponse<T>`. An id that does not resolve belongs in `missing_ids` rather than
+ * failing the whole batch: the caller asked about a set, and one deleted member should not cost it
+ * the rest.
+ */
+function batchRead(
+  request: FastifyRequest,
+  field: string,
+  read: (id: string) => Json,
+  dependencies: Dependencies
+): Readonly<Record<string, Json>> {
+  const items: Json[] = []
+  const missing: string[] = []
+  for (const id of strings(body(request)[field], field)) {
+    try {
+      items.push(read(id))
+    } catch (error) {
+      if (error instanceof LensError && error.status === 404) missing.push(id)
+      else throw error
+    }
+  }
+  return {
+    items,
+    missing_ids: missing,
+    state_revision: String(dependencies.store.stateRevision()),
+    generated_at: new Date().toISOString()
+  }
+}
+
+function recordWindow(items: readonly RuntimeRecord[], limit: number): Readonly<Record<string, Json>> {
+  return {
+    items: items as unknown as Json,
+    next_sequence: items.at(-1)?.sequence ?? null,
+    has_more: items.length >= limit
+  } as Readonly<Record<string, Json>>
 }
 
 function configMeta(dependencies: Dependencies): Readonly<Record<string, Json>> {
   return {
     config_digest: dependencies.config.current.digest,
     file_digest: dependencies.config.current.fileDigest,
-    metadata_revision: metadataRevision(dependencies),
+    metadata_revision: String(metadataRevision(dependencies)),
     pending_restart: dependencies.config.current.pendingRestart,
     error: dependencies.config.current.error
   }
@@ -706,16 +997,18 @@ function openapi(specs: readonly { readonly method: string; readonly path: strin
 const stringSchema = { type: 'string', minLength: 1 } as const
 const revisionSchema = { type: 'integer', minimum: 0 } as const
 const stringArraySchema = { type: 'array', minItems: 1, items: stringSchema } as const
+const booleanSchema = { type: 'boolean' } as const
 
 function requestBody(method: string, path: string): Json | null {
   if (method === 'get' || method === 'delete') return null
   if (path === '/api/v1/config/validate') return objectSchema({ content: { type: 'string', minLength: 1 } }, ['content'])
   if (path === '/api/v1/config') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
-  if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema }, ['name', 'workspace_paths'])
+  if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema, create_if_missing: booleanSchema }, ['name', 'workspace_paths'])
   if (path === '/api/v1/projects/:project_id') return objectSchema({ name: stringSchema, expected_revision: revisionSchema }, ['name', 'expected_revision'])
   if (path === '/api/v1/projects/browse/open') return objectSchema({ workspace_paths: stringArraySchema, path: stringSchema }, ['workspace_paths', 'path'])
   if (path === '/api/v1/projects/choose-folder') return objectSchema({ initial_path: stringSchema })
-  if (/\/projects\/:project_id\/workspaces(?:\/:workspace_id)?$/.test(path)) return objectSchema({ name: stringSchema, paths: stringArraySchema, is_default: { type: 'boolean' }, expected_revision: revisionSchema }, method === 'patch' ? ['name', 'paths', 'expected_revision'] : ['name', 'paths'])
+  if (path === '/api/v1/calls/revert-preview') return objectSchema({ call_ids: stringArraySchema }, ['call_ids'])
+  if (/\/projects\/:project_id\/workspaces(?:\/:workspace_id)?$/.test(path)) return objectSchema({ name: stringSchema, paths: stringArraySchema, is_default: booleanSchema, create_if_missing: booleanSchema, expected_revision: revisionSchema }, method === 'patch' ? ['name', 'paths', 'expected_revision'] : ['name', 'paths'])
   if (path.endsWith('/archive') || path.endsWith('/restore')) return objectSchema({ expected_revision: revisionSchema }, ['expected_revision'])
   if (path === '/api/v1/tasks' || path === '/api/v1/projects/:project_id/tasks') return objectSchema({ title: stringSchema }, ['title'])
   if (path === '/api/v1/tasks/:task_id') return objectSchema({ title: stringSchema, expected_revision: revisionSchema }, ['title', 'expected_revision'])
@@ -731,13 +1024,13 @@ function requestBody(method: string, path: string): Json | null {
   }, ['title'])
   if (path === '/api/v1/sessions/:session_id') return objectSchema({ title: stringSchema, expected_revision: revisionSchema }, ['title', 'expected_revision'])
   if (path === '/api/v1/tasks/:task_id/agents' || path === '/api/v1/sessions/:session_id/agents') return agentBody()
-  if (path === '/api/v1/agents/:agent_id') return objectSchema({ name: stringSchema, model: stringSchema, model_reasoning_effort: stringSchema, policy_preset: stringSchema, expected_revision: revisionSchema }, ['expected_revision'])
-  if (path === '/api/v1/agents/:agent_id/messages') return objectSchema({ content: stringSchema }, ['content'])
+  if (path === '/api/v1/agents/:agent_id') return objectSchema({ name: stringSchema, model_reference: stringSchema, model_reasoning_effort: stringSchema, policy_preset: stringSchema, expected_revision: revisionSchema }, ['expected_revision'])
+  if (path === '/api/v1/agents/:agent_id/messages') return objectSchema({ text: stringSchema }, ['text'])
   if (path === '/api/v1/agents/:agent_id/cancel' || path.endsWith('/retry') || path.endsWith('/capabilities/refresh')) return null
-  if (path === '/api/v1/pending-messages/:pending_message_id') return objectSchema({ content: stringSchema, expected_revision: revisionSchema }, ['content', 'expected_revision'])
+  if (path === '/api/v1/pending-messages/:pending_message_id') return objectSchema({ text: stringSchema, expected_revision: revisionSchema }, ['text', 'expected_revision'])
   if (path.endsWith('/pending-messages/reorder')) return objectSchema({ ids: stringArraySchema }, ['ids'])
   if (path.endsWith('/capabilities/load') || path.endsWith('/capabilities/unload')) return objectSchema({ capability_id: stringSchema }, ['capability_id'])
-  if (path === '/api/v1/context/:context_item_id') return objectSchema({ content: stringSchema, expected_revision: revisionSchema }, ['content', 'expected_revision'])
+  if (path === '/api/v1/context/:context_item_id') return objectSchema({ body_text: stringSchema, expected_revision: revisionSchema }, ['body_text', 'expected_revision'])
   if (path === '/api/v1/context-overrides') return objectSchema({ agent_id: stringSchema, target_kind: { enum: ['agent', 'message', 'result', 'artifact'] }, target_id: stringSchema, instructions: stringSchema }, ['agent_id', 'target_kind', 'target_id', 'instructions'])
   if (path === '/api/v1/context-overrides/:context_override_id') return objectSchema({ instructions: stringSchema, expected_revision: revisionSchema }, ['instructions', 'expected_revision'])
   if (path.endsWith('/context/visibility')) return objectSchema({ turn_group_ids: stringArraySchema, visible: { type: 'boolean' }, expected_context_revision: revisionSchema }, ['turn_group_ids', 'visible', 'expected_context_revision'])
@@ -759,7 +1052,10 @@ function requestBody(method: string, path: string): Json | null {
   if (/\/calls\/:call_id\/(?:approve|reject|cancel)$/.test(path)) return objectSchema({ expected_revision: revisionSchema }, ['expected_revision'])
   if (path.endsWith('/calls/:call_id/answer')) return objectSchema({ expected_revision: revisionSchema, answer: {} }, ['expected_revision', 'answer'])
   if (path.endsWith('/results/:result_id/include')) return objectSchema({ agent_id: stringSchema, expected_context_revision: revisionSchema }, ['agent_id', 'expected_context_revision'])
-  if (path.endsWith('/batch')) return objectSchema({ ids: stringArraySchema }, ['ids'])
+  if (path.endsWith('/batch')) {
+    const field = batchIdField(path)
+    return objectSchema({ [field]: stringArraySchema }, [field])
+  }
   if (path.endsWith('/subagents')) return objectSchema({
     name: stringSchema,
     fork_context: { type: 'string', enum: ['full', 'compact', 'none'] },
@@ -769,8 +1065,8 @@ function requestBody(method: string, path: string): Json | null {
     initial_message: { type: 'string' },
     message: { type: 'string' }
   }, ['name', 'fork_context'])
-  if (path.endsWith('/subagent-messages')) return objectSchema({ target_agent_id: stringSchema, content: stringSchema }, ['target_agent_id', 'content'])
-  if (path.endsWith('/subagent-broadcasts')) return objectSchema({ content: stringSchema }, ['content'])
+  if (path.endsWith('/subagent-messages')) return objectSchema({ target_agent_id: stringSchema, message: stringSchema }, ['target_agent_id', 'message'])
+  if (path.endsWith('/subagent-broadcasts')) return objectSchema({ message: stringSchema }, ['message'])
   if (path.endsWith('/runtime/maintenance/run')) return objectSchema({ before: stringSchema })
   return objectSchema({})
 }
@@ -892,6 +1188,57 @@ function resolveProjectId(request: FastifyRequest, fallback: string): string {
   const header = request.headers['x-lens-project-id']
   const value = params.project_id ?? queryValue.project_id ?? (Array.isArray(header) ? header[0] : header) ?? fallback
   return text(value, 'project_id')
+}
+
+/**
+ * Compatibility layer between the Store's row shape and the documented wire contract.
+ *
+ * 02A defines pagination as `next_cursor`/`collection_revision` and every entity summary as
+ * `<entity>_id` (`ProjectSummary.project_id` and so on). The Store hands back raw SQLite rows,
+ * whose primary key column is `id`, and the page helper emits camelCase, so responses have
+ * never matched those schemas. A client written against the documents reads `project_id`,
+ * gets `undefined`, and sends `X-Lens-Project-Id: undefined` — which 404s every subsequent
+ * request.
+ *
+ * This normalises at the response boundary so all Routes are covered at once. It is a shim:
+ * the durable fix is for each Route to return its documented field names, or for the Store to
+ * map rows to wire records. Both `id` and `<entity>_id` are emitted so existing readers of
+ * `id` keep working.
+ *
+ * Free-form subtrees are left byte-identical. Capability `inputSchema`/`outputSchema` are JSON
+ * Schema, and Call input, Result content, error details and model payloads are caller or model
+ * data; renaming keys inside them would corrupt meaning rather than translate it.
+ */
+const OPAQUE_KEYS: ReadonlySet<string> = new Set([
+  'inputSchema', 'outputSchema', 'input_schema', 'output_schema',
+  'input', 'content', 'details', 'payload', 'preparation', 'usage', 'metadata',
+  'answer', 'prompt', 'arguments', 'structured', 'document', 'config'
+])
+
+// Core mints identifiers as `<entity>_<uuid>`, so the documented field name is derivable from
+// the value itself rather than from a per-Route table.
+const PREFIXED_ID = /^([a-z][a-z0-9]*)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u
+
+function wireShape(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((entry) => wireShape(entry))
+  if (typeof value !== 'object' || value === null) return value
+  const source = value as Record<string, unknown>
+  const result: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(source)) {
+    const name = key === 'nextCursor' ? 'next_cursor' : key === 'collectionRevision' ? 'collection_revision' : key
+    result[name] = OPAQUE_KEYS.has(key) ? entry : wireShape(entry)
+  }
+  if (typeof source.id === 'string') {
+    const prefix = PREFIXED_ID.exec(source.id)?.[1]
+    if (prefix !== undefined && !(`${prefix}_id` in result)) result[`${prefix}_id`] = source.id
+  }
+  return result
+}
+
+// Transient conditions the caller may retry unchanged: not-ready, timeouts, upstream
+// failures and rate limits. A 4xx is the caller's own request and is not retryable.
+function retryableFailure(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500
 }
 
 function routePath(request: FastifyRequest): string {
