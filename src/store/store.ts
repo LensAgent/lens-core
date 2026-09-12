@@ -254,6 +254,16 @@ export class Store {
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
       if (Number(current.is_default) === 1) fail('DEFAULT_WORKSPACE_REQUIRED', 409, 'The default Workspace cannot be deleted.')
+      // Agents and Calls reference a Workspace with ON DELETE RESTRICT, so history holds it in
+      // place. 07 documents that as `WORKSPACE_NOT_DELETABLE`; left to escape, the foreign key
+      // surfaced as INTERNAL_ERROR 500 and told the caller nothing about what still refers to it.
+      const agents = this.#count('SELECT COUNT(*) AS count FROM agents WHERE workspace_id = ?', workspaceId)
+      const calls = this.#count('SELECT COUNT(*) AS count FROM calls WHERE workspace_id = ?', workspaceId)
+      if (agents > 0 || calls > 0) {
+        fail('WORKSPACE_NOT_DELETABLE', 409, agents > 0
+          ? `The Workspace is still bound to ${agents} Agent${agents === 1 ? '' : 's'}.`
+          : `The Workspace is referenced by ${calls} Call${calls === 1 ? '' : 's'} in history.`)
+      }
       this.#database.prepare('DELETE FROM workspaces WHERE id = ?').run(workspaceId)
     })
   }
