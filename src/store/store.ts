@@ -208,6 +208,32 @@ export class Store {
     return this.#all('SELECT * FROM workspaces WHERE project_id = ? ORDER BY is_default DESC, name, id', projectId).map((row) => this.#workspace(row))
   }
 
+  /**
+   * The ordered folder set a Call may reach: every Workspace in the Project, with the Call's own
+   * Workspace first.
+   *
+   * The bound Workspace leads because the first path is the primary one that relative paths resolve
+   * against, so an Agent's own folder stays the default target while the rest of the Project becomes
+   * readable. Paths are deduplicated: the same folder may appear in more than one Workspace, and a
+   * repeated root would make the Executor walk it twice.
+   */
+  projectWorkspacePaths(projectId: string, workspaceId: string): readonly string[] {
+    const bound = this.getWorkspace(projectId, workspaceId)
+    const ordered = [bound, ...this.listWorkspaces(projectId).filter((workspace) => workspace.id !== bound.id)]
+    const seen = new Set<string>()
+    const paths: string[] = []
+    for (const workspace of ordered) {
+      const value = workspace.paths
+      if (!Array.isArray(value)) continue
+      for (const entry of value) {
+        if (typeof entry !== 'string' || seen.has(entry)) continue
+        seen.add(entry)
+        paths.push(entry)
+      }
+    }
+    return paths
+  }
+
   getWorkspace(projectId: string, workspaceId: string): Document {
     const row = this.#require('workspaces', workspaceId)
     owned(row, 'project_id', projectId)

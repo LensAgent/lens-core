@@ -122,7 +122,9 @@ Port 返回只读数据，不返回数据库句柄、Fastify 对象或运行时 
 
 Project Registry 的 `project_id` 使用 `project:<uuid>` 领域格式，但自动分配的 SQLite/Artifact 存储目录只使用不含领域前缀的 UUID。不得把包含 `:` 的 Project ID 直接作为路径段；该路径在 Windows 无效。
 
-Executor 是 Workspace 路径的唯一校验边界。Project 创建和 Workspace 创建/更新先由 Executor 校验目录存在性、允许父目录、真实路径和去重，再把已解析路径交给 Registry 或 Store；Store transaction 不调用 Executor。文件、命令、Git、glob、grep、LSP 和并发 Resource Claim 都必须接收绑定 Agent 的 ordered Workspace paths。Root Agent 默认绑定 Project 默认 Workspace，Subagent/Fork 继承来源 Agent Workspace，空闲 Agent 才能切换到同一 Project 的其他 Workspace。Direct Call 没有 Agent 时使用 Project 默认 Workspace。
+Executor 是 Workspace 路径的唯一校验边界。Project 创建和 Workspace 创建/更新先由 Executor 校验目录存在性、允许父目录、真实路径和去重，再把已解析路径交给 Registry 或 Store；Store transaction 不调用 Executor。文件、命令、Git、glob、grep、LSP 和并发 Resource Claim 都必须接收 Project 内全部 Workspace 的 ordered paths，并把该 Call 绑定 Workspace 的路径排在最前。Project 是一个工作集：Agent 仍然绑定单个 Workspace，该 Workspace 的第一个路径仍然是相对路径解析使用的 primary path，但 Agent 可以读取、搜索和写入同 Project 其他 Workspace 的路径。重复路径去重。Root Agent 默认绑定 Project 默认 Workspace，Subagent/Fork 继承来源 Agent Workspace。Direct Call 没有 Agent 时使用 Project 默认 Workspace。
+
+该取舍是显式的：Workspace 不再是写入边界，`workspace_write` Policy 因此覆盖 Project 内所有 Workspace 路径。文件历史仍按 Call 绑定的 `workspace_id` 记录，因此一次 Call 写入其他 Workspace 的文件时，历史归属该 Call 的 Workspace 而不是文件所在 Workspace；`revert_call` 和 CALL-08 preview 都接收同一个 Project 路径集合，因此仍能还原该文件。跨 Project 没有任何访问。
 
 Executor 持有跨请求状态：`write_file`/`edit_file` 的文件历史存放在 Workspace 之外、由 Executor 独占的 Git 对象库中（`EXECUTOR_STATE_DIR`），`revert_call` 通过 `RevertCall` 由 Executor 执行。Core 不保存文件字节、内容哈希或 patch，只持有 `call_id`。一个状态目录只允许一个 Executor 进程，`git` 因此是 Executor 的部署前置条件。设计与取舍见 [09 文件变更记录与 Revert 的存储决策](./09-file-snapshot-storage-decision.md)。
 
