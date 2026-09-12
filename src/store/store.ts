@@ -2085,8 +2085,55 @@ export class Store {
       read_route: readRouteFor(entry.type, entry.id),
       revision: typeof row?.revision === 'number' ? row.revision : null,
       change: row === undefined && TABLE_BY_ENTITY[entry.type] !== undefined ? 'deleted' : 'updated',
-      ...(projectIdOf(row) === undefined ? {} : { project_id: projectIdOf(row) as string })
+      ...this.#changeScope(entry.type, row)
     }
+  }
+
+  /**
+   * The 07 §4.2 invalidation scope: `project_id`, `task_id`, aggregate `session_id` and `agent_id`,
+   * derived from Canonical State. Only `project_id` was published, so a subscriber could invalidate
+   * the row that changed and nothing that is computed from it -- a Run reaching `TERMINAL` refreshed
+   * the Run Routes while `SessionSummary.status` and `active_run_count`, both derived from Runs, kept
+   * whatever they last said.
+   *
+   * These fields are invalidation scope, not ownership: they say what to re-read. A Direct Call has no
+   * Agent, Task or Project, and 07 requires omitting the fields there rather than inventing one, which
+   * is why every branch here can come back empty.
+   */
+  #changeScope(type: string, row: Row | undefined): Readonly<Record<string, string>> {
+    if (row === undefined) return {}
+    const agentId = this.#scopeAgentId(type, row)
+    const agent = agentId === null
+      ? undefined
+      : this.#all('SELECT task_id, session_id FROM agents WHERE id = ?', agentId)[0]
+    const sessionId = type === 'session' ? optionalScopeId(row.id) : optionalScopeId(agent?.session_id)
+    const taskId = type === 'task'
+      ? optionalScopeId(row.id)
+      : type === 'session' ? optionalScopeId(row.task_id) : optionalScopeId(agent?.task_id)
+    const projectId = type === 'project'
+      ? optionalScopeId(row.id)
+      : projectIdOf(row) ?? (taskId === undefined ? undefined : optionalScopeId(this.#all('SELECT project_id FROM tasks WHERE id = ?', taskId)[0]?.project_id))
+    return {
+      ...(agentId === null ? {} : { agent_id: agentId }),
+      ...(sessionId === undefined ? {} : { session_id: sessionId }),
+      ...(taskId === undefined ? {} : { task_id: taskId }),
+      ...(projectId === undefined ? {} : { project_id: projectId })
+    }
+  }
+
+  /**
+   * The Agent a changed row belongs to. Most rows carry `agent_id` outright; a Step, Partition or
+   * Result needs one hop first, and the walk is at most three rows deep.
+   */
+  #scopeAgentId(type: string, row: Row): string | null {
+    if (type === 'agent') return typeof row.id === 'string' ? row.id : null
+    if (typeof row.agent_id === 'string') return row.agent_id
+    const parent = SCOPE_PARENT[type]
+    if (parent === undefined) return null
+    const parentId = row[parent.column]
+    if (typeof parentId !== 'string') return null
+    const parentRow = this.#all(`SELECT * FROM ${parent.table} WHERE id = ?`, parentId)[0]
+    return parentRow === undefined ? null : this.#scopeAgentId(parent.type, parentRow)
   }
 
   #insertAgent(projectId: string, agentId: string, input: AgentCreate, timestamp: string): Document {
@@ -2441,6 +2488,20 @@ function readRouteFor(type: string, entityId: string): string {
 
 function projectIdOf(row: Row | undefined): string | undefined {
   return typeof row?.project_id === 'string' ? row.project_id : undefined
+}
+
+function optionalScopeId(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+/**
+ * The one row to hop through to reach an Agent, for the entities that do not carry `agent_id`
+ * themselves. Everything else either has the column or has no Agent at all.
+ */
+const SCOPE_PARENT: Readonly<Record<string, { readonly type: string; readonly table: string; readonly column: string } | undefined>> = {
+  step: { type: 'run', table: 'runs', column: 'run_id' },
+  partition: { type: 'step', table: 'steps', column: 'step_id' },
+  result: { type: 'call', table: 'calls', column: 'call_id' }
 }
 
 /**
