@@ -10,6 +10,15 @@ import { ConfigSchema, type HarnessConfig } from './schema.js'
 
 export interface ConfigSnapshot {
   readonly config: HarnessConfig
+  /**
+   * The file's own parse, before restart-only settings are held back.
+   *
+   * `config` is the effective config, which keeps the previous value for anything that needs a
+   * restart. Rendering the document from that made a written-but-pending change invisible: a client
+   * could not see the setting it had just saved, and -- worse -- read/modify/write through the
+   * document would have written the file back without it.
+   */
+  readonly fileConfig: HarnessConfig
   readonly digest: string
   readonly fileDigest: string
   readonly metadataRevision: number
@@ -61,6 +70,7 @@ export class ConfigRuntime {
     const config = previous === undefined ? candidate : effective(previous.config, candidate)
     const next: ConfigSnapshot = {
       config,
+      fileConfig: candidate,
       digest: hash(canonicalize(config)),
       fileDigest,
       metadataRevision: (previous?.metadataRevision ?? 0) + 1,
@@ -139,9 +149,16 @@ export class ConfigRuntime {
     return redact(this.current.config) as Json
   }
 
+  /** The file as a client should see it: every saved setting, with secrets redacted. */
+  publicFileConfig(): Json {
+    return redact(this.current.fileConfig) as Json
+  }
+
   document(): ConfigDocument {
     const snapshot = this.current
-    const content = snapshot.error === null ? `${JSON.stringify(this.publicConfig(), null, 2)}\n` : null
+    // Rendered from the file, not the effective config, so a restart-only setting that has been
+    // saved is visible and survives the next read/modify/write.
+    const content = snapshot.error === null ? `${JSON.stringify(this.publicFileConfig(), null, 2)}\n` : null
     return {
       content,
       content_omitted: content === null,

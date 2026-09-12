@@ -74,11 +74,17 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     ...lspCapabilities(config.current.config.lspServers ?? {}, lsp),
     ...revertCapabilities(store, executor)
   ]
+  // An MCP server that cannot be reached loses its own tools and nothing else. It used to add a
+  // startup blocker, which put the whole runtime into health_only: one unreachable optional
+  // integration returned 503 from readiness and no client could sync. 02A also fixes the readiness
+  // blocker codes at PAIR_FILE_INVALID, MIGRATION_FAILED, RECOVERY_INCOMPLETE and STORE_UNAVAILABLE,
+  // so `mcp:<id>` was never a documented reason to be unready.
+  const degradedMcpServers: string[] = []
   for (const [serverId, serverConfig] of Object.entries(config.current.config.mcpServers ?? {})) {
     try {
       sharedCapabilities.push(...await mcpCapabilities(serverId, serverConfig))
     } catch (error) {
-      blockers.add(`mcp:${serverId}`)
+      degradedMcpServers.push(serverId)
       observability.record('mcp', 'discover', 'failed', 0, { server_id: serverId, error_code: errorCode(error) })
     }
   }
@@ -102,6 +108,12 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     ready: () => ({ mode: blockers.size === 0 ? 'full' : 'health_only', blockers: [...blockers] })
   })
   await server.listen({ ...config.current.config.listen })
+  for (const serverId of degradedMcpServers) {
+    events.emit(defaultProjectId, store.stateRevision(), 'runtime.notice', {
+      code: 'mcp_server_unavailable',
+      server_id: serverId
+    })
+  }
   pair.start((error) => {
     observability.record('access', 'pair_reload', 'failed', 0, { error_code: errorCode(error) })
     events.emit(defaultProjectId, store.stateRevision(), 'config.changed', { component: 'pair', error: error.message })
