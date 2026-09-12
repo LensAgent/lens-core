@@ -104,7 +104,10 @@ export class ConfigRuntime {
 
   replace(source: string, expectedFileDigest: string): Promise<ConfigSnapshot> {
     if (expectedFileDigest !== this.current.fileDigest) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
-    const persisted = restoreSecrets(source, this.current.config)
+    // Resolved against the file, because the document the client edited was rendered from the file.
+    // Using the effective config would fail to restore a secret belonging to a restart-only setting
+    // that has been saved but not yet applied -- the placeholder would be written as the value.
+    const persisted = restoreSecrets(source, this.current.fileConfig)
     this.parse(persisted)
     const operation = this.#reloadTail.then(async () => {
       const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
