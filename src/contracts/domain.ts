@@ -32,7 +32,15 @@ export interface ChangedEntity extends EntityRef {
   readonly read_route: string
   readonly revision: number | null
   readonly change: 'created' | 'updated' | 'deleted'
+  /**
+   * 07 §4.2 invalidation scope, derived from Canonical State: what a subscriber must re-read, as
+   * opposed to which row changed. A Direct Call has no Agent, Task or Project, so these are omitted
+   * rather than fabricated.
+   */
   readonly project_id?: string
+  readonly task_id?: string
+  readonly session_id?: string
+  readonly agent_id?: string
 }
 
 export interface ChangeSet {

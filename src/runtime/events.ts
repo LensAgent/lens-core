@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { id, now } from '../core/codec.js'
-import type { ChangeSet, Json, RuntimeEvent } from '../core/domain.js'
+import type { ChangedEntity, ChangeSet, Json, RuntimeEvent } from '../core/domain.js'
 
 interface Subscriber {
   readonly id: string
@@ -42,18 +42,14 @@ export class EventBus {
   }
 
   publish(change: ChangeSet): void {
-    // Publishes the whole `ChangedEntityRef`. This used to reproject each entry down to
-    // `{ type, id }`, which discarded the `read_route` a subscriber needs to know what changed.
+    // Drops the two internal aliases and forwards the rest of `ChangedEntityRef` whole. Listing the
+    // fields to keep is what broke this twice: first it reprojected each entry down to `{ type, id }`
+    // and discarded the `read_route` a subscriber needs, then the replacement enumerated six fields
+    // and silently dropped the 07 §4.2 invalidation scope that was added later. A subscriber cannot
+    // tell a field that was never derived from one that was derived and then omitted here, so the
+    // omission is structural: only `type` and `id` are named, and they are the only ones internal.
     this.emit(change.projectId, change.stateRevision, 'entity.changed', {
-      changes: change.changes.map((entry) => ({
-        entity_type: entry.entity_type,
-        entity_id: entry.entity_id,
-        owner_id: entry.owner_id,
-        read_route: entry.read_route,
-        revision: entry.revision,
-        change: entry.change,
-        ...(entry.project_id === undefined ? {} : { project_id: entry.project_id })
-      }))
+      changes: change.changes.map((entry) => wireChange(entry))
     })
   }
 
@@ -151,6 +147,15 @@ export class EventBus {
     subscriber.wake?.()
     this.#lifecycle.emit('closed', subscriber.id)
   }
+}
+
+/** The internal aliases `ChangedEntity` carries for the publisher's own use; 07 does not define them. */
+const INTERNAL_CHANGE_KEYS: ReadonlySet<string> = new Set(['type', 'id'])
+
+function wireChange(entry: ChangedEntity): Json {
+  return Object.fromEntries(
+    Object.entries(entry).filter(([key]) => !INTERNAL_CHANGE_KEYS.has(key))
+  ) as Json
 }
 
 function bytes(event: RuntimeEvent): number {
