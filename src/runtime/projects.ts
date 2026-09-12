@@ -121,7 +121,7 @@ export class ProjectRuntimes {
       refreshSkills,
       contractDigest: () => manifestSetDigest([
         ...coreManifests(this.config.current.config),
-        ...registry.manifests()
+        ...registry.contractManifests()
       ], this.target)
     }
   }
