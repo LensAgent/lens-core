@@ -63,7 +63,7 @@
       "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "glob": "read_only", "grep": "read_only", "git_run": "read_only", "internet_search": "external", "subagent_wait": "read_only"
     } },
     "Write": { "capabilities": {
-      "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "write_file": "workspace_write", "edit_file": "workspace_write", "glob": "read_only", "grep": "read_only", "terminal_command_run": "external", "git_run": "workspace_write", "internet_search": "external", "update_plan": "workspace_write", "update_todo": "workspace_write", "ask_user": "ask", "compact": "ask", "subagent_create": "workspace_write", "subagent_message": "workspace_write", "subagent_broadcast": "workspace_write", "subagent_wait": "read_only", "slash_command_list": "read_only", "slash_command_run": "ask"
+      "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "write_file": "workspace_write", "edit_file": "workspace_write", "glob": "read_only", "grep": "read_only", "terminal_command_run": "external", "git_run": "workspace_write", "internet_search": "external", "update_plan": "workspace_write", "update_todo": "workspace_write", "ask_user": "read_only", "compact": "ask", "subagent_create": "workspace_write", "subagent_message": "workspace_write", "subagent_broadcast": "workspace_write", "subagent_wait": "read_only", "slash_command_list": "read_only", "slash_command_run": "ask"
     } }
   },
   "concurrency": { "instanceMax": 8, "perStepMax": 4, "perAdapterMax": 4 },
