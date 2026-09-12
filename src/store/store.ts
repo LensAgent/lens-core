@@ -663,6 +663,17 @@ export class Store {
     })
   }
 
+  /**
+   * 02A `SessionSnapshot`, bounded to the Session's live objects per 07 §163. It answered five fields
+   * of the thirteen and named the revision `revision` instead of `state_revision`, so the Trace tab
+   * read `snapshot.steps` and the Runs tab read `snapshot.agent_sessions` off `undefined` -- both threw
+   * during render, and with one boundary around the whole workbench that blanked the window.
+   *
+   * `messages` and `context_items` are still absent. 07 §163 bounds this to non-terminal run objects
+   * and names neither, and a Session's transcript is unbounded and already paged by its own Routes;
+   * sending it on every panel poll would be the opposite of a bounded read. Returning `[]` instead
+   * would be worse than omitting them -- it would assert there are none.
+   */
   sessionSnapshot(projectId: string, sessionId: string): Document {
     const session = this.getSession(projectId, sessionId)
     const agents = this.listAgents(projectId, 'session_id', sessionId)
@@ -670,12 +681,93 @@ export class Store {
     // The Snapshot feeds the Session side panel, which renders the same `RunSummary` and `CallSummary`
     // the paged Routes return -- so it projects them the same way. Raw rows here meant that panel read
     // `requested_capability` and `status` off records that never carried either.
-    const runs = agentIds
-      .flatMap((agentId) => this.#all('SELECT * FROM runs WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId).map(doc))
-      .map((run) => this.#runSummary(run))
-    const calls = this.#callSummaries(agentIds
-      .flatMap((agentId) => this.#all('SELECT * FROM calls WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId).map(doc)))
-    return { revision: this.stateRevision(), session, agents, runs, calls }
+    //
+    // The window is the most recent Runs, not the non-terminal ones. 07 §163 requires this read to be
+    // bounded and reserves *non-terminal only* for the global Snapshot; bounding a Session's own
+    // Snapshot the same way made the Trace and Runs tabs empty for every Session that had finished,
+    // which is almost all of them -- a Session with four Runs reported none. A most-recent-N window is
+    // bounded and is the thing those tabs exist to show.
+    const runs = this.#recentRuns(agentIds).map((run) => this.#runSummary(run))
+    const runIds = runs.map((run) => stringField(run.id))
+    const steps = this.#in('steps', 'run_id', runIds, 'ordinal').map((step) => this.#stepRuntime(step))
+    const stepIds = steps.map((step) => stringField(step.step_id))
+    // Calls of the windowed Steps, plus any Call still waiting: a Call that needs the user must surface
+    // even when its Step has aged out of the window.
+    const calls = this.#callSummaries(dedupeById([
+      ...this.#in('calls', 'step_id', stepIds, 'call_ordinal'),
+      ...agentIds.flatMap((agentId) => this.#all(
+        'SELECT * FROM calls WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId
+      ).map(doc))
+    ]))
+    return {
+      state_revision: String(this.stateRevision()),
+      session,
+      agents,
+      agent_sessions: agents.map((agent) => this.#agentRuntime(agent)),
+      pending_messages: this.#in('pending_messages', 'agent_id', agentIds, 'ordinal'),
+      runs,
+      steps,
+      model_attempts: this.#in('model_attempts', 'step_id', stepIds, 'sequence'),
+      partitions: this.#in('call_partitions', 'step_id', stepIds, 'ordinal'),
+      calls,
+      attention: attentionItems(calls)
+    }
+  }
+
+  /**
+   * 02A `StepRuntimeSummary`. `status` is the documented projection of `state`/`outcome`, the same
+   * split `RunSummary.status` makes. `stream_closed` has no column and is derived: a Step is still
+   * streaming only while it is `RUNNING`. `reactive_compaction_attempted`, `assistant_message_id` and
+   * `ended_at` have no storage at all, so they report `false`/`null` rather than a fabricated value,
+   * and `revision` is null because `steps` carries no revision column to report.
+   */
+  #stepRuntime(step: Document): Document {
+    const state = step.state ?? null
+    const outcome = typeof step.outcome === 'string' ? step.outcome : null
+    const terminal: Readonly<Record<string, string>> = {
+      success: 'COMPLETED', failed: 'FAILED', cancelled: 'CANCELLED', interrupted: 'INTERRUPTED'
+    }
+    return {
+      ...step,
+      step_id: step.id ?? null,
+      run_id: step.run_id ?? null,
+      step_ordinal: step.ordinal ?? 0,
+      state,
+      outcome,
+      status: state === 'TERMINAL'
+        ? terminal[outcome ?? ''] ?? 'FAILED'
+        : state === 'WAITING' ? 'WAITING_CALLS' : 'MODEL_STREAMING',
+      stream_closed: state !== 'RUNNING',
+      reactive_compaction_attempted: false,
+      assistant_message_id: null,
+      ended_at: null,
+      error_code: step.error_code ?? null,
+      revision: null
+    }
+  }
+
+  /**
+   * The Session's most recent Runs, oldest first so the panel can number Steps in order. Bounded by
+   * `SNAPSHOT_RUN_LIMIT`: a Session can accumulate Runs without limit, and this is read on every panel
+   * poll, so the whole history cannot be the answer. Older Runs remain on the paged Route.
+   */
+  #recentRuns(agentIds: readonly string[]): readonly Document[] {
+    if (agentIds.length === 0) return []
+    const placeholders = agentIds.map(() => '?').join(', ')
+    return this.#all(
+      `SELECT * FROM runs WHERE agent_id IN (${placeholders}) ORDER BY created_at DESC, id DESC LIMIT ?`,
+      ...agentIds,
+      SNAPSHOT_RUN_LIMIT
+    ).map(doc).reverse()
+  }
+
+  /** Rows of one table whose `column` is in `keys`, ordered by `order` then `id`. */
+  #in(table: string, column: string, keys: readonly string[], order: string): readonly Document[] {
+    if (keys.length === 0) return []
+    return this.#all(
+      `SELECT * FROM ${table} WHERE ${column} IN (${keys.map(() => '?').join(', ')}) ORDER BY ${order}, id`,
+      ...keys
+    ).map(doc)
   }
 
   sessionTimeline(projectId: string, sessionId: string, options: PageOptions): Page<Document> {
@@ -2492,6 +2584,36 @@ function projectIdOf(row: Row | undefined): string | undefined {
 
 function optionalScopeId(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
+}
+
+/**
+ * How many Runs a Session Snapshot carries. Read on every panel poll, so it is a window rather than the
+ * Session's whole history; the paged Run Route is where the rest lives.
+ */
+const SNAPSHOT_RUN_LIMIT = 50
+
+function dedupeById(documents: readonly Document[]): readonly Document[] {
+  const byId = new Map<string, Document>()
+  for (const entry of documents) {
+    if (typeof entry.id === 'string' && !byId.has(entry.id)) byId.set(entry.id, entry)
+  }
+  return [...byId.values()]
+}
+
+/**
+ * 02A `AttentionItem` for the Session Snapshot: the Calls that cannot progress without the user.
+ * Derived rather than stored -- `attention.required` is an event, and a client that reconnects after
+ * one was emitted still has to be able to see what is waiting.
+ */
+function attentionItems(calls: readonly Document[]): readonly Document[] {
+  return calls
+    .filter((call) => call.state === 'WAITING')
+    .map((call) => ({
+      code: call.wait_reason === 'user_input' ? 'CALL_WAITING_USER' : 'CALL_WAITING_REVIEW',
+      entity_type: 'call',
+      entity_id: call.call_id ?? null,
+      agent_id: call.agent_id ?? null
+    }))
 }
 
 /**
