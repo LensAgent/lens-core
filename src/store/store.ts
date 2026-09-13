@@ -1134,7 +1134,9 @@ export class Store {
       agent_id: agentId,
       session: this.#agentRuntime(agent),
       active_step_id: activeStep === undefined ? null : String(activeStep.id),
-      error: typeof run.error_code === 'string' ? { code: run.error_code, message: run.error_code } : null,
+      error: typeof run.error_code === 'string'
+        ? { code: run.error_code, message: typeof run.error_message === 'string' ? run.error_message : run.error_code }
+        : null,
       state_revision: String(this.stateRevision())
     }
   }
@@ -1972,19 +1974,23 @@ export class Store {
     })
   }
 
-  finishStep(projectId: string, stepId: string, outcome: string, errorCode: string | null = null): { readonly step: Document; readonly run: Document; readonly agent: Document } {
+  /**
+   * `errorMessage` is what the failure actually said. `error_code` alone made a Provider rejection, a TLS
+   * fault and a malformed Tool block all read as one `RUNTIME_FAILED` with nothing to act on.
+   */
+  finishStep(projectId: string, stepId: string, outcome: string, errorCode: string | null = null, errorMessage: string | null = null): { readonly step: Document; readonly run: Document; readonly agent: Document } {
     const step = this.#require('steps', stepId)
     const runId = String(step.run_id)
     const run = this.#require('runs', runId)
     const agentId = String(run.agent_id)
     return this.#write(projectId, refs(['step', stepId], ['run', runId], ['agent', agentId]), () => {
       const timestamp = now()
-      this.#database.prepare(`UPDATE steps SET state = 'TERMINAL', outcome = ?, error_code = ?, updated_at = ? WHERE id = ? AND state != 'TERMINAL'`)
-        .run(outcome, errorCode, timestamp, stepId)
+      this.#database.prepare(`UPDATE steps SET state = 'TERMINAL', outcome = ?, error_code = ?, error_message = ?, updated_at = ? WHERE id = ? AND state != 'TERMINAL'`)
+        .run(outcome, errorCode, errorMessage, timestamp, stepId)
       const hasPending = this.#count('SELECT COUNT(*) AS count FROM pending_messages WHERE agent_id = ?', agentId) > 0
       const continueRun = outcome === 'success' && hasPending
-      this.#database.prepare(`UPDATE runs SET state = ?, outcome = ?, error_code = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(continueRun ? 'READY' : 'TERMINAL', continueRun ? null : outcome, continueRun ? null : errorCode, timestamp, runId)
+      this.#database.prepare(`UPDATE runs SET state = ?, outcome = ?, error_code = ?, error_message = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+        .run(continueRun ? 'READY' : 'TERMINAL', continueRun ? null : outcome, continueRun ? null : errorCode, continueRun ? null : errorMessage, timestamp, runId)
       if (!continueRun && hasPending && errorCode !== 'COMPACTION_FAILED') {
         this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, '[]', 'READY', NULL, NULL, 0, ?, ?)`)
           .run(id('run'), agentId, timestamp, timestamp)
