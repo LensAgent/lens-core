@@ -34,6 +34,40 @@ export function jsonValue(value: unknown): Json {
   fail('INVALID_INPUT', 400, 'The value must be JSON.')
 }
 
+/**
+ * Tool-call arguments, always as an object.
+ *
+ * A Provider is entitled to hand back the arguments as a raw JSON string rather than a parsed object,
+ * and it does exactly that when the model calls a tool that was not in the request's schema manifest --
+ * there is nothing to parse against, so the text passes through. Stored verbatim, that string then
+ * replays as `toolUse.input`, which Bedrock rejects: "The format of the value at
+ * messages.N.content.0.toolUse.input is invalid. Provide a json object for the field and try again."
+ *
+ * The damage is that it is permanent. The bad block sits in the Context, so every later request in that
+ * Session is rejected before the model is reached, and Retry cannot help because the poison is in the
+ * history rather than in the attempt. Normalising here is what keeps one malformed tool call from
+ * ending a conversation.
+ *
+ * An empty or unparseable value becomes `{}` rather than a failure: the Call itself will be rejected on
+ * its own arguments by the Capability's schema, which reports something the reader can act on, whereas
+ * a corrupt Context reports nothing and cannot be recovered.
+ */
+export function toolArguments(value: unknown): Json {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.length === 0) return {}
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? jsonValue(parsed) : {}
+    } catch {
+      return {}
+    }
+  }
+  if (value === undefined || value === null) return {}
+  const normalized = jsonValue(value)
+  return typeof normalized === 'object' && normalized !== null && !Array.isArray(normalized) ? normalized : {}
+}
+
 export function record(value: unknown, field = 'body'): Readonly<Record<string, unknown>> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     fail('INVALID_INPUT', 400, `${field} must be an object.`)

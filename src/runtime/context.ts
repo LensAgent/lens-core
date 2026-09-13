@@ -1,4 +1,4 @@
-import { digest } from '../core/codec.js'
+import { digest, toolArguments } from '../core/codec.js'
 import { fail, type Json, type ModelMessage } from '../core/domain.js'
 import type { Store } from '../store/store.js'
 import type { HarnessConfig } from '../config/schema.js'
@@ -61,7 +61,9 @@ export class ContextEngine {
           toolCalls: calls.map((entry) => {
             if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) fail('DATABASE_CORRUPT', 503, 'A persisted Tool Call is invalid.')
             const value = entry as Readonly<Record<string, unknown>>
-            return { id: stringValue(value.id), name: stringValue(value.name), arguments: jsonValue(value.arguments) }
+            // Normalised on the way out as well as on the way in, so a Context already holding a string
+            // from before the capture was fixed becomes replayable instead of staying permanently dead.
+            return { id: stringValue(value.id), name: stringValue(value.name), arguments: toolArguments(value.arguments) }
           })
         }
       }
@@ -191,9 +193,3 @@ function stringValue(value: unknown): string {
   return value
 }
 
-function jsonValue(value: unknown): Json {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number') return value
-  if (Array.isArray(value)) return value.map(jsonValue)
-  if (typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, jsonValue(entry)]))
-  fail('DATABASE_CORRUPT', 503, 'A persisted Tool Call argument is invalid.')
-}

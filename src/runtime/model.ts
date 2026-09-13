@@ -2,7 +2,7 @@ import { createAnthropic } from '@ai-sdk/anthropic'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { jsonSchema, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage as AiMessage, type Tool, type ToolSet } from 'ai'
-import { jsonValue } from '../core/codec.js'
+import { jsonValue, toolArguments } from '../core/codec.js'
 import { fail, type ModelGateway, type ModelMessage, type ModelRequest, type ModelStreamEvent, type ModelTool } from '../core/domain.js'
 import { resolveSecret, type ConfigRuntime } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
@@ -90,7 +90,9 @@ export class AiModelGateway implements ModelGateway {
           ordinal: toolOrdinal,
           id: part.toolCallId,
           name: part.toolName,
-          arguments: jsonValue(part.input),
+          // Not `jsonValue`: a Provider hands back a raw JSON string when the model calls a tool that was
+          // not in the request's manifest, and storing that string poisons the Context permanently.
+          arguments: toolArguments(part.input),
           ...(caller.parentProviderCallId === null ? {} : { parentProviderCallId: caller.parentProviderCallId }),
           ...(part.providerExecuted === true ? { providerExecuted: true } : {}),
           ...(caller.programmatic ? { programmaticCaller: true } : {})
