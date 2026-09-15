@@ -174,6 +174,40 @@ npx @lensagent/lens web
 
 ## 8. 发布与版本策略
 
+### 8.1 三个互相独立的开关
+
+`private` 与"仓库公开"是两件不同的事，容易被当成一件：
+
+| 开关 | 控制什么 | `npx` 可用是否要求 |
+|---|---|---|
+| `package.json` 的 `"private": true` | **只是 npm 发布保护**，与 GitHub 无关 | 必须去掉 |
+| GitHub 仓库可见性 | 源码、历史、issue、分支 | **不要求，可以保持私有** |
+| npm 包 access（`public` / `restricted`） | 谁能安装 | 必须 `public` |
+
+**结论：GitHub 仓库可以保持私有，npm 包必须公开。** 去掉 `private: true` 不会公开仓库。
+
+反过来不成立：scoped 包默认 `restricted`，而 `restricted` 需要付费 npm 组织，并且每个客户都要为 `@lensagent` 配置 auth token——那就没有"一条命令"了。GitHub Packages 也不解决这个问题，它的 npm registry 即使对公开包也要求认证。
+
+### 8.2 公开发布会暴露什么
+
+公开的 npm 包里是可读的 JS。要区分保护对象：
+
+- 保护**历史、issue、分支、未发布工作** → 由仓库可见性解决，仓库保持私有即可。
+- 保护**实现本身** → 公开发布就会暴露，与仓库可见性无关。
+
+且当前基线下暴露面比预期更大：`apps/webui/vite.config.ts:19` 设了 `sourcemap: true`，产物中的 `.map` 带 `sourcesContent`，在本基线上实测**内嵌 183 个文件的原始源码，其中 63 个是 `.ts`/`.tsx`**。若 `facet-dist` 按现状发布，等于把完整前端源码（含注释）放进 tarball。发布产物应剥离 `.map`（CI 内保留用于排错），或明确接受这一点。
+
+### 8.3 两种发布形态
+
+| 形态 | 公开面 | 代价 |
+|---|---|---|
+| **A. 四个公开包**（下方列表） | 4 个 | 版本三元组要靠 D4 锁定与断言 |
+| **B. 只公开启动器一个包**，三个组件的构建产物打进 `@lensagent/lens` | 1 个 | tarball 更大；无法单独安装组件；远端 Executor 仍需单独发 `@lensagent/executor` |
+
+形态 B 顺带把 D4 的问题消掉：包内只有一套产物，不存在可错配的三元组。两种形态下 `better-sqlite3` 都仍从 npm 解析（C6），原生代码无法预打包。
+
+形态 A 的包：
+
 前置工作（C1）：三个仓库都要取消 `private`，补 `exports`/`files`，并进入 npm scope `@lensagent`。
 
 - `@lensagent/core`：库，导出 `launch`；带 `webRoot` 支持（D1）。
@@ -195,6 +229,7 @@ npx @lensagent/lens web
 | 凭据可被 Agent 读取 | 已确认可通过 `read_file` 与读取进程环境变量取得 | D7 是最低要求；完整隔离需要独立 OS 用户运行 Core，本文未设计 |
 | Windows 首次体验 | v1 声明支持 Windows 11 x64，但本文所有序列只在 macOS 上验证过 | 实施前需在 Windows 与 Linux 各跑一遍完整安装 |
 | `npx` 缓存陈旧 | 客户可能跑到旧版本 | 启动时打印解析到的版本；文档给出 `npx @lensagent/lens@latest` |
+| 发布即公开实现 | §8.2。仓库可私有，但公开包内的 JS 可读；当前 sourcemap 还内嵌 183 个原始源文件 | 发布产物剥离 `.map`；若实现本身要保密，选形态 B 把公开面收敛到一个包，并接受该包仍可读 |
 
 ## 10. 分阶段实施
 
