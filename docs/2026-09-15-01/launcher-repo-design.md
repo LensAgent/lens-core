@@ -28,7 +28,7 @@ Non-goals:
 - Not multi-tenant hosting, container orchestration or remote deployment. The target is one person's laptop.
 - Not a replacement for `docs/architecture/`. Each component's behaviour contract stays in its own repository.
 
-## 2. Naming
+## 2. Naming Options
 
 | Candidate | For | Against |
 |---|---|---|
