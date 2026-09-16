@@ -1,245 +1,562 @@
-# Launcher repository design (design material, not current spec)
+# Launcher repository design
 
-> Status: proposed, not started
+> Status: accepted v1 design; implementation not yet complete
 >
-> Date: 2026-09-15
+> Last design review: 2026-09-17
 >
-> Applicable baseline: `lens-core` `cd3ce6b` (branch `feat/continue-front-end-test`), `lens-facet` `fcbdefb`, `lens-remote-executor` `ed2a43f`
+> Source: `LensAgent/lens-core`, branch `feat/lens-lens-launcher`
 >
-> This is a design result for one date and one working tree. It is **not the current spec**, and it does not show that any behaviour in it exists in code.
->
-> Current entry points: [README](../../README.md), [Level 1 architecture](../architecture/harness-level1-architecture.md)
->
-> Document rules: [document lifecycle](../DOCUMENT-LIFECYCLE.md)
+> This document defines the intended Launcher v1 architecture. It replaces the earlier 2026-09-15 proposal where that proposal conflicts with the decisions below.
 
-## 1. Goal and non-goals
+## 1. Goal
 
-One command that installs and starts the whole Lens Harness on a customer's laptop.
+Lens Launcher is a persistent local GUI management application for running Lens conveniently on a single developer machine.
 
+The first implementation targets **Windows and macOS**.
+
+Launcher manages three separately distributed and independently deployable programs:
+
+- Lens Facet
+- Lens Core
+- Lens Executor
+
+Launcher v1 exists to make local installation and operation convenient. Its core responsibilities are:
+
+- install and update Facet, Core and Executor independently;
+- preflight the external prerequisites required by each component;
+- show each component's installed software version and protocol version(s);
+- show each component's current working state;
+- start, gracefully stop and force-kill each component independently;
+- read component-owned configuration to find the configured endpoints;
+- provide official graphical editing for selected component-owned configuration;
+- report protocol compatibility between adjacent components.
+
+Launcher is not the Harness runtime and does not contain Facet/Core/Executor business logic.
+
+## 2. Project and distribution model
+
+Launcher, Facet, Core and Executor are separate projects with separate repositories, releases and software versions.
+
+Lens uses the MIT license. The repositories are currently private only because the project is in early development; repository privacy is not a product requirement.
+
+Facet, Core and Executor must remain usable without Launcher. Launcher is a convenience application for local single-machine use, not a mandatory runtime or packaging boundary.
+
+The target runtime package names are:
+
+```text
+@lensagent/facet
+@lensagent/core
+@lensagent/executor
 ```
-npx @lensagent/lens web
+
+Each runtime package must expose a real executable entry point, conceptually:
+
+```text
+lens-facet
+lens-core
+lens-executor
 ```
 
-It installs and starts all three components by default — Facet, Core, Executor — and takes parameters to start a subset or to attach to an Executor that is already running elsewhere.
+Launcher does not import or host the three runtime components in-process.
 
-Non-goals:
+## 3. Process model
 
-- Not another Harness implementation. The launcher holds no business logic: it does not copy Core's state machine and it does not parse Capabilities.
-- Not multi-tenant hosting, container orchestration or remote deployment. The target is one person's laptop.
-- Not a replacement for `docs/architecture/`. Each component's behaviour contract stays in its own repository.
+Launcher, Facet, Core and Executor are four independent OS processes.
 
-## 2. Naming Options
+The following are hard requirements:
 
-| Candidate | For | Against |
+- Core does not run inside Launcher;
+- Facet does not run inside Launcher;
+- Executor does not run inside Launcher;
+- a component started by Launcher remains alive if Launcher exits or crashes;
+- quitting Launcher does not implicitly stop Facet, Core or Executor;
+- stopping or crashing one runtime component does not automatically terminate the others.
+
+Launcher itself is persistent while the GUI application is running. It continuously polls and displays component status, but it is not the components' lifetime owner.
+
+### 3.1 No automatic restart
+
+Launcher v1 does not automatically restart a component that exits or becomes unhealthy.
+
+No crash-loop policy, restart backoff or supervision engine is part of v1. Restart remains an explicit user action.
+
+## 4. User-selected installation root
+
+The user chooses the parent installation path. Launcher must not force Lens into `%LOCALAPPDATA%`, `~/Library/Application Support`, or another fixed OS application-data directory.
+
+The top-level layout is:
+
+```text
+root_path/
+  Lens/
+    apps/
+      facet/
+      core/
+      executor/
+    launcher/
+    ...
+```
+
+`root_path/Lens` is the Lens installation root.
+
+Launcher lives under `Lens/launcher`. The three runtime components live under separate `Lens/apps/<component>` roots.
+
+Launcher does not impose a shared config/data layout on the runtime components. Each component continues to own and interpret its own files and relative paths.
+
+## 5. Component working directory
+
+When Launcher starts a component, that component's root directory is used as its process `cwd`:
+
+```text
+Facet     cwd = <root_path>/Lens/apps/facet
+Core      cwd = <root_path>/Lens/apps/core
+Executor  cwd = <root_path>/Lens/apps/executor
+```
+
+Launcher never passes through an arbitrary Launcher working directory as the runtime component's effective root.
+
+Relative paths remain component-owned. Launcher does not introduce another path-mapping layer.
+
+## 6. System environment and dependency preflight
+
+Launcher uses the user's existing system environment. It does **not** bundle or manage a private Node.js/npm runtime in v1.
+
+Before **Install**, **Update** or **Start** for a component, Launcher preflights the external prerequisites required by that component.
+
+Examples include:
+
+- Node.js and its required version;
+- npm;
+- Git when required by the selected component;
+- other externally supplied runtimes/tools explicitly required by a component.
+
+The preflight reports missing, outdated or conflicting prerequisites and gives concise manual guidance such as an install, update or uninstall/replace recommendation. It may show a useful command.
+
+Launcher does not automatically install, update or uninstall these system prerequisites.
+
+npm-managed package dependencies are not individually inspected by Launcher; npm and the component own those dependencies.
+
+Component-internal implementation choices are also not Launcher concerns. For example, Core's use of `better-sqlite3` is Core-owned. Launcher only observes whether Core installs, starts and becomes healthy.
+
+## 7. Independent software versions
+
+Launcher, Facet, Core and Executor each have their own independent software version.
+
+Example:
+
+```text
+Launcher  0.4.0
+Facet     0.8.2
+Core      0.11.0
+Executor  0.6.4
+```
+
+These versions do not need to match.
+
+Each runtime release must expose machine-readable installed metadata sufficient for Launcher to read:
+
+- component identity;
+- software version;
+- relevant protocol version(s).
+
+The exact metadata field layout is an implementation detail; it may live in package metadata or an equivalent small release manifest.
+
+## 8. Protocol versions
+
+v1 defines exactly two independent integer protocol versions:
+
+```text
+Facet <-> Core
+facet-core-api
+
+Core <-> Executor
+core-executor-rpc
+```
+
+Example:
+
+```text
+Facet 0.8.2
+  facet-core-api = 4
+
+Core 0.11.0
+  facet-core-api = 4
+  core-executor-rpc = 3
+
+Executor 0.6.4
+  core-executor-rpc = 3
+```
+
+Launcher reports an adjacent pair as compatible only when the corresponding integer protocol versions are equal.
+
+v1 does not add:
+
+- protocol SemVer;
+- compatibility ranges;
+- feature negotiation;
+- a global component version triple;
+- a compatibility matrix.
+
+This compatibility check belongs to Launcher. The runtime components remain independently deployable and do not gain Launcher-specific compatibility checks merely for this feature.
+
+`runtime_contract_digest` is not a software/protocol compatibility version. Its existing runtime synchronization/metadata role is unchanged and Launcher does not use it as the Facet-Core protocol version.
+
+### 8.1 Executor protocol drift
+
+Core and Executor intentionally maintain separate mirrored copies of `proto/executor.proto`.
+
+For local installations managed by Launcher, Launcher compares the SHA-256 digest of the installed Core and Executor proto files in addition to `core-executor-rpc`.
+
+The v1 rule is:
+
+```text
+core-executor-rpc differs
+  -> incompatible
+
+core-executor-rpc equal, proto digest differs
+  -> protocol-definition drift / broken release
+
+core-executor-rpc equal, proto digest equal
+  -> compatible for Launcher v1
+```
+
+The proto digest is a Launcher-side release/diagnostic check. It does not require a new runtime compatibility subsystem in Core or Executor.
+
+The published Core and Executor packages therefore need to retain the mirrored proto file, or expose an equivalent exact digest of that file in release metadata.
+
+## 9. Component management UI
+
+Facet, Core and Executor are three peer components in the Launcher GUI.
+
+Each component exposes at least:
+
+```text
+Component
+
+Status:            Running / Stopped / Unhealthy / ...
+Software version:  ...
+Protocol version:  ...
+
+[Update] [Start] [Stop] [Force Kill]
+```
+
+The four actions are independent per component. Launcher never requires the three runtime components to share one software release version.
+
+### 9.1 Update
+
+`Update` applies to one selected component.
+
+Launcher uses the user's system npm environment to install/update the separately published component package in that component's managed app root.
+
+After an update, Launcher rereads installed metadata and recomputes adjacent protocol compatibility.
+
+The exact npm command shape and file-swap strategy are implementation details and should remain simple.
+
+Launcher v1 does not need hot-update, automatic restart, multi-version slots or rollback orchestration unless implementation evidence later requires them.
+
+### 9.2 Start
+
+`Start` launches the selected component as a detached process.
+
+Minimum behavior:
+
+1. run dependency preflight;
+2. verify the component is installed;
+3. verify the configured component is not already healthy/running;
+4. launch the component with `cwd` set to its component root;
+5. detach component lifetime from Launcher;
+6. poll the configured health endpoint until it becomes healthy or startup fails;
+7. update the GUI state.
+
+The component must not depend on Launcher stdin/stdout/stderr pipes for continued execution.
+
+### 9.3 Stop
+
+`Stop` uses a component-level graceful shutdown control path on both Windows and macOS.
+
+Launcher does not implement its normal GUI Stop action by sending an OS termination signal.
+
+The exact control mechanism may be component-specific internally, for example an HTTP local control route or an Executor RPC, but the Launcher-facing behavior is uniform:
+
+```text
+Launcher
+  -> request graceful shutdown
+  -> component closes its own resources
+  -> component exits itself
+  -> Launcher polling observes Stopped
+```
+
+If graceful Stop fails or times out, Launcher reports the failure and leaves `Force Kill` available.
+
+Launcher must **not** automatically escalate a failed Stop to Force Kill.
+
+### 9.4 Force Kill
+
+`Force Kill` bypasses the component shutdown control path and hard-terminates the selected component process through the OS.
+
+Minimum platform behavior:
+
+- Windows: hard terminate the selected process;
+- macOS: hard terminate the selected process (`SIGKILL` or equivalent).
+
+The target PID/process handle exists only in Launcher memory and is never persisted.
+
+v1 targets only the selected Lens process. Process-tree cleanup is not added unless implementation testing proves it necessary.
+
+## 10. Configuration ownership
+
+Each program owns its own persistent configuration:
+
+```text
+Facet owns Facet config
+Core owns Core config
+Executor owns Executor config
+Launcher owns Launcher config
+```
+
+Launcher does not mirror component settings into Launcher config. There is no second source of truth for component ports, base URLs, Provider settings or other component-owned settings.
+
+Launcher config contains only Launcher-owned settings. The schema should remain small and grow only when Launcher itself needs a setting.
+
+## 11. Official graphical configuration editing
+
+Launcher may directly read and modify component-owned configuration files as an official convenience feature.
+
+Conceptually, this is a schema-aware graphical file editor: the same files could still be modified with Notepad, VS Code or another editor.
+
+The source of truth remains the component-owned file on disk.
+
+v1 may expose selected useful fields rather than every possible component setting. Any supported change is written back to the component's own configuration rather than stored in Launcher.
+
+For Core pairing configuration, Launcher may expose convenient approve/revoke/label controls by editing the relevant Core-owned configuration entries. Launcher does not add a separate Pair API, pairing database, token flow or automatic approval system.
+
+Core remains responsible for discovering unknown clients and writing its own unverified records; Launcher only provides a convenient GUI over Core-owned configuration.
+
+## 12. Endpoint-first runtime discovery
+
+Launcher does not use continuous whole-system process scanning as its normal discovery mechanism.
+
+It reads each component's own configuration to obtain the configured endpoint/base URL, then probes that configured endpoint.
+
+Normal discovery is:
+
+```text
+component config
+      -> configured endpoint
+      -> health probe
+      -> runtime state
+```
+
+Launcher manages the configured local instance. A separately launched instance on another endpoint is outside the v1 management model.
+
+### 12.1 No persistent runtime registry
+
+Launcher does not persist transient runtime state such as:
+
+- PID;
+- OS process handle;
+- current process discovery results;
+- current health result;
+- temporary start/stop state;
+- persistent instance ID used only for Launcher management.
+
+These values exist only in memory and are reconstructed when Launcher runs.
+
+## 13. Component health contract
+
+Each running component exposes a small machine-readable health/identity surface suitable for Launcher polling.
+
+The minimum information Launcher needs is:
+
+- component kind;
+- software version;
+- relevant protocol version(s);
+- process PID;
+- working/readiness status.
+
+Equivalent example:
+
+```json
+{
+  "component": "lens-core",
+  "software_version": "0.11.0",
+  "protocols": {
+    "facet-core-api": 4,
+    "core-executor-rpc": 3
+  },
+  "pid": 18420,
+  "status": "ready"
+}
+```
+
+Facet, Core and Executor may expose this information through the simplest interface appropriate to each component.
+
+No persistent Launcher-specific `instance_id` is required.
+
+## 14. Runtime state polling
+
+Launcher periodically polls the configured component endpoints while the GUI is running.
+
+The minimal v1 state model is:
+
+```text
+Stopped
+Starting
+Running
+Unhealthy
+Port Conflict
+```
+
+Interpretation:
+
+- **Running**: the configured endpoint returns valid health information for the expected component;
+- **Starting**: Launcher has just launched the component and is waiting for health;
+- **Stopped**: health is unavailable and no process owns the configured endpoint;
+- **Unhealthy**: the expected Lens component/process is present but its health/readiness check fails or times out;
+- **Port Conflict**: another process owns the configured endpoint and is not the expected Lens component.
+
+Exact polling intervals/timeouts are implementation details.
+
+## 15. Endpoint-owner process lookup
+
+OS process lookup is an exception path, not the primary discovery loop.
+
+If the configured endpoint does not return valid component health, Launcher may ask the OS which process owns that listening endpoint.
+
+This is used to distinguish:
+
+- component stopped;
+- expected Lens process present but unhealthy;
+- configured port occupied by another program.
+
+Before offering or performing a hard termination, Launcher verifies that the owning process corresponds to the expected installed Lens component.
+
+Launcher must never force-kill an unrelated process merely because that process occupies a configured Lens port.
+
+## 16. Platform scope
+
+Launcher v1 targets:
+
+- Windows;
+- macOS.
+
+Linux GUI support is not required for v1.
+
+A small platform abstraction may cover the OS-specific operations that actually differ, including:
+
+- detached process launch;
+- endpoint-owner process lookup;
+- hard process termination;
+- executable/path inspection when needed for process verification.
+
+The rest of the management logic should remain platform-independent.
+
+## 17. Facet production runtime requirement
+
+The current Facet WebUI development setup uses Vite development/preview commands and is not yet a final independently managed production process.
+
+For Launcher v1, Facet needs a minimal production host so that it is a real independently startable/stoppable program like Core and Executor.
+
+That host only needs the behavior required by Facet itself and Launcher management, such as:
+
+- serve the built Facet WebUI;
+- use Facet-owned configuration, including the Core base URL;
+- expose Facet health/identity metadata;
+- support the local graceful shutdown control used by Launcher.
+
+The exact server framework is an implementation detail and should remain minimal.
+
+## 18. Guided configuration — deferred beyond v1
+
+Launcher should eventually provide guided configuration UX, especially for first-run setup and Provider configuration.
+
+This is **not a v1 requirement**.
+
+For v1:
+
+- Launcher may expose schema-aware graphical editing for selected component config fields;
+- Launcher does not probe Provider credentials/endpoints/models merely to duplicate Core runtime behavior;
+- Provider/runtime correctness remains owned by Core/Facet;
+- Launcher may display errors/status already reported by the runtime components.
+
+A later guided setup may provide field explanations, presets, configuration validation and step-by-step assistance while still writing the component-owned configuration files rather than storing duplicate configuration in Launcher.
+
+## 19. Explicit v1 non-goals
+
+To keep the first implementation small, v1 does not add:
+
+- a background Launcher OS service;
+- automatic component restart;
+- crash-loop/backoff supervision;
+- persistent PID/runtime registry;
+- multi-instance orchestration;
+- Launcher-owned copies of component configuration;
+- one shared software version for all components;
+- protocol version ranges/negotiation;
+- Core-hosted Facet merely for Launcher deployment;
+- a bundled private Node.js/npm runtime;
+- automatic modification of the user's system development environment;
+- a complete Provider/setup wizard;
+- duplication of Core/Facet/Executor business logic inside Launcher.
+
+## 20. Original blocker review
+
+The original 2026-09-15 launcher draft listed twelve constraints. After review against the current code and the decisions above, their status is:
+
+| ID | Status | Current interpretation |
 |---|---|---|
-| **`lens-harness`** | Matches the product name; alongside `lens-core`/`lens-facet`/`lens-remote-executor` it reads as the entry point | Could be misread as the Harness itself, when it is the distribution layer |
-| `lens-cli` | Precise, unambiguous | Describes the shape, not the job; wrong the moment a GUI exists |
-| `lens-up` | Borrows the `docker compose up` instinct | Ties the repository name to one subcommand |
-| `lens-launcher` | Accurate | Long, and the npm package name would not match the repository name |
+| C1 | **Implementation blocker** | Facet/Core/Executor still need finalized publishable runtime packages with executable entry points and the metadata/files required by Launcher. This is no longer an unresolved architecture question. |
+| C2 | Superseded | Launcher does not import or host Core in-process. All four programs are independent processes. |
+| C3 | **Resolved** | Launcher starts each component with its own app root as `cwd`; arbitrary Launcher cwd no longer affects component relative paths. |
+| C4 | Incorrect/obsolete premise | Current Facet API client supports an explicit Core `baseUrl`; same-origin is not a hard architectural requirement. |
+| C5 | Removed | Because C4 is not a hard constraint, Core static-file hosting is not required for Launcher deployment. |
+| C6 | Out of scope | `better-sqlite3` is a Core implementation/dependency concern, not a Launcher architecture concern. |
+| C7 | Accepted | Executor remains a separate process/service. Launcher manages it externally like the other runtime components. |
+| C8 | **Resolved** | Launcher provides official graphical editing of Core-owned pairing configuration; no new Pair control plane or automatic approval is required. |
+| C9 | **Resolved** | Software versions are independent. Launcher compares integer `facet-core-api` and `core-executor-rpc` versions by strict equality. |
+| C10 | **Resolved** | Launcher additionally compares the two installed mirrored `executor.proto` digests and reports equal-version/different-definition drift. |
+| C11 | **Resolved** | Before Install/Update/Start, Launcher preflights the selected component's external prerequisites and gives manual remediation guidance without modifying the environment itself. |
+| C12 | Deferred from v1 | Provider/first-run guided configuration is desirable Launcher UX later, but v1 does not duplicate Core Provider probes/runtime logic. |
 
-**Proposed: repository `lens-harness`, npm package `@lensagent/lens`, binary `lens`.**
+## 21. Superseded decisions from the original draft
 
-The package name is what a customer types, and `npx @lensagent/lens web` is shorter and reads better than `@lensagent/lens-cli`. The repository name matches the product, so among four repositories it is obviously the way in.
+The following original proposal decisions must not be treated as current requirements:
 
-The `lens` binary collides with the Kubernetes IDE of the same name, but only under `npm i -g`; `npx` is unaffected. If global installs matter, ship `lensh` as an alias — the same shape as `dsh`.
-
-## 3. Constraints read from the code
-
-Each line below was confirmed against the baseline. These are the premises of the design, not assumptions.
-
-| # | Fact | Location | Consequence for the launcher |
-|---|---|---|---|
-| C1 | All three repositories are `private: true`, with no `bin` and no `exports`/`main` | each `package.json` | **None of them can be installed or referenced today.** Publishing is the first piece of work, not the last |
-| C2 | Core already has a programmatic entry, `launchCore({ installRoot, configPath })` | `src/core/host.ts:24`, `src/launch.ts:5` | The launcher can **import** Core rather than spawn it, and pass the port, root and config path explicitly |
-| C3 | `installRoot` defaults to `process.cwd()` | `src/core/host.ts:36` | Under `npx` the cwd is wherever the customer happens to be standing. The launcher **must** pass a root, or the database and config scatter |
-| C4 | The Facet's API client carries no `baseUrl`; every request is same-origin | `packages/api-client/src/client.ts:27` | The Facet must be served from **Core's own origin**. Otherwise either the client changes or a reverse proxy appears |
-| C5 | Core has no static-asset route | all Routes in `src/http/server.ts` | Same-origin cannot be satisfied by configuration; it needs a new capability (see D1) |
-| C6 | Core depends on `better-sqlite3`, a native module | `package.json` | Installation depends on Node ABI and prebuilt binaries. This is the main cross-platform failure source |
-| C7 | The Executor is a separate gRPC process, needs `git` on PATH, and keeps persistent state | `lens-remote-executor`, Level 1 / 09 | It cannot be hosted in-process. It is the only validation boundary for file and terminal Capabilities |
-| C8 | An unknown client is appended to the pair file with `isVerified: false` and then refused; **there is no approval Route** | `src/core/access.ts:88`, `:124` | The first browser a customer opens is guaranteed a 403. Today only hand-editing JSON clears it. The launcher **must** own pairing, or "one command" is not true |
-| C9 | Facet and Core handshake on `runtime_contract_digest`; a mismatch produces a resynchronisation loop | Level 3 02 / 07 | The three versions must be locked as a set. A mixed install gives a UI that never connects |
-| C10 | `proto/executor.proto` exists separately in Core and in the Executor, with no drift detection | `proto/` in both repositories | The launcher is the only place that can assert both sides agree before anything starts |
-| C11 | All three require `engines: node >=24` | each `package.json` | `npx` runs on whatever Node the customer has. A lower version must fail fast with an actionable next step |
-| C12 | A missing or misconfigured Provider previously surfaced only as `RUNTIME_FAILED` | this baseline changed it to `MODEL_STREAM_FAILED` plus `error_message` | First run **must** guide credential setup and self-check at startup, rather than letting the customer hit it mid-conversation |
-
-## 4. Decisions
-
-### D1 One origin, one port: give Core a `webRoot`
-
-**Decision.** Add an optional `webRoot` to `LaunchOptions`. When set, Core serves the Facet build from the same Fastify instance, with SPA fallback to `index.html`. The launcher passes the path to `@lensagent/facet-dist`.
-
-**Why.** C4 makes same-origin unavoidable. Of the three ways to get there:
-
-- teach the Facet to work cross-origin — turns a deployment problem into a protocol problem, with CORS and credential forwarding;
-- run a reverse proxy inside the launcher — one more hop, one more port, and a second copy of proxy rules that already exist in `apps/webui/vite.config.ts`;
-- serve the assets from Core — one port, no proxy, no CORS.
-
-**Cost.** Core gains one optional dependency and one route, active only when `webRoot` is passed. It is the smallest of the three changes and does not affect existing deployments.
-
-### D2 Ship the Facet as a prebuilt artifact
-
-**Decision.** The Facet repository publishes `@lensagent/facet-dist`: the output of `vite build` plus an entry that exports the root path. No Vite and no React toolchain on the customer's machine.
-
-**Why.** Customers want to run it, not build it. The frontend build is the heaviest dependency set of the three, and a build failure is indistinguishable from a runtime failure to the person watching.
-
-### D3 The Executor stays a child process
-
-**Decision.** The launcher spawns the Executor and never hosts it in-process, forwarding only the variables its own environment allowlist permits.
-
-**Why.** C7. It is the sole validation boundary for file, terminal, Git and search Capabilities; sharing a process with Core would make that boundary meaningless.
-
-### D4 Lock the version triple and assert the contract before starting
-
-**Decision.** The launcher depends on the three components at **exact** versions, not ranges: one launcher release is one verified triple. At startup it asserts that Core and the Executor agree on the proto contract version, and refuses to start otherwise, naming both versions.
-
-**Why.** C9 and C10. A mixed install presents as "the UI keeps reconnecting" or "calls fail for no reason" — neither points at versions, so a customer cannot diagnose it. The launcher is the only place that knows all three versions at once.
-
-### D5 State lives in `~/.lens`
-
-**Decision.** `installRoot` defaults to `~/.lens`, honouring `XDG_DATA_HOME` / `LOCALAPPDATA` where they apply. `--data-dir` overrides. Layout in §7.
-
-**Why.** C3. An unpredictable cwd means the customer's data depends on which directory they were in.
-
-### D6 The CLI owns first-run pairing
-
-**Decision.** On first start, the launcher watches the pair file. Once the browser opens, Core appends an `isVerified: false` record; the CLI shows that client's fingerprint in the terminal and asks for confirmation, then sets `isVerified: true`. `--yes` skips the prompt for the first client on this machine.
-
-**Why.** C8. This is the entire difference between "one command and it works" and "you get a 403, now go edit JSON". The approval stays in the terminal rather than happening silently, because the pair file is a device allowlist and an allowlist that admits everything is not one.
-
-**Not doing.** `EXECUTOR_AUTO_VERIFY` is not enabled by default. It bypasses pair verification on the Executor side and suits local debugging only.
-
-### D7 Config and credentials live outside every Workspace, at `0600`
-
-**Decision.** Config defaults to `~/.lens/config/lens.jsonc`, created `0600`. The launcher refuses to add the config directory to a Project as a Workspace.
-
-**Why.** On this baseline it is confirmed that an Agent can `read_file` a config file that sits inside a Workspace, and can read Core's process environment through `terminal_command_run`. Keeping config outside every Workspace is the floor, and `0600` stops other users on the same machine reading it. This is **not** isolation from a malicious Agent on this machine — that needs Core running as a separate OS user, which this document does not design.
-
-### D8 `doctor` is a first-class command
-
-**Decision.** `lens doctor` checks, and gives an actionable fix for, each of: Node version, whether `better-sqlite3` loads, `git` on PATH, ports 4317 and 50051, whether `NODE_EXTRA_CA_CERTS` is needed, Provider endpoint reachability, and one minimal model probe.
-
-**Why.** C12. Before this baseline, five unrelated faults — missing API key, untrusted TLS chain, wrong auth header, unsupported reasoning effort, refused proxy tunnel — all displayed as `RUNTIME_FAILED`. They belong in a startup check, not in the customer's first conversation.
-
-## 5. Commands and parameters
-
-| Command | Does |
+| Original decision | Current status |
 |---|---|
-| `lens web` | Default. Installs what is missing, starts everything, pairs, opens the browser |
-| `lens up` | As `web` without opening a browser (`web` = `up --open`) |
-| `lens doctor` | Environment self-check; starts nothing |
-| `lens stop` | Stops the processes this launcher manages on this machine |
-| `lens config` | Open or validate config; `lens config set-model` guides Provider credentials |
-| `lens logs [component]` | Follow logs for the three components |
+| Core `webRoot` serves Facet | Superseded. Facet is an independent process and can use an explicit Core base URL. |
+| Facet is only a static `facet-dist` artifact for Core | Superseded. Facet remains independently deployable and needs a minimal production host. |
+| Launcher imports Core in-process | Superseded. Core is an independent process. |
+| Executor is a Launcher child whose lifetime is managed by the foreground Launcher | Superseded. Executor is independently living. |
+| Launcher pins one exact Facet/Core/Executor software-version triple | Superseded. Software versions are independent; Launcher checks protocol versions. |
+| State is fixed under `~/.lens` | Superseded. The user selects `root_path`; Lens lives under `root_path/Lens`. |
+| Launcher owns pairing state | Superseded. Pairing remains Core-owned configuration; Launcher only edits it conveniently. |
+| `lens doctor` must be the primary diagnostics interface | Superseded for GUI v1. Required dependency preflight and runtime status appear in the GUI; a future CLI is optional. |
 
-| Parameter | Default | Notes |
-|---|---|---|
-| `--only core,facet,executor` | all | Start only the listed components |
-| `--executor-endpoint host:port` | spawn locally | Attach to an existing Executor instead of starting one |
-| `--port` | `4317` | The shared origin for Core and Facet (D1) |
-| `--executor-port` | `50051` | |
-| `--data-dir` | `~/.lens` | D5 |
-| `--config` | `<data-dir>/config/lens.jsonc` | |
-| `--host` | `127.0.0.1` | Binding address. Anything other than loopback requires TLS parameters too |
-| `--open` / `--no-open` | on for `web` | |
-| `--yes` | off | Auto-approve the first client on this machine (D6) |
-| `--version-check` / `--no-version-check` | on | The contract assertion from D4 |
+The old publishing-source-exposure concern is also not an architectural blocker because Lens is MIT open source. Release hygiene such as sourcemap policy may still be decided by each project independently.
 
-## 6. Startup sequence
+## 22. Remaining v1 implementation prerequisites
 
-1. **Preflight.** Node version (C11), `--data-dir` writable, ports free. Any failure exits immediately with the fix.
-2. **Ensure components.** Install whatever is missing at the locked triple (D4). This is the only step that needs the network.
-3. **Ensure config.** With none present, generate a `0600` file from a template (D7) and say that no Provider is configured yet.
-4. **Start the Executor** (unless `--executor-endpoint`) and wait for its health endpoint.
-5. **Assert the contract** between Core and the Executor (D4 / C10).
-6. **Start Core** with `installRoot` and `configPath` passed explicitly and `webRoot` pointing at the Facet build (D1 / D5). Poll `/health/ready`.
-7. **Open the browser** (for `web`), then run pairing (D6).
-8. **Stay in the foreground**, forwarding logs. On `SIGINT`, stop Core then the Executor, honouring each grace period.
+The architecture decisions above are sufficient to begin implementation. The remaining blockers are implementation work rather than unresolved high-level design:
 
-The rule for failures: every one names **which component, which check, and what to do next**. The most common failure mode for a three-process launcher is refusing to start without saying which process refused.
+1. **Publishable component packages**
+   - finalize Facet/Core/Executor npm packages and executable entry points;
+   - include machine-readable software/protocol metadata required by Launcher.
 
-## 7. Directory layout
+2. **Facet production host**
+   - provide the minimal independent Facet runtime described in §17.
 
-```
-~/.lens/
-  config/
-    lens.jsonc        # 0600, Provider credentials (D7)
-    pair.json         # device allowlist (D6)
-  data/
-    lens.db           # Core's SQLite
-    artifacts/
-  executor-state/     # the Executor's persistent file history (C7)
-  logs/
-    core.log  executor.log
-  versions.json       # the installed triple (D4)
-```
+3. **Health metadata**
+   - expose the minimum health/identity fields in Facet/Core/Executor.
 
-## 8. Publishing and versioning
+4. **Graceful shutdown control**
+   - expose a local component shutdown control path suitable for Launcher `Stop`.
 
-### 8.1 Three independent switches
+5. **Launcher GUI + platform adapters**
+   - implement Windows/macOS GUI management and the small OS-specific process operations.
 
-`private` and "public repository" are separate things, and are easily read as one:
+6. **Installation/update implementation**
+   - use the user's npm environment to install/update each separately published component under its managed app root;
+   - keep the implementation simple and avoid extra version-management machinery until required.
 
-| Switch | Controls | Required for `npx` to work? |
-|---|---|---|
-| `"private": true` in `package.json` | **an npm publish guard only**, nothing to do with GitHub | must be removed |
-| GitHub repository visibility | source, history, issues, branches | **not required — can stay private** |
-| npm package access (`public` / `restricted`) | who can install | must be `public` |
-
-**The repositories can stay private; only the npm packages have to be public.** Removing `private: true` does not publish a repository.
-
-The converse does not hold. Scoped packages default to `restricted`, which needs a paid npm organisation *and* an auth token for `@lensagent` on every customer's machine — which is the end of the one-command story. GitHub Packages does not help: its npm registry requires authentication even for public packages.
-
-### 8.2 What publishing exposes
-
-A public npm package contains readable JS, so it matters what is being protected:
-
-- **History, issues, branches, unreleased work** — repository visibility covers this. Keep them private.
-- **The implementation itself** — publishing exposes it, whatever the repository's visibility.
-
-On this baseline the exposure is larger than it looks. `apps/webui/vite.config.ts:19` sets `sourcemap: true`, and the emitted maps carry `sourcesContent`: measured here, **183 embedded source files, 63 of them `.ts`/`.tsx`**. Publishing `facet-dist` as it stands puts the complete frontend source, comments included, inside the tarball. Strip `.map` from the published artifact and keep it in CI for debugging, or accept this knowingly.
-
-### 8.3 Two shapes
-
-| Shape | Public surface | Cost |
-|---|---|---|
-| **A. Four public packages** (listed below) | 4 | The version triple has to be locked and asserted per D4 |
-| **B. One public package** — the three components' build output bundled into `@lensagent/lens` | 1 | Larger tarball; components cannot be installed separately; a remote Executor still needs `@lensagent/executor` published |
-
-Shape B removes the D4 problem by construction: there is one set of artifacts inside the package, so there is no triple left to mismatch. In both shapes `better-sqlite3` still resolves from npm (C6), because native code cannot be pre-bundled.
-
-Packages for shape A. Prerequisite (C1): all three repositories drop `private`, add `exports`/`files`, and move into the `@lensagent` npm scope.
-
-- `@lensagent/core` — library, exports `launch`, supports `webRoot` (D1).
-- `@lensagent/facet-dist` — static artifact only (D2).
-- `@lensagent/executor` — executable package with a `bin` (D3).
-- `@lensagent/lens` — the launcher, pinning the three above exactly (D4).
-
-The launcher's version is the product version. The components' own versions are invisible to customers and appear only in `versions.json` and `lens doctor` output.
-
-`better-sqlite3` (C6) needs prebuilt binaries covering the Node versions customers run. When one is missing the fallback is a source build, which needs a toolchain — so it belongs in `doctor` as an explicit check rather than as a node-gyp error halfway through `npx`.
-
-## 9. Risks and open questions
-
-| Risk | Detail | Mitigation |
-|---|---|---|
-| Native module install fails | C6. The main failure source across Node versions and platforms | Prebuild matrix plus an explicit `doctor` check; evaluate a pure-JS SQLite or `node:sqlite` if it persists |
-| Provider setup is a cliff | C12. The customer gets a UI with no usable model | `lens config set-model` guidance plus the minimal model probe in `doctor` |
-| Contract drift | C9 / C10. Presents as "it keeps reconnecting" | Exact pinning per D4 plus the pre-start assertion |
-| Credentials readable by an Agent | Confirmed reachable through `read_file` and by reading the process environment | D7 is the floor. Full isolation needs Core under a separate OS user, which this document does not design |
-| Publishing exposes the implementation | §8.2. Repositories can be private, but a public package's JS is readable, and today the sourcemaps embed 183 original files | Strip `.map` from published artifacts; if the implementation must stay closed, take shape B and accept that the one package is still readable |
-| Windows first-run | v1 claims Windows 11 x64, but every sequence here has only been exercised on macOS | Run a full install on Windows and Linux before implementation is called done |
-| Stale `npx` cache | Customers may run an old version | Print the resolved version at startup; document `npx @lensagent/lens@latest` |
-
-## 10. Phasing
-
-| Phase | Work | Done when |
-|---|---|---|
-| P0 | Make the three repositories publishable: drop `private`, add `exports`/`bin`/`files` (C1) | All three install from a local registry and can be referenced |
-| P1 | `webRoot` in Core (D1); `facet-dist` from the Facet (D2) | One port serves both the UI and the API, with no proxy |
-| P2 | Launcher skeleton: `up`, process orchestration, health gating, shutdown (D3 / D5) | `lens up` starts all three on a clean machine |
-| P3 | First run: config generation, pairing, `web` opening a browser (D6 / D7) | One command from a clean machine to a usable UI |
-| P4 | `doctor` and the version assertion (D4 / D8) | Each of the five known faults is named |
-| P5 | Parameterisation: `--only`, `--executor-endpoint`, ports, `--host` with TLS | Remote Executor and partial starts both work |
-| P6 | Cross-platform acceptance: Windows 11 x64, Linux x64, darwin arm64/x64 | One full install-to-conversation run per platform |
-
-P0 and P1 are hard prerequisites: until they are done the launcher cannot reference any component, and cannot put the UI and the API on one origin.
+No additional architecture subsystem is required before v1 implementation starts.
