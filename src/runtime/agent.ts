@@ -199,7 +199,9 @@ export class AgentRuntime {
           for (const pending of [...claimed.pending].reverse()) this.store.restorePending(projectId, pending)
         }
         const step = this.store.getStep(projectId, stepId)
-        if (step.state !== 'TERMINAL') this.store.finishStep(projectId, stepId, signal.aborted ? 'cancelled' : 'failed', code(error))
+        if (step.state !== 'TERMINAL') {
+          this.store.finishStep(projectId, stepId, signal.aborted ? 'cancelled' : 'failed', code(error), reason(error))
+        }
         if (signal.aborted) return
       }
     }
@@ -836,9 +838,40 @@ function bounded(value: string, maximum: number): string {
   return bytes.byteLength <= maximum ? value : bytes.subarray(0, maximum).toString()
 }
 
+/**
+ * The documented error code for a failure. `RUNTIME_FAILED` is the catch-all and is not in 07's taxonomy;
+ * it was answering for a missing API key, an untrusted TLS chain, the wrong auth header, an unsupported
+ * reasoning effort and a Provider-rejected Tool block alike, so the one thing the reader could see said
+ * nothing about any of them.
+ *
+ * An AI SDK error carries its kind on `name` rather than `code`, which is why it fell through to the
+ * catch-all. A rejected request is `MODEL_STREAM_FAILED` (07: Provider stream failed, 502).
+ */
 function code(error: unknown): string {
   if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') return error.code
+  if (isProviderError(error)) return 'MODEL_STREAM_FAILED'
   return 'RUNTIME_FAILED'
+}
+
+function isProviderError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const name = 'name' in error && typeof error.name === 'string' ? error.name : ''
+  return name.startsWith('AI_')
+}
+
+/**
+ * What the failure said, for `RunDetail.error.message`. The Provider's own text is the part that makes a
+ * failure actionable -- "The format of the value at messages.27.content.0.toolUse.input is invalid" names
+ * the fault, where `RUNTIME_FAILED` named nothing.
+ *
+ * Bounded, and never the whole error object: an AI SDK error can carry the entire request body, which
+ * includes the Context and could include an API key from the request headers.
+ */
+function reason(error: unknown): string | null {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : null
+  if (message === null) return null
+  const trimmed = message.trim()
+  return trimmed.length === 0 ? null : trimmed.slice(0, 500)
 }
 
 function asError(value: unknown): Error {

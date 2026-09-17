@@ -4,7 +4,7 @@ import { digest, expectedRevision, integer, jsonValue, optionalText, record, tex
 import { LensError, fail, type Json, type RuntimeEvent, type TrustedIngress } from '../core/domain.js'
 import type { PairStore } from '../core/access.js'
 import type { ConfigRuntime } from '../config/runtime.js'
-import type { IngressCommand, Store } from '../store/store.js'
+import type { Document, IngressCommand, Store } from '../store/store.js'
 import { ExecutorCallError } from '../adapters/executor.js'
 import type { EventBus } from '../runtime/events.js'
 import type { RuntimeRecord } from '../runtime/observability.js'
@@ -414,26 +414,35 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       ingress: command
     })
     dependencies.runtime(project(request)).calls.dispatch(project(request), stringValue(call.id))
-    return reply.status(202).send({ data: call })
+    // `createCall` answers the Runtime's flat row; CALL-02 is documented to answer a `CallSummary`.
+    return reply.status(202).send({ data: dependencies.store.callSummary(project(request), stringValue(call.id)) })
   })
-  route('GET', '/api/v1/calls/:call_id', (request) => ({ data: dependencies.store.getCall(project(request), param(request, 'call_id')) }))
+  route('GET', '/api/v1/calls/:call_id', (request) => ({ data: dependencies.store.callDetail(project(request), param(request, 'call_id')) }))
+  // 02A `CallDecisionResponse` carries a `CallSummary`; the Store and the Runtime both answer the
+  // flat Runtime row, so the projection happens here, at the wire boundary.
+  const decisionResponse = (request: FastifyRequest, decision: { readonly call: Document; readonly result: Document | null }) => ({
+    call: dependencies.store.callSummary(project(request), stringValue(decision.call.id)),
+    result: decision.result
+  })
   for (const decision of ['approve', 'reject', 'cancel'] as const) {
     route('POST', `/api/v1/calls/:call_id/${decision}`, (request) => {
       const callId = param(request, 'call_id')
       const revision = expectedRevision(body(request).expected_revision)
-      if (decision === 'cancel') return { data: dependencies.runtime(project(request)).calls.cancel(project(request), callId, revision) }
+      if (decision === 'cancel') {
+        return { data: decisionResponse(request, dependencies.runtime(project(request)).calls.cancel(project(request), callId, revision)) }
+      }
       const result = dependencies.store.decideCall(project(request), callId, decision, revision)
       if (result.call.state === 'QUEUED') dependencies.runtime(project(request)).calls.dispatch(project(request), callId)
-      return { data: result }
+      return { data: decisionResponse(request, result) }
     })
   }
   route('POST', '/api/v1/calls/:call_id/answer', (request) => {
     const callId = param(request, 'call_id')
     const result = dependencies.store.answerCall(project(request), callId, expectedRevision(body(request).expected_revision), jsonValue(body(request).answer))
     if (result.call.state === 'QUEUED') dependencies.runtime(project(request)).calls.dispatch(project(request), callId)
-    return { data: result }
+    return { data: decisionResponse(request, result) }
   })
-  route('GET', '/api/v1/results/:result_id', (request) => ({ data: dependencies.store.getResult(project(request), param(request, 'result_id')) }))
+  route('GET', '/api/v1/results/:result_id', (request) => ({ data: dependencies.store.resultDocument(project(request), param(request, 'result_id')) }))
   route('POST', '/api/v1/results/:result_id/include', (request, reply) => reply.status(201).send({ data: dependencies.store.includeResult(
     project(request),
     param(request, 'result_id'),
@@ -459,8 +468,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
 
   route('POST', '/api/v1/context-items/batch', (request) => ({ data: batchRead(request, 'context_item_ids', (id) => dependencies.store.getContextItem(project(request), id), dependencies) }))
   route('POST', '/api/v1/messages/batch', (request) => ({ data: batchRead(request, 'message_ids', (id) => dependencies.store.getMessage(project(request), id), dependencies) }))
-  route('POST', '/api/v1/results/batch', (request) => ({ data: batchRead(request, 'result_ids', (id) => dependencies.store.getResult(project(request), id), dependencies) }))
-  route('POST', '/api/v1/calls/batch', (request) => ({ data: batchRead(request, 'call_ids', (id) => dependencies.store.getCall(project(request), id), dependencies) }))
+  route('POST', '/api/v1/results/batch', (request) => ({ data: batchRead(request, 'result_ids', (id) => dependencies.store.resultDocument(project(request), id), dependencies) }))
+  route('POST', '/api/v1/calls/batch', (request) => ({ data: batchRead(request, 'call_ids', (id) => dependencies.store.callDetail(project(request), id), dependencies) }))
 
   // What revert_call would do to these Calls, without doing it. POST because the input is a set of
   // Call ids; it writes nothing. The answer is a preview: any later write can invalidate it, and the
@@ -478,10 +487,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     // Rejecting here turns what would otherwise look like missing history into a clear error.
     if (workspaceIds.size > 1) fail('INVALID_INPUT', 400, 'call_ids must all belong to one Workspace.')
     const workspaceId = [...workspaceIds][0] ?? ''
-    const workspace = dependencies.store.getWorkspace(projectId, workspaceId)
-    const paths = workspace.paths
-    if (!Array.isArray(paths) || paths.some((entry) => typeof entry !== 'string')) fail('DATABASE_CORRUPT', 503, 'Workspace paths are invalid.')
-    return { data: await dependencies.executor.describeCallHistory(workspaceId, callIds, paths as readonly string[], false) }
+    const paths = dependencies.store.projectWorkspacePaths(projectId, workspaceId)
+    return { data: await dependencies.executor.describeCallHistory(workspaceId, callIds, paths, false) }
   })
 
   route('POST', '/api/v1/agents/:agent_id/subagents', async (request, reply) => {

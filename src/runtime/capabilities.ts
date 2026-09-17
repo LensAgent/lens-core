@@ -1,6 +1,5 @@
 import { isAbsolute, resolve, sep } from 'node:path'
 import { Ajv, type ValidateFunction } from 'ajv'
-import { digest } from '../core/codec.js'
 import { fail, type AdapterManifest, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type EffectScope, type Json } from '../core/domain.js'
 import { assertCapabilityManifest, type AdapterTarget } from './manifests.js'
 
@@ -101,9 +100,22 @@ export class CapabilityRegistry {
     }
   }
 
-  contractDigest(): string {
-    return digest({ version: 'capability-registry-v1', definitions: this.list() as unknown as Json, manifests: this.manifests() as unknown as Json })
+  /**
+   * The manifests that make up the runtime contract.
+   *
+   * Workspace Skills are excluded deliberately. They are Project-local file content, so including
+   * them made `runtime_contract_digest` -- which `/health/ready` publishes with no Project scope --
+   * depend on which Project was asked. Two Projects with different Skills then reported different
+   * values for the same global field, and the handshake check comparing readiness against
+   * `subscription.ready` could never pass for a Project whose Skills differed from the default
+   * one's: a permanent resync loop rather than a transient mismatch. A changed Skill is still
+   * visible through `metadata_revision` and the Agent's Assignment digest.
+   */
+  contractManifests(): readonly AdapterManifest[] {
+    const contract = new Set(this.list().filter((definition) => definition.kind !== 'skill').map((definition) => definition.id))
+    return this.manifests().filter((manifest) => manifest.capabilities.every((capability) => contract.has(capability)))
   }
+
 
   get(capabilityId: string): CapabilityDefinition {
     return this.#entry(capabilityId).definition

@@ -208,6 +208,32 @@ export class Store {
     return this.#all('SELECT * FROM workspaces WHERE project_id = ? ORDER BY is_default DESC, name, id', projectId).map((row) => this.#workspace(row))
   }
 
+  /**
+   * The ordered folder set a Call may reach: every Workspace in the Project, with the Call's own
+   * Workspace first.
+   *
+   * The bound Workspace leads because the first path is the primary one that relative paths resolve
+   * against, so an Agent's own folder stays the default target while the rest of the Project becomes
+   * readable. Paths are deduplicated: the same folder may appear in more than one Workspace, and a
+   * repeated root would make the Executor walk it twice.
+   */
+  projectWorkspacePaths(projectId: string, workspaceId: string): readonly string[] {
+    const bound = this.getWorkspace(projectId, workspaceId)
+    const ordered = [bound, ...this.listWorkspaces(projectId).filter((workspace) => workspace.id !== bound.id)]
+    const seen = new Set<string>()
+    const paths: string[] = []
+    for (const workspace of ordered) {
+      const value = workspace.paths
+      if (!Array.isArray(value)) continue
+      for (const entry of value) {
+        if (typeof entry !== 'string' || seen.has(entry)) continue
+        seen.add(entry)
+        paths.push(entry)
+      }
+    }
+    return paths
+  }
+
   getWorkspace(projectId: string, workspaceId: string): Document {
     const row = this.#require('workspaces', workspaceId)
     owned(row, 'project_id', projectId)
@@ -220,8 +246,13 @@ export class Store {
     return this.#write(projectId, refs(['workspace', workspaceId]), () => {
       this.#activeProject(projectId)
       if (makeDefault) this.#database.prepare('UPDATE workspaces SET is_default = 0 WHERE project_id = ?').run(projectId)
-      this.#database.prepare(`INSERT INTO workspaces(id, project_id, name, is_default, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)`)
-        .run(workspaceId, projectId, name, makeDefault ? 1 : 0, timestamp, timestamp)
+      // `UNIQUE(project_id, name)` is a rejected input, not a storage failure. Left to escape it
+      // surfaced as INTERNAL_ERROR 500 marked retryable, which told the caller to repeat a request
+      // that can never succeed and blamed the Server for the client's name.
+      uniqueName(name, () => {
+        this.#database.prepare(`INSERT INTO workspaces(id, project_id, name, is_default, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)`)
+          .run(workspaceId, projectId, name, makeDefault ? 1 : 0, timestamp, timestamp)
+      })
       this.#replaceWorkspacePaths(workspaceId, paths)
       return this.getWorkspace(projectId, workspaceId)
     })
@@ -234,8 +265,10 @@ export class Store {
       this.#expect(current, expectedRevision)
       if (!makeDefault && Number(current.is_default) === 1) fail('DEFAULT_WORKSPACE_REQUIRED', 409, 'Select another default Workspace first.')
       if (makeDefault) this.#database.prepare('UPDATE workspaces SET is_default = 0 WHERE project_id = ?').run(projectId)
-      this.#database.prepare(`UPDATE workspaces SET name = ?, is_default = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(name, makeDefault ? 1 : 0, now(), workspaceId)
+      uniqueName(name, () => {
+        this.#database.prepare(`UPDATE workspaces SET name = ?, is_default = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+          .run(name, makeDefault ? 1 : 0, now(), workspaceId)
+      })
       this.#replaceWorkspacePaths(workspaceId, paths)
       return this.getWorkspace(projectId, workspaceId)
     })
@@ -247,6 +280,16 @@ export class Store {
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
       if (Number(current.is_default) === 1) fail('DEFAULT_WORKSPACE_REQUIRED', 409, 'The default Workspace cannot be deleted.')
+      // Agents and Calls reference a Workspace with ON DELETE RESTRICT, so history holds it in
+      // place. 07 documents that as `WORKSPACE_NOT_DELETABLE`; left to escape, the foreign key
+      // surfaced as INTERNAL_ERROR 500 and told the caller nothing about what still refers to it.
+      const agents = this.#count('SELECT COUNT(*) AS count FROM agents WHERE workspace_id = ?', workspaceId)
+      const calls = this.#count('SELECT COUNT(*) AS count FROM calls WHERE workspace_id = ?', workspaceId)
+      if (agents > 0 || calls > 0) {
+        fail('WORKSPACE_NOT_DELETABLE', 409, agents > 0
+          ? `The Workspace is still bound to ${agents} Agent${agents === 1 ? '' : 's'}.`
+          : `The Workspace is referenced by ${calls} Call${calls === 1 ? '' : 's'} in history.`)
+      }
       this.#database.prepare('DELETE FROM workspaces WHERE id = ?').run(workspaceId)
     })
   }
@@ -396,16 +439,21 @@ export class Store {
        WHERE a.session_id = ? AND r.state <> 'TERMINAL'`,
       sessionId
     )
-    const failed = this.#count(
-      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
-       WHERE a.session_id = ? AND r.state = 'TERMINAL' AND r.outcome IN ('failed', 'interrupted')`,
+    // The outcome of the most recent Run, not a count of every Run that ever failed. Counting made the
+    // status permanent: one failed Run pinned a Session to `failed` for the rest of its life, however
+    // many successful Runs followed, because a count of past failures never goes down. A status badge
+    // answers "what happened last", so that is what this reads.
+    //
+    // A cancelled last Run reports `ready`: the user stopped it deliberately, which is neither a
+    // failure nor a completion, and the Session is ready for the next message. `interrupted` does
+    // report `failed` -- nothing chose that, the Run was cut off.
+    const latest = this.#all(
+      `SELECT r.outcome FROM runs r JOIN agents a ON a.id = r.agent_id
+       WHERE a.session_id = ? AND r.state = 'TERMINAL'
+       ORDER BY r.created_at DESC, r.id DESC LIMIT 1`,
       sessionId
-    )
-    const finished = this.#count(
-      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
-       WHERE a.session_id = ? AND r.state = 'TERMINAL' AND r.outcome = 'success'`,
-      sessionId
-    )
+    )[0]
+    const outcome = latest === undefined ? null : String(latest.outcome)
     return {
       ...session,
       project_id: projectId,
@@ -417,9 +465,9 @@ export class Store {
           ? 'running'
           : waiting > 0
             ? 'waiting'
-            : failed > 0
+            : outcome === 'failed' || outcome === 'interrupted'
               ? 'failed'
-              : finished > 0
+              : outcome === 'success'
                 ? 'completed'
                 : 'ready'
     }
@@ -615,13 +663,111 @@ export class Store {
     })
   }
 
+  /**
+   * 02A `SessionSnapshot`, bounded to the Session's live objects per 07 §163. It answered five fields
+   * of the thirteen and named the revision `revision` instead of `state_revision`, so the Trace tab
+   * read `snapshot.steps` and the Runs tab read `snapshot.agent_sessions` off `undefined` -- both threw
+   * during render, and with one boundary around the whole workbench that blanked the window.
+   *
+   * `messages` and `context_items` are still absent. 07 §163 bounds this to non-terminal run objects
+   * and names neither, and a Session's transcript is unbounded and already paged by its own Routes;
+   * sending it on every panel poll would be the opposite of a bounded read. Returning `[]` instead
+   * would be worse than omitting them -- it would assert there are none.
+   */
   sessionSnapshot(projectId: string, sessionId: string): Document {
     const session = this.getSession(projectId, sessionId)
     const agents = this.listAgents(projectId, 'session_id', sessionId)
     const agentIds = agents.map((entry) => stringField(entry.id))
-    const runs = agentIds.flatMap((agentId) => this.#all('SELECT * FROM runs WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId).map(doc))
-    const calls = agentIds.flatMap((agentId) => this.#all('SELECT * FROM calls WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId).map(doc))
-    return { revision: this.stateRevision(), session, agents, runs, calls }
+    // The Snapshot feeds the Session side panel, which renders the same `RunSummary` and `CallSummary`
+    // the paged Routes return -- so it projects them the same way. Raw rows here meant that panel read
+    // `requested_capability` and `status` off records that never carried either.
+    //
+    // The window is the most recent Runs, not the non-terminal ones. 07 §163 requires this read to be
+    // bounded and reserves *non-terminal only* for the global Snapshot; bounding a Session's own
+    // Snapshot the same way made the Trace and Runs tabs empty for every Session that had finished,
+    // which is almost all of them -- a Session with four Runs reported none. A most-recent-N window is
+    // bounded and is the thing those tabs exist to show.
+    const runs = this.#recentRuns(agentIds).map((run) => this.#runSummary(run))
+    const runIds = runs.map((run) => stringField(run.id))
+    const steps = this.#in('steps', 'run_id', runIds, 'ordinal').map((step) => this.#stepRuntime(step))
+    const stepIds = steps.map((step) => stringField(step.step_id))
+    // Calls of the windowed Steps, plus any Call still waiting: a Call that needs the user must surface
+    // even when its Step has aged out of the window.
+    const calls = this.#callSummaries(dedupeById([
+      ...this.#in('calls', 'step_id', stepIds, 'call_ordinal'),
+      ...agentIds.flatMap((agentId) => this.#all(
+        'SELECT * FROM calls WHERE agent_id = ? AND state != \'TERMINAL\' ORDER BY updated_at DESC', agentId
+      ).map(doc))
+    ]))
+    return {
+      state_revision: String(this.stateRevision()),
+      session,
+      agents,
+      agent_sessions: agents.map((agent) => this.#agentRuntime(agent)),
+      pending_messages: this.#in('pending_messages', 'agent_id', agentIds, 'ordinal'),
+      runs,
+      steps,
+      model_attempts: this.#in('model_attempts', 'step_id', stepIds, 'sequence'),
+      partitions: this.#in('call_partitions', 'step_id', stepIds, 'ordinal'),
+      calls,
+      attention: attentionItems(calls)
+    }
+  }
+
+  /**
+   * 02A `StepRuntimeSummary`. `status` is the documented projection of `state`/`outcome`, the same
+   * split `RunSummary.status` makes. `stream_closed` has no column and is derived: a Step is still
+   * streaming only while it is `RUNNING`. `reactive_compaction_attempted`, `assistant_message_id` and
+   * `ended_at` have no storage at all, so they report `false`/`null` rather than a fabricated value,
+   * and `revision` is null because `steps` carries no revision column to report.
+   */
+  #stepRuntime(step: Document): Document {
+    const state = step.state ?? null
+    const outcome = typeof step.outcome === 'string' ? step.outcome : null
+    const terminal: Readonly<Record<string, string>> = {
+      success: 'COMPLETED', failed: 'FAILED', cancelled: 'CANCELLED', interrupted: 'INTERRUPTED'
+    }
+    return {
+      ...step,
+      step_id: step.id ?? null,
+      run_id: step.run_id ?? null,
+      step_ordinal: step.ordinal ?? 0,
+      state,
+      outcome,
+      status: state === 'TERMINAL'
+        ? terminal[outcome ?? ''] ?? 'FAILED'
+        : state === 'WAITING' ? 'WAITING_CALLS' : 'MODEL_STREAMING',
+      stream_closed: state !== 'RUNNING',
+      reactive_compaction_attempted: false,
+      assistant_message_id: null,
+      ended_at: null,
+      error_code: step.error_code ?? null,
+      revision: null
+    }
+  }
+
+  /**
+   * The Session's most recent Runs, oldest first so the panel can number Steps in order. Bounded by
+   * `SNAPSHOT_RUN_LIMIT`: a Session can accumulate Runs without limit, and this is read on every panel
+   * poll, so the whole history cannot be the answer. Older Runs remain on the paged Route.
+   */
+  #recentRuns(agentIds: readonly string[]): readonly Document[] {
+    if (agentIds.length === 0) return []
+    const placeholders = agentIds.map(() => '?').join(', ')
+    return this.#all(
+      `SELECT * FROM runs WHERE agent_id IN (${placeholders}) ORDER BY created_at DESC, id DESC LIMIT ?`,
+      ...agentIds,
+      SNAPSHOT_RUN_LIMIT
+    ).map(doc).reverse()
+  }
+
+  /** Rows of one table whose `column` is in `keys`, ordered by `order` then `id`. */
+  #in(table: string, column: string, keys: readonly string[], order: string): readonly Document[] {
+    if (keys.length === 0) return []
+    return this.#all(
+      `SELECT * FROM ${table} WHERE ${column} IN (${keys.map(() => '?').join(', ')}) ORDER BY ${order}, id`,
+      ...keys
+    ).map(doc)
   }
 
   sessionTimeline(projectId: string, sessionId: string, options: PageOptions): Page<Document> {
@@ -988,7 +1134,9 @@ export class Store {
       agent_id: agentId,
       session: this.#agentRuntime(agent),
       active_step_id: activeStep === undefined ? null : String(activeStep.id),
-      error: typeof run.error_code === 'string' ? { code: run.error_code, message: run.error_code } : null,
+      error: typeof run.error_code === 'string'
+        ? { code: run.error_code, message: typeof run.error_message === 'string' ? run.error_message : run.error_code }
+        : null,
       state_revision: String(this.stateRevision())
     }
   }
@@ -1215,11 +1363,120 @@ export class Store {
     })
   }
 
+  /**
+   * The stored Call row plus its Result, as the Runtime reads it: flat, physical column names,
+   * `state` and `outcome` separate. Every scheduling and dispatch path in `src/runtime` switches on
+   * this shape, so it is deliberately not the documented wire shape -- see `callDetail` and
+   * `callSummary` for those.
+   */
   getCall(projectId: string, callId: string): Document {
+    const call = this.#callRow(projectId, callId)
+    const result = this.#database.prepare('SELECT * FROM results WHERE call_id = ?').get(callId) as Row | undefined
+    return { ...call, result: result === undefined ? null : doc(result) }
+  }
+
+  #callRow(projectId: string, callId: string): Document {
     const row = this.#require('calls', callId)
     owned(row, 'project_id', projectId)
-    const result = this.#database.prepare('SELECT * FROM results WHERE call_id = ?').get(callId) as Row | undefined
-    return { ...doc(row), result: result === undefined ? null : doc(result) }
+    return doc(row)
+  }
+
+  /** 02A `CallSummary` for one Call. */
+  callSummary(projectId: string, callId: string): Document {
+    const call = this.#callRow(projectId, callId)
+    return this.#callSummaries([call])[0] ?? call
+  }
+
+  /**
+   * 02A `CallDetail`. `concurrency` is absent rather than invented: resource claims live only in the
+   * in-process scheduler (`runtime/scheduler.ts`) and are never persisted, so the Store cannot say
+   * whether a Call was judged concurrency-safe. Reporting `{ safe: true, claims: [] }` would be a
+   * claim no code made.
+   */
+  callDetail(projectId: string, callId: string): Document {
+    const call = this.#callRow(projectId, callId)
+    const result = this.#database.prepare('SELECT id FROM results WHERE call_id = ?').get(callId) as Row | undefined
+    const summary = this.#callSummaries([call])[0] ?? {}
+    const input = jsonRecord(call.input)
+    return {
+      id: call.id ?? null,
+      call_id: call.id ?? null,
+      summary,
+      provider_call_id: call.provider_call_id ?? null,
+      // `input_json` holds the arguments directly, except once a user answer has been merged in, when
+      // it becomes `{ arguments, answer }` -- the same test `answerCall` makes before rewriting it.
+      arguments: input !== null && 'arguments' in input ? input.arguments ?? null : call.input ?? null,
+      user_prompt: summary.user_prompt ?? null,
+      result_id: result === undefined ? null : String(result.id),
+      agent_id: call.agent_id ?? null
+    }
+  }
+
+  /**
+   * 02A `CallSummary`. The stored row uses physical column names and splits the lifecycle across
+   * `state`, `wait_reason` and `outcome`; the documented Summary renames `effect`/`policy` to
+   * `effect_scope`/`policy_value` and adds `legacy_state` as the single projection older clients
+   * switch on. `arguments` is deliberately not here -- it belongs to `CallDetail`, and a page of a
+   * hundred Calls carrying every argument object is payload nothing listing them reads.
+   *
+   * `requested_capability` and `capability_id` are one column: nothing records a
+   * requested-but-unresolved Capability, so both project the stored value instead of one of them
+   * guessing. `yielded_at` has no column at all, so it stays null and `legacy_state` never reports
+   * `YIELDED`.
+   */
+  #callSummary(call: Document, partition: Document | null, result: Document | null): Document {
+    const capability = call.capability_id ?? null
+    return {
+      id: call.id ?? null,
+      call_id: call.id ?? null,
+      project_id: call.project_id ?? null,
+      source: call.source ?? null,
+      workspace_id: call.workspace_id ?? null,
+      agent_id: call.agent_id ?? null,
+      step_id: call.step_id ?? null,
+      attempt_id: call.attempt_id ?? null,
+      partition_id: call.partition_id ?? null,
+      partition_ordinal: partition?.ordinal ?? null,
+      partition_kind: partition?.mode ?? null,
+      call_ordinal: call.call_ordinal ?? null,
+      requested_capability: capability,
+      capability_id: capability,
+      policy_value: call.policy ?? null,
+      effect_scope: call.effect ?? null,
+      parent_call_id: call.parent_call_id ?? null,
+      state: call.state ?? null,
+      wait_reason: call.wait_reason ?? null,
+      legacy_state: legacyCallState(call),
+      auto_review_passed: call.auto_review_passed ?? null,
+      user_prompt: jsonRecord(jsonRecord(call.input)?.prompt),
+      outcome: call.outcome ?? null,
+      outcome_unknown: call.outcome_unknown === true,
+      yielded_at: null,
+      error_code: result?.error_code ?? null,
+      revision: call.revision ?? null,
+      created_at: call.created_at ?? null,
+      updated_at: call.updated_at ?? null
+    }
+  }
+
+  /**
+   * Two queries for a whole page rather than two per Call: `partition_ordinal`/`partition_kind` live
+   * on `call_partitions` and `error_code` on `results`, and both are documented `CallSummary` fields.
+   */
+  #callSummaries(calls: readonly Document[]): readonly Document[] {
+    const partitions = this.#byId('call_partitions', 'id', ids(calls, 'partition_id'))
+    const results = this.#byId('results', 'call_id', ids(calls, 'id'))
+    return calls.map((call) => this.#callSummary(
+      call,
+      typeof call.partition_id === 'string' ? partitions.get(call.partition_id) ?? null : null,
+      typeof call.id === 'string' ? results.get(call.id) ?? null : null
+    ))
+  }
+
+  #byId(table: string, column: string, keys: readonly string[]): ReadonlyMap<string, Document> {
+    if (keys.length === 0) return new Map()
+    const rows = this.#all(`SELECT * FROM ${table} WHERE ${column} IN (${keys.map(() => '?').join(', ')})`, ...keys)
+    return new Map(rows.map((row) => [String(row[column]), doc(row)]))
   }
 
   listCalls(projectId: string, options: PageOptions, filters: { readonly stepId?: string; readonly state?: string } = {}): Page<Document> {
@@ -1234,7 +1491,8 @@ export class Store {
       clauses.push('state = ?')
       parameters.push(filters.state)
     }
-    return this.#page(`SELECT * FROM calls WHERE ${clauses.join(' AND ')}`, parameters, options)
+    const page = this.#page(`SELECT * FROM calls WHERE ${clauses.join(' AND ')}`, parameters, options)
+    return { ...page, items: this.#callSummaries(page.items) }
   }
 
   activeCallIds(projectId: string, agentId: string): readonly string[] {
@@ -1354,12 +1612,45 @@ export class Store {
     })
   }
 
+  /**
+   * The stored Result plus its full Artifact rows, as `includeResult` reads it when it copies a
+   * Result into a Context. Not the wire shape -- see `resultDocument`.
+   */
   getResult(projectId: string, resultId: string): Document {
     const row = this.#require('results', resultId)
     const call = this.#require('calls', String(row.call_id))
     owned(call, 'project_id', projectId)
     const artifacts = this.#all(`SELECT a.* FROM artifacts a JOIN result_artifacts ra ON ra.artifact_id = a.id WHERE ra.result_id = ? ORDER BY a.created_at, a.id`, resultId).map(doc)
     return { ...doc(row), artifacts }
+  }
+
+  /**
+   * 02A `ResultDocument`. One `content_json` column becomes `text` or `structured` according to its
+   * JSON type, which is the same split `normalizeOutput` makes when it decides what to store: a
+   * Capability producing prose stores a string, one producing records stores an object or array, and
+   * either is `null` here when the payload was too large to inline and became an Artifact instead.
+   * That is why a client reading a large Result has to fall back to `artifact_ids` and ART-01.
+   *
+   * `error_code` stays off the wire here because the documented shape does not carry it; a failed
+   * Call reports its code on `CallSummary.error_code`.
+   */
+  resultDocument(projectId: string, resultId: string): Document {
+    const result = this.getResult(projectId, resultId)
+    const content = result.content ?? null
+    const artifacts: readonly Json[] = Array.isArray(result.artifacts) ? (result.artifacts as readonly Json[]) : []
+    return {
+      id: result.id ?? null,
+      result_id: result.id ?? null,
+      call_id: result.call_id ?? null,
+      outcome: result.outcome ?? null,
+      text: typeof content === 'string' ? content : null,
+      structured: typeof content === 'object' ? content : null,
+      artifact_ids: artifacts
+        .map((artifact) => jsonRecord(artifact)?.id)
+        .filter((value): value is string => typeof value === 'string'),
+      truncated: result.truncated === true,
+      created_at: result.created_at ?? null
+    }
   }
 
   includeResult(projectId: string, resultId: string, agentId: string, expectedContextRevision: number): Document {
@@ -1683,19 +1974,23 @@ export class Store {
     })
   }
 
-  finishStep(projectId: string, stepId: string, outcome: string, errorCode: string | null = null): { readonly step: Document; readonly run: Document; readonly agent: Document } {
+  /**
+   * `errorMessage` is what the failure actually said. `error_code` alone made a Provider rejection, a TLS
+   * fault and a malformed Tool block all read as one `RUNTIME_FAILED` with nothing to act on.
+   */
+  finishStep(projectId: string, stepId: string, outcome: string, errorCode: string | null = null, errorMessage: string | null = null): { readonly step: Document; readonly run: Document; readonly agent: Document } {
     const step = this.#require('steps', stepId)
     const runId = String(step.run_id)
     const run = this.#require('runs', runId)
     const agentId = String(run.agent_id)
     return this.#write(projectId, refs(['step', stepId], ['run', runId], ['agent', agentId]), () => {
       const timestamp = now()
-      this.#database.prepare(`UPDATE steps SET state = 'TERMINAL', outcome = ?, error_code = ?, updated_at = ? WHERE id = ? AND state != 'TERMINAL'`)
-        .run(outcome, errorCode, timestamp, stepId)
+      this.#database.prepare(`UPDATE steps SET state = 'TERMINAL', outcome = ?, error_code = ?, error_message = ?, updated_at = ? WHERE id = ? AND state != 'TERMINAL'`)
+        .run(outcome, errorCode, errorMessage, timestamp, stepId)
       const hasPending = this.#count('SELECT COUNT(*) AS count FROM pending_messages WHERE agent_id = ?', agentId) > 0
       const continueRun = outcome === 'success' && hasPending
-      this.#database.prepare(`UPDATE runs SET state = ?, outcome = ?, error_code = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(continueRun ? 'READY' : 'TERMINAL', continueRun ? null : outcome, continueRun ? null : errorCode, timestamp, runId)
+      this.#database.prepare(`UPDATE runs SET state = ?, outcome = ?, error_code = ?, error_message = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+        .run(continueRun ? 'READY' : 'TERMINAL', continueRun ? null : outcome, continueRun ? null : errorCode, continueRun ? null : errorMessage, timestamp, runId)
       if (!continueRun && hasPending && errorCode !== 'COMPACTION_FAILED') {
         this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, '[]', 'READY', NULL, NULL, 0, ?, ?)`)
           .run(id('run'), agentId, timestamp, timestamp)
@@ -1888,8 +2183,55 @@ export class Store {
       read_route: readRouteFor(entry.type, entry.id),
       revision: typeof row?.revision === 'number' ? row.revision : null,
       change: row === undefined && TABLE_BY_ENTITY[entry.type] !== undefined ? 'deleted' : 'updated',
-      ...(projectIdOf(row) === undefined ? {} : { project_id: projectIdOf(row) as string })
+      ...this.#changeScope(entry.type, row)
     }
+  }
+
+  /**
+   * The 07 §4.2 invalidation scope: `project_id`, `task_id`, aggregate `session_id` and `agent_id`,
+   * derived from Canonical State. Only `project_id` was published, so a subscriber could invalidate
+   * the row that changed and nothing that is computed from it -- a Run reaching `TERMINAL` refreshed
+   * the Run Routes while `SessionSummary.status` and `active_run_count`, both derived from Runs, kept
+   * whatever they last said.
+   *
+   * These fields are invalidation scope, not ownership: they say what to re-read. A Direct Call has no
+   * Agent, Task or Project, and 07 requires omitting the fields there rather than inventing one, which
+   * is why every branch here can come back empty.
+   */
+  #changeScope(type: string, row: Row | undefined): Readonly<Record<string, string>> {
+    if (row === undefined) return {}
+    const agentId = this.#scopeAgentId(type, row)
+    const agent = agentId === null
+      ? undefined
+      : this.#all('SELECT task_id, session_id FROM agents WHERE id = ?', agentId)[0]
+    const sessionId = type === 'session' ? optionalScopeId(row.id) : optionalScopeId(agent?.session_id)
+    const taskId = type === 'task'
+      ? optionalScopeId(row.id)
+      : type === 'session' ? optionalScopeId(row.task_id) : optionalScopeId(agent?.task_id)
+    const projectId = type === 'project'
+      ? optionalScopeId(row.id)
+      : projectIdOf(row) ?? (taskId === undefined ? undefined : optionalScopeId(this.#all('SELECT project_id FROM tasks WHERE id = ?', taskId)[0]?.project_id))
+    return {
+      ...(agentId === null ? {} : { agent_id: agentId }),
+      ...(sessionId === undefined ? {} : { session_id: sessionId }),
+      ...(taskId === undefined ? {} : { task_id: taskId }),
+      ...(projectId === undefined ? {} : { project_id: projectId })
+    }
+  }
+
+  /**
+   * The Agent a changed row belongs to. Most rows carry `agent_id` outright; a Step, Partition or
+   * Result needs one hop first, and the walk is at most three rows deep.
+   */
+  #scopeAgentId(type: string, row: Row): string | null {
+    if (type === 'agent') return typeof row.id === 'string' ? row.id : null
+    if (typeof row.agent_id === 'string') return row.agent_id
+    const parent = SCOPE_PARENT[type]
+    if (parent === undefined) return null
+    const parentId = row[parent.column]
+    if (typeof parentId !== 'string') return null
+    const parentRow = this.#all(`SELECT * FROM ${parent.table} WHERE id = ?`, parentId)[0]
+    return parentRow === undefined ? null : this.#scopeAgentId(parent.type, parentRow)
   }
 
   #insertAgent(projectId: string, agentId: string, input: AgentCreate, timestamp: string): Document {
@@ -2170,6 +2512,24 @@ export class Store {
   }
 }
 
+/**
+ * The `CallSummary.legacy_state` projection of the canonical `state`/`wait_reason` pair, per 02A §287.
+ * `YIELDED` is unreachable: nothing stores a yielded flag or timestamp, so a terminal Call reports
+ * `COMPLETED` regardless of outcome, exactly as the physical column allows.
+ */
+function legacyCallState(call: Document): string {
+  const state = call.state
+  if (state === 'WAITING') return call.wait_reason === 'user_input' ? 'WAITING_USER' : 'WAITING_REVIEW'
+  if (state === 'RUNNING') return 'EXECUTING'
+  if (state === 'TERMINAL') return 'COMPLETED'
+  return 'QUEUED'
+}
+
+/** The distinct non-null string values of one field across a page of documents. */
+function ids(documents: readonly Document[], field: string): readonly string[] {
+  return [...new Set(documents.map((entry) => entry[field]).filter((value): value is string => typeof value === 'string'))]
+}
+
 function doc(row: Row): Document {
   const result: Record<string, Json> = {}
   for (const [key, value] of Object.entries(row)) {
@@ -2226,6 +2586,66 @@ function readRouteFor(type: string, entityId: string): string {
 
 function projectIdOf(row: Row | undefined): string | undefined {
   return typeof row?.project_id === 'string' ? row.project_id : undefined
+}
+
+function optionalScopeId(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+/**
+ * How many Runs a Session Snapshot carries. Read on every panel poll, so it is a window rather than the
+ * Session's whole history; the paged Run Route is where the rest lives.
+ */
+const SNAPSHOT_RUN_LIMIT = 50
+
+function dedupeById(documents: readonly Document[]): readonly Document[] {
+  const byId = new Map<string, Document>()
+  for (const entry of documents) {
+    if (typeof entry.id === 'string' && !byId.has(entry.id)) byId.set(entry.id, entry)
+  }
+  return [...byId.values()]
+}
+
+/**
+ * 02A `AttentionItem` for the Session Snapshot: the Calls that cannot progress without the user.
+ * Derived rather than stored -- `attention.required` is an event, and a client that reconnects after
+ * one was emitted still has to be able to see what is waiting.
+ */
+function attentionItems(calls: readonly Document[]): readonly Document[] {
+  return calls
+    .filter((call) => call.state === 'WAITING')
+    .map((call) => ({
+      code: call.wait_reason === 'user_input' ? 'CALL_WAITING_USER' : 'CALL_WAITING_REVIEW',
+      entity_type: 'call',
+      entity_id: call.call_id ?? null,
+      agent_id: call.agent_id ?? null
+    }))
+}
+
+/**
+ * The one row to hop through to reach an Agent, for the entities that do not carry `agent_id`
+ * themselves. Everything else either has the column or has no Agent at all.
+ */
+const SCOPE_PARENT: Readonly<Record<string, { readonly type: string; readonly table: string; readonly column: string } | undefined>> = {
+  step: { type: 'run', table: 'runs', column: 'run_id' },
+  partition: { type: 'step', table: 'steps', column: 'step_id' },
+  result: { type: 'call', table: 'calls', column: 'call_id' }
+}
+
+/**
+ * Turns a duplicate Workspace name into the rejection it is. `WORKSPACE_NAME_INVALID` is the closest
+ * documented code -- 07 lists no duplicate-name code -- so the message carries the detail.
+ */
+function uniqueName(name: string, write: () => void): void {
+  try {
+    write()
+  } catch (error) {
+    const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+    if (code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      fail('WORKSPACE_NAME_INVALID', 422, `A Workspace named ${name} already exists in this Project.`)
+    }
+    throw error
+  }
 }
 
 function refs(...entries: readonly (readonly [string, string])[]): readonly EntityRef[] {
