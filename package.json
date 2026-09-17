@@ -13,6 +13,16 @@
     }
   },
   "types": "./dist/launch.d.ts",
+  "bin": {
+    "lens-core": "./dist/entry/node.js"
+  },
+  "lens": {
+    "component": "lens-core",
+    "protocols": {
+      "facet-core-api": 4,
+      "core-executor-rpc": 3
+    }
+  },
   "files": [
     "dist",
     "proto",

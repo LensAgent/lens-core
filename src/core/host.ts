@@ -29,6 +29,15 @@ export interface LaunchOptions {
 
 export interface LensRuntime {
   readonly url: string
+  /**
+   * Resolves when a graceful stop has been requested through the Server's shutdown control path.
+   *
+   * Deciding what to do about it belongs to the caller. The entry module closes the runtime and
+   * exits the process; an embedding host is free to do something else. Exiting here would make
+   * `launch()` unusable as a library, because a control request from outside would take down a
+   * process that Core does not own.
+   */
+  readonly shutdownRequested: Promise<void>
   close(): Promise<void>
 }
 
@@ -91,6 +100,11 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId)
   runtimes.get(defaultProjectId)
   runtimes.startIdleEviction()
+  // Graceful stop arrives as a request on the Server's control path, not as an OS signal, so the
+  // runtime needs a way to hand that request outwards. The Promise is created before the Server so
+  // the Route can never fire into an unset resolver.
+  let signalShutdown: () => void = () => undefined
+  const shutdownRequested = new Promise<void>((resolve) => { signalShutdown = resolve })
   const https = await httpsOptions(root, config)
   const server = createServer({
     ...(https === undefined ? {} : { https }),
@@ -105,7 +119,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     observability,
     executor,
     defaultProjectId,
-    ready: () => ({ mode: blockers.size === 0 ? 'full' : 'health_only', blockers: [...blockers] })
+    ready: () => ({ mode: blockers.size === 0 ? 'full' : 'health_only', blockers: [...blockers] }),
+    requestShutdown: () => { signalShutdown() }
   })
   await server.listen({ ...config.current.config.listen })
   for (const serverId of degradedMcpServers) {
@@ -137,6 +152,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   let closing: Promise<void> | undefined
   return {
     url: `${config.current.config.tls.enabled ? 'https' : 'http'}://${config.current.config.listen.host}:${config.current.config.listen.port}`,
+    shutdownRequested,
     close: () => {
       if (closing !== undefined) return closing
       closing = (async () => {

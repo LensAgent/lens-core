@@ -29,6 +29,37 @@ pnpm run dev
 
 默认配置模板位于 `config/lens.example.jsonc`。运行前复制为本地的 `config/lens.jsonc`；该本地配置可能包含 Provider API key、私有 `baseURL` 或 TLS 路径，已被 Git 忽略。首次启动会创建 `config/pair.json`；未知设备先以 `isVerified=false` 写入，用户确认并改为 `true` 后才允许访问。生产环境需要按配置提供 Provider API key，并根据监听网络决定是否启用 TLS。
 
+配置和 `pair.json` 的相对路径都以进程 `cwd` 为根，因此安装后运行时应把 `cwd` 设为该组件自己的应用根目录，而不是任意目录。
+
+### 可执行入口与停止
+
+包以 `lens-core` 可执行入口分发，与 `pnpm run start` 是同一份代码：
+
+```bash
+lens-core                        # 已安装的包
+node dist/entry/node.js          # 构建产物
+```
+
+进程标识和版本可以从 Health Route 读取，不需要配置：
+
+```bash
+curl -s http://127.0.0.1:4317/health/live
+# {"data":{"status":"live","instance_epoch":"...","component":"lens-core",
+#          "software_version":"0.1.0",
+#          "protocols":{"facet-core-api":4,"core-executor-rpc":3},"pid":18420}, ...}
+```
+
+`software_version` 和 `protocols` 的唯一来源是 `package.json`（顶层 `version` 与 `lens` 段），因此外部管理程序也能在进程未运行时读取同样的值。两个协议版本是独立整数，与相邻组件按严格相等比较；`facet-core-api` 对应 Facet，`core-executor-rpc` 对应 Executor，改动跨进程契约时必须同步递增两侧。
+
+优雅停止使用组件自身的控制路径，不使用 OS 信号：
+
+```bash
+curl -X POST http://127.0.0.1:4317/health/shutdown
+# 202 {"data":{"status":"stopping", ...}}
+```
+
+该 Route 位于 `/api/v1/` 之外，因此不经过 readiness 闸门和 `pair.json` 白名单——停止一个不就绪的 Core 是主要用例。作为补偿，它只接受 loopback 调用方，来自其他地址的请求返回 `403 SHUTDOWN_FORBIDDEN`；`listen.host` 配成 LAN 地址时这一点尤其重要。`SIGINT`/`SIGTERM` 仍然可用于交互式终端。
+
 Executor 是独立部署的 gRPC 进程，来自 [`lens-remote-executor`](https://github.com/LensAgent/lens-remote-executor) 仓库，`pnpm run dev` 不会自动启动它。本地开发需要单独 clone 该仓库并启动，否则依赖 Executor 的 Route（例如 Project 文件夹浏览）会返回 `EXECUTOR_UNAVAILABLE`：
 
 ```bash

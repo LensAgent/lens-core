@@ -3,6 +3,7 @@ import { fail, type ArtifactOutput, type CapabilityAdapter, type CapabilityDefin
 import type { HarnessConfig } from '../config/schema.js'
 import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
+import { componentIdentity } from '../core/identity.js'
 
 const protocolVersion = '2026-07-28'
 
@@ -91,7 +92,10 @@ export class McpClient {
               ...object(params),
               _meta: {
                 'io.modelcontextprotocol/protocolVersion': protocolVersion,
-                'io.modelcontextprotocol/clientInfo': { name: 'Lens', version: '0.1.0' },
+                // Read from the installed package metadata rather than repeated here. A literal
+                // was pinned to 0.1.0 and told every MCP server the wrong version from the first
+                // release onwards, because nothing makes a hand-copied version follow a bump.
+                'io.modelcontextprotocol/clientInfo': { name: 'Lens', version: componentIdentity().softwareVersion },
                 'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {}, url: {} } }
               }
             }

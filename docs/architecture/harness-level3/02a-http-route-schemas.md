@@ -635,12 +635,27 @@ export type MessageStructuredData =
 
 ## 4. Health
 
+### `ComponentIdentity`
+
+三个 Health Route 共用的组件标识字段。字段值来自安装后的 `package.json`（`version` 与 `lens` 段）和当前进程，不是配置项。
+
+```ts
+export interface ComponentIdentity {
+  readonly component: 'lens-core'
+  readonly software_version: string
+  readonly protocols: Readonly<Record<string, number>>
+  readonly pid: number
+}
+```
+
+`protocols` 当前包含 `facet-core-api` 和 `core-executor-rpc` 两个独立整数，由外部管理程序与相邻组件按严格相等比较，不是 SemVer，也没有区间或协商语义。`runtime_contract_digest` 与协议版本无关，不得当作 Facet-Core 协议版本使用。
+
 ### `GET /health/live`
 
 不要求客户端白名单。
 
 ```ts
-export interface LiveResponse {
+export interface LiveResponse extends ComponentIdentity {
   readonly status: 'live'
   readonly instance_epoch: string
 }
@@ -653,7 +668,7 @@ export interface LiveResponse {
 不要求客户端白名单。该 Route 不创建 `TrustedIngress`，因此 pair 文件无效时仍能返回就绪失败原因。
 
 ```ts
-export interface ReadyResponse {
+export interface ReadyResponse extends ComponentIdentity {
   readonly status: 'ready'
   readonly state_revision: string
   readonly metadata_revision: string
@@ -665,7 +680,23 @@ export interface ReadyResponse {
 }
 ```
 
-返回：就绪时返回 `200 SuccessEnvelope<ReadyResponse>`。health-only 或运行中失去 readiness 时返回 `503 ErrorEnvelope`。稳定 code 为 `PAIR_FILE_INVALID`、`MIGRATION_FAILED`、`RECOVERY_INCOMPLETE` 或 `STORE_UNAVAILABLE`。Server 必须返回当前首个启动阻断原因，并在 details 中列出其余底层阻断 code。初始配置、TLS 或 listener 在绑定前失败时进程退出，Health Route 不可达；Server 不得为此静默启动另一个 HTTP listener。
+返回：就绪时返回 `200 SuccessEnvelope<ReadyResponse>`。health-only 或运行中失去 readiness 时返回 `503 ErrorEnvelope`。稳定 code 为 `PAIR_FILE_INVALID`、`MIGRATION_FAILED`、`RECOVERY_INCOMPLETE` 或 `STORE_UNAVAILABLE`。Server 必须返回当前首个启动阻断原因，并在 details 中列出其余底层阻断 code。503 的 details 必须同时包含 `ComponentIdentity` 字段：readiness 失败正是外部管理程序需要区分“本组件不健康”和“配置端口被其他程序占用”的时刻，只有成功响应带标识时两种情况无法区分，而据此提供强制终止会终止无关进程。初始配置、TLS 或 listener 在绑定前失败时进程退出，Health Route 不可达；Server 不得为此静默启动另一个 HTTP listener。
+
+### `POST /health/shutdown`
+
+不要求客户端白名单。无 Body、无 Body Schema。
+
+优雅停止是组件自身的控制路径，不是 OS 信号。该 Route 与两个探针一样位于 `/api/v1/` 之外，因此既不经过 readiness 闸门也不经过 pair 白名单：停止一个不就绪的 Core 是主要用例，且调用方是进程管理程序，不是已配对的 Lens 客户端。
+
+```ts
+export interface ShutdownResponse extends ComponentIdentity {
+  readonly status: 'stopping'
+}
+```
+
+返回：接受时返回 `202 SuccessEnvelope<ShutdownResponse>`，随后按 [01 分册](./01-stack-and-module-map.md)第 10 节的关闭顺序退出进程。响应必须先写出再开始关闭：管理程序通过轮询观察 Stopped，丢失的确认与“Route 不存在”无法区分。
+
+`listen.host` 可以是 LAN 地址，而该 Route 未被 pair 文件保护，因此必须校验调用方地址：只接受 loopback 远端地址（`127.0.0.0/8`、`::1`，以及双栈监听下的 `::ffff:` 映射形式），其余返回 `403` 且稳定 code 为 `SHUTDOWN_FORBIDDEN`。校验使用原始 socket 远端地址，不使用转发头，否则调用方提供的 header 就能满足这项唯一的检查。非 IP socket 没有远端地址时一律拒绝。
 
 ## 5. Runtime Snapshot 与 SSE
 

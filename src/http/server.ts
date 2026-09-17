@@ -14,6 +14,7 @@ import type { ArtifactStore } from '../runtime/artifacts.js'
 import type { Observability } from '../runtime/observability.js'
 import type { ExecutorClient } from '../adapters/executor.js'
 import { resolveReasoningEffort } from '../runtime/profile.js'
+import { componentIdentity } from '../core/identity.js'
 
 interface Dependencies {
   readonly https?: { readonly key: Buffer; readonly cert: Buffer }
@@ -29,6 +30,7 @@ interface Dependencies {
   readonly runtime: (projectId: string) => ProjectRuntime
   readonly refreshProject: (projectId: string) => void
   readonly ready: () => { readonly mode: 'health_only' | 'full'; readonly blockers: readonly string[] }
+  readonly requestShutdown: () => void
 }
 
 interface RequestContext {
@@ -133,13 +135,19 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     }
   }
 
-  route('GET', '/health/live', () => ({ data: { status: 'live', instance_epoch: dependencies.events.instanceEpoch } }))
+  route('GET', '/health/live', () => ({ data: { status: 'live', instance_epoch: dependencies.events.instanceEpoch, ...componentSummary() } }))
   route('GET', '/health/ready', (_request, reply) => {
     const ready = dependencies.ready()
-    if (ready.mode !== 'full') return reply.status(503).send({ error: { code: 'RUNTIME_NOT_READY', message: 'Lens Core is not ready.', details: { blockers: ready.blockers } } })
+    // The identity fields repeat in the failure envelope on purpose. A manager distinguishing an
+    // unhealthy Core from a foreign program on the configured port has only this response to work
+    // from, and readiness failure is exactly when it needs the distinction: without the identity
+    // in the 503 the two look alike, and offering a hard kill on that basis can terminate an
+    // unrelated process. `pid` is what the endpoint-owner lookup verifies against.
+    if (ready.mode !== 'full') return reply.status(503).send({ error: { code: 'RUNTIME_NOT_READY', message: 'Lens Core is not ready.', details: { blockers: ready.blockers, ...componentSummary() } } })
     return {
       data: {
         status: 'ready',
+        ...componentSummary(),
         state_revision: String(dependencies.store.stateRevision()),
         metadata_revision: String(metadataRevision(dependencies)),
         config_digest: dependencies.config.current.digest,
@@ -149,6 +157,26 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
         access_contract: accessContract(dependencies)
       }
     }
+  })
+  /**
+   * Graceful stop as a component control path rather than an OS signal, which is what an external
+   * manager is expected to use on both Windows and macOS.
+   *
+   * Deliberately outside `/api/v1/`, so the `onRequest` hook applies neither the readiness gate
+   * nor the pair whitelist: stopping a Core that is unready is the main case, and the caller is a
+   * process manager, not a paired Lens client.
+   *
+   * That combination is also why the remote address is checked. `listen.host` may be a LAN
+   * address, and an unauthenticated route that ends the process would then be a remote kill
+   * switch reachable by anyone on the network.
+   */
+  route('POST', '/health/shutdown', (request, reply) => {
+    requireLoopback(request)
+    // Acknowledge first, tear down after the response has actually left the socket. The manager
+    // observes Stopped by polling, so a dropped acknowledgement is indistinguishable from a Route
+    // that does not exist, and the reported failure would send it to Force Kill instead.
+    reply.raw.once('finish', () => { dependencies.requestShutdown() })
+    return reply.status(202).send({ data: { status: 'stopping', ...componentSummary() } })
   })
 
   route('GET', '/api/v1/openapi.json', () => openapi(specs))
@@ -742,6 +770,41 @@ function accessContract(dependencies: Dependencies): Readonly<Record<string, Jso
 }
 
 /**
+ * Component identity for the Health Routes: which program answered, which independent software
+ * version it is, which integer protocol versions it speaks and which OS process serves the port.
+ *
+ * All four come from process-wide facts, so they are read here rather than threaded through
+ * `Dependencies`. `protocols` is compared by strict equality against the adjacent component and is
+ * unrelated to `runtime_contract_digest`, which stays a runtime synchronization value.
+ */
+function componentSummary(): Readonly<Record<string, Json>> {
+  const identity = componentIdentity()
+  return {
+    component: identity.component,
+    software_version: identity.softwareVersion,
+    protocols: { ...identity.protocols },
+    pid: process.pid
+  }
+}
+
+function requireLoopback(request: FastifyRequest): void {
+  // The raw socket address, not `request.ip`: the latter honours forwarded headers under
+  // `trustProxy`, and a caller-supplied header must never be able to satisfy the one check
+  // standing between a LAN listener and process termination.
+  if (!loopbackAddress(request.socket.remoteAddress)) {
+    fail('SHUTDOWN_FORBIDDEN', 403, 'Shutdown may only be requested from the local machine.')
+  }
+}
+
+function loopbackAddress(address: string | undefined): boolean {
+  // Absent for a non-IP socket. Refusing is the safe answer: the caller cannot be shown to be local.
+  if (address === undefined) return false
+  // A dual-stack listener reports an IPv4 peer as `::ffff:127.0.0.1`.
+  const normalized = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+  return normalized === '::1' || /^127\./.test(normalized)
+}
+
+/**
  * CORE-15. 02A defines this as the catalog a client needs to offer model, reasoning-effort,
  * Runtime Role and Policy choices: `models`, `model_profiles`, `roles`, `policy_presets` and
  * `effect_scope_descriptions`, plus the digest and catalog revision it was derived from.
@@ -1008,6 +1071,9 @@ const booleanSchema = { type: 'boolean' } as const
 
 function requestBody(method: string, path: string): Json | null {
   if (method === 'get' || method === 'delete') return null
+  // Takes no body, and gets no body schema either, so a bodyless `POST` from a process manager is
+  // not rejected before it reaches the handler.
+  if (path === '/health/shutdown') return null
   if (path === '/api/v1/config/validate') return objectSchema({ content: { type: 'string', minLength: 1 } }, ['content'])
   if (path === '/api/v1/config') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
   if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema, create_if_missing: booleanSchema }, ['name', 'workspace_paths'])
@@ -1139,7 +1205,7 @@ function responses(method: string, path: string): Json {
     }
   }
   const status = method === 'post' && (/\/projects$|\/workspaces$|\/tasks$|\/sessions$|\/agents$|\/subagents$|\/context-overrides$|\/context\/fork$|\/results\/:result_id\/include$/.test(path)) ? '201'
-    : method === 'post' && (path.endsWith('/messages') || path === '/api/v1/calls' || path.endsWith('/subagent-messages') || path.endsWith('/subagent-broadcasts')) ? '202'
+    : method === 'post' && (path === '/health/shutdown' || path.endsWith('/messages') || path === '/api/v1/calls' || path.endsWith('/subagent-messages') || path.endsWith('/subagent-broadcasts')) ? '202'
       : '200'
   return { [status]: { description: 'Success', content: { 'application/json': { schema: { '$ref': '#/components/schemas/Success' } } } }, ...errorResponses() }
 }
