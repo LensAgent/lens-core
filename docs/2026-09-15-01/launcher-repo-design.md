@@ -4,7 +4,7 @@
 >
 > Last design review: 2026-09-17
 >
-> Source: `LensAgent/lens-core`, branch `feat/lens-lens-launcher`
+> Source: `LensAgent/lens-core`, branch `dev`
 >
 > This document defines the intended Launcher v1 architecture. It replaces the earlier 2026-09-15 proposal where that proposal conflicts with the decisions below.
 
@@ -24,6 +24,8 @@ Launcher v1 exists to make local installation and operation convenient. Its core
 
 - install and update Facet, Core and Executor independently;
 - preflight the external prerequisites required by each component;
+- bootstrap the minimum component-owned local connectivity configuration needed for a first installation;
+- assist Facet, Core and Executor with their component-owned pairing flows;
 - show each component's installed software version and protocol version(s);
 - show each component's current working state;
 - start, gracefully stop and force-kill each component independently;
@@ -189,6 +191,8 @@ Executor 0.6.4
 
 Launcher reports an adjacent pair as compatible only when the corresponding integer protocol versions are equal.
 
+If an installed adjacent pair has different protocol versions, Launcher shows a compatibility warning and disables `Start` for the affected components until the mismatch is resolved.
+
 v1 does not add:
 
 - protocol SemVer;
@@ -240,7 +244,7 @@ Protocol version:  ...
 [Update] [Start] [Stop] [Force Kill]
 ```
 
-The four actions are independent per component. Launcher never requires the three runtime components to share one software release version.
+The four actions are addressed per component. Launcher never requires the three runtime components to share one software release version. `Start` availability is additionally gated by adjacent protocol compatibility as defined in §8 and §9.2.
 
 ### 9.1 Update
 
@@ -248,9 +252,17 @@ The four actions are independent per component. Launcher never requires the thre
 
 Launcher uses the user's system npm environment to install/update the separately published component package in that component's managed app root.
 
-After an update, Launcher rereads installed metadata and recomputes adjacent protocol compatibility.
+The following are v1 update invariants:
 
-The exact npm command shape and file-swap strategy are implementation details and should remain simple.
+1. Launcher must confirm that the selected component is stopped before updating it. `Unhealthy` is not equivalent to `Stopped` and does not permit an update.
+2. For one component, `Install`, `Update`, `Start` and Launcher-initiated important configuration writes are mutually exclusive operations. Launcher does not run them concurrently against the same component.
+3. An update replaces only the component program and its package dependencies. Component-owned configuration and persistent data are preserved, including Core database/artifacts and Executor history/state.
+4. A failed update must not be reported as a successful installed version. Launcher exposes a recognizable failed/incomplete installation state and a repair or reinstall path. This installation state is separate from the runtime state model in §14.
+5. Completing an update does not implicitly start or restart the component.
+
+After a successful update, Launcher rereads installed metadata and recomputes adjacent protocol compatibility.
+
+The exact npm command shape and file-swap strategy are implementation details and should remain simple while satisfying the invariants above.
 
 Launcher v1 does not need hot-update, automatic restart, multi-version slots or rollback orchestration unless implementation evidence later requires them.
 
@@ -262,11 +274,14 @@ Minimum behavior:
 
 1. run dependency preflight;
 2. verify the component is installed;
-3. verify the configured component is not already healthy/running;
-4. launch the component with `cwd` set to its component root;
-5. detach component lifetime from Launcher;
-6. poll the configured health endpoint until it becomes healthy or startup fails;
-7. update the GUI state.
+3. recompute relevant installed protocol compatibility and refuse Start when an affected adjacent pair is incompatible;
+4. verify the configured component is not already healthy/running;
+5. launch the component with `cwd` set to its component root;
+6. detach component lifetime from Launcher;
+7. poll the configured health endpoint until it becomes healthy or startup fails;
+8. update the GUI state.
+
+When protocol incompatibility is already known from installed metadata, the GUI disables the corresponding `Start` control instead of waiting for a failed launch.
 
 The component must not depend on Launcher stdin/stdout/stderr pipes for continued execution.
 
@@ -318,6 +333,32 @@ Launcher does not mirror component settings into Launcher config. There is no se
 
 Launcher config contains only Launcher-owned settings. The schema should remain small and grow only when Launcher itself needs a setting.
 
+For Launcher-managed local installations, Facet, Core and Executor expose component-owned machine-editable configuration. Executor's target v1 configuration is a component-owned JSON configuration file; its implementation is coordinated in the Executor repository and does not change this Launcher architecture.
+
+### 10.1 First-install connectivity bootstrap
+
+Minimal first-install connectivity bootstrap is part of Launcher v1. It is distinct from the guided setup deferred to v2.
+
+During the first Launcher-managed install/start flow, each component remains responsible for the shape, defaults and initialization rules of its own configuration. Launcher uses the component-provided initial configuration/template when a file is missing, or patches an existing component-owned file, and fills only the local connectivity fields needed for the three programs to find each other.
+
+The Launcher-filled portion is limited to connectivity information such as:
+
+- Facet -> Core base URL;
+- Core listen host/port;
+- Core -> Executor endpoint/address;
+- Executor listen host/port;
+- equivalent component endpoint/base-URL fields required by the final Facet/Core/Executor config schemas.
+
+The exact file schemas and field names are coordinated with the Facet/Core/Executor repositories. They remain component contracts, not a new Launcher-owned configuration protocol.
+
+Launcher does not copy these values into Launcher config as a second source of truth. After initialization, it reads the component-owned files like any other configuration consumer.
+
+If a component configuration already exists, Launcher preserves unrelated component-owned fields rather than replacing the file wholesale merely to set connectivity values.
+
+Fields outside this connectivity bootstrap remain component-owned. Each component supplies its own required defaults or initialization behavior; user-supplied product settings such as Provider/model credentials remain outside Launcher v1. The full user-facing guided configuration experience is deferred to v2.
+
+Launcher also assists the local Facet/Core/Executor pairing flow as required by the component-owned pairing mechanisms. Pairing state remains owned by the respective components; Launcher does not introduce a separate pairing database, automatic trust model or second source of truth.
+
 ## 11. Official graphical configuration editing
 
 Launcher may directly read and modify component-owned configuration files as an official convenience feature.
@@ -328,9 +369,11 @@ The source of truth remains the component-owned file on disk.
 
 v1 may expose selected useful fields rather than every possible component setting. Any supported change is written back to the component's own configuration rather than stored in Launcher.
 
-For Core pairing configuration, Launcher may expose convenient approve/revoke/label controls by editing the relevant Core-owned configuration entries. Launcher does not add a separate Pair API, pairing database, token flow or automatic approval system.
+For pairing configuration, Launcher may expose convenient component-appropriate pairing assistance and editing controls over component-owned state. Launcher does not add a separate Pair API, pairing database, token flow or Launcher-owned approval state merely for this feature.
 
-Core remains responsible for discovering unknown clients and writing its own unverified records; Launcher only provides a convenient GUI over Core-owned configuration.
+The detailed pairing mechanics remain owned by the individual components and are coordinated during cross-repository implementation.
+
+Launcher-initiated important configuration writes obey the same per-component operation serialization rule as Install/Update/Start in §9.1.
 
 ## 12. Endpoint-first runtime discovery
 
@@ -392,6 +435,14 @@ Equivalent example:
 Facet, Core and Executor may expose this information through the simplest interface appropriate to each component.
 
 No persistent Launcher-specific `instance_id` is required.
+
+### 13.1 Health/Stop management access — open design item
+
+The accessibility and authorization contract for Launcher health/identity polling and graceful `Stop` control is not yet designed.
+
+This must be resolved before the corresponding management surfaces are implemented across Facet, Core and Executor. The later design must define how Launcher is authorized and what availability rules apply when a component's normal business runtime is unhealthy or not ready.
+
+This section records the missing contract only. It intentionally does not choose a transport, authentication mechanism, pairing rule or control-plane design yet.
 
 ## 14. Runtime state polling
 
@@ -457,29 +508,38 @@ The current Facet WebUI development setup uses Vite development/preview commands
 
 For Launcher v1, Facet needs a minimal production host so that it is a real independently startable/stoppable program like Core and Executor.
 
-That host only needs the behavior required by Facet itself and Launcher management, such as:
+The production host is also Facet's browser-facing same-origin boundary. The browser loads the WebUI from the Facet host and sends Facet business HTTP/SSE/artifact traffic to that same Facet origin. The Facet host proxies that business traffic to the Core base URL from Facet-owned configuration.
+
+This preserves same-origin browser behavior without requiring Core to host Facet and without putting Launcher in the business request path.
+
+The Facet host therefore needs only the behavior required by Facet itself and Launcher management, such as:
 
 - serve the built Facet WebUI;
 - use Facet-owned configuration, including the Core base URL;
-- expose Facet health/identity metadata;
-- support the local graceful shutdown control used by Launcher.
+- proxy Facet browser business traffic to Core while preserving the required HTTP/SSE/artifact semantics;
+- expose Facet's own health/identity metadata;
+- support Facet's local graceful shutdown control used by Launcher.
 
-The exact server framework is an implementation detail and should remain minimal.
+Facet's own health and graceful-shutdown management surfaces are distinct from proxied Core routes so Launcher can unambiguously manage the Facet process itself.
+
+The exact server/proxy framework is an implementation detail and should remain minimal.
 
 ## 18. Guided configuration — deferred beyond v1
 
-Launcher should eventually provide guided configuration UX, especially for first-run setup and Provider configuration.
+Launcher should eventually provide a full guided configuration UX, especially for first-run explanations and Provider configuration.
 
-This is **not a v1 requirement**.
+The full guided setup is **not a v1 requirement**. The minimal first-install connectivity bootstrap in §10.1 is a v1 requirement.
 
 For v1:
 
+- Launcher creates or patches the minimum component-owned local connectivity fields described in §10.1;
+- Launcher assists the three components with local pairing using component-owned pairing state;
 - Launcher may expose schema-aware graphical editing for selected component config fields;
 - Launcher does not probe Provider credentials/endpoints/models merely to duplicate Core runtime behavior;
 - Provider/runtime correctness remains owned by Core/Facet;
 - Launcher may display errors/status already reported by the runtime components.
 
-A later guided setup may provide field explanations, presets, configuration validation and step-by-step assistance while still writing the component-owned configuration files rather than storing duplicate configuration in Launcher.
+A v2 guided setup may provide field explanations, presets, configuration validation and step-by-step assistance while still writing the component-owned configuration files rather than storing duplicate configuration in Launcher.
 
 ## 19. Explicit v1 non-goals
 
@@ -496,7 +556,7 @@ To keep the first implementation small, v1 does not add:
 - Core-hosted Facet merely for Launcher deployment;
 - a bundled private Node.js/npm runtime;
 - automatic modification of the user's system development environment;
-- a complete Provider/setup wizard;
+- a complete Provider/setup wizard beyond the minimal first-install connectivity bootstrap in §10.1;
 - duplication of Core/Facet/Executor business logic inside Launcher.
 
 ## 20. Original blocker review
@@ -512,11 +572,11 @@ The original 2026-09-15 launcher draft listed twelve constraints. After review a
 | C5 | Removed | Core static-file hosting is not required for Launcher deployment: the Facet host serves its own assets and proxies Core, so the same-origin requirement in C4 is met without Core gaining a static route. |
 | C6 | Out of scope | `better-sqlite3` is a Core implementation/dependency concern, not a Launcher architecture concern. |
 | C7 | Accepted | Executor remains a separate process/service. Launcher manages it externally like the other runtime components. |
-| C8 | **Resolved** | Launcher provides official graphical editing of Core-owned pairing configuration; no new Pair control plane or automatic approval is required. |
-| C9 | **Resolved** | Software versions are independent. Launcher compares integer `facet-core-api` and `core-executor-rpc` versions by strict equality. |
+| C8 | **Resolved at design level** | Pairing remains component-owned. Launcher assists local pairing and may edit component-owned pairing configuration; no Launcher-owned Pair control plane or approval database is introduced. Detailed mechanics are coordinated in the component repositories. |
+| C9 | **Resolved** | Software versions are independent. Launcher compares integer `facet-core-api` and `core-executor-rpc` versions by strict equality, warns on mismatch and disables Start for the affected components. |
 | C10 | **Resolved** | Launcher additionally compares the two installed mirrored `executor.proto` digests and reports equal-version/different-definition drift. |
 | C11 | **Resolved** | Before Install/Update/Start, Launcher preflights the selected component's external prerequisites and gives manual remediation guidance without modifying the environment itself. |
-| C12 | Deferred from v1 | Provider/first-run guided configuration is desirable Launcher UX later, but v1 does not duplicate Core Provider probes/runtime logic. |
+| C12 | Deferred from v1 | Full Provider/first-run guided configuration is v2 work. v1 performs only the minimum connectivity and pairing assistance needed to bring up the local three-component installation. |
 
 ## 21. Superseded decisions from the original draft
 
@@ -524,39 +584,48 @@ The following original proposal decisions must not be treated as current require
 
 | Original decision | Current status |
 |---|---|
-| Core `webRoot` serves Facet | Superseded. Facet is an independent process and can use an explicit Core base URL. |
+| Core `webRoot` serves Facet | Superseded. Facet is an independent process; its production host serves the WebUI and proxies browser business traffic to the configured Core base URL. |
 | Facet is only a static `facet-dist` artifact for Core | Superseded. Facet remains independently deployable and needs a minimal production host. |
 | Launcher imports Core in-process | Superseded. Core is an independent process. |
 | Executor is a Launcher child whose lifetime is managed by the foreground Launcher | Superseded. Executor is independently living. |
 | Launcher pins one exact Facet/Core/Executor software-version triple | Superseded. Software versions are independent; Launcher checks protocol versions. |
 | State is fixed under `~/.lens` | Superseded. The user selects `root_path`; Lens lives under `root_path/Lens`. |
-| Launcher owns pairing state | Superseded. Pairing remains Core-owned configuration; Launcher only edits it conveniently. |
+| Launcher owns pairing state | Superseded. Pairing remains component-owned; Launcher only assists and edits component-owned state where appropriate. |
 | `lens doctor` must be the primary diagnostics interface | Superseded for GUI v1. Required dependency preflight and runtime status appear in the GUI; a future CLI is optional. |
 
 The old publishing-source-exposure concern is also not an architectural blocker because Lens is MIT open source. Release hygiene such as sourcemap policy may still be decided by each project independently.
 
 ## 22. Remaining v1 implementation prerequisites
 
-The architecture decisions above are sufficient to begin implementation. The remaining blockers are implementation work rather than unresolved high-level design:
+The architecture decisions above are sufficient to begin implementation. The remaining blockers are implementation work plus one bounded management-access interface decision rather than a new high-level architecture subsystem:
 
 1. **Publishable component packages**
    - finalize Facet/Core/Executor npm packages and executable entry points;
    - include machine-readable software/protocol metadata required by Launcher.
 
-2. **Facet production host**
-   - provide the minimal independent Facet runtime described in §17.
+2. **Component configuration/bootstrap integration**
+   - expose component-owned machine-editable configuration plus component-owned initial defaults/templates for the local connectivity fields Launcher initializes/reads;
+   - complete the Executor JSON configuration work in the Executor repository;
+   - coordinate the minimum first-install connectivity fields and component-owned pairing assistance described in §10.1.
 
-3. **Health metadata**
+3. **Facet production host**
+   - provide the minimal independent Facet runtime described in §17;
+   - include the same-origin browser proxy to Core while keeping Facet's own management surfaces distinct.
+
+4. **Health metadata**
    - expose the minimum health/identity fields in Facet/Core/Executor.
 
-4. **Graceful shutdown control**
-   - expose a local component shutdown control path suitable for Launcher `Stop`.
+5. **Graceful shutdown control and management access**
+   - expose a local component shutdown control path suitable for Launcher `Stop`;
+   - resolve the health/Stop accessibility and authorization contract recorded in §13.1 before those management surfaces are implemented.
 
-5. **Launcher GUI + platform adapters**
-   - implement Windows/macOS GUI management and the small OS-specific process operations.
+6. **Launcher GUI + platform adapters**
+   - implement Windows/macOS GUI management and the small OS-specific process operations;
+   - show protocol incompatibility warnings and disable Start for affected components.
 
-6. **Installation/update implementation**
+7. **Installation/update implementation**
    - use the user's npm environment to install/update each separately published component under its managed app root;
+   - enforce the update and same-component operation invariants in §9.1;
    - keep the implementation simple and avoid extra version-management machinery until required.
 
-No additional architecture subsystem is required before v1 implementation starts.
+No additional architecture subsystem is required before v1 implementation starts. The health/Stop management-access contract in §13.1 remains a bounded interface-design item that must be resolved before those management surfaces are implemented.
