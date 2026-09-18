@@ -508,8 +508,8 @@ The original 2026-09-15 launcher draft listed twelve constraints. After review a
 | C1 | **Implementation blocker** | Facet/Core/Executor still need finalized publishable runtime packages with executable entry points and the metadata/files required by Launcher. This is no longer an unresolved architecture question. |
 | C2 | Superseded | Launcher does not import or host Core in-process. All four programs are independent processes. |
 | C3 | **Resolved** | Launcher starts each component with its own app root as `cwd`; arbitrary Launcher cwd no longer affects component relative paths. |
-| C4 | Incorrect/obsolete premise | Current Facet API client supports an explicit Core `baseUrl`; same-origin is not a hard architectural requirement. |
-| C5 | Removed | Because C4 is not a hard constraint, Core static-file hosting is not required for Launcher deployment. |
+| C4 | **Partly incorrect as written** | True of the client class, false of the browser. `LensApiClient` accepts a `baseUrl`, but the only construction site passes none, so every request is same-origin and relative. Cross-origin is additionally blocked by Core today: it answers no CORS preflight, while the Facet sends `X-Lens-Client-Kind`, `X-Lens-Browser-Fingerprint` and `X-Lens-Project-Id`, which force one. Same-origin therefore **is** a hard requirement until Core gains CORS, and the Facet host in §17 satisfies it by reverse-proxying `/api` and `/health`. |
+| C5 | Removed | Core static-file hosting is not required for Launcher deployment: the Facet host serves its own assets and proxies Core, so the same-origin requirement in C4 is met without Core gaining a static route. |
 | C6 | Out of scope | `better-sqlite3` is a Core implementation/dependency concern, not a Launcher architecture concern. |
 | C7 | Accepted | Executor remains a separate process/service. Launcher manages it externally like the other runtime components. |
 | C8 | **Resolved** | Launcher provides official graphical editing of Core-owned pairing configuration; no new Pair control plane or automatic approval is required. |
