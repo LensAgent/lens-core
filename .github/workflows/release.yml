@@ -2,8 +2,6 @@ name: Release package
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
   workflow_dispatch:
     inputs:
       publish:
