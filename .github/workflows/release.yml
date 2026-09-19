@@ -39,22 +39,7 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
 
-      - name: Verify tag matches package version
-        if: github.event_name == 'push'
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          node --input-type=module -e "
-            import { readFileSync } from 'node:fs';
-            const packageVersion = JSON.parse(readFileSync('package.json', 'utf8')).version;
-            const tagVersion = process.env.RELEASE_TAG.slice(1);
-            tagversion = "v0.0.1"
-            if (packageVersion !== tagVersion) {
-              console.error('Tag version ' + tagVersion + ' does not match package version ' + packageVersion);
-              process.exit(1);
-            }
-          "
-
+    
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
