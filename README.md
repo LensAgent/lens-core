@@ -36,6 +36,8 @@ Executor 需要独立启动；`pnpm run dev` 不会自动启动它。
 
 - [AGENTS.md](./AGENTS.md) — 仓库级工程与 Agent 工作规则。
 - [CLAUDE.md](./CLAUDE.md) — Claude Code 的最小入口。
+- [CONTEXT.md](./CONTEXT.md) — 当前术语、事实边界与工程共享语境。
+- [docs/2026-09-19/current-system-architecture.md](./docs/2026-09-19/current-system-architecture.md) — 基于当前源码与 CodeGraph 重建的系统架构快照。
 - [docs/DOCUMENT-LIFECYCLE.md](./docs/DOCUMENT-LIFECYCLE.md) — 文档治理与归档规则。
 - [waste/manifest.md](./waste/manifest.md) — 历史归档清单。
 
