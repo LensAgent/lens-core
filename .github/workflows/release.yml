@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to npm instead of running a dry run
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -35,6 +42,7 @@ jobs:
           registry-url: https://registry.npmjs.org
 
       - name: Verify tag matches package version
+        if: github.event_name == 'push'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -64,6 +72,11 @@ jobs:
         run: pnpm run secret-scan
 
       - name: Publish package
+        if: github.event_name == 'push' || inputs.publish == true
         run: pnpm publish --access public --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Dry-run package publish
+        if: github.event_name == 'workflow_dispatch' && inputs.publish != true
+        run: pnpm publish --dry-run --access public --no-git-checks
