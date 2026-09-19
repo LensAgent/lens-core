@@ -144,9 +144,11 @@ Fastify 按以下顺序处理请求：
 9. 规范化错误。
 10. 写结构化日志。
 
-该顺序适用于 `/api/v1/*`。`GET /health/live` 和 `GET /health/ready` 是无白名单探针。它们只分配 `correlation_id`、校验空 Params/Query/Body、读取 HealthPort 并规范化响应。它们不解析客户端标识，不检查 pair 白名单，也不创建 `TrustedIngress`。Health 响应只能返回 02A 定义的状态摘要和稳定错误码，不得返回客户端标识、Secret、路径或原始异常。
+该顺序适用于 `/api/v1/*`。`GET /health/live`、`GET /health/ready` 和 `POST /health/shutdown` 是无白名单 Route：它们都不解析客户端标识，不检查 pair 白名单，也不创建 `TrustedIngress`。两个探针只分配 `correlation_id`、校验空 Params/Query/Body、读取 HealthPort 并规范化响应；`POST /health/shutdown` 同样不进入业务处理链，触发的是组件自身的关闭控制路径。这三个 Route 只能返回 02A 定义的状态摘要、组件标识和稳定错误码，不得返回 Secret、路径或原始异常；`ComponentIdentity` 的 `component`、`software_version`、`protocols` 和 `pid` 描述本进程，不是调用方客户端标识。
 
-01 分册定义的 health-only 模式位于上述业务处理链之前。该模式只把两个 Health Route 交给 HealthPort；所有其他请求直接返回当前 `/health/ready` 的 `503 ErrorEnvelope`，不解析客户端标识、不执行业务 Route Schema，也不创建 `TrustedIngress`。Recovery 成功且 Scheduler 启动后，Server 才原子切换到完整处理链。初始配置、TLS 初始化或端口绑定失败发生在 listener 可用前，进程退出，不能静默建立备用 HTTP listener。
+`POST /health/shutdown` 不受 pair 文件保护，因此它自己校验调用方地址，只接受 loopback 远端地址，其余返回 `403 SHUTDOWN_FORBIDDEN`。这项检查不能由 pair 白名单代替：停止一个 pair 文件无效的 Core 是该 Route 的主要用例。详见 [02A](./02a-http-route-schemas.md)。
+
+01 分册定义的 health-only 模式位于上述业务处理链之前。该模式只把三个无白名单 Route 交给 HealthPort 和组件控制路径；所有其他请求直接返回当前 `/health/ready` 的 `503 ErrorEnvelope`，不解析客户端标识、不执行业务 Route Schema，也不创建 `TrustedIngress`。Recovery 成功且 Scheduler 启动后，Server 才原子切换到完整处理链。初始配置、TLS 初始化或端口绑定失败发生在 listener 可用前，进程退出，不能静默建立备用 HTTP listener。
 
 ```ts
 export interface TrustedIngress {
@@ -200,7 +202,7 @@ Session 创建、Direct Call、用户 Message 入队和 CORE-10 至 CORE-12 的 
 
 | 领域 | 入口 |
 |---|---|
-| Health | `/health/live`、`/health/ready` |
+| Health 与组件控制 | `/health/live`、`/health/ready`、`/health/shutdown` |
 | Runtime 状态 | `/api/v1/snapshot`、`/api/v1/events` |
 | 配置和 Capability | `/api/v1/config`、`/api/v1/capabilities` |
 | Project、Task、Session 和 Agent | `/api/v1/projects/*`、`/api/v1/tasks/*`、`/api/v1/sessions/*`、`/api/v1/agents/*`、`/api/v1/messages/*`、`/api/v1/pending-messages/*` |

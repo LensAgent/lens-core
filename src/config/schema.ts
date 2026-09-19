@@ -66,6 +66,11 @@ export const ConfigSchema = Type.Object({
   tls: Type.Object({ enabled: Type.Boolean(), certFile: NullableString, keyFile: NullableString }, { additionalProperties: false }),
   database: Type.Object({ path: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
   pairPath: Type.Optional(Type.String({ minLength: 1, default: 'config/pair.json' })),
+  // Upper bound on the ordered shutdown. Read only when a stop begins, so a change takes effect on
+  // the next stop and this stays a hot setting rather than a restart-only one.
+  shutdown: Type.Optional(Type.Object({
+    graceMs: Type.Integer({ minimum: 0, maximum: 600000, default: 30000 })
+  }, { additionalProperties: false })),
   executor: Type.Object({
     address: Type.String({ minLength: 1 }),
     identityPath: Type.Optional(Type.String({ minLength: 1 })),

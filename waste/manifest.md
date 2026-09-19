@@ -35,3 +35,16 @@
 ## 保留依赖
 
 以下内容不迁移：Grill 方法论、Skill 本体与格式模板、`docs/reference/` 参考母本。它们不是 Lens 当前产品规范，canonical 文档只引用其方法或背景。
+
+## 文档 clean / refactor / rebuild（2026-09-19）
+
+本轮清理把旧架构、Context、Plan、研究和审查体系退出当前文档区。对于仍需保留的混合型入口文件，先保存完整旧版，再在原路径写入仅含项目/工程规则的精简版本。
+
+| 原路径 | 历史副本 | 当前状态 | 原因 |
+|---|---|---|---|
+| `README.md` | `waste/2026-09-19/README.md` | 原路径保留精简版 | 移除架构、范围、主路径、实现设计与旧文档地图；保留项目入口和运行说明 |
+| `AGENTS.md` | `waste/2026-09-19/AGENTS.md` | 原路径保留精简版 | 移除架构设计意图、Context 约束、未来规划和旧 Architecture 依赖；保留工程与维护规则 |
+| `CLAUDE.md` | `waste/2026-09-19/CLAUDE.md` | 原路径保留精简版 | 移除旧架构/Context 入口和架构特定约束；保留 Claude Code 最小工作规则 |
+| `CONTEXT.md` | `waste/2026-09-19/CONTEXT.md` | 当前区移除 | 统一语境与 Context/架构设计整体等待后续重建 |
+| `docs/**` | `waste/2026-09-19/docs/**` | 仅重建 `docs/DOCUMENT-LIFECYCLE.md` | 架构、Plan、研究、审查、快照及配套产物整体归档 |
+

@@ -659,7 +659,25 @@ Worker 与 Server 使用相同的 OS 用户权限。Harness 不承诺文件、�
 10. 执行 Recovery。
 11. 启动 Scheduler，并把已绑定 listener 原子切换到 full-ingress 模式。
 
-health-only 模式只处理 `/health/live` 和 `/health/ready`。其他请求在 Access、Schema 或 Handler 之前返回当前 readiness 的 `503 ErrorEnvelope`，不得创建 `TrustedIngress`。步骤 4-9 失败时，不启动 Scheduler，也不开放业务 ingress；进程保留 health-only listener，让 `/health/ready` 暴露稳定阻断 code。配置在 listener 绑定前无效、TLS 初始化失败或端口绑定失败时，进程直接退出，此时不能承诺 Health Route 可达。
+health-only 模式只处理 `/health/live`、`/health/ready` 和 `POST /health/shutdown`。其他请求在 Access、Schema 或 Handler 之前返回当前 readiness 的 `503 ErrorEnvelope`，不得创建 `TrustedIngress`。步骤 4-9 失败时，不启动 Scheduler，也不开放业务 ingress；进程保留 health-only listener，让 `/health/ready` 暴露稳定阻断 code，并让 `POST /health/shutdown` 仍能优雅停止该进程。配置在 listener 绑定前无效、TLS 初始化失败或端口绑定失败时，进程直接退出，此时不能承诺 Health Route 可达。
+
+### 9.1 可执行入口与组件标识
+
+Core 以 `lens-core` 可执行入口分发（`package.json` 的 `bin` 指向 `dist/entry/node.js`，该文件带 `#!/usr/bin/env node`）。`pnpm run start` 与该入口是同一份代码。
+
+组件标识的唯一来源是安装后的 `package.json`：顶层 `version` 是独立软件版本，`lens.component` 是组件类型，`lens.protocols` 是 `facet-core-api` 和 `core-executor-rpc` 两个独立整数协议版本。外部管理程序需要在进程未运行时读取这些值（更新之后、启动之前），因此它们不能只存在于运行中的 Server 响应里；源码中也不得保留第二份手写副本。
+
+`src/core/identity.ts` 每进程读取一次该文件，路径以模块自身的 `import.meta.url` 为锚点，与 `proto/executor.proto` 同理：进程 `cwd` 是组件的应用根目录，不是包的安装目录。Health Route 和 MCP `clientInfo` 都从这里取值。
+
+### 9.2 stdio 独立性
+
+Core 可以作为脱离启动方的独立进程运行，因此不得依赖启动方的 stdin/stdout/stderr 管道。启动横幅写入 stdout 之前先注册 `process.stdout` 的 `error` 处理器：继承管道的读端关闭后写入会**异步**抛出 EPIPE（stream `error` 事件），`try`/`catch` 看不到它，默认处理会结束进程。诊断输出走 Observability 日志 sink，不受影响。
+
+### 9.3 默认 Workspace 的位置
+
+启动时创建的默认 Workspace 指向 `<root>/workspace`，不是 app root 本身。app root 下有 `config/lens.jsonc`（Provider API key）和 `config/pair.json`（客户端白名单）；把 app root 当作默认 Workspace 会把两者放进 Agent 文件 Capability 唯一允许触及的目录里——`read_file` 能读到凭据，而对 pair 文件的 `write_file` 能让 Agent 把自己的客户端标记为已验证，从而把文件写权限升级为 Access 绕过。该目录在启动时按需创建。
+
+只影响首次创建默认 Project 的安装（`store.defaultProject() ?? createProject(...)`）。已存在默认 Project 的安装仍指向旧路径，本次没有提供迁移。
 
 ## 10. 关闭顺序
 
@@ -675,6 +693,12 @@ health-only 模式只处理 `/health/live` 和 `/health/ready`。其他请求在
 shutdown 开始后，Runtime 禁止 retry、fallback、Reactive Compaction、Auto Review、新 Step 和新 Call 派发。Policy Runtime 必须取消进程内 Auto Review。宽限期内已经确认完成的操作仍按正常完成路径提交。无法确认结果的执行中 Call 和 Model Runtime Provider 请求保持非终态，并在下次启动时由 Recovery 处理。
 
 该顺序是普通 Cancel 规则的 Server shutdown 特例。Server 在发送取消后等待宽限期，并在宽限期后提交可以确认的终态。普通用户 Cancel 仍先提交终态，再发送取消信号。
+
+该顺序的触发入口是 `POST /health/shutdown`（02A）——外部管理程序使用的是组件自身的控制路径，不是 OS 信号。`launchCore()` 只把请求通过 `LensRuntime.shutdownRequested` 交给调用方，不自己结束进程：决定退出属于入口模块，否则 `launch()` 无法作为库使用，外部控制请求会终止一个不属于 Core 的进程。`SIGINT`/`SIGTERM` 处理器保留给交互式终端，但不是对外声明的停止机制。
+
+上述顺序整体受 `shutdown.graceMs` 约束（可选，默认 30000，热生效）。任何一个阶段无法settle——Worker 不响应取消、LSP 子进程不退出——都不得把进程永久挂住：无界等待的唯一出路是强制终止，而强制终止会丢弃整个有序关闭。宽限期到达后 `close()` 返回，进程照常退出；已提交状态不会丢失（SQLite/WAL 崩溃安全），无法确认的对象按本节既有规则留给下次启动的 Recovery。宽限期耗尽会在 Observability 记录 `reason=grace_expired`，该记录在 `observability.close()` 之前写入，否则它会写进已经关闭的 sink。
+
+
 
 ## 11. Provider-hosted PTC Adapter
 

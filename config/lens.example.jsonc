@@ -3,6 +3,11 @@
   "tls": { "enabled": false, "certFile": null, "keyFile": null },
   "database": { "path": "data/lens.db" },
   "pairPath": "config/pair.json",
+  // Upper bound on the ordered shutdown, in milliseconds. Optional; 30000 when omitted. Read when a
+  // stop begins, so a change applies to the next stop without a restart. A stage that never settles
+  // -- a Worker ignoring cancellation, an LSP child not exiting -- stops holding the process past
+  // this point; anything left unconfirmed is resolved by Recovery on the next start.
+  "shutdown": { "graceMs": 30000 },
   "executor": { "address": "127.0.0.1:50051" },
   "artifacts": { "directory": "artifacts" },
   "persistence": {
