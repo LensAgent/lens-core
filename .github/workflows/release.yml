@@ -48,6 +48,7 @@ jobs:
             import { readFileSync } from 'node:fs';
             const packageVersion = JSON.parse(readFileSync('package.json', 'utf8')).version;
             const tagVersion = process.env.RELEASE_TAG.slice(1);
+            tagversion = "v0.0.1"
             if (packageVersion !== tagVersion) {
               console.error('Tag version ' + tagVersion + ' does not match package version ' + packageVersion);
               process.exit(1);
