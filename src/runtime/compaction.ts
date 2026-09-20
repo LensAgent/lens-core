@@ -1,3 +1,4 @@
+import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { fail, type ModelMessage } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
 import type { PreparedContext } from './context.js'
@@ -17,21 +18,33 @@ export function compactionRange(prepared: PreparedContext): { readonly ids: read
     const item = source.get(message.contextItemId ?? '')
     return item !== undefined && !(item.kind === 'message' && item.role === 'system')
   })
-  const blocks: ModelMessage[][] = []
-  const pending = new Set<string>()
-  for (const message of history) {
-    if (pending.size === 0) blocks.push([])
-    blocks.at(-1)?.push(message)
-    for (const call of message.toolCalls ?? []) pending.add(call.id)
-    if (message.toolCallId !== undefined) pending.delete(message.toolCallId)
-  }
+  const boundaries = assertContextBoundaries(history, { allowOpenTail: true, unsettledItemIds: prepared.source.unsettledItemIds ?? [] })
   let retained = 0
-  let boundary = blocks.length
-  while (boundary > 0 && retained < 5000) {
-    boundary -= 1
-    retained += estimateRequest(blocks[boundary]).expected
+  let naiveCut = history.length
+  while (naiveCut > 0 && retained < 5000) {
+    naiveCut -= 1
+    retained += estimateRequest([history[naiveCut]]).expected
   }
-  const covered = blocks.slice(0, boundary).flat()
+  let cut = boundaries.legalCuts.findLast((position) => position <= naiveCut) ?? 0
+  const legal = new Set(boundaries.legalCuts)
+  // Prefer a nearby real turn boundary. Spend at most one additional tail budget;
+  // an arbitrarily long business turn must never become a hard atomic group.
+  let extraTokens = 0
+  for (let candidate = cut; candidate > 0; candidate -= 1) {
+    const next = history[candidate]
+    const previous = history[candidate - 1]
+    if (next === undefined || previous === undefined) break
+    const nextItem = source.get(next.contextItemId ?? '')
+    const previousItem = source.get(previous.contextItemId ?? '')
+    if (legal.has(candidate) && nextItem?.kind === 'message' && next.role === 'user' &&
+      (nextItem.turn_group_id === undefined || nextItem.turn_group_id !== previousItem?.turn_group_id)) {
+      cut = candidate
+      break
+    }
+    extraTokens += estimateRequest([previous]).expected
+    if (extraTokens > 5000) break
+  }
+  const covered = history.slice(0, cut)
   if (covered.length === 0) fail('COMPACTION_NOT_NEEDED', 409, 'No complete history block remains before the retained 5000-token tail.')
   return {
     ids: covered.map((message) => message.contextItemId as string),

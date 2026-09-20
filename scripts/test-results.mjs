@@ -71,6 +71,7 @@ async function fixture(t) {
     return { call, result: store.getCall(project.id, call.id).result }
   }
   function yieldResult(call) {
+    store.appendToolCalls(project.id, agent.id, run.step.id, [{ id: call.provider_call_id, name: call.capability_id, arguments: call.input }])
     store.yieldResults(project.id, agent.id, [call.id])
     const item = store.contextSource(project.id, agent.id).items.at(-1)
     return JSON.parse(item.content)

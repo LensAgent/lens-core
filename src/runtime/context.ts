@@ -1,3 +1,4 @@
+import { assertContextBoundaries, contextToolCalls } from '../core/context-boundaries.js'
 import { canonicalize } from 'json-canonicalize'
 import { digest, toolArguments } from '../core/codec.js'
 import { activeContextItems } from '../core/context.js'
@@ -28,6 +29,7 @@ export interface ContextSource {
   readonly agent: Document
   readonly items: readonly Document[]
   readonly todo?: Document | null
+  readonly unsettledItemIds?: readonly string[]
   readonly workingItems?: readonly Document[]
   readonly overrides: readonly Document[]
   readonly capabilities: readonly Document[]
@@ -51,6 +53,8 @@ export class ContextEngine {
     let workItems = activeContextItems(source.workingItems ?? source.items)
     const fullMessages = this.#messages(source, fullItems, profile)
     let messages = this.#messages(source, workItems, profile)
+    assertContextBoundaries(fullMessages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
+    assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
     let estimate = estimateMessages(messages, requestFrame)
     const decisions: ContextDecision[] = []
     const edits: { id: string; content: string }[] = []
@@ -85,15 +89,9 @@ export class ContextEngine {
       const metadata = object(item.metadata)
       const annotations = { contextItemId: string(item.id), ...(metadata === null ? {} : { metadata }) }
       if (item.kind === 'tool_calls') {
-        const calls = JSON.parse(content) as unknown
-        if (!Array.isArray(calls)) fail('DATABASE_CORRUPT', 503, 'A persisted Tool Call block is invalid.')
         return {
           ...annotations, role: 'assistant', content: '',
-          toolCalls: calls.map((entry: unknown) => {
-            if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) fail('DATABASE_CORRUPT', 503, 'A persisted Tool Call is invalid.')
-            const call = entry as Readonly<Record<string, Json>>
-            return { id: string(call.id), name: string(call.name), arguments: toolArguments(call.arguments) }
-          })
+          toolCalls: contextToolCalls(content).map((call) => ({ ...call, arguments: toolArguments(call.arguments) }))
         }
       }
       const override = overrides.get(`${string(item.kind)}:${string(item.source_id)}`)

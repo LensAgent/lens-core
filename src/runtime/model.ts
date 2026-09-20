@@ -1,3 +1,4 @@
+import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { createAnthropic } from '@ai-sdk/anthropic'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
@@ -36,6 +37,7 @@ export class AiModelGateway implements ModelGateway {
   }
 
   async *stream(request: ModelRequest, config: HarnessConfig = this.config.current.config): AsyncIterable<ModelStreamEvent> {
+    assertContextBoundaries(request.messages)
     const { providerId, modelId } = splitReference(request.model)
     const providerConfig = config.providers[providerId]
     const modelConfig = providerConfig?.models[modelId]

@@ -474,3 +474,85 @@ test('slash commands are hidden and blocked unless enabled, with no compact tool
   await adapter.execute({ ...invocation, arguments: { command: '/compact' } })
   assert.equal(invoked, true)
 })
+
+
+test('Store refuses partial compact and identity edits without changing Full or Working', async t => {
+  const f = await fixture(t)
+  f.turn('old', ['result'])
+  f.turn('tail ' + '新'.repeat(6000))
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const batch = source.items.find(i => i.kind === 'tool_calls')
+  const cut = source.items.findIndex(i => i.id === batch.id) + 1
+  const before = f.store.workingContext(f.project.id, f.agent.id)
+  assert.throws(() => f.store.compactContext(f.project.id, f.agent.id, 'invalid', source.items.slice(0, cut).map(i => i.id), source.agent.context_revision), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  const changed = JSON.parse(batch.content)
+  changed[0].id = 'different-call'
+  assert.throws(() => f.store.updateContextItem(f.project.id, batch.id, batch.revision, JSON.stringify(changed)), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id), source)
+  assert.deepEqual(f.store.workingContext(f.project.id, f.agent.id), before)
+  changed[0].id = JSON.parse(batch.content)[0].id
+  changed[0].arguments.path = 'edited-path'
+  f.store.updateContextItem(f.project.id, batch.id, batch.revision, JSON.stringify(changed))
+  assert.ok(JSON.stringify(f.prepare().messages).includes('edited-path'))
+})
+
+test('visibility and reorder reject split protocol groups and roll back mutations', async t => {
+  const f = await fixture(t)
+  f.turn('first', ['result'])
+  f.turn('second')
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const result = source.items.find(i => i.kind === 'result')
+  const second = source.items.find(i => i.content === 'second')
+  // Reproduce imported history whose call and response straddle TurnGroups.
+  f.db.prepare('UPDATE context_items SET turn_group_id = ?, turn_group_ordinal = 100 WHERE id = ?').run(second.turn_group_id, result.id)
+  const before = f.store.contextSource(f.project.id, f.agent.id)
+  const revision = before.agent.context_revision
+  assert.throws(() => f.store.setContextVisibility(f.project.id, f.agent.id, [second.turn_group_id], false, revision), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id), before)
+  const groups = [...new Set(before.items.map(i => i.turn_group_id))]
+  assert.throws(() => f.store.reorderContext(f.project.id, f.agent.id, groups.reverse(), revision), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id), before)
+})
+
+test('Fork and reopened Working reject duplicate results instead of repairing execution facts', async t => {
+  const f = await fixture(t)
+  f.turn('first', ['one', 'two'])
+  const items = f.store.contextSource(f.project.id, f.agent.id).items
+  const results = items.filter(i => i.kind === 'result')
+  f.db.prepare('UPDATE context_items SET tool_call_id = ? WHERE id = ?').run(results[0].tool_call_id, results[1].id)
+  const target = f.createAgent()
+  assert.throws(() => f.store.forkContext(f.project.id, f.agent.id, target.id, Math.max(...items.map(i => i.ordinal))), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  assert.equal(f.store.contextSource(f.project.id, target.id).items.length, 0)
+  await f.reopen()
+  assert.throws(() => f.prepare(), { code: 'CONTEXT_BOUNDARY_INVALID' })
+})
+
+test('persisted Result does not close a group when its source Call is still running', async t => {
+  const f = await fixture(t)
+  f.turn('first', ['data'])
+  f.turn('tail ' + '新'.repeat(6000))
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const result = source.items.find(i => i.kind === 'result')
+  f.db.prepare("UPDATE calls SET state = 'RUNNING' WHERE id = (SELECT call_id FROM results WHERE id = ?)").run(result.source_id)
+  const prepared = f.prepare()
+  assert.ok(prepared.source.unsettledItemIds.includes(result.id))
+  assert.deepEqual(compactionRange(prepared).ids, [source.items[0].id])
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  assert.throws(() => f.store.compactContext(f.project.id, f.agent.id, 'wrong', source.items.slice(0, source.items.indexOf(result) + 1).map(i => i.id), revision), { code: 'CONTEXT_BOUNDARY_INVALID' })
+})
+
+test('Compact preserves a live PTC batch while earlier complete history can be summarized', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'continue')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'ptc-live', name: 'programmatic_tool_run', arguments: { program: 'return await tools.ask_user({question:"next?"});' } }])
+  const prepared = f.prepare()
+  const range = compactionRange(prepared)
+  const live = prepared.source.items.find(i => i.kind === 'tool_calls')
+  assert.ok(!range.ids.includes(live.id))
+  f.store.compactContext(f.project.id, f.agent.id, 'earlier work', range.ids, prepared.sourceRevision)
+  assert.ok(f.prepare().messages.some(m => m.toolCalls?.some(c => c.id === 'ptc-live')))
+  assert.equal(f.store.getContextItem(f.project.id, live.id).locked, false)
+})

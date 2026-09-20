@@ -1,3 +1,4 @@
+import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { runLocalProgram } from './ptc.js'
 import { jsonValue } from '../core/codec.js'
 import { fail, type EffectScope, type Json, type ModelMessage, type ModelTool, type ModelToolBridgeInput, type CapabilityInvocation, type CapabilityOutput, type Policy } from '../core/domain.js'
@@ -279,6 +280,7 @@ export class AgentRuntime {
         continue
       }
       const messages = candidateContext.messages
+      assertContextBoundaries(messages, { unsettledItemIds: candidateContext.source.unsettledItemIds ?? [] })
       this.store.saveWorkingContext(projectId, string(agent.id), candidateContext.sourceRevision, [], messages as unknown as Json,
         messages.filter((message) => message.contextItemId === undefined) as unknown as Json, requestFrame as unknown as Json)
       const cache = planCache(

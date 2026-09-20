@@ -1,3 +1,4 @@
+import { assertContextBoundaries, assertContextTransition, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
 import { digest, id, json, now, parseJson } from '../core/codec.js'
 import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type Page, type ResultEnvelope } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
@@ -88,7 +89,7 @@ export class Store {
       for (const row of attempts) interrupted.push({ type: 'model_attempt', id: String(row.id) })
       this.#database.prepare(`UPDATE model_attempts SET state = 'TERMINAL', outcome = 'interrupted', error_code = 'PROCESS_INTERRUPTED', updated_at = ? WHERE state IN ('PREPARED', 'RUNNING')`).run(timestamp)
 
-      const calls = this.#all(`SELECT id, state FROM calls WHERE state = 'RUNNING' OR (step_id IS NOT NULL AND state IN ('WAITING', 'QUEUED'))`)
+      const calls = this.#all(`SELECT id, state, capability_id FROM calls WHERE state = 'RUNNING' OR (step_id IS NOT NULL AND state IN ('WAITING', 'QUEUED'))`)
       for (const row of calls) {
         const callId = String(row.id)
         interrupted.push({ type: 'call', id: callId })
@@ -97,9 +98,14 @@ export class Store {
         const errorCode = running ? 'PROCESS_INTERRUPTED' : 'RECOVERY_CANCELLED'
         this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = ?, outcome_unknown = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
           .run(outcome, running ? 1 : 0, timestamp, callId)
-        this.#database.prepare(`INSERT OR IGNORE INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at) VALUES (?, ?, ?, '{}', ?, 'The Agent workflow was interrupted by process shutdown.', ?)`)
-          .run(id('result'), callId, outcome, errorCode, timestamp)
+        const recoveryContent = row.capability_id === 'programmatic_tool_run'
+          ? json({ error_code: errorCode, error_message: 'The Agent workflow was interrupted by process shutdown.', outcome_unknown: running })
+          : '{}'
+        this.#database.prepare(`INSERT OR IGNORE INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at) VALUES (?, ?, ?, ?, ?, 'The Agent workflow was interrupted by process shutdown.', ?)`)
+          .run(id('result'), callId, outcome, recoveryContent, errorCode, timestamp)
       }
+
+      interrupted.push(...this.#recoverResultContext(timestamp))
 
       const ledgerSteps = this.#all(`SELECT DISTINCT s.id, r.agent_id FROM steps s JOIN runs r ON r.id = s.run_id JOIN calls c ON c.step_id = s.id WHERE s.state IN ('RUNNING', 'WAITING')`)
       for (const row of ledgerSteps) {
@@ -1726,13 +1732,14 @@ export class Store {
     return this.#page('SELECT * FROM context_items WHERE agent_id = ?', [agentId], options, order)
   }
 
-  contextSource(projectId: string, agentId: string, completedOnly = false): { readonly agent: Document; readonly items: readonly Document[]; readonly workingItems: readonly Document[]; readonly todo: Document | null; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
+  contextSource(projectId: string, agentId: string, completedOnly = false): { readonly agent: Document; readonly items: readonly Document[]; readonly workingItems: readonly Document[]; readonly unsettledItemIds: readonly string[]; readonly todo: Document | null; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
     const items = this.#all(`SELECT * FROM context_items WHERE agent_id = ? AND visible = 1 ${completedOnly ? "AND turn_group_id IN (SELECT id FROM context_turn_groups WHERE state = 'COMPLETE')" : ''} ORDER BY ordinal, id`, agentId).map(doc)
     const ids = new Set(items.map((item) => item.id))
     return {
       agent: this.getAgent(projectId, agentId),
       items,
       todo: this.getTodo(projectId, agentId),
+      unsettledItemIds: this.#unsettledContextItems(agentId),
       workingItems: this.#workingItems(agentId).filter((item) => ids.has(item.id)),
       overrides: this.#all('SELECT * FROM context_overrides WHERE agent_id = ? ORDER BY created_at, id', agentId).map(doc),
       capabilities: this.listCapabilities(projectId, agentId).filter((entry) => entry.loaded === true)
@@ -1797,9 +1804,15 @@ export class Store {
       this.#ownedAgent(agentId, projectId)
       this.#expect(current, expectedRevision)
       if (Number(current.locked) === 1) fail('CONTEXT_LOCKED', 409, 'The ContextItem is before the latest Compaction boundary.')
+      if (current.kind === 'tool_calls') {
+        const identity = (text: string): string => json(contextToolCalls(text).map(({ id, name }) => ({ id, name })))
+        if (identity(String(current.content)) !== identity(content)) fail('CONTEXT_BOUNDARY_INVALID', 409, 'Editing a tool batch cannot change its call identities or members.')
+      }
+      const before = this.#assertContext(agentId)
       const timestamp = now()
       this.#database.prepare('UPDATE context_items SET content = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
         .run(content, timestamp, contextItemId)
+      assertContextTransition(before, this.#assertContext(agentId), this.#unsettledContextItems(agentId))
       this.#touchContext(agentId)
       return this.getContextItem(projectId, contextItemId)
     })
@@ -1808,7 +1821,12 @@ export class Store {
   setContextVisibility(projectId: string, agentId: string, turnGroupIds: readonly string[], visible: boolean, expectedContextRevision: number): readonly Document[] {
     return this.#write(projectId, turnGroupIds.map((entry) => ({ type: 'turn_group', id: entry })), () => {
       const agent = this.getAgent(projectId, agentId)
+      const before = this.#assertContext(agentId)
       if (agent.context_revision !== expectedContextRevision) fail('REVISION_CONFLICT', 409, 'The Context changed before this command was applied.')
+      const selected = new Set(turnGroupIds)
+      const selection = this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal, id', agentId).map(doc)
+        .filter((item) => selected.has(stringField(item.turn_group_id)))
+      assertContextBoundaries(boundaryMessages(selection), { unsettledItemIds: this.#unsettledContextItems(agentId) })
       const statement = this.#database.prepare(`UPDATE context_items SET visible = ?, revision = revision + 1, updated_at = ? WHERE turn_group_id = ? AND agent_id = ? AND locked = 0`)
       for (const groupId of turnGroupIds) {
         const group = this.#require('context_turn_groups', groupId)
@@ -1816,6 +1834,7 @@ export class Store {
         const expected = this.#count('SELECT COUNT(*) AS count FROM context_items WHERE turn_group_id = ?', groupId)
         if (statement.run(visible ? 1 : 0, now(), groupId, agentId).changes !== expected) fail('CONTEXT_ITEM_CONFLICT', 409, 'A locked TurnGroup cannot change visibility.')
       }
+      assertContextTransition(before, this.#assertContext(agentId), this.#unsettledContextItems(agentId))
       this.#touchContext(agentId)
       return this.#all(`SELECT * FROM context_items WHERE turn_group_id IN (${turnGroupIds.map(() => '?').join(',')}) ORDER BY ordinal`, ...turnGroupIds).map(doc)
     })
@@ -1824,6 +1843,7 @@ export class Store {
   reorderContext(projectId: string, agentId: string, turnGroupIds: readonly string[], expectedContextRevision: number): readonly Document[] {
     return this.#write(projectId, turnGroupIds.map((entry) => ({ type: 'turn_group', id: entry })), () => {
       const agent = this.getAgent(projectId, agentId)
+      const before = this.#assertContext(agentId)
       if (agent.context_revision !== expectedContextRevision) fail('REVISION_CONFLICT', 409, 'The Context changed before this command was applied.')
       const current = this.#all(`SELECT g.id FROM context_turn_groups g WHERE g.agent_id = ? AND g.state = 'COMPLETE' AND NOT EXISTS (SELECT 1 FROM context_items i WHERE i.turn_group_id = g.id AND i.locked = 1) ORDER BY g.ordinal`, agentId).map((row) => String(row.id))
       if (current.length !== turnGroupIds.length || current.some((entry) => !turnGroupIds.includes(entry)) || new Set(turnGroupIds).size !== turnGroupIds.length) fail('CONTEXT_SET_MISMATCH', 409, 'The complete unlocked TurnGroup order is required.')
@@ -1850,6 +1870,7 @@ export class Store {
           slot += 1
         }
       }
+      assertContextTransition(before, this.#assertContext(agentId), this.#unsettledContextItems(agentId))
       this.#touchContext(agentId)
       return this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal', agentId).map(doc)
     })
@@ -1945,6 +1966,8 @@ export class Store {
         .filter((item) => !(item.kind === 'message' && item.role === 'system'))
       const covered = active.slice(0, coveredItemIds.length)
       if (covered.length !== coveredItemIds.length || covered.some((item, index) => item.id !== coveredItemIds[index])) fail('CONTEXT_SET_MISMATCH', 409, 'Compaction must cover an active history prefix.')
+      const boundaries = assertContextBoundaries(boundaryMessages(active), { allowOpenTail: true, unsettledItemIds: this.#unsettledContextItems(agentId) })
+      if (!boundaries.legalCuts.includes(coveredItemIds.length)) fail('CONTEXT_BOUNDARY_INVALID', 409, 'Compaction cannot split or cover an unfinished protocol group.', { legal_cuts: boundaries.legalCuts })
       const firstRetained = active[coveredItemIds.length]
       const ordinal = firstRetained === undefined ? Math.max(...covered.map((item) => Number(item.ordinal))) + 1 : Number(firstRetained.ordinal)
       const lock = this.#database.prepare('UPDATE context_items SET locked = 1, revision = revision + 1, updated_at = ? WHERE id = ?')
@@ -2042,6 +2065,7 @@ export class Store {
       const groupOrdinal = this.#nextOrdinal('context_items', 'turn_group_id', turnGroupId)
       this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'tool_calls', ?, 'assistant', ?, ?, 1, 0, 0, ?, ?)`)
         .run(contextId, agentId, turnGroupId, groupOrdinal, contextId, json(calls), ordinal, timestamp, timestamp)
+      this.#database.prepare('UPDATE context_items SET metadata_json = ? WHERE id = ?').run(json({ source_step_id: stepId }), contextId)
       this.#touchContext(agentId)
       return this.getContextItem(projectId, contextId)
     })
@@ -2111,17 +2135,89 @@ export class Store {
         if (typeof call.provider_call_id !== 'string') fail('DATABASE_CORRUPT', 503, 'An LLM Call has no Provider Call ID.')
         if (typeof call.step_id !== 'string') fail('DATABASE_CORRUPT', 503, 'An LLM Call has no Step.')
         const turnGroupId = String(this.#require('steps', call.step_id).turn_group_id)
-        const contextId = id('context')
-        const ordinal = this.#nextOrdinal('context_items', 'agent_id', agentId)
-        const groupOrdinal = this.#nextOrdinal('context_items', 'turn_group_id', turnGroupId)
-        const content = this.#resultContextContent(call, doc(result))
-        this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, tool_call_id, tool_name, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'result', ?, 'tool', ?, ?, ?, ?, 1, 0, 0, ?, ?)`)
-          .run(contextId, agentId, turnGroupId, groupOrdinal, String(result.id), content, call.provider_call_id, String(call.capability_id), ordinal, timestamp, timestamp)
+        this.#insertResultContext(agentId, turnGroupId, call, result, timestamp,
+          this.#nextOrdinal('context_items', 'agent_id', agentId), this.#nextOrdinal('context_items', 'turn_group_id', turnGroupId))
         yielded.push({ ...doc(result), tool_call_id: call.provider_call_id, tool_name: String(call.capability_id) })
       }
       this.#touchContext(agentId)
       return yielded
     })
+  }
+
+  #insertResultContext(agentId: string, turnGroupId: string, call: Row, result: Row, timestamp: string, ordinal: number, groupOrdinal: number): string {
+    const contextId = id('context')
+    const content = this.#resultContextContent(call, doc(result))
+    this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, tool_call_id, tool_name, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'result', ?, 'tool', ?, ?, ?, ?, 1, 0, 0, ?, ?)`)
+      .run(contextId, agentId, turnGroupId, groupOrdinal, String(result.id), content, call.provider_call_id, String(call.capability_id), ordinal, timestamp, timestamp)
+    return contextId
+  }
+
+  #recoverResultContext(timestamp: string): readonly EntityRef[] {
+    const changes: EntityRef[] = []
+    const touched = new Set<string>()
+    const batches = this.#all(`SELECT i.id FROM context_items i WHERE i.kind = 'tool_calls' AND i.visible = 1 AND i.locked = 0
+      AND EXISTS (SELECT 1 FROM calls c JOIN steps s ON s.id = c.step_id JOIN results r ON r.call_id = c.id
+        WHERE c.agent_id = i.agent_id AND s.turn_group_id = i.turn_group_id AND c.source = 'llm' AND c.state = 'TERMINAL'
+        AND NOT EXISTS (SELECT 1 FROM context_items response WHERE response.agent_id = i.agent_id AND response.kind = 'result'
+          AND response.source_id = r.id AND response.tool_call_id IS NOT NULL)) ORDER BY i.agent_id, i.ordinal`)
+    for (const { id: batchId } of batches) {
+      // Earlier insertions can move this batch; always use current ordinals.
+      const batch = this.#require('context_items', String(batchId))
+      const agentId = String(batch.agent_id)
+      const groupId = String(batch.turn_group_id)
+      const tools = contextToolCalls(String(batch.content))
+      const toolIds = new Set(tools.map((tool) => tool.id))
+      const following = this.#all('SELECT * FROM context_items WHERE agent_id = ? AND ordinal > ? ORDER BY ordinal', agentId, batch.ordinal)
+      const existing: Row[] = []
+      for (const item of following) {
+        if (item.kind !== 'result' || item.turn_group_id !== groupId || !toolIds.has(String(item.tool_call_id))) break
+        existing.push(item)
+      }
+      const present = new Set(existing.map((item) => String(item.tool_call_id)))
+      if (tools.every((tool) => present.has(tool.id))) continue
+      const metadata = jsonRecord(parseJson(typeof batch.metadata_json === 'string' ? batch.metadata_json : null))
+      let stepId = typeof metadata?.source_step_id === 'string' ? metadata.source_step_id : undefined
+      if (stepId === undefined && existing.length > 0) {
+        const steps = new Set(existing.flatMap((item) => this.#all('SELECT c.step_id FROM results r JOIN calls c ON c.id = r.call_id WHERE r.id = ? AND c.agent_id = ?', item.source_id, agentId).map((row) => String(row.step_id))))
+        if (steps.size === 1) stepId = [...steps][0]
+      }
+      const last = existing.at(-1) ?? batch
+      let ordinal = Number(last.ordinal) + 1
+      let groupOrdinal = Number(last.turn_group_ordinal) + 1
+      for (const tool of tools) {
+        if (present.has(tool.id)) continue
+        // Legacy batches without an explicit Step or an existing Result anchor must
+        // have an unambiguous batch identity within this TurnGroup.
+        if (stepId === undefined) {
+          const owners = this.#all("SELECT content FROM context_items WHERE agent_id = ? AND turn_group_id = ? AND kind = 'tool_calls'", agentId, groupId)
+            .filter((row) => contextToolCalls(String(row.content)).some((entry) => entry.id === tool.id))
+          if (owners.length !== 1) continue
+        }
+        const candidates = this.#all(`SELECT c.* FROM calls c JOIN steps s ON s.id = c.step_id
+          WHERE c.agent_id = ? AND s.turn_group_id = ? AND c.source = 'llm' AND c.parent_call_id IS NULL
+          AND c.provider_call_id = ? AND c.capability_id = ? ${stepId === undefined ? '' : 'AND c.step_id = ?'}`,
+        agentId, groupId, tool.id, tool.name, ...(stepId === undefined ? [] : [stepId]))
+        if (candidates.length !== 1) continue
+        const call = candidates[0] as Row
+        if (call.state !== 'TERMINAL') continue
+        const result = this.#database.prepare('SELECT * FROM results WHERE call_id = ?').get(call.id) as Row | undefined
+        if (result === undefined) continue
+        // A copied/hidden/already projected response must never be resurrected or duplicated.
+        if (this.#count("SELECT COUNT(*) AS count FROM context_items WHERE agent_id = ? AND kind = 'result' AND source_id = ? AND tool_call_id IS NOT NULL", agentId, result.id) > 0) continue
+        const shift = this.#database.prepare('UPDATE context_items SET ordinal = ordinal + 1 WHERE id = ?')
+        for (const item of this.#all('SELECT id FROM context_items WHERE agent_id = ? AND ordinal >= ? ORDER BY ordinal DESC', agentId, ordinal)) shift.run(item.id)
+        const shiftGroup = this.#database.prepare('UPDATE context_items SET turn_group_ordinal = turn_group_ordinal + 1 WHERE id = ?')
+        for (const item of this.#all('SELECT id FROM context_items WHERE turn_group_id = ? AND turn_group_ordinal >= ? ORDER BY turn_group_ordinal DESC', groupId, groupOrdinal)) shiftGroup.run(item.id)
+        const contextId = this.#insertResultContext(agentId, groupId, call, result, timestamp, ordinal++, groupOrdinal++)
+        changes.push({ type: 'context_item', id: contextId })
+        touched.add(agentId)
+      }
+    }
+    for (const agentId of touched) {
+      this.#touchContext(agentId)
+      changes.push({ type: 'agent', id: agentId })
+    }
+    return changes
   }
 
   #resultContextContent(call: Row, result: Document): string {
@@ -2358,6 +2454,7 @@ export class Store {
     if (source.length === 0 || Number(source.at(-1)?.ordinal) !== throughOrdinal) fail('CONTEXT_GROUP_INVALID', 409, 'The Context fork boundary does not exist.')
     const lastGroupId = String(source.at(-1)?.turn_group_id)
     if (this.#count('SELECT COUNT(*) AS count FROM context_items WHERE turn_group_id = ? AND ordinal > ?', lastGroupId, throughOrdinal) !== 0) fail('CONTEXT_GROUP_INVALID', 409, 'Context Fork must end at a complete TurnGroup boundary.')
+    assertContextBoundaries(boundaryMessages(activeContextItems(source.map(doc))), { unsettledItemIds: this.#unsettledContextItems(sourceAgentId) })
     const groupIds = new Map<string, string>()
     for (const sourceGroupId of new Set(source.map((row) => String(row.turn_group_id)))) {
       const group = this.#require('context_turn_groups', sourceGroupId)
@@ -2389,6 +2486,7 @@ export class Store {
       }
       ordinal += 1
     }
+    this.#assertContext(targetAgentId, false)
     this.#touchContext(targetAgentId)
     return this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal', targetAgentId).map(doc)
   }
@@ -2531,6 +2629,21 @@ export class Store {
     const ordinal = this.#nextOrdinal('context_turn_groups', 'agent_id', agentId)
     this.#database.prepare(`INSERT INTO context_turn_groups(id, agent_id, ordinal, kind, state, revision, created_at, completed_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`)
       .run(idValue, agentId, ordinal, kind, state, timestamp, state === 'OPEN' ? null : timestamp)
+  }
+
+  #unsettledContextItems(agentId: string): readonly string[] {
+    // Follow Result -> Call provenance, including copied results in forked histories.
+    return this.#all(`SELECT i.id FROM context_items i LEFT JOIN results r ON r.id = i.source_id
+      LEFT JOIN calls c ON c.id = r.call_id WHERE i.agent_id = ? AND i.kind = 'result'
+      AND i.tool_call_id IS NOT NULL AND (c.id IS NULL OR c.state != 'TERMINAL'
+        OR c.provider_call_id IS NULL OR c.provider_call_id != i.tool_call_id OR c.capability_id != i.tool_name)`, agentId).map((row) => String(row.id))
+  }
+
+  #assertContext(agentId: string, allowOpenTail = true): ReturnType<typeof boundaryMessages> {
+    const items = activeContextItems(this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal, id', agentId).map(doc))
+    const messages = boundaryMessages(items)
+    assertContextBoundaries(messages, { allowOpenTail, unsettledItemIds: this.#unsettledContextItems(agentId) })
+    return messages
   }
 
   #touchContext(agentId: string): void {
