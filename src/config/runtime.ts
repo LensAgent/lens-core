@@ -288,6 +288,13 @@ function semanticIssues(config: HarnessConfig): Json[] {
     for (const [modelId, model] of Object.entries(provider.models)) {
       if (modelId.length === 0 || modelId.includes('\n')) issue(`/providers/${providerId}/models/${modelId}`, 'Model ID is invalid.')
       if (model.harnessProfile !== undefined && !profiles.has(model.harnessProfile)) issue(`/providers/${providerId}/models/${modelId}/harnessProfile`, 'Model Harness Profile does not exist.')
+      const cache = model.promptCache ?? provider.promptCache
+      if (cache !== undefined) {
+        const path = `/providers/${providerId}/models/${modelId}/promptCache`
+        if ((cache.mode === 'anthropic' && provider.adapter !== '@ai-sdk/anthropic') || (cache.mode === 'openai-explicit' && provider.adapter !== '@ai-sdk/openai')) issue(path, 'Cache mode must match the Provider adapter.')
+        if (cache.ttl !== undefined && !((cache.mode === 'anthropic' && cache.ttl !== '30m') || (cache.mode === 'openai-explicit' && cache.ttl === '30m'))) issue(path, 'Cache TTL must match an explicit cache mode.')
+        if (cache.retention !== undefined && (provider.adapter !== '@ai-sdk/openai' || cache.mode !== 'implicit')) issue(path, 'Cache retention applies only to OpenAI implicit caching.')
+      }
       const threshold = model.compactionThresholdTokens ?? provider.compactionThresholdTokens
       if (threshold !== undefined && threshold > model.contextWindowTokens) issue(`/providers/${providerId}/models/${modelId}/compactionThresholdTokens`, 'The effective Compaction threshold cannot exceed the model context window.')
     }

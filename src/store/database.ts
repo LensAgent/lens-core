@@ -24,7 +24,9 @@ const ADDED_COLUMNS: readonly { readonly table: string; readonly column: string;
   // could only repeat the code back.
   { table: 'runs', column: 'error_message', definition: 'TEXT' },
   { table: 'steps', column: 'error_message', definition: 'TEXT' },
-  { table: 'context_items', column: 'metadata_json', definition: 'TEXT' }
+  { table: 'context_items', column: 'metadata_json', definition: 'TEXT' },
+  { table: 'model_attempts', column: 'request_json', definition: 'TEXT' },
+  { table: 'model_attempts', column: 'observation_json', definition: 'TEXT' }
 ]
 
 function addColumns(database: Sqlite): void {

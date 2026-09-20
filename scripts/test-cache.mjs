@@ -1,0 +1,318 @@
+import assert from 'node:assert/strict'
+import console from 'node:console'
+import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
+import { test } from 'node:test'
+import { parse } from 'jsonc-parser'
+import { AiModelGateway, compileModelRequest } from '../src/runtime/model.ts'
+import { compareCachePrefix } from '../src/runtime/cache.ts'
+import { adapterTarget } from '../src/runtime/manifests.ts'
+
+const { URL, AbortController, structuredClone } = globalThis
+const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
+function config(adapter = '@ai-sdk/openai', mode = 'implicit') {
+  const value = structuredClone(baseline)
+  value.providerPromptCache = { enabled: true, minimumEligiblePrefixTokens: 1, maximumBreakpoints: 4 }
+  value.providers.openai.adapter = adapter
+  value.providers.openai.promptCache = { mode }
+  return value
+}
+function request(messages = [{ role: 'system', content: 'Stable instructions' }, { role: 'user', content: 'hello' }]) {
+  return { model: 'openai/gpt-5', cacheIdentity: 'session:agent', reasoningEffort: null, messages, tools: [], signal: new AbortController().signal }
+}
+async function server(t, respond) {
+  let captured
+  const instance = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    captured = JSON.parse(chunks.join(''))
+    respond(res)
+  })
+  await new Promise(resolve => instance.listen(0, '127.0.0.1', resolve))
+  t.after(() => { instance.closeAllConnections(); instance.close() })
+  return { baseURL: `http://127.0.0.1:${instance.address().port}/v1`, body: () => captured }
+}
+
+test('compiler excludes local annotations and fixes actual tool/schema order', () => {
+  const a = request()
+  a.tools = [
+    { id: 'z', description: 'Z', inputSchema: { type: 'object', properties: { b: { type: 'number' }, a: { type: 'string' } } } },
+    { id: 'a', description: 'A', inputSchema: { type: 'object' } }
+  ]
+  const b = { ...a, messages: a.messages.map(m => ({ ...m, contextItemId: 'different', metadata: { revision: 99, cache_prefix: true } })), tools: [...a.tools].reverse() }
+  const first = compileModelRequest(a, config())
+  const second = compileModelRequest(b, config())
+  assert.deepEqual(first.messages, second.messages)
+  assert.deepEqual(first.tools, second.tools)
+  assert.equal(first.cachePlan.providerVisibleFingerprint, second.cachePlan.providerVisibleFingerprint)
+  assert.deepEqual(first.tools.map(t => t.id), ['a', 'z'])
+  assert.deepEqual(Object.keys(first.tools[1].inputSchema.properties), ['a', 'b'])
+  assert.ok(!JSON.stringify(first.messages).includes('contextItemId'))
+})
+
+test('eligibility uses cumulative prefix tokens and never exceeds configured breakpoint limit', () => {
+  const c = config('@ai-sdk/anthropic', 'anthropic')
+  c.providerPromptCache.minimumEligiblePrefixTokens = 1000
+  const r = request([{ role: 'system', content: '中'.repeat(700) }, { role: 'user', content: '中'.repeat(700) }])
+  const compiled = compileModelRequest(r, c)
+  assert.deepEqual(compiled.cachePlan.breakpoints, [1])
+  c.providerPromptCache.maximumBreakpoints = 0
+  assert.deepEqual(compileModelRequest(r, c).cachePlan.breakpoints, [])
+})
+
+test('prefix comparison preserves earlier reuse on append and snip, invalidates system/tool changes', () => {
+  const r = request([...request().messages, { role: 'assistant', content: 'old long output' }, { role: 'user', content: 'tail' }])
+  const previous = compileModelRequest(r, config()).cachePlan
+  const append = compileModelRequest({ ...r, messages: [...r.messages, { role: 'assistant', content: 'new' }] }, config())
+  assert.equal(compareCachePrefix({ cache_plan: previous }, append.cachePlan).unchangedPrefixMessages, 4)
+  const edit = compileModelRequest({ ...r, messages: r.messages.map((m, i) => i === 2 ? { ...m, content: 'snip' } : m) }, config())
+  assert.equal(compareCachePrefix({ cache_plan: previous }, edit.cachePlan).firstChangedMessage, 2)
+  const system = compileModelRequest({ ...r, messages: [...r.messages, { role: 'system', content: 'new authority' }] }, config())
+  assert.equal(compareCachePrefix({ cache_plan: previous }, system.cachePlan).unchangedPrefixMessages, 1)
+  assert.ok(compareCachePrefix({ cache_plan: previous }, system.cachePlan).reasons.includes('system_change'))
+  assert.equal(system.messages[0].role, 'system')
+  const tools = compileModelRequest({ ...r, tools: [{ id: 'new', description: 'new', inputSchema: { type: 'object' } }] }, config())
+  assert.equal(compareCachePrefix({ cache_plan: previous }, tools.cachePlan).unchangedPrefixMessages, 0)
+  assert.equal(append.providerOptions.openai.promptCacheKey, edit.providerOptions.openai.promptCacheKey)
+})
+
+test('Provider and Model configuration select explicit modes without guessing model names', () => {
+  const c = config()
+  c.providers.openai.models['gpt-5'].promptCache = { mode: 'off' }
+  assert.equal(compileModelRequest(request(), c).cachePlan.mode, 'off')
+  c.providers.openai.models['gpt-5'].promptCache = { mode: 'anthropic' }
+  assert.throws(() => compileModelRequest(request(), c), { code: 'CONFIG_INVALID' })
+  c.providerPromptCache.enabled = false
+  assert.equal(compileModelRequest(request(), c).cachePlan.mode, 'off')
+})
+
+test('explicit hints and stable key reach real HTTP requests; none preserves tool schemas', async t => {
+  t.mock.method(console, 'error', () => {})
+  const endpoint = await server(t, res => {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
+  })
+  for (const [adapter, mode] of [['@ai-sdk/anthropic', 'anthropic'], ['@ai-sdk/openai', 'openai-explicit'], ['@ai-sdk/openai', 'implicit'], ['@ai-sdk/openai-compatible', 'implicit']]) {
+    const c = config(adapter, mode)
+    c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+    const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+    const r = request()
+    r.tools = [{ id: 'echo', description: 'Echo', inputSchema: { type: 'object', properties: {} } }]
+    r.toolChoice = 'none'
+    await assert.rejects(async () => { for await (const event of gateway.stream(r)) void event })
+    const body = endpoint.body()
+    assert.ok(body, adapter)
+    assert.equal(body.tools.length, 1, `${adapter} must retain schemas for compaction`)
+    if (mode === 'anthropic') {
+      assert.deepEqual(body.system[0].cache_control, { type: 'ephemeral', ttl: '5m' })
+      assert.deepEqual(body.messages.at(-1).content.at(-1).cache_control, { type: 'ephemeral', ttl: '5m' })
+    } else if (adapter === '@ai-sdk/openai') {
+      assert.equal(body.prompt_cache_key, 'session:agent')
+      if (mode === 'openai-explicit') {
+        assert.deepEqual(body.prompt_cache_options, { mode: 'explicit', ttl: '30m' })
+        assert.deepEqual(body.input[0].content[0].prompt_cache_breakpoint, { mode: 'explicit' })
+        assert.deepEqual(body.input.at(-1).content[0].prompt_cache_breakpoint, { mode: 'explicit' })
+      } else assert.ok(!JSON.stringify(body).includes('prompt_cache_breakpoint'))
+    } else assert.ok(!JSON.stringify(body).includes('cache_control'))
+  }
+})
+
+test('Anthropic result hints reach the last block of a complete tool exchange', async t => {
+  t.mock.method(console, 'error', () => {})
+  const endpoint = await server(t, res => {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
+  })
+  const c = config('@ai-sdk/anthropic', 'anthropic')
+  c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+  const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+  const r = request([...request().messages,
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c', name: 'echo', arguments: {} }] },
+    { role: 'tool', toolCallId: 'c', toolName: 'echo', content: '{"answer":42}' }])
+  await assert.rejects(async () => { for await (const event of gateway.stream(r)) void event })
+  assert.equal(endpoint.body().messages.at(-1).content.at(-1).cache_control.type, 'ephemeral')
+})
+
+test('stream usage preserves DeepSeek cache hits/misses and leaves missing cache usage unknown', async t => {
+  for (const [extra, expected] of [
+    [{ prompt_cache_hit_tokens: 80, prompt_cache_miss_tokens: 20 }, { cacheReadTokens: 80, uncachedInputTokens: 20 }],
+    [{ prompt_tokens_details: { cached_tokens: 60 } }, { cacheReadTokens: 60, uncachedInputTokens: 40 }],
+    [{}, {}]
+  ]) {
+    const endpoint = await server(t, res => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ id: 'fixture', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ id: 'fixture', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 5, ...extra } })}\n\n`)
+      res.end('data: [DONE]\n\n')
+    })
+    const c = config('@ai-sdk/openai-compatible')
+    c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+    const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+    const events = []
+    for await (const event of gateway.stream(request())) events.push(event)
+    assert.deepEqual(events.find(e => e.type === 'usage'), { type: 'usage', inputTokens: 100, outputTokens: 5, ...expected })
+  }
+})
+
+
+test('OpenAI explicit tool output breakpoints reach HTTP without changing older output representation', async t => {
+  t.mock.method(console, 'error', () => {})
+  const endpoint = await server(t, res => {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
+  })
+  const c = config('@ai-sdk/openai', 'openai-explicit')
+  c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+  const r = request([...request().messages,
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c', name: 'echo', arguments: {} }] },
+    { role: 'tool', toolCallId: 'c', toolName: 'echo', content: '{"answer":42}' }])
+  const compiled = compileModelRequest(r, c)
+  assert.equal(compiled.messages.at(-1).content[0].output.type, 'content')
+  const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+  await assert.rejects(async () => { for await (const event of gateway.stream(r)) void event })
+  const output = endpoint.body().input.find(item => item.type === 'function_call_output')
+  assert.equal(output.output[0].text, '{"answer":42}')
+  assert.deepEqual(output.output[0].prompt_cache_breakpoint, { mode: 'explicit' })
+})
+
+test('semantic cuts and user marks share budget without splitting a parallel tool batch', () => {
+  const c = config('@ai-sdk/anthropic', 'anthropic')
+  const r = request([
+    { role: 'system', content: 'system' },
+    { role: 'assistant', content: 'summary', metadata: { purpose: 'compaction', cache_prefix: true } },
+    { role: 'user', content: 'task' },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'echo', arguments: {} }, { id: 'b', name: 'echo', arguments: {} }] },
+    { role: 'tool', content: 'one', toolCallId: 'a', toolName: 'echo', metadata: { cache_prefix: true } },
+    { role: 'tool', content: 'two', toolCallId: 'b', toolName: 'echo' },
+    { role: 'assistant', content: 'done' }
+  ])
+  const compiled = compileModelRequest(r, c)
+  assert.deepEqual(compiled.cachePlan.breakpoints, [0, 1, 5, 6])
+  assert.ok(compiled.cachePlan.candidates.some(x => x.ordinal === 4 && x.kind === 'user_mark' && x.reason === 'inside_tool_group'))
+  assert.ok(compiled.cachePlan.candidates.some(x => x.kind === 'user' && x.reason === 'breakpoint_budget'))
+  assert.ok(compiled.cachePlan.candidates.some(x => x.kind === 'summary'))
+})
+
+test('Anthropic keeps a previously written anchor beyond 20 actual content blocks', () => {
+  const c = config('@ai-sdk/anthropic', 'anthropic')
+  c.providerPromptCache.maximumBreakpoints = 2
+  const base = request()
+  const before = compileModelRequest(base, c)
+  const calls = Array.from({ length: 25 }, (_, i) => ({ id: `call${i}`, name: 'echo', arguments: {} }))
+  const next = { ...base, messages: [...base.messages,
+    { role: 'assistant', content: '', toolCalls: calls },
+    ...calls.map(call => ({ role: 'tool', content: 'result', toolCallId: call.id, toolName: call.name }))] }
+  const after = compileModelRequest(next, c, { request: before, preparation: { cache_plan: before.cachePlan } })
+  assert.deepEqual(after.cachePlan.breakpoints, [1, next.messages.length - 1])
+  assert.ok(after.cachePlan.candidates.some(x => x.kind === 'lookback_anchor' && x.ordinal === 1 && x.status === 'applied'))
+  assert.ok(after.cachePlan.entries.at(-1).blocks - before.cachePlan.entries.at(-1).blocks > 20)
+})
+
+test('user TTLs are honored in legal order and incompatible marks get explicit reasons', () => {
+  const c = config('@ai-sdk/anthropic', 'anthropic')
+  const r = request([
+    { role: 'system', content: 'system' },
+    { role: 'user', content: 'task', metadata: { providerOptions: { anthropic: { cacheControl: { type: 'ephemeral', ttl: '1h' } } } } },
+    { role: 'assistant', content: 'answer' }
+  ])
+  const compiled = compileModelRequest(r, c)
+  assert.equal(compiled.messages[0].providerOptions.anthropic.cacheControl.ttl, '1h')
+  assert.equal(compiled.messages[1].content[0].providerOptions.anthropic.cacheControl.ttl, '1h')
+  assert.equal(compiled.messages[2].content[0].providerOptions.anthropic.cacheControl.ttl, '5m')
+  const mismatch = compileModelRequest(r, config('@ai-sdk/openai', 'openai-explicit'))
+  assert.ok(mismatch.cachePlan.candidates.some(x => x.kind === 'user_mark' && x.reason === 'user_mark_provider_mismatch'))
+  c.providers.openai.promptCache.positions = ['system']
+  const restricted = compileModelRequest(r, c)
+  assert.deepEqual(restricted.cachePlan.breakpoints, [0])
+  assert.ok(restricted.cachePlan.candidates.some(x => x.reason === 'unsupported_position'))
+})
+
+test('Anthropic tool-only baseline cache hint reaches actual HTTP', async t => {
+  t.mock.method(console, 'error', () => {})
+  const endpoint = await server(t, res => {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
+  })
+  const c = config('@ai-sdk/anthropic', 'anthropic')
+  c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+  c.providers.openai.promptCache.positions = ['tool']
+  const r = request()
+  r.tools = [{ id: 'echo', description: 'Echo', inputSchema: { type: 'object' } }]
+  const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+  await assert.rejects(async () => { for await (const event of gateway.stream(r)) void event })
+  assert.equal(endpoint.body().tools[0].cache_control.type, 'ephemeral')
+  assert.equal(endpoint.body().system[0].cache_control, undefined)
+})
+
+test('serialized baseline restoration produces identical Provider HTTP bodies', async t => {
+  t.mock.method(console, 'error', () => {})
+  const endpoint = await server(t, res => {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
+  })
+  for (const [adapter, mode] of [['@ai-sdk/anthropic', 'anthropic'], ['@ai-sdk/openai', 'openai-explicit'], ['@ai-sdk/openai-compatible', 'implicit']]) {
+    const c = config(adapter, mode)
+    c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+    const r = request()
+    const first = compileModelRequest(r, c)
+    const saved = JSON.parse(JSON.stringify({ request: first, preparation: { cache_plan: first.cachePlan } }))
+    const restored = compileModelRequest(r, c, saved)
+    assert.equal(restored.cachePlan.baselineRestored, true)
+    assert.strictEqual(restored.baseline, saved.request.baseline)
+    const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+    await assert.rejects(async () => { for await (const event of gateway.stream(r, c, first)) void event })
+    const before = endpoint.body()
+    await assert.rejects(async () => { for await (const event of gateway.stream(r, c, restored)) void event })
+    assert.deepEqual(endpoint.body(), before)
+    const changed = compileModelRequest({ ...r, messages: r.messages.map(m => m.role === 'system' ? { ...m, content: 'new authority' } : m) }, c, saved)
+    assert.equal(changed.cachePlan.baselineRestored, false)
+  }
+})
+
+test('diagnostics distinguish Snip, Compact, schema, route and model changes', () => {
+  const c = config()
+  const r = request([{ role: 'system', content: 'system' }, { role: 'user', content: 'history', contextItemId: 'old' }])
+  const before = compileModelRequest(r, c)
+  const compare = (next, cfg = c) => compareCachePrefix({ cache_plan: before.cachePlan }, compileModelRequest(next, cfg).cachePlan)
+  assert.ok(compare({ ...r, messages: [r.messages[0], { ...r.messages[1], content: 'snipped', metadata: { snipped: true } }] }).reasons.includes('snip'))
+  assert.ok(compare({ ...r, messages: [r.messages[0], { role: 'assistant', content: 'summary', contextItemId: 'summary', metadata: { purpose: 'compaction' } }] }).reasons.includes('compact'))
+  assert.ok(compare({ ...r, tools: [{ id: 'new', description: 'New', inputSchema: { type: 'object' } }] }).reasons.includes('tool_schema_change'))
+  const switched = structuredClone(c)
+  switched.providers.openai.models.other = { contextWindowTokens: 100000 }
+  assert.ok(compare({ ...r, model: 'openai/other' }, switched).reasons.includes('model_switch'))
+  assert.equal(compare({ ...r, model: 'openai/other' }, switched).unchangedPrefixTokens, 0)
+  switched.providers.openai.options.baseURL = 'http://127.0.0.1:1234'
+  assert.ok(compare(r, switched).reasons.includes('route_change'))
+  assert.equal(compare(r, switched).unchangedPrefixTokens, 0)
+})
+
+test('OpenAI and Anthropic SSE retain real cache accounting and distinguish omitted fields from zero', async t => {
+  for (const adapter of ['@ai-sdk/openai', '@ai-sdk/anthropic']) {
+    for (const reported of [false, true]) {
+      const endpoint = await server(t, res => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        const emit = event => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+        if (adapter === '@ai-sdk/openai') {
+          emit({ type: 'response.completed', response: { usage: { input_tokens: 100, output_tokens: 5,
+            ...(reported ? { input_tokens_details: { cached_tokens: 70, cache_write_tokens: 10 } } : {}) } } })
+        } else {
+          emit({ type: 'message_start', message: { id: 'fixture', model: 'fixture', role: 'assistant', usage: { input_tokens: 20,
+            ...(reported ? { cache_read_input_tokens: 70, cache_creation_input_tokens: 10 } : {}) } } })
+          emit({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } })
+          emit({ type: 'message_stop' })
+        }
+        res.end()
+      })
+      const c = config(adapter, adapter === '@ai-sdk/anthropic' ? 'anthropic' : 'implicit')
+      c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+      const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+      const events = []
+      for await (const event of gateway.stream(request())) events.push(event)
+      const usage = events.find(e => e.type === 'usage')
+      assert.equal(usage.cacheReadTokens, reported ? 70 : undefined, adapter)
+      assert.equal(usage.cacheWriteTokens, reported ? 10 : undefined, adapter)
+      assert.equal(usage.uncachedInputTokens, reported || adapter === '@ai-sdk/anthropic' ? 20 : undefined, adapter)
+      assert.equal(usage.inputTokens, reported || adapter === '@ai-sdk/openai' ? 100 : 20)
+    }
+  }
+})

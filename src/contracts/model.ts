@@ -32,6 +32,8 @@ export interface ModelToolBridgeInput {
 
 export interface ModelRequest {
   readonly model: string
+  readonly cacheIdentity?: string
+  readonly toolChoice?: 'none'
   readonly messages: readonly ModelMessage[]
   readonly tools: readonly ModelTool[]
   readonly reasoningEffort: string | null
@@ -40,6 +42,7 @@ export interface ModelRequest {
 }
 
 export type ModelStreamEvent =
+  | { readonly type: 'providerWarnings'; readonly warnings: Json }
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'thinking'; readonly text: string }
   | { readonly type: 'toolStart'; readonly ordinal: number; readonly id: string; readonly name: string }
@@ -61,7 +64,7 @@ export type ModelStreamEvent =
       readonly output: Json
       readonly providerExecuted?: boolean
     }
-  | { readonly type: 'usage'; readonly inputTokens: number; readonly outputTokens: number }
+  | { readonly type: 'usage'; readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens?: number; readonly cacheWriteTokens?: number; readonly uncachedInputTokens?: number }
   | { readonly type: 'end'; readonly reason: string }
 
 export interface ModelGateway {

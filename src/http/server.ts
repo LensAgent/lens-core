@@ -358,6 +358,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const runId = stringValue(dependencies.store.getStep(project(request), param(request, 'step_id')).run_id)
     return { data: dependencies.store.getRunGoal(project(request), runId) }
   })
+  route('GET', '/api/v1/agents/:agent_id/cache-usage', (request) => ({ data: dependencies.store.cacheUsage(project(request), param(request, 'agent_id')) }))
   route('GET', '/api/v1/agents/:agent_id/model-attempts', (request) => ({ data: dependencies.store.listAttempts(project(request), 'agent_id', param(request, 'agent_id'), page(request)) }))
   route('GET', '/api/v1/steps/:step_id/model-attempts', (request) => ({ data: dependencies.store.listAttempts(project(request), 'step_id', param(request, 'step_id'), page(request)) }))
   route('GET', '/api/v1/model-attempts/:attempt_id', (request) => ({ data: dependencies.store.getAttempt(project(request), param(request, 'attempt_id')) }))
@@ -859,7 +860,8 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
         harness_profile_version: model.harnessProfile === undefined ? 0 : profiles[model.harnessProfile]?.version ?? 0,
         context_window_tokens: model.contextWindowTokens,
         usage_reliable: model.usageReliable ?? null,
-        cache_supported: model.cacheSupported ?? null
+        cache_supported: (model.promptCache ?? provider.promptCache)?.mode !== undefined ? (model.promptCache ?? provider.promptCache)?.mode !== 'off' : model.cacheSupported ?? null,
+        prompt_cache: model.promptCache ?? provider.promptCache ?? null
       }
     }))
   return {
@@ -1290,7 +1292,7 @@ function resolveProjectId(request: FastifyRequest, fallback: string): string {
 const OPAQUE_KEYS: ReadonlySet<string> = new Set([
   'inputSchema', 'outputSchema', 'input_schema', 'output_schema',
   'input', 'content', 'details', 'payload', 'preparation', 'usage', 'metadata',
-  'answer', 'prompt', 'arguments', 'structured', 'document', 'config'
+  'answer', 'prompt', 'arguments', 'structured', 'document', 'config', 'request', 'observation'
 ])
 
 // Core mints identifiers as `<entity>_<uuid>`, so the documented field name is derivable from

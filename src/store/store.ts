@@ -2,6 +2,7 @@ import { assertContextBoundaries, assertContextTransition, boundaryMessages, con
 import { digest, id, json, now, parseJson } from '../core/codec.js'
 import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type Page, type ResultEnvelope } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
+import { estimateTokens } from '../runtime/tokenizer.js'
 import { policyPrompt } from '../runtime/policy.js'
 import { activeContextItems } from '../core/context.js'
 import type { Sqlite } from './database.js'
@@ -1308,6 +1309,7 @@ export class Store {
       const sequence = this.#count('SELECT COUNT(*) AS count FROM model_attempts WHERE agent_id = ? AND kind = ?', input.agentId, input.kind)
       this.#database.prepare(`INSERT INTO model_attempts(id, agent_id, step_id, kind, sequence, model, state, outcome, profile_id, profile_version, profile_digest, config_digest, context_revision, request_digest, preparation_json, usage_json, error_code, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'PREPARED', NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`)
         .run(attemptId, input.agentId, input.stepId, input.kind, sequence, input.model, input.profileId, input.profileVersion, input.profileDigest, input.configDigest, input.contextRevision, digest(input.request), json(input.preparation), timestamp, timestamp)
+      this.#database.prepare('UPDATE model_attempts SET request_json = ? WHERE id = ?').run(json(input.request), attemptId)
       const statement = this.#database.prepare('INSERT INTO attempt_capabilities(attempt_id, ordinal, capability_id, schema_json) VALUES (?, ?, ?, ?)')
       input.capabilities.forEach((entry, ordinal) => statement.run(attemptId, ordinal, entry.id, json(entry.schema)))
       return this.getAttempt(projectId, attemptId)
@@ -1323,16 +1325,38 @@ export class Store {
   listAttempts(projectId: string, field: 'agent_id' | 'step_id', ownerId: string, options: PageOptions): Page<Document> {
     if (field === 'agent_id') this.getAgent(projectId, ownerId)
     else this.getStep(projectId, ownerId)
-    return this.#page(`SELECT * FROM model_attempts WHERE ${field} = ?`, [ownerId], options, 'sequence DESC, id DESC')
+    return this.#page(`SELECT * FROM model_attempts WHERE ${field} = ?`, [ownerId], options, 'rowid DESC')
   }
 
-  transitionAttempt(projectId: string, attemptId: string, from: string, to: string, outcome: string | null = null, usage: Json | null = null, errorCode: string | null = null): Document {
+  latestModelAttempt(projectId: string, agentId: string, kind?: 'agent' | 'compaction', model?: string): Document | null {
+    this.getAgent(projectId, agentId)
+    const row = this.#database.prepare(`SELECT * FROM model_attempts WHERE agent_id = ? AND state != 'PREPARED' ${kind === undefined ? '' : 'AND kind = ?'} ${model === undefined ? '' : 'AND model = ?'} ORDER BY rowid DESC LIMIT 1`)
+      .get(agentId, ...(kind === undefined ? [] : [kind]), ...(model === undefined ? [] : [model])) as Row | undefined
+    return row === undefined ? null : doc(row)
+  }
+
+  cacheUsage(projectId: string, agentId: string): Document {
+    this.getAgent(projectId, agentId)
+    const row = this.#one(`SELECT COUNT(*) AS attempts,
+      SUM(CASE WHEN json_type(usage_json, '$.cache_read_tokens') = 'integer' THEN 1 ELSE 0 END) AS reported_attempts,
+      SUM(CASE WHEN json_type(usage_json, '$.cache_read_tokens') = 'integer' THEN json_extract(usage_json, '$.input_tokens') ELSE 0 END) AS reported_input_tokens,
+      SUM(json_extract(usage_json, '$.cache_read_tokens')) AS cache_read_tokens,
+      SUM(json_extract(usage_json, '$.cache_write_tokens')) AS cache_write_tokens,
+      SUM(json_extract(usage_json, '$.uncached_input_tokens')) AS uncached_input_tokens
+      FROM model_attempts WHERE agent_id = ?`, agentId)
+    const denominator = Number(row.reported_input_tokens ?? 0)
+    return { ...doc(row), unknown_attempts: Number(row.attempts) - Number(row.reported_attempts ?? 0),
+      reported_hit_ratio: denominator > 0 ? Number(row.cache_read_tokens) / denominator : null }
+  }
+
+  transitionAttempt(projectId: string, attemptId: string, from: string, to: string, outcome: string | null = null, usage: Json | null = null, errorCode: string | null = null, observation: Json | null = null): Document {
     return this.#write(projectId, refs(['model_attempt', attemptId]), () => {
       const current = this.#require('model_attempts', attemptId)
       this.#ownedAgent(String(current.agent_id), projectId)
       const result = this.#database.prepare('UPDATE model_attempts SET state = ?, outcome = ?, usage_json = ?, error_code = ?, updated_at = ? WHERE id = ? AND state = ?')
         .run(to, outcome, usage === null ? null : json(usage), errorCode, now(), attemptId, from)
       if (result.changes !== 1) fail('ATTEMPT_STATE_CONFLICT', 409, 'The ModelAttempt state changed.')
+      if (observation !== null) this.#database.prepare('UPDATE model_attempts SET observation_json = ? WHERE id = ?').run(json(observation), attemptId)
       return this.getAttempt(projectId, attemptId)
     })
   }
@@ -1793,12 +1817,48 @@ export class Store {
   }
 
   updateTodo(projectId: string, agentId: string, items: Json): Document {
+    const current = this.getTodo(projectId, agentId)
+    if (current !== null && digest(current.items ?? []) === digest(items)) return current
     return this.#write(projectId, refs(['agent_plan', agentId]), () => {
       this.getAgent(projectId, agentId)
       this.#database.prepare(`INSERT INTO agent_plans(agent_id, items_json, revision, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(agent_id) DO UPDATE SET items_json = excluded.items_json, revision = agent_plans.revision + 1, updated_at = excluded.updated_at`)
         .run(agentId, json(items), now())
       this.#touchContext(agentId)
       return doc(this.#one('SELECT * FROM agent_plans WHERE agent_id = ?', agentId))
+    })
+  }
+
+  syncTodoReminder(projectId: string, agentId: string): void {
+    const source = this.contextSource(projectId, agentId)
+    if (!source.capabilities.some((entry) => entry.capability_id === 'todo')) return
+    const state = this.#database.prepare('SELECT * FROM todo_reminder_state WHERE agent_id = ?').get(agentId) as Row | undefined
+    const cursor = Number(state?.last_context_rowid ?? 0)
+    // Count each newly projected payload once. Compact/Snip/retries must not reset or
+    // increase the cadence; locked original history remains available across restart.
+    const added = this.#all(`SELECT ci.*, ci.rowid AS context_rowid, COALESCE(w.content, ci.content) AS content
+      FROM context_items ci LEFT JOIN working_context_items w ON w.context_item_id = ci.id
+      WHERE ci.agent_id = ? AND ci.rowid > ? ORDER BY ci.rowid`, agentId, cursor)
+    let pending = Number(state?.pending_tokens ?? 0)
+    for (const item of added.map(doc)) {
+      const metadata = item.metadata as Document | null | undefined
+      if (item.visible !== true || item.locked === true || item.kind === 'compaction' || item.role === 'system' || metadata?.purpose === 'todo_reminder') continue
+      pending += estimateTokens(json(boundaryMessages([item]).map((message) => ({ role: message.role, content: message.content, ...(message.toolCalls === undefined ? {} : { toolCalls: message.toolCalls }) })) as unknown as Json)).expected
+    }
+    const messages = boundaryMessages(activeContextItems(source.items))
+    const boundaries = assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds })
+    const due = pending >= 30000 && boundaries.legalCuts.at(-1) === messages.length
+    if (added.length === 0 && !due) return
+    this.#write(projectId, refs(['agent', agentId]), () => {
+      if (due) {
+        this.#insertStandaloneContextMessage(agentId, 'user',
+          'Todo reminder: read your current checklist with todo({}). Keep the original user goal and applicable instructions in view. Maintain and update the checklist with todo({items: [...]}) as progress or instructions change; create one if needed. This reminder does not change the user goal or prove completion.',
+          'message', now(), { purpose: 'todo_reminder' })
+        pending %= 30000
+      }
+      const latest = this.#one('SELECT COALESCE(MAX(rowid), 0) AS cursor FROM context_items WHERE agent_id = ?', agentId)
+      this.#database.prepare(`INSERT INTO todo_reminder_state(agent_id, last_context_rowid, pending_tokens) VALUES (?, ?, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET last_context_rowid = excluded.last_context_rowid, pending_tokens = excluded.pending_tokens`)
+        .run(agentId, Number(latest.cursor), pending)
     })
   }
 
@@ -2295,9 +2355,9 @@ export class Store {
       'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
       'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
       'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions', 'projection_decisions', 'capability_assignments', 'capability_loads',
-      'agent_plans', 'ingress_requests', 'side_effect_ledgers'
+      'agent_plans', 'todo_reminder_state', 'ingress_requests', 'side_effect_ledgers'
     ]
-    return Object.fromEntries(tables.map((table) => [table, this.#all(`SELECT * FROM ${table}`).map(rawJson)]))
+    return Object.fromEntries(tables.map((table) => [table, this.#all(`SELECT ${table === 'context_items' ? 'rowid, *' : '*'} FROM ${table} ORDER BY rowid`).map(rawJson)]))
   }
 
   purgeArchived(projectId: string, before: string): Document {
@@ -2502,15 +2562,16 @@ export class Store {
     return this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal', targetAgentId).map(doc)
   }
 
-  #insertStandaloneContextMessage(agentId: string, role: 'system' | 'user' | 'assistant', content: string, kind: 'message' | 'compaction', timestamp: string): void {
+  #insertStandaloneContextMessage(agentId: string, role: 'system' | 'user' | 'assistant', content: string, kind: 'message' | 'compaction', timestamp: string, metadata: Json | null = null): void {
     const messageId = id('message')
     const turnGroupId = id('turn')
     const contextId = id('context')
-    this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, NULL, ?, ?, NULL, ?)`)
-      .run(messageId, agentId, role, content, timestamp)
+    this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?)`)
+      .run(messageId, agentId, role, content, metadata === null ? null : json(metadata), timestamp)
     this.#insertTurnGroup(turnGroupId, agentId, kind === 'compaction' ? 'compaction' : 'turn', 'COMPLETE', timestamp)
     this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)`)
       .run(contextId, agentId, turnGroupId, kind, messageId, role, content, this.#nextOrdinal('context_items', 'agent_id', agentId), timestamp, timestamp)
+    if (metadata !== null) this.#database.prepare('UPDATE context_items SET metadata_json = ? WHERE id = ?').run(json(metadata), contextId)
     this.#touchContext(agentId)
   }
 

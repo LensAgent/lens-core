@@ -85,7 +85,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
   const config = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
-  config.localPtc = { timeoutMs, maxToolCalls: 8 }
+  config.localPtc = { timeoutMs, maxToolCalls: 8, ...(options.nativeCapabilities === undefined ? {} : { nativeCapabilities: options.nativeCapabilities }) }
   const runtimeConfig = { current: { config, digest: 'test' } }
   const registry = new CapabilityRegistry(adapterTarget('node'))
   const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
@@ -98,6 +98,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
     resolve: () => ({ profile, contextWindowTokens: 100000, programmaticToolCallingSupported: false }),
     async *stream(request) {
       requests.push(request)
+      await options.onRequest?.({ store, project, agent, request, requests })
       assert.equal(request.programmaticToolCalling, undefined)
       assert.ok(request.tools.some(t => t.id === 'programmatic_tool_run'))
       if (requests.length === 1) {
@@ -114,7 +115,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const slow = { ...definition, id: 'slow' }
   registry.register({ definition: slow, manifest: capabilityManifest(slow), claims: () => [], adapter: { id: 'test', execute: async invocation => { await delay(10000, undefined, { signal: invocation.signal }); return { content: 'late' } } } })
   const assignment = { ask_user: 'read_only', slow: 'read_only', programmatic_tool_run: 'full_access', system_echo: 'read_only', large: 'read_only', ...policies }
-  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: assignment, loadedCapabilities: Object.keys(assignment) })
+  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: assignment, loadedCapabilities: Object.keys(assignment).filter(id => !options.initiallyUnloaded?.includes(id)) })
   t.after(async () => { await agents.close(); await calls.close(); scheduler.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
   store.enqueueMessage(project.id, agent.id, 'run local program')
   agents.wake(project.id, agent.id)
@@ -240,4 +241,34 @@ test('all configured Provider adapters send PTC as an ordinary function tool', a
     assert.ok(body.tools.every(tool => tool.type === undefined || tool.type === 'function'), adapter)
     assert.ok(!JSON.stringify(body).includes('allowed_callers'), adapter)
   }
+})
+
+
+test('PTC-only exposure hides schemas but keeps frozen nested capability access and policy', async t => {
+  let approved = false
+  const f = await fixture(t, 'return await tools.system_echo({value:17});', { system_echo: 'ask' }, 3000, {
+    nativeCapabilities: [],
+    tick({ store, project, db, calls }) {
+      const call = db.prepare("SELECT id FROM calls WHERE source = 'program' AND state = 'WAITING'").get()
+      if (call) { approved = true; store.decideCall(project.id, call.id, 'approve'); calls.dispatch(project.id, call.id) }
+    }
+  })
+  assert.equal(approved, true)
+  assert.ok(f.requests.every(request => request.tools.length === 1 && request.tools[0].id === 'programmatic_tool_run'))
+  assert.equal(f.rows.find(c => c.source === 'program').outcome, 'success')
+})
+
+
+test('loading a PTC capability affects the next frozen execution set without changing native schemas', async t => {
+  const f = await fixture(t, 'return await tools.system_echo({value:17});', {}, 3000, {
+    nativeCapabilities: [], initiallyUnloaded: ['large'],
+    onRequest({ store, project, agent, requests }) {
+      if (requests.length === 1) store.loadCapabilities(project.id, agent.id, { large: 'read_only' })
+    }
+  })
+  assert.deepEqual(f.requests[0].tools, f.requests[1].tools)
+  const attempts = f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items.map(a => f.store.getAttempt(f.project.id, a.id)).reverse()
+  assert.ok(!attempts[0].capabilities.some(c => c.capability_id === 'large'))
+  assert.ok(attempts[1].capabilities.some(c => c.capability_id === 'large'))
+  assert.equal(attempts[0].preparation.cache_plan.toolsDigest, attempts[1].preparation.cache_plan.toolsDigest)
 })

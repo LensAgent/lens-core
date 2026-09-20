@@ -23,6 +23,8 @@
   "providers": {
     "openai": {
       "adapter": "@ai-sdk/openai",
+      // Model promptCache overrides this Provider default. Explicit modes require Provider/model support.
+      "promptCache": { "mode": "implicit" },
       // Optional compactionThresholdTokens here sets a Provider default. A Model value overrides it.
       // When both are omitted: max(contextWindowTokens - 25000, contextWindowTokens * 0.95).
       "options": { "apiKey": { "env": "OPENAI_API_KEY", "optional": true } },
@@ -86,7 +88,7 @@
   "compaction": { "summaryMaxTokens": 8192 },
   "autoReview": { "timeoutMs": 30000, "goalMaxBytes": 32768 },
   "executive": { "verification": [] },
-  "providerPromptCache": { "enabled": false, "minimumEligiblePrefixTokens": 1024, "maximumBreakpoints": 4 },
+  "providerPromptCache": { "enabled": true, "minimumEligiblePrefixTokens": 1024, "maximumBreakpoints": 4 },
   "historyRetention": { "purgeMode": "manual", "purgeArchivedAfterDays": null },
   "snapshot": { "maxRuntimeEntities": 50000, "pageSizeDefault": 100, "pageSizeMax": 500 },
   "sse": { "heartbeatIntervalMs": 15000, "maxBufferedEvents": 1024, "maxBufferedBytes": 1048576 }

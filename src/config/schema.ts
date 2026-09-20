@@ -6,6 +6,14 @@ const Secret = Type.Union([
   Type.String({ minLength: 1 }),
   Type.Object({ env: Type.String({ minLength: 1 }), optional: Type.Optional(Type.Boolean()) }, { additionalProperties: false })
 ])
+const PromptCache = Type.Object({
+  mode: Type.Union([Type.Literal('off'), Type.Literal('implicit'), Type.Literal('anthropic'), Type.Literal('openai-explicit')]),
+  minimumEligiblePrefixTokens: Type.Optional(PositiveInteger),
+  maximumBreakpoints: Type.Optional(Type.Integer({ minimum: 0, maximum: 4 })),
+  positions: Type.Optional(Type.Array(Type.Union([Type.Literal('system'), Type.Literal('message'), Type.Literal('tool')]), { uniqueItems: true })),
+  ttl: Type.Optional(Type.Union([Type.Literal('5m'), Type.Literal('1h'), Type.Literal('30m')])),
+  retention: Type.Optional(Type.Union([Type.Literal('in_memory'), Type.Literal('24h')]))
+}, { additionalProperties: false })
 const Routing = Type.Object({
   retryMaxAttempts: Type.Integer({ minimum: 1, maximum: 10 }),
   fallback: Type.Array(Type.String({ minLength: 3 }))
@@ -125,6 +133,7 @@ export const ConfigSchema = Type.Object({
       baseURL: Type.Optional(Type.String({ minLength: 1 })),
       headers: Type.Optional(Type.Record(Type.String(), Type.String()))
     }, { additionalProperties: false }),
+    promptCache: Type.Optional(PromptCache),
     models: Type.Record(Type.String({ minLength: 1 }), Type.Object({
       contextWindowTokens: PositiveInteger,
       compactionThresholdTokens: Type.Optional(PositiveInteger),
@@ -132,6 +141,7 @@ export const ConfigSchema = Type.Object({
       harnessProfile: Type.Optional(Type.String({ minLength: 1 })),
       usageReliable: Type.Optional(Type.Boolean()),
       cacheSupported: Type.Optional(Type.Boolean()),
+      promptCache: Type.Optional(PromptCache),
       // Legacy Provider flag; local PTC works without it.
       programmaticToolCallingSupported: Type.Optional(Type.Boolean())
     }, { additionalProperties: false }))
@@ -148,7 +158,7 @@ export const ConfigSchema = Type.Object({
   concurrency: Type.Object({ instanceMax: PositiveInteger, perStepMax: PositiveInteger, perAdapterMax: PositiveInteger }, { additionalProperties: false }),
   worker: Type.Object({ timeoutMs: PositiveInteger, outputLimitBytes: PositiveInteger }, { additionalProperties: false }),
   contextBudget: Type.Optional(Type.Object({ outputReserveTokens: PositiveInteger, safetyMarginTokens: PositiveInteger }, { additionalProperties: false })),
-  localPtc: Type.Optional(Type.Object({ timeoutMs: PositiveInteger, maxToolCalls: PositiveInteger }, { additionalProperties: false })),
+  localPtc: Type.Optional(Type.Object({ timeoutMs: PositiveInteger, maxToolCalls: PositiveInteger, nativeCapabilities: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true })) }, { additionalProperties: false })),
   slashCommands: Type.Optional(Type.Object({ llmVisible: Type.Array(Type.Literal('compact'), { uniqueItems: true }) }, { additionalProperties: false })),
   capabilityInput: Type.Optional(Type.Object({ catalogMaxTokens: PositiveInteger, searchResultMaxTokens: PositiveInteger }, { additionalProperties: false })),
   contextProjection: Type.Optional(Type.Object({

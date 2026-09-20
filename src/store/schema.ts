@@ -141,6 +141,8 @@ CREATE TABLE IF NOT EXISTS model_attempts (
   config_digest TEXT NOT NULL,
   context_revision INTEGER NOT NULL CHECK (context_revision >= 0),
   request_digest TEXT NOT NULL,
+  request_json TEXT,
+  observation_json TEXT,
   preparation_json TEXT NOT NULL,
   usage_json TEXT,
   error_code TEXT,
@@ -281,6 +283,12 @@ CREATE TABLE IF NOT EXISTS context_overrides (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(agent_id, target_kind, target_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS todo_reminder_state (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  last_context_rowid INTEGER NOT NULL DEFAULT 0,
+  pending_tokens INTEGER NOT NULL DEFAULT 0 CHECK (pending_tokens >= 0)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS working_context_items (

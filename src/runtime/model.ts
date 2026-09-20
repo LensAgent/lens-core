@@ -3,11 +3,15 @@ import { createAnthropic } from '@ai-sdk/anthropic'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { jsonSchema, streamText, tool, type LanguageModel, type ModelMessage as AiMessage, type ToolSet } from 'ai'
-import { jsonValue, toolArguments } from '../core/codec.js'
+import { canonicalize } from 'json-canonicalize'
+import { digest, jsonValue, toolArguments } from '../core/codec.js'
 import { fail, type ModelGateway, type ModelMessage, type ModelRequest, type ModelStreamEvent, type ModelTool } from '../core/domain.js'
 import { resolveSecret, type ConfigRuntime } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
 import { resolveProfile, type ResolvedProfile } from './profile.js'
+import { record, selectCacheBreakpoints } from './cache.js'
+import { estimateTokens } from './tokenizer.js'
+import type { Json } from '../core/domain.js'
 import { assertProviderManifest, providerManifest, type AdapterTarget } from './manifests.js'
 
 export interface ResolvedModel {
@@ -32,11 +36,11 @@ export class AiModelGateway implements ModelGateway {
       contextWindowTokens: model.contextWindowTokens,
       profile: resolveProfile(config, model.harnessProfile),
       usageReliable: model.usageReliable ?? false,
-      cacheSupported: model.cacheSupported ?? false
+      cacheSupported: (model.promptCache ?? provider.promptCache)?.mode !== undefined ? (model.promptCache ?? provider.promptCache)?.mode !== 'off' : model.cacheSupported ?? false
     }
   }
 
-  async *stream(request: ModelRequest, config: HarnessConfig = this.config.current.config): AsyncIterable<ModelStreamEvent> {
+  async *stream(request: ModelRequest, config: HarnessConfig = this.config.current.config, compiled = compileModelRequest(request, config)): AsyncIterable<ModelStreamEvent> {
     assertContextBoundaries(request.messages)
     const { providerId, modelId } = splitReference(request.model)
     const providerConfig = config.providers[providerId]
@@ -45,22 +49,22 @@ export class AiModelGateway implements ModelGateway {
     assertProviderManifest(providerManifest(config, providerId), request.model, this.target)
     const resolved = createModel(providerId, modelConfig.wireModel ?? modelId, providerConfig)
     const ordinals = new Map<string, number>()
-    const toolSet = tools(request.tools)
-    const instructions = request.messages.filter((message) => message.role === 'system').map((message) => message.content).join('\n\n')
-    const conversation = request.messages.filter((message) => message.role !== 'system')
     const result = streamText({
       model: resolved.model,
-      ...(instructions.length === 0 ? {} : { instructions }),
-      ...(conversation.length === 0 ? { prompt: '' } : { messages: conversation.map(aiMessage) }),
-      tools: toolSet,
+      allowSystemInMessages: true,
+      messages: compiled.messages,
+      tools: tools(compiled.tools),
+      providerOptions: compiled.providerOptions as NonNullable<AiMessage['providerOptions']>,
+      toolChoice: compiled.toolChoice,
       maxRetries: 0,
-      ...(request.maxOutputTokens === undefined ? {} : { maxOutputTokens: request.maxOutputTokens }),
-      abortSignal: request.signal,
-      ...(request.reasoningEffort === null ? {} : { providerOptions: reasoningOptions(providerId, providerConfig.adapter, request.reasoningEffort) })
+      ...(compiled.maxOutputTokens === null ? {} : { maxOutputTokens: compiled.maxOutputTokens }),
+      abortSignal: request.signal
     })
     let ordinal = 0
+    let reportedCache: { cacheReadTokens?: number; cacheWriteTokens?: number; uncachedInputTokens?: number } | undefined
     for await (const part of result.stream) {
-      if (part.type === 'text-delta') yield { type: 'text', text: part.text }
+      if (part.type === 'start-step' && part.warnings.length > 0) yield { type: 'providerWarnings', warnings: jsonValue(part.warnings) }
+      else if (part.type === 'text-delta') yield { type: 'text', text: part.text }
       else if (part.type === 'reasoning-delta') yield { type: 'thinking', text: part.text }
       else if (part.type === 'tool-input-start') {
         const toolOrdinal = ordinal++
@@ -90,11 +94,23 @@ export class AiModelGateway implements ModelGateway {
           output: jsonValue(part.output),
           ...(part.providerExecuted === true ? { providerExecuted: true } : {})
         }
+      } else if (part.type === 'finish-step' && providerConfig.adapter !== '@ai-sdk/openai-compatible') {
+        const raw = record(part.usage.raw as Json | undefined)
+        const details = record(raw?.input_tokens_details)
+        const read = providerConfig.adapter === '@ai-sdk/openai' ? details?.cached_tokens : raw?.cache_read_input_tokens
+        const write = providerConfig.adapter === '@ai-sdk/openai' ? details?.cache_write_tokens : raw?.cache_creation_input_tokens
+        const noCache = providerConfig.adapter === '@ai-sdk/anthropic' ? raw?.input_tokens : typeof read === 'number' ? part.usage.inputTokenDetails.noCacheTokens : undefined
+        reportedCache = { ...(typeof read === 'number' ? { cacheReadTokens: read } : {}), ...(typeof write === 'number' ? { cacheWriteTokens: write } : {}), ...(typeof noCache === 'number' ? { uncachedInputTokens: noCache } : {}) }
       } else if (part.type === 'finish') {
         yield {
           type: 'usage',
           inputTokens: part.totalUsage.inputTokens ?? 0,
-          outputTokens: part.totalUsage.outputTokens ?? 0
+          outputTokens: part.totalUsage.outputTokens ?? 0,
+          ...(reportedCache ?? {
+            ...(part.totalUsage.inputTokenDetails.cacheReadTokens === undefined ? {} : { cacheReadTokens: part.totalUsage.inputTokenDetails.cacheReadTokens }),
+            ...(part.totalUsage.inputTokenDetails.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: part.totalUsage.inputTokenDetails.cacheWriteTokens }),
+            ...(part.totalUsage.inputTokenDetails.noCacheTokens === undefined ? {} : { uncachedInputTokens: part.totalUsage.inputTokenDetails.noCacheTokens })
+          })
         }
         yield { type: 'end', reason: part.finishReason }
       } else if (part.type === 'error') {
@@ -103,6 +119,114 @@ export class AiModelGateway implements ModelGateway {
         throw new Error(part.reason ?? 'Model request aborted.')
       }
     }
+  }
+}
+
+// This representation is shared by attempt diagnostics and the SDK send path.
+// Local Context identities and annotations never enter the Provider fingerprint.
+export function compileModelRequest(request: ModelRequest, config: HarnessConfig, previous?: { readonly request?: Json; readonly preparation?: Json }) {
+  assertContextBoundaries(request.messages)
+  const { providerId, modelId } = splitReference(request.model)
+  const provider = config.providers[providerId]
+  const model = provider?.models[modelId]
+  if (provider === undefined || model === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
+  const profile = resolveProfile(config, model.harnessProfile)
+  const settings = model.promptCache ?? provider.promptCache
+  const enabled = config.providerPromptCache?.enabled ?? profile.value.cache.enabledByDefault
+  const mode = enabled ? settings?.mode ?? (model.cacheSupported === true ? 'implicit' : 'off') : 'off'
+  if ((mode === 'anthropic' && provider.adapter !== '@ai-sdk/anthropic') || (mode === 'openai-explicit' && provider.adapter !== '@ai-sdk/openai')) {
+    fail('CONFIG_INVALID', 400, `Cache mode ${mode} does not match ${provider.adapter}.`)
+  }
+  if ((mode === 'anthropic' && settings?.ttl === '30m') || (mode === 'openai-explicit' && settings?.ttl !== undefined && settings.ttl !== '30m')) {
+    fail('CONFIG_INVALID', 400, `Cache TTL does not match ${mode}.`)
+  }
+  const routeDigest = digest({ providerId, model: model.wireModel ?? modelId, adapter: provider.adapter, options: provider.options as unknown as Json })
+  const rawTools = request.tools.map(({ id, description, inputSchema }) => ({ id, description, inputSchema })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  const systems = request.messages.filter((message) => message.role === 'system')
+  const logical = [...systems, ...request.messages.filter((message) => message.role !== 'system')]
+  const baselineSource = { systems: systems.map(({ role, content }) => ({ role, content })), tools: rawTools }
+  const sourceDigest = digest(baselineSource as unknown as Json)
+  const prior = record(previous?.request)
+  const savedBaseline = record(prior?.baseline)
+  const reuseBaseline = prior?.routeDigest === routeDigest && savedBaseline?.sourceDigest === sourceDigest
+  // Restore the actual finalized header, not a newly rendered variant, on restart/retry.
+  const baseline = reuseBaseline ? savedBaseline as unknown as { sourceDigest: string; messages: AiMessage[]; tools: ModelTool[] }
+    : { sourceDigest, messages: JSON.parse(canonicalize(baselineSource.systems)) as AiMessage[], tools: JSON.parse(canonicalize(rawTools)) as ModelTool[] }
+  const definitions: (ModelTool & { providerOptions?: NonNullable<AiMessage['providerOptions']> })[] = [...baseline.tools]
+  const messages = JSON.parse(canonicalize([
+    ...baseline.messages, ...request.messages.filter((message) => message.role !== 'system').map(aiMessage)
+  ])) as AiMessage[]
+  if (mode === 'openai-explicit') {
+    for (const [index, message] of messages.entries()) {
+      if (message.role !== 'tool') continue
+      messages[index] = { ...message, content: message.content.map((part) => {
+        if (part.type !== 'tool-result') return part
+        const text = part.output.type === 'json' ? canonicalize(part.output.value) : part.output.type === 'text' ? part.output.value : ''
+        return { ...part, output: { type: 'content' as const, value: [{ type: 'text' as const, text }] } }
+      }) }
+    }
+  }
+  const namespace = provider.adapter === '@ai-sdk/openai' ? 'openai' : provider.adapter === '@ai-sdk/anthropic' ? 'anthropic' : providerId
+  const providerOptions: Record<string, Record<string, Json>> = request.reasoningEffort === null ? {} : reasoningOptions(providerId, provider.adapter, request.reasoningEffort)
+  if (mode !== 'off' && provider.adapter === '@ai-sdk/openai') {
+    providerOptions[namespace] = {
+      ...providerOptions[namespace],
+      ...(request.cacheIdentity === undefined ? {} : { promptCacheKey: request.cacheIdentity }),
+      ...(mode === 'openai-explicit' ? { promptCacheOptions: { mode: 'explicit', ttl: '30m' } } : {}),
+      ...(settings?.retention === undefined ? {} : { promptCacheRetention: settings.retention })
+    }
+  }
+  const minimum = settings?.minimumEligiblePrefixTokens ?? config.providerPromptCache?.minimumEligiblePrefixTokens ?? profile.value.cache.minimumEligiblePrefixTokens
+  const maximum = Math.min(4, settings?.maximumBreakpoints ?? config.providerPromptCache?.maximumBreakpoints ?? profile.value.cache.maximumBreakpoints)
+  const toolsTokens = estimateTokens(canonicalize(definitions)).expected
+  let cumulative = toolsTokens
+  let blocks = definitions.length
+  let prefix = digest({ routeDigest, tools: definitions as unknown as Json, providerOptions })
+  const entries = messages.map((message, ordinal) => {
+    cumulative += estimateTokens(canonicalize(message)).expected
+    prefix = digest([prefix, digest(message as unknown as Json)])
+    blocks += typeof message.content === 'string' ? 1 : message.content.length
+    return { ordinal, prefixTokens: cumulative, prefixDigest: prefix, eligible: cumulative >= minimum, blocks }
+  })
+  const { breakpoints, candidates, ttls } = selectCacheBreakpoints(logical, entries, {
+    mode, maximum, minimum, positions: settings?.positions ?? ['tool', 'system', 'message'], toolsTokens, hasTools: definitions.length > 0, ttl: settings?.ttl === '1h' ? '1h' : '5m',
+    supported: messages.map((message) => typeof message.content === 'string' ? message.content.length > 0 : mode === 'anthropic' || message.role === 'tool'),
+    ...(record(previous?.preparation)?.cache_plan === undefined ? {} : { previous: record(previous?.preparation)?.cache_plan })
+  })
+  for (const ordinal of breakpoints) {
+    const ttl = ttls[ordinal]
+    if (ordinal === -1) {
+      const index = definitions.length - 1
+      const definition = definitions[index] as ModelTool
+      definitions[index] = { ...definition, providerOptions: { anthropic: { cacheControl: { type: 'ephemeral', ttl: ttl ?? '5m' } } } }
+      continue
+    }
+    const message = messages[ordinal] as AiMessage
+    const hint = mode === 'anthropic' ? { anthropic: { cacheControl: { type: 'ephemeral', ttl: ttl ?? settings?.ttl ?? '5m' } } } : { openai: { promptCacheBreakpoint: { mode: 'explicit' } } }
+    if (mode === 'openai-explicit' && message.role === 'tool') {
+      messages[ordinal] = { ...message, content: message.content.map((part, index) => {
+        if (index !== message.content.length - 1 || part.type !== 'tool-result' || part.output.type !== 'content') return part
+        const output = part.output
+        return { ...part, output: { ...output, value: output.value.map((value, i) => i === output.value.length - 1 ? { ...value, providerOptions: hint } : value) } }
+      }) }
+    } else if (message.role === 'system') messages[ordinal] = { ...message, providerOptions: hint }
+    else if (typeof message.content === 'string') messages[ordinal] = { ...message, content: [{ type: 'text', text: message.content, providerOptions: hint }] } as AiMessage
+    else messages[ordinal] = { ...message, content: message.content.map((part, index) => index === message.content.length - 1 ? { ...part, providerOptions: hint } : part) } as AiMessage
+  }
+  // This Anthropic SDK removes schemas for `none`. Keep the cacheable schema prefix;
+  // the Compactor consumer rejects every tool event and never executes one.
+  const toolChoice = request.toolChoice === 'none' && provider.adapter !== '@ai-sdk/anthropic' ? 'none' as const : 'auto' as const
+  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: definitions as unknown as Json, providerOptions, toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
+  return {
+    version: 1, model: request.model, wireModel: model.wireModel ?? modelId, adapter: provider.adapter, routeDigest,
+    baseline, messages, tools: definitions, providerOptions, toolChoice, reasoningEffort: request.reasoningEffort,
+    maxOutputTokens: request.maxOutputTokens ?? null,
+    cachePlan: { status: mode === 'off' ? 'disabled' : 'planned', mode, fingerprintVersion: 2, providerVisibleFingerprint: fingerprint,
+      hintsApplied: breakpoints.length > 0, breakpoints, candidates, ttls, entries, cacheIdentity: request.cacheIdentity ?? null,
+      model: request.model, routeDigest, systemDigest: digest(baseline.messages as unknown as Json), toolsDigest: digest(baseline.tools as unknown as Json), toolsTokens,
+      requestOptionsDigest: digest(providerOptions), baselineRestored: reuseBaseline,
+      historyIds: logical.map((message) => message.contextItemId ?? ''), historyKinds: logical.map((message) => typeof message.metadata?.purpose === 'string' ? message.metadata.purpose : message.role),
+      snippedIds: logical.filter((message) => message.metadata?.snipped === true).map((message) => message.contextItemId ?? '') }
   }
 }
 
@@ -126,12 +250,26 @@ function createModel(providerId: string, modelId: string, config: ConfigRuntime[
     return { model: createAnthropic({ ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })(modelId) }
   }
   if (config.options.baseURL === undefined) fail('CONFIG_INVALID', 503, `Provider ${providerId} requires options.baseURL.`)
-  return { model: createOpenAICompatible({ name: providerId, baseURL: config.options.baseURL, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })(modelId) }
+  return { model: createOpenAICompatible({ name: providerId, baseURL: config.options.baseURL, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }), convertUsage: compatibleUsage })(modelId) }
 }
 
-function tools(definitions: readonly ModelTool[]): ToolSet {
+function compatibleUsage(usage: Record<string, unknown> | null | undefined) {
+  const number = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+  const details = usage?.prompt_tokens_details as { cached_tokens?: unknown } | undefined
+  const outputDetails = usage?.completion_tokens_details as { reasoning_tokens?: unknown } | undefined
+  const total = number(usage?.prompt_tokens)
+  const read = number(usage?.prompt_cache_hit_tokens) ?? number(details?.cached_tokens)
+  const miss = number(usage?.prompt_cache_miss_tokens) ?? (total === undefined || read === undefined ? undefined : Math.max(0, total - read))
+  const output = number(usage?.completion_tokens)
+  const reasoning = number(outputDetails?.reasoning_tokens)
+  return { inputTokens: { total, noCache: miss, cacheRead: read, cacheWrite: undefined },
+    outputTokens: { total: output, text: output === undefined || reasoning === undefined ? undefined : Math.max(0, output - reasoning), reasoning } }
+}
+
+function tools(definitions: readonly (ModelTool & { providerOptions?: NonNullable<AiMessage['providerOptions']> })[]): ToolSet {
   return Object.fromEntries(definitions.map((definition) => [definition.id, tool({
     description: definition.description,
+    ...(definition.providerOptions === undefined ? {} : { providerOptions: definition.providerOptions }),
     inputSchema: jsonSchema(definition.inputSchema as never),
     ...(definition.outputSchema === undefined ? {} : { outputSchema: jsonSchema(definition.outputSchema as never) })
   })]))
