@@ -283,6 +283,33 @@ CREATE TABLE IF NOT EXISTS context_overrides (
   UNIQUE(agent_id, target_kind, target_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS working_context_items (
+  context_item_id TEXT PRIMARY KEY REFERENCES context_items(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  source_revision INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  snipped INTEGER NOT NULL DEFAULT 0 CHECK (snipped IN (0, 1))
+) STRICT;
+CREATE INDEX IF NOT EXISTS working_context_agent ON working_context_items(agent_id);
+
+CREATE TABLE IF NOT EXISTS working_contexts (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  source_revision INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  digest TEXT NOT NULL,
+  prefixes_json TEXT NOT NULL DEFAULT '[]',
+  messages_json TEXT,
+  request_frame_json TEXT,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS context_compactions (
+  context_item_id TEXT PRIMARY KEY REFERENCES context_items(id) ON DELETE CASCADE,
+  source_revision INTEGER NOT NULL,
+  covered_item_ids_json TEXT NOT NULL,
+  focus TEXT
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS projection_decisions (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,

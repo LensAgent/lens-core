@@ -3,6 +3,9 @@ import type { Json } from './domain.js'
 export interface ModelMessage {
   readonly role: 'system' | 'user' | 'assistant' | 'tool'
   readonly content: string
+  readonly contextItemId?: string
+  // Source annotations (including cache-prefix flags) survive Working Context transformations.
+  readonly metadata?: Readonly<Record<string, Json>>
   readonly toolCallId?: string
   readonly toolName?: string
   readonly toolCalls?: readonly {

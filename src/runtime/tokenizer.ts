@@ -32,3 +32,22 @@ export function estimateTokens(value: string): TokenEstimate {
 export function estimateRequest(value: unknown): TokenEstimate {
   return estimateTokens(JSON.stringify(value))
 }
+
+/** Longest Unicode-safe prefix/suffix within the existing estimator's expected-token budget. */
+export function tokenSlice(value: string, limit: number, fromEnd: boolean): string {
+  const slice = (length: number): string => {
+    let boundary = fromEnd ? value.length - length : length
+    const before = value.charCodeAt(boundary - 1)
+    const after = value.charCodeAt(boundary)
+    if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) boundary += fromEnd ? 1 : -1
+    return fromEnd ? value.slice(boundary) : value.slice(0, boundary)
+  }
+  let low = 0
+  let high = value.length
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2)
+    if (estimateTokens(slice(middle)).expected <= limit) low = middle
+    else high = middle - 1
+  }
+  return slice(low)
+}

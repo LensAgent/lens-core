@@ -5,7 +5,7 @@ import type { CapabilityRegistry } from './capabilities.js'
 import type { Scheduler } from './scheduler.js'
 import { McpElicitationError } from '../adapters/mcp.js'
 import type { EventBus } from './events.js'
-import { normalizeOutput } from './results.js'
+import { storeOutput } from './results.js'
 
 export class CallRuntime {
   readonly #running = new Map<string, Promise<void>>()
@@ -87,11 +87,13 @@ export class CallRuntime {
         ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
         signal: executionSignal
       }, validationArguments)
-      const normalized = normalizeOutput(output, definition.outputLimitBytes)
-      const artifactIds = await this.artifacts.save(projectId, normalized.artifacts)
+      // Hosted program calls return their raw content to the program, not a Context preview.
+      const normalized = call.source === 'program' || capabilityId === 'programmatic_tool_run'
+        ? { content: output.content, artifacts: [], truncated: false }
+        : await storeOutput(projectId, output, this.artifacts)
       if (this.store.getCall(projectId, callId).state === 'RUNNING') {
         const outcome = output.outcome ?? 'success'
-        this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, artifactIds, normalized.truncated)
+        this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated)
       }
     } catch (error) {
       let current = this.store.getCall(projectId, callId)

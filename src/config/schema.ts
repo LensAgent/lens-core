@@ -113,6 +113,7 @@ export const ConfigSchema = Type.Object({
     maxBufferBytes: Type.Optional(PositiveInteger)
   }, { additionalProperties: false }))),
   providers: Type.Record(Type.String({ minLength: 1 }), Type.Object({
+    compactionThresholdTokens: Type.Optional(PositiveInteger),
     adapter: Type.Union([
       Type.Literal('@ai-sdk/openai'),
       Type.Literal('@ai-sdk/anthropic'),
@@ -125,6 +126,7 @@ export const ConfigSchema = Type.Object({
     }, { additionalProperties: false }),
     models: Type.Record(Type.String({ minLength: 1 }), Type.Object({
       contextWindowTokens: PositiveInteger,
+      compactionThresholdTokens: Type.Optional(PositiveInteger),
       wireModel: Type.Optional(Type.String({ minLength: 1 })),
       harnessProfile: Type.Optional(Type.String({ minLength: 1 })),
       usageReliable: Type.Optional(Type.Boolean()),
@@ -153,8 +155,9 @@ export const ConfigSchema = Type.Object({
     stageVersion: Type.Optional(Type.String({ minLength: 1 }))
   }, { additionalProperties: false })),
   compaction: Type.Optional(Type.Object({
-    preservedSegmentTokens: PositiveInteger,
-    preservedSegmentBytes: PositiveInteger,
+    // Accepted for existing configuration files; the retained tail is now fixed at 5000 tokens.
+    preservedSegmentTokens: Type.Optional(PositiveInteger),
+    preservedSegmentBytes: Type.Optional(PositiveInteger),
     summaryMaxTokens: PositiveInteger
   }, { additionalProperties: false })),
   autoReview: Type.Object({ timeoutMs: PositiveInteger, goalMaxBytes: PositiveInteger }, { additionalProperties: false }),

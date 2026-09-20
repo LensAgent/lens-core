@@ -1,55 +1,33 @@
 import { canonicalize } from 'json-canonicalize'
-import { fail, type ArtifactOutput, type CapabilityOutput, type Json } from '../core/domain.js'
+import type { ArtifactOutput, CapabilityOutput, Json } from '../core/domain.js'
+import type { ArtifactStore } from './artifacts.js'
+import { estimateTokens, tokenSlice } from './tokenizer.js'
 
-export interface NormalizedOutput {
+export interface StoredOutput {
   readonly content: Json
-  readonly artifacts: readonly ArtifactOutput[]
+  readonly artifacts: readonly string[]
   readonly truncated: boolean
 }
 
-export function normalizeOutput(output: CapabilityOutput, limit: number): NormalizedOutput {
-  if (!Number.isSafeInteger(limit) || limit <= 0) fail('RESULT_NORMALIZATION_FAILED', 422, 'Capability output limit is invalid.')
-  let remaining = limit
-  let truncated = false
-  let content: Json = null
-  const artifacts: ArtifactOutput[] = []
-  const serialized = Buffer.from(typeof output.content === 'string' ? output.content : canonicalize(output.content))
-  if (serialized.byteLength <= Math.min(remaining, 65536)) {
-    content = structuredClone(output.content)
-    remaining -= serialized.byteLength
-  } else if (serialized.byteLength <= remaining) {
-    artifacts.push({
+export async function storeOutput(projectId: string, output: CapabilityOutput, store: ArtifactStore): Promise<StoredOutput> {
+  const serialized = typeof output.content === 'string' ? output.content : canonicalize(output.content)
+  const truncated = estimateTokens(serialized).expected > 12000
+  const artifacts: ArtifactOutput[] = truncated
+    ? [{
       name: typeof output.content === 'string' ? 'result.txt' : 'result.json',
       mediaType: typeof output.content === 'string' ? 'text/plain; charset=utf-8' : 'application/json',
-      bytes: serialized
-    })
-    remaining -= serialized.byteLength
-  } else if (typeof output.content === 'string') {
-    const bytes = utf8Prefix(serialized, remaining)
-    if (bytes.byteLength > 0) artifacts.push({ name: 'result.txt', mediaType: 'text/plain; charset=utf-8', bytes })
-    remaining -= bytes.byteLength
-    truncated = true
-  } else {
-    truncated = true
+      bytes: Buffer.from(serialized)
+    }]
+    : []
+  artifacts.push(...output.artifacts ?? [])
+  // Publish the complete body and attachments before making the Context preview. A failed save
+  // must fail the Call, never publish a shortened result whose original cannot be retrieved.
+  const artifactIds = await store.save(projectId, artifacts)
+  return {
+    content: truncated
+      ? `${tokenSlice(serialized, 2000, false)}\n\n[... result truncated; full content is stored in artifacts ...]\n\n${tokenSlice(serialized, 500, true)}`
+      : structuredClone(output.content),
+    artifacts: [...new Set(artifactIds)],
+    truncated
   }
-  for (const artifact of output.artifacts ?? []) {
-    if (artifact.bytes.byteLength <= remaining) {
-      artifacts.push({ ...artifact, bytes: Uint8Array.from(artifact.bytes) })
-      remaining -= artifact.bytes.byteLength
-    } else truncated = true
-  }
-  return { content, artifacts, truncated }
-}
-
-function utf8Prefix(bytes: Uint8Array, limit: number): Uint8Array {
-  for (let end = Math.min(bytes.byteLength, limit); end >= Math.max(0, limit - 3); end -= 1) {
-    const candidate = bytes.subarray(0, end)
-    try {
-      new TextDecoder('utf-8', { fatal: true }).decode(candidate)
-      return Uint8Array.from(candidate)
-    } catch {
-      // Try the previous byte boundary until the prefix is valid UTF-8.
-    }
-  }
-  return new Uint8Array()
 }

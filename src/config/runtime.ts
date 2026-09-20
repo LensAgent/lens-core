@@ -272,6 +272,8 @@ function semanticIssues(config: HarnessConfig): Json[] {
     for (const [modelId, model] of Object.entries(provider.models)) {
       if (modelId.length === 0 || modelId.includes('\n')) issue(`/providers/${providerId}/models/${modelId}`, 'Model ID is invalid.')
       if (model.harnessProfile !== undefined && !profiles.has(model.harnessProfile)) issue(`/providers/${providerId}/models/${modelId}/harnessProfile`, 'Model Harness Profile does not exist.')
+      const threshold = model.compactionThresholdTokens ?? provider.compactionThresholdTokens
+      if (threshold !== undefined && threshold > model.contextWindowTokens) issue(`/providers/${providerId}/models/${modelId}/compactionThresholdTokens`, 'The effective Compaction threshold cannot exceed the model context window.')
     }
   }
   for (const [roleName, role] of Object.entries(config.roles)) {

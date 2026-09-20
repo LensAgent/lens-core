@@ -21,7 +21,9 @@ export class KernelAdapter implements CapabilityAdapter {
       readonly modelReasoningEffort?: string
       readonly initialPrompt?: string
       readonly initialMessage?: string
-    }, signal: AbortSignal) => Promise<Document>
+      readonly compactFocus?: string
+    }, signal: AbortSignal) => Promise<Document>,
+    readonly compactAgent: (projectId: string, agentId: string, focus: string | undefined, signal: AbortSignal) => Promise<Document>
   ) {}
 
   execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
@@ -67,8 +69,7 @@ export class KernelAdapter implements CapabilityAdapter {
       return output({ answer: jsonValue(input.answer) })
     }
     if (invocation.capabilityId === 'compact') {
-      const document = this.store.compactContext(invocation.projectId, agentId, text(input.summary, 'summary'), integer(input.preserve_from_ordinal, 'preserve_from_ordinal'))
-      return output(document)
+      return this.compactAgent(invocation.projectId, agentId, typeof input.focus === 'string' ? input.focus : undefined, invocation.signal).then(output)
     }
     if (invocation.capabilityId === 'subagent_create') return this.#createSubagent(invocation.projectId, agentId, input, invocation.signal)
     if (invocation.capabilityId === 'subagent_message') return this.#messageSubagent(invocation.projectId, agentId, input)
@@ -104,6 +105,7 @@ export class KernelAdapter implements CapabilityAdapter {
       ...(typeof input.model === 'string' ? { model: input.model } : {}),
       ...(typeof input.modelReasoningEffort === 'string' ? { modelReasoningEffort: input.modelReasoningEffort } : {}),
       ...(typeof input.initialPrompt === 'string' ? { initialPrompt: input.initialPrompt } : {}),
+      ...(typeof input.focus === 'string' ? { compactFocus: input.focus } : {}),
       ...(typeof input.message === 'string' ? { initialMessage: input.message } : {})
     }, signal).then(output)
   }
@@ -157,13 +159,14 @@ const definitions: readonly CapabilityDefinition[] = [
     allow_freeform: { type: 'boolean' },
     multi_select: { type: 'boolean' }
   }, ['question']),
-  definition('compact', 'Compact context', 'Append a Context compaction summary.', 'workspace_write', { summary: stringSchema, preserve_from_ordinal: integerSchema }, ['summary', 'preserve_from_ordinal'], 'command'),
+  definition('compact', 'Compact context', 'Ask the Compactor to summarize Full Context, retaining the latest 5000 tokens. Optional focus emphasizes details to preserve.', 'workspace_write', { focus: stringSchema }, [], 'command'),
   definition('subagent_create', 'Create subagent', 'Create a child Agent in the same Task.', 'workspace_write', {
     name: stringSchema,
     forkContext: { type: 'string', enum: ['full', 'compact', 'none'] },
     model: stringSchema,
     modelReasoningEffort: stringSchema,
     initialPrompt: stringSchema,
+    focus: stringSchema,
     message: stringSchema
   }, ['name', 'forkContext']),
   definition('subagent_message', 'Message subagent', 'Send a copied Message to one child Agent.', 'workspace_write', { agent_id: stringSchema, content: stringSchema }, ['agent_id', 'content']),

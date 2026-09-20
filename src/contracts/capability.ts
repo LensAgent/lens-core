@@ -42,6 +42,20 @@ export interface ArtifactOutput {
   readonly bytes: Uint8Array
 }
 
+/** Non-PTC Result view shared by automatic Yield and manual Include. */
+export type ResultEnvelope = {
+  readonly result_id: string
+  readonly call_id: string
+  readonly outcome: string
+  readonly outcome_unknown: boolean
+  readonly error_code: string | null
+  readonly error_message: string | null
+  readonly content: Json
+  readonly artifacts: readonly string[]
+  // True means this view is shortened. Referenced Artifacts retain the body received by Core.
+  readonly truncated: boolean
+}
+
 export interface CapabilityAdapter {
   readonly id: string
   execute(invocation: CapabilityInvocation): Promise<CapabilityOutput>

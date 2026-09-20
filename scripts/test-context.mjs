@@ -1,0 +1,377 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { parse } from 'jsonc-parser'
+import { ConfigRuntime } from '../src/config/runtime.ts'
+import { openDatabase } from '../src/store/database.ts'
+import { Store } from '../src/store/store.ts'
+import { EventBus } from '../src/runtime/events.ts'
+import { ContextEngine } from '../src/runtime/context.ts'
+import { AgentRuntime } from '../src/runtime/agent.ts'
+import { KernelAdapter } from '../src/runtime/kernel-capabilities.ts'
+import { resolveProfile } from '../src/runtime/profile.ts'
+import { compactionRange, compactionThreshold } from '../src/runtime/compaction.ts'
+import { estimateTokens } from '../src/runtime/tokenizer.ts'
+
+const { AbortController, URL, structuredClone } = globalThis
+const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'lens-context-'))
+  let db = openDatabase(root, 'test.db')
+  const events = new EventBus('test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
+  let store = new Store(db, events)
+  const project = store.createProject('test', [root])
+  const workspace = store.listWorkspaces(project.id)[0]
+  const task = store.createTask(project.id, 'test')
+  const session = store.createSession(project.id, task.id, 'test')
+  const createAgent = () => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const agent = createAgent()
+  const config = structuredClone(baseline)
+  config.roles.compactor.providerRouting.retryMaxAttempts = 1
+  config.compaction = { summaryMaxTokens: 1000 }
+  config.contextBudget = { outputReserveTokens: 100, safetyMarginTokens: 100 }
+  const registry = { find: () => undefined, list: () => [] }
+  const profile = resolveProfile(config)
+  let context = new ContextEngine(store, registry)
+  const prepare = (window = 100000) => context.prepare(project.id, agent.id, config, window, profile)
+  function turn(text, results = []) {
+    store.enqueueMessage(project.id, agent.id, text)
+    const run = store.claimRun(project.id, agent.id)
+    for (const pending of run.pending) store.consumePending(project.id, pending.id)
+    for (const [index, content] of results.entries()) {
+      const toolId = `${run.step.id}-${index}`
+      store.appendToolCalls(project.id, agent.id, run.step.id, [{ id: toolId, name: 'read_file', arguments: { path: `file-${index}` } }])
+      const call = store.createCall(project.id, { workspaceId: workspace.id, agentId: agent.id, stepId: run.step.id, source: 'llm', capabilityId: 'read_file', providerCallId: toolId, callOrdinal: index, arguments: {}, effect: 'read_only', state: 'QUEUED' })
+      store.startCall(project.id, call.id)
+      store.completeCall(project.id, call.id, 'success', content)
+      store.yieldResults(project.id, agent.id, [call.id])
+    }
+    store.appendAssistantMessage(project.id, agent.id, run.step.id, 'done')
+    store.finishStep(project.id, run.step.id, 'success')
+  }
+  function runtime(stream) {
+    const gateway = { resolve: () => ({ profile, contextWindowTokens: 100000 }), stream }
+    return new AgentRuntime(store, { current: { config, digest: 'test' } }, context, gateway, registry, {}, {}, events)
+  }
+  const f = {
+    get store() { return store }, get db() { return db }, get context() { return context },
+    project, agent, config, profile, prepare, turn, runtime, createAgent,
+    async reopen() {
+      await store.close()
+      db = openDatabase(root, 'test.db')
+      store = new Store(db, events)
+      context = new ContextEngine(store, registry)
+    }
+  }
+  t.after(async () => { await store.close(); await rm(root, { recursive: true, force: true }) })
+  return f
+}
+
+function compact(f, focus, stream = async function* () { yield { type: 'text', text: 'durable summary' }; yield { type: 'end', reason: 'stop' } }) {
+  return f.runtime(stream).compact(f.project.id, f.agent.id, f.store.getAgent(f.project.id, f.agent.id).context_revision, focus, new AbortController().signal)
+}
+
+function historyForCompact(f) {
+  f.turn('OLD_FACT ' + '古'.repeat(6000))
+  f.turn('TAIL_TO_KEEP ' + '新'.repeat(6000))
+}
+
+test('threshold formula and Provider/Model override precedence', () => {
+  const config = structuredClone(baseline)
+  assert.equal(compactionThreshold(config, 'openai/gpt-5', 400000), 380000)
+  assert.equal(compactionThreshold(config, 'openai/gpt-5', 1000000), 975000)
+  config.providers.openai.compactionThresholdTokens = 300000
+  assert.equal(compactionThreshold(config, 'openai/gpt-5', 400000), 300000)
+  config.providers.openai.models['gpt-5'].compactionThresholdTokens = 320000
+  assert.equal(compactionThreshold(config, 'openai/gpt-5', 400000), 320000)
+})
+
+test('configuration accepts Provider/Model thresholds and rejects impossible values', () => {
+  const runtime = new ConfigRuntime('.')
+  const config = structuredClone(baseline)
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, true)
+  config.providers.openai.compactionThresholdTokens = 350000
+  config.providers.openai.models['gpt-5'].compactionThresholdTokens = 380000
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, true)
+  config.providers.openai.models['gpt-5'].compactionThresholdTokens = 400001
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
+  config.providers.openai.models['gpt-5'].compactionThresholdTokens = 0
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
+})
+
+test('existing Full history is populated into Working when opening a pre-Working database', async t => {
+  const f = await fixture(t)
+  f.turn('existing conversation')
+  const original = f.store.contextSource(f.project.id, f.agent.id).items
+  f.db.exec('DROP TABLE working_context_items; DROP TABLE working_contexts; DROP TABLE context_compactions;')
+  await f.reopen()
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id).items, original)
+  assert.deepEqual(f.store.workingContext(f.project.id, f.agent.id).items.map(i => i.id), original.map(i => i.id))
+})
+
+test('Snip at 60% only changes results older than the last 15; metadata and Full survive restart', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', Array.from({ length: 17 }, (_, i) => `${i} START` + '中'.repeat(2000) + 'END'))
+  const originals = f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.kind === 'result')
+  f.db.prepare('UPDATE context_items SET metadata_json = ? WHERE id = ?').run(JSON.stringify({ cache_prefix: true, providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }), originals[0].id)
+  assert.equal(f.prepare(100000).decisions.length, 0)
+  const beforeRevision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const prepared = f.prepare(50000)
+  assert.equal(prepared.decisions[0].stage, 'snip')
+  const work = f.store.workingContext(f.project.id, f.agent.id)
+  assert.equal(work.items.filter(i => i.snipped).length, 2)
+  const first = work.items.find(i => i.id === originals[0].id)
+  const payload = JSON.parse(first.content).content
+  const [head, tail] = payload.split('\n\n[... snipped; original retained in Full Context ...]\n\n')
+  assert.equal(estimateTokens(head).expected, 800)
+  assert.equal(estimateTokens(tail).expected, 400)
+  assert.equal(first.metadata.cache_prefix, true)
+  assert.equal(prepared.messages.find(m => m.contextItemId === first.id).metadata.cache_prefix, true)
+  assert.equal(f.store.getContextItem(f.project.id, first.id).content, originals[0].content)
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, beforeRevision)
+  await f.reopen()
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.find(i => i.id === first.id).content, first.content)
+  assert.equal(f.prepare(100000).messages.find(m => m.contextItemId === first.id).content, first.content)
+  f.turn('new message')
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.find(i => i.id === first.id).snipped, true)
+})
+
+test('1500-token results are not snipped and recent results are protected', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', ['中'.repeat(1500), ...Array.from({ length: 15 }, () => '新'.repeat(3000))])
+  f.prepare(50000)
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.filter(i => i.snipped).length, 0)
+})
+
+test('compact uses Full source, inserts at cutoff, retains tail and rebuilds persistent Working', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', Array.from({ length: 17 }, (_, i) => '前'.repeat(900) + `MIDDLE_FACT_${i}` + '后'.repeat(900)))
+  f.turn('TAIL_TO_KEEP ' + '新'.repeat(6000))
+  f.prepare(50000)
+  assert.ok(f.store.workingContext(f.project.id, f.agent.id).items.some(i => i.snipped))
+  let request
+  const summary = await compact(f, 'Preserve MIDDLE_FACT_0', async function* (value) {
+    request = value
+    yield { type: 'text', text: 'summary with key facts' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  const serialized = JSON.stringify(request.messages)
+  assert.ok(serialized.includes('MIDDLE_FACT_0'))
+  assert.ok(serialized.includes('Preserve MIDDLE_FACT_0'))
+  assert.ok(!serialized.includes('TAIL_TO_KEEP'))
+  assert.ok(serialized.includes('file-0'))
+  const full = f.store.contextSource(f.project.id, f.agent.id).items
+  const tail = full.find(i => i.content.startsWith('TAIL_TO_KEEP'))
+  assert.ok(summary.ordinal < tail.ordinal)
+  assert.equal(tail.locked, false)
+  const coverage = f.store.compactionSources(f.project.id, summary.id)
+  assert.ok(coverage.items.length > 0)
+  assert.ok(coverage.items.every(i => i.locked))
+  const work = f.store.workingContext(f.project.id, f.agent.id)
+  assert.equal(work.items.filter(i => i.snipped).length, 0)
+  assert.ok(work.items.some(i => i.id === summary.id))
+  assert.ok(work.messages[0].content.includes('Lens Agent'))
+  assert.ok(work.messages.some(m => m.content.startsWith('TAIL_TO_KEEP')))
+  await f.reopen()
+  assert.deepEqual(f.prepare().messages, work.messages)
+})
+
+test('range keeps whole multi-tool exchanges at the 5000-token boundary', async t => {
+  const f = await fixture(t)
+  f.turn('older ' + '旧'.repeat(6000))
+  f.turn('newer', ['新'.repeat(3000), '新'.repeat(3000)])
+  const prepared = f.prepare()
+  const range = compactionRange(prepared)
+  const retained = prepared.fullMessages.filter(m => !range.ids.includes(m.contextItemId))
+  assert.ok(retained.some(m => m.role === 'tool'))
+  for (const m of retained.filter(m => m.role === 'tool')) assert.ok(retained.some(call => call.toolCalls?.some(c => c.id === m.toolCallId)))
+  assert.ok(!range.messages.some(m => m.role === 'tool'))
+})
+
+test('successive compactions retain recursive provenance and Fork preserves the active tail', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  const first = await compact(f)
+  f.turn('SECOND_TAIL ' + '二'.repeat(6000))
+  const second = await compact(f)
+  assert.ok(f.store.compactionSources(f.project.id, second.id).covered_item_ids.includes(first.id))
+  assert.ok(f.store.compactionSources(f.project.id, first.id).items.length > 0)
+  const target = f.createAgent()
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  f.store.forkContext(f.project.id, f.agent.id, target.id, Math.max(...source.items.map(i => i.ordinal)))
+  const child = f.context.prepare(f.project.id, target.id, f.config, 100000, f.profile)
+  assert.deepEqual(child.messages.map(m => m.content), f.prepare().messages.map(m => m.content))
+  const childSummary = f.store.contextSource(f.project.id, target.id).items.find(i => i.kind === 'compaction' && !i.locked)
+  const childCoverage = f.store.compactionSources(f.project.id, childSummary.id)
+  assert.ok(childCoverage.items.every(i => i.agent_id === target.id))
+})
+
+for (const [name, summary, reason] of [['whitespace', '   ', 'stop'], ['length', 'partial', 'length'], ['missing end', 'partial', undefined]]) {
+  test(`${name} candidate cannot mutate Full or replace Working`, async t => {
+    const f = await fixture(t)
+    historyForCompact(f)
+    const before = f.prepare()
+    await assert.rejects(compact(f, undefined, async function* () {
+      yield { type: 'text', text: summary }
+      if (reason) yield { type: 'end', reason }
+    }), { code: 'COMPACTION_FAILED' })
+    assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, before.sourceRevision)
+    assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(i => i.kind === 'compaction'))
+    assert.deepEqual(f.prepare().messages, before.messages)
+  })
+}
+
+test('editing Full while the compactor streams rejects the stale candidate', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  await assert.rejects(compact(f, undefined, async function* () {
+    const item = f.store.contextSource(f.project.id, f.agent.id).items[0]
+    f.store.updateContextItem(f.project.id, item.id, item.revision, 'edited fact')
+    yield { type: 'text', text: 'stale summary' }
+    yield { type: 'end', reason: 'stop' }
+  }), { code: 'REVISION_CONFLICT' })
+  assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(i => i.kind === 'compaction'))
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items[0].content, 'edited fact')
+})
+
+test('compact tool forwards focus to the Compactor rather than accepting a supplied summary', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  let requestedFocus
+  const adapter = new KernelAdapter(f.store, {}, {}, () => {}, async () => ({}), async (projectId, agentId, focus, signal) => {
+    requestedFocus = focus
+    return f.runtime(async function* () { yield { type: 'text', text: 'model generated' }; yield { type: 'end', reason: 'stop' } }).compactFromTool(projectId, agentId, focus, signal)
+  })
+  const result = await adapter.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'compact', arguments: { focus: 'keep errors' }, signal: new AbortController().signal })
+  assert.equal(requestedFocus, 'keep errors')
+  assert.equal(result.content.content, 'model generated')
+})
+
+test('automatic model threshold invokes Compactor once before the main LLM call', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  f.config.providers.openai.models['gpt-5'].compactionThresholdTokens = 11000
+  let compactions = 0
+  let calls = 0
+  const runtime = f.runtime(async function* (request) {
+    const isCompactor = request.messages.some(m => m.content.startsWith('Summarize the durable facts'))
+    if (isCompactor) compactions += 1
+    else calls += 1
+    yield { type: 'text', text: isCompactor ? 'checkpoint' : 'TEST_ANSWER' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'continue')
+  runtime.wake(f.project.id, f.agent.id)
+  for (let i = 0; i < 100 && f.store.getAgent(f.project.id, f.agent.id).state !== 'IDLE'; i += 1) await delay(10)
+  await runtime.close()
+  assert.equal(compactions, 1)
+  assert.equal(calls, 1)
+  assert.ok(f.store.workingContext(f.project.id, f.agent.id).items.some(i => i.content === 'TEST_ANSWER'))
+})
+
+test('a cancelled candidate cannot activate a checkpoint', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  const controller = new AbortController()
+  const runtime = f.runtime(async function* () {
+    yield { type: 'text', text: 'candidate' }
+    controller.abort(new Error('cancelled during summary'))
+    yield { type: 'end', reason: 'stop' }
+  })
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  await assert.rejects(runtime.compact(f.project.id, f.agent.id, revision, undefined, controller.signal), /cancelled during summary/)
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, revision)
+  assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(i => i.kind === 'compaction'))
+})
+
+test('one assistant block with two parallel calls and results is retained atomically', () => {
+  const fullMessages = [
+    { contextItemId: 'old', role: 'user', content: '旧'.repeat(6000) },
+    { contextItemId: 'calls', role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'tool', arguments: {} }, { id: 'b', name: 'tool', arguments: {} }] },
+    { contextItemId: 'a', role: 'tool', toolCallId: 'a', toolName: 'tool', content: '甲'.repeat(3000) },
+    { contextItemId: 'b', role: 'tool', toolCallId: 'b', toolName: 'tool', content: '乙'.repeat(3000) }
+  ]
+  const source = { items: fullMessages.map((m, i) => ({ id: m.contextItemId, kind: m.role === 'tool' ? 'result' : m.toolCalls ? 'tool_calls' : 'message', role: m.role, ordinal: i * 100 })) }
+  assert.deepEqual(compactionRange({ source, fullMessages }).ids, ['old'])
+})
+
+test('Snip starts at 60 percent, not before it', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', ['中'.repeat(2000), ...Array.from({ length: 15 }, () => 'small')])
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const original = f.context.prepareSource(source, f.config, 100000, f.profile)
+  const thresholdWindow = original.estimate.expected / 0.6
+  assert.equal(f.context.prepareSource(source, f.config, Math.ceil(thresholdWindow) + 1, f.profile).decisions.length, 0)
+  assert.equal(f.context.prepareSource(source, f.config, Math.floor(thresholdWindow), f.profile).decisions[0].stage, 'snip')
+})
+
+test('compact Subagent inherits the checkpoint and 5000-token tail with parent provenance', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  f.config.roles.subagent.capabilities = []
+  const parentRevision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const runtime = f.runtime(async function* (request) {
+    assert.ok(JSON.stringify(request.messages).includes('focus for child'))
+    assert.ok(!JSON.stringify(request.messages).includes('TAIL_TO_KEEP'))
+    yield { type: 'text', text: 'child checkpoint' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  runtime.wake = () => {}
+  const created = await runtime.createSubagent(f.project.id, { parentAgentId: f.agent.id, name: 'child', forkContext: 'compact', compactFocus: 'focus for child' }, new AbortController().signal)
+  const childId = created.agent.id
+  const work = f.store.workingContext(f.project.id, childId)
+  assert.ok(work.items.some(i => i.content === 'child checkpoint'))
+  assert.ok(work.items.some(i => i.content.startsWith('TAIL_TO_KEEP')))
+  const checkpoint = work.items.find(i => i.kind === 'compaction')
+  assert.ok(f.store.compactionSources(f.project.id, checkpoint.id).items.some(i => i.content.startsWith('OLD_FACT')))
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, parentRevision)
+})
+
+test('reorder and public Fork remain valid when Compact splits a long TurnGroup', async t => {
+  const f = await fixture(t)
+  f.turn('older ' + '旧'.repeat(6000), ['新'.repeat(6000)])
+  await compact(f)
+  f.turn('another group')
+  const full = f.store.contextSource(f.project.id, f.agent.id).items
+  const movableGroups = [...new Set(full.filter(i => !i.locked).map(i => i.turn_group_id))]
+    .filter(id => !full.some(i => i.turn_group_id === id && i.locked))
+  f.store.reorderContext(f.project.id, f.agent.id, movableGroups.reverse(), f.store.getAgent(f.project.id, f.agent.id).context_revision)
+  const boundary = full.find(i => i.kind === 'result').turn_group_id
+  const fork = f.store.createContextFork(f.project.id, f.agent.id, { throughTurnGroupId: boundary, expectedContextRevision: f.store.getAgent(f.project.id, f.agent.id).context_revision, name: 'fork', model: 'openai/gpt-5', modelReasoningEffort: 'none' })
+  assert.ok(fork)
+})
+
+test('a legacy end-appended checkpoint is replaced at the actual retained-tail cutoff', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  const first = await compact(f)
+  const tail = f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.ordinal > first.ordinal)
+  f.db.transaction(() => {
+    f.db.prepare('UPDATE context_items SET ordinal = 1000000 WHERE id = ?').run(first.id)
+    for (const item of tail) f.db.prepare('UPDATE context_items SET ordinal = ordinal - 1 WHERE id = ?').run(item.id)
+    f.db.prepare('UPDATE context_items SET ordinal = ? WHERE id = ?').run(Math.max(...tail.map(i => i.ordinal)), first.id)
+    f.db.prepare('UPDATE agents SET context_revision = context_revision + 1 WHERE id = ?').run(f.agent.id)
+  })()
+  await f.reopen()
+  const second = await compact(f)
+  const retained = f.store.contextSource(f.project.id, f.agent.id).items.find(i => i.content.startsWith('TAIL_TO_KEEP'))
+  assert.ok(second.ordinal < retained.ordinal)
+  assert.ok(f.store.compactionSources(f.project.id, second.id).covered_item_ids.includes(first.id))
+})
+
+test('Working digest tracks changes to preserved system prefixes', async t => {
+  const f = await fixture(t)
+  f.turn('hello')
+  f.prepare()
+  const previous = f.store.workingContext(f.project.id, f.agent.id).digest
+  const profile = structuredClone(f.profile)
+  profile.value.systemPrompt.content = 'A different system prefix'
+  f.context.prepare(f.project.id, f.agent.id, f.config, 100000, profile)
+  const next = f.store.workingContext(f.project.id, f.agent.id)
+  assert.notEqual(next.digest, previous)
+  assert.equal(next.prefixes[0].content, 'A different system prefix')
+})

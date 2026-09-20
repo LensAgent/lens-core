@@ -23,7 +23,8 @@ const ADDED_COLUMNS: readonly { readonly table: string; readonly column: string;
   // and malformed Tool block read as one indistinguishable `RUNTIME_FAILED`, and `RunDetail.error.message`
   // could only repeat the code back.
   { table: 'runs', column: 'error_message', definition: 'TEXT' },
-  { table: 'steps', column: 'error_message', definition: 'TEXT' }
+  { table: 'steps', column: 'error_message', definition: 'TEXT' },
+  { table: 'context_items', column: 'metadata_json', definition: 'TEXT' }
 ]
 
 function addColumns(database: Sqlite): void {

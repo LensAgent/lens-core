@@ -99,7 +99,8 @@ export class ProjectRuntimes {
       registry,
       this.config,
       (targetProjectId, agentId) => this.get(targetProjectId).agents.wake(targetProjectId, agentId),
-      (targetProjectId, input, signal) => this.get(targetProjectId).agents.createSubagent(targetProjectId, input, signal)
+      (targetProjectId, input, signal) => this.get(targetProjectId).agents.createSubagent(targetProjectId, input, signal),
+      (targetProjectId, agentId, focus, signal) => this.get(targetProjectId).agents.compactFromTool(targetProjectId, agentId, focus, signal)
     )
     for (const capability of kernelCapabilities(kernel)) registry.register(capability)
     const refreshSkills = (): void => {

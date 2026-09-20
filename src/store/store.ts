@@ -1,7 +1,8 @@
 import { digest, id, json, now, parseJson } from '../core/codec.js'
-import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type Page } from '../core/domain.js'
+import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type Page, type ResultEnvelope } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
 import { policyPrompt } from '../runtime/policy.js'
+import { activeContextItems } from '../core/context.js'
 import type { Sqlite } from './database.js'
 import type { EventLog } from './event-log.js'
 
@@ -50,6 +51,9 @@ export class Store {
     this.#database = database
     this.#events = events
     this.#eventLog = eventLog
+    this.#database.transaction(() => {
+      for (const row of this.#all('SELECT id FROM agents')) this.#syncWorkingContext(String(row.id))
+    })()
   }
 
   async close(): Promise<void> {
@@ -501,11 +505,11 @@ export class Store {
   }
 
   /**
-   * 02A `AgentSessionRuntimeSummary`. Only `context_revision` is stored today; the Work Context and
-   * token-estimate fields have no column yet, so they report `null` rather than a fabricated value.
+   * 02A `AgentSessionRuntimeSummary`. Source and Working Context revisions are independent.
    */
   #agentRuntime(agent: Document): Document {
     const agentId = stringField(agent.id)
+    const working = this.#database.prepare('SELECT revision, digest FROM working_contexts WHERE agent_id = ?').get(agentId) as Row | undefined
     const pending = this.#all('SELECT COUNT(*) AS count, MAX(ordinal) AS high FROM pending_messages WHERE agent_id = ?', agentId)[0]
     return {
       session_id: agent.session_id ?? null,
@@ -515,8 +519,8 @@ export class Store {
       context_high_water: this.#count('SELECT COUNT(*) AS count FROM context_items WHERE agent_id = ?', agentId),
       pending_seq_high_water: Number(pending?.high ?? 0),
       pending_revision: Number(pending?.count ?? 0),
-      work_context_revision: null,
-      work_context_digest: null,
+      work_context_revision: working === undefined ? null : Number(working.revision),
+      work_context_digest: working === undefined ? null : String(working.digest),
       request_context_frame_digest: null,
       token_estimate: null
     }
@@ -810,6 +814,10 @@ export class Store {
     readonly loadedCapabilities: readonly string[]
     readonly forkContext: 'full' | 'compact' | 'none'
     readonly compactSummary?: string
+    readonly compactCoveredItemIds?: readonly string[]
+    readonly compactRetainedItemIds?: readonly string[]
+    readonly compactFocus?: string
+    readonly expectedParentContextRevision?: number
     readonly initialPrompt?: string
     readonly initialMessage?: string
     readonly ingress?: IngressCommand
@@ -830,6 +838,7 @@ export class Store {
       ...(queuedIds === null ? [] : messageRefs(queuedIds))
     ]
     return this.#write(projectId, refs(...changes), () => {
+      if (input.expectedParentContextRevision !== undefined && this.getAgent(projectId, parentAgentId).context_revision !== input.expectedParentContextRevision) fail('REVISION_CONFLICT', 409, 'Parent Context changed while preparing the Subagent.')
       const timestamp = now()
       this.#insertAgent(projectId, agentId, {
         taskId: stringField(parent.task_id),
@@ -844,10 +853,18 @@ export class Store {
         loadedCapabilities: input.loadedCapabilities
       }, timestamp)
       if (input.forkContext === 'full') {
-        const boundary = this.#database.prepare(`SELECT MAX(ordinal) AS ordinal FROM context_items WHERE agent_id = ? AND turn_group_id IN (SELECT id FROM context_turn_groups WHERE agent_id = ? AND state = 'COMPLETE')`).get(parentAgentId, parentAgentId) as Row
-        if (boundary.ordinal !== null) this.#copyContextRange(parentAgentId, agentId, Number(boundary.ordinal), timestamp)
+        const completed = this.contextSource(projectId, parentAgentId, true).items
+        if (completed.length > 0) this.#copyContextRange(parentAgentId, agentId, Math.max(...completed.map((item) => Number(item.ordinal))), timestamp, completed.map((item) => stringField(item.id)))
       } else if (input.forkContext === 'compact' && input.compactSummary !== undefined) {
         this.#insertStandaloneContextMessage(agentId, 'system', input.compactSummary, 'compaction', timestamp)
+        const checkpoint = this.#one("SELECT id FROM context_items WHERE agent_id = ? AND kind = 'compaction'", agentId)
+        this.#database.prepare('INSERT INTO context_compactions(context_item_id, source_revision, covered_item_ids_json, focus) VALUES (?, ?, ?, ?)')
+          .run(checkpoint.id, Number(parent.context_revision), json(input.compactCoveredItemIds ?? []), input.compactFocus ?? null)
+        const retained = input.compactRetainedItemIds ?? []
+        if (retained.length > 0) {
+          const through = Math.max(...retained.map((itemId) => Number(this.#require('context_items', itemId).ordinal)))
+          this.#copyContextRange(parentAgentId, agentId, through, timestamp, retained)
+        }
       }
       if (input.initialPrompt !== undefined) this.#insertStandaloneContextMessage(agentId, 'system', input.initialPrompt, 'message', timestamp)
       const queued = queuedIds === null || input.initialMessage === undefined
@@ -1626,10 +1643,9 @@ export class Store {
 
   /**
    * 02A `ResultDocument`. One `content_json` column becomes `text` or `structured` according to its
-   * JSON type, which is the same split `normalizeOutput` makes when it decides what to store: a
-   * Capability producing prose stores a string, one producing records stores an object or array, and
-   * either is `null` here when the payload was too large to inline and became an Artifact instead.
-   * That is why a client reading a large Result has to fall back to `artifact_ids` and ART-01.
+   * JSON type. Short results retain their original type; long non-PTC results carry a text preview
+   * and full-body Artifact. Earlier results may have null content with only an Artifact reference.
+   * Clients reading the full large Result use `artifact_ids` and ART-01.
    *
    * `error_code` stays off the wire here because the documented shape does not carry it; a failed
    * Call reports its code on `CallSummary.error_code`.
@@ -1655,6 +1671,7 @@ export class Store {
 
   includeResult(projectId: string, resultId: string, agentId: string, expectedContextRevision: number): Document {
     const result = this.getResult(projectId, resultId)
+    const call = this.#require('calls', stringField(result.call_id))
     const contextId = id('context')
     const turnGroupId = id('turn')
     const timestamp = now()
@@ -1664,7 +1681,7 @@ export class Store {
       const ordinal = this.#nextOrdinal('context_items', 'agent_id', agentId)
       this.#insertTurnGroup(turnGroupId, agentId, 'included', 'COMPLETE', timestamp)
       this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, 'result', ?, 'tool', ?, ?, 1, 0, 0, ?, ?)`)
-        .run(contextId, agentId, turnGroupId, resultId, json({ content: result.content ?? null, artifacts: result.artifacts ?? [], truncated: result.truncated === true }), ordinal, timestamp, timestamp)
+        .run(contextId, agentId, turnGroupId, resultId, this.#resultContextContent(call, result), ordinal, timestamp, timestamp)
       this.#touchContext(agentId)
       return this.getContextItem(projectId, contextId)
     })
@@ -1709,13 +1726,45 @@ export class Store {
     return this.#page('SELECT * FROM context_items WHERE agent_id = ?', [agentId], options, order)
   }
 
-  contextSource(projectId: string, agentId: string): { readonly agent: Document; readonly items: readonly Document[]; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
+  contextSource(projectId: string, agentId: string, completedOnly = false): { readonly agent: Document; readonly items: readonly Document[]; readonly workingItems: readonly Document[]; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
+    const items = this.#all(`SELECT * FROM context_items WHERE agent_id = ? AND visible = 1 ${completedOnly ? "AND turn_group_id IN (SELECT id FROM context_turn_groups WHERE state = 'COMPLETE')" : ''} ORDER BY ordinal, id`, agentId).map(doc)
+    const ids = new Set(items.map((item) => item.id))
     return {
       agent: this.getAgent(projectId, agentId),
-      items: this.#all('SELECT * FROM context_items WHERE agent_id = ? AND visible = 1 ORDER BY ordinal, id', agentId).map(doc),
+      items,
+      workingItems: this.#workingItems(agentId).filter((item) => ids.has(item.id)),
       overrides: this.#all('SELECT * FROM context_overrides WHERE agent_id = ? ORDER BY created_at, id', agentId).map(doc),
       capabilities: this.listCapabilities(projectId, agentId).filter((entry) => entry.loaded === true)
     }
+  }
+
+  workingContext(projectId: string, agentId: string): Document {
+    this.getAgent(projectId, agentId)
+    const state = this.#database.prepare('SELECT * FROM working_contexts WHERE agent_id = ?').get(agentId) as Row | undefined
+    return { ...(state === undefined ? {} : doc(state)), items: this.#workingItems(agentId) }
+  }
+
+  saveWorkingContext(projectId: string, agentId: string, sourceRevision: number, edits: readonly { readonly id: string; readonly content: string }[], messages: Json, prefixes: Json, requestFrame: Json): void {
+    const state = this.workingContext(projectId, agentId)
+    const messageJson = json(messages)
+    if (edits.length === 0 && json(state.messages ?? null) === messageJson && json(state.request_frame ?? null) === json(requestFrame)) return
+    this.#write(projectId, refs(['agent', agentId]), () => {
+      if (this.getAgent(projectId, agentId).context_revision !== sourceRevision) fail('REVISION_CONFLICT', 409, 'Context changed before Working Context publication.')
+      const update = this.#database.prepare('UPDATE working_context_items SET content = ?, snipped = 1 WHERE agent_id = ? AND context_item_id = ?')
+      for (const edit of edits) {
+        if (update.run(edit.content, agentId, edit.id).changes !== 1) fail('CONTEXT_ITEM_CONFLICT', 409, 'A Working Context source is no longer active.')
+      }
+      this.#database.prepare('UPDATE working_contexts SET revision = revision + 1, digest = ?, messages_json = ?, prefixes_json = ?, request_frame_json = ?, updated_at = ? WHERE agent_id = ?')
+        .run(digest({ items: this.#workingItems(agentId), prefixes }), messageJson, json(prefixes), json(requestFrame), now(), agentId)
+    })
+  }
+
+  compactionSources(projectId: string, contextItemId: string): Document {
+    this.getContextItem(projectId, contextItemId)
+    const row = this.#database.prepare('SELECT * FROM context_compactions WHERE context_item_id = ?').get(contextItemId) as Row | undefined
+    if (row === undefined) return { context_item_id: contextItemId, covered_item_ids: [], coverage_known: false }
+    const record = doc(row)
+    return { ...record, coverage_known: true, items: strings(record.covered_item_ids ?? []).map((itemId) => this.getContextItem(projectId, itemId)) }
   }
 
   getPlan(projectId: string, agentId: string): Document | null {
@@ -1749,8 +1798,7 @@ export class Store {
       const timestamp = now()
       this.#database.prepare('UPDATE context_items SET content = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
         .run(content, timestamp, contextItemId)
-      this.#database.prepare('UPDATE agents SET context_revision = context_revision + 1, revision = revision + 1, updated_at = ? WHERE id = ?')
-        .run(timestamp, agentId)
+      this.#touchContext(agentId)
       return this.getContextItem(projectId, contextItemId)
     })
   }
@@ -1777,18 +1825,27 @@ export class Store {
       if (agent.context_revision !== expectedContextRevision) fail('REVISION_CONFLICT', 409, 'The Context changed before this command was applied.')
       const current = this.#all(`SELECT g.id FROM context_turn_groups g WHERE g.agent_id = ? AND g.state = 'COMPLETE' AND NOT EXISTS (SELECT 1 FROM context_items i WHERE i.turn_group_id = g.id AND i.locked = 1) ORDER BY g.ordinal`, agentId).map((row) => String(row.id))
       if (current.length !== turnGroupIds.length || current.some((entry) => !turnGroupIds.includes(entry)) || new Set(turnGroupIds).size !== turnGroupIds.length) fail('CONTEXT_SET_MISMATCH', 409, 'The complete unlocked TurnGroup order is required.')
-      const lockedCount = this.#count('SELECT COUNT(*) AS count FROM context_items WHERE agent_id = ? AND locked = 1', agentId)
-      const lockedGroups = this.#count(`SELECT COUNT(*) AS count FROM context_turn_groups g WHERE g.agent_id = ? AND EXISTS (SELECT 1 FROM context_items i WHERE i.turn_group_id = g.id AND i.locked = 1)`, agentId)
-      const move = this.#database.prepare('UPDATE context_items SET ordinal = ordinal + 1000000000 WHERE turn_group_id = ?')
-      for (const groupId of turnGroupIds) move.run(groupId)
-      const updateItem = this.#database.prepare('UPDATE context_items SET ordinal = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+      // A Compact boundary may split a TurnGroup. Reuse only movable slots, leaving archived
+      // rows and the retained part of a partially locked group in place.
+      const movable = new Set(current)
+      const slots = this.#all('SELECT ordinal, turn_group_id FROM context_items WHERE agent_id = ? ORDER BY ordinal', agentId)
+        .filter((row) => movable.has(String(row.turn_group_id))).map((row) => Number(row.ordinal))
+      const groupSlots = this.#all('SELECT id, ordinal FROM context_turn_groups WHERE agent_id = ? ORDER BY ordinal', agentId)
+        .filter((row) => movable.has(String(row.id))).map((row) => Number(row.ordinal))
+      const offset = this.#nextOrdinal('context_items', 'agent_id', agentId)
+      const move = this.#database.prepare('UPDATE context_items SET ordinal = ordinal + ? WHERE turn_group_id = ?')
+      for (const groupId of turnGroupIds) move.run(offset, groupId)
+      const moveGroup = this.#database.prepare('UPDATE context_turn_groups SET ordinal = ordinal + ? WHERE id = ?')
+      const groupOffset = this.#nextOrdinal('context_turn_groups', 'agent_id', agentId)
+      for (const groupId of turnGroupIds) moveGroup.run(groupOffset, groupId)
+      const updateItem = this.#database.prepare('UPDATE context_items SET ordinal = ?, updated_at = ? WHERE id = ?')
       const updateGroup = this.#database.prepare('UPDATE context_turn_groups SET ordinal = ?, revision = revision + 1 WHERE id = ?')
-      let ordinal = lockedCount
-      for (const [groupOffset, groupId] of turnGroupIds.entries()) {
-        updateGroup.run(lockedGroups + groupOffset, groupId)
+      let slot = 0
+      for (const [index, groupId] of turnGroupIds.entries()) {
+        updateGroup.run(groupSlots[index], groupId)
         for (const row of this.#all('SELECT id FROM context_items WHERE turn_group_id = ? ORDER BY turn_group_ordinal', groupId)) {
-          updateItem.run(ordinal, now(), row.id)
-          ordinal += 1
+          updateItem.run(slots[slot], now(), row.id)
+          slot += 1
         }
       }
       this.#touchContext(agentId)
@@ -1873,18 +1930,32 @@ export class Store {
     })
   }
 
-  compactContext(projectId: string, agentId: string, summary: string, preserveFromOrdinal: number): Document {
+  compactContext(projectId: string, agentId: string, summary: string, coveredItemIds: readonly string[], expectedContextRevision: number, focus?: string, expectedAgentRevision?: number): Document {
     const contextId = id('context')
     const turnGroupId = id('turn')
     const timestamp = now()
     return this.#write(projectId, refs(['turn_group', turnGroupId], ['context_item', contextId], ['agent', agentId]), () => {
-      this.getAgent(projectId, agentId)
-      this.#database.prepare('UPDATE context_items SET locked = 1, revision = revision + 1, updated_at = ? WHERE agent_id = ? AND ordinal < ?')
-        .run(timestamp, agentId, preserveFromOrdinal)
-      const ordinal = this.#nextOrdinal('context_items', 'agent_id', agentId)
+      const agent = this.getAgent(projectId, agentId)
+      if (agent.context_revision !== expectedContextRevision) fail('REVISION_CONFLICT', 409, 'Context changed while Compaction was running.')
+      if (expectedAgentRevision !== undefined && agent.revision !== expectedAgentRevision) fail('REVISION_CONFLICT', 409, 'Agent state changed while Compaction was running.')
+      if (summary.trim().length === 0 || coveredItemIds.length === 0) fail('COMPACTION_INVALID', 422, 'Compaction requires a nonempty summary and source range.')
+      const active = activeContextItems(this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal', agentId).map(doc))
+        .filter((item) => !(item.kind === 'message' && item.role === 'system'))
+      const covered = active.slice(0, coveredItemIds.length)
+      if (covered.length !== coveredItemIds.length || covered.some((item, index) => item.id !== coveredItemIds[index])) fail('CONTEXT_SET_MISMATCH', 409, 'Compaction must cover an active history prefix.')
+      const firstRetained = active[coveredItemIds.length]
+      const ordinal = firstRetained === undefined ? Math.max(...covered.map((item) => Number(item.ordinal))) + 1 : Number(firstRetained.ordinal)
+      const lock = this.#database.prepare('UPDATE context_items SET locked = 1, revision = revision + 1, updated_at = ? WHERE id = ?')
+      for (const itemId of coveredItemIds) lock.run(timestamp, itemId)
+      // Insert at the cutoff, before the retained tail. Descending moves respect the unique ordinal.
+      const shift = this.#database.prepare('UPDATE context_items SET ordinal = ordinal + 1 WHERE id = ?')
+      for (const row of this.#all('SELECT id FROM context_items WHERE agent_id = ? AND ordinal >= ? ORDER BY ordinal DESC', agentId, ordinal)) shift.run(row.id)
       this.#insertTurnGroup(turnGroupId, agentId, 'compaction', 'COMPLETE', timestamp)
       this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, 'compaction', ?, 'system', ?, ?, 1, 0, 0, ?, ?)`)
         .run(contextId, agentId, turnGroupId, contextId, summary, ordinal, timestamp, timestamp)
+      this.#database.prepare('INSERT INTO context_compactions(context_item_id, source_revision, covered_item_ids_json, focus) VALUES (?, ?, ?, ?)')
+        .run(contextId, expectedContextRevision, json(coveredItemIds), focus ?? null)
+      this.#database.prepare('DELETE FROM working_context_items WHERE agent_id = ?').run(agentId)
       this.#touchContext(agentId)
       return this.getContextItem(projectId, contextId)
     })
@@ -1911,7 +1982,7 @@ export class Store {
       if (source.context_revision !== input.expectedContextRevision) fail('FORK_SOURCE_CHANGED', 409, 'The source Context changed before Fork.')
       const boundary = this.#require('context_turn_groups', input.throughTurnGroupId)
       if (boundary.agent_id !== sourceAgentId || boundary.state !== 'COMPLETE') fail('CONTEXT_GROUP_INVALID', 409, 'Context Fork requires a complete source TurnGroup.')
-      if (this.#count('SELECT COUNT(*) AS count FROM context_items WHERE turn_group_id = ? AND locked = 1', input.throughTurnGroupId) !== 0) fail('CONTEXT_LOCKED', 409, 'The Context Fork boundary is locked.')
+      if (this.#count('SELECT COUNT(*) AS count FROM context_items WHERE turn_group_id = ? AND locked = 0', input.throughTurnGroupId) === 0) fail('CONTEXT_LOCKED', 409, 'The Context Fork boundary is locked.')
       const throughOrdinal = Number(this.#one('SELECT MAX(ordinal) AS ordinal FROM context_items WHERE turn_group_id = ?', input.throughTurnGroupId).ordinal)
       const taskId = stringField(source.task_id)
       const timestamp = now()
@@ -2041,8 +2112,7 @@ export class Store {
         const contextId = id('context')
         const ordinal = this.#nextOrdinal('context_items', 'agent_id', agentId)
         const groupOrdinal = this.#nextOrdinal('context_items', 'turn_group_id', turnGroupId)
-        const artifacts = this.#all('SELECT artifact_id FROM result_artifacts WHERE result_id = ? ORDER BY artifact_id', result.id).map((row) => String(row.artifact_id))
-        const content = json({ content: parseJson(String(result.content_json)), artifacts, truncated: Number(result.truncated) === 1 })
+        const content = this.#resultContextContent(call, doc(result))
         this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, tool_call_id, tool_name, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'result', ?, 'tool', ?, ?, ?, ?, 1, 0, 0, ?, ?)`)
           .run(contextId, agentId, turnGroupId, groupOrdinal, String(result.id), content, call.provider_call_id, String(call.capability_id), ordinal, timestamp, timestamp)
         yielded.push({ ...doc(result), tool_call_id: call.provider_call_id, tool_name: String(call.capability_id) })
@@ -2050,6 +2120,23 @@ export class Store {
       this.#touchContext(agentId)
       return yielded
     })
+  }
+
+  #resultContextContent(call: Row, result: Document): string {
+    const artifacts = this.#all('SELECT artifact_id FROM result_artifacts WHERE result_id = ? ORDER BY artifact_id', result.id).map((row) => String(row.artifact_id))
+    const view = { content: result.content ?? null, artifacts, truncated: result.truncated === true }
+    // PTC roots retain their existing protocol result; nested program results are not auto-yielded.
+    if (call.source === 'program' || call.capability_id === 'programmatic_tool_run') return json(view)
+    const envelope: ResultEnvelope = {
+      result_id: stringField(result.id),
+      call_id: String(call.id),
+      outcome: stringField(result.outcome),
+      outcome_unknown: Number(call.outcome_unknown) === 1,
+      error_code: result.error_code === null ? null : stringField(result.error_code),
+      error_message: result.error_message === null ? null : stringField(result.error_message),
+      ...view
+    }
+    return json(envelope)
   }
 
   cancelAgent(projectId: string, agentId: string): readonly Document[] {
@@ -2098,7 +2185,7 @@ export class Store {
       'instance', 'projects', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'messages',
       'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
       'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
-      'context_items', 'context_overrides', 'projection_decisions', 'capability_assignments', 'capability_loads',
+      'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions', 'projection_decisions', 'capability_assignments', 'capability_loads',
       'agent_plans', 'ingress_requests', 'side_effect_ledgers'
     ]
     return Object.fromEntries(tables.map((table) => [table, this.#all(`SELECT * FROM ${table}`).map(rawJson)]))
@@ -2257,13 +2344,15 @@ export class Store {
       assign.run(agentId, capabilityId, policy, timestamp)
       if (input.loadedCapabilities.includes(capabilityId)) load.run(agentId, capabilityId, timestamp)
     }
+    this.#syncWorkingContext(agentId)
     return this.getAgent(projectId, agentId)
   }
 
-  #copyContextRange(sourceAgentId: string, targetAgentId: string, throughOrdinal: number, timestamp: string): readonly Document[] {
-    const boundary = this.#database.prepare(`SELECT MAX(ordinal) AS ordinal FROM context_items WHERE agent_id = ? AND kind = 'compaction' AND ordinal <= ?`).get(sourceAgentId, throughOrdinal) as Row
-    const fromOrdinal = boundary.ordinal === null ? 0 : Number(boundary.ordinal)
-    const source = this.#all('SELECT * FROM context_items WHERE agent_id = ? AND ordinal >= ? AND ordinal <= ? AND visible = 1 ORDER BY ordinal', sourceAgentId, fromOrdinal, throughOrdinal)
+  #copyContextRange(sourceAgentId: string, targetAgentId: string, throughOrdinal: number, timestamp: string, selectedIds?: readonly string[]): readonly Document[] {
+    // Copy archived Full Context too, so checkpoint provenance survives independently of the parent.
+    const selected = selectedIds === undefined ? undefined : new Set(selectedIds)
+    const source = this.#all('SELECT * FROM context_items WHERE agent_id = ? AND ordinal <= ? AND visible = 1 ORDER BY ordinal', sourceAgentId, throughOrdinal)
+      .filter((row) => selected === undefined || selected.has(String(row.id)))
     if (source.length === 0 || Number(source.at(-1)?.ordinal) !== throughOrdinal) fail('CONTEXT_GROUP_INVALID', 409, 'The Context fork boundary does not exist.')
     const lastGroupId = String(source.at(-1)?.turn_group_id)
     if (this.#count('SELECT COUNT(*) AS count FROM context_items WHERE turn_group_id = ? AND ordinal > ?', lastGroupId, throughOrdinal) !== 0) fail('CONTEXT_GROUP_INVALID', 409, 'Context Fork must end at a complete TurnGroup boundary.')
@@ -2275,10 +2364,11 @@ export class Store {
       groupIds.set(sourceGroupId, targetGroupId)
       this.#insertTurnGroup(targetGroupId, targetAgentId, String(group.kind), 'COMPLETE', timestamp)
     }
-    const insert = this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, tool_call_id, tool_name, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`)
+    const insert = this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, tool_call_id, tool_name, ordinal, visible, locked, revision, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
+    const contextIds = new Map(source.map((row) => [String(row.id), id('context')]))
     let ordinal = this.#nextOrdinal('context_items', 'agent_id', targetAgentId)
     for (const row of source) {
-      const contextId = id('context')
+      const contextId = contextIds.get(String(row.id)) as string
       let sourceId = String(row.source_id)
       if (row.kind === 'message') {
         const messageId = id('message')
@@ -2288,7 +2378,13 @@ export class Store {
       } else if (row.kind !== 'result') sourceId = contextId
       const targetGroupId = groupIds.get(String(row.turn_group_id))
       if (targetGroupId === undefined) fail('DATABASE_CORRUPT', 503, 'A Context TurnGroup mapping is missing.')
-      insert.run(contextId, targetAgentId, targetGroupId, row.turn_group_ordinal, row.kind, sourceId, row.role, row.content, row.tool_call_id, row.tool_name, ordinal, row.visible, timestamp, timestamp)
+      insert.run(contextId, targetAgentId, targetGroupId, row.turn_group_ordinal, row.kind, sourceId, row.role, row.content, row.tool_call_id, row.tool_name, ordinal, row.visible, row.locked, timestamp, timestamp, row.metadata_json)
+      const coverage = this.#database.prepare('SELECT * FROM context_compactions WHERE context_item_id = ?').get(row.id) as Row | undefined
+      if (coverage !== undefined) {
+        const coveredIds = strings(parseJson(String(coverage.covered_item_ids_json))).map((itemId) => contextIds.get(itemId) ?? itemId)
+        this.#database.prepare('INSERT INTO context_compactions(context_item_id, source_revision, covered_item_ids_json, focus) VALUES (?, ?, ?, ?)')
+          .run(contextId, 0, json(coveredIds), coverage.focus)
+      }
       ordinal += 1
     }
     this.#touchContext(targetAgentId)
@@ -2438,6 +2534,32 @@ export class Store {
   #touchContext(agentId: string): void {
     this.#database.prepare('UPDATE agents SET context_revision = context_revision + 1, revision = revision + 1, updated_at = ? WHERE id = ?')
       .run(now(), agentId)
+    this.#syncWorkingContext(agentId)
+  }
+
+  #workingItems(agentId: string): readonly Document[] {
+    return this.#all(`SELECT c.*, w.content AS content, w.snipped AS snipped FROM working_context_items w
+      JOIN context_items c ON c.id = w.context_item_id WHERE w.agent_id = ? ORDER BY c.ordinal, c.id`, agentId).map(doc)
+  }
+
+  #syncWorkingContext(agentId: string): void {
+    const active = activeContextItems(this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal, id', agentId).map(doc))
+    const ids = new Set(active.map((item) => stringField(item.id)))
+    const remove = this.#database.prepare('DELETE FROM working_context_items WHERE context_item_id = ?')
+    for (const row of this.#all('SELECT context_item_id FROM working_context_items WHERE agent_id = ?', agentId)) {
+      if (!ids.has(String(row.context_item_id))) remove.run(row.context_item_id)
+    }
+    const upsert = this.#database.prepare(`INSERT INTO working_context_items(context_item_id, agent_id, source_revision, content) VALUES (?, ?, ?, ?)
+      ON CONFLICT(context_item_id) DO UPDATE SET source_revision = excluded.source_revision, content = excluded.content, snipped = 0
+      WHERE working_context_items.source_revision != excluded.source_revision`)
+    for (const item of active) upsert.run(item.id, agentId, item.revision, item.content)
+    const sourceRevision = Number(this.#require('agents', agentId).context_revision)
+    const current = this.#database.prepare('SELECT source_revision, prefixes_json FROM working_contexts WHERE agent_id = ?').get(agentId) as Row | undefined
+    if (current?.source_revision === sourceRevision) return
+    this.#database.prepare(`INSERT INTO working_contexts(agent_id, source_revision, revision, digest, updated_at) VALUES (?, ?, 0, ?, ?)
+      ON CONFLICT(agent_id) DO UPDATE SET source_revision = excluded.source_revision, revision = working_contexts.revision + 1,
+      digest = excluded.digest, messages_json = NULL, request_frame_json = NULL, updated_at = excluded.updated_at`)
+      .run(agentId, sourceRevision, digest({ items: this.#workingItems(agentId), prefixes: current === undefined ? [] : parseJson(String(current.prefixes_json)) }), now())
   }
 
   #activeProject(projectId: string): void {
@@ -2544,7 +2666,7 @@ function doc(row: Row): Document {
   return result
 }
 
-const booleans = new Set(['is_default', 'visible', 'locked', 'complete', 'loaded', 'truncated', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending', 'existed_before'])
+const booleans = new Set(['is_default', 'visible', 'locked', 'complete', 'loaded', 'truncated', 'snipped', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending', 'existed_before'])
 
 /** The table each published entity type lives in, used to resolve its owner and revision. */
 const TABLE_BY_ENTITY: Readonly<Record<string, string | undefined>> = {
