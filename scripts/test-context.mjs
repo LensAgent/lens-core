@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict'
+import console from 'node:console'
+import { createServer } from 'node:http'
+import { AiModelGateway } from '../src/runtime/model.ts'
+import { adapterTarget } from '../src/runtime/manifests.ts'
 import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -228,6 +232,7 @@ test('compact uses Working source, inserts at cutoff, retains tail and rebuilds 
   assert.ok(serialized.includes('file-0'))
   const full = f.store.contextSource(f.project.id, f.agent.id).items
   const tail = full.find(i => i.content.startsWith('TAIL_TO_KEEP'))
+  assert.equal(summary.role, 'assistant')
   assert.ok(summary.ordinal < tail.ordinal)
   assert.equal(tail.locked, false)
   const coverage = f.store.compactionSources(f.project.id, summary.id)
@@ -239,6 +244,11 @@ test('compact uses Working source, inserts at cutoff, retains tail and rebuilds 
   assert.ok(work.items.some(i => i.id === summary.id))
   assert.ok(work.messages[0].content.includes('Lens Agent'))
   assert.ok(work.messages.some(m => m.content.startsWith('TAIL_TO_KEEP')))
+  const projected = work.messages.find(m => m.contextItemId === summary.id)
+  assert.equal(projected.role, 'assistant')
+  assert.equal(projected.metadata.purpose, 'compaction')
+  assert.ok(work.messages.indexOf(projected) < work.messages.findIndex(m => m.content.startsWith('TAIL_TO_KEEP')))
+  assert.ok(!work.messages.filter(m => m.role === 'system').some(m => m.content.includes('summary with key facts')))
   await f.reopen()
   assert.deepEqual(f.prepare().messages, work.messages)
 })
@@ -267,7 +277,7 @@ test('successive compactions retain recursive provenance and Fork preserves the 
   const source = f.store.contextSource(f.project.id, f.agent.id)
   f.store.forkContext(f.project.id, f.agent.id, target.id, Math.max(...source.items.map(i => i.ordinal)))
   const child = f.context.prepare(f.project.id, target.id, f.config, 100000, f.profile)
-  assert.deepEqual(child.messages.map(m => m.content), f.prepare().messages.map(m => m.content))
+  assert.deepEqual(child.messages.map(m => [m.role, m.content]), f.prepare().messages.map(m => [m.role, m.content]))
   const childSummary = f.store.contextSource(f.project.id, target.id).items.find(i => i.kind === 'compaction' && !i.locked)
   const childCoverage = f.store.compactionSources(f.project.id, childSummary.id)
   assert.ok(childCoverage.items.every(i => i.agent_id === target.id))
@@ -395,8 +405,15 @@ test('compact Subagent inherits the checkpoint and 5000-token tail with parent p
   assert.ok(work.items.some(i => i.content === 'child checkpoint'))
   assert.ok(work.items.some(i => i.content.startsWith('TAIL_TO_KEEP')))
   const checkpoint = work.items.find(i => i.kind === 'compaction')
+  assert.equal(checkpoint.role, 'assistant')
+  assert.equal(f.db.prepare('SELECT role FROM messages WHERE id = ?').get(checkpoint.source_id).role, 'assistant')
   assert.ok(f.store.compactionSources(f.project.id, checkpoint.id).items.some(i => i.content.startsWith('OLD_FACT')))
   assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, parentRevision)
+  f.db.prepare("UPDATE context_items SET role = 'system' WHERE id = ?").run(checkpoint.id)
+  f.db.prepare("UPDATE messages SET role = 'system' WHERE id = ?").run(checkpoint.source_id)
+  await f.reopen()
+  assert.equal(f.db.prepare('SELECT role FROM messages WHERE id = ?').get(checkpoint.source_id).role, 'assistant')
+  assert.equal(f.store.getContextItem(f.project.id, checkpoint.id).role, 'assistant')
 })
 
 test('reorder and public Fork remain valid when Compact splits a long TurnGroup', async t => {
@@ -555,4 +572,71 @@ test('Compact preserves a live PTC batch while earlier complete history can be s
   f.store.compactContext(f.project.id, f.agent.id, 'earlier work', range.ids, prepared.sourceRevision)
   assert.ok(f.prepare().messages.some(m => m.toolCalls?.some(c => c.id === 'ptc-live')))
   assert.equal(f.store.getContextItem(f.project.id, live.id).locked, false)
+})
+
+
+test('legacy summaries migrate once, preserving provenance and rebuilding Working roles', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  const first = await compact(f)
+  f.turn('SECOND_TAIL ' + '二'.repeat(6000))
+  const second = await compact(f)
+  const before = [first, second].map(i => f.store.getContextItem(f.project.id, i.id))
+  const coverage = f.store.compactionSources(f.project.id, second.id)
+  f.db.prepare("UPDATE context_items SET role = 'system' WHERE kind = 'compaction'").run()
+  const legacy = f.store.contextSource(f.project.id, f.agent.id)
+  const projected = f.context.prepareSource({ ...legacy, workingItems: legacy.items }, f.config, 100000, f.profile)
+  assert.equal(projected.messages.find(m => m.contextItemId === second.id).role, 'assistant')
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  await f.reopen()
+  for (const old of before) {
+    const item = f.store.getContextItem(f.project.id, old.id)
+    assert.equal(item.role, 'assistant')
+    for (const key of ['content', 'ordinal', 'locked', 'source_id']) assert.equal(item[key], old[key])
+  }
+  assert.deepEqual(f.store.compactionSources(f.project.id, second.id).covered_item_ids, coverage.covered_item_ids)
+  assert.ok(f.store.getAgent(f.project.id, f.agent.id).context_revision > revision)
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.find(i => i.id === second.id).role, 'assistant')
+  const prepared = f.prepare()
+  await f.reopen()
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, prepared.sourceRevision)
+  assert.deepEqual(f.prepare().messages, prepared.messages)
+})
+
+test('Provider wire requests keep summary as assistant history before the retained tail', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  await compact(f, undefined, async function* () {
+    yield { type: 'text', text: 'UNIQUE_HISTORY_CHECKPOINT' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  t.mock.method(console, 'error', () => {})
+  let body
+  const server = createServer(async (request, response) => {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    body = JSON.parse(chunks.join(''))
+    response.writeHead(400, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ error: { message: 'fixture stops after capturing request', type: 'invalid_request_error' } }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  for (const adapter of ['@ai-sdk/openai', '@ai-sdk/anthropic', '@ai-sdk/openai-compatible']) {
+    body = undefined
+    const config = structuredClone(f.config)
+    config.providers.openai.adapter = adapter
+    config.providers.openai.options = { apiKey: 'fixture', baseURL: `http://127.0.0.1:${server.address().port}/v1` }
+    const gateway = new AiModelGateway({ current: { config } }, adapterTarget('node'))
+    await assert.rejects(async () => {
+      for await (const event of gateway.stream({ model: 'openai/gpt-5', messages: f.prepare().messages, tools: [], reasoningEffort: null, maxOutputTokens: 100, signal: new AbortController().signal })) void event
+    })
+    assert.ok(body, adapter)
+    const messages = body.input ?? body.messages
+    const summaryIndex = messages.findIndex(m => JSON.stringify(m).includes('UNIQUE_HISTORY_CHECKPOINT'))
+    const tailIndex = messages.findIndex(m => JSON.stringify(m).includes('TAIL_TO_KEEP'))
+    assert.ok(summaryIndex >= 0 && tailIndex > summaryIndex, adapter)
+    assert.equal(messages[summaryIndex].role, 'assistant', adapter)
+    const instructions = JSON.stringify([body.instructions, body.system, messages.filter(m => ['system', 'developer'].includes(m.role))])
+    assert.ok(!instructions.includes('UNIQUE_HISTORY_CHECKPOINT'), adapter)
+  }
 })

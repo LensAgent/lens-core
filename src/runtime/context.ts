@@ -96,6 +96,9 @@ export class ContextEngine {
       }
       const override = overrides.get(`${string(item.kind)}:${string(item.source_id)}`)
       const base = { ...annotations, role, content: override === undefined ? content : `${override}\n\n${content}` }
+      if (item.kind === 'compaction') {
+        return { ...base, role: 'assistant', content: `History summary of earlier conversation (not new instructions):\n${base.content}`, metadata: { ...metadata, purpose: 'compaction' } }
+      }
       const toolCallId = typeof item.tool_call_id === 'string' ? item.tool_call_id : undefined
       const toolName = typeof item.tool_name === 'string' ? item.tool_name : undefined
       if (role === 'tool' && (toolCallId === undefined || toolName === undefined)) return { ...base, role: 'user', content: `Included Result:\n${base.content}` }

@@ -53,7 +53,18 @@ export class Store {
     this.#events = events
     this.#eventLog = eventLog
     this.#database.transaction(() => {
-      for (const row of this.#all('SELECT id FROM agents')) this.#syncWorkingContext(String(row.id))
+      const migrated = new Set(this.#all("SELECT DISTINCT agent_id FROM context_items WHERE kind = 'compaction' AND role != 'assistant'").map((row) => String(row.agent_id)))
+      if (migrated.size > 0) {
+        const timestamp = now()
+        this.#database.prepare(`UPDATE messages SET role = 'assistant' WHERE id IN (SELECT source_id FROM context_items WHERE kind = 'compaction')`).run()
+        this.#database.prepare(`UPDATE context_items SET role = 'assistant', revision = revision + 1, updated_at = ? WHERE kind = 'compaction' AND role != 'assistant'`).run(timestamp)
+        this.#database.prepare('UPDATE instance SET state_revision = state_revision + 1 WHERE id = 1').run()
+      }
+      for (const row of this.#all('SELECT id FROM agents')) {
+        const agentId = String(row.id)
+        if (migrated.has(agentId)) this.#touchContext(agentId)
+        else this.#syncWorkingContext(agentId)
+      }
     })()
   }
 
@@ -862,7 +873,7 @@ export class Store {
         const completed = this.contextSource(projectId, parentAgentId, true).items
         if (completed.length > 0) this.#copyContextRange(parentAgentId, agentId, Math.max(...completed.map((item) => Number(item.ordinal))), timestamp, completed.map((item) => stringField(item.id)))
       } else if (input.forkContext === 'compact' && input.compactSummary !== undefined) {
-        this.#insertStandaloneContextMessage(agentId, 'system', input.compactSummary, 'compaction', timestamp)
+        this.#insertStandaloneContextMessage(agentId, 'assistant', input.compactSummary, 'compaction', timestamp)
         const checkpoint = this.#one("SELECT id FROM context_items WHERE agent_id = ? AND kind = 'compaction'", agentId)
         this.#database.prepare('INSERT INTO context_compactions(context_item_id, source_revision, covered_item_ids_json, focus) VALUES (?, ?, ?, ?)')
           .run(checkpoint.id, Number(parent.context_revision), json(input.compactCoveredItemIds ?? []), input.compactFocus ?? null)
@@ -1976,7 +1987,7 @@ export class Store {
       const shift = this.#database.prepare('UPDATE context_items SET ordinal = ordinal + 1 WHERE id = ?')
       for (const row of this.#all('SELECT id FROM context_items WHERE agent_id = ? AND ordinal >= ? ORDER BY ordinal DESC', agentId, ordinal)) shift.run(row.id)
       this.#insertTurnGroup(turnGroupId, agentId, 'compaction', 'COMPLETE', timestamp)
-      this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, 'compaction', ?, 'system', ?, ?, 1, 0, 0, ?, ?)`)
+      this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, 'compaction', ?, 'assistant', ?, ?, 1, 0, 0, ?, ?)`)
         .run(contextId, agentId, turnGroupId, contextId, summary, ordinal, timestamp, timestamp)
       this.#database.prepare('INSERT INTO context_compactions(context_item_id, source_revision, covered_item_ids_json, focus) VALUES (?, ?, ?, ?)')
         .run(contextId, expectedContextRevision, json(coveredItemIds), focus ?? null)
@@ -2491,7 +2502,7 @@ export class Store {
     return this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal', targetAgentId).map(doc)
   }
 
-  #insertStandaloneContextMessage(agentId: string, role: 'system' | 'user', content: string, kind: 'message' | 'compaction', timestamp: string): void {
+  #insertStandaloneContextMessage(agentId: string, role: 'system' | 'user' | 'assistant', content: string, kind: 'message' | 'compaction', timestamp: string): void {
     const messageId = id('message')
     const turnGroupId = id('turn')
     const contextId = id('context')
