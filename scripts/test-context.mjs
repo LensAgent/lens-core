@@ -147,21 +147,25 @@ test('1500-token results are not snipped and recent results are protected', asyn
   assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.filter(i => i.snipped).length, 0)
 })
 
-test('compact uses Full source, inserts at cutoff, retains tail and rebuilds persistent Working', async t => {
+test('compact uses Working source, inserts at cutoff, retains tail and rebuilds persistent Working', async t => {
   const f = await fixture(t)
   f.turn('inspect', Array.from({ length: 17 }, (_, i) => '前'.repeat(900) + `MIDDLE_FACT_${i}` + '后'.repeat(900)))
   f.turn('TAIL_TO_KEEP ' + '新'.repeat(6000))
   f.prepare(50000)
   assert.ok(f.store.workingContext(f.project.id, f.agent.id).items.some(i => i.snipped))
   let request
-  const summary = await compact(f, 'Preserve MIDDLE_FACT_0', async function* (value) {
+  const summary = await compact(f, 'Preserve tool outcomes', async function* (value) {
     request = value
     yield { type: 'text', text: 'summary with key facts' }
+    yield { type: 'usage', inputTokens: 1234, outputTokens: 56 }
     yield { type: 'end', reason: 'stop' }
   })
   const serialized = JSON.stringify(request.messages)
-  assert.ok(serialized.includes('MIDDLE_FACT_0'))
-  assert.ok(serialized.includes('Preserve MIDDLE_FACT_0'))
+  assert.ok(!serialized.includes('MIDDLE_FACT_0'))
+  assert.ok(serialized.includes('MIDDLE_FACT_2'))
+  assert.ok(serialized.includes('snipped; original retained in Full Context'))
+  assert.deepEqual(f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0].usage, { input_tokens: 1234, output_tokens: 56 })
+  assert.ok(serialized.includes('Preserve tool outcomes'))
   assert.ok(!serialized.includes('TAIL_TO_KEEP'))
   assert.ok(serialized.includes('file-0'))
   const full = f.store.contextSource(f.project.id, f.agent.id).items
@@ -170,6 +174,7 @@ test('compact uses Full source, inserts at cutoff, retains tail and rebuilds per
   assert.equal(tail.locked, false)
   const coverage = f.store.compactionSources(f.project.id, summary.id)
   assert.ok(coverage.items.length > 0)
+  assert.ok(coverage.items.some(i => i.content.includes('MIDDLE_FACT_0')))
   assert.ok(coverage.items.every(i => i.locked))
   const work = f.store.workingContext(f.project.id, f.agent.id)
   assert.equal(work.items.filter(i => i.snipped).length, 0)
@@ -217,8 +222,10 @@ for (const [name, summary, reason] of [['whitespace', '   ', 'stop'], ['length',
     const before = f.prepare()
     await assert.rejects(compact(f, undefined, async function* () {
       yield { type: 'text', text: summary }
+      yield { type: 'usage', inputTokens: 321, outputTokens: 12 }
       if (reason) yield { type: 'end', reason }
     }), { code: 'COMPACTION_FAILED' })
+    assert.deepEqual(f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0].usage, { input_tokens: 321, output_tokens: 12 })
     assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, before.sourceRevision)
     assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(i => i.kind === 'compaction'))
     assert.deepEqual(f.prepare().messages, before.messages)
@@ -279,11 +286,13 @@ test('a cancelled candidate cannot activate a checkpoint', async t => {
   const controller = new AbortController()
   const runtime = f.runtime(async function* () {
     yield { type: 'text', text: 'candidate' }
+    yield { type: 'usage', inputTokens: 456, outputTokens: 7 }
     controller.abort(new Error('cancelled during summary'))
     yield { type: 'end', reason: 'stop' }
   })
   const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
   await assert.rejects(runtime.compact(f.project.id, f.agent.id, revision, undefined, controller.signal), /cancelled during summary/)
+  assert.deepEqual(f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0].usage, { input_tokens: 456, output_tokens: 7 })
   assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, revision)
   assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(i => i.kind === 'compaction'))
 })
@@ -296,7 +305,7 @@ test('one assistant block with two parallel calls and results is retained atomic
     { contextItemId: 'b', role: 'tool', toolCallId: 'b', toolName: 'tool', content: '乙'.repeat(3000) }
   ]
   const source = { items: fullMessages.map((m, i) => ({ id: m.contextItemId, kind: m.role === 'tool' ? 'result' : m.toolCalls ? 'tool_calls' : 'message', role: m.role, ordinal: i * 100 })) }
-  assert.deepEqual(compactionRange({ source, fullMessages }).ids, ['old'])
+  assert.deepEqual(compactionRange({ source, fullMessages, messages: fullMessages }).ids, ['old'])
 })
 
 test('Snip starts at 60 percent, not before it', async t => {
@@ -374,4 +383,16 @@ test('Working digest tracks changes to preserved system prefixes', async t => {
   const next = f.store.workingContext(f.project.id, f.agent.id)
   assert.notEqual(next.digest, previous)
   assert.equal(next.prefixes[0].content, 'A different system prefix')
+})
+
+
+test('compact cutoff counts Working tokens rather than Full tokens', () => {
+  const fullMessages = [
+    { contextItemId: 'old', role: 'user', content: '旧'.repeat(6000) },
+    { contextItemId: 'middle', role: 'user', content: '中'.repeat(6000) },
+    { contextItemId: 'last', role: 'user', content: '尾'.repeat(6000) }
+  ]
+  const messages = fullMessages.map(m => m.contextItemId === 'last' ? { ...m, content: 'short Working payload' } : m)
+  const source = { items: fullMessages.map(m => ({ id: m.contextItemId, kind: 'message', role: m.role })) }
+  assert.deepEqual(compactionRange({ source, fullMessages, messages }).ids, ['old'])
 })

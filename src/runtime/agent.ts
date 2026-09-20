@@ -768,20 +768,22 @@ export class AgentRuntime {
       const attemptId = string(attempt.id)
       this.store.transitionAttempt(projectId, attemptId, 'PREPARED', 'RUNNING')
       let summary = ''
+      let usage: Json | null = null
       let finishReason: string | undefined
       try {
         for await (const event of this.gateway.stream(request, configSnapshot.config)) {
           if (event.type === 'text') summary += event.text
+          else if (event.type === 'usage') usage = { input_tokens: event.inputTokens, output_tokens: event.outputTokens }
           else if (event.type === 'end') finishReason = event.reason
         }
         signal.throwIfAborted()
         if (finishReason !== 'stop' || summary.trim().length === 0 || estimateTokens(summary).expected > request.maxOutputTokens) throw new Error('The Compactor did not return a complete, nonempty summary within its output budget.')
-        this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', 'success')
+        this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', 'success', usage)
         return summary
       } catch (error) {
         lastError = error
         const current = this.store.getAttempt(projectId, attemptId)
-        if (current.state === 'RUNNING') this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', null, 'COMPACTION_FAILED')
+        if (current.state === 'RUNNING') this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', usage, 'COMPACTION_FAILED')
         if (signal.aborted) throw error
       }
     }

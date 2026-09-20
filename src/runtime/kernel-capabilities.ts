@@ -159,7 +159,7 @@ const definitions: readonly CapabilityDefinition[] = [
     allow_freeform: { type: 'boolean' },
     multi_select: { type: 'boolean' }
   }, ['question']),
-  definition('compact', 'Compact context', 'Ask the Compactor to summarize Full Context, retaining the latest 5000 tokens. Optional focus emphasizes details to preserve.', 'workspace_write', { focus: stringSchema }, [], 'command'),
+  definition('compact', 'Compact context', 'Ask the Compactor to summarize Working Context, retaining the latest 5000 tokens. Optional focus emphasizes details to preserve.', 'workspace_write', { focus: stringSchema }, [], 'command'),
   definition('subagent_create', 'Create subagent', 'Create a child Agent in the same Task.', 'workspace_write', {
     name: stringSchema,
     forkContext: { type: 'string', enum: ['full', 'compact', 'none'] },

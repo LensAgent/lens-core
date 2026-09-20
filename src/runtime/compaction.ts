@@ -13,7 +13,7 @@ export function compactionThreshold(config: HarnessConfig, reference: string, wi
 /** Keep at least 5000 estimated tokens, rounded outward to whole messages/tool exchanges. */
 export function compactionRange(prepared: PreparedContext): { readonly ids: readonly string[]; readonly messages: readonly ModelMessage[] } {
   const source = new Map(prepared.source.items.map((item) => [item.id, item]))
-  const history = prepared.fullMessages.filter((message) => {
+  const history = prepared.messages.filter((message) => {
     const item = source.get(message.contextItemId ?? '')
     return item !== undefined && !(item.kind === 'message' && item.role === 'system')
   })
@@ -35,6 +35,6 @@ export function compactionRange(prepared: PreparedContext): { readonly ids: read
   if (covered.length === 0) fail('COMPACTION_NOT_NEEDED', 409, 'No complete history block remains before the retained 5000-token tail.')
   return {
     ids: covered.map((message) => message.contextItemId as string),
-    messages: [...prepared.fullMessages.filter((message) => message.contextItemId === undefined || (source.get(message.contextItemId)?.kind === 'message' && message.role === 'system')), ...covered]
+    messages: [...prepared.messages.filter((message) => message.contextItemId === undefined || (source.get(message.contextItemId)?.kind === 'message' && message.role === 'system')), ...covered]
   }
 }

@@ -8,7 +8,7 @@ Full Context uses the existing `context_items` and source records. Compaction ar
 
 Working Context has persistent `working_context_items` keyed by Full Context item ID. Full updates synchronize the live Working items within the same SQLite transaction. Existing Snip content survives appends and restarts; editing a source item refreshes that item's Working copy. A successful Compact rebuilds the Working items from Full, retaining the latest checkpoint, its tail and system-prefix items.
 
-`working_contexts` stores an independent revision/digest plus the composed messages, system prefixes and request frame from preparation. A source mutation invalidates the composed message snapshot until the next preparation; the current Working items and saved prefixes remain durable. Profile prompts, loaded Skills and overrides are reapplied for the target model. Working content is used for LLM requests, not as Compactor source.
+`working_contexts` stores an independent revision/digest plus the composed messages, system prefixes and request frame from preparation. A source mutation invalidates the composed message snapshot until the next preparation; the current Working items and saved prefixes remain durable. Profile prompts, loaded Skills and overrides are reapplied for the target model. Working content is used for both ordinary LLM requests and Compactor input.
 
 Large ordinary Results still follow the separate Result-ingestion rule: over 12000 predicted tokens, save the full body as an Artifact before creating a 2000-head/500-tail preview. Full Context retains that preview and the Artifact reference. Original tool output is retrieved through the Artifact; the Compactor does not automatically expand every Artifact. PTC nested results bypass this ingestion pipeline.
 
@@ -51,9 +51,11 @@ The trigger is checked against the estimated Working request, including the targ
 
 The input limit after output reservation/safety margin remains a hard bound. An oversized request or a Provider context-limit rejection before content starts can trigger emergency Compact earlier. Ordinary completion or truncation of a model answer does not itself activate a checkpoint.
 
-Before asking the Compactor, Core selects the Full source range. It keeps at least the newest 5000 estimated tokens, rounding outward to whole message blocks. An assistant tool-call block and its results stay together, including parallel calls; an incomplete exchange remains in the tail. Fixed system-prefix messages are kept separately. The previous checkpoint participates in the next summary.
+Before asking the Compactor, Core selects the Working source range. It keeps at least the newest 5000 estimated tokens, rounding outward to whole message blocks. An assistant tool-call block and its results stay together, including parallel calls; an incomplete exchange remains in the tail. Fixed system-prefix messages are kept separately. The previous checkpoint participates in the next summary.
 
-The Compactor sees the selected Full messages, including structured tool arguments, and optional retention focus. It never summarizes a Working Snip in place of its Full source. There is no silent byte-prefix clipping of the Compactor input. If the complete selected source cannot fit any configured Compactor route, the operation fails without activating a new checkpoint.
+The Compactor sees the selected Working messages, including existing Snips, structured tool arguments, and optional retention focus. The selected item IDs still refer to Full Context for checkpoint activation and provenance. There is no silent byte-prefix clipping of the Compactor input. If the complete selected source cannot fit any configured Compactor route, the operation fails without activating a new checkpoint.
+
+Compaction attempts persist Provider-reported input/output token usage, including usage received before a failure or cancellation. If no usage event is received, usage remains null. Compactor model/window configuration is user-controlled; no chunked summarization or compression-benefit gate is applied.
 
 Only a nonblank summary with normal `stop` completion and within the summary output budget can activate. Activation compares the captured Context and Agent revisions inside the transaction. Cancellation or intervening source/state changes reject the candidate. The new checkpoint is then inserted at the cutoff and Working Context is rebuilt. If no compressible prefix remains before the protected tail, explicit Compact reports `COMPACTION_NOT_NEEDED`.
 
@@ -90,4 +92,4 @@ pnpm run typecheck
 pnpm run build
 ```
 
-The focused tests use real Store/ContextEngine/AgentRuntime components, isolated SQLite databases and simulated model streams. They cover Snip boundaries, metadata preservation, restart/bootstrap, automatic thresholds, complete exchanges, Full-source compaction, checkpoint placement, recursive provenance, Fork, Compact Subagents, failure, cancellation and concurrent edits.
+The focused tests use real Store/ContextEngine/AgentRuntime components, isolated SQLite databases and simulated model streams. They cover Snip boundaries, metadata preservation, restart/bootstrap, automatic thresholds, complete exchanges, Working-source compaction, checkpoint placement, recursive provenance, Fork, Compact Subagents, failure, cancellation and concurrent edits.
