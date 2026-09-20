@@ -145,12 +145,6 @@ export class ExecutorClient implements CapabilityAdapter {
       const timeout = optionalNumber(input.timeout_ms) ?? worker.timeoutMs
       return processResult(await this.call('runCommand', { ...common, command: string(input.command), args: strings(input.args), cwd: optionalString(input.cwd) ?? '.', env: stringRecord(input.env), timeout_ms: timeout, output_limit_bytes: optionalNumber(input.output_limit_bytes) ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
     }
-    if (invocation.capabilityId === 'git_run') {
-      const timeout = optionalNumber(input.timeout_ms) ?? worker.timeoutMs
-      return processResult(await this.call('gitRun', { ...common, args: strings(input.args), cwd: optionalString(input.cwd) ?? '.', timeout_ms: timeout, output_limit_bytes: optionalNumber(input.output_limit_bytes) ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
-    }
-    if (invocation.capabilityId === 'internet_search') return result(await this.call('internetSearch', { query: string(input.query), max_results: optionalNumber(input.max_results) ?? 5 }, 30000, invocation.signal))
-    if (invocation.capabilityId === 'open_in_file_manager') return result(await this.call('openInFileManager', { ...common, path: optionalString(input.path) ?? '.' }, 30000, invocation.signal))
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
   }
 
@@ -180,9 +174,9 @@ const stringSchema = { type: 'string', minLength: 1 } as const
 const stringArray = { type: 'array', items: { type: 'string' } } as const
 const environmentSchema = { type: 'object', additionalProperties: { type: 'string' } } as const
 const positive = { type: 'integer', minimum: 1 } as const
-const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, internet_search: 262144, grep: 2097152, open_in_file_manager: 4096 }
+const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, grep: 2097152 }
 const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultAssignment']>> = {
-  read_file: 'all_new_agents', write_file: 'all_new_agents', edit_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents', open_in_file_manager: 'none'
+  read_file: 'all_new_agents', write_file: 'all_new_agents', edit_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
 }
 
 /**
@@ -190,7 +184,7 @@ const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultA
  *
  * Every Executor Capability used to be `deferred`, so a new Agent's loaded set held no way to see the
  * Workspace at all. Deferred loading is meant to keep rarely-used tool schemas out of the prompt, and
- * for `git_run` or `internet_search` that is right -- but an Agent cannot decide whether it needs to
+ * for `terminal_command_run` that is right -- but an Agent cannot decide whether it needs to
  * look at the files before it has looked at the files. Asked "does a PowerShell script run during the
  * VM build", one searched the catalogue for a VM-build capability, found none, and asked the user to
  * describe their setup -- while the answer sat in a Packer template two `glob` calls away. The failure
@@ -207,16 +201,12 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('edit_file', 'Edit file', 'Replace exact text inside a Workspace file.', 'workspace_write', { path: stringSchema, old_string: stringSchema, new_string: { type: 'string' }, replace_all: { type: 'boolean' } }, ['path', 'old_string', 'new_string']),
   definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only', { pattern: stringSchema, path: stringSchema, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 } }, ['pattern']),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files.', 'read_only', { pattern: stringSchema, path: stringSchema, glob: stringSchema, literal: { type: 'boolean' }, case_sensitive: { type: 'boolean' }, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 }, max_bytes_per_file: { ...positive, maximum: 10485760 } }, ['pattern']),
-  definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full', { command: stringSchema, args: stringArray, cwd: stringSchema, env: environmentSchema, timeout_ms: positive, output_limit_bytes: positive }, ['command']),
-  definition('git_run', 'Run Git', 'Run Git arguments inside the Workspace.', 'full', { args: stringArray, cwd: stringSchema, timeout_ms: positive, output_limit_bytes: positive }, ['args']),
-  definition('internet_search', 'Search internet', 'Search public web pages.', 'external', { query: stringSchema, max_results: { ...positive, maximum: 20 } }, ['query']),
-  definition('open_in_file_manager', 'Open in file manager', 'Open a Workspace path in the operating system file manager.', 'external', { path: stringSchema }, [])
+  definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full', { command: stringSchema, args: stringArray, cwd: stringSchema, env: environmentSchema, timeout_ms: positive, output_limit_bytes: positive }, ['command'])
 ]
 
 function claims(capabilityId: string, input: Readonly<Record<string, unknown>>, paths: readonly string[]): readonly ResourceClaim[] {
-  if (capabilityId === 'internet_search') return [{ resource: 'network', mode: 'read' }]
   const path = optionalString(input.path) ?? optionalString(input.cwd) ?? '.'
-  return [{ resource: pathResource(path, paths), mode: ['write_file', 'edit_file', 'terminal_command_run', 'git_run'].includes(capabilityId) ? 'write' : 'read' }]
+  return [{ resource: pathResource(path, paths), mode: ['write_file', 'edit_file', 'terminal_command_run'].includes(capabilityId) ? 'write' : 'read' }]
 }
 
 // The resource name a file Capability claims for a path. Shared so revert_call names the same
