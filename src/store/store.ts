@@ -1655,7 +1655,7 @@ export class Store {
     })
   }
 
-  completeCall(projectId: string, callId: string, outcome: string, content: Json, errorCode: string | null = null, errorMessage: string | null = null, artifacts: readonly string[] = [], truncated = false): { readonly call: Document; readonly result: Document } {
+  completeCall(projectId: string, callId: string, outcome: string, content: Json, errorCode: string | null = null, errorMessage: string | null = null, artifacts: readonly string[] = [], truncated = false, capture: 'complete' | 'partial' | 'unknown' = 'unknown', stored: 'full' | 'unknown' = 'unknown'): { readonly call: Document; readonly result: Document } {
     const resultId = id('result')
     const timestamp = now()
     return this.#write(projectId, refs(['call', callId], ['result', resultId]), () => {
@@ -1664,6 +1664,7 @@ export class Store {
       if (update.changes !== 1) fail('CALL_STATE_CONFLICT', 409, 'The Call is not running.')
       this.#database.prepare(`INSERT INTO results(id, call_id, outcome, content_json, truncated, error_code, error_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(resultId, callId, outcome, json(content), truncated ? 1 : 0, errorCode, errorMessage, timestamp)
+      this.#database.prepare('UPDATE results SET capture = ?, stored = ? WHERE id = ?').run(capture, stored, resultId)
       const link = this.#database.prepare('INSERT INTO result_artifacts(result_id, artifact_id) VALUES (?, ?)')
       for (const artifactId of artifacts) link.run(resultId, artifactId)
       return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
@@ -1706,6 +1707,7 @@ export class Store {
         .map((artifact) => jsonRecord(artifact)?.id)
         .filter((value): value is string => typeof value === 'string'),
       truncated: result.truncated === true,
+      payload: { capture: result.capture ?? 'unknown', stored: result.stored ?? 'unknown', view: result.truncated === true ? 'preview' : 'full' },
       created_at: result.created_at ?? null
     }
   }
@@ -1745,6 +1747,45 @@ export class Store {
     const row = this.#require('artifacts', artifactId)
     owned(row, 'project_id', projectId)
     return doc(row)
+  }
+
+  getAgentArtifact(projectId: string, agentId: string, artifactId: string): Document {
+    this.getAgent(projectId, agentId)
+    const artifact = this.getArtifact(projectId, artifactId)
+    const linked = this.#database.prepare(`SELECT 1 FROM context_items ci
+      JOIN result_artifacts ra ON ra.result_id = ci.source_id
+      WHERE ci.agent_id = ? AND ci.kind = 'result' AND ci.visible = 1 AND ra.artifact_id = ? LIMIT 1`).get(agentId, artifactId)
+    if (linked === undefined) fail('ARTIFACT_NOT_ACCESSIBLE', 404, 'Artifact is not referenced by this Agent visible history.')
+    const captures = this.#all(`SELECT DISTINCT r.capture FROM results r JOIN result_artifacts ra ON ra.result_id = r.id
+      JOIN context_items ci ON ci.source_id = r.id AND ci.kind = 'result'
+      WHERE ci.agent_id = ? AND ci.visible = 1 AND ra.artifact_id = ?`, agentId, artifactId).map((row) => row.capture)
+    return { ...artifact, capture: captures.includes('partial') ? 'partial' : captures.includes('unknown') ? 'unknown' : 'complete' }
+  }
+
+  readHistoryItem(projectId: string, agentId: string, contextId: string): Document {
+    this.getAgent(projectId, agentId)
+    const row = this.#database.prepare(`SELECT ci.*, CASE WHEN co.instructions IS NULL THEN ci.content
+      ELSE co.instructions || char(10) || char(10) || ci.content END AS content
+      FROM context_items ci LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
+      AND co.target_kind = ci.kind AND co.target_id = ci.source_id
+      WHERE ci.id = ? AND ci.agent_id = ? AND ci.visible = 1`).get(contextId, agentId) as Row | undefined
+    if (row === undefined) fail('HISTORY_NOT_ACCESSIBLE', 404, 'History item is not visible to this Agent.')
+    return doc(row)
+  }
+
+  searchHistory(projectId: string, agentId: string, query: string, after: number, limit: number): Document {
+    this.getAgent(projectId, agentId)
+    const rows = this.#all(`WITH history AS (
+      SELECT ci.id, ci.source_id, ci.ordinal, ci.role, ci.kind, ci.locked, ci.revision,
+      CASE WHEN co.instructions IS NULL THEN ci.content ELSE co.instructions || char(10) || char(10) || ci.content END AS body
+      FROM context_items ci LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
+      AND co.target_kind = ci.kind AND co.target_id = ci.source_id
+      WHERE ci.agent_id = ? AND ci.visible = 1 AND ci.ordinal > ?)
+      SELECT id AS context_item_id, source_id, ordinal, role, kind, locked, revision,
+      substr(body, max(1, instr(body, ?) - 50), 160) AS snippet
+      FROM history WHERE ? = '' OR instr(body, ?) > 0 ORDER BY ordinal LIMIT ?`, agentId, after, query, query, query, limit + 1)
+    const matches = rows.slice(0, limit).map(doc)
+    return { matches, has_more: rows.length > limit, next_after_ordinal: rows.length > limit ? matches.at(-1)?.ordinal ?? null : null }
   }
 
   listArtifacts(projectId: string, options: PageOptions): Page<Document> {
@@ -2303,7 +2344,8 @@ export class Store {
       outcome_unknown: Number(call.outcome_unknown) === 1,
       error_code: result.error_code === null ? null : stringField(result.error_code),
       error_message: result.error_message === null ? null : stringField(result.error_message),
-      ...view
+      ...view,
+      payload: { capture: result.capture === 'complete' || result.capture === 'partial' ? result.capture : 'unknown', stored: result.stored === 'full' ? 'full' : 'unknown', view: result.truncated === true ? 'preview' : 'full' }
     }
     return json(envelope)
   }

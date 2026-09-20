@@ -29,7 +29,10 @@ export interface CapabilityInvocation {
   readonly signal: AbortSignal
 }
 
+export type CaptureStatus = 'complete' | 'partial' | 'unknown'
+
 export interface CapabilityOutput {
+  readonly capture?: CaptureStatus
   readonly content: Json
   readonly artifacts?: readonly ArtifactOutput[]
   readonly outcome?: 'success' | 'failed'
@@ -54,6 +57,7 @@ export type ResultEnvelope = {
   readonly artifacts: readonly string[]
   // True means this view is shortened. Referenced Artifacts retain the body received by Core.
   readonly truncated: boolean
+  readonly payload: { readonly capture: CaptureStatus; readonly stored: 'full' | 'unknown'; readonly view: 'full' | 'preview' }
 }
 
 export interface CapabilityAdapter {

@@ -25,6 +25,8 @@ const ADDED_COLUMNS: readonly { readonly table: string; readonly column: string;
   { table: 'runs', column: 'error_message', definition: 'TEXT' },
   { table: 'steps', column: 'error_message', definition: 'TEXT' },
   { table: 'context_items', column: 'metadata_json', definition: 'TEXT' },
+  { table: 'results', column: 'capture', definition: "TEXT NOT NULL DEFAULT 'unknown'" },
+  { table: 'results', column: 'stored', definition: "TEXT NOT NULL DEFAULT 'unknown'" },
   { table: 'model_attempts', column: 'request_json', definition: 'TEXT' },
   { table: 'model_attempts', column: 'observation_json', definition: 'TEXT' }
 ]

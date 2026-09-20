@@ -248,6 +248,9 @@ test('Snip at 60% only changes results older than the last 15; metadata and Full
   const work = f.store.workingContext(f.project.id, f.agent.id)
   assert.equal(work.items.filter(i => i.snipped).length, 2)
   const first = work.items.find(i => i.id === originals[0].id)
+  assert.equal(JSON.parse(first.content).payload.view, 'preview')
+  assert.equal(JSON.parse(first.content).payload.capture, 'unknown')
+  assert.equal(f.store.readHistoryItem(f.project.id, f.agent.id, first.id).content, originals.find(i => i.id === first.id).content)
   const payload = JSON.parse(first.content).content
   const [head, tail] = payload.split('\n\n[... snipped; original retained in Full Context ...]\n\n')
   assert.equal(estimateTokens(head).expected, 800)

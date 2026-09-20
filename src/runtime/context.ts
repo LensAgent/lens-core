@@ -127,7 +127,7 @@ function snipResult(content: string): string {
   if (envelope === null || envelope.content === undefined) return content
   const payload = typeof envelope.content === 'string' ? envelope.content : canonicalize(envelope.content)
   if (estimateTokens(payload).expected <= 1500) return content
-  return canonicalize({ ...envelope, content: snippedText(payload), truncated: true })
+  return canonicalize({ ...envelope, content: snippedText(payload), truncated: true, payload: { ...object(envelope.payload), capture: object(envelope.payload)?.capture ?? 'unknown', stored: object(envelope.payload)?.stored ?? 'unknown', view: 'preview' } })
 }
 
 function snippedText(payload: string): string {

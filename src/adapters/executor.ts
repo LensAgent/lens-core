@@ -246,7 +246,8 @@ function definition(id: string, title: string, description: string, effect: Capa
 }
 
 function result(content: Json): CapabilityOutput {
-  return { content }
+  const value = object(content)
+  return { content, capture: value.truncated === true ? 'partial' : value.truncated === false ? 'complete' : 'unknown' }
 }
 
 function bounded(value: string, field: string): string {
@@ -262,6 +263,7 @@ function processResult(content: Json): CapabilityOutput {
   const failed = exitCode !== 0 || signal !== undefined
   return {
     content,
+    capture: value.stdout_truncated === true || value.stderr_truncated === true ? 'partial' : value.stdout_truncated === false && value.stderr_truncated === false ? 'complete' : 'unknown',
     ...(failed ? { outcome: 'failed', errorCode: signal === 'TIMEOUT' ? 'WORKER_TIMEOUT' : signal === 'CANCELLED' ? 'WORKER_CANCELLED' : 'WORKER_EXIT_NONZERO' } : {})
   }
 }

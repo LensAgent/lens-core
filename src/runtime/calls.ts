@@ -97,7 +97,7 @@ export class CallRuntime {
         : await storeOutput(projectId, output, this.artifacts)
       if (this.store.getCall(projectId, callId).state === 'RUNNING') {
         const outcome = output.outcome ?? 'success'
-        this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated)
+        this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
       }
     } catch (error) {
       let current = this.store.getCall(projectId, callId)
