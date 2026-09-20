@@ -537,6 +537,7 @@ export class AgentRuntime {
         program: input.program, language: input.language === 'typescript' ? 'typescript' : 'javascript',
         capabilityIds, timeoutMs: limits?.timeoutMs ?? 30000, maxToolCalls: state.maxToolCalls,
         signal: invocation.signal,
+        isWaiting: () => [...state.providerCalls.values()].some((id) => this.store.getCall(invocation.projectId, id).state === 'WAITING'),
         execute: (capabilityId, args, ordinal, signal) => this.#executePtcNested(invocation.projectId, state, {
           capabilityId, arguments: args, ordinal, providerCallId: `${invocation.callId}:${ordinal}`, parentProviderCallId: invocation.callId
         }, signal)
@@ -568,6 +569,7 @@ export class AgentRuntime {
     let errorCode: string | null = null
     let effect: EffectScope = 'full'
     let policy: Policy | undefined
+    let decision: ReturnType<typeof decidePolicy> | undefined
     try {
       definition = this.registry.get(input.capabilityId)
       const assignment = this.store.getCapabilityAssignment(projectId, string(state.agent.id), input.capabilityId)
@@ -576,7 +578,7 @@ export class AgentRuntime {
       const programWorkspaceId = string(state.agent.workspace_id)
       this.registry.claims(input.capabilityId, { projectId, workspaceId: programWorkspaceId, workspacePaths: strings(this.store.getWorkspace(projectId, programWorkspaceId).paths), arguments: input.arguments })
       effect = this.registry.effect(input.capabilityId, input.arguments)
-      if (decidePolicy(policy, effect).state !== 'QUEUED') errorCode = 'POLICY_REQUIRES_DIRECT_CALL'
+      decision = decidePolicy(policy, effect)
     } catch (error) {
       errorCode = code(error)
     }
@@ -590,10 +592,13 @@ export class AgentRuntime {
       source: 'program',
       capabilityId: input.capabilityId,
       providerCallId: input.providerCallId,
-      arguments: input.arguments,
+      arguments: decision?.state === 'WAITING' && !decision.autoReview
+        ? { arguments: input.arguments, prompt: policyPrompt(input.capabilityId) }
+        : input.arguments,
       effect,
       ...(policy === undefined ? {} : { policy }),
-      state: 'QUEUED'
+      state: decision?.state ?? 'QUEUED',
+      ...(decision?.waitReason === undefined ? {} : { waitReason: decision.waitReason })
     })
     const callId = string(call.id)
     state.providerCalls.set(input.providerCallId, callId)
@@ -601,7 +606,20 @@ export class AgentRuntime {
       this.store.startCall(projectId, callId)
       this.store.completeCall(projectId, callId, 'failed', { error_code: errorCode ?? 'CAPABILITY_NOT_FOUND' }, errorCode ?? 'CAPABILITY_NOT_FOUND')
     } else {
-      this.calls.dispatch(projectId, callId, signal)
+      if (decision?.state === 'WAITING' && !decision.autoReview) {
+        this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: state.agent.id ?? null })
+      }
+      if (decision?.autoReview === true) {
+        const runId = string(this.store.getStep(projectId, state.stepId).run_id)
+        const goal = string(this.store.getRunGoal(projectId, runId).content)
+        const approved = await this.reviewer.review(goal, call, signal).catch(() => false)
+        signal.throwIfAborted()
+        if (this.store.getCall(projectId, callId).state === 'WAITING') {
+          this.store.reviewCall(projectId, callId, approved)
+          if (!approved) this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_REVIEW_REQUIRED', entity_type: 'call', entity_id: callId, agent_id: state.agent.id ?? null })
+        }
+      }
+      if (this.store.getCall(projectId, callId).state === 'QUEUED') this.calls.dispatch(projectId, callId, signal)
     }
     return this.#ptcResult(projectId, callId, signal)
   }
@@ -610,10 +628,6 @@ export class AgentRuntime {
     while (!signal.aborted) {
       const current = this.store.getCall(projectId, callId)
       if (current.state === 'TERMINAL') break
-      if (current.state === 'WAITING') {
-        this.calls.cancel(projectId, callId)
-        return { outcome: 'failed', error_code: 'POLICY_REQUIRES_DIRECT_CALL', error_message: 'This tool needs user interaction; call it directly.', content: {} }
-      }
       await new Promise<void>((resolve) => setTimeout(resolve, 25))
     }
     signal.throwIfAborted()

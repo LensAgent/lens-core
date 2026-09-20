@@ -8,6 +8,7 @@ export interface LocalProgram {
   readonly timeoutMs: number
   readonly maxToolCalls: number
   readonly signal: AbortSignal
+  isWaiting?(): boolean
   execute(capabilityId: string, args: Json, ordinal: number, signal: AbortSignal): Promise<Json>
 }
 
@@ -38,7 +39,15 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
       }
       const failure = (code: string, message: string): void => stop(Object.assign(new Error(message), { code }))
       controller.signal.addEventListener('abort', () => stop(controller.signal.reason instanceof Error ? controller.signal.reason : new Error('Program cancelled.')), { once: true })
-      timer = setTimeout(() => failure('PTC_TIMEOUT', 'Local program exceeded its deadline.'), input.timeoutMs)
+      let remaining = input.timeoutMs
+      let lastTick = Date.now()
+      timer = setInterval(() => {
+        const now = Date.now()
+        // Policy review and user input use the ordinary Call waiting lifecycle.
+        if (input.isWaiting?.() !== true) remaining -= now - lastTick
+        lastTick = now
+        if (remaining <= 0) failure('PTC_TIMEOUT', 'Local program exceeded its deadline.')
+      }, 25)
       worker.on('error', (error) => stop(error))
       worker.on('exit', (code) => { if (!isStopped()) failure('PTC_WORKER_EXIT', `Local program worker exited without a result (${code}).`) })
       worker.on('message', (message: { type: string; id?: number; name?: string; arguments?: string; value?: string; error?: string }) => {
@@ -80,7 +89,7 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
     })
   } finally {
     stopped = true
-    if (timer !== undefined) clearTimeout(timer)
+    if (timer !== undefined) clearInterval(timer)
     input.signal.removeEventListener('abort', abort)
     controller.abort(new Error('Local program finished.'))
     await worker.terminate()

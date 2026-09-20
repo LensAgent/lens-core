@@ -9,7 +9,7 @@ const module = await getQuickJS()
 const runtime = module.newRuntime()
 runtime.setMemoryLimit(64 * 1024 * 1024)
 runtime.setMaxStackSize(1024 * 1024)
-const deadline = Date.now() + input.timeoutMs
+let deadline = Date.now() + input.timeoutMs
 runtime.setInterruptHandler(() => Date.now() >= deadline)
 const vm = runtime.newContext()
 const pending = new Map<number, QuickJSDeferredPromise>()
@@ -67,6 +67,7 @@ try {
     else deferred.reject(value)
     value.dispose()
     deferred.dispose()
+    deadline = Date.now() + input.timeoutMs
     pump()
   })
   // Strip an async function body so top-level await/return and erasable TS annotations work.

@@ -75,7 +75,7 @@ test('unawaited tools are rejected and cancellation reaches pending bridge calls
   await assert.rejects(execution, /user cancelled/)
 })
 
-async function fixture(t, program, policies = {}, timeoutMs = 3000) {
+async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'lens-ptc-'))
   const db = openDatabase(root, 'test.db')
   const events = new EventBus('test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
@@ -106,19 +106,22 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000) {
       yield { type: 'end', reason: 'stop' }
     }
   }
-  const agents = new AgentRuntime(store, runtimeConfig, context, gateway, registry, calls, {}, events)
+  const agents = new AgentRuntime(store, runtimeConfig, context, gateway, registry, calls, options.reviewer ?? {}, events)
   const kernel = new KernelAdapter(store, registry, runtimeConfig, () => {}, async () => ({}), async () => ({}), invocation => agents.executeProgram(invocation))
   for (const capability of kernelCapabilities(kernel)) registry.register(capability)
   const definition = { id: 'large', title: 'Large', description: 'Large data', adapterId: 'test', effect: 'read_only', loadMode: 'eager', outputLimitBytes: 1, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
   registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => ({ content: '中'.repeat(20000) }) } })
   const slow = { ...definition, id: 'slow' }
   registry.register({ definition: slow, manifest: capabilityManifest(slow), claims: () => [], adapter: { id: 'test', execute: async invocation => { await delay(10000, undefined, { signal: invocation.signal }); return { content: 'late' } } } })
-  const assignment = { slow: 'read_only', programmatic_tool_run: 'full_access', system_echo: 'read_only', large: 'read_only', ...policies }
+  const assignment = { ask_user: 'read_only', slow: 'read_only', programmatic_tool_run: 'full_access', system_echo: 'read_only', large: 'read_only', ...policies }
   const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: assignment, loadedCapabilities: Object.keys(assignment) })
   t.after(async () => { await agents.close(); await calls.close(); scheduler.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
   store.enqueueMessage(project.id, agent.id, 'run local program')
   agents.wake(project.id, agent.id)
-  for (let i = 0; i < 250 && store.getAgent(project.id, agent.id).state !== 'IDLE'; i++) await delay(20)
+  for (let i = 0; i < 500 && store.getAgent(project.id, agent.id).state !== 'IDLE'; i++) {
+    await options.tick?.({ db, store, project, agent, calls })
+    await delay(20)
+  }
   assert.equal(store.getAgent(project.id, agent.id).state, 'IDLE')
   const rows = db.prepare('SELECT * FROM calls ORDER BY created_at, id').all()
   return { db, store, project, agent, rows, requests }
@@ -140,12 +143,51 @@ test('actual Agent loop runs local PTC at concurrency one and yields only root s
   assert.equal(f.requests[1].messages.filter(m => m.role === 'tool').length, 1)
 })
 
-test('root full_access cannot bypass nested tool policy or schema validation', async t => {
-  const f = await fixture(t, 'return [await tools.large({}), await tools.large({unexpected:1})];', { large: 'ask' })
-  const children = f.rows.filter(c => c.source === 'program')
-  assert.equal(children.length, 2)
-  assert.ok(children.every(c => c.outcome === 'failed'))
-  assert.deepEqual(children.map(c => f.store.getCall(f.project.id, c.id).result.error_code).sort(), ['CAPABILITY_ARGUMENT_INVALID', 'POLICY_REQUIRES_DIRECT_CALL'].sort())
+test('nested policy approval, rejection, automatic review and user input use normal Call lifecycle', async t => {
+  for (const scenario of ['approve', 'reject', 'review-pass', 'review-fail', 'answer', 'cancel']) {
+    let reviews = 0
+    let handled = false
+    const interactive = scenario === 'answer'
+    const f = await fixture(t, interactive
+      ? 'return await tools.ask_user({question:"Choose", options:[], allow_freeform:true});'
+      : 'return [await tools.system_echo({value:42}), await tools.large({unexpected:1})];',
+    { system_echo: scenario.startsWith('review') ? 'auto_approve' : 'ask' }, 500, {
+      reviewer: { async review(goal, call) { reviews++; assert.ok(goal); assert.equal(call.source, 'program'); return scenario === 'review-pass' } },
+      async tick({ db, store, project, calls }) {
+        const row = db.prepare("SELECT id, parent_call_id FROM calls WHERE source = 'program' AND state = 'WAITING' AND wait_reason = 'user_input'").get()
+        if (!row || handled) return
+        handled = true
+        await delay(700)
+        const call = store.getCall(project.id, row.id)
+        assert.equal(call.state, 'WAITING')
+        if (scenario === 'cancel') { calls.cancel(project.id, row.parent_call_id); return }
+        if (interactive) store.answerCall(project.id, row.id, call.revision, 'hello')
+        else store.decideCall(project.id, row.id, scenario === 'reject' ? 'reject' : 'approve')
+        if (store.getCall(project.id, row.id).state === 'QUEUED') calls.dispatch(project.id, row.id)
+      }
+    })
+    if (scenario === 'cancel') {
+      assert.ok(f.rows.every(c => c.state === 'TERMINAL' && c.outcome === 'cancelled'))
+      continue
+    }
+    assert.equal(reviews, scenario.startsWith('review') ? 1 : 0)
+    assert.equal(f.rows.find(c => c.source === 'llm').outcome, 'success', scenario)
+    const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content).content.value
+    if (interactive) assert.equal(result.content.answer, 'hello')
+    else {
+      assert.equal(result[0].outcome, scenario === 'reject' ? 'cancelled' : 'success')
+      if (scenario === 'reject') assert.equal(result[0].error_code, 'CALL_REJECTED')
+      else assert.equal(result[0].content.value, 42)
+      assert.equal(result[1].error_code, 'CAPABILITY_ARGUMENT_INVALID')
+    }
+  }
+})
+
+test('nested effect denial still follows the assigned policy', async t => {
+  const f = await fixture(t, 'return await tools.todo({items:[]});', { todo: 'read_only' })
+  const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content).content.value
+  assert.equal(result.error_code, 'POLICY_DENIED')
+  assert.equal(result.outcome, 'failed')
 })
 
 test('program failures remain visible in the model result', async t => {
