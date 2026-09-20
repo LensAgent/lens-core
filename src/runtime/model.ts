@@ -1,7 +1,7 @@
 import { createAnthropic } from '@ai-sdk/anthropic'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
-import { jsonSchema, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage as AiMessage, type Tool, type ToolSet } from 'ai'
+import { jsonSchema, streamText, tool, type LanguageModel, type ModelMessage as AiMessage, type ToolSet } from 'ai'
 import { jsonValue, toolArguments } from '../core/codec.js'
 import { fail, type ModelGateway, type ModelMessage, type ModelRequest, type ModelStreamEvent, type ModelTool } from '../core/domain.js'
 import { resolveSecret, type ConfigRuntime } from '../config/runtime.js'
@@ -15,7 +15,6 @@ export interface ResolvedModel {
   readonly profile: ResolvedProfile
   readonly usageReliable: boolean
   readonly cacheSupported: boolean
-  readonly programmaticToolCallingSupported: boolean
 }
 
 export class AiModelGateway implements ModelGateway {
@@ -32,8 +31,7 @@ export class AiModelGateway implements ModelGateway {
       contextWindowTokens: model.contextWindowTokens,
       profile: resolveProfile(config, model.harnessProfile),
       usageReliable: model.usageReliable ?? false,
-      cacheSupported: model.cacheSupported ?? false,
-      programmaticToolCallingSupported: model.programmaticToolCallingSupported ?? false
+      cacheSupported: model.cacheSupported ?? false
     }
   }
 
@@ -44,13 +42,8 @@ export class AiModelGateway implements ModelGateway {
     if (providerConfig === undefined || modelConfig === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
     assertProviderManifest(providerManifest(config, providerId), request.model, this.target)
     const resolved = createModel(providerId, modelConfig.wireModel ?? modelId, providerConfig)
-    const programmatic = request.programmaticToolCalling
-    if (programmatic !== undefined && resolved.programmaticTool === undefined) {
-      fail('ADAPTER_INCOMPATIBLE', 503, 'The configured Provider Adapter does not support hosted Programmatic Tool Calling.')
-    }
-    const callers = new Map<string, string>()
     const ordinals = new Map<string, number>()
-    const toolSet = tools(request.tools, programmatic, resolved.programmaticTool, callers, ordinals)
+    const toolSet = tools(request.tools)
     const instructions = request.messages.filter((message) => message.role === 'system').map((message) => message.content).join('\n\n')
     const conversation = request.messages.filter((message) => message.role !== 'system')
     const result = streamText({
@@ -58,16 +51,6 @@ export class AiModelGateway implements ModelGateway {
       ...(instructions.length === 0 ? {} : { instructions }),
       ...(conversation.length === 0 ? { prompt: '' } : { messages: conversation.map(aiMessage) }),
       tools: toolSet,
-      ...(programmatic === undefined ? {} : {
-        experimental_toolCallers: Object.fromEntries(programmatic.capabilityIds
-          .filter((capabilityId) => capabilityId !== 'programmatic_tool_run' && capabilityId !== 'capability_search')
-          .map((capabilityId) => [capabilityId, ['programmatic_tool_run', 'AI_SDK_DIRECT_TOOL_CALL'] as const])) as never,
-        stopWhen: stepCountIs(programmatic.maxToolCalls + 1),
-        onToolExecutionStart: (event) => {
-          const caller = providerCaller(event.toolCall.providerMetadata)
-          if (caller.parentProviderCallId !== null) callers.set(event.toolCall.toolCallId, caller.parentProviderCallId)
-        }
-      }),
       maxRetries: 0,
       ...(request.maxOutputTokens === undefined ? {} : { maxOutputTokens: request.maxOutputTokens }),
       abortSignal: request.signal,
@@ -84,7 +67,6 @@ export class AiModelGateway implements ModelGateway {
       } else if (part.type === 'tool-call') {
         const toolOrdinal = ordinals.get(part.toolCallId) ?? ordinal++
         ordinals.set(part.toolCallId, toolOrdinal)
-        const caller = providerCaller(part.providerMetadata)
         yield {
           type: 'tool',
           ordinal: toolOrdinal,
@@ -93,9 +75,7 @@ export class AiModelGateway implements ModelGateway {
           // Not `jsonValue`: a Provider hands back a raw JSON string when the model calls a tool that was
           // not in the request's manifest, and storing that string poisons the Context permanently.
           arguments: toolArguments(part.input),
-          ...(caller.parentProviderCallId === null ? {} : { parentProviderCallId: caller.parentProviderCallId }),
           ...(part.providerExecuted === true ? { providerExecuted: true } : {}),
-          ...(caller.programmatic ? { programmaticCaller: true } : {})
         }
       } else if (part.type === 'tool-result') {
         const toolOrdinal = ordinals.get(part.toolCallId) ?? ordinal++
@@ -132,14 +112,13 @@ function reasoningOptions(providerId: string, adapter: ConfigRuntime['current'][
 
 interface ProviderModel {
   readonly model: LanguageModel
-  readonly programmaticTool?: Tool
 }
 
 function createModel(providerId: string, modelId: string, config: ConfigRuntime['current']['config']['providers'][string]): ProviderModel {
   const apiKey = resolveSecret(config.options.apiKey)
   if (config.adapter === '@ai-sdk/openai') {
     const provider = createOpenAI({ ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })
-    return { model: provider(modelId), programmaticTool: provider.tools.programmaticToolCalling() }
+    return { model: provider(modelId) }
   }
   if (config.adapter === '@ai-sdk/anthropic') {
     return { model: createAnthropic({ ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })(modelId) }
@@ -148,59 +127,12 @@ function createModel(providerId: string, modelId: string, config: ConfigRuntime[
   return { model: createOpenAICompatible({ name: providerId, baseURL: config.options.baseURL, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })(modelId) }
 }
 
-function tools(
-  definitions: readonly ModelTool[],
-  programmatic: ModelRequest['programmaticToolCalling'],
-  providerTool: Tool | undefined,
-  callers: ReadonlyMap<string, string>,
-  ordinals: ReadonlyMap<string, number>
-): ToolSet {
-  const result: ToolSet = {}
-  for (const definition of definitions) {
-    if (definition.id === 'programmatic_tool_run') continue
-    const eligible = programmatic?.capabilityIds.includes(definition.id) === true
-    const descriptor = {
-      description: definition.description,
-      inputSchema: jsonSchema(definition.inputSchema as never),
-      outputSchema: jsonSchema((definition.outputSchema ?? { type: 'object', additionalProperties: true }) as never)
-    }
-    if (eligible) {
-      result[definition.id] = tool({
-        ...descriptor,
-        providerOptions: { openai: { outputSchema: definition.outputSchema ?? { type: 'object', additionalProperties: true } } },
-        execute: (input: unknown, options: { readonly toolCallId: string; readonly abortSignal?: AbortSignal }) => {
-          const parentProviderCallId = callers.get(options.toolCallId)
-          return programmatic.execute({
-            capabilityId: definition.id,
-            arguments: jsonValue(input),
-            providerCallId: options.toolCallId,
-            ordinal: ordinals.get(options.toolCallId) ?? 0,
-            ...(parentProviderCallId === undefined ? {} : { parentProviderCallId })
-          }, options.abortSignal)
-        }
-      } as never)
-    } else {
-      result[definition.id] = tool(descriptor)
-    }
-  }
-  if (programmatic !== undefined && providerTool !== undefined) result.programmatic_tool_run = providerTool
-  return result
-}
-
-function providerCaller(value: unknown): { readonly programmatic: boolean; readonly parentProviderCallId: string | null } {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return { programmatic: false, parentProviderCallId: null }
-  const candidates = [value as Readonly<Record<string, unknown>>, ...Object.values(value).filter(isObject)]
-  for (const candidate of candidates) {
-    const caller = candidate.caller
-    if (!isObject(caller) || caller.type !== 'program') continue
-    const id = caller.callerId ?? caller.caller_id ?? caller.toolId ?? caller.tool_id
-    return { programmatic: true, parentProviderCallId: typeof id === 'string' && id.length > 0 ? id : null }
-  }
-  return { programmatic: false, parentProviderCallId: null }
-}
-
-function isObject(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+function tools(definitions: readonly ModelTool[]): ToolSet {
+  return Object.fromEntries(definitions.map((definition) => [definition.id, tool({
+    description: definition.description,
+    inputSchema: jsonSchema(definition.inputSchema as never),
+    ...(definition.outputSchema === undefined ? {} : { outputSchema: jsonSchema(definition.outputSchema as never) })
+  })]))
 }
 
 function aiMessage(message: ModelMessage): AiMessage {

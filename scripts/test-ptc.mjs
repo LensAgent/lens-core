@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict'
+import console from 'node:console'
+import { test } from 'node:test'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createServer } from 'node:http'
+import { setTimeout as delay } from 'node:timers/promises'
+import { parse } from 'jsonc-parser'
+import { runLocalProgram } from '../src/runtime/ptc.ts'
+import { openDatabase } from '../src/store/database.ts'
+import { Store } from '../src/store/store.ts'
+import { EventBus } from '../src/runtime/events.ts'
+import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
+import { adapterTarget, capabilityManifest } from '../src/runtime/manifests.ts'
+import { Scheduler } from '../src/runtime/scheduler.ts'
+import { CallRuntime } from '../src/runtime/calls.ts'
+import { ContextEngine } from '../src/runtime/context.ts'
+import { AgentRuntime } from '../src/runtime/agent.ts'
+import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
+import { resolveProfile } from '../src/runtime/profile.ts'
+import { AiModelGateway } from '../src/runtime/model.ts'
+
+const { AbortController, URL } = globalThis
+const base = { language: 'javascript', capabilityIds: ['echo'], timeoutMs: 5000, maxToolCalls: 8, signal: new AbortController().signal, execute: async (_, args) => args }
+
+test('JavaScript and TypeScript can await parallel tools and return only selected data', async () => {
+  for (const language of ['javascript', 'typescript']) {
+    const program = language === 'typescript'
+      ? 'const n: number = 3; const data = await Promise.all([tools.echo({n}), tools.echo({n:4})]); console.log("done"); return data.map(x => x.n);'
+      : 'const data = await Promise.all([tools.echo({n:3}), tools.echo({n:4})]); console.log("done"); return data.map(x => x.n);'
+    assert.deepEqual(await runLocalProgram({ ...base, language, program }), { value: [3, 4], logs: ['done'] })
+  }
+})
+
+test('interpreter has no host globals or module imports', async () => {
+  assert.deepEqual((await runLocalProgram({ ...base, program: 'return [typeof process, typeof require, typeof fetch, typeof Buffer];' })).value, ['undefined', 'undefined', 'undefined', 'undefined'])
+  await assert.rejects(runLocalProgram({ ...base, program: 'return await import("node:fs");' }))
+  const result = await runLocalProgram({ ...base, program: 'return tools.echo.constructor("return typeof process")();' })
+  assert.equal(result.value, 'undefined')
+})
+
+test('syntax errors and runaway sync/async execution terminate without blocking the host', async () => {
+  await assert.rejects(runLocalProgram({ ...base, program: 'const = ;' }))
+  for (const program of ['while(true) {}', 'while(true) { await Promise.resolve(); }', 'await new Promise(() => {});']) {
+    const started = Date.now()
+    await assert.rejects(runLocalProgram({ ...base, timeoutMs: 400, program }))
+    assert.ok(Date.now() - started < 4000)
+  }
+})
+
+test('call budget and host allowlist cannot be bypassed through raw bridge', async () => {
+  await assert.rejects(runLocalProgram({ ...base, maxToolCalls: 1, program: 'await tools.echo({}); await tools.echo({});' }), { code: 'PTC_CALL_LIMIT' })
+  await assert.rejects(runLocalProgram({ ...base, program: 'await __call("unassigned", "{}");' }), { code: 'CAPABILITY_NOT_LOADED' })
+  await assert.rejects(runLocalProgram({ ...base, capabilityIds: ['programmatic_tool_run'], program: 'await __call("programmatic_tool_run", "{}");' }), { code: 'CAPABILITY_NOT_LOADED' })
+})
+
+test('large output and allocation fail explicitly rather than silently clip', async () => {
+  await assert.rejects(runLocalProgram({ ...base, program: 'return "x".repeat(1100000);' }), /output exceeds/)
+  await assert.rejects(runLocalProgram({ ...base, program: 'const a=[]; while(true) a.push(new Array(100000).fill(42));' }))
+})
+
+test('unawaited tools are rejected and cancellation reaches pending bridge calls', async () => {
+  let aborted = false
+  const execute = async (_, args, ordinal, signal) => {
+    try { await delay(10000, undefined, { signal }) } catch { aborted = true; throw new Error('aborted') }
+    return args
+  }
+  await assert.rejects(runLocalProgram({ ...base, execute, program: 'tools.echo({}); return 1;' }), { code: 'PTC_UNAWAITED_TOOLS' })
+  assert.equal(aborted, true)
+  const controller = new AbortController()
+  const execution = runLocalProgram({ ...base, execute, signal: controller.signal, program: 'await tools.echo({});' })
+  await delay(250)
+  controller.abort(new Error('user cancelled'))
+  await assert.rejects(execution, /user cancelled/)
+})
+
+async function fixture(t, program, policies = {}, timeoutMs = 3000) {
+  const root = await mkdtemp(join(tmpdir(), 'lens-ptc-'))
+  const db = openDatabase(root, 'test.db')
+  const events = new EventBus('test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
+  const store = new Store(db, events)
+  const project = store.createProject('test', [root])
+  const workspace = store.listWorkspaces(project.id)[0]
+  const task = store.createTask(project.id, 'test')
+  const session = store.createSession(project.id, task.id, 'test')
+  const config = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
+  config.localPtc = { timeoutMs, maxToolCalls: 8 }
+  const runtimeConfig = { current: { config, digest: 'test' } }
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
+  const artifacts = { save() { assert.fail('PTC must bypass Artifact storage') } }
+  const calls = new CallRuntime(store, registry, scheduler, artifacts, events)
+  const context = new ContextEngine(store, registry)
+  const requests = []
+  const profile = resolveProfile(config)
+  const gateway = {
+    resolve: () => ({ profile, contextWindowTokens: 100000, programmaticToolCallingSupported: false }),
+    async *stream(request) {
+      requests.push(request)
+      assert.equal(request.programmaticToolCalling, undefined)
+      assert.ok(request.tools.some(t => t.id === 'programmatic_tool_run'))
+      if (requests.length === 1) {
+        yield { type: 'tool', ordinal: 0, id: 'root', name: 'programmatic_tool_run', arguments: { program, language: 'typescript' } }
+      } else yield { type: 'text', text: 'finished' }
+      yield { type: 'end', reason: 'stop' }
+    }
+  }
+  const agents = new AgentRuntime(store, runtimeConfig, context, gateway, registry, calls, {}, events)
+  const kernel = new KernelAdapter(store, registry, runtimeConfig, () => {}, async () => ({}), async () => ({}), invocation => agents.executeProgram(invocation))
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  const definition = { id: 'large', title: 'Large', description: 'Large data', adapterId: 'test', effect: 'read_only', loadMode: 'eager', outputLimitBytes: 1, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
+  registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => ({ content: '中'.repeat(20000) }) } })
+  const slow = { ...definition, id: 'slow' }
+  registry.register({ definition: slow, manifest: capabilityManifest(slow), claims: () => [], adapter: { id: 'test', execute: async invocation => { await delay(10000, undefined, { signal: invocation.signal }); return { content: 'late' } } } })
+  const assignment = { slow: 'read_only', programmatic_tool_run: 'full_access', system_echo: 'read_only', large: 'read_only', ...policies }
+  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: assignment, loadedCapabilities: Object.keys(assignment) })
+  t.after(async () => { await agents.close(); await calls.close(); scheduler.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
+  store.enqueueMessage(project.id, agent.id, 'run local program')
+  agents.wake(project.id, agent.id)
+  for (let i = 0; i < 250 && store.getAgent(project.id, agent.id).state !== 'IDLE'; i++) await delay(20)
+  assert.equal(store.getAgent(project.id, agent.id).state, 'IDLE')
+  const rows = db.prepare('SELECT * FROM calls ORDER BY created_at, id').all()
+  return { db, store, project, agent, rows, requests }
+}
+
+test('actual Agent loop runs local PTC at concurrency one and yields only root selection', async t => {
+  const f = await fixture(t, 'const values = await Promise.all([tools.large({}), tools.system_echo({value:7})]); return [values[0].content.length, values[1].content.value];')
+  assert.equal(f.requests.length, 2)
+  const root = f.rows.find(c => c.source === 'llm')
+  assert.equal(root.outcome, 'success')
+  const children = f.rows.filter(c => c.source === 'program')
+  assert.equal(children.length, 2)
+  assert.ok(children.every(c => c.parent_call_id === root.id && c.outcome === 'success'))
+  const raw = f.store.getCall(f.project.id, children.find(c => c.capability_id === 'large').id).result
+  assert.equal(raw.content.length, 20000)
+  assert.equal(raw.truncated, false)
+  const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content)
+  assert.deepEqual(result.content.value, [20000, 7])
+  assert.equal(f.requests[1].messages.filter(m => m.role === 'tool').length, 1)
+})
+
+test('root full_access cannot bypass nested tool policy or schema validation', async t => {
+  const f = await fixture(t, 'return [await tools.large({}), await tools.large({unexpected:1})];', { large: 'ask' })
+  const children = f.rows.filter(c => c.source === 'program')
+  assert.equal(children.length, 2)
+  assert.ok(children.every(c => c.outcome === 'failed'))
+  assert.deepEqual(children.map(c => f.store.getCall(f.project.id, c.id).result.error_code).sort(), ['CAPABILITY_ARGUMENT_INVALID', 'POLICY_REQUIRES_DIRECT_CALL'].sort())
+})
+
+test('program failures remain visible in the model result', async t => {
+  const f = await fixture(t, 'throw new Error("script failed");')
+  const root = f.rows.find(c => c.source === 'llm')
+  assert.equal(root.outcome, 'failed')
+  assert.ok(f.requests[1].messages.find(m => m.role === 'tool').content.includes('script failed'))
+})
+
+
+test('deadline cancels running and queued children and exposes timeout', async t => {
+  const f = await fixture(t, 'await Promise.all([tools.slow({}), tools.slow({})]);', {}, 500)
+  const root = f.rows.find(c => c.source === 'llm')
+  assert.equal(f.store.getCall(f.project.id, root.id).result.error_code, 'PTC_TIMEOUT')
+  const children = f.rows.filter(c => c.source === 'program')
+  assert.equal(children.length, 2)
+  assert.ok(children.every(c => c.state === 'TERMINAL' && c.outcome === 'cancelled'))
+})
+
+test('TypeScript enum syntax transforms and executions do not share globals', async () => {
+  assert.equal((await runLocalProgram({ ...base, language: 'typescript', program: 'enum Mode { First, Second }; return Mode.Second;' })).value, 1)
+  await runLocalProgram({ ...base, program: 'globalThis.privateValue = 123;' })
+  assert.equal((await runLocalProgram({ ...base, program: 'return typeof privateValue;' })).value, 'undefined')
+})
+
+test('all configured Provider adapters send PTC as an ordinary function tool', async t => {
+  t.mock.method(console, 'error', () => {})
+  let body
+  const server = createServer(async (request, response) => {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    body = JSON.parse(chunks.join(''))
+    response.writeHead(400, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ error: { message: 'fixture stops after capturing request', type: 'invalid_request_error' } }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  for (const adapter of ['@ai-sdk/openai', '@ai-sdk/anthropic', '@ai-sdk/openai-compatible']) {
+    body = undefined
+    const config = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
+    config.providers.openai.adapter = adapter
+    config.providers.openai.options = { apiKey: 'fixture', baseURL: `http://127.0.0.1:${server.address().port}/v1` }
+    config.providers.openai.models['gpt-5'].programmaticToolCallingSupported = false
+    const gateway = new AiModelGateway({ current: { config } }, adapterTarget('node'))
+    await assert.rejects(async () => {
+      for await (const event of gateway.stream({ model: 'openai/gpt-5', messages: [{ role: 'user', content: 'test' }], tools: [{ id: 'programmatic_tool_run', description: 'Local code', inputSchema: { type: 'object', properties: { program: { type: 'string' } }, required: ['program'] } }], reasoningEffort: null, maxOutputTokens: 100, signal: new AbortController().signal })) void event
+    })
+    assert.ok(body, adapter)
+    assert.ok(body.tools.some(tool => (tool.name ?? tool.function?.name) === 'programmatic_tool_run'), adapter)
+    assert.ok(body.tools.every(tool => tool.type === undefined || tool.type === 'function'), adapter)
+    assert.ok(!JSON.stringify(body).includes('allowed_callers'), adapter)
+  }
+})

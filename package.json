@@ -60,7 +60,8 @@
     "better-sqlite3": "13.0.3",
     "fastify": "5.11.2",
     "json-canonicalize": "2.0.0",
-    "jsonc-parser": "3.3.1"
+    "jsonc-parser": "3.3.1",
+    "quickjs-emscripten": "0.32.0"
   },
   "devDependencies": {
     "@eslint/js": "9.39.2",

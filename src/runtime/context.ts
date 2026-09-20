@@ -27,6 +27,7 @@ export interface PreparedContext {
 export interface ContextSource {
   readonly agent: Document
   readonly items: readonly Document[]
+  readonly todo?: Document | null
   readonly workingItems?: readonly Document[]
   readonly overrides: readonly Document[]
   readonly capabilities: readonly Document[]
@@ -71,7 +72,7 @@ export class ContextEngine {
     }
     if (projectId !== undefined) {
       this.store.saveWorkingContext(projectId, agentId, sourceRevision, edits, messages as unknown as Json,
-        messages.filter((message) => message.role === 'system' && message.contextItemId === undefined) as unknown as Json, requestFrame ?? null)
+        messages.filter((message) => message.contextItemId === undefined) as unknown as Json, requestFrame ?? null)
     }
     return { source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, sourceRevision, digest: digest(messages as unknown as Json), decisions }
   }
@@ -102,6 +103,9 @@ export class ContextEngine {
       if (role === 'tool' && (toolCallId === undefined || toolName === undefined)) return { ...base, role: 'user', content: `Included Result:\n${base.content}` }
       return role === 'tool' && toolCallId !== undefined && toolName !== undefined ? { ...base, toolCallId, toolName } : base
     })
+    if (source.todo != null && Array.isArray(source.todo.items) && source.todo.items.length > 0) {
+      messages = [{ role: 'assistant', content: `Current Todo (revision ${Number(source.todo.revision)}): my temporary execution checklist. Keep the original user goal and applicable constraints in view; newer user instructions take precedence. This snapshot supersedes older Todo lists and is not evidence that work succeeded.\n${canonicalize(source.todo.items)}`, metadata: { purpose: 'todo', revision: source.todo.revision ?? 0 } }, ...messages]
+    }
     const agentOverride = overrides.get(`agent:${string(source.agent.id)}`)
     if (agentOverride !== undefined) messages = [{ role: 'system', content: agentOverride }, ...messages]
     const skillPrompts = source.capabilities.filter((entry) => entry.loaded === true).flatMap((entry) => {

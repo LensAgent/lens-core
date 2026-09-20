@@ -22,10 +22,13 @@ export class CallRuntime {
   dispatch(projectId: string, callId: string, parentSignal?: AbortSignal): void {
     if (this.#running.has(callId)) return
     const controller = new AbortController()
-    parentSignal?.addEventListener('abort', () => controller.abort(parentSignal.reason), { once: true })
+    const abort = (): void => controller.abort(parentSignal?.reason)
+    if (parentSignal?.aborted === true) abort()
+    else parentSignal?.addEventListener('abort', abort, { once: true })
     this.#controllers.set(callId, controller)
     const running = this.#execute(projectId, callId, controller.signal)
       .finally(() => {
+        parentSignal?.removeEventListener('abort', abort)
         this.#running.delete(callId)
         this.#controllers.delete(callId)
       })
@@ -67,15 +70,16 @@ export class CallRuntime {
       const argumentsValue = jsonValue(call.input)
       const validationArguments = originalArguments(argumentsValue)
       const claims = this.registry.claims(capabilityId, { projectId, workspaceId: string(call.workspace_id), workspacePaths, arguments: validationArguments })
-      const executionSignal = await this.scheduler.acquire(
-        callId,
-        definition.adapterId,
-        optionalString(call.step_id) ?? null,
-        claims,
-        () => { call = this.store.startCall(projectId, callId) },
-        signal
-      )
-      acquired = true
+      let executionSignal = signal
+      signal.throwIfAborted()
+      if (capabilityId === 'programmatic_tool_run') {
+        // The coordinator must not occupy a tool lease while waiting for its children.
+        call = this.store.startCall(projectId, callId)
+      } else {
+        executionSignal = await this.scheduler.acquire(callId, definition.adapterId, optionalString(call.step_id) ?? null,
+          claims, () => { call = this.store.startCall(projectId, callId) }, signal)
+        acquired = true
+      }
       const output = await this.registry.execute({
         callId,
         projectId,
@@ -87,7 +91,7 @@ export class CallRuntime {
         ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
         signal: executionSignal
       }, validationArguments)
-      // Hosted program calls return their raw content to the program, not a Context preview.
+      // Local program calls return their raw content to the program, not a Context preview.
       const normalized = call.source === 'program' || capabilityId === 'programmatic_tool_run'
         ? { content: output.content, artifacts: [], truncated: false }
         : await storeOutput(projectId, output, this.artifacts)
@@ -107,7 +111,7 @@ export class CallRuntime {
           projectId,
           callId,
           cancelled ? 'cancelled' : 'failed',
-          {},
+          current.capability_id === 'programmatic_tool_run' ? { error_code: cancelled ? 'CALL_CANCELLED' : errorCode(error), error_message: error instanceof Error ? error.message : String(error) } : {},
           cancelled ? 'CALL_CANCELLED' : errorCode(error),
           error instanceof Error ? error.message : String(error)
         )

@@ -90,6 +90,22 @@ export class ConfigRuntime {
     }
     const semantic = semanticIssues(document)
     if (semantic.length > 0) fail('CONFIG_INVALID', 400, 'The configuration is invalid.', { issues: semantic })
+    // Migrate the two former checklist names without advertising executable aliases.
+    for (const role of Object.values(document.roles)) {
+      role.capabilities = [...new Set(role.capabilities.filter((id) => id !== 'compact').map((id) => id === 'slash_command_list' || id === 'slash_command_run' ? 'slash_command' : id === 'update_plan' || id === 'update_todo' ? 'todo' : id))]
+    }
+    for (const preset of Object.values(document.policyPresets)) {
+      const policies = preset.capabilities
+      const previous = policies.update_todo ?? policies.update_plan
+      if (policies.todo === undefined && previous !== undefined) policies.todo = previous
+      const slashPolicy = policies.slash_command_run ?? policies.slash_command_list
+      if (policies.slash_command === undefined && slashPolicy !== undefined) policies.slash_command = slashPolicy
+      delete policies.compact
+      delete policies.slash_command_list
+      delete policies.slash_command_run
+      delete policies.update_plan
+      delete policies.update_todo
+    }
     return document
   }
 

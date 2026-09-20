@@ -23,7 +23,8 @@ export class KernelAdapter implements CapabilityAdapter {
       readonly initialMessage?: string
       readonly compactFocus?: string
     }, signal: AbortSignal) => Promise<Document>,
-    readonly compactAgent: (projectId: string, agentId: string, focus: string | undefined, signal: AbortSignal) => Promise<Document>
+    readonly compactAgent: (projectId: string, agentId: string, focus: string | undefined, signal: AbortSignal) => Promise<Document>,
+    readonly runProgram?: (invocation: CapabilityInvocation) => Promise<CapabilityOutput>
   ) {}
 
   execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
@@ -32,7 +33,10 @@ export class KernelAdapter implements CapabilityAdapter {
       ? envelope
       : { ...object(jsonValue(envelope.arguments)), ...(envelope.answer === undefined ? {} : { answer: envelope.answer }) }
     if (invocation.capabilityId === 'system_echo') return output(jsonValue(input))
-    if (invocation.capabilityId === 'programmatic_tool_run') fail('ADAPTER_INCOMPATIBLE', 503, 'Programmatic Tool Calling must be executed by a supported Provider.')
+    if (invocation.capabilityId === 'programmatic_tool_run') {
+      if (this.runProgram === undefined) fail('PTC_UNAVAILABLE', 503, 'Local PTC runtime is unavailable.')
+      return this.runProgram(invocation)
+    }
     if (invocation.capabilityId === 'capability_search') {
       const assigned = invocation.agentId === null
         ? null
@@ -55,8 +59,9 @@ export class KernelAdapter implements CapabilityAdapter {
     }
     const agentId = invocation.agentId
     if (agentId === null) fail('AGENT_REQUIRED', 409, 'This Capability requires an Agent.')
-    if (invocation.capabilityId === 'update_plan' || invocation.capabilityId === 'update_todo') {
-      return output(this.store.updatePlan(invocation.projectId, agentId, jsonValue(input.items ?? [])))
+    if (invocation.capabilityId === 'todo') {
+      if (!Array.isArray(input.items)) fail('INVALID_INPUT', 400, 'items must be an array.')
+      return output(this.store.updateTodo(invocation.projectId, agentId, jsonValue(input.items)))
     }
     if (invocation.capabilityId === 'ask_user') {
       if (input.answer === undefined) throw new UserInputRequiredError({
@@ -67,9 +72,6 @@ export class KernelAdapter implements CapabilityAdapter {
         multi_select: input.multi_select === true
       })
       return output({ answer: jsonValue(input.answer) })
-    }
-    if (invocation.capabilityId === 'compact') {
-      return this.compactAgent(invocation.projectId, agentId, typeof input.focus === 'string' ? input.focus : undefined, invocation.signal).then(output)
     }
     if (invocation.capabilityId === 'subagent_create') return this.#createSubagent(invocation.projectId, agentId, input, invocation.signal)
     if (invocation.capabilityId === 'subagent_message') return this.#messageSubagent(invocation.projectId, agentId, input)
@@ -83,14 +85,14 @@ export class KernelAdapter implements CapabilityAdapter {
         invocation.signal
       ).then(output)
     }
-    if (invocation.capabilityId === 'slash_command_list') {
-      return output({ commands: this.registry.list().filter((entry) => entry.kind === 'command').map((entry) => ({ name: `/${entry.id}`, capability_id: entry.id, description: entry.description })) })
-    }
-    if (invocation.capabilityId === 'slash_command_run') {
-      const commandId = text(input.command, 'command').replace(/^\/+/, '')
-      const definition = this.registry.find(commandId)
-      if (definition?.kind !== 'command') fail('SLASH_COMMAND_NOT_FOUND', 404, 'The requested slash command is not registered.')
-      return this.registry.execute({ ...invocation, capabilityId: commandId, arguments: jsonValue(input.arguments ?? {}) })
+    if (invocation.capabilityId === 'slash_command') {
+      const available = this.config.current.config.slashCommands?.llmVisible ?? []
+      if (input.command === undefined) {
+        return output({ commands: available.map((name) => ({ name: `/${name}`, description: 'Compact Working Context; optional focus highlights details to preserve.' })) })
+      }
+      const command = text(input.command, 'command').replace(/^\/+/, '')
+      if (command !== 'compact' || !available.includes(command)) fail('SLASH_COMMAND_NOT_AVAILABLE', 403, 'This slash command is not enabled for the LLM.')
+      return this.compactAgent(invocation.projectId, agentId, typeof input.focus === 'string' ? input.focus : undefined, invocation.signal).then(output)
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Kernel Capability does not exist.')
   }
@@ -137,29 +139,27 @@ export function kernelCapabilities(adapter: KernelAdapter): readonly RegisteredC
     definition,
     adapter,
     manifest: capabilityManifest(definition),
-    claims: () => definition.effect === 'read_only' ? [] : [{ resource: `agent:${definition.id}`, mode: 'write' }]
+    claims: () => definition.effect === 'read_only' || definition.id === 'programmatic_tool_run' ? [] : [{ resource: `agent:${definition.id}`, mode: 'write' }]
   }))
 }
 
 const stringSchema = { type: 'string', minLength: 1 } as const
 const integerSchema = { type: 'integer', minimum: 0 } as const
 const kernelOutputLimits: Readonly<Record<string, number>> = {
-  programmatic_tool_run: 1048576, system_echo: 1048576, compact: 1048576, slash_command_list: 524288, slash_command_run: 1048576
+  programmatic_tool_run: 1048576, system_echo: 1048576, slash_command: 1048576
 }
 
 const definitions: readonly CapabilityDefinition[] = [
   definition('capability_search', 'Search capabilities', 'Find and load capabilities available to the Agent.', 'read_only', { query: stringSchema, limit: integerSchema, load: { type: 'array', items: stringSchema } }, ['query']),
-  definition('programmatic_tool_run', 'Run hosted tool program', 'Coordinate frozen capabilities in the Provider hosted program runtime.', 'full', { program: stringSchema, capabilityIds: { type: 'array', items: stringSchema } }, ['program', 'capabilityIds']),
+  definition('programmatic_tool_run', 'Run local tool program', 'Run JavaScript or TypeScript locally with top-level await and return. Call await tools.<tool_id>(args), or tools["mcp:server/tool"](args); results contain outcome, content and error_code. Use Promise.all for independent calls. Return selected data or use console.log. Only frozen, loaded tools are callable; recursive PTC is forbidden. No Node globals, imports, filesystem or network except via tools. Approval-required tools must be called directly.', 'full', { program: { ...stringSchema, maxLength: 262144 }, language: { type: 'string', enum: ['javascript', 'typescript'] }, capabilityIds: { type: 'array', items: stringSchema, uniqueItems: true } }, ['program']),
   definition('system_echo', 'Echo', 'Return the supplied JSON input.', 'read_only', {}, []),
-  definition('update_plan', 'Update plan', 'Replace the Agent plan items.', 'workspace_write', { items: { type: 'array' } }, ['items']),
-  definition('update_todo', 'Update todo', 'Replace the Agent todo items.', 'workspace_write', { items: { type: 'array' } }, ['items']),
+  definition('todo', 'Todo', 'Replace your temporary execution checklist. Keep the original user goal, applicable constraints, remaining steps and progress in the items. The latest list is restored in every model request after compaction or restart. Update it when the user changes direction; pass an empty list to clear it. This is a reminder, not new authority or proof of completion.', 'workspace_write', { items: { type: 'array', items: { type: 'object', properties: { content: stringSchema, status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] } }, required: ['content', 'status'], additionalProperties: false } } }, ['items']),
   definition('ask_user', 'Ask user', 'Pause until the user supplies an answer.', 'read_only', {
     question: stringSchema,
     options: { type: 'array', maxItems: 100, items: { type: 'object', additionalProperties: false, properties: { label: stringSchema, value: stringSchema, description: { type: 'string' } }, required: ['label', 'value'] } },
     allow_freeform: { type: 'boolean' },
     multi_select: { type: 'boolean' }
   }, ['question']),
-  definition('compact', 'Compact context', 'Ask the Compactor to summarize Working Context, retaining the latest 5000 tokens. Optional focus emphasizes details to preserve.', 'workspace_write', { focus: stringSchema }, [], 'command'),
   definition('subagent_create', 'Create subagent', 'Create a child Agent in the same Task.', 'workspace_write', {
     name: stringSchema,
     forkContext: { type: 'string', enum: ['full', 'compact', 'none'] },
@@ -172,8 +172,7 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('subagent_message', 'Message subagent', 'Send a copied Message to one child Agent.', 'workspace_write', { agent_id: stringSchema, content: stringSchema }, ['agent_id', 'content']),
   definition('subagent_broadcast', 'Broadcast to subagents', 'Send a copied Message to every direct child Agent.', 'workspace_write', { content: stringSchema }, ['content']),
   definition('subagent_wait', 'Wait for subagent', 'Wait for a Subagent message or terminal state.', 'read_only', { target_agent_id: stringSchema, timeout_ms: { type: 'integer', minimum: 1, maximum: 120000 } }, ['target_agent_id']),
-  definition('slash_command_list', 'List slash commands', 'List available control commands.', 'read_only', {}, []),
-  definition('slash_command_run', 'Run slash command', 'Run a control command.', 'workspace_write', { command: stringSchema }, ['command'])
+  definition('slash_command', 'Slash command', 'List user-enabled slash commands when command is omitted, or invoke one by name. Only commands explicitly enabled by the user are available.', 'workspace_write', { command: stringSchema, focus: stringSchema }, [], 'slash_command')
 ]
 
 function definition(id: string, title: string, description: string, effect: CapabilityDefinition['effect'], properties: Readonly<Record<string, Json>>, required: readonly string[], kind: CapabilityDefinition['kind'] = 'tool'): CapabilityDefinition {

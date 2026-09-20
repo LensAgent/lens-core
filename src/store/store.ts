@@ -1726,12 +1726,13 @@ export class Store {
     return this.#page('SELECT * FROM context_items WHERE agent_id = ?', [agentId], options, order)
   }
 
-  contextSource(projectId: string, agentId: string, completedOnly = false): { readonly agent: Document; readonly items: readonly Document[]; readonly workingItems: readonly Document[]; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
+  contextSource(projectId: string, agentId: string, completedOnly = false): { readonly agent: Document; readonly items: readonly Document[]; readonly workingItems: readonly Document[]; readonly todo: Document | null; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
     const items = this.#all(`SELECT * FROM context_items WHERE agent_id = ? AND visible = 1 ${completedOnly ? "AND turn_group_id IN (SELECT id FROM context_turn_groups WHERE state = 'COMPLETE')" : ''} ORDER BY ordinal, id`, agentId).map(doc)
     const ids = new Set(items.map((item) => item.id))
     return {
       agent: this.getAgent(projectId, agentId),
       items,
+      todo: this.getTodo(projectId, agentId),
       workingItems: this.#workingItems(agentId).filter((item) => ids.has(item.id)),
       overrides: this.#all('SELECT * FROM context_overrides WHERE agent_id = ? ORDER BY created_at, id', agentId).map(doc),
       capabilities: this.listCapabilities(projectId, agentId).filter((entry) => entry.loaded === true)
@@ -1767,17 +1768,18 @@ export class Store {
     return { ...record, coverage_known: true, items: strings(record.covered_item_ids ?? []).map((itemId) => this.getContextItem(projectId, itemId)) }
   }
 
-  getPlan(projectId: string, agentId: string): Document | null {
+  getTodo(projectId: string, agentId: string): Document | null {
     this.getAgent(projectId, agentId)
     const row = this.#database.prepare('SELECT * FROM agent_plans WHERE agent_id = ?').get(agentId) as Row | undefined
     return row === undefined ? null : doc(row)
   }
 
-  updatePlan(projectId: string, agentId: string, items: Json): Document {
+  updateTodo(projectId: string, agentId: string, items: Json): Document {
     return this.#write(projectId, refs(['agent_plan', agentId]), () => {
       this.getAgent(projectId, agentId)
       this.#database.prepare(`INSERT INTO agent_plans(agent_id, items_json, revision, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(agent_id) DO UPDATE SET items_json = excluded.items_json, revision = agent_plans.revision + 1, updated_at = excluded.updated_at`)
         .run(agentId, json(items), now())
+      this.#touchContext(agentId)
       return doc(this.#one('SELECT * FROM agent_plans WHERE agent_id = ?', agentId))
     })
   }

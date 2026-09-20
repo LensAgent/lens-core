@@ -30,19 +30,12 @@ export interface ModelToolBridgeInput {
   readonly parentProviderCallId?: string
 }
 
-export interface ProgrammaticToolCalling {
-  readonly capabilityIds: readonly string[]
-  readonly maxToolCalls: number
-  execute(input: ModelToolBridgeInput, signal: AbortSignal | undefined): Promise<Json>
-}
-
 export interface ModelRequest {
   readonly model: string
   readonly messages: readonly ModelMessage[]
   readonly tools: readonly ModelTool[]
   readonly reasoningEffort: string | null
   readonly maxOutputTokens?: number
-  readonly programmaticToolCalling?: ProgrammaticToolCalling
   readonly signal: AbortSignal
 }
 

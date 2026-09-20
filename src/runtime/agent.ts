@@ -1,5 +1,6 @@
+import { runLocalProgram } from './ptc.js'
 import { jsonValue } from '../core/codec.js'
-import { fail, type EffectScope, type Json, type ModelMessage, type ModelTool, type ModelToolBridgeInput, type Policy } from '../core/domain.js'
+import { fail, type EffectScope, type Json, type ModelMessage, type ModelTool, type ModelToolBridgeInput, type CapabilityInvocation, type CapabilityOutput, type Policy } from '../core/domain.js'
 import type { ConfigRuntime, ConfigSnapshot } from '../config/runtime.js'
 import type { Document, IngressCommand, Store } from '../store/store.js'
 import type { CallRuntime } from './calls.js'
@@ -22,8 +23,6 @@ interface ToolBlock {
   readonly providerId: string
   readonly name: string
   readonly arguments: Json
-  readonly contextArguments?: Json
-  readonly callId?: string
 }
 
 interface Sample {
@@ -40,7 +39,6 @@ interface PtcState {
   readonly maxToolCalls: number
   readonly providerCalls: Map<string, string>
   readonly rootCallIds: Set<string>
-  nextOrdinal: number
   nestedCount: number
 }
 
@@ -214,7 +212,7 @@ export class AgentRuntime {
           this.store.appendToolCalls(projectId, agentId, stepId, sample.tools.map((entry) => ({
             id: entry.providerId,
             name: entry.name,
-            arguments: entry.contextArguments ?? entry.arguments
+            arguments: entry.arguments
           })))
           const callIds = await this.#materializeCalls(projectId, agent, stepId, sample, signal)
           await this.#executePartitions(projectId, callIds, signal)
@@ -249,11 +247,7 @@ export class AgentRuntime {
     for (const model of candidates) {
       signal.throwIfAborted()
       const resolved = this.gateway.resolve(model, configSnapshot.config)
-      const ptcProfile = resolved.profile.value.ptc
-      const ptcEnabled = resolved.programmaticToolCallingSupported
-        && ptcProfile?.enabledByDefault === true
-        && manifestTools.some((entry) => entry.id === 'programmatic_tool_run')
-      const tools = ptcEnabled ? manifestTools : manifestTools.filter((entry) => entry.id !== 'programmatic_tool_run')
+      const tools = manifestTools
       const reasoningEffort = resolveReasoningEffort(resolved.profile, string(agent.model_reasoning_effort))
       const maximumOutputTokens = configSnapshot.config.contextBudget?.outputReserveTokens ?? 4096
       const requestFrame = {
@@ -264,14 +258,7 @@ export class AgentRuntime {
           profile_id: resolved.profile.id,
           profile_version: resolved.profile.value.version
         },
-        ...(ptcEnabled ? {
-          programmatic_tool_calling: {
-            capability_ids: tools.map((entry) => entry.id).filter((entry) => entry !== 'programmatic_tool_run' && entry !== 'capability_search'),
-            max_tool_calls: ptcProfile.maxToolCalls,
-            schema_version: ptcProfile.schemaVersion,
-            instruction: ptcProfile.instruction
-          }
-        } : {})
+
       } as const
       const candidateContext = this.context.prepareSource(
         prepared.source,
@@ -291,11 +278,9 @@ export class AgentRuntime {
         }
         continue
       }
-      const messages = ptcEnabled
-        ? [...candidateContext.messages, { role: 'system' as const, content: ptcProfile.instruction }]
-        : candidateContext.messages
+      const messages = candidateContext.messages
       this.store.saveWorkingContext(projectId, string(agent.id), candidateContext.sourceRevision, [], messages as unknown as Json,
-        messages.filter((message) => message.role === 'system' && message.contextItemId === undefined) as unknown as Json, requestFrame as unknown as Json)
+        messages.filter((message) => message.contextItemId === undefined) as unknown as Json, requestFrame as unknown as Json)
       const cache = planCache(
         messages,
         tools,
@@ -312,12 +297,6 @@ export class AgentRuntime {
         maxOutputTokens: maximumOutputTokens,
         signal
       } as const
-      const ptc = ptcEnabled ? {
-        capabilityIds: tools.map((entry) => entry.id).filter((entry) => entry !== 'programmatic_tool_run' && entry !== 'capability_search'),
-        maxToolCalls: ptcProfile.maxToolCalls,
-        schemaVersion: ptcProfile.schemaVersion,
-        instruction: ptcProfile.instruction
-      } : null
       const attempt = this.store.createAttempt(projectId, {
         agentId: string(agent.id),
         stepId,
@@ -328,7 +307,7 @@ export class AgentRuntime {
         profileVersion: resolved.profile.value.version,
         configDigest: configSnapshot.digest,
         contextRevision: candidateContext.sourceRevision,
-        request: frozenRequest(requestBase, ptc),
+        request: frozenRequest(requestBase),
         preparation: {
           context_digest: candidateContext.digest,
           token_estimate: candidateContext.estimate as unknown as Json,
@@ -367,25 +346,7 @@ export class AgentRuntime {
           ...detail
         })
       }
-      const ptcState: PtcState | null = ptc === null ? null : {
-        attemptId,
-        stepId,
-        agent,
-        capabilityIds: ptc.capabilityIds,
-        maxToolCalls: ptc.maxToolCalls,
-        providerCalls: new Map(),
-        rootCallIds: new Set(),
-        nextOrdinal: 0,
-        nestedCount: 0
-      }
-      const request = ptcState === null ? requestBase : {
-        ...requestBase,
-        programmaticToolCalling: {
-          capabilityIds: ptcState.capabilityIds,
-          maxToolCalls: ptcState.maxToolCalls,
-          execute: (input: ModelToolBridgeInput, executionSignal: AbortSignal | undefined) => this.#executePtcNested(projectId, ptcState, input, executionSignal ?? signal)
-        }
-      }
+      const request = requestBase
       this.store.transitionAttempt(projectId, attemptId, 'PREPARED', 'RUNNING')
       let text = ''
       const toolBlocks: ToolBlock[] = []
@@ -403,41 +364,20 @@ export class AgentRuntime {
           } else if (event.type === 'toolStart') {
             contentStarted = true
             this.store.recordToolOrdinal(projectId, attemptId, event.ordinal, event.id, false)
-            if (ptcState !== null) ptcState.nextOrdinal = Math.max(ptcState.nextOrdinal, event.ordinal + 1)
             stream('tool', { provider_call_id: event.id, capability_id: event.name, phase: 'start', call_ordinal: event.ordinal })
           } else if (event.type === 'tool') {
             contentStarted = true
             this.store.recordToolOrdinal(projectId, attemptId, event.ordinal, event.id, true)
-            if (ptcState !== null) ptcState.nextOrdinal = Math.max(ptcState.nextOrdinal, event.ordinal + 1)
             stream('tool', { provider_call_id: event.id, capability_id: event.name, phase: 'complete', call_ordinal: event.ordinal })
-            if (event.programmaticCaller === true) continue
-            if (ptcState !== null && event.name === 'programmatic_tool_run' && event.providerExecuted === true) {
-              const argumentsValue = ptcArguments(event.arguments, ptcState.capabilityIds)
-              const callId = this.#createPtcRoot(projectId, ptcState, event.ordinal, event.id, argumentsValue)
-              toolBlocks.push({
-                ordinal: event.ordinal,
-                providerId: event.id,
-                name: event.name,
-                arguments: argumentsValue,
-                contextArguments: event.arguments,
-                callId
-              })
-            } else {
-              toolBlocks.push({ ordinal: event.ordinal, providerId: event.id, name: event.name, arguments: event.arguments })
-            }
-          } else if (event.type === 'toolResult' && ptcState !== null) {
-            contentStarted = true
-            this.#completePtcRoot(projectId, ptcState, event.id, event.output)
+            toolBlocks.push({ ordinal: event.ordinal, providerId: event.id, name: event.name, arguments: event.arguments })
           } else if (event.type === 'usage') {
             usage = { input_tokens: event.inputTokens, output_tokens: event.outputTokens }
           }
         }
-        if (ptcState !== null) this.#failOpenPtcRoots(projectId, ptcState)
         this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', 'success', usage)
         return { attemptId, text, tools: toolBlocks.sort((left, right) => left.ordinal - right.ordinal) }
       } catch (error) {
         lastError = error
-        if (ptcState !== null) this.#failOpenPtcRoots(projectId, ptcState)
         this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', usage, code(error))
         if (contentStarted || signal.aborted) throw error
         if (!reactiveCompacted && contextLimit(error)) {
@@ -474,12 +414,6 @@ export class AgentRuntime {
     const workspaceId = string(agent.workspace_id)
     const workspacePaths = strings(this.store.getWorkspace(projectId, workspaceId).paths)
     for (const block of sample.tools) {
-      if (block.callId !== undefined) {
-        callIds.push(block.callId)
-        partitionId = null
-        partitionClaims = []
-        continue
-      }
       let assignment: Document
       let claims: readonly ResourceClaim[]
       let effect: EffectScope
@@ -513,7 +447,7 @@ export class AgentRuntime {
         partitionClaims = []
         continue
       }
-      const conflict = partitionClaims.some((existing) => claimsConflict([existing], claims))
+      const conflict = block.name === 'programmatic_tool_run' || partitionClaims.some((existing) => claimsConflict([existing], claims))
       if (partitionId === null || conflict) {
         const partition = this.store.createPartition(projectId, stepId, conflict ? 'serial' : 'parallel')
         partitionId = string(partition.id)
@@ -580,44 +514,45 @@ export class AgentRuntime {
     }
   }
 
-  #createPtcRoot(projectId: string, state: PtcState, ordinal: number, providerCallId: string, argumentsValue: Json): string {
-    const definition = this.registry.get('programmatic_tool_run')
-    const assignment = this.store.getCapabilityAssignment(projectId, string(state.agent.id), definition.id)
-    if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, 'Programmatic Tool Calling is not loaded for this Agent.')
-    const ptcWorkspaceId = string(state.agent.workspace_id)
-    this.registry.claims(definition.id, { projectId, workspaceId: ptcWorkspaceId, workspacePaths: strings(this.store.getWorkspace(projectId, ptcWorkspaceId).paths), arguments: argumentsValue })
-    const policy = policyValue(assignment.policy)
-    const decision = decidePolicy(policy, definition.effect)
-    const partition = this.store.createPartition(projectId, state.stepId, 'serial')
-    const call = this.store.createCall(projectId, {
-      workspaceId: string(state.agent.workspace_id),
-      agentId: string(state.agent.id),
-      stepId: state.stepId,
-      attemptId: state.attemptId,
-      partitionId: string(partition.id),
-      source: 'llm',
-      capabilityId: definition.id,
-      providerCallId,
-      callOrdinal: ordinal,
-      arguments: argumentsValue,
-      effect: definition.effect,
-      policy,
-      state: 'QUEUED'
-    })
-    const callId = string(call.id)
-    state.providerCalls.set(providerCallId, callId)
-    state.rootCallIds.add(callId)
-    this.store.startCall(projectId, callId)
-    if (decision.state !== 'QUEUED') {
-      this.store.completeCall(projectId, callId, 'failed', { error_code: 'POLICY_REQUIRES_DIRECT_CALL' }, 'POLICY_REQUIRES_DIRECT_CALL', 'The hosted program requires a Direct Call.')
+  async executeProgram(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
+    if (invocation.agentId === null) fail('AGENT_REQUIRED', 409, 'Local PTC requires an Agent.')
+    const root = this.store.getCall(invocation.projectId, invocation.callId)
+    if (root.step_id === null || root.attempt_id === null) fail('PTC_CONTEXT_REQUIRED', 409, 'Local PTC requires an Agent model attempt.')
+    const input = invocation.arguments
+    if (!jsonObject(input) || typeof input.program !== 'string') fail('CALL_ARGUMENTS_INVALID', 400, 'program must be a string.')
+    const attempt = this.store.getAttempt(invocation.projectId, string(root.attempt_id))
+    const frozen = Array.isArray(attempt.capabilities) ? attempt.capabilities.filter(jsonObject).map((entry) => string(entry.capability_id)) : []
+    const selected = input.capabilityIds === undefined ? frozen.filter((id) => id !== 'programmatic_tool_run') : strings(input.capabilityIds)
+    if (selected.some((id) => id === 'programmatic_tool_run' || !frozen.includes(id))) fail('CAPABILITY_NOT_LOADED', 403, 'PTC capabilities must belong to the frozen model attempt.')
+    const capabilityIds = selected.filter((id) => id !== 'programmatic_tool_run')
+    const limits = this.config.current.config.localPtc
+    const state: PtcState = {
+      attemptId: string(root.attempt_id), stepId: string(root.step_id),
+      agent: this.store.getAgent(invocation.projectId, invocation.agentId), capabilityIds,
+      maxToolCalls: limits?.maxToolCalls ?? 32,
+      providerCalls: new Map([[invocation.callId, invocation.callId]]), rootCallIds: new Set([invocation.callId]), nestedCount: 0
     }
-    return callId
+    try {
+      const content = await runLocalProgram({
+        program: input.program, language: input.language === 'typescript' ? 'typescript' : 'javascript',
+        capabilityIds, timeoutMs: limits?.timeoutMs ?? 30000, maxToolCalls: state.maxToolCalls,
+        signal: invocation.signal,
+        execute: (capabilityId, args, ordinal, signal) => this.#executePtcNested(invocation.projectId, state, {
+          capabilityId, arguments: args, ordinal, providerCallId: `${invocation.callId}:${ordinal}`, parentProviderCallId: invocation.callId
+        }, signal)
+      })
+      return { content }
+    } finally {
+      for (const callId of state.providerCalls.values()) {
+        if (callId !== invocation.callId && this.store.getCall(invocation.projectId, callId).state !== 'TERMINAL') this.calls.cancel(invocation.projectId, callId)
+      }
+    }
   }
 
   async #executePtcNested(projectId: string, state: PtcState, input: ModelToolBridgeInput, signal: AbortSignal): Promise<Json> {
     if (signal.aborted) return { error_code: 'CALL_CANCELLED' }
     if (input.parentProviderCallId === undefined) return { error_code: 'POLICY_REQUIRES_DIRECT_CALL' }
-    if (input.capabilityId === 'programmatic_tool_run' || input.capabilityId === 'capability_search' || !state.capabilityIds.includes(input.capabilityId)) {
+    if (input.capabilityId === 'programmatic_tool_run' || !state.capabilityIds.includes(input.capabilityId)) {
       return { error_code: 'CAPABILITY_NOT_LOADED' }
     }
     const parentCallId = state.providerCalls.get(input.parentProviderCallId)
@@ -628,8 +563,6 @@ export class AgentRuntime {
     if (existing !== undefined) return this.#ptcResult(projectId, existing, signal)
     if (state.nestedCount >= state.maxToolCalls) return { error_code: 'CALL_ARGUMENTS_INVALID', reason: 'PTC tool call limit exceeded.' }
     state.nestedCount += 1
-    const ordinal = Math.max(state.nextOrdinal, input.ordinal)
-    state.nextOrdinal = ordinal + 1
     const partition = this.store.createPartition(projectId, state.stepId, 'serial')
     let definition: ReturnType<CapabilityRegistry['get']> | null = null
     let errorCode: string | null = null
@@ -640,8 +573,8 @@ export class AgentRuntime {
       const assignment = this.store.getCapabilityAssignment(projectId, string(state.agent.id), input.capabilityId)
       policy = policyValue(assignment.policy)
       if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, `Capability ${input.capabilityId} is not loaded.`)
-      const hostedWorkspaceId = string(state.agent.workspace_id)
-      this.registry.claims(input.capabilityId, { projectId, workspaceId: hostedWorkspaceId, workspacePaths: strings(this.store.getWorkspace(projectId, hostedWorkspaceId).paths), arguments: input.arguments })
+      const programWorkspaceId = string(state.agent.workspace_id)
+      this.registry.claims(input.capabilityId, { projectId, workspaceId: programWorkspaceId, workspacePaths: strings(this.store.getWorkspace(projectId, programWorkspaceId).paths), arguments: input.arguments })
       effect = this.registry.effect(input.capabilityId, input.arguments)
       if (decidePolicy(policy, effect).state !== 'QUEUED') errorCode = 'POLICY_REQUIRES_DIRECT_CALL'
     } catch (error) {
@@ -657,7 +590,6 @@ export class AgentRuntime {
       source: 'program',
       capabilityId: input.capabilityId,
       providerCallId: input.providerCallId,
-      callOrdinal: ordinal,
       arguments: input.arguments,
       effect,
       ...(policy === undefined ? {} : { policy }),
@@ -675,34 +607,25 @@ export class AgentRuntime {
   }
 
   async #ptcResult(projectId: string, callId: string, signal: AbortSignal): Promise<Json> {
-    await this.calls.waitAll(projectId, [callId], signal)
+    while (!signal.aborted) {
+      const current = this.store.getCall(projectId, callId)
+      if (current.state === 'TERMINAL') break
+      if (current.state === 'WAITING') {
+        this.calls.cancel(projectId, callId)
+        return { outcome: 'failed', error_code: 'POLICY_REQUIRES_DIRECT_CALL', error_message: 'This tool needs user interaction; call it directly.', content: {} }
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 25))
+    }
+    signal.throwIfAborted()
     const call = this.store.getCall(projectId, callId)
     const result = call.result
     if (!jsonObject(result)) return { error_code: 'RESULT_NOT_FOUND' }
     return {
+      outcome_unknown: call.outcome_unknown ?? false,
       outcome: result.outcome ?? 'failed',
       content: result.content ?? {},
       error_code: result.error_code ?? null,
       error_message: result.error_message ?? null
-    }
-  }
-
-  #completePtcRoot(projectId: string, state: PtcState, providerCallId: string, output: Json): void {
-    const callId = state.providerCalls.get(providerCallId)
-    if (callId === undefined || !state.rootCallIds.has(callId)) return
-    const call = this.store.getCall(projectId, callId)
-    if (call.state !== 'RUNNING') return
-    const failed = jsonObject(output) && output.status === 'incomplete'
-    this.store.completeCall(projectId, callId, failed ? 'failed' : 'success', output, failed ? 'MODEL_STREAM_FAILED' : null)
-  }
-
-  #failOpenPtcRoots(projectId: string, state: PtcState): void {
-    for (const callId of state.rootCallIds) {
-      let call = this.store.getCall(projectId, callId)
-      if (call.state === 'QUEUED') call = this.store.startCall(projectId, callId)
-      if (call.state === 'RUNNING') {
-        this.store.completeCall(projectId, callId, 'failed', { error_code: 'MODEL_STREAM_FAILED' }, 'MODEL_STREAM_FAILED', 'The Provider ended the hosted program without a result.')
-      }
     }
   }
 
@@ -804,36 +727,14 @@ function inputLimit(config: ConfigSnapshot, contextWindow: number): number {
   return contextWindow - (config.config.contextBudget?.outputReserveTokens ?? 4096) - (config.config.contextBudget?.safetyMarginTokens ?? 1024)
 }
 
-function frozenRequest(
-  request: { readonly model: string; readonly messages: readonly ModelMessage[]; readonly tools: readonly ModelTool[]; readonly reasoningEffort: string | null; readonly maxOutputTokens?: number },
-  ptc: { readonly capabilityIds: readonly string[]; readonly maxToolCalls: number; readonly schemaVersion: string; readonly instruction: string } | null = null
-): Json {
-  return {
-    model: request.model,
-    messages: request.messages as unknown as Json,
-    tools: request.tools as unknown as Json,
-    reasoning_effort: request.reasoningEffort,
-    max_output_tokens: request.maxOutputTokens ?? null,
-    programmatic_tool_calling: ptc === null ? null : {
-      enabled: true,
-      capability_ids: ptc.capabilityIds,
-      max_tool_calls: ptc.maxToolCalls,
-      schema_version: ptc.schemaVersion,
-      instruction: ptc.instruction
-    }
-  }
+function frozenRequest(request: { readonly model: string; readonly messages: readonly ModelMessage[]; readonly tools: readonly ModelTool[]; readonly reasoningEffort: string | null; readonly maxOutputTokens?: number }): Json {
+  return { model: request.model, messages: request.messages as unknown as Json, tools: request.tools as unknown as Json,
+    reasoning_effort: request.reasoningEffort, max_output_tokens: request.maxOutputTokens ?? null }
 }
 
 function policyValue(value: Json | undefined): Policy {
   if (value === 'read_only' || value === 'workspace_write' || value === 'external' || value === 'ask' || value === 'auto_approve' || value === 'full_access') return value
   fail('DATABASE_CORRUPT', 503, 'Capability policy is invalid.')
-}
-
-function ptcArguments(value: Json, capabilityIds: readonly string[]): Json {
-  if (!jsonObject(value) || typeof value.code !== 'string' || typeof value.fingerprint !== 'string') {
-    fail('ADAPTER_PROTOCOL_ERROR', 503, 'The Provider returned an invalid Programmatic Tool Call.')
-  }
-  return { program: value.code, capabilityIds: [...capabilityIds] }
 }
 
 function string(value: Json | undefined): string {

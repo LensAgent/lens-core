@@ -22,12 +22,6 @@ const genericProfile: ModelHarnessProfile = {
     toolDescriptionStyle: 'plain',
     recoveryConstraints: { partialResponseResume: 'forbidden', preserveReasoningState: false }
   },
-  ptc: {
-    enabledByDefault: false,
-    maxToolCalls: 32,
-    schemaVersion: 'programmatic-tool-run-v1',
-    instruction: 'Run bounded tool-heavy work through the hosted programmatic tool runtime. Use only the capability IDs frozen in this request.'
-  },
   effort: { allowed: ['none', 'minimal', 'low', 'medium', 'high'], default: 'medium' },
   cache: {
     enabledByDefault: false,

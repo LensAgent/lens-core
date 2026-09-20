@@ -11,13 +11,71 @@ import { Store } from '../src/store/store.ts'
 import { EventBus } from '../src/runtime/events.ts'
 import { ContextEngine } from '../src/runtime/context.ts'
 import { AgentRuntime } from '../src/runtime/agent.ts'
-import { KernelAdapter } from '../src/runtime/kernel-capabilities.ts'
+import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
 import { resolveProfile } from '../src/runtime/profile.ts'
 import { compactionRange, compactionThreshold } from '../src/runtime/compaction.ts'
 import { estimateTokens } from '../src/runtime/tokenizer.ts'
 
 const { AbortController, URL, structuredClone } = globalThis
 const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
+
+test('Todo is the sole checklist and survives compact, restart and clearing', async t => {
+  const f = await fixture(t)
+  const adapter = new KernelAdapter(f.store, {}, {}, () => {}, async () => ({}), async () => ({}))
+  const ids = kernelCapabilities(adapter).map(c => c.definition.id)
+  assert.ok(ids.includes('todo'))
+  assert.ok(!ids.includes('update_plan') && !ids.includes('update_todo'))
+  historyForCompact(f)
+  const before = f.prepare()
+  const items = [{ content: 'Original goal: fix context only; verify before delivery', status: 'in_progress' }]
+  await adapter.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'todo', arguments: { items }, signal: new AbortController().signal })
+  const prepared = f.prepare()
+  assert.equal(prepared.messages.find(m => m.metadata?.purpose === 'todo').role, 'assistant')
+  assert.notEqual(prepared.digest, before.digest)
+  assert.ok(prepared.sourceRevision > before.sourceRevision)
+  await compact(f, undefined, async function* (request) {
+    assert.ok(JSON.stringify(request.messages).includes(items[0].content))
+    yield { type: 'text', text: 'summary deliberately omits checklist' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  await f.reopen()
+  assert.deepEqual(f.store.getTodo(f.project.id, f.agent.id).items, items)
+  assert.equal(f.prepare().messages.filter(m => m.metadata?.purpose === 'todo').length, 1)
+  assert.ok(f.prepare().messages.some(m => m.content.includes(items[0].content)))
+  f.store.updateTodo(f.project.id, f.agent.id, [])
+  assert.ok(!f.prepare().messages.some(m => m.metadata?.purpose === 'todo'))
+})
+
+test('Todo edits reject an in-flight stale compact candidate', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  await assert.rejects(compact(f, undefined, async function* () {
+    f.store.updateTodo(f.project.id, f.agent.id, [{ content: 'New direction', status: 'pending' }])
+    yield { type: 'text', text: 'stale summary' }
+    yield { type: 'end', reason: 'stop' }
+  }), { code: 'REVISION_CONFLICT' })
+})
+
+test('legacy checklist config and assignments migrate without losing data', async t => {
+  const f = await fixture(t)
+  const config = structuredClone(baseline)
+  config.roles.agent.capabilities = ['update_plan', 'update_todo']
+  config.policyPresets.Write.capabilities = { update_plan: 'ask', update_todo: 'workspace_write' }
+  const migrated = new ConfigRuntime('.').parse(JSON.stringify(config))
+  assert.deepEqual(migrated.roles.agent.capabilities, ['todo'])
+  assert.deepEqual(migrated.policyPresets.Write.capabilities, { todo: 'workspace_write' })
+  const items = [{ step: 'legacy goal', status: 'pending' }]
+  f.store.updateTodo(f.project.id, f.agent.id, items)
+  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'update_plan', 'ask', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'update_todo', 'workspace_write', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_loads VALUES (?, 'update_plan', 'now')").run(f.agent.id)
+  await f.reopen()
+  assert.deepEqual(f.store.listCapabilities(f.project.id, f.agent.id), [{ capability_id: 'todo', policy: 'workspace_write', loaded: true }])
+  assert.deepEqual(f.store.getTodo(f.project.id, f.agent.id).items, items)
+  assert.ok(f.prepare().messages.some(m => m.content.includes('legacy goal')))
+  await f.reopen()
+  assert.equal(f.store.listCapabilities(f.project.id, f.agent.id).length, 1)
+})
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'lens-context-'))
@@ -245,15 +303,16 @@ test('editing Full while the compactor streams rejects the stale candidate', asy
   assert.equal(f.store.workingContext(f.project.id, f.agent.id).items[0].content, 'edited fact')
 })
 
-test('compact tool forwards focus to the Compactor rather than accepting a supplied summary', async t => {
+test('enabled slash command forwards focus to the Compactor rather than accepting a supplied summary', async t => {
   const f = await fixture(t)
   historyForCompact(f)
   let requestedFocus
-  const adapter = new KernelAdapter(f.store, {}, {}, () => {}, async () => ({}), async (projectId, agentId, focus, signal) => {
+  f.config.slashCommands = { llmVisible: ['compact'] }
+  const adapter = new KernelAdapter(f.store, {}, { current: { config: f.config } }, () => {}, async () => ({}), async (projectId, agentId, focus, signal) => {
     requestedFocus = focus
     return f.runtime(async function* () { yield { type: 'text', text: 'model generated' }; yield { type: 'end', reason: 'stop' } }).compactFromTool(projectId, agentId, focus, signal)
   })
-  const result = await adapter.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'compact', arguments: { focus: 'keep errors' }, signal: new AbortController().signal })
+  const result = await adapter.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: { command: 'compact', focus: 'keep errors' }, signal: new AbortController().signal })
   assert.equal(requestedFocus, 'keep errors')
   assert.equal(result.content.content, 'model generated')
 })
@@ -395,4 +454,23 @@ test('compact cutoff counts Working tokens rather than Full tokens', () => {
   const messages = fullMessages.map(m => m.contextItemId === 'last' ? { ...m, content: 'short Working payload' } : m)
   const source = { items: fullMessages.map(m => ({ id: m.contextItemId, kind: 'message', role: m.role })) }
   assert.deepEqual(compactionRange({ source, fullMessages, messages }).ids, ['old'])
+})
+
+
+test('slash commands are hidden and blocked unless enabled, with no compact tool alias', async t => {
+  const f = await fixture(t)
+  let invoked = false
+  const adapter = new KernelAdapter(f.store, {}, { current: { config: f.config } }, () => {}, async () => ({}), async () => { invoked = true; return {} })
+  const ids = kernelCapabilities(adapter).map(c => c.definition.id)
+  assert.ok(!ids.includes('compact') && !ids.includes('slash_command_list') && !ids.includes('slash_command_run'))
+  assert.equal(kernelCapabilities(adapter).find(c => c.definition.id === 'slash_command').definition.kind, 'slash_command')
+  const invocation = { projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: {}, signal: new AbortController().signal }
+  assert.deepEqual((await adapter.execute(invocation)).content.commands, [])
+  assert.throws(() => adapter.execute({ ...invocation, arguments: { command: '/compact' } }), { code: 'SLASH_COMMAND_NOT_AVAILABLE' })
+  assert.throws(() => adapter.execute({ ...invocation, capabilityId: 'compact' }), { code: 'CAPABILITY_NOT_FOUND' })
+  assert.equal(invoked, false)
+  f.config.slashCommands = { llmVisible: ['compact'] }
+  assert.equal((await adapter.execute(invocation)).content.commands[0].name, '/compact')
+  await adapter.execute({ ...invocation, arguments: { command: '/compact' } })
+  assert.equal(invoked, true)
 })

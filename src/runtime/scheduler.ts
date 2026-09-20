@@ -31,6 +31,7 @@ export class Scheduler {
 
   async acquire(callId: string, adapterId: string, stepId: string | null, claims: readonly ResourceClaim[], start: () => void, signal?: AbortSignal): Promise<AbortSignal> {
     while (!this.#closed) {
+      signal?.throwIfAborted()
       const controller = this.#tryAcquire(callId, adapterId, stepId, claims)
       if (controller !== null) {
         try {

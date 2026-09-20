@@ -42,6 +42,22 @@ export function openDatabase(root: string, file: string): Sqlite {
     const database = new Database(path)
     database.exec(schema)
     addColumns(database)
+    // Preserve existing checklist assignments; Todo wins, then update_todo, then update_plan.
+    database.transaction(() => {
+      for (const previous of ['update_todo', 'update_plan']) {
+        database.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'todo', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
+        database.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'todo', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
+        database.prepare('DELETE FROM capability_loads WHERE capability_id = ?').run(previous)
+        database.prepare('DELETE FROM capability_assignments WHERE capability_id = ?').run(previous)
+      }
+    })()
+    database.transaction(() => {
+      for (const previous of ['slash_command_run', 'slash_command_list']) {
+        database.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'slash_command', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
+        database.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'slash_command', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
+      }
+      database.exec("DELETE FROM capability_loads WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run'); DELETE FROM capability_assignments WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run');")
+    })()
     database.prepare('INSERT OR IGNORE INTO instance(id, epoch, state_revision, created_at) VALUES (1, ?, 0, ?)')
       .run(id('instance'), now())
     return database

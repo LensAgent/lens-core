@@ -11,7 +11,7 @@ export interface CapabilityDefinition {
   readonly loadMode: 'eager' | 'deferred'
   readonly outputLimitBytes: number
   readonly defaultAssignment?: 'all_new_agents' | 'configured' | 'none'
-  readonly kind?: 'tool' | 'command' | 'skill'
+  readonly kind?: 'tool' | 'slash_command' | 'skill'
   readonly promptText?: string
 }
 

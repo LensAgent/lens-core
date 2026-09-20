@@ -43,6 +43,7 @@ export const ModelHarnessProfileSchema = Type.Object({
       preserveReasoningState: Type.Boolean()
     }, { additionalProperties: false })
   }, { additionalProperties: false }),
+  // Legacy hosted-PTC profile fields are accepted but no longer drive execution.
   ptc: Type.Optional(Type.Object({
     enabledByDefault: Type.Boolean(),
     maxToolCalls: PositiveInteger,
@@ -131,6 +132,7 @@ export const ConfigSchema = Type.Object({
       harnessProfile: Type.Optional(Type.String({ minLength: 1 })),
       usageReliable: Type.Optional(Type.Boolean()),
       cacheSupported: Type.Optional(Type.Boolean()),
+      // Legacy Provider flag; local PTC works without it.
       programmaticToolCallingSupported: Type.Optional(Type.Boolean())
     }, { additionalProperties: false }))
   }, { additionalProperties: false })),
@@ -146,6 +148,8 @@ export const ConfigSchema = Type.Object({
   concurrency: Type.Object({ instanceMax: PositiveInteger, perStepMax: PositiveInteger, perAdapterMax: PositiveInteger }, { additionalProperties: false }),
   worker: Type.Object({ timeoutMs: PositiveInteger, outputLimitBytes: PositiveInteger }, { additionalProperties: false }),
   contextBudget: Type.Optional(Type.Object({ outputReserveTokens: PositiveInteger, safetyMarginTokens: PositiveInteger }, { additionalProperties: false })),
+  localPtc: Type.Optional(Type.Object({ timeoutMs: PositiveInteger, maxToolCalls: PositiveInteger }, { additionalProperties: false })),
+  slashCommands: Type.Optional(Type.Object({ llmVisible: Type.Array(Type.Literal('compact'), { uniqueItems: true }) }, { additionalProperties: false })),
   capabilityInput: Type.Optional(Type.Object({ catalogMaxTokens: PositiveInteger, searchResultMaxTokens: PositiveInteger }, { additionalProperties: false })),
   contextProjection: Type.Optional(Type.Object({
     toolResultMaxTokens: Type.Optional(PositiveInteger),
