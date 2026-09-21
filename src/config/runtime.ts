@@ -7,6 +7,7 @@ import { canonicalize } from 'json-canonicalize'
 import { parse, type ParseError } from 'jsonc-parser'
 import { fail, type Json } from '../core/domain.js'
 import { ConfigSchema, type HarnessConfig } from './schema.js'
+import { modelReasoningEfforts } from '../runtime/profile.js'
 
 export interface ConfigSnapshot {
   readonly config: HarnessConfig
@@ -279,13 +280,11 @@ function semanticIssues(config: HarnessConfig): Json[] {
   const result: Json[] = []
   const issue = (path: string, messageValue: string): void => { result.push({ kind: 'semantic', path, message: messageValue }) }
   const profiles = new Set(Object.keys(config.modelHarnessProfiles ?? {}))
-  for (const [profileId, profile] of Object.entries(config.modelHarnessProfiles ?? {})) {
-    if (!profile.effort.allowed.includes(profile.effort.default)) issue(`/modelHarnessProfiles/${profileId}/effort/default`, 'The default effort is not allowed by the profile.')
-  }
   for (const [providerId, provider] of Object.entries(config.providers)) {
     if (!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(providerId)) issue(`/providers/${providerId}`, 'Provider ID is invalid.')
     if (provider.adapter === '@ai-sdk/openai-compatible' && provider.options.baseURL === undefined) issue(`/providers/${providerId}/options/baseURL`, 'OpenAI-compatible providers require baseURL.')
     for (const [modelId, model] of Object.entries(provider.models)) {
+      if (modelReasoningEfforts(config, `${providerId}/${modelId}`).length === 0) issue(`/providers/${providerId}/models/${modelId}/reasoningEfforts`, 'Declare reasoningEfforts on the Model or its Provider.')
       if (modelId.length === 0 || modelId.includes('\n')) issue(`/providers/${providerId}/models/${modelId}`, 'Model ID is invalid.')
       if (model.harnessProfile !== undefined && !profiles.has(model.harnessProfile)) issue(`/providers/${providerId}/models/${modelId}/harnessProfile`, 'Model Harness Profile does not exist.')
       if (provider.adapter === '@ai-sdk/openai-compatible' && model.harnessProfile !== undefined && config.modelHarnessProfiles?.[model.harnessProfile]?.semantics.reasoningStateRoundTrip === 'required') {
@@ -307,11 +306,8 @@ function semanticIssues(config: HarnessConfig): Json[] {
     const model = role.model === null ? undefined : configuredModel(config, role.model)
     if (model === undefined) issue(`/roles/${roleName}/model`, 'Role model is not configured.')
     if (role.modelReasoningEffort === null) issue(`/roles/${roleName}/modelReasoningEffort`, 'Role reasoning effort is required.')
-    else {
-      const allowed = model?.harnessProfile === undefined
-        ? ['none', 'minimal', 'low', 'medium', 'high']
-        : config.modelHarnessProfiles?.[model.harnessProfile]?.effort.allowed ?? []
-      if (!allowed.includes(role.modelReasoningEffort)) issue(`/roles/${roleName}/modelReasoningEffort`, 'Role reasoning effort is not allowed by the Model Harness Profile.')
+    else if (model !== undefined && role.model !== null) {
+      if (!modelReasoningEfforts(config, role.model).includes(role.modelReasoningEffort)) issue(`/roles/${roleName}/modelReasoningEffort`, 'Select an effort from the Model or Provider reasoningEfforts.')
     }
     if (agentRole && (role.policyPreset === null || config.policyPresets[role.policyPreset] === undefined)) issue(`/roles/${roleName}/policyPreset`, 'Agent roles require an existing Policy preset.')
     if ((agentRole || roleName === 'compactor') && role.contextStrategy !== 'default') issue(`/roles/${roleName}/contextStrategy`, 'The v1 Context Strategy is default.')
@@ -320,6 +316,7 @@ function semanticIssues(config: HarnessConfig): Json[] {
     if (new Set(role.providerRouting.fallback).size !== role.providerRouting.fallback.length) issue(`/roles/${roleName}/providerRouting/fallback`, 'Fallback models must be unique.')
     for (const reference of role.providerRouting.fallback) {
       if (configuredModel(config, reference) === undefined) issue(`/roles/${roleName}/providerRouting/fallback`, `Fallback model ${reference} is not configured.`)
+      else if (role.modelReasoningEffort !== null && !modelReasoningEfforts(config, reference).includes(role.modelReasoningEffort)) issue(`/roles/${roleName}/providerRouting/fallback`, `Fallback model ${reference} does not list the selected effort ${role.modelReasoningEffort}.`)
     }
   }
   for (const [serverId, server] of Object.entries(config.mcpServers ?? {})) {

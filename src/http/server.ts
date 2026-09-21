@@ -13,7 +13,7 @@ import type { ProjectRuntime } from '../runtime/projects.js'
 import type { ArtifactStore } from '../runtime/artifacts.js'
 import type { Observability } from '../runtime/observability.js'
 import type { ExecutorClient } from '../adapters/executor.js'
-import { resolveReasoningEffort } from '../runtime/profile.js'
+import { modelReasoningEfforts, resolveReasoningEffort } from '../runtime/profile.js'
 import { componentIdentity } from '../core/identity.js'
 
 interface Dependencies {
@@ -307,10 +307,14 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('PATCH', '/api/v1/agents/:agent_id', (request) => {
     const input = body(request)
     const current = dependencies.store.getAgent(project(request), param(request, 'agent_id'))
+    const model = optionalText(input.model_reference, 'model_reference') ?? stringValue(current.model)
+    const effort = optionalText(input.model_reasoning_effort, 'model_reasoning_effort') ?? stringValue(current.model_reasoning_effort)
+    dependencies.models.resolve(model)
+    resolveReasoningEffort(dependencies.config.current.config, model, effort)
     return { data: dependencies.store.updateAgent(project(request), param(request, 'agent_id'), expectedRevision(input.expected_revision), {
       name: optionalText(input.name, 'name', 256) ?? stringValue(current.name),
-      model: optionalText(input.model_reference, 'model_reference') ?? stringValue(current.model),
-      modelReasoningEffort: optionalText(input.model_reasoning_effort, 'model_reasoning_effort') ?? stringValue(current.model_reasoning_effort),
+      model,
+      modelReasoningEffort: effort,
       policyPreset: optionalText(input.policy_preset, 'policy_preset') ?? stringValue(current.policy_preset)
     }) }
   })
@@ -405,7 +409,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const input = body(request)
     const model = optionalText(input.model_reference, 'model_reference') ?? stringValue(source.model)
     const effort = optionalText(input.model_reasoning_effort, 'model_reasoning_effort') ?? stringValue(source.model_reasoning_effort)
-    resolveReasoningEffort(dependencies.models.resolve(model).profile, effort)
+    dependencies.models.resolve(model)
+    resolveReasoningEffort(dependencies.config.current.config, model, effort)
     return reply.status(201).send({ data: dependencies.store.createContextFork(projectId, param(request, 'agent_id'), {
       throughTurnGroupId: text(input.through_turn_group_id, 'through_turn_group_id'),
       expectedContextRevision: expectedRevision(input.expected_context_revision),
@@ -644,8 +649,8 @@ function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 
   const policyPreset = typeof input.policy_preset === 'string' ? input.policy_preset : role.policyPreset
   const preset = dependencies.config.current.config.policyPresets[policyPreset]
   if (preset === undefined) fail('POLICY_PRESET_MISSING', 409, 'The selected Policy preset does not exist.')
-  const resolved = dependencies.models.resolve(model)
-  resolveReasoningEffort(resolved.profile, modelReasoningEffort)
+  dependencies.models.resolve(model)
+  resolveReasoningEffort(dependencies.config.current.config, model, modelReasoningEffort)
   const registry = dependencies.runtime(projectId).registry
   const capabilityIds = [...new Set([
     ...registry.list().filter((definition) => definition.defaultAssignment === 'all_new_agents').map((definition) => definition.id),
@@ -823,7 +828,6 @@ function loopbackAddress(address: string | undefined): boolean {
  * truth. Reasoning efforts follow the same rule the config validator applies: a Model Harness
  * Profile constrains them when one is attached, otherwise the full ladder is allowed.
  */
-const EFFORT_LADDER: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high']
 
 const EFFECT_SCOPE_DESCRIPTIONS: Readonly<Record<string, string>> = {
   read_only: 'Reads Workspace state without changing it.',
@@ -844,18 +848,13 @@ const POLICY_VALUE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 function configOptions(dependencies: Dependencies, projectId: string): Readonly<Record<string, Json>> {
   const config = dependencies.config.current.config
   const profiles = config.modelHarnessProfiles ?? {}
-  const efforts = (harnessProfile: string | undefined): readonly string[] => harnessProfile === undefined
-    ? EFFORT_LADDER
-    : profiles[harnessProfile]?.effort.allowed ?? []
   const models = Object.entries(config.providers).flatMap(([providerId, provider]) =>
     Object.entries(provider.models).map(([modelId, model]) => {
-      const allowed = efforts(model.harnessProfile)
+      const allowed = modelReasoningEfforts(config, `${providerId}/${modelId}`)
       return {
         model_reference: `${providerId}/${modelId}`,
         allowed_reasoning_efforts: allowed,
-        default_reasoning_effort: model.harnessProfile === undefined
-          ? 'medium'
-          : profiles[model.harnessProfile]?.effort.default ?? allowed[0] ?? 'medium',
+        default_reasoning_effort: allowed[0] ?? '',
         harness_profile_id: model.harnessProfile ?? '',
         harness_profile_version: model.harnessProfile === undefined ? 0 : profiles[model.harnessProfile]?.version ?? 0,
         context_window_tokens: model.contextWindowTokens,
@@ -871,8 +870,6 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     model_profiles: Object.entries(profiles).map(([id, profile]) => ({
       id,
       version: profile.version,
-      allowed_reasoning_efforts: profile.effort.allowed,
-      default_reasoning_effort: profile.effort.default,
       reasoning_state_round_trip: profile.semantics.reasoningStateRoundTrip,
       thinking_continuation: profile.semantics.thinkingContinuation,
       structured_output: profile.semantics.structuredOutput,

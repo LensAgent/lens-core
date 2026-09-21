@@ -2,6 +2,7 @@ import { Type, type Static } from '@sinclair/typebox'
 
 const NullableString = Type.Union([Type.String({ minLength: 1 }), Type.Null()])
 const PositiveInteger = Type.Integer({ minimum: 1 })
+const ReasoningEfforts = Type.Array(Type.String({ minLength: 1 }), { minItems: 1, uniqueItems: true })
 const Secret = Type.Union([
   Type.String({ minLength: 1 }),
   Type.Object({ env: Type.String({ minLength: 1 }), optional: Type.Optional(Type.Boolean()) }, { additionalProperties: false })
@@ -58,10 +59,6 @@ export const ModelHarnessProfileSchema = Type.Object({
     schemaVersion: Type.String({ minLength: 1 }),
     instruction: Type.String({ minLength: 1 })
   }, { additionalProperties: false })),
-  effort: Type.Object({
-    allowed: Type.Array(Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:-]+$' }), { minItems: 1, uniqueItems: true }),
-    default: Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:-]+$' })
-  }, { additionalProperties: false }),
   cache: Type.Object({
     enabledByDefault: Type.Boolean(),
     minimumEligiblePrefixTokens: PositiveInteger,
@@ -122,6 +119,7 @@ export const ConfigSchema = Type.Object({
     maxBufferBytes: Type.Optional(PositiveInteger)
   }, { additionalProperties: false }))),
   providers: Type.Record(Type.String({ minLength: 1 }), Type.Object({
+    reasoningEfforts: Type.Optional(ReasoningEfforts),
     compactionThresholdTokens: Type.Optional(PositiveInteger),
     adapter: Type.Union([
       Type.Literal('@ai-sdk/openai'),
@@ -135,6 +133,7 @@ export const ConfigSchema = Type.Object({
     }, { additionalProperties: false }),
     promptCache: Type.Optional(PromptCache),
     models: Type.Record(Type.String({ minLength: 1 }), Type.Object({
+      reasoningEfforts: Type.Optional(ReasoningEfforts),
       contextWindowTokens: PositiveInteger,
       compactionThresholdTokens: Type.Optional(PositiveInteger),
       wireModel: Type.Optional(Type.String({ minLength: 1 })),

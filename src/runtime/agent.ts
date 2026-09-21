@@ -130,7 +130,7 @@ export class AgentRuntime {
     const modelReasoningEffort = input.modelReasoningEffort ?? role.modelReasoningEffort
     if (model === null || modelReasoningEffort === null || role.policyPreset === null) fail('CONFIG_INVALID', 503, 'The subagent role is incomplete.')
     const selected = this.gateway.resolve(model, snapshot.config)
-    resolveReasoningEffort(selected.profile, modelReasoningEffort)
+    resolveReasoningEffort(snapshot.config, model, modelReasoningEffort)
     const policies = snapshot.config.policyPresets[role.policyPreset]?.capabilities
     if (policies === undefined) fail('POLICY_PRESET_MISSING', 409, 'The Subagent Policy preset does not exist.')
     const capabilityIds = [...new Set([
@@ -261,7 +261,7 @@ export class AgentRuntime {
       if (prepared.source.capabilities.some((entry) => entry.loaded === true && !currentlyLoaded.has(entry.capability_id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked while preparing or retrying the request.')
       const resolved = this.gateway.resolve(model, configSnapshot.config)
       const tools = manifestTools
-      const reasoningEffort = resolveReasoningEffort(resolved.profile, string(agent.model_reasoning_effort))
+      const reasoningEffort = resolveReasoningEffort(configSnapshot.config, model, string(agent.model_reasoning_effort))
       const maximumOutputTokens = configSnapshot.config.contextBudget?.outputReserveTokens ?? 4096
       const requestFrame = {
         tools: tools as unknown as Json,
@@ -735,8 +735,8 @@ export class AgentRuntime {
       const loaded = new Set(this.store.listCapabilities(projectId, agentId).filter((entry) => entry.loaded === true).map((entry) => entry.capability_id))
       if (compactorTools.some((entry) => !loaded.has(entry.id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked during Compaction.')
       const main = this.gateway.resolve(string(prepared.source.agent.model), configSnapshot.config)
-      const effort = resolveReasoningEffort(resolved.profile, role.modelReasoningEffort)
-      const mainEffort = previousMainRequest?.reasoningEffort ?? resolveReasoningEffort(main.profile, string(prepared.source.agent.model_reasoning_effort))
+      const effort = resolveReasoningEffort(configSnapshot.config, model, role.modelReasoningEffort)
+      const mainEffort = previousMainRequest?.reasoningEffort ?? resolveReasoningEffort(configSnapshot.config, string(prepared.source.agent.model), string(prepared.source.agent.model_reasoning_effort))
       const previous = this.store.latestModelAttempt(projectId, agentId)
       const prefixProbe = compileModelRequest({ model, messages: sourceMessages, tools: compactorTools, reasoningEffort: effort, cacheIdentity: agentId, signal }, configSnapshot.config, previousAgent ?? undefined)
       const priorPlan = record(record(previousAgent?.preparation)?.cache_plan)

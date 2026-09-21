@@ -74,7 +74,7 @@ export class AutoReviewer {
           const consume = async (): Promise<AutoReviewResult> => {
             let response = ''
             let finished = false
-            for await (const event of this.gateway.stream({ model, reasoningEffort: resolveReasoningEffort(resolved.profile, role.modelReasoningEffort), maxOutputTokens: 1024, signal: controller.signal, tools: [], toolChoice: 'none', messages }, snapshot.config)) {
+            for await (const event of this.gateway.stream({ model, reasoningEffort: resolveReasoningEffort(snapshot.config, model, role.modelReasoningEffort), maxOutputTokens: 1024, signal: controller.signal, tools: [], toolChoice: 'none', messages }, snapshot.config)) {
               controller.signal.throwIfAborted()
               if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') throw new Error('Reviewer attempted tool use.')
               if (event.type === 'text') response += event.text

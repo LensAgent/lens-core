@@ -22,7 +22,6 @@ const genericProfile: ModelHarnessProfile = {
     toolDescriptionStyle: 'plain',
     recoveryConstraints: { partialResponseResume: 'forbidden', preserveReasoningState: false }
   },
-  effort: { allowed: ['none', 'minimal', 'low', 'medium', 'high'], default: 'medium' },
   cache: {
     enabledByDefault: false,
     minimumEligiblePrefixTokens: 1024,
@@ -40,16 +39,20 @@ export interface ResolvedProfile {
 export function resolveProfile(config: HarnessConfig, id = 'generic-v1'): ResolvedProfile {
   const value = id === 'generic-v1' ? genericProfile : config.modelHarnessProfiles?.[id]
   if (value === undefined) fail('MODEL_PROFILE_NOT_FOUND', 503, `Model Harness Profile ${id} is not configured.`)
-  if (!value.effort.allowed.includes(value.effort.default)) {
-    fail('MODEL_PROFILE_INVALID', 503, `Model Harness Profile ${id} has an invalid default reasoning effort.`)
-  }
   return { id, digest: digest(value as unknown as Json), value }
 }
 
-export function resolveReasoningEffort(profile: ResolvedProfile, configured: string | null): string {
-  const effort = configured ?? profile.value.effort.default
-  if (!profile.value.effort.allowed.includes(effort)) {
-    fail('MODEL_EFFORT_UNSUPPORTED', 400, `Reasoning effort ${effort} is not supported by Model Harness Profile ${profile.id}.`)
+export function modelReasoningEfforts(config: HarnessConfig, reference: string): readonly string[] {
+  const slash = reference.indexOf('/')
+  const provider = config.providers[reference.slice(0, slash)]
+  const model = provider?.models[reference.slice(slash + 1)]
+  if (provider === undefined || model === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${reference} is not configured.`)
+  return model.reasoningEfforts ?? provider.reasoningEfforts ?? []
+}
+
+export function resolveReasoningEffort(config: HarnessConfig, reference: string, configured: string | null): string {
+  if (configured === null || !modelReasoningEfforts(config, reference).includes(configured)) {
+    fail('MODEL_EFFORT_UNSUPPORTED', 400, `Reasoning effort ${configured ?? '(not selected)'} is not in the configured reasoningEfforts for ${reference}.`)
   }
-  return effort
+  return configured
 }

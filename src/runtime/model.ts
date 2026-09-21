@@ -8,7 +8,7 @@ import { digest, jsonValue, toolArguments } from '../core/codec.js'
 import { fail, type ModelGateway, type ModelMessage, type ModelRequest, type ModelResponse, type ModelStreamEvent, type ModelTool } from '../core/domain.js'
 import { resolveSecret, type ConfigRuntime } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
-import { resolveProfile, type ResolvedProfile } from './profile.js'
+import { resolveProfile, resolveReasoningEffort, type ResolvedProfile } from './profile.js'
 import { record, selectCacheBreakpoints } from './cache.js'
 import { estimateTokens } from './tokenizer.js'
 import type { Json } from '../core/domain.js'
@@ -49,7 +49,7 @@ export class AiModelGateway implements ModelGateway {
     const modelConfig = providerConfig?.models[modelId]
     if (providerConfig === undefined || modelConfig === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
     assertProviderManifest(providerManifest(config, providerId), request.model, this.target)
-    const resolved = createModel(providerId, modelConfig.wireModel ?? modelId, providerConfig)
+    const resolved = createModel(providerId, modelConfig.wireModel ?? modelId, providerConfig, compiled.bodyOptions)
     const ordinals = new Map<string, number>()
     const result = streamText({
       model: resolved.model,
@@ -151,6 +151,8 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const model = provider?.models[modelId]
   if (provider === undefined || model === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
   const profile = resolveProfile(config, model.harnessProfile)
+  const reasoningEffort = request.reasoningEffort === null ? null : resolveReasoningEffort(config, request.model, request.reasoningEffort)
+  const bodyOptions = reasoningBody(provider.adapter, reasoningEffort)
   if (profile.value.semantics.reasoningStateRoundTrip === 'required' && provider.adapter === '@ai-sdk/openai-compatible') {
     fail('MODEL_REASONING_UNSUPPORTED', 400, 'This adapter cannot guarantee required reasoning state round trips.')
   }
@@ -201,7 +203,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
     }
   }
   const namespace = provider.adapter === '@ai-sdk/openai' ? 'openai' : provider.adapter === '@ai-sdk/anthropic' ? 'anthropic' : providerId
-  const providerOptions: Record<string, Record<string, Json>> = request.reasoningEffort === null ? {} : reasoningOptions(providerId, provider.adapter, request.reasoningEffort)
+  const providerOptions: Record<string, Record<string, Json>> = {}
   if (provider.adapter === '@ai-sdk/openai') providerOptions.openai = { ...providerOptions.openai, store: false, include: ['reasoning.encrypted_content'] }
   if (mode !== 'off' && provider.adapter === '@ai-sdk/openai') {
     providerOptions[namespace] = {
@@ -216,7 +218,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const toolsTokens = estimateTokens(canonicalize(definitions)).expected
   let cumulative = toolsTokens
   let blocks = definitions.length
-  let prefix = digest({ routeDigest, tools: definitions as unknown as Json, providerOptions })
+  let prefix = digest({ routeDigest, tools: definitions as unknown as Json, providerOptions, bodyOptions })
   const entries = messages.map((message, ordinal) => {
     cumulative += estimateTokens(canonicalize(message)).expected
     if (message.role === 'user' && Array.isArray(message.content)) cumulative += message.content.filter(part => part.type === 'image').length * imageTokenEstimate
@@ -257,41 +259,52 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   // This Anthropic SDK removes schemas for `none`. Keep the cacheable schema prefix;
   // the Compactor consumer rejects every tool event and never executes one.
   const toolChoice = request.toolChoice === 'none' && provider.adapter !== '@ai-sdk/anthropic' ? 'none' as const : 'auto' as const
-  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: definitions as unknown as Json, providerOptions, toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
+  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: definitions as unknown as Json, providerOptions, bodyOptions, toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
   return {
     version: 1, model: request.model, wireModel: model.wireModel ?? modelId, adapter: provider.adapter, routeDigest,
-    baseline, messages, tools: definitions, providerOptions, toolChoice, reasoningEffort: request.reasoningEffort,
+    baseline, messages, tools: definitions, providerOptions, bodyOptions, toolChoice, reasoningEffort,
     maxOutputTokens: request.maxOutputTokens ?? null,
     cachePlan: { status: mode === 'off' ? 'disabled' : 'planned', mode, fingerprintVersion: 2, providerVisibleFingerprint: fingerprint,
       hintsApplied: breakpoints.length > 0, breakpoints, candidates, ttls, entries, cacheIdentity: request.cacheIdentity ?? null,
       model: request.model, routeDigest, systemDigest: digest(baseline.messages as unknown as Json), toolsDigest: digest(baseline.tools as unknown as Json), toolsTokens,
-      requestOptionsDigest: digest(providerOptions), baselineRestored: reuseBaseline,
+      requestOptionsDigest: digest({ providerOptions, bodyOptions }), baselineRestored: reuseBaseline,
       historyIds: logical.map((message) => message.contextItemId ?? ''), historyKinds: logical.map((message) => typeof message.metadata?.purpose === 'string' ? message.metadata.purpose : message.role),
       snippedIds: logical.filter((message) => message.metadata?.snipped === true).map((message) => message.contextItemId ?? '') }
   }
 }
 
-function reasoningOptions(providerId: string, adapter: ConfigRuntime['current']['config']['providers'][string]['adapter'], effort: string): Record<string, Record<string, string>> {
-  if (adapter === '@ai-sdk/openai') return { openai: { reasoningEffort: effort } }
-  if (adapter === '@ai-sdk/anthropic') return { anthropic: { effort } }
-  return { [providerId]: { reasoningEffort: effort } }
+function reasoningBody(adapter: HarnessConfig['providers'][string]['adapter'], effort: string | null): Record<string, Json> {
+  if (effort === null) return {}
+  if (adapter === '@ai-sdk/openai') return { reasoning: { effort } }
+  if (adapter === '@ai-sdk/anthropic') return { output_config: { effort } }
+  return { reasoning_effort: effort }
 }
 
 interface ProviderModel {
   readonly model: LanguageModel
 }
 
-function createModel(providerId: string, modelId: string, config: ConfigRuntime['current']['config']['providers'][string]): ProviderModel {
+function createModel(providerId: string, modelId: string, config: ConfigRuntime['current']['config']['providers'][string], bodyOptions: Readonly<Record<string, Json>>): ProviderModel {
   const apiKey = resolveSecret(config.options.apiKey)
+  // Effort is user-owned. SDK enums must not reject or transform it before the
+  // endpoint sees it. Preserve other SDK-generated fields, headers and cancellation.
+  const transport = Object.keys(bodyOptions).length === 0 ? {} : { fetch: ((url, init) => {
+    const body = JSON.parse(init?.body as string) as Record<string, Json>
+    for (const [key, value] of Object.entries(bodyOptions)) {
+      const fields = record(value)
+      body[key] = fields === undefined ? value : { ...record(body[key]), ...fields }
+    }
+    return fetch(url, { ...init, body: JSON.stringify(body) })
+  }) satisfies typeof fetch }
   if (config.adapter === '@ai-sdk/openai') {
-    const provider = createOpenAI({ ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })
+    const provider = createOpenAI({ ...transport, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })
     return { model: provider(modelId) }
   }
   if (config.adapter === '@ai-sdk/anthropic') {
-    return { model: createAnthropic({ ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })(modelId) }
+    return { model: createAnthropic({ ...transport, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })(modelId) }
   }
   if (config.options.baseURL === undefined) fail('CONFIG_INVALID', 503, `Provider ${providerId} requires options.baseURL.`)
-  return { model: createOpenAICompatible({ name: providerId, baseURL: config.options.baseURL, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }), convertUsage: compatibleUsage })(modelId) }
+  return { model: createOpenAICompatible({ ...transport, name: providerId, baseURL: config.options.baseURL, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }), convertUsage: compatibleUsage })(modelId) }
 }
 
 function compatibleUsage(usage: Record<string, unknown> | null | undefined) {

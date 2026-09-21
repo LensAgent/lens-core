@@ -23,6 +23,11 @@
   "providers": {
     "openai": {
       "adapter": "@ai-sdk/openai",
+      // Declare the exact effort strings accepted by your endpoint. Lens sends the selected
+      // value unchanged, including "none"; it does not infer thinking modes or budgets.
+      // A Model reasoningEfforts list replaces this Provider list. The first entry is
+      // the model picker's initial choice; roles below explicitly select their own effort.
+      "reasoningEfforts": ["medium", "none", "minimal", "low", "high"],
       // Model promptCache overrides this Provider default. Explicit modes require Provider/model support.
       "promptCache": { "mode": "implicit" },
       // Optional compactionThresholdTokens here sets a Provider default. A Model value overrides it.
