@@ -1061,9 +1061,9 @@ export class Store {
       this.#database.prepare('UPDATE pending_messages SET content = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
         .run(content, now(), pendingId)
       this.#database.prepare('UPDATE messages SET content = ? WHERE id = ?').run(content, current.message_id)
-      this.#database.prepare(`UPDATE context_items SET content = ?, revision = revision + 1, updated_at = ? WHERE agent_id = ? AND kind = 'message' AND source_id = ?`)
+      const updated = this.#database.prepare(`UPDATE context_items SET content = ?, revision = revision + 1, updated_at = ? WHERE agent_id = ? AND kind = 'message' AND source_id = ?`)
         .run(content, now(), agentId, current.message_id)
-      this.#touchContext(agentId)
+      if (updated.changes > 0) this.#touchContext(agentId)
       return this.getPending(projectId, pendingId)
     })
   }
@@ -1078,6 +1078,9 @@ export class Store {
       this.#database.prepare(`UPDATE context_turn_groups SET state = 'ABORTED', revision = revision + 1, completed_at = ? WHERE id IN (SELECT turn_group_id FROM context_items WHERE agent_id = ? AND kind = 'message' AND source_id = ?) AND state = 'OPEN'`)
         .run(timestamp, agentId, current.message_id)
       this.#database.prepare('DELETE FROM pending_messages WHERE id = ?').run(pendingId)
+      const updated = this.#database.prepare(`UPDATE context_items SET visible = 0, revision = revision + 1, updated_at = ? WHERE agent_id = ? AND kind = 'message' AND source_id = ?`)
+        .run(timestamp, agentId, current.message_id)
+      if (updated.changes > 0) this.#touchContext(agentId)
       if (this.#count('SELECT COUNT(*) AS count FROM pending_messages WHERE agent_id = ?', agentId) === 0) {
         this.#database.prepare(`UPDATE runs SET state = 'TERMINAL', outcome = 'cancelled', error_code = 'PENDING_DELETED', revision = revision + 1, updated_at = ? WHERE agent_id = ? AND state = 'READY' AND initial_step_pending = 0`)
           .run(timestamp, agentId)
@@ -1241,21 +1244,12 @@ export class Store {
     const runId = String(ready.id)
     const stepId = id('step')
     const pending = this.#all('SELECT * FROM pending_messages WHERE agent_id = ? ORDER BY ordinal, id', agentId)
-    return this.#write(projectId, refs(['run', runId], ['step', stepId], ['agent', agentId]), () => {
+    const changes = [...refs(['run', runId], ['step', stepId], ['agent', agentId])]
+    return this.#write(projectId, changes, () => {
       const timestamp = now()
-      let turnGroupId: string
-      if (pending.length === 0) {
-        turnGroupId = id('turn')
-        this.#insertTurnGroup(turnGroupId, agentId, 'turn', 'OPEN', timestamp)
-      } else {
-        const items = pending.map((entry) => this.#one(`SELECT * FROM context_items WHERE agent_id = ? AND kind = 'message' AND source_id = ? ORDER BY ordinal DESC LIMIT 1`, agentId, entry.message_id))
-        turnGroupId = String(items[0]?.turn_group_id)
-        items.forEach((item, ordinal) => {
-          const sourceGroupId = String(item.turn_group_id)
-          this.#database.prepare('UPDATE context_items SET turn_group_id = ?, turn_group_ordinal = ? WHERE id = ?').run(turnGroupId, ordinal, item.id)
-          if (sourceGroupId !== turnGroupId) this.#database.prepare('DELETE FROM context_turn_groups WHERE id = ?').run(sourceGroupId)
-        })
-      }
+      const turnGroupId = id('turn')
+      this.#insertTurnGroup(turnGroupId, agentId, 'turn', 'OPEN', timestamp)
+      changes.push({ type: 'turn_group', id: turnGroupId }, ...this.#appendPendingContext(agentId, turnGroupId, pending, timestamp))
       const goals = strings(parseJson(String(ready.goal_message_ids_json)))
       const goalMessageIds = [...new Set([...goals, ...pending.map((entry) => String(entry.message_id))])]
       const update = this.#database.prepare(`UPDATE runs SET state = 'RUNNING', goal_message_ids_json = ?, initial_step_pending = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'READY'`)
@@ -1682,6 +1676,54 @@ export class Store {
       WHERE ci.agent_id = ? AND ci.visible = 1 AND g.state != 'ABORTED'
       ORDER BY ci.ordinal DESC LIMIT 12`, agentId).map(doc).reverse()
     return { authorization, workspacePaths: this.projectWorkspacePaths(projectId, stringField(agent.workspace_id)), evidence }
+  }
+
+  consumePendingForStep(projectId: string, stepId: string): readonly Document[] {
+    const step = this.getStep(projectId, stepId)
+    const run = this.getRun(projectId, stringField(step.run_id))
+    const agentId = stringField(run.agent_id)
+    const pending = this.#all('SELECT * FROM pending_messages WHERE agent_id = ? ORDER BY ordinal, id', agentId)
+    if (pending.length === 0) return []
+    const changes = [...refs(['agent', agentId], ['run', stringField(run.id)], ...pending.map(entry => ['pending_message', String(entry.id)] as const))]
+    return this.#write(projectId, changes, () => {
+      if (step.state === 'TERMINAL' || run.state === 'TERMINAL') fail('RUN_STATE_CONFLICT', 409, 'The Run no longer accepts pending input.')
+      this.#assertContext(agentId, false)
+      const timestamp = now()
+      changes.push(...this.#appendPendingContext(agentId, stringField(step.turn_group_id), pending, timestamp))
+      const goals = [...new Set([...strings(run.goal_message_ids ?? []), ...pending.map(entry => String(entry.message_id))])]
+      this.#database.prepare('UPDATE runs SET goal_message_ids_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
+        .run(json(goals), timestamp, run.id)
+      const remove = this.#database.prepare('DELETE FROM pending_messages WHERE id = ?')
+      for (const entry of pending) remove.run(entry.id)
+      return pending.map(doc)
+    })
+  }
+
+  #appendPendingContext(agentId: string, turnGroupId: string, pending: readonly Row[], timestamp: string): readonly EntityRef[] {
+    const changes: EntityRef[] = []
+    for (const entry of pending) {
+      const item = this.#database.prepare(`SELECT * FROM context_items WHERE agent_id = ? AND kind = 'message' AND source_id = ?`).get(agentId, entry.message_id) as Row | undefined
+      // claimRun has already placed its initial batch in this group and queue order.
+      if (item?.turn_group_id === turnGroupId) continue
+      const contextId = item === undefined ? id('context') : String(item.id)
+      const ordinal = this.#nextOrdinal('context_items', 'agent_id', agentId)
+      const groupOrdinal = this.#nextOrdinal('context_items', 'turn_group_id', turnGroupId)
+      if (item === undefined) {
+        const message = this.#require('messages', String(entry.message_id))
+        this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, 'message', ?, 'user', ?, ?, 1, 0, 0, ?, ?, ?)`)
+          .run(contextId, agentId, turnGroupId, groupOrdinal, entry.message_id, entry.content, ordinal, timestamp, timestamp, message.metadata_json)
+      } else {
+        this.#database.prepare('UPDATE context_items SET turn_group_id = ?, turn_group_ordinal = ?, ordinal = ?, visible = 1, revision = revision + 1, updated_at = ? WHERE id = ?')
+          .run(turnGroupId, groupOrdinal, ordinal, timestamp, item.id)
+        if (this.#count('SELECT COUNT(*) AS count FROM context_items WHERE turn_group_id = ?', item.turn_group_id) === 0) {
+          this.#database.prepare('DELETE FROM context_turn_groups WHERE id = ? AND NOT EXISTS (SELECT 1 FROM steps WHERE turn_group_id = ?)').run(item.turn_group_id, item.turn_group_id)
+          changes.push({ type: 'turn_group', id: String(item.turn_group_id) })
+        }
+      }
+      changes.push({ type: 'context_item', id: contextId })
+    }
+    if (changes.length > 0) this.#touchContext(agentId)
+    return changes
   }
 
   startCall(projectId: string, callId: string): Document {
@@ -2756,20 +2798,21 @@ export class Store {
       if (source.session_id !== agent.session_id) fail('AGENT_NOT_FOUND', 404, 'Cross-Agent Messages must remain inside one Session.')
     }
     const pendingOrdinal = this.#nextOrdinal('pending_messages', 'agent_id', agentId)
-    const contextOrdinal = this.#nextOrdinal('context_items', 'agent_id', agentId)
     this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, 'user', ?, ?, ?)`)
       .run(ids.messageId, agentId, sourceAgentId ?? null, content, json({ ingress_origin: sourceAgentId === undefined ? 'user' : 'agent' }), timestamp)
     this.#database.prepare(`INSERT INTO pending_messages(id, agent_id, message_id, source_agent_id, content, ordinal, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`)
       .run(ids.pendingId, agentId, ids.messageId, sourceAgentId ?? null, content, pendingOrdinal, timestamp, timestamp)
-    this.#insertTurnGroup(ids.turnGroupId, agentId, 'turn', 'OPEN', timestamp)
-    this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, 'message', ?, 'user', ?, ?, 1, 0, 0, ?, ?)`)
-      .run(ids.contextId, agentId, ids.turnGroupId, ids.messageId, content, contextOrdinal, timestamp, timestamp)
+    if (agent.state === 'IDLE' || agent.state === 'STOPPED') {
+      this.#insertTurnGroup(ids.turnGroupId, agentId, 'turn', 'OPEN', timestamp)
+      this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, 'message', ?, 'user', ?, ?, 1, 0, 0, ?, ?)`)
+        .run(ids.contextId, agentId, ids.turnGroupId, ids.messageId, content, this.#nextOrdinal('context_items', 'agent_id', agentId), timestamp, timestamp)
+      this.#touchContext(agentId)
+    }
     const active = this.#database.prepare(`SELECT * FROM runs WHERE id = ? AND agent_id = ? AND state != 'TERMINAL'`).get(ids.runId, agentId) as Row | undefined
     if (active === undefined) {
       this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, '[]', 'READY', NULL, NULL, 0, ?, ?)`)
         .run(ids.runId, agentId, timestamp, timestamp)
     }
-    this.#touchContext(agentId)
     return {
       message: this.getMessage(projectId, ids.messageId),
       pending: doc(this.#require('pending_messages', ids.pendingId)),

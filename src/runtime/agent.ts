@@ -187,12 +187,12 @@ export class AgentRuntime {
     for (;;) {
       const claimed = this.store.claimRun(projectId, agentId)
       if (claimed === null) return
-      const pendingIds = claimed.pending.map((entry) => string(entry.id))
       let stepId = string(claimed.step.id)
-      let pendingConsumed = false
+      const consumedPending: Document[] = []
       try {
         for (let stepCount = 0; stepCount < 64; stepCount += 1) {
           signal.throwIfAborted()
+          consumedPending.push(...this.store.consumePendingForStep(projectId, stepId))
           const agent = this.store.getAgent(projectId, agentId)
           const configSnapshot = this.config.current
           const modelReference = string(agent.model)
@@ -203,11 +203,7 @@ export class AgentRuntime {
             prepared = this.context.prepare(projectId, agentId, configSnapshot.config, resolved.contextWindowTokens, resolved.profile)
             if (prepared.estimate.expected > inputLimit(configSnapshot, resolved.contextWindowTokens)) fail('CONTEXT_TOO_LARGE', 413, 'Context remains over the model input limit after Compaction.')
           }
-          if (!pendingConsumed) {
-            for (const pendingId of pendingIds) this.store.consumePending(projectId, pendingId)
-            pendingConsumed = true
-          }
-          const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal)
+          const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending)
           if (sample.text.length > 0) this.store.appendAssistantMessage(projectId, agentId, stepId, sample.text)
           if (sample.tools.length === 0) {
             this.store.finishStep(projectId, stepId, 'success')
@@ -226,8 +222,8 @@ export class AgentRuntime {
         const run = this.store.getRun(projectId, string(claimed.run.id))
         if (run.state === 'RUNNING' || run.state === 'WAITING') this.store.finishStep(projectId, stepId, 'failed', 'STEP_LIMIT_EXCEEDED')
       } catch (error) {
-        if (code(error) === 'COMPACTION_FAILED' && pendingConsumed) {
-          for (const pending of [...claimed.pending].reverse()) this.store.restorePending(projectId, pending)
+        if (code(error) === 'COMPACTION_FAILED') {
+          for (const pending of [...consumedPending].reverse()) this.store.restorePending(projectId, pending)
         }
         const step = this.store.getStep(projectId, stepId)
         if (step.state !== 'TERMINAL') {
@@ -238,7 +234,7 @@ export class AgentRuntime {
     }
   }
 
-  async #sample(projectId: string, agent: Document, stepId: string, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, reactiveCompacted = false): Promise<Sample> {
+  async #sample(projectId: string, agent: Document, stepId: string, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, consumedPending: Document[], reactiveCompacted = false): Promise<Sample> {
     const role = agent.parent_agent_id === null ? configSnapshot.config.roles.agent : configSnapshot.config.roles.subagent
     const primary = string(agent.model)
     const candidates = [
@@ -253,6 +249,13 @@ export class AgentRuntime {
     let lastError: unknown
     for (const model of candidates) {
       signal.throwIfAborted()
+      const pending = this.store.consumePendingForStep(projectId, stepId)
+      if (pending.length > 0) {
+        consumedPending.push(...pending)
+        workingSource = this.context.capture(projectId, string(agent.id))
+        preparedByModel.clear()
+        compiledByModel.clear()
+      }
       const currentlyLoaded = new Set(this.store.listCapabilities(projectId, string(agent.id)).filter((entry) => entry.loaded === true).map((entry) => entry.capability_id))
       if (prepared.source.capabilities.some((entry) => entry.loaded === true && !currentlyLoaded.has(entry.capability_id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked while preparing or retrying the request.')
       const resolved = this.gateway.resolve(model, configSnapshot.config)
@@ -285,7 +288,7 @@ export class AgentRuntime {
           await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
           const nextModel = this.gateway.resolve(string(agent.model), configSnapshot.config)
           const next = this.context.prepare(projectId, string(agent.id), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile)
-          return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, true)
+          return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, true)
         }
         continue
       }
@@ -398,7 +401,7 @@ export class AgentRuntime {
            await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
            const nextModel = this.gateway.resolve(string(agent.model), configSnapshot.config)
            const next = this.context.prepare(projectId, string(agent.id), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile)
-           return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, true)
+           return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, true)
         }
       }
     }

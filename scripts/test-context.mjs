@@ -357,6 +357,174 @@ test('runtime full fork sends the current parent goal to the child model', async
   }
 })
 
+test('pending messages stay outside active Context until the complete tool batch is delivered', async t => {
+  const f = await fixture(t)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  const claimed = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, claimed.step.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, claimed.step.id, [{ id: 'read', name: 'read_file', arguments: {} }])
+  const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id,
+    stepId: claimed.step.id, source: 'llm', capabilityId: 'read_file', providerCallId: 'read', callOrdinal: 0,
+    arguments: {}, effect: 'read_only', state: 'QUEUED' })
+  f.store.startCall(f.project.id, call.id)
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const first = f.store.enqueueMessage(f.project.id, f.agent.id, 'first pending')
+  const second = f.store.enqueueMessage(f.project.id, f.agent.id, 'second pending')
+  const removed = f.store.enqueueMessage(f.project.id, f.agent.id, 'removed pending')
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, revision)
+  assert.ok(!JSON.stringify(f.prepare().messages).includes('pending'))
+  f.store.updatePending(f.project.id, first.pending.id, 0, 'edited pending')
+  f.store.deletePending(f.project.id, removed.pending.id, 0)
+  f.store.reorderPending(f.project.id, f.agent.id, [second.pending.id, first.pending.id])
+  assert.throws(() => f.store.consumePendingForStep(f.project.id, claimed.step.id), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  f.store.completeCall(f.project.id, call.id, 'success', 'read result')
+  f.store.yieldResults(f.project.id, f.agent.id, [call.id])
+  const step = f.store.continueRun(f.project.id, claimed.step.id)
+  const delivered = f.store.consumePendingForStep(f.project.id, step.id)
+  assert.deepEqual(delivered.map(m => m.id), [second.pending.id, first.pending.id])
+  const messages = f.prepare().messages
+  assert.deepEqual(messages.slice(-3).map(m => m.role), ['tool', 'user', 'user'])
+  assert.deepEqual(messages.slice(-2).map(m => m.content), ['second pending', 'edited pending'])
+  assert.ok(!JSON.stringify(messages).includes('removed pending'))
+  assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 0)
+  assert.deepEqual(f.store.getRunGoal(f.project.id, claimed.run.id).message_ids,
+    [claimed.pending[0].message_id, second.message.id, first.message.id])
+  assert.equal(f.store.finishStep(f.project.id, step.id, 'success').run.state, 'TERMINAL')
+  assert.equal(f.store.claimRun(f.project.id, f.agent.id), null)
+})
+
+test('idle pending edits, deletion and order are reflected in the claimed Context', async t => {
+  const f = await fixture(t)
+  const first = f.store.enqueueMessage(f.project.id, f.agent.id, 'first')
+  const second = f.store.enqueueMessage(f.project.id, f.agent.id, 'second')
+  const removed = f.store.enqueueMessage(f.project.id, f.agent.id, 'removed')
+  f.store.deletePending(f.project.id, removed.pending.id, 0)
+  assert.ok(!f.prepare().messages.some(m => m.content === 'removed'))
+  f.store.reorderPending(f.project.id, f.agent.id, [second.pending.id, first.pending.id])
+  const claimed = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, claimed.step.id)
+  assert.deepEqual(f.prepare().messages.filter(m => m.role === 'user').map(m => m.content), ['second', 'first'])
+})
+
+test('runtime delivers model and ask_user pending input after tool results without an extra turn', async t => {
+  const f = await fixture(t)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const events = new EventBus('pending-test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
+  const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  f.store.replaceCapabilities(f.project.id, f.agent.id, { system_echo: 'read_only', ask_user: 'read_only' }, ['system_echo', 'ask_user'])
+  const scheduler = new Scheduler({ instanceMax: 2, perStepMax: 2, perAdapterMax: 2 })
+  const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, events)
+  const requests = []
+  const gateway = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), stream: async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      f.store.enqueueMessage(f.project.id, f.agent.id, 'during model')
+      assert.equal(request.signal.aborted, false)
+      yield { type: 'tool', ordinal: 0, id: 'echo', name: 'system_echo', arguments: {} }
+      yield { type: 'tool', ordinal: 1, id: 'question', name: 'ask_user', arguments: { question: 'Which option?' } }
+    } else yield { type: 'text', text: 'done' }
+    yield { type: 'end', reason: 'stop' }
+  } }
+  const runtime = new AgentRuntime(f.store, { current: { config: f.config, digest: 'test' } },
+    new ContextEngine(f.store, registry), gateway, registry, calls, {}, events)
+  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  try {
+    runtime.wake(f.project.id, f.agent.id)
+    const question = await until(() => f.db.prepare("SELECT * FROM calls WHERE capability_id = 'ask_user' AND state = 'WAITING'").get())
+    f.store.enqueueMessage(f.project.id, f.agent.id, 'during ask_user')
+    assert.equal(requests.length, 1)
+    assert.ok(!JSON.stringify(f.prepare().messages).includes('during '))
+    f.store.answerCall(f.project.id, question.id, question.revision, 'chosen answer')
+    calls.dispatch(f.project.id, question.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(f.store.getRun(f.project.id, queued.run.id).outcome, 'success')
+    assert.equal(requests.length, 2)
+    const messages = requests[1].messages
+    assert.deepEqual(messages.slice(-4).map(m => m.role), ['tool', 'tool', 'user', 'user'])
+    assert.equal(messages.at(-3).toolName, 'ask_user')
+    assert.ok(messages.at(-3).content.includes('chosen answer'))
+    assert.deepEqual(messages.slice(-2).map(m => m.content), ['during model', 'during ask_user'])
+    assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 0)
+    assert.doesNotThrow(() => compileModelRequest(requests[1], f.config))
+  } finally {
+    await runtime.close()
+    await calls.close()
+    scheduler.close()
+  }
+})
+
+test('runtime keeps the same Run READY after a final answer with pending input', async t => {
+  const f = await fixture(t)
+  const requests = []
+  let queued
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'correction')
+      assert.equal(request.signal.aborted, false)
+    }
+    yield { type: 'text', text: requests.length === 1 ? 'first final' : 'second final' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  const initial = f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  try {
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, initial.run.id).state === 'TERMINAL')
+    assert.equal(queued.run.id, initial.run.id)
+    assert.equal(requests.length, 2)
+    assert.deepEqual(requests[1].messages.slice(-2).map(m => [m.role, m.content]), [['assistant', 'first final'], ['user', 'correction']])
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE agent_id = ?').get(f.agent.id).n, 1)
+    assert.equal(f.store.getRun(f.project.id, initial.run.id).outcome, 'success')
+  } finally { await runtime.close() }
+})
+
+test('runtime admits pending input before a provider retry', async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.providerRouting.retryMaxAttempts = 2
+  const requests = []
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      f.store.enqueueMessage(f.project.id, f.agent.id, 'retry correction')
+      throw new Error('transient provider failure')
+    }
+    yield { type: 'text', text: 'done' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  try {
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(f.store.getRun(f.project.id, queued.run.id).outcome, 'success')
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].messages.at(-1).content, 'retry correction')
+  } finally { await runtime.close() }
+})
+
+async function until(read) {
+  for (let i = 0; i < 400; i++) {
+    const value = read()
+    if (value) return value
+    await delay(5)
+  }
+  assert.fail('Runtime did not reach the expected state')
+}
+
+test('pending restored after compaction failure can be claimed without deleting the old Step group', async t => {
+  const f = await fixture(t)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  const claimed = f.store.claimRun(f.project.id, f.agent.id)
+  const pending = f.store.consumePendingForStep(f.project.id, claimed.step.id)
+  for (const message of pending) f.store.restorePending(f.project.id, message)
+  f.store.finishStep(f.project.id, claimed.step.id, 'failed', 'COMPACTION_FAILED')
+  f.store.retryAgent(f.project.id, f.agent.id)
+  const retry = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, retry.step.id)
+  assert.equal(f.prepare().messages.filter(m => m.content === 'original').length, 1)
+  assert.equal(f.store.getStep(f.project.id, claimed.step.id).outcome, 'failed')
+})
+
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'lens-context-'))
   let db = openDatabase(root, 'test.db')
@@ -606,7 +774,7 @@ test('enabled slash command forwards focus to the Compactor rather than acceptin
   assert.equal(result.content.content, 'model generated')
 })
 
-test('automatic model threshold invokes Compactor once before the main LLM call', async t => {
+test('automatic compaction admits newly arrived pending input before the main LLM call', async t => {
   const f = await fixture(t)
   historyForCompact(f)
   f.config.providers.openai.models['gpt-5'].compactionThresholdTokens = 11000
@@ -614,8 +782,14 @@ test('automatic model threshold invokes Compactor once before the main LLM call'
   let calls = 0
   const runtime = f.runtime(async function* (request) {
     const isCompactor = request.messages.some(m => m.content.startsWith('Summarize the durable facts'))
-    if (isCompactor) compactions += 1
-    else calls += 1
+    if (isCompactor) {
+      compactions += 1
+      const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'during compaction')
+      f.store.updatePending(f.project.id, queued.pending.id, 0, 'edited during compaction')
+    } else {
+      calls += 1
+      assert.equal(request.messages.at(-1).content, 'edited during compaction')
+    }
     yield { type: 'text', text: isCompactor ? 'checkpoint' : 'TEST_ANSWER' }
     yield { type: 'end', reason: 'stop' }
   })
