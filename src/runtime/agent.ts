@@ -204,6 +204,8 @@ export class AgentRuntime {
             if (prepared.estimate.expected > inputLimit(configSnapshot, resolved.contextWindowTokens)) fail('CONTEXT_TOO_LARGE', 413, 'Context remains over the model input limit after Compaction.')
           }
           const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending)
+          // Later compaction failures must not requeue input already handled by this sample.
+          consumedPending.length = 0
           if (sample.text.length > 0) this.store.appendAssistantMessage(projectId, agentId, stepId, sample.text)
           if (sample.tools.length === 0) {
             this.store.finishStep(projectId, stepId, 'success')

@@ -511,6 +511,66 @@ async function until(read) {
   assert.fail('Runtime did not reach the expected state')
 }
 
+for (const newInput of [false, true]) {
+  test(`compaction failure after tools preserves delivered input on retry (new input: ${newInput})`, async t => {
+    const f = await fixture(t)
+    historyForCompact(f)
+    const registry = new CapabilityRegistry(adapterTarget('node'))
+    const events = new EventBus('retry-test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
+    const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+    for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+    f.store.replaceCapabilities(f.project.id, f.agent.id, { system_echo: 'read_only' }, ['system_echo'])
+    const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
+    const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, events)
+    const requests = []
+    let compactions = 0
+    let beforeFailure
+    const gateway = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), stream: async function* (request) {
+      if (request.messages.some(m => m.content.startsWith('Summarize the durable facts'))) {
+        compactions += 1
+        beforeFailure = f.store.contextSource(f.project.id, f.agent.id).items
+        throw new Error('compactor unavailable')
+      }
+      requests.push(request)
+      if (requests.length === 1) {
+        if (newInput) f.store.enqueueMessage(f.project.id, f.agent.id, 'new correction')
+        f.config.providers.openai.models['gpt-5'].compactionThresholdTokens = 11000
+        yield { type: 'tool', ordinal: 0, id: 'echo', name: 'system_echo', arguments: {} }
+      } else yield { type: 'text', text: 'done' }
+      yield { type: 'end', reason: 'stop' }
+    } }
+    const runtime = new AgentRuntime(f.store, { current: { config: f.config, digest: 'test' } },
+      new ContextEngine(f.store, registry), gateway, registry, calls, {}, events)
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'original request')
+    try {
+      runtime.wake(f.project.id, f.agent.id)
+      await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+      assert.equal(f.store.getRun(f.project.id, queued.run.id).error_code, 'COMPACTION_FAILED')
+      assert.equal(compactions, 1)
+      assert.deepEqual(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.map(m => m.content), newInput ? ['new correction'] : [])
+      assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM calls WHERE agent_id = ? AND outcome = 'success'").get(f.agent.id).n, 1)
+      const original = beforeFailure.find(m => m.source_id === queued.message.id)
+      delete f.config.providers.openai.models['gpt-5'].compactionThresholdTokens
+      const retry = f.store.retryAgent(f.project.id, f.agent.id)
+      runtime.wake(f.project.id, f.agent.id)
+      await until(() => f.store.getRun(f.project.id, retry.id).state === 'TERMINAL')
+      assert.equal(f.store.getRun(f.project.id, retry.id).outcome, 'success')
+      assert.equal(requests.length, 2)
+      const after = f.store.contextSource(f.project.id, f.agent.id).items
+      assert.deepEqual(after.find(m => m.id === original.id), original)
+      assert.deepEqual(requests[1].messages.slice(newInput ? -4 : -3).map(m => m.role), newInput ? ['user', 'assistant', 'tool', 'user'] : ['user', 'assistant', 'tool'])
+      assert.equal(requests[1].messages.filter(m => m.content === 'original request').length, 1)
+      if (newInput) assert.equal(requests[1].messages.at(-1).content, 'new correction')
+      assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 0)
+      assert.doesNotThrow(() => compileModelRequest(requests[1], f.config))
+    } finally {
+      await runtime.close()
+      await calls.close()
+      scheduler.close()
+    }
+  })
+}
+
 test('pending restored after compaction failure can be claimed without deleting the old Step group', async t => {
   const f = await fixture(t)
   f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
