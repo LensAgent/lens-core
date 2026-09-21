@@ -6,7 +6,7 @@
 
 This file is the compact shared vocabulary for working on the current `lens-core` repository. It is not an independent product specification. When this file conflicts with current source, Schema, configuration, tests, or reproducible runtime behavior, the implementation evidence wins and this file should be corrected.
 
-For the detailed implementation snapshot, see [`docs/2026-09-19/current-system-architecture.md`](./docs/2026-09-19/current-system-architecture.md).
+For the detailed implementation snapshot, see [`docs/2026-09-19-01/current-system-architecture.md`](./docs/2026-09-19-01/current-system-architecture.md).
 
 ## 1. Evidence rules
 
@@ -207,10 +207,10 @@ Top-level changes not in the restart-only set. Examples include policy/model/con
 
 ## 10. Current reading map
 
-- System architecture: [`docs/2026-09-19/current-system-architecture.md`](./docs/2026-09-19/current-system-architecture.md)
+- System architecture: [`docs/2026-09-19-01/current-system-architecture.md`](./docs/2026-09-19-01/current-system-architecture.md)
 - Engineering rules: [`AGENTS.md`](./AGENTS.md)
 - Claude Code entry: [`CLAUDE.md`](./CLAUDE.md)
-- Document governance: [`docs/DOCUMENT-LIFECYCLE.md`](./docs/DOCUMENT-LIFECYCLE.md)
+- Document governance: [`docs/document-lifecycle.md`](./docs/document-lifecycle.md)
 - Runtime composition: `src/core/host.ts`
 - HTTP/API: `src/http/server.ts`
 - Agent loop: `src/runtime/agent.ts`

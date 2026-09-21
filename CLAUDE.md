@@ -18,4 +18,4 @@
 - 不把提案、计划或历史架构描述成当前已实现事实。
 - 动态行为未经运行验证时明确标记为“待运行验证”。
 
-当前文档治理规则见 [docs/DOCUMENT-LIFECYCLE.md](./docs/DOCUMENT-LIFECYCLE.md)。
+当前文档治理规则见 [docs/document-lifecycle.md](./docs/document-lifecycle.md)。

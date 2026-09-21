@@ -46,9 +46,12 @@
 
 - 当前文档不得依赖 `waste/` 来定义现行行为。
 - 架构、设计、Context、Plan、研究和审查类材料需要重新建立时，应明确其状态，不得把提案写成已实现事实。
+- 专题文档使用 `docs/YYYY-MM-DD-NN/<topic>.md`：日期为文档批次创建日，`NN` 为当日两位批次号（从 `01` 开始）；同一任务共用批次，独立任务顺序递增，不复用已有批次承载无关主题。
+- 专题目录内自有文档及子目录使用小写英文短横线命名（kebab-case）。稳定入口例外为根目录 `README.md`、`AGENTS.md`、`CLAUDE.md`、`CONTEXT.md` 和 `docs/document-lifecycle.md`；工具要求的固定文件名保留。
+- 当前文档不符合命名规则时移动并同步所有当前引用；单纯路径规范化保留内容基线并登记原、新路径，不视为历史归档。`waste/`、被忽略的本地生成物和第三方源码副本不按当前文档规则追溯改名。
 - 归档资料使用 `waste/YYYY-MM-DD/<原相对路径>`，尽量保留原文件内容和相对路径。
 - 每次归档同步更新 `waste/manifest.md`。
-- 文档规则见 [docs/DOCUMENT-LIFECYCLE.md](./docs/DOCUMENT-LIFECYCLE.md)。
+- 文档规则见 [docs/document-lifecycle.md](./docs/document-lifecycle.md)。
 
 ## Git
 
