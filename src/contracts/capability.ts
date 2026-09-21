@@ -35,6 +35,7 @@ export interface CapabilityOutput {
   readonly capture?: CaptureStatus
   readonly content: Json
   readonly artifacts?: readonly ArtifactOutput[]
+  readonly artifactReferences?: readonly string[]
   readonly outcome?: 'success' | 'failed'
   readonly errorCode?: string
 }

@@ -12,6 +12,8 @@ import { resolveProfile, type ResolvedProfile } from './profile.js'
 import { record, selectCacheBreakpoints } from './cache.js'
 import { estimateTokens } from './tokenizer.js'
 import type { Json } from '../core/domain.js'
+import type { ArtifactStore } from './artifacts.js'
+import { imageMessages, imageReference, imageTokenEstimate, materializeImages } from './images.js'
 import { assertProviderManifest, providerManifest, type AdapterTarget } from './manifests.js'
 
 export interface ResolvedModel {
@@ -23,7 +25,7 @@ export interface ResolvedModel {
 }
 
 export class AiModelGateway implements ModelGateway {
-  constructor(readonly config: ConfigRuntime, readonly target: AdapterTarget) {}
+  constructor(readonly config: ConfigRuntime, readonly target: AdapterTarget, readonly artifacts?: ArtifactStore) {}
 
   resolve(reference: string, config: HarnessConfig = this.config.current.config): ResolvedModel {
     const { providerId, modelId } = splitReference(reference)
@@ -52,7 +54,7 @@ export class AiModelGateway implements ModelGateway {
     const result = streamText({
       model: resolved.model,
       allowSystemInMessages: true,
-      messages: compiled.messages,
+      messages: await materializeImages(compiled.messages, request.messages, this.artifacts),
       tools: tools(compiled.tools),
       providerOptions: compiled.providerOptions as NonNullable<AiMessage['providerOptions']>,
       toolChoice: compiled.toolChoice,
@@ -143,7 +145,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const routeDigest = digest({ providerId, model: model.wireModel ?? modelId, adapter: provider.adapter, options: provider.options as unknown as Json })
   const rawTools = request.tools.map(({ id, description, inputSchema }) => ({ id, description, inputSchema })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   const systems = request.messages.filter((message) => message.role === 'system')
-  const logical = [...systems, ...request.messages.filter((message) => message.role !== 'system')]
+  const logical = [...systems, ...imageMessages(request.messages.filter((message) => message.role !== 'system'))]
   const baselineSource = { systems: systems.map(({ role, content }) => ({ role, content })), tools: rawTools }
   const sourceDigest = digest(baselineSource as unknown as Json)
   const prior = record(previous?.request)
@@ -154,7 +156,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
     : { sourceDigest, messages: JSON.parse(canonicalize(baselineSource.systems)) as AiMessage[], tools: JSON.parse(canonicalize(rawTools)) as ModelTool[] }
   const definitions: (ModelTool & { providerOptions?: NonNullable<AiMessage['providerOptions']> })[] = [...baseline.tools]
   const messages = JSON.parse(canonicalize([
-    ...baseline.messages, ...request.messages.filter((message) => message.role !== 'system').map(aiMessage)
+    ...baseline.messages, ...logical.filter((message) => message.role !== 'system').map(aiMessage)
   ])) as AiMessage[]
   if (mode === 'openai-explicit') {
     for (const [index, message] of messages.entries()) {
@@ -184,6 +186,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   let prefix = digest({ routeDigest, tools: definitions as unknown as Json, providerOptions })
   const entries = messages.map((message, ordinal) => {
     cumulative += estimateTokens(canonicalize(message)).expected
+    if (message.role === 'user' && Array.isArray(message.content)) cumulative += message.content.filter(part => part.type === 'image').length * imageTokenEstimate
     prefix = digest([prefix, digest(message as unknown as Json)])
     blocks += typeof message.content === 'string' ? 1 : message.content.length
     return { ordinal, prefixTokens: cumulative, prefixDigest: prefix, eligible: cumulative >= minimum, blocks }
@@ -276,6 +279,12 @@ function tools(definitions: readonly (ModelTool & { providerOptions?: NonNullabl
 }
 
 function aiMessage(message: ModelMessage): AiMessage {
+  if (message.role === 'user' && message.images?.length) {
+    return { role: 'user', content: [
+      { type: 'text', text: message.content },
+      ...message.images.map(image => ({ type: 'image' as const, image: imageReference(image) }))
+    ] }
+  }
   if (message.role === 'assistant' && message.toolCalls !== undefined) {
     return {
       role: 'assistant',

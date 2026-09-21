@@ -11,6 +11,7 @@ import { claimsConflict, type ResourceClaim } from './capabilities.js'
 import type { ContextEngine } from './context.js'
 import { type PreparedContext } from './context.js'
 import { compileModelRequest, type AiModelGateway } from './model.js'
+import { isImageMediaType } from './images.js'
 import { decidePolicy, policyPrompt } from './policy.js'
 import type { AutoReviewer } from './review.js'
 import { compareCachePrefix, record } from './cache.js'
@@ -553,17 +554,26 @@ export class AgentRuntime {
       maxToolCalls: limits?.maxToolCalls ?? 32,
       providerCalls: new Map([[invocation.callId, invocation.callId]]), rootCallIds: new Set([invocation.callId]), nestedCount: 0
     }
+    const imageArtifacts = new Set<string>()
     try {
       const content = await runLocalProgram({
         program: input.program, language: input.language === 'typescript' ? 'typescript' : 'javascript',
         capabilityIds, timeoutMs: limits?.timeoutMs ?? 30000, maxToolCalls: state.maxToolCalls,
         signal: invocation.signal,
         isWaiting: () => [...state.providerCalls.values()].some((id) => this.store.getCall(invocation.projectId, id).state === 'WAITING'),
-        execute: (capabilityId, args, ordinal, signal) => this.#executePtcNested(invocation.projectId, state, {
-          capabilityId, arguments: args, ordinal, providerCallId: `${invocation.callId}:${ordinal}`, parentProviderCallId: invocation.callId
-        }, signal)
+        execute: async (capabilityId, args, ordinal, signal) => {
+          const result = await this.#executePtcNested(invocation.projectId, state, {
+            capabilityId, arguments: args, ordinal, providerCallId: `${invocation.callId}:${ordinal}`, parentProviderCallId: invocation.callId
+          }, signal)
+          if (jsonObject(result) && Array.isArray(result.artifact_ids)) {
+            for (const id of result.artifact_ids) {
+              if (typeof id === 'string' && isImageMediaType(this.store.getArtifact(invocation.projectId, id).media_type)) imageArtifacts.add(id)
+            }
+          }
+          return result
+        }
       })
-      return { content }
+      return { content, artifactReferences: [...imageArtifacts] }
     } finally {
       for (const callId of state.providerCalls.values()) {
         if (callId !== invocation.callId && this.store.getCall(invocation.projectId, callId).state !== 'TERMINAL') this.calls.cancel(invocation.projectId, callId)
@@ -655,10 +665,12 @@ export class AgentRuntime {
     const call = this.store.getCall(projectId, callId)
     const result = call.result
     if (!jsonObject(result)) return { error_code: 'RESULT_NOT_FOUND' }
+    const artifactIds = this.store.resultDocument(projectId, string(result.id)).artifact_ids
     return {
       outcome_unknown: call.outcome_unknown ?? false,
       outcome: result.outcome ?? 'failed',
       content: result.content ?? {},
+      ...(Array.isArray(artifactIds) && artifactIds.length > 0 ? { artifact_ids: artifactIds } : {}),
       error_code: result.error_code ?? null,
       error_message: result.error_message ?? null
     }

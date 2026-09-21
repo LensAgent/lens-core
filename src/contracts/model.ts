@@ -3,6 +3,7 @@ import type { Json } from './domain.js'
 export interface ModelMessage {
   readonly role: 'system' | 'user' | 'assistant' | 'tool'
   readonly content: string
+  readonly images?: readonly ModelImage[]
   readonly contextItemId?: string
   // Source annotations (including cache-prefix flags) survive Working Context transformations.
   readonly metadata?: Readonly<Record<string, Json>>
@@ -13,6 +14,11 @@ export interface ModelMessage {
     readonly name: string
     readonly arguments: Json
   }[]
+}
+
+export interface ModelImage {
+  readonly projectId: string
+  readonly artifactId: string
 }
 
 export interface ModelTool {

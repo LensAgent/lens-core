@@ -20,6 +20,8 @@ import { AgentRuntime } from '../src/runtime/agent.ts'
 import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
 import { resolveProfile } from '../src/runtime/profile.ts'
 import { AiModelGateway } from '../src/runtime/model.ts'
+import { ArtifactStore } from '../src/runtime/artifacts.ts'
+import { Buffer } from 'node:buffer'
 
 const { AbortController, URL } = globalThis
 const base = { language: 'javascript', capabilityIds: ['echo'], timeoutMs: 5000, maxToolCalls: 8, signal: new AbortController().signal, execute: async (_, args) => args }
@@ -89,7 +91,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const runtimeConfig = { current: { config, digest: 'test' } }
   const registry = new CapabilityRegistry(adapterTarget('node'))
   const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
-  const artifacts = { save() { assert.fail('PTC must bypass Artifact storage') } }
+  const artifacts = options.image ? new ArtifactStore(root, 'artifacts', store, 'filesystem') : { save() { assert.fail('PTC must bypass Artifact storage') } }
   const calls = new CallRuntime(store, registry, scheduler, artifacts, events)
   const context = new ContextEngine(store, registry)
   const requests = []
@@ -111,7 +113,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const kernel = new KernelAdapter(store, registry, runtimeConfig, () => {}, async () => ({}), async () => ({}), invocation => agents.executeProgram(invocation))
   for (const capability of kernelCapabilities(kernel)) registry.register(capability)
   const definition = { id: 'large', title: 'Large', description: 'Large data', adapterId: 'test', effect: 'read_only', loadMode: 'eager', outputLimitBytes: 1, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
-  registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => ({ content: '中'.repeat(20000) }) } })
+  registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => ({ content: '中'.repeat(20000), ...(options.image ? { artifacts: [{ name: 'pixel.png', mediaType: 'image/png', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII=', 'base64') }] } : {}) }) } })
   const slow = { ...definition, id: 'slow' }
   registry.register({ definition: slow, manifest: capabilityManifest(slow), claims: () => [], adapter: { id: 'test', execute: async invocation => { await delay(10000, undefined, { signal: invocation.signal }); return { content: 'late' } } } })
   const assignment = { ask_user: 'read_only', slow: 'read_only', programmatic_tool_run: 'full_access', system_echo: 'read_only', large: 'read_only', ...policies }
@@ -142,6 +144,17 @@ test('actual Agent loop runs local PTC at concurrency one and yields only root s
   const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content)
   assert.deepEqual(result.content.value, [20000, 7])
   assert.equal(f.requests[1].messages.filter(m => m.role === 'tool').length, 1)
+})
+
+test('PTC child images reach the next model request even when the program selects only text', async t => {
+  const f = await fixture(t, 'await tools.large({}); return "selected text";', {}, 3000, { image: true })
+  assert.equal(f.rows.find(c => c.source === 'llm').outcome, 'success')
+  const result = f.requests[1].messages.find(m => m.role === 'tool')
+  assert.equal(JSON.parse(result.content).content.value, 'selected text')
+  assert.equal(result.images.length, 1)
+  assert.deepEqual(Object.keys(result.images[0]).sort(), ['artifactId', 'projectId'])
+  assert.equal(f.store.getArtifact(f.project.id, result.images[0].artifactId).media_type, 'image/png')
+  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, 1)
 })
 
 test('nested policy approval, rejection, automatic review and user input use normal Call lifecycle', async t => {

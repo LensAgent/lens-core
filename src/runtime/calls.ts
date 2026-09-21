@@ -93,7 +93,9 @@ export class CallRuntime {
       }, validationArguments)
       // Local program calls return their raw content to the program, not a Context preview.
       const normalized = call.source === 'program' || capabilityId === 'programmatic_tool_run'
-        ? { content: output.content, artifacts: [], truncated: false }
+        ? (output.artifacts?.length ?? 0) + (output.artifactReferences?.length ?? 0) > 0
+          ? await storeOutput(projectId, output, this.artifacts, false)
+          : { content: output.content, artifacts: [], truncated: false }
         : await storeOutput(projectId, output, this.artifacts)
       if (this.store.getCall(projectId, callId).state === 'RUNNING') {
         const outcome = output.outcome ?? 'success'

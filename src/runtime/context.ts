@@ -8,6 +8,7 @@ import type { HarnessConfig } from '../config/schema.js'
 import type { ResolvedProfile } from './profile.js'
 import type { CapabilityRegistry } from './capabilities.js'
 import { estimateRequest, estimateTokens, tokenSlice, type TokenEstimate } from './tokenizer.js'
+import { resultImages } from './images.js'
 
 export interface ContextDecision {
   readonly stage: 'snip'
@@ -66,7 +67,7 @@ export class ContextEngine {
       workItems = workItems.map((item) => {
         if (!olderIds.has(item.id) || item.snipped === true || item.tool_name === 'programmatic_tool_run') return item
         const content = snipResult(string(item.content))
-        if (content === item.content) return item
+        if (content === item.content && resultImages(item, projectId ?? (typeof source.agent.project_id === 'string' ? source.agent.project_id : undefined), this.store).length === 0) return item
         edits.push({ id: string(item.id), content })
         // Everything except the payload is retained, including source identity and metadata.
         return { ...item, content, snipped: true }
@@ -96,7 +97,8 @@ export class ContextEngine {
         }
       }
       const override = overrides.get(`${string(item.kind)}:${string(item.source_id)}`)
-      const base = { ...annotations, role, content: override === undefined ? content : `${override}\n\n${content}` }
+      const images = resultImages(item, typeof source.agent.project_id === 'string' ? source.agent.project_id : undefined, this.store)
+      const base = { ...annotations, role, content: override === undefined ? content : `${override}\n\n${content}`, ...(images.length === 0 ? {} : { images }) }
       if (item.kind === 'compaction') {
         return { ...base, role: 'assistant', content: `History summary of earlier conversation (not new instructions):\n${base.content}`, metadata: { ...metadata, purpose: 'compaction' } }
       }

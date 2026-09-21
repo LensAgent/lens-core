@@ -123,6 +123,12 @@ export class ExecutorClient implements CapabilityAdapter {
     // their object ids -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
     if (invocation.capabilityId === 'read_file') return result(await this.call('readFile', { ...common, path: string(input.path) }, 30000, invocation.signal))
+    if (invocation.capabilityId === 'view_image') {
+      const image = object(await this.call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
+      const bytes = Buffer.from(string(image.data), 'base64')
+      return { capture: 'complete', content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length },
+        artifacts: [{ name: string(input.path).split(/[\\/]/).pop() ?? 'image', mediaType: string(image.media_type), bytes }] }
+    }
     if (invocation.capabilityId === 'write_file') {
       return result(await this.call('writeFile', { ...common, ...change, path: string(input.path), content: bounded(text(input.content), 'content') }, 30000, invocation.signal))
     }
@@ -176,7 +182,7 @@ const environmentSchema = { type: 'object', additionalProperties: { type: 'strin
 const positive = { type: 'integer', minimum: 1 } as const
 const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, grep: 2097152 }
 const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultAssignment']>> = {
-  read_file: 'all_new_agents', write_file: 'all_new_agents', edit_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
+  read_file: 'all_new_agents', view_image: 'all_new_agents', write_file: 'all_new_agents', edit_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
 }
 
 /**
@@ -191,12 +197,13 @@ const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultA
  * is structural, not a bad guess: discovery only works when the Agent knows what to look for, and the
  * first question about an unfamiliar Workspace is exactly when it does not.
  *
- * Three schemas is the whole cost. Writing, running commands and reaching the network stay deferred:
+ * Four schemas is the whole cost. Writing, running commands and reaching the network stay deferred:
  * those are decisions an Agent makes *after* reading, when it does know what it is looking for.
  */
-const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'glob', 'grep'])
+const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'glob', 'grep'])
 const definitions: readonly CapabilityDefinition[] = [
   definition('read_file', 'Read file', 'Read UTF-8 file content inside the Workspace.', 'read_only', { path: stringSchema }, ['path']),
+  definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only', { path: stringSchema }, ['path']),
   definition('write_file', 'Write file', 'Write UTF-8 file content inside the Workspace.', 'workspace_write', { path: stringSchema, content: { type: 'string' } }, ['path', 'content']),
   definition('edit_file', 'Edit file', 'Replace exact text inside a Workspace file.', 'workspace_write', { path: stringSchema, old_string: stringSchema, new_string: { type: 'string' }, replace_all: { type: 'boolean' } }, ['path', 'old_string', 'new_string']),
   definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only', { pattern: stringSchema, path: stringSchema, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 } }, ['pattern']),

@@ -2,6 +2,8 @@ import { canonicalize } from 'json-canonicalize'
 import type { ArtifactOutput, CapabilityOutput, Json } from '../core/domain.js'
 import type { ArtifactStore } from './artifacts.js'
 import { estimateTokens, tokenSlice } from './tokenizer.js'
+import { imageByteLimit, isImageMediaType } from './images.js'
+import { fail } from '../core/domain.js'
 
 export interface StoredOutput {
   readonly content: Json
@@ -9,9 +11,9 @@ export interface StoredOutput {
   readonly truncated: boolean
 }
 
-export async function storeOutput(projectId: string, output: CapabilityOutput, store: ArtifactStore): Promise<StoredOutput> {
+export async function storeOutput(projectId: string, output: CapabilityOutput, store: ArtifactStore, preview = true): Promise<StoredOutput> {
   const serialized = typeof output.content === 'string' ? output.content : canonicalize(output.content)
-  const truncated = estimateTokens(serialized).expected > 12000
+  const truncated = preview && estimateTokens(serialized).expected > 12000
   const artifacts: ArtifactOutput[] = truncated
     ? [{
       name: typeof output.content === 'string' ? 'result.txt' : 'result.json',
@@ -20,6 +22,11 @@ export async function storeOutput(projectId: string, output: CapabilityOutput, s
     }]
     : []
   artifacts.push(...output.artifacts ?? [])
+  for (const artifact of artifacts) {
+    if (isImageMediaType(artifact.mediaType) && artifact.bytes.byteLength > imageByteLimit) fail('IMAGE_TOO_LARGE', 413, 'Images must not exceed 5 MiB.')
+  }
+  const references = output.artifactReferences ?? []
+  for (const id of references) store.store.getArtifact(projectId, id)
   // Publish the complete body and attachments before making the Context preview. A failed save
   // must fail the Call, never publish a shortened result whose original cannot be retrieved.
   const artifactIds = await store.save(projectId, artifacts)
@@ -27,7 +34,7 @@ export async function storeOutput(projectId: string, output: CapabilityOutput, s
     content: truncated
       ? `${tokenSlice(serialized, 2000, false)}\n\n[... result truncated; full content is stored in artifacts ...]\n\n${tokenSlice(serialized, 500, true)}`
       : structuredClone(output.content),
-    artifacts: [...new Set(artifactIds)],
+    artifacts: [...new Set([...artifactIds, ...references])],
     truncated
   }
 }

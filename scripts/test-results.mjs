@@ -1,4 +1,5 @@
 import { ExecutorClient } from '../src/adapters/executor.ts'
+import { McpAdapter } from '../src/adapters/mcp.ts'
 import { writeFile, readFile, unlink } from 'node:fs/promises'
 import { gzipSync } from 'node:zlib'
 import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
@@ -19,10 +20,85 @@ import { ContextEngine } from '../src/runtime/context.ts'
 import { resolveProfile } from '../src/runtime/profile.ts'
 import { storeOutput } from '../src/runtime/results.ts'
 import { estimateTokens } from '../src/runtime/tokenizer.ts'
+import { resultImages, materializeImages, imageReference } from '../src/runtime/images.ts'
 
 // Run with: pnpm exec tsx --test scripts/test-results.mjs
 const omission = '\n\n[... result truncated; full content is stored in artifacts ...]\n\n'
 const { AbortSignal, AbortController } = globalThis
+
+test('image Results survive storage, Yield, Include and reject corrupt bytes and cross-project references', async t => {
+  const f = await fixture(t)
+  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII=', 'base64')
+  const { call } = await f.dispatch({ content: { path: 'pixel.png' }, artifacts: [{ name: 'pixel.png', mediaType: 'image/png', bytes }] })
+  f.yieldResult(call)
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const item = source.items.at(-1)
+  const images = resultImages(item, f.project.id, f.store)
+  assert.equal(images.length, 1)
+  assert.deepEqual(Object.keys(images[0]).sort(), ['artifactId', 'projectId'])
+  assert.deepEqual(resultImages({ ...item, snipped: true }, f.project.id, f.store), [])
+  assert.deepEqual(resultImages({ ...item, kind: 'message' }, f.project.id, f.store), [])
+  const context = new ContextEngine(f.store, { find: () => undefined })
+  const messages = context.prepare(f.project.id, f.agent.id, {}, 100000, resolveProfile({})).messages
+  assert.deepEqual(messages.at(-1).images, images)
+  assert.ok(!JSON.stringify(messages).includes(bytes.toString('base64')))
+  f.store.includeResult(f.project.id, f.store.getCall(f.project.id, call.id).result.id, f.agent.id, f.store.getAgent(f.project.id, f.agent.id).context_revision)
+  const included = context.prepare(f.project.id, f.agent.id, {}, 100000, resolveProfile({})).messages.at(-1)
+  assert.equal(included.role, 'user')
+  assert.deepEqual(included.images, images)
+  const compiled = [{ role: 'user', content: [{ type: 'image', image: imageReference(images[0]) }] }]
+  const materialized = await materializeImages(compiled, messages, f.artifacts)
+  assert.equal(materialized[0].content[0].image, `data:image/png;base64,${bytes.toString('base64')}`)
+  const persisted = f.db.prepare('SELECT messages_json FROM working_contexts WHERE agent_id = ?').get(f.agent.id).messages_json
+  assert.deepEqual(JSON.parse(persisted).at(-1).images, images)
+  const full = f.db.prepare('SELECT content FROM context_items WHERE id = ?').get(item.id).content
+  assert.deepEqual(JSON.parse(full).artifacts, [images[0].artifactId])
+  for (const snapshot of [persisted, full, JSON.stringify(compiled), JSON.stringify(messages)]) {
+    assert.ok(!snapshot.includes(bytes.toString('base64')))
+    assert.ok(!snapshot.includes('data:image/'))
+  }
+  const other = f.store.createProject('other', [f.root])
+  assert.throws(() => resultImages(item, other.id, f.store))
+  const artifact = f.store.getArtifact(f.project.id, images[0].artifactId)
+  await writeFile(f.artifacts.resolve(artifact.relative_path), gzipSync(Buffer.from('corrupt')))
+  await assert.rejects(materializeImages(compiled, messages, f.artifacts), { code: 'ARTIFACT_INTEGRITY_FAILED' })
+})
+
+test('PTC image attachments persist without clipping raw results; parent references reuse stored images', async t => {
+  const f = await fixture(t)
+  const { result } = await f.dispatch({ content: '汉'.repeat(20000), artifacts: [{ name: 'image', mediaType: 'image/png', bytes: Buffer.from([137, 80, 78, 71]) }] }, 'program')
+  assert.equal(result.outcome, 'success')
+  assert.equal(result.truncated, false)
+  const saved = f.store.getResult(f.project.id, result.id)
+  assert.equal(saved.artifacts.length, 1)
+  const parent = await storeOutput(f.project.id, { content: 'selected', artifactReferences: [saved.artifacts[0].id] }, f.artifacts, false)
+  assert.deepEqual(parent.artifacts, [saved.artifacts[0].id])
+  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, 1)
+  const oversized = await f.dispatch({ content: {}, artifacts: [{ name: 'large', mediaType: 'image/png', bytes: Buffer.alloc(5 * 1024 * 1024 + 1) }] })
+  assert.equal(oversized.result.error_code, 'IMAGE_TOO_LARGE')
+})
+
+test('Executor and MCP images share the Result pipeline and older images can be snipped', async t => {
+  const f = await fixture(t)
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII='
+  const image = await ExecutorClient.prototype.execute.call({ config: { current: { config: { worker: {} } } }, call: async (method, request) => {
+    assert.equal(method, 'viewImage')
+    assert.deepEqual(request, { workspace_paths: [f.root], full_access: false, path: 'pixel.png' })
+    return { data, media_type: 'image/png' }
+  } }, { capabilityId: 'view_image', arguments: { path: 'pixel.png' }, workspacePaths: [f.root], signal: AbortSignal.timeout(1000) })
+  const first = await f.dispatch(image)
+  f.yieldResult(first.call)
+  const mcp = new McpAdapter('test', { call: async () => ({ content: [{ type: 'text', text: 'screenshot' }, { type: 'image', mimeType: 'image/png', data }] }) })
+  const second = await f.dispatch(await mcp.execute({ capabilityId: 'mcp:test/screenshot', arguments: {}, signal: AbortSignal.timeout(1000) }))
+  f.yieldResult(second.call)
+  for (let i = 0; i < 15; i++) f.yieldResult((await f.dispatch({ content: `later result ${i}` })).call)
+  const context = new ContextEngine(f.store, { find: () => undefined })
+  const prepared = context.prepare(f.project.id, f.agent.id, {}, 10000, resolveProfile({}))
+  assert.equal(prepared.fullMessages.flatMap(m => m.images ?? []).length, 2)
+  assert.equal(prepared.messages.flatMap(m => m.images ?? []).length, 0)
+  assert.equal(prepared.decisions[0].stage, 'snip')
+  assert.equal(context.prepare(f.project.id, f.agent.id, {}, 10000, resolveProfile({})).messages.flatMap(m => m.images ?? []).length, 0)
+})
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'lens-results-'))

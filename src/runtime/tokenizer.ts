@@ -1,3 +1,5 @@
+import { imageTokenEstimate } from './images.js'
+
 export interface TokenEstimate {
   readonly expected: number
   readonly safe: number
@@ -30,7 +32,10 @@ export function estimateTokens(value: string): TokenEstimate {
 }
 
 export function estimateRequest(value: unknown): TokenEstimate {
-  return estimateTokens(JSON.stringify(value))
+  const estimate = estimateTokens(JSON.stringify(value))
+  const messages = (value as { messages?: readonly { images?: readonly unknown[] }[] } | null)?.messages
+  const images = messages?.reduce((count, message) => count + (message.images?.length ?? 0), 0) ?? 0
+  return { ...estimate, expected: estimate.expected + images * imageTokenEstimate, safe: estimate.safe + images * imageTokenEstimate * 2 }
 }
 
 /** Longest Unicode-safe prefix/suffix within the existing estimator's expected-token budget. */

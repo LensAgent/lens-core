@@ -7,6 +7,7 @@ import { parse } from 'jsonc-parser'
 import { AiModelGateway, compileModelRequest } from '../src/runtime/model.ts'
 import { compareCachePrefix } from '../src/runtime/cache.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
+import { Buffer } from 'node:buffer'
 
 const { URL, AbortController, structuredClone } = globalThis
 const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
@@ -20,6 +21,44 @@ function config(adapter = '@ai-sdk/openai', mode = 'implicit') {
 function request(messages = [{ role: 'system', content: 'Stable instructions' }, { role: 'user', content: 'hello' }]) {
   return { model: 'openai/gpt-5', cacheIdentity: 'session:agent', reasoningEffort: null, messages, tools: [], signal: new AbortController().signal }
 }
+
+test('image bytes reach all three Provider protocols after a complete parallel tool group', async t => {
+  t.mock.method(console, 'error', () => {})
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII='
+  const image = { projectId: 'p', artifactId: 'a' }
+  const artifacts = { store: { getArtifact(project, id) {
+    assert.equal(project, 'p'); assert.equal(id, 'a')
+    return { sha256: 'fixture-sha', media_type: 'image/png', size_bytes: Buffer.from(png, 'base64').length }
+  } }, read: async () => Buffer.from(png, 'base64') }
+  const endpoint = await server(t, res => {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
+  })
+  for (const [adapter, mode] of [['@ai-sdk/anthropic', 'anthropic'], ['@ai-sdk/openai', 'openai-explicit'], ['@ai-sdk/openai-compatible', 'implicit']]) {
+    const c = config(adapter, mode)
+    c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+    const r = request([
+      { role: 'user', content: 'Compare images' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'view_image', arguments: { path: 'one.png' } }, { id: 'b', name: 'view_image', arguments: { path: 'two.png' } }] },
+      { role: 'tool', content: '{}', toolCallId: 'a', toolName: 'view_image', images: [image] },
+      { role: 'tool', content: '{}', toolCallId: 'b', toolName: 'view_image', images: [image] }
+    ])
+    const compiled = compileModelRequest(r, c)
+    assert.deepEqual(compiled.messages.map(m => m.role), ['user', 'assistant', 'tool', 'tool', 'user'])
+    assert.ok(!JSON.stringify(compiled).includes(png))
+    assert.equal(compiled.messages.at(-1).content[1].image, 'lens-artifact:a')
+    const snapshot = JSON.stringify(compiled)
+    const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'), artifacts)
+    await assert.rejects(async () => { for await (const event of gateway.stream(r, c, compiled)) void event })
+    const body = endpoint.body()
+    assert.ok(JSON.stringify(body).includes(png), adapter)
+    assert.ok(!JSON.stringify(body).includes('lens-artifact:'), adapter)
+    assert.equal(JSON.stringify(compiled), snapshot, 'sending must not replace persisted references with bytes')
+    if (adapter === '@ai-sdk/anthropic') assert.equal(body.messages.at(-1).content.filter(p => p.type === 'image').length, 2)
+    else if (adapter === '@ai-sdk/openai') assert.equal(body.input.at(-1).content.filter(p => p.type === 'input_image').length, 2)
+    else assert.equal(body.messages.at(-1).content.filter(p => p.type === 'image_url').length, 2)
+  }
+})
 async function server(t, respond) {
   let captured
   const instance = createServer(async (req, res) => {
