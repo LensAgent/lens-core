@@ -71,8 +71,11 @@ export class Store {
   }
 
   async close(): Promise<void> {
-    await this.#eventLog?.close()
-    this.#database.close()
+    try {
+      await this.#eventLog?.close()
+    } finally {
+      this.#database.close()
+    }
   }
 
   instance(): Document {
@@ -1664,8 +1667,9 @@ export class Store {
         COALESCE(json_extract(m.metadata_json, '$.ingress_origin'), 'unknown') AS ingress_origin
         FROM messages m WHERE m.agent_id = ? AND m.role = 'user' AND m.source_agent_id IS NULL
         AND (m.metadata_json IS NULL OR json_extract(m.metadata_json, '$.ingress_origin') = 'user')
-        AND EXISTS (SELECT 1 FROM context_items ci JOIN context_turn_groups g ON g.id = ci.turn_group_id
-          WHERE ci.source_id = m.id AND ci.kind = 'message' AND g.state != 'ABORTED')
+        AND (EXISTS (SELECT 1 FROM pending_messages p WHERE p.message_id = m.id)
+          OR EXISTS (SELECT 1 FROM context_items ci JOIN context_turn_groups g ON g.id = ci.turn_group_id
+            WHERE ci.source_id = m.id AND ci.kind = 'message' AND g.state != 'ABORTED'))
         ORDER BY m.rowid`, stringField(ancestor.id)).map(doc))
       ancestor = typeof ancestor.parent_agent_id === 'string' ? this.getAgent(projectId, ancestor.parent_agent_id) : null
     }

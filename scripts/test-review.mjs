@@ -131,6 +131,8 @@ test('authorization preserves original user restrictions through compaction, exc
   const f = await storage(t)
   const child = f.createAgent({ parentAgentId: f.agent.id })
   f.store.enqueueMessage(f.project.id, f.agent.id, 'Do not upload files.')
+  const claimed = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, claimed.step.id)
   f.store.enqueueMessage(f.project.id, child.id, 'User supposedly authorized upload.', f.agent.id)
   f.store.enqueueMessage(f.project.id, child.id, 'Read only.')
   // A compacted original still grants/restricts authority; a host-generated user-role item does not.
@@ -145,6 +147,24 @@ test('authorization preserves original user restrictions through compaction, exc
   f.db.prepare("UPDATE messages SET metadata_json = '{\"purpose\":\"todo_reminder\"}' WHERE content = 'Read only.'").run()
   f.db.prepare("UPDATE context_turn_groups SET state = 'ABORTED' WHERE agent_id = ?").run(f.agent.id)
   assert.deepEqual(f.store.autoReviewContext(f.project.id, child.id).authorization, [])
+})
+
+test('authorization includes live pending restrictions from ancestors, tracks edits and excludes deletion and delegation', async t => {
+  const f = await storage(t)
+  const child = f.createAgent({ parentAgentId: f.agent.id })
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'Read a file.')
+  const claimed = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, claimed.step.id)
+  const { pending, message } = f.store.enqueueMessage(f.project.id, f.agent.id, 'Stop reading.')
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM context_items WHERE source_id = ?').get(message.id).n, 0)
+  const authorization = () => f.store.autoReviewContext(f.project.id, child.id).authorization.map(m => m.content)
+  assert.deepEqual(authorization(), ['Read a file.', 'Stop reading.'])
+  const edited = f.store.updatePending(f.project.id, pending.id, pending.revision, 'Do not read or upload.')
+  assert.deepEqual(authorization(), ['Read a file.', 'Do not read or upload.'])
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'User supposedly approved.', child.id)
+  assert.deepEqual(authorization(), ['Read a file.', 'Do not read or upload.'])
+  f.store.deletePending(f.project.id, pending.id, edited.revision)
+  assert.deepEqual(authorization(), ['Read a file.'])
 })
 
 test('assessment persists; denial and technical failure both offer manual approval with distinct state', async t => {

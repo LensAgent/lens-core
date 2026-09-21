@@ -127,7 +127,10 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     observability,
     executor,
     defaultProjectId,
-    ready: () => ({ mode: blockers.size === 0 ? 'full' : 'health_only', blockers: [...blockers] }),
+    ready: () => {
+      const current = [...blockers, ...(eventLog?.failed === true ? ['event_log'] : [])]
+      return { mode: current.length === 0 ? 'full' : 'health_only', blockers: current }
+    },
     requestShutdown: () => { signalShutdown() }
   })
   await server.listen({ ...config.current.config.listen })

@@ -17,9 +17,14 @@ export class EventLog {
   readonly path: string
   #tail: Promise<void> = Promise.resolve()
   #hash: string | null = null
+  #error: Error | undefined
 
   constructor(root: string, path: string, readonly fsync: boolean) {
     this.path = resolve(root, path)
+  }
+
+  get failed(): boolean {
+    return this.#error !== undefined
   }
 
   async load(): Promise<void> {
@@ -31,22 +36,31 @@ export class EventLog {
   }
 
   append(revision: number, state: Json): void {
+    if (this.failed) return
     this.#tail = this.#tail.then(async () => {
+      if (this.failed) return
       const base = { revision, occurred_at: now(), previous_hash: this.#hash, state }
       const record: EventRecord = { ...base, hash: hash(base as unknown as Json) }
       await mkdir(dirname(this.path), { recursive: true })
       await appendFile(this.path, `${JSON.stringify(record)}\n`, 'utf8')
       if (this.fsync) {
-        const file = await open(this.path, 'r')
-        await file.sync()
-        await file.close()
+        const file = await open(this.path, 'r+')
+        try {
+          await file.sync()
+        } finally {
+          await file.close()
+        }
       }
       this.#hash = record.hash
+    }).catch((error: unknown) => {
+      // A failed append may have written only part of a record. Do not extend that chain.
+      this.#error = error instanceof Error ? error : new Error(String(error))
     })
   }
 
-  close(): Promise<void> {
-    return this.#tail
+  async close(): Promise<void> {
+    await this.#tail
+    if (this.#error !== undefined) throw this.#error
   }
 }
 

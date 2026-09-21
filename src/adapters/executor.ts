@@ -162,11 +162,21 @@ export class ExecutorClient implements CapabilityAdapter {
     const invoke = this.#client[method]
     if (invoke === undefined) fail('EXECUTOR_PROTOCOL_ERROR', 503, `Executor RPC ${method} is unavailable.`)
     return new Promise((resolveResult, reject) => {
-      const call = invoke.call(this.#client, request, this.#metadata, { deadline: Date.now() + timeoutMs }, (error, response) => {
-        if (error !== null) reject(new ExecutorCallError(error.details || error.message, error.code))
-        else resolveResult(jsonValue(response))
-      })
-      signal?.addEventListener('abort', () => call.cancel(), { once: true })
+      signal?.throwIfAborted()
+      let call: grpc.ClientUnaryCall | undefined
+      const abort = (): void => { call?.cancel() }
+      signal?.addEventListener('abort', abort, { once: true })
+      try {
+        call = invoke.call(this.#client, request, this.#metadata, { deadline: Date.now() + timeoutMs }, (error, response) => {
+          signal?.removeEventListener('abort', abort)
+          if (error !== null) reject(new ExecutorCallError(error.details || error.message, error.code))
+          else resolveResult(jsonValue(response))
+        })
+        if (signal?.aborted === true) call.cancel()
+      } catch (error) {
+        signal?.removeEventListener('abort', abort)
+        throw error
+      }
     })
   }
 }
