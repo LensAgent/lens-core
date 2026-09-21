@@ -288,6 +288,9 @@ function semanticIssues(config: HarnessConfig): Json[] {
     for (const [modelId, model] of Object.entries(provider.models)) {
       if (modelId.length === 0 || modelId.includes('\n')) issue(`/providers/${providerId}/models/${modelId}`, 'Model ID is invalid.')
       if (model.harnessProfile !== undefined && !profiles.has(model.harnessProfile)) issue(`/providers/${providerId}/models/${modelId}/harnessProfile`, 'Model Harness Profile does not exist.')
+      if (provider.adapter === '@ai-sdk/openai-compatible' && model.harnessProfile !== undefined && config.modelHarnessProfiles?.[model.harnessProfile]?.semantics.reasoningStateRoundTrip === 'required') {
+        issue(`/providers/${providerId}/models/${modelId}/harnessProfile`, 'This adapter cannot guarantee required reasoning state round trips.')
+      }
       const cache = model.promptCache ?? provider.promptCache
       if (cache !== undefined) {
         const path = `/providers/${providerId}/models/${modelId}/promptCache`

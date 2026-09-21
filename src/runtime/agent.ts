@@ -2,7 +2,7 @@ import { performance } from 'node:perf_hooks'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { runLocalProgram } from './ptc.js'
 import { jsonValue } from '../core/codec.js'
-import { fail, type EffectScope, type Json, type ModelMessage, type ModelStreamEvent, type ModelTool, type ModelToolBridgeInput, type CapabilityInvocation, type CapabilityOutput, type Policy } from '../core/domain.js'
+import { fail, type EffectScope, type Json, type ModelMessage, type ModelResponse, type ModelStreamEvent, type ModelTool, type ModelToolBridgeInput, type CapabilityInvocation, type CapabilityOutput, type Policy } from '../core/domain.js'
 import type { ConfigRuntime, ConfigSnapshot } from '../config/runtime.js'
 import type { Document, IngressCommand, Store } from '../store/store.js'
 import type { CallRuntime } from './calls.js'
@@ -33,6 +33,7 @@ interface Sample {
   readonly nativeCapabilities: readonly string[]
   readonly text: string
   readonly tools: readonly ToolBlock[]
+  readonly response?: ModelResponse
 }
 
 interface PtcState {
@@ -206,16 +207,14 @@ export class AgentRuntime {
           const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending)
           // Later compaction failures must not requeue input already handled by this sample.
           consumedPending.length = 0
-          if (sample.text.length > 0) this.store.appendAssistantMessage(projectId, agentId, stepId, sample.text)
+          const toolCalls = sample.tools.map(entry => ({ id: entry.providerId, name: entry.name, arguments: entry.arguments }))
+          if (sample.response !== undefined) this.store.appendModelResponse(projectId, agentId, stepId, sample.text, toolCalls, sample.response)
+          else if (sample.text.length > 0) this.store.appendAssistantMessage(projectId, agentId, stepId, sample.text)
           if (sample.tools.length === 0) {
             this.store.finishStep(projectId, stepId, 'success')
             break
           }
-          this.store.appendToolCalls(projectId, agentId, stepId, sample.tools.map((entry) => ({
-            id: entry.providerId,
-            name: entry.name,
-            arguments: entry.arguments
-          })))
+          if (sample.response === undefined) this.store.appendToolCalls(projectId, agentId, stepId, toolCalls)
           const callIds = await this.#materializeCalls(projectId, agent, stepId, sample, signal)
           await this.#executePartitions(projectId, callIds, signal)
           this.store.yieldResults(projectId, agentId, callIds)
@@ -363,6 +362,8 @@ export class AgentRuntime {
       const request = requestBase
       this.store.transitionAttempt(projectId, attemptId, 'PREPARED', 'RUNNING')
       let text = ''
+      let response: ModelResponse | undefined
+      let ended = false
       const toolBlocks: ToolBlock[] = []
       let usage: Json | null = null
       let contentStarted = false
@@ -386,6 +387,11 @@ export class AgentRuntime {
             this.store.recordToolOrdinal(projectId, attemptId, event.ordinal, event.id, true)
             stream('tool', { provider_call_id: event.id, capability_id: event.name, phase: 'complete', call_ordinal: event.ordinal })
             toolBlocks.push({ ordinal: event.ordinal, providerId: event.id, name: event.name, arguments: event.arguments })
+          } else if (event.type === 'response') {
+            response = event.response
+          } else if (event.type === 'end') {
+            if (event.reason !== 'stop' && event.reason !== 'tool-calls') fail('MODEL_RESPONSE_INCOMPLETE', 502, `Model response did not complete: ${event.reason}.`)
+            ended = true
           } else if (event.type === 'usage') {
             usage = { input_tokens: event.inputTokens, output_tokens: event.outputTokens,
               ...(event.cacheReadTokens === undefined ? {} : { cache_read_tokens: event.cacheReadTokens }),
@@ -393,8 +399,10 @@ export class AgentRuntime {
               ...(event.uncachedInputTokens === undefined ? {} : { uncached_input_tokens: event.uncachedInputTokens }) }
           }
         }
+        signal.throwIfAborted()
+        if (!ended) fail('MODEL_RESPONSE_INCOMPLETE', 502, 'Model stream ended without a completed response.')
         this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', 'success', usage, null, observation.finish())
-        return { attemptId, text, nativeCapabilities: manifestTools.map((entry) => entry.id), tools: toolBlocks.sort((left, right) => left.ordinal - right.ordinal) }
+        return { attemptId, text, nativeCapabilities: manifestTools.map((entry) => entry.id), tools: toolBlocks.sort((left, right) => left.ordinal - right.ordinal), ...(response === undefined ? {} : { response }) }
       } catch (error) {
         lastError = error
         this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', usage, code(error), observation.finish())

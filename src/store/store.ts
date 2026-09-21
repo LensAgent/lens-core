@@ -1,6 +1,6 @@
 import { assertContextBoundaries, assertContextTransition, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
 import { digest, id, json, now, parseJson } from '../core/codec.js'
-import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type Page, type ResultEnvelope } from '../core/domain.js'
+import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type ModelMessage, type ModelResponse, type Page, type ResultEnvelope } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
 import { estimateTokens } from '../runtime/tokenizer.js'
 import { policyPrompt } from '../runtime/policy.js'
@@ -2243,6 +2243,28 @@ export class Store {
     })
   }
 
+  /** Persist one completed Provider response atomically with its tool batch. */
+  appendModelResponse(projectId: string, agentId: string, stepId: string, text: string, calls: NonNullable<ModelMessage['toolCalls']>, response: ModelResponse): Document {
+    const messageId = id('message')
+    const contextId = id('context')
+    const timestamp = now()
+    const metadata = json({ source_step_id: stepId, model_response: response as unknown as Json })
+    return this.#write(projectId, refs(['message', messageId], ['context_item', contextId]), () => {
+      this.getAgent(projectId, agentId)
+      const turnGroupId = stringField(this.getStep(projectId, stepId).turn_group_id)
+      // Display text remains separate from protocol blocks; one Context item keeps the
+      // reasoning, text and tool calls indivisible at Compact/Fork boundaries.
+      this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, NULL, 'assistant', ?, ?, ?)`)
+        .run(messageId, agentId, text, metadata, timestamp)
+      const hasCalls = calls.length > 0
+      this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, 'assistant', ?, ?, 1, 0, 0, ?, ?, ?)`)
+        .run(contextId, agentId, turnGroupId, this.#nextOrdinal('context_items', 'turn_group_id', turnGroupId), hasCalls ? 'tool_calls' : 'message', hasCalls ? contextId : messageId, hasCalls ? json(calls as unknown as Json) : text,
+          this.#nextOrdinal('context_items', 'agent_id', agentId), timestamp, timestamp, metadata)
+      this.#touchContext(agentId)
+      return this.getContextItem(projectId, contextId)
+    })
+  }
+
   appendAssistantMessage(projectId: string, agentId: string, stepId: string, content: string): Document {
     const messageId = id('message')
     const contextId = id('context')
@@ -2676,7 +2698,11 @@ export class Store {
         const override = overrides.get(`${String(row.kind)}:${String(row.source_id)}`)
         const content = override === undefined ? row.content : `${override}\n\n${String(row.content)}`
         if (!unfinished.has(String(row.id))) return { ...row, content }
-        if (row.kind === 'tool_calls') return { ...row, kind: 'message', role: 'assistant', content: `Unfinished parent tool calls at fork time (historical evidence, not requests to execute):\n${String(row.content)}`, tool_call_id: null, tool_name: null }
+        if (row.kind === 'tool_calls') {
+          const metadata = { ...jsonRecord(parseJson(typeof row.metadata_json === 'string' ? row.metadata_json : null)) }
+          delete metadata.model_response
+          return { ...row, kind: 'message', role: 'assistant', content: `Unfinished parent tool calls at fork time (historical evidence, not requests to execute):\n${String(row.content)}`, tool_call_id: null, tool_name: null, metadata_json: json(metadata) }
+        }
         return { ...row, content, tool_call_id: null, tool_name: null }
       })
       const instructions = overrides.get(`agent:${sourceAgentId}`)

@@ -1,8 +1,16 @@
 import type { Json } from './domain.js'
+import type { AssistantModelMessage } from 'ai'
+
+/** Completed, ordered SDK content; signatures and encrypted state remain opaque. */
+export interface ModelResponse {
+  readonly route: string
+  readonly content: Exclude<AssistantModelMessage['content'], string>
+}
 
 export interface ModelMessage {
   readonly role: 'system' | 'user' | 'assistant' | 'tool'
   readonly content: string
+  readonly response?: ModelResponse
   readonly images?: readonly ModelImage[]
   readonly contextItemId?: string
   // Source annotations (including cache-prefix flags) survive Working Context transformations.
@@ -48,6 +56,7 @@ export interface ModelRequest {
 }
 
 export type ModelStreamEvent =
+  | { readonly type: 'response'; readonly response: ModelResponse }
   | { readonly type: 'providerWarnings'; readonly warnings: Json }
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'thinking'; readonly text: string }

@@ -5,7 +5,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { jsonSchema, streamText, tool, type LanguageModel, type ModelMessage as AiMessage, type ToolSet } from 'ai'
 import { canonicalize } from 'json-canonicalize'
 import { digest, jsonValue, toolArguments } from '../core/codec.js'
-import { fail, type ModelGateway, type ModelMessage, type ModelRequest, type ModelStreamEvent, type ModelTool } from '../core/domain.js'
+import { fail, type ModelGateway, type ModelMessage, type ModelRequest, type ModelResponse, type ModelStreamEvent, type ModelTool } from '../core/domain.js'
 import { resolveSecret, type ConfigRuntime } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
 import { resolveProfile, type ResolvedProfile } from './profile.js'
@@ -63,8 +63,16 @@ export class AiModelGateway implements ModelGateway {
       abortSignal: request.signal
     })
     let ordinal = 0
+    let finishReason: string | undefined
+    const openBlocks = new Set<string>()
     let reportedCache: { cacheReadTokens?: number; cacheWriteTokens?: number; uncachedInputTokens?: number } | undefined
     for await (const part of result.stream) {
+      if (part.type === 'text-start') openBlocks.add(`text:${part.id}`)
+      else if (part.type === 'text-end') openBlocks.delete(`text:${part.id}`)
+      else if (part.type === 'reasoning-start') openBlocks.add(`reasoning:${part.id}`)
+      else if (part.type === 'reasoning-end') openBlocks.delete(`reasoning:${part.id}`)
+      else if (part.type === 'tool-input-start') openBlocks.add(`tool:${part.id}`)
+      else if (part.type === 'tool-input-end') openBlocks.delete(`tool:${part.id}`)
       if (part.type === 'start-step' && part.warnings.length > 0) yield { type: 'providerWarnings', warnings: jsonValue(part.warnings) }
       else if (part.type === 'text-delta') yield { type: 'text', text: part.text }
       else if (part.type === 'reasoning-delta') yield { type: 'thinking', text: part.text }
@@ -114,13 +122,23 @@ export class AiModelGateway implements ModelGateway {
             ...(part.totalUsage.inputTokenDetails.noCacheTokens === undefined ? {} : { uncachedInputTokens: part.totalUsage.inputTokenDetails.noCacheTokens })
           })
         }
-        yield { type: 'end', reason: part.finishReason }
+        finishReason = part.finishReason
       } else if (part.type === 'error') {
         throw part.error
       } else if (part.type === 'abort') {
         throw new Error(part.reason ?? 'Model request aborted.')
       }
     }
+    request.signal.throwIfAborted()
+    if (finishReason !== 'stop' && finishReason !== 'tool-calls') fail('MODEL_RESPONSE_INCOMPLETE', 502, `Model response did not complete: ${finishReason ?? 'missing finish'}.`)
+    if (openBlocks.size > 0) fail('MODEL_RESPONSE_INCOMPLETE', 502, 'Model response contains unfinished content blocks.')
+    const responses = await result.responseMessages
+    const content = responses.flatMap(message => message.role === 'assistant' && Array.isArray(message.content) ? message.content : [])
+    // JSON serialization removes SDK optional undefined fields without interpreting opaque metadata.
+    const response = JSON.parse(JSON.stringify({ route: responseRoute(providerId, providerConfig, modelId), content })) as ModelResponse
+    assertReasoningState(response, providerConfig.adapter, resolveProfile(config, modelConfig.harnessProfile))
+    yield { type: 'response', response }
+    yield { type: 'end', reason: finishReason }
   }
 }
 
@@ -133,6 +151,20 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const model = provider?.models[modelId]
   if (provider === undefined || model === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
   const profile = resolveProfile(config, model.harnessProfile)
+  if (profile.value.semantics.reasoningStateRoundTrip === 'required' && provider.adapter === '@ai-sdk/openai-compatible') {
+    fail('MODEL_REASONING_UNSUPPORTED', 400, 'This adapter cannot guarantee required reasoning state round trips.')
+  }
+  const route = responseRoute(providerId, provider, modelId)
+  for (const message of request.messages) {
+    if (message.response === undefined) {
+      if (profile.value.semantics.reasoningStateRoundTrip === 'required' && message.toolCalls?.length) fail('MODEL_REASONING_STATE_MISSING', 409, 'Historical tool calls have no complete Provider response state.')
+      continue
+    }
+    if (message.response.content.some(part => part.type === 'reasoning' || part.type === 'reasoning-file')) {
+      if (message.response.route !== route) fail('MODEL_REASONING_STATE_INCOMPATIBLE', 409, 'Reasoning state cannot be replayed on a different Provider or model route.')
+      assertReasoningState(message.response, provider.adapter, profile)
+    }
+  }
   const settings = model.promptCache ?? provider.promptCache
   const enabled = config.providerPromptCache?.enabled ?? profile.value.cache.enabledByDefault
   const mode = enabled ? settings?.mode ?? (model.cacheSupported === true ? 'implicit' : 'off') : 'off'
@@ -156,7 +188,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
     : { sourceDigest, messages: JSON.parse(canonicalize(baselineSource.systems)) as AiMessage[], tools: JSON.parse(canonicalize(rawTools)) as ModelTool[] }
   const definitions: (ModelTool & { providerOptions?: NonNullable<AiMessage['providerOptions']> })[] = [...baseline.tools]
   const messages = JSON.parse(canonicalize([
-    ...baseline.messages, ...logical.filter((message) => message.role !== 'system').map(aiMessage)
+    ...baseline.messages, ...logical.filter((message) => message.role !== 'system').map(message => aiMessage(message, route))
   ])) as AiMessage[]
   if (mode === 'openai-explicit') {
     for (const [index, message] of messages.entries()) {
@@ -170,6 +202,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   }
   const namespace = provider.adapter === '@ai-sdk/openai' ? 'openai' : provider.adapter === '@ai-sdk/anthropic' ? 'anthropic' : providerId
   const providerOptions: Record<string, Record<string, Json>> = request.reasoningEffort === null ? {} : reasoningOptions(providerId, provider.adapter, request.reasoningEffort)
+  if (provider.adapter === '@ai-sdk/openai') providerOptions.openai = { ...providerOptions.openai, store: false, include: ['reasoning.encrypted_content'] }
   if (mode !== 'off' && provider.adapter === '@ai-sdk/openai') {
     providerOptions[namespace] = {
       ...providerOptions[namespace],
@@ -193,7 +226,8 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   })
   const { breakpoints, candidates, ttls } = selectCacheBreakpoints(logical, entries, {
     mode, maximum, minimum, positions: settings?.positions ?? ['tool', 'system', 'message'], toolsTokens, hasTools: definitions.length > 0, ttl: settings?.ttl === '1h' ? '1h' : '5m',
-    supported: messages.map((message) => typeof message.content === 'string' ? message.content.length > 0 : mode === 'anthropic' || message.role === 'tool'),
+    supported: messages.map((message) => typeof message.content === 'string' ? message.content.length > 0
+      : mode === 'anthropic' ? message.content.length > 0 && !['reasoning', 'reasoning-file'].includes(message.content.at(-1)?.type ?? '') : message.role === 'tool'),
     ...(record(previous?.preparation)?.cache_plan === undefined ? {} : { previous: record(previous?.preparation)?.cache_plan })
   })
   for (const ordinal of breakpoints) {
@@ -214,7 +248,11 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
       }) }
     } else if (message.role === 'system') messages[ordinal] = { ...message, providerOptions: hint }
     else if (typeof message.content === 'string') messages[ordinal] = { ...message, content: [{ type: 'text', text: message.content, providerOptions: hint }] } as AiMessage
-    else messages[ordinal] = { ...message, content: message.content.map((part, index) => index === message.content.length - 1 ? { ...part, providerOptions: hint } : part) } as AiMessage
+    else messages[ordinal] = { ...message, content: message.content.map((part, index) => {
+      if (index !== message.content.length - 1 || part.type === 'reasoning' || part.type === 'reasoning-file') return part
+      const options = 'providerOptions' in part ? part.providerOptions : undefined
+      return { ...part, providerOptions: { ...options, [namespace]: { ...options?.[namespace], ...hint[namespace as keyof typeof hint] } } }
+    }) } as AiMessage
   }
   // This Anthropic SDK removes schemas for `none`. Keep the cacheable schema prefix;
   // the Compactor consumer rejects every tool event and never executes one.
@@ -278,7 +316,8 @@ function tools(definitions: readonly (ModelTool & { providerOptions?: NonNullabl
   })]))
 }
 
-function aiMessage(message: ModelMessage): AiMessage {
+function aiMessage(message: ModelMessage, route: string): AiMessage {
+  if (message.role === 'assistant' && message.response?.route === route) return { role: 'assistant', content: message.response.content }
   if (message.role === 'user' && message.images?.length) {
     return { role: 'user', content: [
       { type: 'text', text: message.content },
@@ -311,6 +350,31 @@ function aiMessage(message: ModelMessage): AiMessage {
     }
   }
   return { role: message.role, content: message.content }
+}
+
+function responseRoute(providerId: string, provider: HarnessConfig['providers'][string], modelId: string): string {
+  return digest({ providerId, adapter: provider.adapter, baseURL: provider.options.baseURL ?? null, model: provider.models[modelId]?.wireModel ?? modelId })
+}
+
+function assertReasoningState(response: ModelResponse, adapter: string, profile: ResolvedProfile): void {
+  // OpenAI may split one reasoning item into multiple summaries; only the final
+  // summary carries its ciphertext, and the SDK rejoins them by itemId on replay.
+  const encryptedItems = new Set(response.content.flatMap(part => {
+    if (part.type !== 'reasoning') return []
+    const metadata = part.providerOptions?.openai
+    return typeof metadata?.reasoningEncryptedContent === 'string' && typeof metadata.itemId === 'string' ? [metadata.itemId] : []
+  }))
+  for (const part of response.content) {
+    if (part.type !== 'reasoning' && part.type !== 'reasoning-file') continue
+    if (profile.value.semantics.reasoningStateRoundTrip === 'forbidden' || profile.value.semantics.thinkingContinuation === 'forbidden') {
+      fail('MODEL_REASONING_STATE_FORBIDDEN', 409, 'The Model Profile forbids replaying reasoning state.')
+    }
+    const metadata = part.providerOptions
+    if (adapter === '@ai-sdk/openai-compatible' && profile.value.semantics.reasoningStateRoundTrip === 'optional') continue
+    if (adapter === '@ai-sdk/anthropic' && (typeof metadata?.anthropic?.signature === 'string' || typeof metadata?.anthropic?.redactedData === 'string')) continue
+    if (adapter === '@ai-sdk/openai' && (typeof metadata?.openai?.reasoningEncryptedContent === 'string' || (typeof metadata?.openai?.itemId === 'string' && encryptedItems.has(metadata.openai.itemId)))) continue
+    fail('MODEL_REASONING_STATE_MISSING', 502, 'The Provider returned reasoning without replayable state.')
+  }
 }
 
 type AiToolPart = Extract<Extract<AiMessage, { readonly role: 'tool' }>['content'][number], { readonly type: 'tool-result' }>

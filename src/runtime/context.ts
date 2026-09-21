@@ -2,7 +2,7 @@ import { assertContextBoundaries, contextToolCalls } from '../core/context-bound
 import { canonicalize } from 'json-canonicalize'
 import { digest, toolArguments } from '../core/codec.js'
 import { activeContextItems } from '../core/context.js'
-import { fail, type Json, type ModelMessage } from '../core/domain.js'
+import { fail, type Json, type ModelMessage, type ModelResponse } from '../core/domain.js'
 import type { Store, Document } from '../store/store.js'
 import type { HarnessConfig } from '../config/schema.js'
 import type { ResolvedProfile } from './profile.js'
@@ -88,12 +88,21 @@ export class ContextEngine {
     let messages = items.map((item): ModelMessage => {
       const role = roleOf(item.role)
       const content = string(item.content)
-      const metadata = object(item.metadata)
+      const metadata = { ...object(item.metadata) }
+      const response = metadata.model_response as unknown as ModelResponse | undefined
+      delete metadata.model_response
       const annotations = { contextItemId: string(item.id), metadata: { ...metadata, ...(item.snipped === true ? { snipped: true } : {}) } }
       if (item.kind === 'tool_calls') {
+        const toolCalls = contextToolCalls(content).map((call) => ({ ...call, arguments: toolArguments(call.arguments) }))
         return {
-          ...annotations, role: 'assistant', content: '',
-          toolCalls: contextToolCalls(content).map((call) => ({ ...call, arguments: toolArguments(call.arguments) }))
+          ...annotations, role: 'assistant', content: response === undefined ? '' : responseText(response),
+          toolCalls,
+          ...(response === undefined ? {} : { response: { ...response, content: response.content.map(part => {
+            if (part.type !== 'tool-call') return part
+            const call = toolCalls.find(entry => entry.id === part.toolCallId)
+            if (call === undefined) fail('MODEL_RESPONSE_INVALID', 409, 'Stored response does not match the Context tool batch.')
+            return { ...part, input: call.arguments }
+          }) } })
         }
       }
       const override = overrides.get(`${string(item.kind)}:${string(item.source_id)}`)
@@ -105,6 +114,7 @@ export class ContextEngine {
       const toolCallId = typeof item.tool_call_id === 'string' ? item.tool_call_id : undefined
       const toolName = typeof item.tool_name === 'string' ? item.tool_name : undefined
       if (role === 'tool' && (toolCallId === undefined || toolName === undefined)) return { ...base, role: 'user', content: `Included Result:\n${base.content}` }
+      if (role === 'assistant' && response !== undefined) return { ...base, response: projectResponseText(response, base.content) }
       return role === 'tool' && toolCallId !== undefined && toolName !== undefined ? { ...base, toolCallId, toolName } : base
     })
     const agentOverride = overrides.get(`agent:${string(source.agent.id)}`)
@@ -116,6 +126,22 @@ export class ContextEngine {
     if (skillPrompts.length > 0) messages = [{ role: 'system', content: skillPrompts.join('\n\n') }, ...messages]
     return [{ role: 'system', content: profile.value.systemPrompt.content }, ...messages]
   }
+}
+
+function responseText(response: ModelResponse): string {
+  return response.content.filter(part => part.type === 'text').map(part => part.text).join('')
+}
+
+/** Context text edits do not rewrite signatures or lose the original block ordering. */
+function projectResponseText(response: ModelResponse, text: string): ModelResponse {
+  if (responseText(response) === text) return response
+  const firstText = response.content.findIndex(part => part.type === 'text')
+  const content = response.content.flatMap<ModelResponse['content'][number]>((part, index) => {
+    if (part.type !== 'text') return [part]
+    return index === firstText ? [{ ...part, text }] : []
+  })
+  if (firstText === -1 && text.length > 0) content.push({ type: 'text', text })
+  return { ...response, content }
 }
 
 function estimateMessages(messages: readonly ModelMessage[], requestFrame: Json | undefined): TokenEstimate {
