@@ -13,7 +13,7 @@ import { type PreparedContext } from './context.js'
 import { compileModelRequest, type AiModelGateway } from './model.js'
 import { isImageMediaType } from './images.js'
 import { decidePolicy, policyPrompt } from './policy.js'
-import type { AutoReviewer } from './review.js'
+import { reviewFailure, type AutoReviewer } from './review.js'
 import { compareCachePrefix, record } from './cache.js'
 import { resolveReasoningEffort } from './profile.js'
 import { estimateTokens } from './tokenizer.js'
@@ -478,7 +478,7 @@ export class AgentRuntime {
       partitionClaims.push(...claims)
       const policy = policyValue(assignment.policy)
       const decision = decidePolicy(policy, effect)
-      let call = this.store.createCall(projectId, {
+      const call = this.store.createCall(projectId, {
         workspaceId,
         agentId: string(agent.id),
         stepId,
@@ -501,19 +501,44 @@ export class AgentRuntime {
       if (decision.state === 'WAITING' && !decision.autoReview) {
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: agent.id ?? null })
       }
-      if (decision.autoReview) {
-        const runId = string(this.store.getStep(projectId, stepId).run_id)
-        const goal = string(this.store.getRunGoal(projectId, runId).content)
-        const approved = await this.reviewer.review(goal, call, signal).catch(() => false)
-        call = this.store.reviewCall(projectId, callId, approved)
-        if (!approved) this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_REVIEW_REQUIRED', entity_type: 'call', entity_id: callId, agent_id: agent.id ?? null })
-      }
+      if (decision.autoReview) await this.#reviewCall(projectId, call, signal)
       if (conflict) {
         partitionId = null
         partitionClaims = []
       }
     }
     return callIds
+  }
+
+  async #reviewCall(projectId: string, call: Document, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    const callId = string(call.id)
+    const agentId = string(call.agent_id)
+    const context = this.store.autoReviewContext(projectId, agentId)
+    const snapshot = this.config.current
+    const assignment = this.store.getCapabilityAssignment(projectId, agentId, string(call.capability_id))
+    const runId = string(this.store.getStep(projectId, string(call.step_id)).run_id)
+    const goal = string(this.store.getRunGoal(projectId, runId).content)
+    const definition = this.registry.get(string(call.capability_id))
+    const evidence = [...context.evidence, { capability_description: definition.description, input_schema: jsonValue(definition.inputSchema) }]
+    let review = await this.reviewer.review(goal, call, signal, { ...context, evidence }).catch(() => {
+      signal.throwIfAborted()
+      return reviewFailure('AUTO_REVIEW_FAILED', 'Auto review could not complete; user approval is required.')
+    })
+    signal.throwIfAborted()
+    const current = this.store.getCall(projectId, callId)
+    if (current.state !== 'WAITING' || current.wait_reason !== 'policy_review' || current.revision !== call.revision) return
+    const latest = this.store.autoReviewContext(projectId, agentId)
+    const latestAssignment = this.store.listCapabilities(projectId, agentId).find(entry => entry.capability_id === call.capability_id)
+    if (this.config.current !== snapshot || JSON.stringify(assignment) !== JSON.stringify(latestAssignment) ||
+        JSON.stringify(context.authorization) !== JSON.stringify(latest.authorization) ||
+        JSON.stringify(context.workspacePaths) !== JSON.stringify(latest.workspacePaths)) {
+      review = reviewFailure('AUTO_REVIEW_CONTEXT_CHANGED', 'Authorization, workspace or policy changed during review; user approval is required.')
+    }
+    this.store.reviewCall(projectId, callId, review)
+    if (review.status !== 'reviewed' || review.outcome !== 'allow') {
+      this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_REVIEW_REQUIRED', entity_type: 'call', entity_id: callId, agent_id: agentId })
+    }
   }
 
   async #executePartitions(projectId: string, callIds: readonly string[], signal: AbortSignal): Promise<void> {
@@ -640,16 +665,7 @@ export class AgentRuntime {
       if (decision?.state === 'WAITING' && !decision.autoReview) {
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: state.agent.id ?? null })
       }
-      if (decision?.autoReview === true) {
-        const runId = string(this.store.getStep(projectId, state.stepId).run_id)
-        const goal = string(this.store.getRunGoal(projectId, runId).content)
-        const approved = await this.reviewer.review(goal, call, signal).catch(() => false)
-        signal.throwIfAborted()
-        if (this.store.getCall(projectId, callId).state === 'WAITING') {
-          this.store.reviewCall(projectId, callId, approved)
-          if (!approved) this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_REVIEW_REQUIRED', entity_type: 'call', entity_id: callId, agent_id: state.agent.id ?? null })
-        }
-      }
+      if (decision?.autoReview === true) await this.#reviewCall(projectId, call, signal)
       if (this.store.getCall(projectId, callId).state === 'QUEUED') this.calls.dispatch(projectId, callId, signal)
     }
     return this.#ptcResult(projectId, callId, signal)

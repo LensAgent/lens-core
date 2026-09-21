@@ -446,6 +446,34 @@ test('Executor capture flags are lifted without interpreting a partial output as
   assert.equal((await invoke('read_file', { content: 'unknown legacy' })).capture, 'unknown')
 })
 
+test('Executor file reads forward range controls and retain continuation metadata', async () => {
+  const requests = []
+  const adapter = {
+    config: { current: { config: { worker: {} } } },
+    call: async (method, request) => {
+      requests.push({ method, request })
+      return { content: 'page', offset: 123, next_offset: 127, size_bytes: 200, truncated: true, eof: false }
+    }
+  }
+  const read = args => ExecutorClient.prototype.execute.call(adapter, {
+    capabilityId: 'read_file', arguments: { path: 'source.ts', ...args },
+    workspacePaths: ['/workspace'], signal: AbortSignal.timeout(1000)
+  })
+  const first = await read({ start_line: 50, max_lines: 20, max_bytes: 4096 })
+  assert.deepEqual(requests[0], { method: 'readFile', request: {
+    workspace_paths: ['/workspace'], full_access: false, path: 'source.ts',
+    start_line: 50, max_lines: 20, max_bytes: 4096, offset: 0
+  } })
+  assert.equal(first.capture, 'partial')
+  assert.equal(first.content.next_offset, 127)
+  assert.equal(first.content.eof, false)
+  await read({ offset: first.content.next_offset })
+  assert.equal(requests[1].request.offset, 127)
+  assert.equal(requests[1].request.start_line, 1)
+  assert.equal(requests[1].request.max_bytes, 65536)
+  assert.equal(requests[1].request.max_lines, 2000)
+})
+
 test('legacy Result migration defaults to unknown and history pagination honors effective overrides', async t => {
   const f = await fixture(t)
   const { call } = await f.dispatch({ content: 'original' })

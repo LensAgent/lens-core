@@ -122,7 +122,11 @@ export class ExecutorClient implements CapabilityAdapter {
     // change in its own file history for a later revert_call. Core never sees the file bytes or
     // their object ids -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
-    if (invocation.capabilityId === 'read_file') return result(await this.call('readFile', { ...common, path: string(input.path) }, 30000, invocation.signal))
+    if (invocation.capabilityId === 'read_file') return result(await this.call('readFile', {
+      ...common, path: string(input.path), start_line: optionalNumber(input.start_line) ?? 1,
+      max_lines: optionalNumber(input.max_lines) ?? 2000, max_bytes: optionalNumber(input.max_bytes) ?? 65536,
+      offset: optionalNumber(input.offset) ?? 0
+    }, 30000, invocation.signal))
     if (invocation.capabilityId === 'view_image') {
       const image = object(await this.call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
       const bytes = Buffer.from(string(image.data), 'base64')
@@ -133,7 +137,7 @@ export class ExecutorClient implements CapabilityAdapter {
       return result(await this.call('writeFile', { ...common, ...change, path: string(input.path), content: bounded(text(input.content), 'content') }, 30000, invocation.signal))
     }
     if (invocation.capabilityId === 'edit_file') {
-      return result(await this.call('editFile', { ...common, ...change, path: string(input.path), old_string: string(input.old_string), new_string: bounded(text(input.new_string), 'new_string'), replace_all: input.replace_all === true }, 30000, invocation.signal))
+      return result(await this.call('editFile', { ...common, ...change, path: string(input.path), old_string: bounded(string(input.old_string), 'old_string'), new_string: bounded(text(input.new_string), 'new_string'), replace_all: input.replace_all === true }, 30000, invocation.signal))
     }
     if (invocation.capabilityId === 'glob') return result(await this.call('glob', { ...common, pattern: string(input.pattern), path: optionalString(input.path) ?? '.', include_hidden: input.include_hidden === true, max_results: optionalNumber(input.max_results) ?? 1000 }, 30000, invocation.signal))
     if (invocation.capabilityId === 'grep') return result(await this.call('grep', {
@@ -202,12 +206,16 @@ const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultA
  */
 const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'glob', 'grep'])
 const definitions: readonly CapabilityDefinition[] = [
-  definition('read_file', 'Read file', 'Read UTF-8 file content inside the Workspace.', 'read_only', { path: stringSchema }, ['path']),
+  definition('read_file', 'Read file', 'Read a UTF-8 text file. Defaults to the first 2000 lines or 64 KiB. Use start_line (1-based) to select a section, or pass next_offset as offset to continue, including within long lines. Do not combine a nonzero offset with start_line > 1. Content preserves original line endings; eof indicates whether more bytes remain. Binary files are rejected.', 'read_only', {
+    path: stringSchema, start_line: { ...positive, maximum: Number.MAX_SAFE_INTEGER },
+    max_lines: { ...positive, maximum: 10000 }, max_bytes: { type: 'integer', minimum: 4, maximum: 262144 },
+    offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER }
+  }, ['path']),
   definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only', { path: stringSchema }, ['path']),
-  definition('write_file', 'Write file', 'Write UTF-8 file content inside the Workspace.', 'workspace_write', { path: stringSchema, content: { type: 'string' } }, ['path', 'content']),
-  definition('edit_file', 'Edit file', 'Replace exact text inside a Workspace file.', 'workspace_write', { path: stringSchema, old_string: stringSchema, new_string: { type: 'string' }, replace_all: { type: 'boolean' } }, ['path', 'old_string', 'new_string']),
+  definition('write_file', 'Write file', 'Create or overwrite a UTF-8 file atomically, creating parent directories as needed. Existing file permissions are preserved. Use edit_file for targeted changes; previous bytes are recorded for revert_call.', 'workspace_write', { path: stringSchema, content: { type: 'string' } }, ['path', 'content']),
+  definition('edit_file', 'Edit file', 'Replace literal text in a UTF-8 file without interpreting replacement syntax. old_string must match exactly once unless replace_all is true; include surrounding context to disambiguate. Preserve the file line endings in old_string and new_string. Writes are atomic and recorded for revert_call.', 'workspace_write', { path: stringSchema, old_string: stringSchema, new_string: { type: 'string' }, replace_all: { type: 'boolean' } }, ['path', 'old_string', 'new_string']),
   definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only', { pattern: stringSchema, path: stringSchema, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 } }, ['pattern']),
-  definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files.', 'read_only', { pattern: stringSchema, path: stringSchema, glob: stringSchema, literal: { type: 'boolean' }, case_sensitive: { type: 'boolean' }, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 }, max_bytes_per_file: { ...positive, maximum: 10485760 } }, ['pattern']),
+  definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only', { pattern: stringSchema, path: stringSchema, glob: stringSchema, literal: { type: 'boolean' }, case_sensitive: { type: 'boolean' }, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 }, max_bytes_per_file: { type: 'integer', minimum: 4, maximum: 10485760 } }, ['pattern']),
   definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full', { command: stringSchema, args: stringArray, cwd: stringSchema, env: environmentSchema, timeout_ms: positive, output_limit_bytes: positive }, ['command'])
 ]
 

@@ -19,6 +19,7 @@ export type Sqlite = Database.Database
  * framework.
  */
 const ADDED_COLUMNS: readonly { readonly table: string; readonly column: string; readonly definition: string }[] = [
+  { table: 'calls', column: 'auto_review_json', definition: 'TEXT' },
   // Why a Run failed, not just that it did. `error_code` alone made every Provider rejection, TLS fault
   // and malformed Tool block read as one indistinguishable `RUNTIME_FAILED`, and `RunDetail.error.message`
   // could only repeat the code back.

@@ -198,6 +198,7 @@ CREATE TABLE IF NOT EXISTS calls (
   outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
   outcome_unknown INTEGER NOT NULL CHECK (outcome_unknown IN (0, 1)),
   auto_review_passed INTEGER CHECK (auto_review_passed IN (0, 1)),
+  auto_review_json TEXT,
   revision INTEGER NOT NULL CHECK (revision >= 0),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,

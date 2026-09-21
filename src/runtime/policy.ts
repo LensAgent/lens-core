@@ -14,10 +14,10 @@ export function decidePolicy(policy: Policy, effect: EffectScope): PolicyDecisio
   fail('POLICY_DENIED', 403, `Policy ${policy} does not allow effect ${effect}.`)
 }
 
-export function policyPrompt(capabilityId: string): Json {
+export function policyPrompt(capabilityId: string, reviewReason?: string): Json {
   return {
     kind: 'policy_approval',
-    question: `Approve the Capability call ${capabilityId}?`,
+    question: `Approve the Capability call ${capabilityId}?${reviewReason === undefined ? '' : `\nAuto review: ${reviewReason}`}`,
     options: [{ label: 'Approve', value: 'approve' }, { label: 'Reject', value: 'reject' }],
     allow_freeform: false,
     multi_select: false

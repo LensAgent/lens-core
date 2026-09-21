@@ -6,6 +6,7 @@ import { estimateTokens } from '../runtime/tokenizer.js'
 import { policyPrompt } from '../runtime/policy.js'
 import { activeContextItems } from '../core/context.js'
 import type { Sqlite } from './database.js'
+import type { AutoReviewResult, ReviewContext } from '../contracts/review.js'
 import type { EventLog } from './event-log.js'
 
 type Row = Readonly<Record<string, unknown>>
@@ -1526,6 +1527,7 @@ export class Store {
       wait_reason: call.wait_reason ?? null,
       legacy_state: legacyCallState(call),
       auto_review_passed: call.auto_review_passed ?? null,
+      auto_review: call.auto_review ?? null,
       user_prompt: jsonRecord(jsonRecord(call.input)?.prompt),
       outcome: call.outcome ?? null,
       outcome_unknown: call.outcome_unknown === true,
@@ -1644,16 +1646,42 @@ export class Store {
     })
   }
 
-  reviewCall(projectId: string, callId: string, approved: boolean): Document {
+  reviewCall(projectId: string, callId: string, review: AutoReviewResult): Document {
     return this.#write(projectId, refs(['call', callId]), () => {
       const current = this.#require('calls', callId)
       owned(current, 'project_id', projectId)
       if (current.state !== 'WAITING' || current.wait_reason !== 'policy_review') fail('CALL_STATE_CONFLICT', 409, 'The Call is not waiting for policy review.')
       const input = parseJson(String(current.input_json))
-      this.#database.prepare(`UPDATE calls SET input_json = ?, state = ?, wait_reason = ?, auto_review_passed = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(approved ? json(input) : json({ arguments: input, prompt: policyPrompt(String(current.capability_id)) }), approved ? 'QUEUED' : 'WAITING', approved ? null : 'user_input', approved ? 1 : 0, now(), callId)
+      const approved = review.status === 'reviewed' && review.outcome === 'allow'
+      this.#database.prepare(`UPDATE calls SET input_json = ?, state = ?, wait_reason = ?, auto_review_passed = ?, auto_review_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+        .run(approved ? json(input) : json({ arguments: input, prompt: policyPrompt(String(current.capability_id), review.rationale) }), approved ? 'QUEUED' : 'WAITING', approved ? null : 'user_input', review.status === 'failed' ? null : approved ? 1 : 0, json(review), now(), callId)
       return this.getCall(projectId, callId)
     })
+  }
+
+  autoReviewContext(projectId: string, agentId: string): ReviewContext {
+    const agent = this.getAgent(projectId, agentId)
+    const authorization: Document[] = []
+    let ancestor: Document | null = agent
+    while (ancestor !== null) {
+      // Read original messages, including compacted ones. Copied/delegated text and deleted
+      // pending messages must not turn into user permission merely because their role is user.
+      authorization.push(...this.#all(`SELECT m.id, m.agent_id, m.content, m.created_at, m.rowid AS sequence,
+        COALESCE(json_extract(m.metadata_json, '$.ingress_origin'), 'unknown') AS ingress_origin
+        FROM messages m WHERE m.agent_id = ? AND m.role = 'user' AND m.source_agent_id IS NULL
+        AND (m.metadata_json IS NULL OR json_extract(m.metadata_json, '$.ingress_origin') = 'user')
+        AND EXISTS (SELECT 1 FROM context_items ci JOIN context_turn_groups g ON g.id = ci.turn_group_id
+          WHERE ci.source_id = m.id AND ci.kind = 'message' AND g.state != 'ABORTED')
+        ORDER BY m.rowid`, stringField(ancestor.id)).map(doc))
+      ancestor = typeof ancestor.parent_agent_id === 'string' ? this.getAgent(projectId, ancestor.parent_agent_id) : null
+    }
+    authorization.sort((a, b) => Number(a.sequence) - Number(b.sequence))
+    const evidence = this.#all(`SELECT ci.role, ci.kind, ci.tool_name,
+      substr(ci.content, 1, 1000) AS excerpt, CASE WHEN length(ci.content) > 1000 THEN 1 ELSE 0 END AS truncated
+      FROM context_items ci JOIN context_turn_groups g ON g.id = ci.turn_group_id
+      WHERE ci.agent_id = ? AND ci.visible = 1 AND g.state != 'ABORTED'
+      ORDER BY ci.ordinal DESC LIMIT 12`, agentId).map(doc).reverse()
+    return { authorization, workspacePaths: this.projectWorkspacePaths(projectId, stringField(agent.workspace_id)), evidence }
   }
 
   startCall(projectId: string, callId: string): Document {
@@ -2625,7 +2653,7 @@ export class Store {
       if (row.kind === 'message') {
         const messageId = id('message')
         this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-          .run(messageId, targetAgentId, sourceAgentId, row.role, row.content, json({ context_copy: true }), timestamp)
+          .run(messageId, targetAgentId, sourceAgentId, row.role, row.content, json({ ingress_origin: 'agent', context_copy: true }), timestamp)
         sourceId = messageId
       } else if (row.kind !== 'result') sourceId = contextId
       const targetGroupId = groupIds.get(String(row.turn_group_id))
@@ -2729,8 +2757,8 @@ export class Store {
     }
     const pendingOrdinal = this.#nextOrdinal('pending_messages', 'agent_id', agentId)
     const contextOrdinal = this.#nextOrdinal('context_items', 'agent_id', agentId)
-    this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, 'user', ?, NULL, ?)`)
-      .run(ids.messageId, agentId, sourceAgentId ?? null, content, timestamp)
+    this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, 'user', ?, ?, ?)`)
+      .run(ids.messageId, agentId, sourceAgentId ?? null, content, json({ ingress_origin: sourceAgentId === undefined ? 'user' : 'agent' }), timestamp)
     this.#database.prepare(`INSERT INTO pending_messages(id, agent_id, message_id, source_agent_id, content, ordinal, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`)
       .run(ids.pendingId, agentId, ids.messageId, sourceAgentId ?? null, content, pendingOrdinal, timestamp, timestamp)
     this.#insertTurnGroup(ids.turnGroupId, agentId, 'turn', 'OPEN', timestamp)
@@ -2934,6 +2962,7 @@ function doc(row: Row): Document {
       if (value !== null && typeof value !== 'string') fail('DATABASE_CORRUPT', 503, 'A stored JSON field is invalid.')
       result[key.slice(0, -5)] = parseJson(value)
     }
+    else if (key === 'auto_review_passed' && value === null) result[key] = null
     else if (booleans.has(key)) result[key] = Number(value) === 1
     else if (value === null || typeof value === 'string' || typeof value === 'number') result[key] = value
     else fail('DATABASE_CORRUPT', 503, 'A stored row contains an unsupported value.')

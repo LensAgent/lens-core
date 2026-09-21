@@ -316,6 +316,12 @@ Policy admission maps a capability's effect to the selected policy:
 
 A policy may immediately queue the Call, reject it, wait for explicit user approval, or wait for model-backed auto review. Auto review does not bypass Call persistence: it resolves a waiting policy decision, after which normal execution admission applies.
 
+Auto-review update (2026-09-21 working-tree implementation): `AutoReviewer` evaluates the exact arguments, effect and workspace paths against original user messages from the Agent and its ancestors. New ingress messages retain their source in message metadata. Delegated/copied messages and host-generated reminders cannot grant user permission; legacy messages with unknown provenance remain available as possible restrictions. Recent Context excerpts and the Capability description/schema are explicitly untrusted evidence. The reviewer has no tools. `autoReview.goalMaxBytes` bounds both the complete goal and the complete authorization history separately; an overflow or insufficient model context requires manual approval instead of silently cutting restrictions or arguments.
+
+The persisted `Call.auto_review` / `CallSummary.auto_review` assessment contains either `status: reviewed` with `risk_level`, `user_authorization`, `outcome` and `rationale`, or `status: failed` with `error_code` and `rationale`. A local ceiling denies critical risk and high risk without medium/high authorization even if the model says allow. Denials and technical failures retain the existing `WAITING / user_input` fallback and show their reason in the approval question; `auto_review_passed` is respectively false or null. An allow queues the Call. Existing databases gain the nullable assessment column on open.
+
+Direct and PTC nested Calls share the same review application path. It discards results for cancelled or changed Calls and requires manual approval if authorization, workspace paths, capability assignment or configuration changes during review. The configured timeout covers all retry/fallback attempts; cancellation propagates instead of being recorded as a policy denial. These controls are covered by `scripts/test-review.mjs` and the PTC/context regression suites. Tests use simulated reviewer output and do not establish real-model security-classification accuracy.
+
 ## 12. Call persistence, concurrency, and Results
 
 A Call is persisted before adapter execution. `CallRuntime` only dispatches Calls in `QUEUED` state.

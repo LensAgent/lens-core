@@ -166,7 +166,7 @@ test('nested policy approval, rejection, automatic review and user input use nor
       ? 'return await tools.ask_user({question:"Choose", options:[], allow_freeform:true});'
       : 'return [await tools.system_echo({value:42}), await tools.large({unexpected:1})];',
     { system_echo: scenario.startsWith('review') ? 'auto_approve' : 'ask' }, 500, {
-      reviewer: { async review(goal, call) { reviews++; assert.ok(goal); assert.equal(call.source, 'program'); return scenario === 'review-pass' } },
+      reviewer: { async review(goal, call) { reviews++; assert.ok(goal); assert.equal(call.source, 'program'); return { status: 'reviewed', risk_level: 'low', user_authorization: 'high', outcome: scenario === 'review-pass' ? 'allow' : 'deny', rationale: 'Test assessment.' } } },
       async tick({ db, store, project, calls }) {
         const row = db.prepare("SELECT id, parent_call_id FROM calls WHERE source = 'program' AND state = 'WAITING' AND wait_reason = 'user_input'").get()
         if (!row || handled) return
