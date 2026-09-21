@@ -24,6 +24,9 @@ import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabil
 import { resolveProfile } from '../src/runtime/profile.ts'
 import { compactionRange, compactionThreshold } from '../src/runtime/compaction.ts'
 import { estimateTokens } from '../src/runtime/tokenizer.ts'
+import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
+import { Scheduler } from '../src/runtime/scheduler.ts'
+import { CallRuntime } from '../src/runtime/calls.ts'
 
 const { AbortController, URL, structuredClone } = globalThis
 const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
@@ -140,6 +143,179 @@ test('legacy checklist config and assignments migrate without losing data', asyn
   assert.ok(!f.prepare().messages.some(m => m.content.includes('legacy goal')))
   await f.reopen()
   assert.equal(f.store.listCapabilities(f.project.id, f.agent.id).length, 1)
+})
+
+function childAgent(f, parent = f.agent, forkContext = 'none') {
+  return f.store.createSubagent(f.project.id, parent.id, {
+    name: 'child', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read',
+    capabilities: {}, loadedCapabilities: [], forkContext,
+    ...(forkContext === 'none' ? { initialMessage: 'child assignment' } : {})
+  }).agent
+}
+
+test('Agent messages reach parents, siblings and roots in the same Session only', async t => {
+  const f = await fixture(t)
+  const child = childAgent(f)
+  const sibling = childAgent(f)
+  const root = f.createAgent()
+  const wakes = []
+  const adapter = new KernelAdapter(f.store, {}, {}, (_project, agent) => wakes.push(agent), async () => ({}), async () => ({}))
+  const send = target => adapter.execute({ projectId: f.project.id, agentId: child.id, capabilityId: 'subagent_message', arguments: { agent_id: target, content: 'report' }, signal: new AbortController().signal })
+  for (const target of [f.agent, sibling, root]) {
+    const result = await send(target.id)
+    assert.equal(result.content.message.source_agent_id, child.id)
+    assert.equal(result.content.message.agent_id, target.id)
+  }
+  assert.deepEqual(wakes, [f.agent.id, sibling.id, root.id])
+  const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
+  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, workspaceId: f.agent.workspace_id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  assert.throws(() => send(other.id), { code: 'AGENT_NOT_FOUND' })
+  const ingress = { clientId: 'test', key: 'report', operation: 'subagent.message', digest: 'report' }
+  const delivered = f.store.enqueueSubagentMessage(f.project.id, child.id, f.agent.id, 'http report', ingress)
+  assert.equal(delivered.message.source_agent_id, child.id)
+  assert.deepEqual(f.store.enqueueSubagentMessage(f.project.id, child.id, f.agent.id, 'http report', ingress), delivered)
+  assert.throws(() => f.store.enqueueSubagentMessage(f.project.id, child.id, other.id, 'no', { ...ingress, key: 'other' }), { code: 'AGENT_NOT_FOUND' })
+})
+
+test('Agent wait returns consumed messages once per cursor and terminal outcomes with final answers', async t => {
+  const f = await fixture(t)
+  const child = childAgent(f)
+  const signal = new AbortController().signal
+  const wait = cursor => f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1000, signal, cursor)
+  const report = f.store.enqueueMessage(f.project.id, f.agent.id, 'progress', child.id)
+  f.store.consumePending(f.project.id, report.pending.id)
+  const received = await wait()
+  assert.equal(received.status, 'message')
+  assert.equal(received.message.content, 'progress')
+  assert.equal(received.pending_message, null)
+  const run = f.store.claimRun(f.project.id, child.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  const waiting = wait(received.after_message_id)
+  f.store.appendAssistantMessage(f.project.id, child.id, run.step.id, 'final answer')
+  f.store.finishStep(f.project.id, run.step.id, 'success')
+  const done = await waiting
+  assert.equal(done.status, 'completed')
+  assert.equal(done.run.outcome, 'success')
+  assert.equal(done.message.content, 'final answer')
+  for (const outcome of ['failed', 'cancelled', 'interrupted']) {
+    f.store.enqueueMessage(f.project.id, child.id, 'next')
+    const next = f.store.claimRun(f.project.id, child.id)
+    for (const pending of next.pending) f.store.consumePending(f.project.id, pending.id)
+    f.store.finishStep(f.project.id, next.step.id, outcome, 'TEST_REASON')
+    const terminal = await wait(received.after_message_id)
+    assert.equal(terminal.status, outcome)
+    assert.equal(terminal.run.error_code, 'TEST_REASON')
+    assert.equal(terminal.message, null, 'must not return the previous run answer')
+  }
+  const idle = f.createAgent()
+  assert.equal((await f.store.waitForSubagent(f.project.id, child.id, idle.id, 1000, signal)).status, 'idle')
+  await assert.rejects(wait('invalid'), { code: 'INVALID_INPUT' })
+})
+
+test('Agent wait respects cancellation, timeout and Session boundaries', async t => {
+  const f = await fixture(t)
+  const child = childAgent(f)
+  const controller = new AbortController()
+  const waiting = f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1000, controller.signal)
+  controller.abort(new Error('stop waiting'))
+  await assert.rejects(waiting, /stop waiting/)
+  await assert.rejects(f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1, new AbortController().signal), { code: 'CALL_TIMEOUT' })
+  const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
+  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, workspaceId: f.agent.workspace_id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  await assert.rejects(f.store.waitForSubagent(f.project.id, f.agent.id, other.id, 1, new AbortController().signal), { code: 'SUBAGENT_TARGET_INVALID' })
+})
+
+test('full Subagent inherits current Working payload and open turn without inheriting live tool execution', async t => {
+  const f = await fixture(t)
+  f.turn('earlier', Array.from({ length: 16 }, () => 'x'.repeat(12000)))
+  f.prepare(10000)
+  const snipped = f.store.workingContext(f.project.id, f.agent.id).items.find(item => item.snipped)
+  assert.ok(snipped)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'CURRENT_USER_GOAL')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'live', name: 'subagent_create', arguments: { forkContext: 'full' } }])
+  const before = f.store.workingContext(f.project.id, f.agent.id)
+  const child = childAgent(f, f.agent, 'full')
+  const items = f.store.workingContext(f.project.id, child.id).items
+  assert.ok(items.some(item => item.content === 'CURRENT_USER_GOAL'))
+  assert.ok(items.some(item => item.content === snipped.content && item.snipped))
+  assert.ok(items.some(item => item.content.includes('Unfinished parent tool calls')))
+  assert.ok(!items.some(item => item.tool_call_id === 'live'))
+  assert.deepEqual(f.store.workingContext(f.project.id, f.agent.id), before)
+  const prepared = f.context.prepare(f.project.id, child.id, f.config, 100000, f.profile)
+  assert.doesNotThrow(() => compileModelRequest({ model: child.model, messages: prepared.messages, tools: [], reasoningEffort: 'none', signal: new AbortController().signal }, f.config))
+  f.store.cancelAgent(f.project.id, f.agent.id)
+  const parentState = await f.store.waitForSubagent(f.project.id, child.id, f.agent.id, 10, new AbortController().signal)
+  assert.equal(parentState.status, 'cancelled', 'copied Context is not an incoming message')
+  await f.reopen()
+  assert.ok(f.store.workingContext(f.project.id, child.id).items.some(item => item.content === snipped.content && item.snipped))
+})
+
+test('full Subagent inherits the active Working summary and tail rather than archived originals', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  await compact(f)
+  const working = f.store.workingContext(f.project.id, f.agent.id).items
+  const child = childAgent(f, f.agent, 'full')
+  assert.deepEqual(f.store.workingContext(f.project.id, child.id).items.map(item => item.content), working.map(item => item.content))
+  assert.ok(!f.store.contextSource(f.project.id, child.id).items.some(item => item.locked))
+})
+
+test('Agent wait leaves the only tool slot available for the target Agent', async t => {
+  const f = await fixture(t)
+  const child = childAgent(f)
+  const childRun = f.store.claimRun(f.project.id, child.id)
+  for (const pending of childRun.pending) f.store.consumePending(f.project.id, pending.id)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
+  const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, {})
+  const controller = new AbortController()
+  const timer = globalThis.setTimeout(() => controller.abort(new Error('wait blocked child tools')), 2000)
+  try {
+    const waitCall = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id, source: 'user', capabilityId: 'subagent_wait', arguments: { target_agent_id: child.id, timeout_ms: 1500 }, effect: 'read_only', state: 'QUEUED' })
+    calls.dispatch(f.project.id, waitCall.id, controller.signal)
+    const echo = f.store.createCall(f.project.id, { workspaceId: child.workspace_id, agentId: child.id, stepId: childRun.step.id, source: 'llm', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
+    calls.dispatch(f.project.id, echo.id, controller.signal)
+    await calls.waitAll(f.project.id, [echo.id], controller.signal)
+    f.store.appendAssistantMessage(f.project.id, child.id, childRun.step.id, 'child finished using tools')
+    f.store.finishStep(f.project.id, childRun.step.id, 'success')
+    await calls.waitAll(f.project.id, [waitCall.id], controller.signal)
+    const result = f.store.getResult(f.project.id, f.db.prepare('SELECT id FROM results WHERE call_id = ?').get(waitCall.id).id)
+    assert.equal(result.content.status, 'completed')
+    assert.equal(result.content.message.content, 'child finished using tools')
+  } finally {
+    globalThis.clearTimeout(timer)
+    await calls.close()
+    scheduler.close()
+  }
+})
+
+test('runtime full fork sends the current parent goal to the child model', async t => {
+  const f = await fixture(t)
+  f.config.roles.subagent.capabilities = []
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'CURRENT_PARENT_GOAL')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'spawn', name: 'subagent_create', arguments: { forkContext: 'full' } }])
+  const requests = []
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    yield { type: 'text', text: 'child answer' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  try {
+    const created = await runtime.createSubagent(f.project.id, { parentAgentId: f.agent.id, name: 'child', forkContext: 'full' }, new AbortController().signal)
+    const result = await f.store.waitForSubagent(f.project.id, f.agent.id, created.agent.id, 1000, new AbortController().signal)
+    assert.equal(result.status, 'completed')
+    assert.equal(result.message.content, 'child answer')
+    assert.ok(requests[0].messages.some(message => message.content === 'CURRENT_PARENT_GOAL'))
+    assert.doesNotThrow(() => compileModelRequest(requests[0], f.config))
+  } finally {
+    await runtime.close()
+  }
 })
 
 async function fixture(t) {

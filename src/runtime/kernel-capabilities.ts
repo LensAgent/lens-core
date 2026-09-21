@@ -117,7 +117,8 @@ export class KernelAdapter implements CapabilityAdapter {
         agentId,
         text(input.target_agent_id, 'target_agent_id'),
         optionalInteger(input.timeout_ms) ?? 30000,
-        invocation.signal
+        invocation.signal,
+        typeof input.after_message_id === 'string' ? input.after_message_id : undefined
       ).then(output)
     }
     if (invocation.capabilityId === 'slash_command') {
@@ -149,7 +150,6 @@ export class KernelAdapter implements CapabilityAdapter {
 
   #messageSubagent(projectId: string, sourceAgentId: string, input: Readonly<Record<string, unknown>>): Promise<CapabilityOutput> {
     const targetId = text(input.agent_id, 'agent_id')
-    if (this.store.getAgent(projectId, targetId).parent_agent_id !== sourceAgentId) fail('SUBAGENT_TARGET_INVALID', 422, 'The target is not a direct child Agent.')
     const message = this.store.enqueueMessage(projectId, targetId, text(input.content, 'content'), sourceAgentId)
     this.wakeAgent(projectId, targetId)
     return output(message)
@@ -201,16 +201,16 @@ const definitions: readonly CapabilityDefinition[] = [
   }, ['question']),
   definition('subagent_create', 'Create subagent', 'Create a child Agent in the same Task.', 'workspace_write', {
     name: stringSchema,
-    forkContext: { type: 'string', enum: ['full', 'compact', 'none'] },
+    forkContext: { type: 'string', enum: ['full', 'compact', 'none'], description: 'full copies the parent current Working Context, including the current turn and shortened results. Unfinished parent tool exchanges are included as historical evidence, not executable calls.' },
     model: stringSchema,
     modelReasoningEffort: stringSchema,
     initialPrompt: stringSchema,
     focus: stringSchema,
     message: stringSchema
   }, ['name', 'forkContext']),
-  definition('subagent_message', 'Message subagent', 'Send a copied Message to one child Agent.', 'workspace_write', { agent_id: stringSchema, content: stringSchema }, ['agent_id', 'content']),
+  definition('subagent_message', 'Message Agent', 'Send a copied Message to any Agent in the same Session by its agent_id, including a parent or sibling.', 'workspace_write', { agent_id: stringSchema, content: stringSchema }, ['agent_id', 'content']),
   definition('subagent_broadcast', 'Broadcast to subagents', 'Send a copied Message to every direct child Agent.', 'workspace_write', { content: stringSchema }, ['content']),
-  definition('subagent_wait', 'Wait for subagent', 'Wait for a Subagent message or terminal state.', 'read_only', { target_agent_id: stringSchema, timeout_ms: { type: 'integer', minimum: 1, maximum: 120000 } }, ['target_agent_id']),
+  definition('subagent_wait', 'Wait for Agent', 'Wait for a message from another Agent in the same Session or its terminal state. Returns the actual outcome, latest run and final assistant message. When status is message, pass the returned after_message_id on the next wait to read only newer messages. An Agent with no runs is idle, not completed.', 'read_only', { target_agent_id: stringSchema, after_message_id: stringSchema, timeout_ms: { type: 'integer', minimum: 1, maximum: 120000 } }, ['target_agent_id']),
   definition('slash_command', 'Slash command', 'List user-enabled slash commands when command is omitted, or invoke one by name. Only commands explicitly enabled by the user are available.', 'workspace_write', { command: stringSchema, focus: stringSchema }, [], 'slash_command')
 ]
 

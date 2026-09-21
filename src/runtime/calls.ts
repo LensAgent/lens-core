@@ -72,8 +72,8 @@ export class CallRuntime {
       const claims = this.registry.claims(capabilityId, { projectId, workspaceId: string(call.workspace_id), workspacePaths, arguments: validationArguments })
       let executionSignal = signal
       signal.throwIfAborted()
-      if (capabilityId === 'programmatic_tool_run') {
-        // The coordinator must not occupy a tool lease while waiting for its children.
+      if (capabilityId === 'programmatic_tool_run' || capabilityId === 'subagent_wait') {
+        // Coordinators must not occupy a tool lease while waiting for other work.
         call = this.store.startCall(projectId, callId)
       } else {
         executionSignal = await this.scheduler.acquire(callId, definition.adapterId, optionalString(call.step_id) ?? null,

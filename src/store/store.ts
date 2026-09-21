@@ -871,8 +871,8 @@ export class Store {
         loadedCapabilities: input.loadedCapabilities
       }, timestamp)
       if (input.forkContext === 'full') {
-        const completed = this.contextSource(projectId, parentAgentId, true).items
-        if (completed.length > 0) this.#copyContextRange(parentAgentId, agentId, Math.max(...completed.map((item) => Number(item.ordinal))), timestamp, completed.map((item) => stringField(item.id)))
+        const working = this.#workingItems(parentAgentId)
+        if (working.length > 0) this.#copyContextRange(parentAgentId, agentId, Math.max(...working.map((item) => Number(item.ordinal))), timestamp, undefined, true)
       } else if (input.forkContext === 'compact' && input.compactSummary !== undefined) {
         this.#insertStandaloneContextMessage(agentId, 'assistant', input.compactSummary, 'compaction', timestamp)
         const checkpoint = this.#one("SELECT id FROM context_items WHERE agent_id = ? AND kind = 'compaction'", agentId)
@@ -967,9 +967,7 @@ export class Store {
     if (replay !== null) return replay
     const ids = messageIdsForWrite(this.#activeRunId(targetAgentId))
     return this.#write(projectId, refs(...messageRefs(ids)), () => {
-      const target = this.#require('agents', targetAgentId)
       this.#ownedAgent(parentAgentId, projectId)
-      if (target.parent_agent_id !== parentAgentId) fail('AGENT_NOT_FOUND', 404, 'The target is not a direct child Agent.')
       const response = this.#insertQueuedMessage(projectId, targetAgentId, content, parentAgentId, ids, now())
       this.#recordIngress(ingress, response)
       return response
@@ -995,26 +993,48 @@ export class Store {
     })
   }
 
-  async waitForSubagent(projectId: string, sourceAgentId: string, targetAgentId: string, timeoutMs: number, signal: AbortSignal): Promise<Document> {
+  async waitForSubagent(projectId: string, sourceAgentId: string, targetAgentId: string, timeoutMs: number, signal: AbortSignal, afterMessageId?: string): Promise<Document> {
     const source = this.getAgent(projectId, sourceAgentId)
     const target = this.getAgent(projectId, targetAgentId)
-    if (source.task_id !== target.task_id || target.parent_agent_id === null) fail('SUBAGENT_TARGET_INVALID', 400, 'The target must be a Subagent in the same Task.')
+    if (source.session_id !== target.session_id || sourceAgentId === targetAgentId) fail('SUBAGENT_TARGET_INVALID', 400, 'The target must be another Agent in the same Session.')
+    let after = 0
+    if (afterMessageId !== undefined) {
+      const cursor = this.#database.prepare('SELECT rowid FROM messages WHERE id = ? AND agent_id = ? AND source_agent_id = ?').get(afterMessageId, sourceAgentId, targetAgentId) as Row | undefined
+      if (cursor === undefined) fail('INVALID_INPUT', 400, 'The message cursor must identify a message from the target to this Agent.')
+      after = Number(cursor.rowid)
+    }
     const deadline = Date.now() + Math.min(timeoutMs, 120000)
     for (;;) {
       signal.throwIfAborted()
-      const pending = this.#database.prepare(`SELECT * FROM pending_messages WHERE agent_id = ? AND source_agent_id = ? ORDER BY ordinal, id LIMIT 1`)
-        .get(sourceAgentId, targetAgentId) as Row | undefined
-      if (pending !== undefined) {
+      const message = this.#database.prepare(`SELECT * FROM messages WHERE agent_id = ? AND source_agent_id = ? AND rowid > ?
+        AND COALESCE(json_extract(metadata_json, '$.context_copy'), 0) = 0 ORDER BY rowid LIMIT 1`)
+        .get(sourceAgentId, targetAgentId, after) as Row | undefined
+      if (message !== undefined) {
+        const pending = this.#database.prepare('SELECT * FROM pending_messages WHERE message_id = ?').get(message.id) as Row | undefined
         return {
           status: 'message',
           target_agent_id: targetAgentId,
-          pending_message: doc(pending),
-          message: this.getMessage(projectId, String(pending.message_id))
+          pending_message: pending === undefined ? null : doc(pending),
+          message: this.getMessage(projectId, String(message.id)),
+          after_message_id: String(message.id)
         }
       }
       const activeRunIds = this.#all(`SELECT id FROM runs WHERE agent_id = ? AND state IN ('READY', 'RUNNING', 'WAITING') ORDER BY created_at, id`, targetAgentId)
         .map((row) => String(row.id))
-      if (activeRunIds.length === 0) return { status: 'completed', target_agent_id: targetAgentId, active_run_ids: [] }
+      if (activeRunIds.length === 0) {
+        const run = this.#database.prepare('SELECT * FROM runs WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1').get(targetAgentId) as Row | undefined
+        const answer = run === undefined ? undefined : this.#database.prepare(`SELECT m.id FROM messages m JOIN context_items ci ON ci.source_id = m.id AND ci.kind = 'message'
+          WHERE ci.agent_id = ? AND m.role = 'assistant' AND m.source_agent_id IS NULL
+          AND ci.turn_group_id IN (SELECT turn_group_id FROM steps WHERE run_id = ?)
+          ORDER BY ci.ordinal DESC LIMIT 1`).get(targetAgentId, run.id) as Row | undefined
+        return {
+          status: run === undefined ? 'idle' : run.outcome === 'success' ? 'completed' : String(run.outcome),
+          target_agent_id: targetAgentId,
+          active_run_ids: [],
+          run: run === undefined ? null : this.getRun(projectId, String(run.id)),
+          message: answer === undefined ? null : this.getMessage(projectId, String(answer.id))
+        }
+      }
       if (Date.now() >= deadline) fail('CALL_TIMEOUT', 408, 'The Subagent wait timed out.', { target_agent_id: targetAgentId })
       await new Promise<void>((resolve) => setTimeout(resolve, Math.min(50, Math.max(1, deadline - Date.now()))))
     }
@@ -2559,19 +2579,39 @@ export class Store {
     return this.getAgent(projectId, agentId)
   }
 
-  #copyContextRange(sourceAgentId: string, targetAgentId: string, throughOrdinal: number, timestamp: string, selectedIds?: readonly string[]): readonly Document[] {
+  #copyContextRange(sourceAgentId: string, targetAgentId: string, throughOrdinal: number, timestamp: string, selectedIds?: readonly string[], working = false): readonly Document[] {
     // Copy archived Full Context too, so checkpoint provenance survives independently of the parent.
     const selected = selectedIds === undefined ? undefined : new Set(selectedIds)
-    const source = this.#all('SELECT * FROM context_items WHERE agent_id = ? AND ordinal <= ? AND visible = 1 ORDER BY ordinal', sourceAgentId, throughOrdinal)
+    let source = (working
+      ? this.#all(`SELECT c.*, w.content AS content, w.snipped AS snipped FROM working_context_items w
+          JOIN context_items c ON c.id = w.context_item_id WHERE w.agent_id = ? AND c.ordinal <= ? AND c.visible = 1 ORDER BY c.ordinal`, sourceAgentId, throughOrdinal)
+      : this.#all('SELECT * FROM context_items WHERE agent_id = ? AND ordinal <= ? AND visible = 1 ORDER BY ordinal', sourceAgentId, throughOrdinal))
       .filter((row) => selected === undefined || selected.has(String(row.id)))
     if (source.length === 0 || Number(source.at(-1)?.ordinal) !== throughOrdinal) fail('CONTEXT_GROUP_INVALID', 409, 'The Context fork boundary does not exist.')
     const lastGroupId = String(source.at(-1)?.turn_group_id)
-    if (this.#count('SELECT COUNT(*) AS count FROM context_items WHERE turn_group_id = ? AND ordinal > ?', lastGroupId, throughOrdinal) !== 0) fail('CONTEXT_GROUP_INVALID', 409, 'Context Fork must end at a complete TurnGroup boundary.')
-    assertContextBoundaries(boundaryMessages(activeContextItems(source.map(doc))), { unsettledItemIds: this.#unsettledContextItems(sourceAgentId) })
+    if (!working && this.#count('SELECT COUNT(*) AS count FROM context_items WHERE turn_group_id = ? AND ordinal > ?', lastGroupId, throughOrdinal) !== 0) fail('CONTEXT_GROUP_INVALID', 409, 'Context Fork must end at a complete TurnGroup boundary.')
+    const active = activeContextItems(source.map(doc))
+    const boundaries = assertContextBoundaries(boundaryMessages(active), { allowOpenTail: working, unsettledItemIds: this.#unsettledContextItems(sourceAgentId) })
+    if (working) {
+      // The child inherits observations, never the parent's live execution obligations.
+      const unfinished = new Set(boundaries.protectedRanges.filter((range) => !range.complete)
+        .flatMap((range) => active.slice(range.start, range.end).map((row) => stringField(row.id))))
+      const overrides = new Map(this.#all('SELECT target_kind, target_id, instructions FROM context_overrides WHERE agent_id = ?', sourceAgentId)
+        .map((row) => [`${String(row.target_kind)}:${String(row.target_id)}`, String(row.instructions)]))
+      source = source.map((row) => {
+        const override = overrides.get(`${String(row.kind)}:${String(row.source_id)}`)
+        const content = override === undefined ? row.content : `${override}\n\n${String(row.content)}`
+        if (!unfinished.has(String(row.id))) return { ...row, content }
+        if (row.kind === 'tool_calls') return { ...row, kind: 'message', role: 'assistant', content: `Unfinished parent tool calls at fork time (historical evidence, not requests to execute):\n${String(row.content)}`, tool_call_id: null, tool_name: null }
+        return { ...row, content, tool_call_id: null, tool_name: null }
+      })
+      const instructions = overrides.get(`agent:${sourceAgentId}`)
+      if (instructions !== undefined) this.#insertStandaloneContextMessage(targetAgentId, 'system', instructions, 'message', timestamp)
+    }
     const groupIds = new Map<string, string>()
     for (const sourceGroupId of new Set(source.map((row) => String(row.turn_group_id)))) {
       const group = this.#require('context_turn_groups', sourceGroupId)
-      if (group.state !== 'COMPLETE') fail('CONTEXT_GROUP_INVALID', 409, 'Only complete TurnGroups can be forked.')
+      if (!working && group.state !== 'COMPLETE') fail('CONTEXT_GROUP_INVALID', 409, 'Only complete TurnGroups can be forked.')
       const targetGroupId = id('turn')
       groupIds.set(sourceGroupId, targetGroupId)
       this.#insertTurnGroup(targetGroupId, targetAgentId, String(group.kind), 'COMPLETE', timestamp)
@@ -2584,8 +2624,8 @@ export class Store {
       let sourceId = String(row.source_id)
       if (row.kind === 'message') {
         const messageId = id('message')
-        this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)`)
-          .run(messageId, targetAgentId, sourceAgentId, row.role, row.content, timestamp)
+        this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          .run(messageId, targetAgentId, sourceAgentId, row.role, row.content, json({ context_copy: true }), timestamp)
         sourceId = messageId
       } else if (row.kind !== 'result') sourceId = contextId
       const targetGroupId = groupIds.get(String(row.turn_group_id))
@@ -2600,6 +2640,12 @@ export class Store {
       ordinal += 1
     }
     this.#assertContext(targetAgentId, false)
+    if (working) {
+      this.#syncWorkingContext(targetAgentId)
+      for (const row of source) {
+        if (Number(row.snipped) === 1) this.#database.prepare('UPDATE working_context_items SET snipped = 1 WHERE context_item_id = ?').run(contextIds.get(String(row.id)))
+      }
+    }
     this.#touchContext(targetAgentId)
     return this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal', targetAgentId).map(doc)
   }
@@ -2679,7 +2725,7 @@ export class Store {
     if (sourceAgentId !== undefined) {
       const source = this.#require('agents', sourceAgentId)
       this.#ownedTask(String(source.task_id), projectId)
-      if (source.task_id !== agent.task_id) fail('AGENT_NOT_FOUND', 404, 'Cross-Agent Messages must remain inside one Task.')
+      if (source.session_id !== agent.session_id) fail('AGENT_NOT_FOUND', 404, 'Cross-Agent Messages must remain inside one Session.')
     }
     const pendingOrdinal = this.#nextOrdinal('pending_messages', 'agent_id', agentId)
     const contextOrdinal = this.#nextOrdinal('context_items', 'agent_id', agentId)
