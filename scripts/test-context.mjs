@@ -3,7 +3,7 @@ import console from 'node:console'
 import { createServer } from 'node:http'
 import { createServer as createHarnessServer } from '../src/http/server.ts'
 import { AiModelGateway, compileModelRequest } from '../src/runtime/model.ts'
-import { adapterTarget } from '../src/runtime/manifests.ts'
+import { adapterTarget, capabilityManifest } from '../src/runtime/manifests.ts'
 import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -143,6 +143,45 @@ test('legacy checklist config and assignments migrate without losing data', asyn
   assert.ok(!f.prepare().messages.some(m => m.content.includes('legacy goal')))
   await f.reopen()
   assert.equal(f.store.listCapabilities(f.project.id, f.agent.id).length, 1)
+})
+
+test('capability search returns and loads assigned matches beyond unassigned candidates without a count limit', async t => {
+  const f = await fixture(t)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const assigned = []
+  for (let index = 0; index < 50; index++) {
+    const id = `search_${String(index).padStart(2, '0')}`
+    const definition = {
+      id, title: 'needle', description: index < 25 ? 'needle needle' : 'available tool',
+      adapterId: 'test', effect: 'read_only', loadMode: 'deferred', outputLimitBytes: 1000,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+    }
+    registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [],
+      adapter: { id: 'test', execute: async () => ({ content: {} }) } })
+    if (index >= 25) assigned.push(id)
+  }
+  f.store.replaceCapabilities(f.project.id, f.agent.id, Object.fromEntries(assigned.map(id => [id, 'ask'])), [])
+  const adapter = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(adapter)) registry.register(capability)
+  const invoke = args => registry.execute({ projectId: f.project.id, agentId: f.agent.id,
+    capabilityId: 'capability_search', arguments: args, signal: new AbortController().signal })
+  assert.equal(registry.search('needle').length, 50)
+  const result = await invoke({ query: 'needle' })
+  assert.deepEqual(result.content.matches.map(entry => entry.id), assigned)
+  assert.deepEqual(result.content.loaded, assigned)
+  assert.equal(result.content.effective_from, 'next_eligible_model_attempt')
+  const assignments = f.store.listCapabilities(f.project.id, f.agent.id)
+  assert.equal(assignments.length, assigned.length)
+  assert.ok(assignments.every(entry => entry.loaded && entry.policy === 'ask'))
+  assert.deepEqual((await invoke({ query: 'needle' })).content.loaded, assigned)
+  assert.deepEqual(f.store.listCapabilities(f.project.id, f.agent.id), assignments)
+  const revision = f.store.stateRevision()
+  const empty = await invoke({ query: 'no-match' })
+  assert.deepEqual(empty.content.matches, [])
+  assert.deepEqual(empty.content.loaded, [])
+  assert.equal(f.store.stateRevision(), revision)
+  await assert.rejects(registry.execute({ projectId: f.project.id, agentId: null,
+    capabilityId: 'capability_search', arguments: { query: 'needle' }, signal: new AbortController().signal }), { code: 'AGENT_REQUIRED' })
 })
 
 function childAgent(f, parent = f.agent, forkContext = 'none') {

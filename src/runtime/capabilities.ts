@@ -125,13 +125,12 @@ export class CapabilityRegistry {
     return this.#entries.get(capabilityId)?.definition
   }
 
-  search(query: string, limit: number): readonly CapabilityDefinition[] {
+  search(query: string): readonly CapabilityDefinition[] {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean)
     return this.list()
       .map((entry) => ({ entry, score: words.reduce((score, word) => score + `${entry.id} ${entry.title} ${entry.description}`.toLowerCase().split(word).length - 1, 0) }))
       .filter(({ score }) => score > 0)
       .sort((left, right) => right.score - left.score || left.entry.id.localeCompare(right.entry.id))
-      .slice(0, limit)
       .map(({ entry }) => entry)
   }
 
