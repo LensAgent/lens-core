@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
-import { readFile, rename, writeFile } from 'node:fs/promises'
+import { chmod, readFile, rename, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path'
 import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv'
 import { canonicalize } from 'json-canonicalize'
 import { parse, type ParseError } from 'jsonc-parser'
 import { fail, type Json } from '../core/domain.js'
 import { ConfigSchema, type HarnessConfig } from './schema.js'
+
+/** Owner-only, because `providers.<id>.options.apiKey` and MCP headers may hold credentials verbatim. */
+const CONFIG_FILE_MODE = 0o600
 
 export interface ConfigSnapshot {
   readonly config: HarnessConfig
@@ -111,7 +114,16 @@ export class ConfigRuntime {
     this.parse(persisted)
     const operation = this.#reloadTail.then(async () => {
       const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temporary, persisted, 'utf8')
+      // Written owner-only, because this file holds Provider credentials: `options.apiKey` may be the key
+      // itself rather than the name of a variable holding it. The launcher creates it `0600` for exactly
+      // that reason, and a save that replaced it under the default umask handed every account on the
+      // machine a readable copy -- a save is not the moment to widen access to a credential.
+      //
+      // Set twice on purpose. `writeFile`'s mode is masked by the umask, so it is a ceiling and not a
+      // value; `chmod` states the result. Both apply to the temporary file, so the mode is already correct
+      // at the instant `rename` publishes it and there is no window where the real path is world-readable.
+      await writeFile(temporary, persisted, { encoding: 'utf8', mode: CONFIG_FILE_MODE })
+      await chmod(temporary, CONFIG_FILE_MODE)
       await rename(temporary, this.path)
       return this.load()
     })
@@ -201,6 +213,16 @@ function redact(value: unknown, key = '', headerValue = false): unknown {
   ]))
 }
 
+/**
+ * Puts back every secret the client was shown as a placeholder.
+ *
+ * This is the write half of `redact`, and the two have to cover the same ground. Whatever `redact`
+ * replaces, a client reads as `[redacted]` and writes back unchanged when it did not mean to touch it; if
+ * this function does not recognise that value, the placeholder is what gets persisted and the real secret
+ * is gone. Provider `options.headers` was exactly that gap -- redacted on read, not restored on write, so
+ * a round trip through the config Route destroyed a proxy's auth header and replaced it with the literal
+ * string `[redacted]`, which then went out on the wire as the credential.
+ */
 function restoreSecrets(source: string, current: HarnessConfig): string {
   const candidate = parse(source) as unknown
   if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) return source
@@ -209,27 +231,43 @@ function restoreSecrets(source: string, current: HarnessConfig): string {
   const providers = record(document.providers)
   for (const [providerId, provider] of Object.entries(providers ?? {})) {
     const options = record(record(provider)?.options)
-    if (options?.apiKey !== '[redacted]') continue
-    const existing = current.providers[providerId]?.options.apiKey
-    if (existing !== undefined) {
-      options.apiKey = existing
-      changed = true
-    }
-  }
-  const servers = record(document.mcpServers)
-  for (const [serverId, server] of Object.entries(servers ?? {})) {
-    const headers = record(record(server)?.headers)
-    if (headers === null) continue
-    for (const [name, value] of Object.entries(headers)) {
-      if (value !== '[redacted]') continue
-      const existing = current.mcpServers?.[serverId]?.headers?.[name]
+    if (options === null) continue
+    const existingOptions = current.providers[providerId]?.options
+    if (options.apiKey === '[redacted]') {
+      const existing = existingOptions?.apiKey
       if (existing !== undefined) {
-        headers[name] = existing
+        options.apiKey = existing
         changed = true
       }
     }
+    if (restoreHeaders(record(options.headers), existingOptions?.headers)) changed = true
+  }
+  const servers = record(document.mcpServers)
+  for (const [serverId, server] of Object.entries(servers ?? {})) {
+    if (restoreHeaders(record(record(server)?.headers), current.mcpServers?.[serverId]?.headers)) changed = true
   }
   return changed ? `${JSON.stringify(document, null, 2)}\n` : source
+}
+
+/**
+ * Restores placeholder header values in place. Returns whether anything was put back.
+ *
+ * The held value is a `Secret` rather than a string because MCP headers accept the `{ env }` form, and
+ * putting back exactly what the file held is the whole point -- a `{ env }` reference reads as `[redacted]`
+ * only when it is the resolved string, but the union keeps this honest for either shape.
+ */
+function restoreHeaders(headers: Record<string, unknown> | null, existing: Readonly<Record<string, string | { readonly env: string; readonly optional?: boolean }>> | undefined): boolean {
+  if (headers === null) return false
+  let changed = false
+  for (const [name, value] of Object.entries(headers)) {
+    if (value !== '[redacted]') continue
+    const held = existing?.[name]
+    if (held !== undefined) {
+      headers[name] = held
+      changed = true
+    }
+  }
+  return changed
 }
 
 function record(value: unknown): Record<string, unknown> | null {
