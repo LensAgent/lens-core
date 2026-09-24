@@ -1,6 +1,6 @@
 {
   "name": "@lensagent/core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lens Harness kernel and HTTP server.",
   "license": "MIT",
   "repository": {
@@ -14,8 +14,10 @@
   "exports": {
     ".": {
       "types": "./dist/launch.d.ts",
-      "import": "./dist/launch.js"
-    }
+      "import": "./dist/launch.js",
+      "default": "./dist/launch.js"
+    },
+    "./package.json": "./package.json"
   },
   "types": "./dist/launch.d.ts",
   "bin": {
