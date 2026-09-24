@@ -598,7 +598,10 @@ export class AgentRuntime {
         program: input.program, language: input.language === 'typescript' ? 'typescript' : 'javascript',
         capabilityIds, timeoutMs: limits?.timeoutMs ?? 30000, maxToolCalls: state.maxToolCalls,
         signal: invocation.signal,
-        isWaiting: () => [...state.providerCalls.values()].some((id) => this.store.getCall(invocation.projectId, id).state === 'WAITING'),
+        waiting: {
+          read: () => [...state.providerCalls.values()].some((id) => this.store.getCall(invocation.projectId, id).state === 'WAITING'),
+          subscribe: (changed) => this.events.onProjectChange(invocation.projectId, changed)
+        },
         execute: async (capabilityId, args, ordinal, signal) => {
           const result = await this.#executePtcNested(invocation.projectId, state, {
             capabilityId, arguments: args, ordinal, providerCallId: `${invocation.callId}:${ordinal}`, parentProviderCallId: invocation.callId
@@ -685,11 +688,7 @@ export class AgentRuntime {
   }
 
   async #ptcResult(projectId: string, callId: string, signal: AbortSignal): Promise<Json> {
-    while (!signal.aborted) {
-      const current = this.store.getCall(projectId, callId)
-      if (current.state === 'TERMINAL') break
-      await new Promise<void>((resolve) => setTimeout(resolve, 25))
-    }
+    await this.calls.waitAll(projectId, [callId], signal)
     signal.throwIfAborted()
     const call = this.store.getCall(projectId, callId)
     const result = call.result

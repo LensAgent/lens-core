@@ -27,6 +27,8 @@ export interface Subscription {
 export class EventBus {
   readonly #subscribers = new Map<string, Subscriber>()
   readonly #lifecycle = new EventEmitter()
+  readonly #waiters = new Map<string, Set<{ wake(): void; close(): void }>>()
+  #closed = false
   #limits: EventLimits
 
   constructor(
@@ -42,6 +44,7 @@ export class EventBus {
   }
 
   publish(change: ChangeSet): void {
+    for (const waiter of this.#waiters.get(change.projectId) ?? []) waiter.wake()
     // Drops the two internal aliases and forwards the rest of `ChangedEntityRef` whole. Listing the
     // fields to keep is what broke this twice: first it reprojected each entry down to `{ type, id }`
     // and discarded the `read_route` a subscriber needs, then the replacement enumerated six fields
@@ -94,7 +97,79 @@ export class EventBus {
     }
   }
 
+  /** Internal committed-state notifications, independent of SSE buffers and client revocation. */
+  onProjectChange(projectId: string, changed: () => void, closed: () => void = () => {}): () => void {
+    if (this.#closed) throw new Error('Event bus closed.')
+    const waiters = this.#waiters.get(projectId) ?? new Set<{ wake(): void; close(): void }>()
+    this.#waiters.set(projectId, waiters)
+    let active = true
+    let queued = false
+    const unsubscribe = (): void => {
+      active = false
+      waiters.delete(waiter)
+      if (waiters.size === 0) this.#waiters.delete(projectId)
+    }
+    const waiter = {
+      wake: (): void => {
+        if (!active || queued) return
+        queued = true
+        // Coalesce commits and never run database reads inside the publisher.
+        queueMicrotask(() => {
+          queued = false
+          if (active) changed()
+        })
+      },
+      close: (): void => { unsubscribe(); closed() }
+    }
+    waiters.add(waiter)
+    return unsubscribe
+  }
+
+  /** Subscribe before reading committed state; undefined means the condition is still pending. */
+  waitFor<T>(projectId: string, read: () => T | undefined, signal: AbortSignal, timeout?: { readonly ms: number; readonly error: Error }): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      signal.throwIfAborted()
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = (): void => {
+        settled = true
+        clearTimeout(timer)
+        signal.removeEventListener('abort', abort)
+        unsubscribe()
+      }
+      const fail = (error: unknown): void => {
+        if (settled) return
+        cleanup()
+        // AbortSignal.reason is caller-owned and need not be an Error.
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+        reject(error)
+      }
+      const abort = (): void => fail(signal.reason)
+      const check = (): void => {
+        if (settled) return
+        try {
+          signal.throwIfAborted()
+          const value = read()
+          if (value !== undefined) {
+            cleanup()
+            resolve(value)
+          }
+        } catch (error) {
+          fail(error)
+        }
+      }
+      const unsubscribe = this.onProjectChange(projectId, check, () => fail(new Error('Event bus closed.')))
+      signal.addEventListener('abort', abort, { once: true })
+      if (timeout !== undefined) timer = setTimeout(() => fail(timeout.error), timeout.ms)
+      check()
+    })
+  }
+
   close(): void {
+    this.#closed = true
+    for (const waiters of this.#waiters.values()) {
+      for (const waiter of waiters) waiter.close()
+    }
     for (const subscriber of this.#subscribers.values()) this.#close(subscriber)
     this.#lifecycle.removeAllListeners()
   }

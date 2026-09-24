@@ -1,3 +1,0 @@
-# Preserve the bytes of validated diagrams and evidence JSON across checkouts.
-*.html text eol=lf
-*.json text eol=lf

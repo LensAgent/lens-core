@@ -197,11 +197,62 @@ test('nested policy approval, rejection, automatic review and user input use nor
   }
 })
 
+test('AgentRuntime PTC approval wait performs no idle SQL queries and resumes on approval', async t => {
+  let measured = false
+  const f = await fixture(t, 'return await tools.system_echo({value:42});', { system_echo: 'ask' }, 3000, {
+    async tick({ db, store, project, calls }) {
+      const child = db.prepare("SELECT id FROM calls WHERE source = 'program' AND state = 'WAITING'").get()
+      if (!child || measured) return
+      measured = true
+      let queries = 0
+      const prepare = db.prepare.bind(db)
+      const spy = t.mock.method(db, 'prepare', sql => {
+        const statement = prepare(sql)
+        if (/^\s*(SELECT|WITH)\b/i.test(sql)) {
+          for (const method of ['get', 'all']) {
+            const execute = statement[method].bind(statement)
+            statement[method] = (...args) => { queries++; return execute(...args) }
+          }
+        }
+        return statement
+      })
+      await delay(300)
+      spy.mock.restore()
+      t.diagnostic(`AgentRuntime PTC + root CallRuntime: idle 300ms SELECTs=${queries}`)
+      assert.equal(queries, 0)
+      store.decideCall(project.id, child.id, 'approve')
+      calls.dispatch(project.id, child.id)
+    }
+  })
+  assert.equal(measured, true)
+  assert.equal(f.rows.find(call => call.source === 'llm').outcome, 'success')
+  assert.equal(f.rows.find(call => call.source === 'program').outcome, 'success')
+})
+
 test('nested effect denial still follows the assigned policy', async t => {
   const f = await fixture(t, 'return await tools.todo({items:[]});', { todo: 'read_only' })
   const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content).content.value
   assert.equal(result.error_code, 'POLICY_DENIED')
   assert.equal(result.outcome, 'failed')
+})
+
+test('PTC execution deadline resumes after an approval wait longer than its budget', async t => {
+  let approved = false
+  const f = await fixture(t, 'await tools.system_echo({}); return await tools.slow({});', { system_echo: 'ask' }, 500, {
+    async tick({ db, store, project, calls }) {
+      const child = db.prepare("SELECT id FROM calls WHERE source = 'program' AND state = 'WAITING'").get()
+      if (!child || approved) return
+      approved = true
+      await delay(700)
+      assert.equal(store.getCall(project.id, child.id).state, 'WAITING')
+      store.decideCall(project.id, child.id, 'approve')
+      calls.dispatch(project.id, child.id)
+    }
+  })
+  assert.equal(approved, true)
+  const root = f.rows.find(call => call.source === 'llm')
+  assert.equal(f.store.getCall(f.project.id, root.id).result.error_code, 'PTC_TIMEOUT')
+  assert.equal(f.rows.find(call => call.capability_id === 'slow').outcome, 'cancelled')
 })
 
 test('program failures remain visible in the model result', async t => {

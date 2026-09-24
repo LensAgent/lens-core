@@ -8,7 +8,10 @@ export interface LocalProgram {
   readonly timeoutMs: number
   readonly maxToolCalls: number
   readonly signal: AbortSignal
-  isWaiting?(): boolean
+  readonly waiting?: {
+    read(): boolean
+    subscribe(changed: () => void): () => void
+  }
   execute(capabilityId: string, args: Json, ordinal: number, signal: AbortSignal): Promise<Json>
 }
 
@@ -29,6 +32,7 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
   let stopped = false
   const isStopped = (): boolean => stopped
   let timer: ReturnType<typeof setTimeout> | undefined
+  let unsubscribe: (() => void) | undefined
   try {
     return await new Promise<Json>((resolve, reject) => {
       const stop = (error: Error): void => {
@@ -40,14 +44,25 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
       const failure = (code: string, message: string): void => stop(Object.assign(new Error(message), { code }))
       controller.signal.addEventListener('abort', () => stop(controller.signal.reason instanceof Error ? controller.signal.reason : new Error('Program cancelled.')), { once: true })
       let remaining = input.timeoutMs
-      let lastTick = Date.now()
-      timer = setInterval(() => {
-        const now = Date.now()
-        // Policy review and user input use the ordinary Call waiting lifecycle.
-        if (input.isWaiting?.() !== true) remaining -= now - lastTick
-        lastTick = now
-        if (remaining <= 0) failure('PTC_TIMEOUT', 'Local program exceeded its deadline.')
-      }, 25)
+      let started = performance.now()
+      let paused = false
+      const refreshDeadline = (): void => {
+        if (isStopped()) return
+        const now = performance.now()
+        if (!paused) remaining -= now - started
+        started = now
+        clearTimeout(timer)
+        try {
+          paused = input.waiting?.read() === true
+        } catch (error) {
+          stop(error instanceof Error ? error : new Error(String(error)))
+          return
+        }
+        // Policy review and user input pause the remaining execution budget.
+        if (!paused) timer = setTimeout(() => failure('PTC_TIMEOUT', 'Local program exceeded its deadline.'), Math.max(0, remaining))
+      }
+      unsubscribe = input.waiting?.subscribe(refreshDeadline)
+      refreshDeadline()
       worker.on('error', (error) => stop(error))
       worker.on('exit', (code) => { if (!isStopped()) failure('PTC_WORKER_EXIT', `Local program worker exited without a result (${code}).`) })
       worker.on('message', (message: { type: string; id?: number; name?: string; arguments?: string; value?: string; error?: string }) => {
@@ -89,7 +104,8 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
     })
   } finally {
     stopped = true
-    if (timer !== undefined) clearInterval(timer)
+    clearTimeout(timer)
+    unsubscribe?.()
     input.signal.removeEventListener('abort', abort)
     controller.abort(new Error('Local program finished.'))
     await worker.terminate()

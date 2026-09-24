@@ -310,7 +310,7 @@ test('Agent wait leaves the only tool slot available for the target Agent', asyn
   const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
   for (const capability of kernelCapabilities(kernel)) registry.register(capability)
   const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
-  const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, {})
+  const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, f.events)
   const controller = new AbortController()
   const timer = globalThis.setTimeout(() => controller.abort(new Error('wait blocked child tools')), 2000)
   try {
@@ -409,7 +409,7 @@ test('idle pending edits, deletion and order are reflected in the claimed Contex
 test('runtime delivers model and ask_user pending input after tool results without an extra turn', async t => {
   const f = await fixture(t)
   const registry = new CapabilityRegistry(adapterTarget('node'))
-  const events = new EventBus('pending-test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
+  const events = f.events
   const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
   for (const capability of kernelCapabilities(kernel)) registry.register(capability)
   f.store.replaceCapabilities(f.project.id, f.agent.id, { system_echo: 'read_only', ask_user: 'read_only' }, ['system_echo', 'ask_user'])
@@ -516,7 +516,7 @@ for (const newInput of [false, true]) {
     const f = await fixture(t)
     historyForCompact(f)
     const registry = new CapabilityRegistry(adapterTarget('node'))
-    const events = new EventBus('retry-test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
+    const events = f.events
     const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
     for (const capability of kernelCapabilities(kernel)) registry.register(capability)
     f.store.replaceCapabilities(f.project.id, f.agent.id, { system_echo: 'read_only' }, ['system_echo'])
@@ -625,7 +625,7 @@ async function fixture(t) {
   }
   const f = {
     get store() { return store }, get db() { return db }, get context() { return context },
-    project, agent, config, profile, prepare, turn, runtime, createAgent, registry,
+    project, agent, config, profile, prepare, turn, runtime, createAgent, registry, events,
     async reopen() {
       await store.close()
       db = openDatabase(root, 'test.db')

@@ -1,6 +1,6 @@
 import { assertContextBoundaries, assertContextTransition, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
 import { digest, id, json, now, parseJson } from '../core/codec.js'
-import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type ModelMessage, type ModelResponse, type Page, type ResultEnvelope } from '../core/domain.js'
+import { fail, LensError, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type ModelMessage, type ModelResponse, type Page, type ResultEnvelope } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
 import { estimateTokens } from '../runtime/tokenizer.js'
 import { policyPrompt } from '../runtime/policy.js'
@@ -1007,9 +1007,7 @@ export class Store {
       if (cursor === undefined) fail('INVALID_INPUT', 400, 'The message cursor must identify a message from the target to this Agent.')
       after = Number(cursor.rowid)
     }
-    const deadline = Date.now() + Math.min(timeoutMs, 120000)
-    for (;;) {
-      signal.throwIfAborted()
+    return this.#events.waitFor<Document>(projectId, () => {
       const message = this.#database.prepare(`SELECT * FROM messages WHERE agent_id = ? AND source_agent_id = ? AND rowid > ?
         AND COALESCE(json_extract(metadata_json, '$.context_copy'), 0) = 0 ORDER BY rowid LIMIT 1`)
         .get(sourceAgentId, targetAgentId, after) as Row | undefined
@@ -1039,9 +1037,11 @@ export class Store {
           message: answer === undefined ? null : this.getMessage(projectId, String(answer.id))
         }
       }
-      if (Date.now() >= deadline) fail('CALL_TIMEOUT', 408, 'The Subagent wait timed out.', { target_agent_id: targetAgentId })
-      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(50, Math.max(1, deadline - Date.now()))))
-    }
+      return undefined
+    }, signal, {
+      ms: Math.min(timeoutMs, 120000),
+      error: new LensError('CALL_TIMEOUT', 408, 'The Subagent wait timed out.', { target_agent_id: targetAgentId })
+    })
   }
 
   listPending(projectId: string, agentId: string, options: PageOptions): Page<Document> {

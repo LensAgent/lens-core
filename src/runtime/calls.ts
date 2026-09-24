@@ -43,12 +43,10 @@ export class CallRuntime {
   }
 
   async waitAll(projectId: string, callIds: readonly string[], signal: AbortSignal): Promise<readonly Document[]> {
-    while (!signal.aborted) {
+    return this.events.waitFor(projectId, () => {
       const calls = callIds.map((callId) => this.store.getCall(projectId, callId))
-      if (calls.every((call) => call.state === 'TERMINAL')) return calls
-      await new Promise<void>((resolve) => setTimeout(resolve, 25))
-    }
-    throw signal.reason
+      return calls.every((call) => call.state === 'TERMINAL') ? calls : undefined
+    }, signal)
   }
 
   async close(): Promise<void> {
