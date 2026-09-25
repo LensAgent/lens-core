@@ -116,7 +116,10 @@ export const ConfigSchema = Type.Object({
     project: Type.Optional(Type.String()),
     initializationOptions: Type.Optional(Type.Unknown()),
     maxFrameBytes: Type.Optional(PositiveInteger),
-    maxBufferBytes: Type.Optional(PositiveInteger)
+    maxBufferBytes: Type.Optional(PositiveInteger),
+    requestTimeoutMs: Type.Optional(PositiveInteger),
+    maxSessions: Type.Optional(PositiveInteger),
+    idleTimeoutMs: Type.Optional(PositiveInteger)
   }, { additionalProperties: false }))),
   providers: Type.Record(Type.String({ minLength: 1 }), Type.Object({
     reasoningEfforts: Type.Optional(ReasoningEfforts),

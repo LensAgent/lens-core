@@ -7,27 +7,59 @@ import { LspProcess } from '../execution/lsp-process.js'
 import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
 
-interface Session {
+interface Client {
+  readonly serverId: string
   readonly process: LspProcess
-  readonly restarted: boolean
+  readonly controller: AbortController
+  promise: Promise<LspProcess>
+  active: number
+  ready: boolean
+  timer: ReturnType<typeof setTimeout> | undefined
 }
 
 export class LspPool {
-  readonly #clients = new Map<string, Promise<LspProcess>>()
+  readonly #clients = new Map<string, Client>()
+  #closed = false
 
   constructor(readonly servers: NonNullable<HarnessConfig['lspServers']>) {}
 
   async request(serverId: string, workspacePaths: readonly string[], sessionId: string, method: string, params: Json, signal: AbortSignal): Promise<Json> {
+    signal.throwIfAborted()
+    if (this.#closed) fail('LSP_SERVER_UNAVAILABLE', 503, 'The LSP pool is closed.')
     const projectPath = this.projectPath(serverId, workspacePaths)
     assertFileUris(workspacePaths, params)
-    const selected = await this.#client(serverId, projectPath, sessionId)
+    const config = this.servers[serverId]
+    if (config === undefined) fail('LSP_SERVER_UNAVAILABLE', 404, 'The LSP server is not configured.')
+    const sessionKey = key(serverId, projectPath, sessionId)
+    const restarted = !this.#clients.has(sessionKey)
+    const client = this.#client(serverId, projectPath, sessionKey)
+    client.active++
+    if (client.timer !== undefined) clearTimeout(client.timer)
+    const deadline = new AbortController()
+    const timeout = setTimeout(() => deadline.abort(Object.assign(new Error('The LSP request timed out.'), { code: 'LSP_TIMEOUT' })), config.requestTimeoutMs ?? 30000)
+    const combined = AbortSignal.any([signal, deadline.signal, client.controller.signal])
     try {
-      if (isNotification(method)) selected.process.notify(method, params)
-      const response = isNotification(method) ? null : jsonValue(await selected.process.request(method, params, signal))
-      return { method, response, notifications: selected.process.drainNotifications().map(jsonValue), restarted: selected.restarted }
-    } catch (error) {
-      if (selected.process.closed) this.#clients.delete(key(serverId, projectPath, sessionId))
-      throw error
+      const process = await abortable(client.promise, combined)
+      let response: Json = null
+      if (isNotification(method)) await process.notify(method, params, false, combined)
+      else response = jsonValue(await process.request(method, params, combined))
+      return { method, response, notifications: process.drainNotifications().map(jsonValue), restarted }
+    } finally {
+      clearTimeout(timeout)
+      client.active--
+      if (!client.ready && client.active === 0) {
+        client.controller.abort(new Error('No callers remain for LSP initialization.'))
+        await client.process.close()
+        if (this.#clients.get(sessionKey) === client) this.#clients.delete(sessionKey)
+      } else if (client.active === 0 && this.#clients.get(sessionKey) === client) {
+        client.timer = setTimeout(() => {
+          if (client.active === 0 && this.#clients.get(sessionKey) === client) {
+            this.#clients.delete(sessionKey)
+            void client.process.close()
+          }
+        }, config.idleTimeoutMs ?? 300000)
+        client.timer.unref()
+      }
     }
   }
 
@@ -42,41 +74,56 @@ export class LspPool {
   }
 
   async close(): Promise<void> {
-    await Promise.allSettled([...this.#clients.values()].map(async (client) => (await client).close()))
+    this.#closed = true
+    const clients = [...this.#clients.values()]
     this.#clients.clear()
+    for (const client of clients) {
+      if (client.timer !== undefined) clearTimeout(client.timer)
+      client.controller.abort(new Error('The LSP pool closed.'))
+    }
+    await Promise.allSettled(clients.map(client => client.process.close()))
   }
 
-  async #client(serverId: string, workspacePath: string, sessionId: string): Promise<Session> {
-    const sessionKey = key(serverId, workspacePath, sessionId)
+  #client(serverId: string, workspacePath: string, sessionKey: string): Client {
     const existing = this.#clients.get(sessionKey)
+    if (existing !== undefined && !existing.process.closed) return existing
     if (existing !== undefined) {
-      const process = await existing
-      if (!process.closed) return { process, restarted: false }
+      if (existing.timer !== undefined) clearTimeout(existing.timer)
+      void existing.process.close()
       this.#clients.delete(sessionKey)
     }
     const config = this.servers[serverId]
-    if (config === undefined) fail('LSP_SERVER_UNAVAILABLE', 404, `LSP server ${serverId} is not configured.`)
-    const created = Promise.resolve().then(async () => {
-      const process = new LspProcess(config.command, config.args ?? [], workspacePath, config.maxFrameBytes ?? 4194304, config.maxBufferBytes ?? 8388608)
-      await process.request('initialize', {
-        processId: process.pid ?? null,
-        rootUri: pathToFileURL(workspacePath).href,
-        capabilities: {},
-        initializationOptions: config.initializationOptions ?? null
-      }, AbortSignal.timeout(10000))
-      process.markInitialized()
-      process.notify('initialized', {})
-      return process
-    })
-    this.#clients.set(sessionKey, created)
-    try {
-      return { process: await created, restarted: true }
-    } catch (error) {
-      this.#clients.delete(sessionKey)
-      void created.then((process) => process.close(), () => undefined)
-      throw error
-    }
+    if (config === undefined) fail('LSP_SERVER_UNAVAILABLE', 404, 'The LSP server is not configured.')
+    if ([...this.#clients.values()].filter(client => client.serverId === serverId).length >= (config.maxSessions ?? 16)) fail('LSP_SESSION_LIMIT', 429, 'The LSP session limit has been reached.')
+    const process = new LspProcess(config.command, config.args ?? [], workspacePath, config.maxFrameBytes ?? 4194304, config.maxBufferBytes ?? 8388608)
+    const client: Client = { serverId, process, controller: new AbortController(), promise: Promise.resolve(process), active: 0, ready: false, timer: undefined }
+    this.#clients.set(sessionKey, client)
+    client.promise = (async () => {
+      try {
+        await process.request('initialize', { processId: null, rootUri: pathToFileURL(workspacePath).href, capabilities: {}, initializationOptions: config.initializationOptions ?? null }, client.controller.signal)
+        client.controller.signal.throwIfAborted()
+        process.markInitialized()
+        await process.notify('initialized', {})
+        client.ready = true
+        return process
+      } catch (error) {
+        await process.close()
+        if (this.#clients.get(sessionKey) === client) this.#clients.delete(sessionKey)
+        throw error
+      }
+    })()
+    void client.promise.catch(() => undefined)
+    return client
   }
+}
+
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('LSP request cancelled.'))
+  return new Promise((resolve, reject) => {
+    const abort = (): void => { signal.removeEventListener('abort', abort); reject(signal.reason instanceof Error ? signal.reason : new Error('LSP request cancelled.')) }
+    signal.addEventListener('abort', abort, { once: true })
+    void promise.then(value => { signal.removeEventListener('abort', abort); resolve(value) }, (error: unknown) => { signal.removeEventListener('abort', abort); reject(error instanceof Error ? error : new Error(String(error))) })
+  })
 }
 
 export class LspAdapter implements CapabilityAdapter {
