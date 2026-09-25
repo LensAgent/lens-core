@@ -49,7 +49,8 @@ export class CallRuntime {
     }, signal)
   }
 
-  async close(): Promise<void> {
+  async close(projectId?: string): Promise<void> {
+    if (projectId !== undefined) this.store.interruptProjectCalls(projectId)
     for (const controller of this.#controllers.values()) controller.abort(new Error('Call runtime closed.'))
     await Promise.allSettled(this.#running.values())
   }
@@ -89,6 +90,11 @@ export class CallRuntime {
         ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
         signal: executionSignal
       }, validationArguments)
+      if (signal.aborted) {
+        this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
+        return
+      }
+      if (this.store.getCall(projectId, callId).state !== 'RUNNING') return
       // Local program calls return their raw content to the program, not a Context preview.
       const normalized = call.source === 'program' || capabilityId === 'programmatic_tool_run'
         ? (output.artifacts?.length ?? 0) + (output.artifactReferences?.length ?? 0) > 0
@@ -102,17 +108,18 @@ export class CallRuntime {
     } catch (error) {
       let current = this.store.getCall(projectId, callId)
       if (current.state === 'QUEUED') current = this.store.startCall(projectId, callId)
-      if (current.state === 'RUNNING' && (error instanceof McpElicitationError || error instanceof UserInputRequiredError)) {
+      if (signal.aborted) {
+        this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
+      } else if (current.state === 'RUNNING' && (error instanceof McpElicitationError || error instanceof UserInputRequiredError)) {
         current = this.store.waitCall(projectId, callId, error.prompt)
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: current.agent_id ?? null })
       } else if (current.state === 'RUNNING') {
-        const cancelled = signal.aborted
         this.store.completeCall(
           projectId,
           callId,
-          cancelled ? 'cancelled' : 'failed',
-          current.capability_id === 'programmatic_tool_run' ? { error_code: cancelled ? 'CALL_CANCELLED' : errorCode(error), error_message: error instanceof Error ? error.message : String(error) } : {},
-          cancelled ? 'CALL_CANCELLED' : errorCode(error),
+          'failed',
+          current.capability_id === 'programmatic_tool_run' ? { error_code: errorCode(error), error_message: error instanceof Error ? error.message : String(error) } : {},
+          errorCode(error),
           error instanceof Error ? error.message : String(error)
         )
       }

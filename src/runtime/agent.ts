@@ -100,7 +100,10 @@ export class AgentRuntime {
   }
 
   async close(): Promise<void> {
-    for (const controller of this.#controllers.values()) controller.abort(new Error('Agent runtime closed.'))
+    for (const key of this.#controllers.keys()) {
+      const [projectId, agentId] = key.split(':')
+      if (projectId !== undefined && agentId !== undefined) this.cancel(projectId, agentId)
+    }
     await Promise.allSettled(this.#running.values())
   }
 
@@ -208,14 +211,22 @@ export class AgentRuntime {
           // Later compaction failures must not requeue input already handled by this sample.
           consumedPending.length = 0
           const toolCalls = sample.tools.map(entry => ({ id: entry.providerId, name: entry.name, arguments: entry.arguments }))
-          if (sample.response !== undefined) this.store.appendModelResponse(projectId, agentId, stepId, sample.text, toolCalls, sample.response)
-          else if (sample.text.length > 0) this.store.appendAssistantMessage(projectId, agentId, stepId, sample.text)
+          const callIds = this.store.commitToolBatch(projectId, () => {
+            if (sample.response !== undefined) this.store.appendModelResponse(projectId, agentId, stepId, sample.text, toolCalls, sample.response)
+            else if (sample.text.length > 0) this.store.appendAssistantMessage(projectId, agentId, stepId, sample.text)
+            if (sample.tools.length === 0) return []
+            if (sample.response === undefined) this.store.appendToolCalls(projectId, agentId, stepId, toolCalls)
+            return this.#materializeCalls(projectId, agent, stepId, sample)
+          })
           if (sample.tools.length === 0) {
             this.store.finishStep(projectId, stepId, 'success')
             break
           }
-          if (sample.response === undefined) this.store.appendToolCalls(projectId, agentId, stepId, toolCalls)
-          const callIds = await this.#materializeCalls(projectId, agent, stepId, sample, signal)
+          for (const callId of callIds) {
+            const call = this.store.getCall(projectId, callId)
+            if (call.state === 'WAITING' && call.wait_reason === 'policy_review') await this.#reviewCall(projectId, call, signal)
+            if (call.state === 'WAITING' && call.wait_reason === 'user_input') this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: agentId })
+          }
           await this.#executePartitions(projectId, callIds, signal)
           this.store.yieldResults(projectId, agentId, callIds)
           stepId = string(this.store.continueRun(projectId, stepId).id)
@@ -230,7 +241,7 @@ export class AgentRuntime {
         if (step.state !== 'TERMINAL') {
           this.store.finishStep(projectId, stepId, signal.aborted ? 'cancelled' : 'failed', code(error), reason(error))
         }
-        if (signal.aborted) return
+        return
       }
     }
   }
@@ -441,7 +452,7 @@ export class AgentRuntime {
       .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   }
 
-  async #materializeCalls(projectId: string, agent: Document, stepId: string, sample: Sample, signal: AbortSignal): Promise<readonly string[]> {
+  #materializeCalls(projectId: string, agent: Document, stepId: string, sample: Sample): readonly string[] {
     const callIds: string[] = []
     let partitionId: string | null = null
     let partitionClaims: ResourceClaim[] = []
@@ -451,12 +462,16 @@ export class AgentRuntime {
       let assignment: Document
       let claims: readonly ResourceClaim[]
       let effect: EffectScope
+      let policy: Policy
+      let decision: ReturnType<typeof decidePolicy>
       try {
         if (!sample.nativeCapabilities.includes(block.name)) fail('CAPABILITY_NOT_LOADED', 403, `Capability ${block.name} is not in the native request manifest.`)
         assignment = this.store.getCapabilityAssignment(projectId, string(agent.id), block.name)
         if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, `Capability ${block.name} is not loaded.`)
         effect = this.registry.effect(block.name, block.arguments)
         claims = this.registry.claims(block.name, { projectId, workspaceId, workspacePaths, arguments: block.arguments })
+        policy = policyValue(assignment.policy)
+        decision = decidePolicy(policy, effect)
       } catch (error) {
         const validationPartition = this.store.createPartition(projectId, stepId, 'serial')
         const call = this.store.createCall(projectId, {
@@ -489,8 +504,6 @@ export class AgentRuntime {
         partitionClaims = []
       }
       partitionClaims.push(...claims)
-      const policy = policyValue(assignment.policy)
-      const decision = decidePolicy(policy, effect)
       const call = this.store.createCall(projectId, {
         workspaceId,
         agentId: string(agent.id),
@@ -511,10 +524,6 @@ export class AgentRuntime {
       })
       const callId = string(call.id)
       callIds.push(callId)
-      if (decision.state === 'WAITING' && !decision.autoReview) {
-        this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: agent.id ?? null })
-      }
-      if (decision.autoReview) await this.#reviewCall(projectId, call, signal)
       if (conflict) {
         partitionId = null
         partitionClaims = []

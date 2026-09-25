@@ -71,7 +71,7 @@ export class ProjectRuntimes {
     this.#evictionTimer = undefined
     const runtimes = [...this.#runtimes.values()].map((entry) => entry.runtime)
     this.#runtimes.clear()
-    await Promise.allSettled(runtimes.flatMap((runtime) => [runtime.agents.close(), runtime.calls.close()]))
+    await Promise.allSettled(runtimes.flatMap((runtime) => [runtime.agents.close(), runtime.calls.close(runtime.projectId)]))
   }
 
   async #evictIdle(maxIdleMs: number): Promise<void> {
@@ -83,7 +83,7 @@ export class ProjectRuntimes {
         continue
       }
       const lastAccessedAt = entry.lastAccessedAt
-      await Promise.allSettled([entry.runtime.agents.close(), entry.runtime.calls.close()])
+      await Promise.allSettled([entry.runtime.agents.close(), entry.runtime.calls.close(entry.runtime.projectId)])
       if (entry.lastAccessedAt === lastAccessedAt && !this.store.hasActiveRuntimeObjects(projectId)) this.#runtimes.delete(projectId)
     }
   }
@@ -114,7 +114,6 @@ export class ProjectRuntimes {
       for (const capability of workspaceSkills(paths)) registry.register(capability)
     }
     refreshSkills()
-    for (const callId of this.store.queuedDirectCallIds(projectId)) calls.dispatch(projectId, callId)
     return {
       projectId,
       registry,

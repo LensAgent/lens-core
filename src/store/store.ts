@@ -49,6 +49,16 @@ export class Store {
   readonly #database: Sqlite
   readonly #events: EventBus
   readonly #eventLog: EventLog | undefined
+  #batchChanges: EntityRef[] | undefined
+
+  /** Persist a model tool batch before reviews or execution can yield control. */
+  commitToolBatch(projectId: string, command: () => readonly string[]): readonly string[] {
+    const changes: EntityRef[] = []
+    return this.#write(projectId, changes, () => {
+      this.#batchChanges = changes
+      try { return command() } finally { this.#batchChanges = undefined }
+    })
+  }
 
   constructor(database: Sqlite, events: EventBus, eventLog?: EventLog) {
     this.#database = database
@@ -100,25 +110,14 @@ export class Store {
         JOIN runs r ON r.id = s.run_id
         WHERE ma.kind = 'compaction' AND ma.state IN ('PREPARED', 'RUNNING')
       `).map((row) => String(row.id)))
-      const interruptedAgentIds = new Set(this.#all(`SELECT DISTINCT agent_id FROM runs WHERE state IN ('RUNNING', 'WAITING')`).map((row) => String(row.agent_id)))
+      const interruptedAgentIds = new Set(this.#all(`SELECT DISTINCT agent_id FROM runs WHERE state != 'TERMINAL'`).map((row) => String(row.agent_id)))
       const attempts = this.#all("SELECT id FROM model_attempts WHERE state IN ('PREPARED', 'RUNNING')")
       for (const row of attempts) interrupted.push({ type: 'model_attempt', id: String(row.id) })
       this.#database.prepare(`UPDATE model_attempts SET state = 'TERMINAL', outcome = 'interrupted', error_code = 'PROCESS_INTERRUPTED', updated_at = ? WHERE state IN ('PREPARED', 'RUNNING')`).run(timestamp)
 
-      const calls = this.#all(`SELECT id, state, capability_id FROM calls WHERE state = 'RUNNING' OR (step_id IS NOT NULL AND state IN ('WAITING', 'QUEUED'))`)
-      for (const row of calls) {
-        const callId = String(row.id)
-        interrupted.push({ type: 'call', id: callId })
-        const running = row.state === 'RUNNING'
-        const outcome = running ? 'interrupted' : 'cancelled'
-        const errorCode = running ? 'PROCESS_INTERRUPTED' : 'RECOVERY_CANCELLED'
-        this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = ?, outcome_unknown = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-          .run(outcome, running ? 1 : 0, timestamp, callId)
-        const recoveryContent = row.capability_id === 'programmatic_tool_run'
-          ? json({ error_code: errorCode, error_message: 'The Agent workflow was interrupted by process shutdown.', outcome_unknown: running })
-          : '{}'
-        this.#database.prepare(`INSERT OR IGNORE INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at) VALUES (?, ?, ?, ?, ?, 'The Agent workflow was interrupted by process shutdown.', ?)`)
-          .run(id('result'), callId, outcome, recoveryContent, errorCode, timestamp)
+      interrupted.push(...this.#materializeInterruptedCalls(timestamp))
+      for (const row of this.#all("SELECT * FROM calls WHERE state != 'TERMINAL'")) {
+        interrupted.push(...this.#interruptCall(row, row.state === 'RUNNING' ? 'PROCESS_INTERRUPTED' : 'RECOVERY_CANCELLED', 'Execution stopped when the process exited; the Call will not be resumed.', timestamp))
       }
 
       interrupted.push(...this.#recoverResultContext(timestamp))
@@ -156,7 +155,7 @@ export class Store {
       }
       this.#database.prepare(`UPDATE context_turn_groups SET state = 'ABORTED', revision = revision + 1, completed_at = ? WHERE state = 'OPEN'`).run(timestamp)
 
-      const runs = this.#all("SELECT id FROM runs WHERE state IN ('RUNNING', 'WAITING')")
+      const runs = this.#all("SELECT id FROM runs WHERE state != 'TERMINAL'")
       for (const row of runs) {
         const runId = String(row.id)
         const compactionFailed = compactionRunIds.has(runId)
@@ -1730,6 +1729,38 @@ export class Store {
     return changes
   }
 
+  interruptCall(projectId: string, callId: string, errorCode: string, message: string): Document {
+    const changes: EntityRef[] = []
+    return this.#write(projectId, changes, () => {
+      const call = this.#require('calls', callId)
+      owned(call, 'project_id', projectId)
+      changes.push(...this.#interruptCall(call, errorCode, message, now()))
+      return this.getCall(projectId, callId)
+    })
+  }
+
+  interruptProjectCalls(projectId: string): void {
+    const changes: EntityRef[] = []
+    this.#write(projectId, changes, () => {
+      for (const call of this.#all("SELECT * FROM calls WHERE project_id = ? AND state != 'TERMINAL'", projectId)) {
+        changes.push(...this.#interruptCall(call, 'PROCESS_INTERRUPTED', 'The runtime stopped; this Call will not be resumed.', now()))
+      }
+    })
+  }
+
+  #interruptCall(call: Row, errorCode: string, message: string, timestamp: string): readonly EntityRef[] {
+    if (call.state === 'TERMINAL') return []
+    const running = call.state === 'RUNNING'
+    const outcome = errorCode === 'CALL_CANCELLED' || !running ? 'cancelled' : 'interrupted'
+    const detail = running ? `${message} External side effects may already have occurred.` : message
+    this.#database.prepare("UPDATE calls SET state = 'TERMINAL', wait_reason = NULL, outcome = ?, outcome_unknown = ?, revision = revision + 1, updated_at = ? WHERE id = ?")
+      .run(outcome, running ? 1 : 0, timestamp, call.id)
+    const resultId = id('result')
+    this.#database.prepare('INSERT OR IGNORE INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(resultId, call.id, outcome, json({ error_code: errorCode, error_message: detail, outcome_unknown: running }), errorCode, detail, timestamp)
+    return [{ type: 'call', id: String(call.id) }, { type: 'result', id: resultId }]
+  }
+
   startCall(projectId: string, callId: string): Document {
     return this.#write(projectId, refs(['call', callId]), () => {
       const result = this.#database.prepare(`UPDATE calls SET state = 'RUNNING', revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'QUEUED'`).run(now(), callId)
@@ -2313,13 +2344,13 @@ export class Store {
       this.#database.prepare(`UPDATE steps SET state = 'TERMINAL', outcome = ?, error_code = ?, error_message = ?, updated_at = ? WHERE id = ? AND state != 'TERMINAL'`)
         .run(outcome, errorCode, errorMessage, timestamp, stepId)
       const hasPending = this.#count('SELECT COUNT(*) AS count FROM pending_messages WHERE agent_id = ?', agentId) > 0
+      for (const call of this.#all("SELECT c.* FROM calls c JOIN steps s ON s.id = c.step_id WHERE s.run_id = ? AND c.state != 'TERMINAL'", runId)) {
+        this.#interruptCall(call, errorCode ?? 'RUN_ENDED', errorMessage ?? 'The Run ended before this Call completed.', timestamp)
+      }
+      this.#recoverResultContext(timestamp, agentId)
       const continueRun = outcome === 'success' && hasPending
       this.#database.prepare(`UPDATE runs SET state = ?, outcome = ?, error_code = ?, error_message = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
         .run(continueRun ? 'READY' : 'TERMINAL', continueRun ? null : outcome, continueRun ? null : errorCode, continueRun ? null : errorMessage, timestamp, runId)
-      if (!continueRun && hasPending && errorCode !== 'COMPACTION_FAILED') {
-        this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, '[]', 'READY', NULL, NULL, 0, ?, ?)`)
-          .run(id('run'), agentId, timestamp, timestamp)
-      }
       this.#database.prepare(`UPDATE agents SET state = 'IDLE', revision = revision + 1, updated_at = ? WHERE id = ?`)
         .run(timestamp, agentId)
       this.#database.prepare(`UPDATE context_turn_groups SET state = ?, revision = revision + 1, completed_at = ? WHERE id = ? AND state = 'OPEN'`)
@@ -2362,6 +2393,7 @@ export class Store {
       for (const { call, result } of rows) {
         if (typeof call.provider_call_id !== 'string') fail('DATABASE_CORRUPT', 503, 'An LLM Call has no Provider Call ID.')
         if (typeof call.step_id !== 'string') fail('DATABASE_CORRUPT', 503, 'An LLM Call has no Step.')
+        if (this.#count("SELECT COUNT(*) AS count FROM context_items WHERE agent_id = ? AND kind = 'result' AND source_id = ? AND tool_call_id IS NOT NULL", agentId, result.id) > 0) continue
         const turnGroupId = String(this.#require('steps', call.step_id).turn_group_id)
         this.#insertResultContext(agentId, turnGroupId, call, result, timestamp,
           this.#nextOrdinal('context_items', 'agent_id', agentId), this.#nextOrdinal('context_items', 'turn_group_id', turnGroupId))
@@ -2380,7 +2412,28 @@ export class Store {
     return contextId
   }
 
-  #recoverResultContext(timestamp: string): readonly EntityRef[] {
+  // Old partial batches may have persisted tool IDs but no Call. Create only an
+  // interrupted fact anchored to the recorded Step; never schedule these tools.
+  #materializeInterruptedCalls(timestamp: string): readonly EntityRef[] {
+    const changes: EntityRef[] = []
+    for (const batch of this.#all("SELECT * FROM context_items WHERE kind = 'tool_calls' AND visible = 1 AND locked = 0")) {
+      const metadata = jsonRecord(parseJson(typeof batch.metadata_json === 'string' ? batch.metadata_json : null))
+      if (typeof metadata?.source_step_id !== 'string') continue
+      const step = this.#database.prepare('SELECT s.*, a.workspace_id, t.project_id FROM steps s JOIN runs r ON r.id = s.run_id JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE s.id = ? AND r.agent_id = ? AND s.turn_group_id = ?').get(metadata.source_step_id, batch.agent_id, batch.turn_group_id) as Row | undefined
+      if (step === undefined) continue
+      for (const [ordinal, tool] of contextToolCalls(String(batch.content)).entries()) {
+        if (this.#count('SELECT COUNT(*) AS count FROM calls WHERE step_id = ? AND provider_call_id = ? AND parent_call_id IS NULL', step.id, tool.id) > 0) continue
+        const callId = id('call')
+        this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, source, capability_id, provider_call_id, call_ordinal, input_json, effect, state, outcome_unknown, revision, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 'llm', ?, ?, ?, '{}', 'full', 'QUEUED', 0, 0, ?, ?)`)
+          .run(callId, step.project_id, step.workspace_id, batch.agent_id, step.id, tool.name, tool.id, ordinal, timestamp, timestamp)
+        changes.push(...this.#interruptCall(this.#require('calls', callId), 'PROCESS_INTERRUPTED', 'Execution was interrupted before a Call was recorded; no automatic retry will occur.', timestamp))
+      }
+    }
+    return changes
+  }
+
+  #recoverResultContext(timestamp: string, onlyAgentId?: string): readonly EntityRef[] {
     const changes: EntityRef[] = []
     const touched = new Set<string>()
     const batches = this.#all(`SELECT i.id FROM context_items i WHERE i.kind = 'tool_calls' AND i.visible = 1 AND i.locked = 0
@@ -2392,6 +2445,7 @@ export class Store {
       // Earlier insertions can move this batch; always use current ordinals.
       const batch = this.#require('context_items', String(batchId))
       const agentId = String(batch.agent_id)
+      if (onlyAgentId !== undefined && agentId !== onlyAgentId) continue
       const groupId = String(batch.turn_group_id)
       const tools = contextToolCalls(String(batch.content))
       const toolIds = new Set(tools.map((tool) => tool.id))
@@ -2471,7 +2525,10 @@ export class Store {
       this.getAgent(projectId, agentId)
       const timestamp = now()
       this.#database.prepare(`UPDATE model_attempts SET state = 'TERMINAL', outcome = 'cancelled', error_code = 'USER_CANCELLED', updated_at = ? WHERE agent_id = ? AND state != 'TERMINAL'`).run(timestamp, agentId)
-      this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = 'cancelled', outcome_unknown = CASE WHEN state = 'RUNNING' THEN 1 ELSE 0 END, revision = revision + 1, updated_at = ? WHERE agent_id = ? AND state != 'TERMINAL'`).run(timestamp, agentId)
+      for (const call of this.#all("SELECT * FROM calls WHERE agent_id = ? AND state != 'TERMINAL'", agentId)) {
+        this.#interruptCall(call, 'CALL_CANCELLED', 'The Agent was stopped; this Call will not be resumed.', timestamp)
+      }
+      this.#recoverResultContext(timestamp, agentId)
       this.#database.prepare(`UPDATE steps SET state = 'TERMINAL', outcome = 'cancelled', error_code = 'USER_CANCELLED', updated_at = ? WHERE run_id IN (SELECT id FROM runs WHERE agent_id = ?) AND state != 'TERMINAL'`).run(timestamp, agentId)
       this.#database.prepare(`UPDATE runs SET state = 'TERMINAL', outcome = 'cancelled', error_code = 'USER_CANCELLED', revision = revision + 1, updated_at = ? WHERE agent_id = ? AND state != 'TERMINAL'`).run(timestamp, agentId)
       this.#database.prepare(`UPDATE agents SET state = 'IDLE', revision = revision + 1, updated_at = ? WHERE id = ?`).run(timestamp, agentId)
@@ -2556,6 +2613,10 @@ export class Store {
   }
 
   #write<T>(projectId: string, changes: readonly EntityRef[], command: () => T): T {
+    if (this.#batchChanges !== undefined) {
+      this.#batchChanges.push(...changes)
+      return command()
+    }
     const transaction = this.#database.transaction(() => {
       const value = command()
       this.#database.prepare('UPDATE instance SET state_revision = state_revision + 1 WHERE id = 1').run()

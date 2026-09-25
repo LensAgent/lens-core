@@ -125,12 +125,14 @@ test('PTC recovery projects only the root and exposes interruption, leaving chil
   assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
 })
 
-test('a call block without a persisted Call is not fabricated into a completed group', async t => {
+test('a tool block anchored to a Step gets an interruption error without execution', async t => {
   const f = await fixture(t)
   f.batch([['never-created', 'system_echo']])
   f.store.recover()
-  assert.equal(f.items().filter(i => i.kind === 'result').length, 0)
-  assert.throws(() => assertContextBoundaries(f.prepare().messages), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  const results = f.items().filter(i => i.kind === 'result')
+  assert.equal(results.length, 1)
+  assert.equal(JSON.parse(results[0].content).error_code, 'PROCESS_INTERRUPTED')
+  assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
 })
 
 test('ambiguous legacy IDs do not attach another batch result', async t => {
@@ -163,4 +165,57 @@ test('recovery result projection and terminal state changes roll back together',
   f.db.exec('DROP TRIGGER reject_projection')
   f.store.recover()
   assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
+})
+
+test('cancel and Run termination close tool protocol without replay, preserving terminal results', async t => {
+  for (const cancel of [true, false]) {
+    const f = await fixture(t)
+    f.batch([['done', 'system_echo'], ['waiting', 'system_echo']])
+    const done = f.call('done')
+    const waiting = f.call('waiting', 'system_echo', 'WAITING', 1)
+    f.store.startCall(f.project.id, done.id)
+    f.store.completeCall(f.project.id, done.id, 'success', 'original')
+    if (cancel) f.store.cancelAgent(f.project.id, f.agent.id)
+    else f.store.finishStep(f.project.id, f.run.step.id, 'failed', 'FIXTURE_STOP')
+    assert.equal(f.store.getCall(f.project.id, waiting.id).state, 'TERMINAL')
+    assert.equal(f.store.getCall(f.project.id, done.id).result.content, 'original')
+    assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
+    const count = f.items().filter(i => i.kind === 'result').length
+    f.store.cancelAgent(f.project.id, f.agent.id)
+    f.store.recover()
+    assert.equal(f.items().filter(i => i.kind === 'result').length, count)
+    f.store.enqueueMessage(f.project.id, f.agent.id, 'new input')
+    const next = f.store.claimRun(f.project.id, f.agent.id)
+    assert.doesNotThrow(() => f.store.consumePendingForStep(f.project.id, next.step.id))
+  }
+})
+
+test('restart terminates direct queued and waiting Calls instead of scheduling them', async t => {
+  const f = await fixture(t)
+  const ids = ['QUEUED', 'WAITING'].map(state => f.store.createCall(f.project.id, {
+    workspaceId: f.agent.workspace_id, source: 'user', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state,
+    ...(state === 'WAITING' ? { waitReason: 'user_input' } : {})
+  }).id)
+  await f.reopen()
+  f.store.recover()
+  for (const id of ids) {
+    const call = f.store.getCall(f.project.id, id)
+    assert.equal(call.state, 'TERMINAL')
+    assert.equal(call.result.error_code, 'RECOVERY_CANCELLED')
+  }
+  assert.deepEqual(f.store.queuedDirectCallIds(f.project.id), [])
+})
+
+test('a failed tool batch transaction publishes no partial Call or Context', async t => {
+  const f = await fixture(t)
+  const before = f.items()
+  const revision = f.store.stateRevision()
+  assert.throws(() => f.store.commitToolBatch(f.project.id, () => {
+    f.batch([['a', 'system_echo'], ['b', 'system_echo']])
+    f.call('a')
+    throw new Error('injected batch write failure')
+  }), /injected/)
+  assert.equal(f.store.listCalls(f.project.id, { limit: 10 }).items.length, 0)
+  assert.deepEqual(f.items(), before)
+  assert.equal(f.store.stateRevision(), revision)
 })
