@@ -32,7 +32,7 @@
 
 **范围：Core，其他仓库只接入受影响的契约验证。**
 
-当前 [package.json](../../package.json) 没有行为测试入口，[CI](../../.github/workflows/ci.yml) 执行 secret-scan、typecheck、lint、build；已有 `scripts/test-*.mjs`。先利用现有测试，不新建同义框架。
+当前 [package.json](../../package.json) 没有行为测试入口，[CI](../../.github/workflows/ci.yml) 执行 typecheck、lint、build；已有 `scripts/test-*.mjs`。先利用现有测试，不新建同义框架。
 
 1. 核对现有脚本的运行方式、Node 24 与原生依赖需求，建立正式行为测试入口。将纯模拟、进程/Executor 集成、付费 Provider 评测分组；普通 PR 不依赖外部凭证。
 2. 优先纳入 Context 边界、reasoning、cache、PTC、Result、Recovery、EventLog 相关脚本。已有失败必须定位并显式登记，不能通过跳过失败来宣布门禁完成。

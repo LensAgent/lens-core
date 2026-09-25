@@ -38,7 +38,7 @@
 验证强度与改动风险和影响范围匹配。
 
 - 从 `package.json`、lockfile 和 CI 中确认实际可用命令。
-- 常用检查包括：`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run secret-scan`。
+- 常用检查包括：`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`。
 - 行为变更优先运行直接覆盖受影响路径的现有测试；是否新增测试取决于用户要求、现有质量门禁和实际风险。
 
 ## 文档规则

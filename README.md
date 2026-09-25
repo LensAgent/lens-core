@@ -13,7 +13,6 @@ pnpm install
 pnpm run typecheck
 pnpm run lint
 pnpm run build
-pnpm run secret-scan
 pnpm run dev
 ```
 
