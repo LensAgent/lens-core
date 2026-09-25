@@ -1381,3 +1381,35 @@ test('larger-window fallback retains Snip first triggered by the native tool sch
   assert.deepEqual(after, before)
   assert.ok(f.store.latestModelAttempt(f.project.id, f.agent.id).preparation.cache_plan.reasons.includes('model_switch'))
 })
+
+test('new input immediately after cancelling WAITING starts a new Run without replay', async t => {
+  const f = await fixture(t)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  f.store.replaceCapabilities(f.project.id, f.agent.id, { ask_user: 'read_only' }, ['ask_user'])
+  const scheduler = new Scheduler({ instanceMax: 2, perStepMax: 2, perAdapterMax: 2 })
+  const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, f.events)
+  const requests = []
+  const gateway = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), async *stream(request) {
+    requests.push(request)
+    if (requests.length === 1) yield { type: 'tool', ordinal: 0, id: 'question', name: 'ask_user', arguments: { question: 'Choose?' } }
+    else yield { type: 'text', text: 'continued' }
+    yield { type: 'end', reason: 'stop' }
+  } }
+  const runtime = new AgentRuntime(f.store, { current: { config: f.config, digest: 'test' } }, new ContextEngine(f.store, registry), gateway, registry, calls, {}, f.events)
+  try {
+    f.store.enqueueMessage(f.project.id, f.agent.id, 'first')
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => f.db.prepare("SELECT id FROM calls WHERE state = 'WAITING'").get())
+    runtime.cancel(f.project.id, f.agent.id)
+    const next = f.store.enqueueMessage(f.project.id, f.agent.id, 'next')
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, next.run.id).state === 'TERMINAL')
+    assert.equal(f.store.getRun(f.project.id, next.run.id).outcome, 'success')
+    assert.equal(requests.length, 2)
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM calls').get().count, 1)
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM runs').get().count, 2)
+    assert.ok(requests[1].messages.some(message => message.role === 'tool' && message.content.includes('CALL_CANCELLED')))
+  } finally { await runtime.close(); await calls.close(); scheduler.close() }
+})

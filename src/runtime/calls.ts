@@ -107,7 +107,7 @@ export class CallRuntime {
       }
     } catch (error) {
       let current = this.store.getCall(projectId, callId)
-      if (current.state === 'QUEUED') current = this.store.startCall(projectId, callId)
+      if (current.state === 'QUEUED' && !signal.aborted) current = this.store.startCall(projectId, callId)
       if (signal.aborted) {
         this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
       } else if (current.state === 'RUNNING' && (error instanceof McpElicitationError || error instanceof UserInputRequiredError)) {

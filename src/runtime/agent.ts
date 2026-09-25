@@ -62,6 +62,8 @@ export interface SubagentCreateInput {
 export class AgentRuntime {
   readonly #controllers = new Map<string, AbortController>()
   readonly #running = new Map<string, Promise<void>>()
+  readonly #wakeRequested = new Set<string>()
+  #closed = false
 
   constructor(
     readonly store: Store,
@@ -75,8 +77,12 @@ export class AgentRuntime {
   ) {}
 
   wake(projectId: string, agentId: string): void {
+    if (this.#closed) return
     const key = `${projectId}:${agentId}`
-    if (this.#running.has(key)) return
+    if (this.#running.has(key)) {
+      this.#wakeRequested.add(key)
+      return
+    }
     const controller = new AbortController()
     this.#controllers.set(key, controller)
     const running = this.#runAvailable(projectId, agentId, controller.signal)
@@ -85,7 +91,9 @@ export class AgentRuntime {
       })
       .finally(() => {
         this.#running.delete(key)
+        const wakeAgain = this.#wakeRequested.delete(key)
         this.#controllers.delete(key)
+        if (wakeAgain) this.wake(projectId, agentId)
       })
     this.#running.set(key, running)
   }
@@ -100,6 +108,7 @@ export class AgentRuntime {
   }
 
   async close(): Promise<void> {
+    this.#closed = true
     for (const key of this.#controllers.keys()) {
       const [projectId, agentId] = key.split(':')
       if (projectId !== undefined && agentId !== undefined) this.cancel(projectId, agentId)
