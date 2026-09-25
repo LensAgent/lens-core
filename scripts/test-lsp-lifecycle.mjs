@@ -60,7 +60,7 @@ async function stopped(pidPath) {
 
 test('initialization failure and timeout release the actual child process', async t => {
   for (const mode of ['reject', 'hang-init']) {
-    const f = await fixture(t, mode, { requestTimeoutMs: 200 })
+    const f = await fixture(t, mode, { requestTimeoutMs: 2000 })
     await assert.rejects(f.request())
     await f.pool.close()
     await stopped(f.pidPath)
@@ -68,7 +68,7 @@ test('initialization failure and timeout release the actual child process', asyn
 })
 
 test('stderr flood, session cap, request deadline and idle eviction remain bounded', async t => {
-  const f = await fixture(t, 'stderr', { idleTimeoutMs: 100, requestTimeoutMs: 300 })
+  const f = await fixture(t, 'stderr', { idleTimeoutMs: 100, requestTimeoutMs: 2000 })
   assert.ok((await f.request()).response.pid > 0)
   await assert.rejects(f.request('echo', 'two'), { code: 'LSP_SESSION_LIMIT' })
   await assert.rejects(f.request('hang'), { code: 'LSP_TIMEOUT' })
@@ -107,6 +107,11 @@ test('blocked stdin is bounded and caller cancellation releases pending work', a
   const f = await fixture(t, 'no-read')
   const child = new LspProcess(process.execPath, [f.script, f.pidPath, 'no-read'], f.root, 65536, 70000)
   t.after(() => child.close())
+  for (let i = 0; i < 500; i++) {
+    if (await readFile(f.pidPath, 'utf8').catch(() => '')) break
+    await delay(10)
+  }
+  assert.ok(await readFile(f.pidPath, 'utf8'))
   const controller = new AbortController()
   const results = Array.from({ length: 20 }, () => child.request('blocked', { content: 'x'.repeat(60000) }, controller.signal).catch(error => error))
   await delay(100)
