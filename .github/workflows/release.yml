@@ -2,7 +2,11 @@ name: Release package
 
 on:
   workflow_dispatch:
-  
+    inputs:
+      publish:
+        description: Publish the validated tarball to npm
+        type: boolean
+        default: false
 permissions:
   contents: read
 
@@ -42,18 +46,37 @@ jobs:
       - name: Lint
         run: pnpm run lint
 
-      - name: Build package
-        run: pnpm run build
+      - name: Behavior tests
+        run: pnpm test
+
+      - name: Set up Go for BetterLeaks
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
+
+      - name: Install BetterLeaks
+        run: go install github.com/betterleaks/betterleaks@v1.8.1
+
+      - name: Build and pack once
+        run: pnpm pack --pack-destination release
 
       - name: Scan for secrets
-        run: pnpm run secret-scan
+        run: pnpm run betterleaks
+
+      - name: Check packed artifact
+        run: |
+          betterleaks dir release --redact --regex-engine stdlib --no-banner
+          npm publish release/*.tgz --dry-run --ignore-scripts --access public
+
+      - name: Save validated artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: validated-package
+          path: release/*.tgz
 
       - name: Publish package
-        if: github.event_name == 'push' || inputs.publish == true
-        run: pnpm publish --access public --no-git-checks
+        if: inputs.publish == true
+        run: npm publish release/*.tgz --ignore-scripts --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Dry-run package publish
-        if: github.event_name == 'workflow_dispatch' && inputs.publish != true
-        run: pnpm publish --dry-run --access public --no-git-checks

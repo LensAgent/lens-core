@@ -47,7 +47,9 @@
     "start": "node dist/entry/node.js",
     "storage:rebuild": "tsx src/entry/rebuild.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test": "node scripts/run-tests.mjs",
+    "betterleaks": "node scripts/betterleaks.mjs"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "4.0.30",
