@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
-import { readFile, rename, writeFile } from 'node:fs/promises'
+import { chmod, readFile, rename, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path'
 import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv'
 import { canonicalize } from 'json-canonicalize'
@@ -8,6 +8,9 @@ import { parse, type ParseError } from 'jsonc-parser'
 import { fail, type Json } from '../core/domain.js'
 import { ConfigSchema, type HarnessConfig } from './schema.js'
 import { modelReasoningEfforts } from '../runtime/profile.js'
+
+/** Owner-only, because `providers.<id>.options.apiKey` and MCP headers may hold credentials verbatim. */
+const CONFIG_FILE_MODE = 0o600
 
 export interface ConfigSnapshot {
   readonly config: HarnessConfig
@@ -47,8 +50,22 @@ export class ConfigRuntime {
   #watcher: FSWatcher | undefined
   #reloadTail: Promise<void> = Promise.resolve()
 
+  /** Kept because `systemPrompt.path` resolves against it, like `database.path` and the rest. */
+  readonly #root: string
+  /**
+   * Filenames in the config directory whose change should reload the config.
+   *
+   * The watcher watches the directory, so it sees every write in it -- `pair.json`, save temporaries, editor
+   * backups -- and narrowing to the config file is what stopped those causing pointless reloads. Once a
+   * prompt can live in its own file that filter became too narrow: a prompt edit was filtered out before
+   * `load()` ran, so the new text sat on disk until something unrelated touched `lens.jsonc`.
+   */
+  #watchedNames: ReadonlySet<string>
+
   constructor(root: string, path = 'config/lens.jsonc') {
+    this.#root = root
     this.path = resolve(root, path)
+    this.#watchedNames = new Set([basename(this.path)])
     this.#validate = new Ajv({ allErrors: true, strict: false }).compile<HarnessConfig>(ConfigSchema)
   }
 
@@ -65,22 +82,96 @@ export class ConfigRuntime {
       fail('CONFIG_INVALID', 503, 'The configuration file could not be read.', { reason: message(error) })
     }
     const previous = this.#snapshot
-    const fileDigest = hash(source)
+    // Prompt files are read before the short-circuit and folded into the digest, so editing one is a config
+    // change like any other. Digesting only `lens.jsonc` would mean a prompt edit was invisible: the watcher
+    // fires for the whole config directory, `load()` would find the same digest and return the old snapshot,
+    // and the new prompt would sit on disk doing nothing until something unrelated touched the config.
+    const prompts = await this.#readPromptFiles(source)
+    // Refreshed before the short-circuit, so a config that newly names a prompt file starts being watched
+    // even when nothing else about it changed.
+    this.#watchedNames = this.#promptWatchNames(source)
+    const fileDigest = hash([source, ...prompts.values()].join('\u0000'))
     if (previous?.fileDigest === fileDigest) return previous
     const candidate = this.parse(source)
-    const config = previous === undefined ? candidate : effective(previous.config, candidate)
+    // Inlined into the effective config only. `fileConfig` keeps `path`, because that is what `document()`
+    // renders and what a client writes back -- inline the text there and a read/modify/write would replace
+    // the reference with nine thousand characters of prose, exactly the round-trip loss this avoids.
+    const resolved = inlinePrompts(candidate, prompts)
+    const config = previous === undefined ? resolved : effective(previous.config, resolved)
     const next: ConfigSnapshot = {
       config,
       fileConfig: candidate,
       digest: hash(canonicalize(config)),
       fileDigest,
       metadataRevision: (previous?.metadataRevision ?? 0) + 1,
-      pendingRestart: previous === undefined ? [] : restartPending(previous.config, candidate),
-      appliedHot: previous === undefined ? [] : appliedHot(previous.config, candidate),
+      // Compared against the resolved form, so a profile is not reported as changed on every load purely
+      // because one side holds a path and the other the text it points at.
+      pendingRestart: previous === undefined ? [] : restartPending(previous.config, resolved),
+      appliedHot: previous === undefined ? [] : appliedHot(previous.config, resolved),
       error: null
     }
     this.#snapshot = next
     return next
+  }
+
+  /**
+   * Reads every `systemPrompt.path` the document names, keyed by profile id.
+   *
+   * Deliberately lenient about the document: this runs before validation, because the digest it feeds has to
+   * be computed before the short-circuit that would skip validation entirely. A source that does not parse
+   * yields no prompts and the normal validation path reports why.
+   *
+   * Strict about the files, though. A named prompt that cannot be read is a configuration error and not an
+   * empty prompt: an Agent silently reduced to no instructions is far worse than a Server that refuses to
+   * load and says which file it wanted.
+   */
+  async #readPromptFiles(source: string): Promise<ReadonlyMap<string, string>> {
+    const result = new Map<string, string>()
+    const candidate = parse(source, [], { allowTrailingComma: true }) as unknown
+    const profiles = record(record(candidate)?.modelHarnessProfiles)
+    for (const [profileId, profile] of Object.entries(profiles ?? {})) {
+      const promptPath = record(record(profile)?.systemPrompt)?.path
+      if (typeof promptPath !== 'string' || promptPath.length === 0) continue
+      // Containment is enforced by `semanticIssues`, but that runs after this, so the check is repeated here
+      // rather than trusted: this is the code that opens the file.
+      if (isAbsolute(promptPath) || normalize(promptPath).split(/[\\/]/u).includes('..')) {
+        fail('CONFIG_INVALID', 400, `System prompt path for ${profileId} must stay inside the install root.`)
+      }
+      const full = resolve(this.#root, promptPath)
+      let text: string
+      try {
+        text = await readFile(full, 'utf8')
+      } catch (error) {
+        fail('CONFIG_INVALID', 400, `System prompt file ${promptPath} for ${profileId} could not be read.`, { reason: message(error) })
+      }
+      // Checked outside the catch so an empty-file refusal is not mistaken for a read failure and reported
+      // with the wrong reason.
+      if (text.trim().length === 0) fail('CONFIG_INVALID', 400, `System prompt file ${promptPath} for ${profileId} is empty.`)
+      result.set(profileId, text)
+    }
+    return result
+  }
+
+  /**
+   * The config file plus any prompt file sitting beside it.
+   *
+   * Only siblings, because `fs.watch` on a directory is not recursive by default and making it so is
+   * platform-specific. A prompt in a subdirectory still works -- it is read on every load -- but a change to
+   * it is only noticed when the config itself is touched. Beside the config is the obvious place to put one,
+   * and it is the case that hot-reloads.
+   */
+  #promptWatchNames(source: string): ReadonlySet<string> {
+    const names = new Set([basename(this.path)])
+    const directory = dirname(this.path)
+    const candidate = parse(source, [], { allowTrailingComma: true }) as unknown
+    const profiles = record(record(candidate)?.modelHarnessProfiles)
+    for (const profile of Object.values(profiles ?? {})) {
+      const promptPath = record(record(profile)?.systemPrompt)?.path
+      if (typeof promptPath !== 'string' || promptPath.length === 0) continue
+      const full = resolve(this.#root, promptPath)
+      if (dirname(full) === directory) names.add(basename(full))
+    }
+    return names
   }
 
   parse(source: string): HarnessConfig {
@@ -128,7 +219,16 @@ export class ConfigRuntime {
     this.parse(persisted)
     const operation = this.#reloadTail.then(async () => {
       const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temporary, persisted, 'utf8')
+      // Written owner-only, because this file holds Provider credentials: `options.apiKey` may be the key
+      // itself rather than the name of a variable holding it. The launcher creates it `0600` for exactly
+      // that reason, and a save that replaced it under the default umask handed every account on the
+      // machine a readable copy -- a save is not the moment to widen access to a credential.
+      //
+      // Set twice on purpose. `writeFile`'s mode is masked by the umask, so it is a ceiling and not a
+      // value; `chmod` states the result. Both apply to the temporary file, so the mode is already correct
+      // at the instant `rename` publishes it and there is no window where the real path is world-readable.
+      await writeFile(temporary, persisted, { encoding: 'utf8', mode: CONFIG_FILE_MODE })
+      await chmod(temporary, CONFIG_FILE_MODE)
       await rename(temporary, this.path)
       return this.load()
     })
@@ -138,7 +238,7 @@ export class ConfigRuntime {
 
   start(onChange: (snapshot: ConfigSnapshot) => void): void {
     this.#watcher = watch(dirname(this.path), (_event, filename) => {
-      if (filename !== null && filename !== basename(this.path)) return
+      if (filename !== null && !this.#watchedNames.has(filename)) return
       this.#reloadTail = this.#reloadTail.then(async () => {
         try {
           const previous = this.current
@@ -218,6 +318,16 @@ function redact(value: unknown, key = '', headerValue = false): unknown {
   ]))
 }
 
+/**
+ * Puts back every secret the client was shown as a placeholder.
+ *
+ * This is the write half of `redact`, and the two have to cover the same ground. Whatever `redact`
+ * replaces, a client reads as `[redacted]` and writes back unchanged when it did not mean to touch it; if
+ * this function does not recognise that value, the placeholder is what gets persisted and the real secret
+ * is gone. Provider `options.headers` was exactly that gap -- redacted on read, not restored on write, so
+ * a round trip through the config Route destroyed a proxy's auth header and replaced it with the literal
+ * string `[redacted]`, which then went out on the wire as the credential.
+ */
 function restoreSecrets(source: string, current: HarnessConfig): string {
   const candidate = parse(source) as unknown
   if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) return source
@@ -226,27 +336,43 @@ function restoreSecrets(source: string, current: HarnessConfig): string {
   const providers = record(document.providers)
   for (const [providerId, provider] of Object.entries(providers ?? {})) {
     const options = record(record(provider)?.options)
-    if (options?.apiKey !== '[redacted]') continue
-    const existing = current.providers[providerId]?.options.apiKey
-    if (existing !== undefined) {
-      options.apiKey = existing
-      changed = true
-    }
-  }
-  const servers = record(document.mcpServers)
-  for (const [serverId, server] of Object.entries(servers ?? {})) {
-    const headers = record(record(server)?.headers)
-    if (headers === null) continue
-    for (const [name, value] of Object.entries(headers)) {
-      if (value !== '[redacted]') continue
-      const existing = current.mcpServers?.[serverId]?.headers?.[name]
+    if (options === null) continue
+    const existingOptions = current.providers[providerId]?.options
+    if (options.apiKey === '[redacted]') {
+      const existing = existingOptions?.apiKey
       if (existing !== undefined) {
-        headers[name] = existing
+        options.apiKey = existing
         changed = true
       }
     }
+    if (restoreHeaders(record(options.headers), existingOptions?.headers)) changed = true
+  }
+  const servers = record(document.mcpServers)
+  for (const [serverId, server] of Object.entries(servers ?? {})) {
+    if (restoreHeaders(record(record(server)?.headers), current.mcpServers?.[serverId]?.headers)) changed = true
   }
   return changed ? `${JSON.stringify(document, null, 2)}\n` : source
+}
+
+/**
+ * Restores placeholder header values in place. Returns whether anything was put back.
+ *
+ * The held value is a `Secret` rather than a string because MCP headers accept the `{ env }` form, and
+ * putting back exactly what the file held is the whole point -- a `{ env }` reference reads as `[redacted]`
+ * only when it is the resolved string, but the union keeps this honest for either shape.
+ */
+function restoreHeaders(headers: Record<string, unknown> | null, existing: Readonly<Record<string, string | { readonly env: string; readonly optional?: boolean }>> | undefined): boolean {
+  if (headers === null) return false
+  let changed = false
+  for (const [name, value] of Object.entries(headers)) {
+    if (value !== '[redacted]') continue
+    const held = existing?.[name]
+    if (held !== undefined) {
+      headers[name] = held
+      changed = true
+    }
+  }
+  return changed
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -340,9 +466,44 @@ function semanticIssues(config: HarnessConfig): Json[] {
   if (projection?.contextCollapse !== undefined && projection.contextCollapse.projectedTokens > projection.contextCollapse.triggerTokens) issue('/contextProjection/contextCollapse', 'Projected tokens exceed the trigger.')
   const logPath = config.observability?.logs?.path
   if (logPath !== undefined && (isAbsolute(logPath) || normalize(logPath).split(/[\\/]/u).includes('..'))) issue('/observability/logs/path', 'Log path must stay inside the project root.')
+  for (const [profileId, profile] of Object.entries(config.modelHarnessProfiles ?? {})) {
+    const prompt = profile.systemPrompt
+    // Exactly one source. Both is ambiguous about which wins, and neither leaves an Agent with no prompt at
+    // all -- which the schema cannot express without a union whose error messages would be unreadable.
+    if (prompt.content === undefined && prompt.path === undefined) {
+      issue(`/modelHarnessProfiles/${profileId}/systemPrompt`, 'A system prompt needs either content or path.')
+    }
+    if (prompt.content !== undefined && prompt.path !== undefined) {
+      issue(`/modelHarnessProfiles/${profileId}/systemPrompt`, 'A system prompt cannot set both content and path.')
+    }
+    // Same containment rule as the log path: relative, inside the install root. A prompt is read by the
+    // Server and handed straight to a Provider, so an absolute or escaping path would let a config decide
+    // to ship the contents of any readable file off the machine.
+    if (prompt.path !== undefined && (isAbsolute(prompt.path) || normalize(prompt.path).split(/[\\/]/u).includes('..'))) {
+      issue(`/modelHarnessProfiles/${profileId}/systemPrompt/path`, 'System prompt path must stay inside the install root.')
+    }
+  }
   const verification = config.executive.verification.map((entry) => entry.id)
   if (new Set(verification).size !== verification.length) issue('/executive/verification', 'Verification IDs must be unique.')
   return result
+}
+
+/**
+ * The config an Agent actually runs on: every `systemPrompt.path` replaced by the text it named.
+ *
+ * Downstream code reads `systemPrompt.content` and nothing else, so resolving here means `profile.ts`,
+ * `context.ts` and the compactor need no knowledge of files at all. The trailing newline a text editor leaves
+ * is trimmed, because it would otherwise change the profile digest for a reason no reader would recognise.
+ */
+function inlinePrompts(config: HarnessConfig, prompts: ReadonlyMap<string, string>): HarnessConfig {
+  if (prompts.size === 0) return config
+  const profiles = Object.fromEntries(Object.entries(config.modelHarnessProfiles ?? {}).map(([profileId, profile]) => {
+    const text = prompts.get(profileId)
+    if (text === undefined) return [profileId, profile]
+    const { path: _omitted, ...prompt } = profile.systemPrompt
+    return [profileId, { ...profile, systemPrompt: { ...prompt, content: text.trimEnd() } }]
+  }))
+  return { ...config, modelHarnessProfiles: profiles }
 }
 
 function configuredModel(config: HarnessConfig, reference: string): HarnessConfig['providers'][string]['models'][string] | undefined {
