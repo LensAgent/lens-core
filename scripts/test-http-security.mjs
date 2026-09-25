@@ -7,7 +7,7 @@ test('HTTP authentication precedes parsing and unknown protected routes fail clo
   let authenticated = false
   const app = createServer({
     config: { current: { config: { tls: { enabled: false } } } },
-    pair: { authorize: async () => { if (!authenticated) throw new LensError('PAIR_REQUIRED', 403, 'Authentication required.'); return { clientId: 'fixture' } } },
+    pair: { authorize: async () => { if (!authenticated) throw new LensError('PAIR_REQUIRED', 403, 'Authentication required.'); return { clientId: 'fixture', strongTrust: true } } },
     store: { getProject: () => ({ id: 'project' }) },
     runtime: () => ({}), defaultProjectId: 'project',
     observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })

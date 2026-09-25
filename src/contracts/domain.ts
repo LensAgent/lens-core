@@ -10,6 +10,7 @@ export type Policy = 'read_only' | 'workspace_write' | 'external' | 'ask' | 'aut
 export type EffectScope = 'read_only' | 'workspace_write' | 'external' | 'full'
 
 export interface TrustedIngress {
+  readonly strongTrust: boolean
   readonly source: 'user'
   readonly clientId: string
   readonly transport: 'http' | 'https'

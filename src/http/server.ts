@@ -1,3 +1,5 @@
+import { dirname } from 'node:path'
+import { ConfigFiles } from '../config/files.js'
 import { applyPurge } from '../runtime/cleanup.js'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type HTTPMethods, type RouteHandlerMethod } from 'fastify'
 import { digest, expectedRevision, integer, jsonValue, optionalText, record, text } from '../core/codec.js'
@@ -40,6 +42,8 @@ interface RequestContext {
 
 export function createServer(dependencies: Dependencies): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 4 * 1024 * 1024, requestIdHeader: 'x-correlation-id', ajv: { customOptions: { removeAdditional: false } }, ...(dependencies.https === undefined ? {} : { https: dependencies.https }) })
+  let managedFiles: ConfigFiles | undefined
+  const files = (): ConfigFiles => managedFiles ??= new ConfigFiles(dirname(dependencies.config.path), [dependencies.config.path, dependencies.pair.path])
   const contexts = new WeakMap<FastifyRequest, RequestContext>()
   const starts = new WeakMap<FastifyRequest, number>()
   const specs: { readonly method: string; readonly path: string }[] = []
@@ -60,12 +64,21 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     })
   })
 
-  app.addHook('onRequest', async (request) => {
+  app.addHook('onRequest', async (request, reply) => {
     starts.set(request, performance.now())
     if (!request.url.startsWith('/api/v1/')) return
+    if (!dependencies.config.current.config.tls.enabled && !loopbackAddress(request.socket.remoteAddress)) {
+      fail('HTTPS_REQUIRED', 403, 'Remote clients must use HTTPS.')
+    }
     const readiness = dependencies.ready()
     if (readiness.mode !== 'full') fail('RUNTIME_NOT_READY', 503, 'Lens Core is not ready.', { blockers: readiness.blockers })
     const ingress = await dependencies.pair.authorize(request.headers, dependencies.config.current.config.tls.enabled ? 'https' : 'http', request.id)
+    const path = request.url.split('?')[0] ?? ''
+    const sensitive = path === '/api/v1/config' || path === '/api/v1/config/validate' || path.startsWith('/api/v1/config/files')
+    if (sensitive || !['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
+      if (!ingress.strongTrust) fail('STRONG_TRUST_REQUIRED', 403, 'This operation requires a strongly trusted client.')
+    }
+    if (sensitive) reply.header('Cache-Control', 'no-store')
     const projectId = resolveProjectId(request, dependencies.defaultProjectId)
     // Name the Project that was not found. An anonymous 404 here is indistinguishable from a
     // missing Route, and the id is supplied by the caller in a header, so echoing it back is
@@ -187,8 +200,32 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('PUT', '/api/v1/config', async (request) => {
     const input = body(request)
-    await dependencies.config.replace(text(input.content, 'content', 4 * 1024 * 1024), text(input.expected_file_digest, 'expected_file_digest'))
+    await dependencies.config.replace(text(input.content, 'content', 4 * 1024 * 1024), text(input.expected_file_digest, 'expected_file_digest'), () => dependencies.pair.requireStrong(request.headers))
     return { data: dependencies.config.document(), meta: configMeta(dependencies) }
+  })
+  route('GET', '/api/v1/access', (request) => ({ data: { client_id: contexts.get(request)?.ingress.clientId ?? null, strong_trust: contexts.get(request)?.ingress.strongTrust === true } }))
+  route('GET', '/api/v1/config/files', async () => ({ data: [{ id: 'lens', format: 'jsonc' }, { id: 'pair', format: 'json' }, ...(await files().list()).map(id => ({ id, format: id.endsWith('jsonc') ? 'jsonc' : 'json' }))] }))
+  route('GET', '/api/v1/config/files/:file_id', async (request) => {
+    const fileId = param(request, 'file_id')
+    if (fileId === 'lens') return { data: dependencies.config.document() }
+    if (fileId === 'pair') return { data: await dependencies.pair.document() }
+    return { data: await files().document(fileId) }
+  })
+  route('PUT', '/api/v1/config/files/:file_id', async (request) => {
+    const input = body(request)
+    const source = text(input.content, 'content', 4 * 1024 * 1024)
+    const expected = text(input.expected_file_digest, 'expected_file_digest')
+    const fileId = param(request, 'file_id')
+    if (fileId === 'lens') {
+      await dependencies.config.replace(source, expected, () => dependencies.pair.requireStrong(request.headers))
+      return { data: dependencies.config.document() }
+    }
+    if (fileId === 'pair') {
+      await dependencies.pair.replace(source, expected, request.headers)
+      return { data: { saved: true } }
+    }
+    await files().replace(fileId, source, expected, () => dependencies.pair.requireStrong(request.headers))
+    return { data: await files().document(fileId) }
   })
   route('GET', '/api/v1/config/options', (request) => ({ data: configOptions(dependencies, project(request)) }))
   route('GET', '/api/v1/capabilities', (request) => {
@@ -1078,7 +1115,7 @@ function requestBody(method: string, path: string): Json | null {
   // not rejected before it reaches the handler.
   if (path === '/health/shutdown') return null
   if (path === '/api/v1/config/validate') return objectSchema({ content: { type: 'string', minLength: 1 } }, ['content'])
-  if (path === '/api/v1/config') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
+  if (path === '/api/v1/config' || path === '/api/v1/config/files/:file_id') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
   if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema, create_if_missing: booleanSchema }, ['name', 'workspace_paths'])
   if (path === '/api/v1/projects/:project_id') return objectSchema({ name: stringSchema, expected_revision: revisionSchema }, ['name', 'expected_revision'])
   if (path === '/api/v1/projects/browse/open') return objectSchema({ workspace_paths: stringArraySchema, path: stringSchema }, ['workspace_paths', 'path'])

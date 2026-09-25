@@ -1306,7 +1306,7 @@ test('cache usage HTTP endpoint preserves unknown values and enforces project ow
   const f = await fixture(t)
   const app = createHarnessServer({
     store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture' }) }, observability: { record() {} },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] })
   })
   t.after(() => app.close())
