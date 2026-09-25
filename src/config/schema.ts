@@ -31,9 +31,19 @@ const Role = Type.Object({
 const SegmentStability = Type.Union([Type.Literal('stable'), Type.Literal('dynamic'), Type.Literal('unknown')])
 export const ModelHarnessProfileSchema = Type.Object({
   version: PositiveInteger,
+  /**
+   * Either the prompt itself or a file holding it, never both. `semanticIssues` enforces that, because
+   * "exactly one of" is not expressible here without a union that would wreck the error messages.
+   *
+   * `path` exists because a system prompt is prose that grows: the shipped one is nine thousand characters,
+   * and as a JSONC string that is one unreadable line, undiffable and unreviewable. A file keeps it editable
+   * and leaves the config describing configuration.
+   */
   systemPrompt: Type.Object({
     sourceVersion: Type.String({ minLength: 1 }),
-    content: Type.String({ minLength: 1 }),
+    content: Type.Optional(Type.String({ minLength: 1 })),
+    /** Relative to the install root, like every other path in this file. Read when the config is loaded. */
+    path: Type.Optional(Type.String({ minLength: 1 })),
     container: Type.Literal('system')
   }, { additionalProperties: false }),
   context: Type.Object({
