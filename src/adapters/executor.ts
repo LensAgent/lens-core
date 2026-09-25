@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, resolve } from 'node:path'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
@@ -54,6 +54,7 @@ export class ExecutorClient implements CapabilityAdapter {
   readonly id = 'executor'
   readonly #client: DynamicClient
   readonly #metadata = new grpc.Metadata()
+  readonly #sharedPaths = new Set<string>()
 
   private constructor(client: DynamicClient, readonly config: ConfigRuntime, identity?: ExecutorIdentity) {
     this.#client = client
@@ -96,8 +97,25 @@ export class ExecutorClient implements CapabilityAdapter {
     return this.call('openInFileManager', { workspace_paths: workspacePaths, path, full_access: false }, 30000, signal)
   }
 
-  validatePaths(paths: readonly string[], signal?: AbortSignal, createIfMissing = false): Promise<Json> {
-    return this.call('validateWorkspacePaths', { workspace_paths: paths, create_if_missing: createIfMissing }, 30000, signal)
+  async validatePaths(paths: readonly string[], signal?: AbortSignal, createIfMissing = false): Promise<Json> {
+    const response = await this.call('validateWorkspacePaths', { workspace_paths: paths, create_if_missing: createIfMissing }, 30000, signal)
+    const resolved = object(response).resolved_paths
+    if (Array.isArray(resolved)) await this.verifySharedPaths(resolved.filter((path): path is string => typeof path === 'string'), signal)
+    return response
+  }
+
+  sharedWorkspace(path: string): boolean { return this.#sharedPaths.has(path) }
+
+  async verifySharedPaths(paths: readonly string[], signal?: AbortSignal): Promise<void> {
+    if (this.config.current.config.executor.sharedFilesystem !== true) return
+    for (const root of paths) {
+      this.#sharedPaths.delete(root)
+      await verifySharedWorkspace(root, async (path, expected) => {
+        const response = object(await this.call('readFile', { workspace_paths: [root], path, full_access: false, max_bytes: 1024, max_lines: 2 }, 5000, signal))
+        return response.content === expected
+      })
+      this.#sharedPaths.add(root)
+    }
   }
 
   // Drops the Executor's file history for Calls that Core has physically deleted, so revertable
@@ -186,7 +204,7 @@ export function executorCapabilities(adapter: ExecutorClient): readonly Register
     definition,
     adapter,
     manifest: capabilityManifest(definition),
-    claims: (context) => claims(definition.id, object(context.arguments), context.workspacePaths)
+    claims: () => claims(definition.id)
   }))
 }
 
@@ -229,17 +247,23 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full', { command: stringSchema, args: stringArray, cwd: stringSchema, env: environmentSchema, timeout_ms: positive, output_limit_bytes: positive }, ['command'])
 ]
 
-function claims(capabilityId: string, input: Readonly<Record<string, unknown>>, paths: readonly string[]): readonly ResourceClaim[] {
-  const path = optionalString(input.path) ?? optionalString(input.cwd) ?? '.'
-  return [{ resource: pathResource(path, paths), mode: ['write_file', 'edit_file', 'terminal_command_run'].includes(capabilityId) ? 'write' : 'read' }]
+function claims(capabilityId: string): readonly ResourceClaim[] {
+  // Core cannot canonicalize a remote filesystem. Cover all aliases and command
+  // side effects in this scheduler's execution domain; concurrent reads remain safe.
+  return [{ resource: '*', mode: ['write_file', 'edit_file', 'terminal_command_run'].includes(capabilityId) ? 'write' : 'read' }]
 }
 
-// The resource name a file Capability claims for a path. Shared so revert_call names the same
-// resource its target write_file/edit_file Calls named -- claims only detect conflicts if both sides
-// spell the resource identically. Note this is a naive resolve, not a realpath: the vocabulary is
-// internally consistent rather than canonical, which is what conflict detection needs.
-export function pathResource(path: string, workspacePaths: readonly string[]): string {
-  return isAbsolute(path) ? resolve(path) : resolve(workspacePaths[0] ?? '*', path)
+export async function verifySharedWorkspace(root: string, read: (path: string, expected: string) => Promise<boolean>): Promise<void> {
+  let directory: string | undefined
+  try {
+    directory = await mkdtemp(join(root, '.lens-shared-'))
+    const path = join(directory, 'probe')
+    const expected = randomBytes(32).toString('hex')
+    await writeFile(path, expected, { mode: 0o600 })
+    if (!await read(path, expected)) fail('SHARED_WORKSPACE_REQUIRED', 409, 'Core and Executor do not share this Workspace.')
+  } finally {
+    if (directory !== undefined) await rm(directory, { recursive: true, force: true })
+  }
 }
 
 async function channelCredentials(root: string, config: HarnessConfig['executor']): Promise<grpc.ChannelCredentials> {

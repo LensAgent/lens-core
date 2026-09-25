@@ -1,8 +1,8 @@
 import { fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
-import type { ClaimContext, RegisteredCapability, ResourceClaim } from '../runtime/capabilities.js'
+import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
 import type { Store } from '../store/store.js'
-import { pathResource, type ExecutorClient } from './executor.js'
+import type { ExecutorClient } from './executor.js'
 
 // Restores files changed by previous write_file/edit_file Calls. terminal_command_run is
 // not tracked -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
@@ -77,63 +77,8 @@ export function revertCapabilities(store: Store, executor: ExecutorClient): read
     definition,
     adapter: new RevertAdapter(store, executor),
     manifest: capabilityManifest(definition),
-    claims: (context) => revertClaims(store, context)
+    claims: () => [{ resource: '*', mode: 'write' }]
   }]
-}
-
-// The paths a revert will touch are already in Core's own Store: every target is a write_file or
-// edit_file Call whose `path` argument is recorded in its input. So the claim can be narrowed to
-// those paths without asking the Executor, which keeps claim computation synchronous -- Claim
-// admission has to stay in the same critical section as the QUEUED -> EXECUTING CAS.
-//
-// The resource names come from the same helper the original write_file/edit_file Calls used, because
-// a claim only detects a conflict if both sides spell the resource identically.
-//
-// Anything unexpected -- a target that is not a file Call, a missing path, a Call from another
-// Workspace -- returns the global write claim instead of a narrower guess. A revert that claims too
-// little would run concurrently with a write to the same file.
-function revertClaims(store: Store, context: ClaimContext): readonly ResourceClaim[] {
-  const global: readonly ResourceClaim[] = [{ resource: '*', mode: 'write' }]
-  const input = record(context.arguments)
-  if (input === undefined) return global
-  const callIds = input.call_ids
-  if (!Array.isArray(callIds) || callIds.length === 0) return global
-  const resources = new Set<string>()
-  for (const entry of callIds) {
-    if (typeof entry !== 'string' || entry.length === 0) return global
-    const call = store.getCall(context.projectId, entry)
-    if (call.workspace_id !== context.workspaceId) return global
-    if (call.capability_id !== 'write_file' && call.capability_id !== 'edit_file') return global
-    // Prefer the path the Executor reported in the Result: that one is realpath-resolved, so a target
-    // reached through a symlink, junction or alias yields the same resource name as any other spelling
-    // of the same file. The request argument is only a fallback for a Call with no Result, and it is a
-    // naive resolve that cannot see through links.
-    const path = resultPath(call.result) ?? filePath(call.input)
-    if (path === undefined) return global
-    resources.add(pathResource(path, context.workspacePaths))
-  }
-  return [...resources].map((resource) => ({ resource, mode: 'write' as const }))
-}
-
-// The Executor's own resolved absolute path for the file it wrote, as returned in the Result.
-function resultPath(value: Json | undefined): string | undefined {
-  const path = record(record(value)?.content)?.relative_path
-  return typeof path === 'string' && path.length > 0 ? path : undefined
-}
-
-// Mirrors CallRuntime's originalArguments: a Call that went through policy review or user input has
-// its arguments nested under `arguments`.
-function filePath(value: Json | undefined): string | undefined {
-  const outer = record(value)
-  if (outer === undefined) return undefined
-  const inner = record('arguments' in outer && ('answer' in outer || 'prompt' in outer) ? outer.arguments : outer)
-  const path = inner?.path
-  return typeof path === 'string' && path.length > 0 ? path : undefined
-}
-
-function record(value: Json | undefined): Readonly<Record<string, Json>> | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  return value as Readonly<Record<string, Json>>
 }
 
 function object(value: Json): Readonly<Record<string, unknown>> {

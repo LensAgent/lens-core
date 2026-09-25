@@ -39,7 +39,8 @@ export class ProjectRuntimes {
     readonly sharedCapabilities: readonly RegisteredCapability[],
     readonly target: AdapterTarget,
     readonly events: EventBus,
-    readonly pinnedProjectId: string
+    readonly pinnedProjectId: string,
+    readonly sharedWorkspace: (path: string) => boolean = () => false
   ) {}
 
   get(projectId: string): ProjectRuntime {
@@ -111,7 +112,7 @@ export class ProjectRuntimes {
         const value = workspace.paths
         return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
       })
-      for (const capability of workspaceSkills(paths)) registry.register(capability)
+      for (const capability of workspaceSkills(paths.filter(path => this.sharedWorkspace(path)))) registry.register(capability)
     }
     refreshSkills()
     return {

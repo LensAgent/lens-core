@@ -85,7 +85,21 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const artifacts = new ArtifactStore(root, config.current.config.artifacts.directory, store, config.current.config.persistence?.contentStore?.mode ?? 'filesystem')
   const models = new AiModelGateway(config, target, artifacts)
   const reviewer = new AutoReviewer(models, config)
-  const lsp = new LspPool(config.current.config.lspServers ?? {})
+  if (config.current.config.executor.sharedFilesystem === true) {
+    let cursor: string | undefined
+    do {
+      const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
+      for (const project of page.items) {
+        try { await executor.verifySharedPaths(store.listWorkspaces(string(project.id)).flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])) }
+        catch { observability.record('executor', 'shared_workspace', 'failed', 0, { error_code: 'SHARED_WORKSPACE_REQUIRED' }) }
+      }
+      cursor = page.nextCursor ?? undefined
+    } while (cursor !== undefined)
+  }
+  const lsp = new LspPool(config.current.config.lspServers ?? {}, async paths => {
+    if (config.current.config.executor.sharedFilesystem !== true) throw new Error('Local LSP requires executor.sharedFilesystem and a verified shared Workspace.')
+    await executor.verifySharedPaths(paths)
+  })
   const sharedCapabilities = [
     ...executorCapabilities(executor),
     ...lspCapabilities(config.current.config.lspServers ?? {}, lsp),
@@ -105,7 +119,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       observability.record('mcp', 'discover', 'failed', 0, { server_id: serverId, error_code: errorCode(error) })
     }
   }
-  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId)
+  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, path => executor.sharedWorkspace(path))
   runtimes.get(defaultProjectId)
   runtimes.startIdleEviction()
   // Graceful stop arrives as a request on the Server's control path, not as an OS signal, so the

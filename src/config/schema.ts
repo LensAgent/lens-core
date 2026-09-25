@@ -78,6 +78,7 @@ export const ConfigSchema = Type.Object({
     graceMs: Type.Integer({ minimum: 0, maximum: 600000, default: 30000 })
   }, { additionalProperties: false })),
   executor: Type.Object({
+    sharedFilesystem: Type.Optional(Type.Boolean({ default: false })),
     address: Type.String({ minLength: 1 }),
     identityPath: Type.Optional(Type.String({ minLength: 1 })),
     tls: Type.Optional(Type.Object({

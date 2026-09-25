@@ -21,11 +21,13 @@ export class LspPool {
   readonly #clients = new Map<string, Client>()
   #closed = false
 
-  constructor(readonly servers: NonNullable<HarnessConfig['lspServers']>) {}
+  constructor(readonly servers: NonNullable<HarnessConfig['lspServers']>, readonly verifyWorkspace: (paths: readonly string[]) => Promise<void> = async () => {}) {}
 
   async request(serverId: string, workspacePaths: readonly string[], sessionId: string, method: string, params: Json, signal: AbortSignal): Promise<Json> {
     signal.throwIfAborted()
     if (this.#closed) fail('LSP_SERVER_UNAVAILABLE', 503, 'The LSP pool is closed.')
+    await this.verifyWorkspace(workspacePaths)
+    signal.throwIfAborted()
     const projectPath = this.projectPath(serverId, workspacePaths)
     assertFileUris(workspacePaths, params)
     const config = this.servers[serverId]
@@ -171,7 +173,7 @@ export function lspCapabilities(config: NonNullable<HarnessConfig['lspServers']>
     adapter,
     manifest: capabilityManifest(definition, ['read_only', 'workspace_write']),
     effect: (input) => writeMethods.has(string(object(input).method)) ? 'workspace_write' : 'read_only',
-    claims: (context) => [{ resource: context.workspacePaths[0] ?? '*', mode: writeMethods.has(string(object(context.arguments).method)) ? 'write' : 'read' }]
+    claims: (context) => [{ resource: '*', mode: writeMethods.has(string(object(context.arguments).method)) ? 'write' : 'read' }]
   }]
 }
 
