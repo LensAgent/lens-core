@@ -13,7 +13,7 @@ import type { ProjectRuntime } from '../runtime/projects.js'
 import type { ArtifactStore } from '../runtime/artifacts.js'
 import type { Observability } from '../runtime/observability.js'
 import type { ExecutorClient } from '../adapters/executor.js'
-import { resolveReasoningEffort } from '../runtime/profile.js'
+import { modelReasoningEfforts, resolveReasoningEffort } from '../runtime/profile.js'
 import { componentIdentity } from '../core/identity.js'
 
 interface Dependencies {
@@ -307,10 +307,14 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('PATCH', '/api/v1/agents/:agent_id', (request) => {
     const input = body(request)
     const current = dependencies.store.getAgent(project(request), param(request, 'agent_id'))
+    const model = optionalText(input.model_reference, 'model_reference') ?? stringValue(current.model)
+    const effort = optionalText(input.model_reasoning_effort, 'model_reasoning_effort') ?? stringValue(current.model_reasoning_effort)
+    dependencies.models.resolve(model)
+    resolveReasoningEffort(dependencies.config.current.config, model, effort)
     return { data: dependencies.store.updateAgent(project(request), param(request, 'agent_id'), expectedRevision(input.expected_revision), {
       name: optionalText(input.name, 'name', 256) ?? stringValue(current.name),
-      model: optionalText(input.model_reference, 'model_reference') ?? stringValue(current.model),
-      modelReasoningEffort: optionalText(input.model_reasoning_effort, 'model_reasoning_effort') ?? stringValue(current.model_reasoning_effort),
+      model,
+      modelReasoningEffort: effort,
       policyPreset: optionalText(input.policy_preset, 'policy_preset') ?? stringValue(current.policy_preset)
     }) }
   })
@@ -358,6 +362,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const runId = stringValue(dependencies.store.getStep(project(request), param(request, 'step_id')).run_id)
     return { data: dependencies.store.getRunGoal(project(request), runId) }
   })
+  route('GET', '/api/v1/agents/:agent_id/cache-usage', (request) => ({ data: dependencies.store.cacheUsage(project(request), param(request, 'agent_id')) }))
   route('GET', '/api/v1/agents/:agent_id/model-attempts', (request) => ({ data: dependencies.store.listAttempts(project(request), 'agent_id', param(request, 'agent_id'), page(request)) }))
   route('GET', '/api/v1/steps/:step_id/model-attempts', (request) => ({ data: dependencies.store.listAttempts(project(request), 'step_id', param(request, 'step_id'), page(request)) }))
   route('GET', '/api/v1/model-attempts/:attempt_id', (request) => ({ data: dependencies.store.getAttempt(project(request), param(request, 'attempt_id')) }))
@@ -395,7 +400,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     project(request),
     param(request, 'agent_id'),
     expectedRevision(body(request).expected_context_revision),
-    optionalText(body(request).pivot_turn_group_id, 'pivot_turn_group_id'),
+    optionalText(body(request).focus, 'focus'),
     clientSignal(request, reply)
   ) }))
   route('POST', '/api/v1/agents/:agent_id/context/fork', (request, reply) => {
@@ -404,7 +409,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const input = body(request)
     const model = optionalText(input.model_reference, 'model_reference') ?? stringValue(source.model)
     const effort = optionalText(input.model_reasoning_effort, 'model_reasoning_effort') ?? stringValue(source.model_reasoning_effort)
-    resolveReasoningEffort(dependencies.models.resolve(model).profile, effort)
+    dependencies.models.resolve(model)
+    resolveReasoningEffort(dependencies.config.current.config, model, effort)
     return reply.status(201).send({ data: dependencies.store.createContextFork(projectId, param(request, 'agent_id'), {
       throughTurnGroupId: text(input.through_turn_group_id, 'through_turn_group_id'),
       expectedContextRevision: expectedRevision(input.expected_context_revision),
@@ -415,6 +421,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('GET', '/api/v1/agents/:agent_id/context/turn-groups', (request) => ({ data: dependencies.store.listTurnGroups(project(request), param(request, 'agent_id'), page(request)) }))
   route('GET', '/api/v1/agents/:agent_id/context/projection/decisions', (request) => ({ data: dependencies.store.listProjectionDecisions(project(request), param(request, 'agent_id'), page(request)) }))
+  route('GET', '/api/v1/agents/:agent_id/context/working', (request) => ({ data: dependencies.store.workingContext(project(request), param(request, 'agent_id')) }))
+  route('GET', '/api/v1/context/:context_item_id/sources', (request) => ({ data: dependencies.store.compactionSources(project(request), param(request, 'context_item_id')) }))
 
   route('GET', '/api/v1/calls', (request) => ({ data: dependencies.store.listCalls(project(request), page(request), { ...(typeof query(request).state === 'string' ? { state: query(request).state as string } : {}) }) }))
   route('POST', '/api/v1/calls', (request, reply) => {
@@ -531,6 +539,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       model: defaults.model,
       model_reasoning_effort: defaults.modelReasoningEffort,
       policy_preset: defaults.policyPreset,
+      focus: typeof input.focus === 'string' ? input.focus : null,
       message: message ?? null
     }, 'IDEMPOTENCY_KEY_INVALID')
     const forkContext = input.fork_context
@@ -542,6 +551,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       model: defaults.model,
       modelReasoningEffort: defaults.modelReasoningEffort,
       ...(typeof input.initial_prompt === 'string' ? { initialPrompt: input.initial_prompt } : {}),
+      ...(typeof input.focus === 'string' ? { compactFocus: input.focus } : {}),
       ...(message === undefined ? {} : { initialMessage: message }),
       ingress: command
     }, clientSignal(request, reply))
@@ -639,8 +649,8 @@ function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 
   const policyPreset = typeof input.policy_preset === 'string' ? input.policy_preset : role.policyPreset
   const preset = dependencies.config.current.config.policyPresets[policyPreset]
   if (preset === undefined) fail('POLICY_PRESET_MISSING', 409, 'The selected Policy preset does not exist.')
-  const resolved = dependencies.models.resolve(model)
-  resolveReasoningEffort(resolved.profile, modelReasoningEffort)
+  dependencies.models.resolve(model)
+  resolveReasoningEffort(dependencies.config.current.config, model, modelReasoningEffort)
   const registry = dependencies.runtime(projectId).registry
   const capabilityIds = [...new Set([
     ...registry.list().filter((definition) => definition.defaultAssignment === 'all_new_agents').map((definition) => definition.id),
@@ -818,7 +828,6 @@ function loopbackAddress(address: string | undefined): boolean {
  * truth. Reasoning efforts follow the same rule the config validator applies: a Model Harness
  * Profile constrains them when one is attached, otherwise the full ladder is allowed.
  */
-const EFFORT_LADDER: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high']
 
 const EFFECT_SCOPE_DESCRIPTIONS: Readonly<Record<string, string>> = {
   read_only: 'Reads Workspace state without changing it.',
@@ -839,23 +848,19 @@ const POLICY_VALUE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 function configOptions(dependencies: Dependencies, projectId: string): Readonly<Record<string, Json>> {
   const config = dependencies.config.current.config
   const profiles = config.modelHarnessProfiles ?? {}
-  const efforts = (harnessProfile: string | undefined): readonly string[] => harnessProfile === undefined
-    ? EFFORT_LADDER
-    : profiles[harnessProfile]?.effort.allowed ?? []
   const models = Object.entries(config.providers).flatMap(([providerId, provider]) =>
     Object.entries(provider.models).map(([modelId, model]) => {
-      const allowed = efforts(model.harnessProfile)
+      const allowed = modelReasoningEfforts(config, `${providerId}/${modelId}`)
       return {
         model_reference: `${providerId}/${modelId}`,
         allowed_reasoning_efforts: allowed,
-        default_reasoning_effort: model.harnessProfile === undefined
-          ? 'medium'
-          : profiles[model.harnessProfile]?.effort.default ?? allowed[0] ?? 'medium',
+        default_reasoning_effort: allowed[0] ?? '',
         harness_profile_id: model.harnessProfile ?? '',
         harness_profile_version: model.harnessProfile === undefined ? 0 : profiles[model.harnessProfile]?.version ?? 0,
         context_window_tokens: model.contextWindowTokens,
         usage_reliable: model.usageReliable ?? null,
-        cache_supported: model.cacheSupported ?? null
+        cache_supported: (model.promptCache ?? provider.promptCache)?.mode !== undefined ? (model.promptCache ?? provider.promptCache)?.mode !== 'off' : model.cacheSupported ?? null,
+        prompt_cache: model.promptCache ?? provider.promptCache ?? null
       }
     }))
   return {
@@ -865,8 +870,6 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     model_profiles: Object.entries(profiles).map(([id, profile]) => ({
       id,
       version: profile.version,
-      allowed_reasoning_efforts: profile.effort.allowed,
-      default_reasoning_effort: profile.effort.default,
       reasoning_state_round_trip: profile.semantics.reasoningStateRoundTrip,
       thinking_continuation: profile.semantics.thinkingContinuation,
       structured_output: profile.semantics.structuredOutput,
@@ -1113,7 +1116,7 @@ function requestBody(method: string, path: string): Json | null {
     stages: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: ['tool_result_budget', 'snip', 'microcompact', 'context_collapse'] } }
   }, ['expected_context_revision'])
   if (path.endsWith('/context/preview')) return objectSchema({ expected_context_revision: revisionSchema }, ['expected_context_revision'])
-  if (path.endsWith('/context/compact')) return objectSchema({ expected_context_revision: revisionSchema, pivot_turn_group_id: stringSchema }, ['expected_context_revision'])
+  if (path.endsWith('/context/compact')) return objectSchema({ expected_context_revision: revisionSchema, focus: stringSchema }, ['expected_context_revision'])
   if (path.endsWith('/context/fork')) return objectSchema({
     through_turn_group_id: stringSchema,
     expected_context_revision: revisionSchema,
@@ -1132,6 +1135,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path.endsWith('/subagents')) return objectSchema({
     name: stringSchema,
     fork_context: { type: 'string', enum: ['full', 'compact', 'none'] },
+    focus: stringSchema,
     model_reference: stringSchema,
     model_reasoning_effort: stringSchema,
     initial_prompt: { type: 'string' },
@@ -1285,7 +1289,7 @@ function resolveProjectId(request: FastifyRequest, fallback: string): string {
 const OPAQUE_KEYS: ReadonlySet<string> = new Set([
   'inputSchema', 'outputSchema', 'input_schema', 'output_schema',
   'input', 'content', 'details', 'payload', 'preparation', 'usage', 'metadata',
-  'answer', 'prompt', 'arguments', 'structured', 'document', 'config'
+  'answer', 'prompt', 'arguments', 'structured', 'document', 'config', 'request', 'observation'
 ])
 
 // Core mints identifiers as `<entity>_<uuid>`, so the documented field name is derivable from

@@ -83,7 +83,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   }
   const scheduler = new Scheduler(config.current.config.concurrency)
   const artifacts = new ArtifactStore(root, config.current.config.artifacts.directory, store, config.current.config.persistence?.contentStore?.mode ?? 'filesystem')
-  const models = new AiModelGateway(config, target)
+  const models = new AiModelGateway(config, target, artifacts)
   const reviewer = new AutoReviewer(models, config)
   const lsp = new LspPool(config.current.config.lspServers ?? {})
   const sharedCapabilities = [
@@ -127,7 +127,10 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     observability,
     executor,
     defaultProjectId,
-    ready: () => ({ mode: blockers.size === 0 ? 'full' : 'health_only', blockers: [...blockers] }),
+    ready: () => {
+      const current = [...blockers, ...(eventLog?.failed === true ? ['event_log'] : [])]
+      return { mode: current.length === 0 ? 'full' : 'health_only', blockers: current }
+    },
     requestShutdown: () => { signalShutdown() }
   })
   await server.listen({ ...config.current.config.listen })

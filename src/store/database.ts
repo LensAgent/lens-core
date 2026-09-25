@@ -19,11 +19,17 @@ export type Sqlite = Database.Database
  * framework.
  */
 const ADDED_COLUMNS: readonly { readonly table: string; readonly column: string; readonly definition: string }[] = [
+  { table: 'calls', column: 'auto_review_json', definition: 'TEXT' },
   // Why a Run failed, not just that it did. `error_code` alone made every Provider rejection, TLS fault
   // and malformed Tool block read as one indistinguishable `RUNTIME_FAILED`, and `RunDetail.error.message`
   // could only repeat the code back.
   { table: 'runs', column: 'error_message', definition: 'TEXT' },
-  { table: 'steps', column: 'error_message', definition: 'TEXT' }
+  { table: 'steps', column: 'error_message', definition: 'TEXT' },
+  { table: 'context_items', column: 'metadata_json', definition: 'TEXT' },
+  { table: 'results', column: 'capture', definition: "TEXT NOT NULL DEFAULT 'unknown'" },
+  { table: 'results', column: 'stored', definition: "TEXT NOT NULL DEFAULT 'unknown'" },
+  { table: 'model_attempts', column: 'request_json', definition: 'TEXT' },
+  { table: 'model_attempts', column: 'observation_json', definition: 'TEXT' }
 ]
 
 function addColumns(database: Sqlite): void {
@@ -41,6 +47,22 @@ export function openDatabase(root: string, file: string): Sqlite {
     const database = new Database(path)
     database.exec(schema)
     addColumns(database)
+    // Preserve existing checklist assignments; Todo wins, then update_todo, then update_plan.
+    database.transaction(() => {
+      for (const previous of ['update_todo', 'update_plan']) {
+        database.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'todo', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
+        database.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'todo', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
+        database.prepare('DELETE FROM capability_loads WHERE capability_id = ?').run(previous)
+        database.prepare('DELETE FROM capability_assignments WHERE capability_id = ?').run(previous)
+      }
+    })()
+    database.transaction(() => {
+      for (const previous of ['slash_command_run', 'slash_command_list']) {
+        database.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'slash_command', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
+        database.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'slash_command', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
+      }
+      database.exec("DELETE FROM capability_loads WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run'); DELETE FROM capability_assignments WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run');")
+    })()
     database.prepare('INSERT OR IGNORE INTO instance(id, epoch, state_revision, created_at) VALUES (1, ?, 0, ?)')
       .run(id('instance'), now())
     return database

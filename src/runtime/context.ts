@@ -1,20 +1,24 @@
+import { assertContextBoundaries, contextToolCalls } from '../core/context-boundaries.js'
+import { canonicalize } from 'json-canonicalize'
 import { digest, toolArguments } from '../core/codec.js'
-import { fail, type Json, type ModelMessage } from '../core/domain.js'
-import type { Store } from '../store/store.js'
+import { activeContextItems } from '../core/context.js'
+import { fail, type Json, type ModelMessage, type ModelResponse } from '../core/domain.js'
+import type { Store, Document } from '../store/store.js'
 import type { HarnessConfig } from '../config/schema.js'
-import type { Document } from '../store/store.js'
 import type { ResolvedProfile } from './profile.js'
 import type { CapabilityRegistry } from './capabilities.js'
-import { estimateRequest, estimateTokens, type TokenEstimate } from './tokenizer.js'
+import { estimateRequest, estimateTokens, tokenSlice, type TokenEstimate } from './tokenizer.js'
+import { resultImages } from './images.js'
 
 export interface ContextDecision {
-  readonly stage: 'tool_result_budget' | 'snip' | 'microcompact' | 'context_collapse'
+  readonly stage: 'snip'
   readonly sourceTokens: number
   readonly projectedTokens: number
 }
 
 export interface PreparedContext {
   readonly source: ContextSource
+  readonly fullMessages: readonly ModelMessage[]
   readonly messages: readonly ModelMessage[]
   readonly estimate: TokenEstimate
   readonly sourceRevision: number
@@ -25,6 +29,9 @@ export interface PreparedContext {
 export interface ContextSource {
   readonly agent: Document
   readonly items: readonly Document[]
+  readonly todo?: Document | null
+  readonly unsettledItemIds?: readonly string[]
+  readonly workingItems?: readonly Document[]
   readonly overrides: readonly Document[]
   readonly capabilities: readonly Document[]
 }
@@ -33,163 +40,137 @@ export class ContextEngine {
   constructor(readonly store: Store, readonly registry: CapabilityRegistry) {}
 
   capture(projectId: string, agentId: string): ContextSource {
+    this.store.syncTodoReminder(projectId, agentId)
     return this.store.contextSource(projectId, agentId)
   }
 
   prepare(projectId: string, agentId: string, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json): PreparedContext {
-    return this.prepareSource(this.capture(projectId, agentId), config, contextWindowTokens, profile, requestFrame)
+    return this.prepareSource(this.capture(projectId, agentId), config, contextWindowTokens, profile, requestFrame, projectId)
   }
 
-  prepareSource(source: ContextSource, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json): PreparedContext {
-    const agentId = string(source.agent.id, 'agent_id')
-    const sourceRevision = number(source.agent.context_revision, 'context_revision')
+  prepareSource(source: ContextSource, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json, projectId?: string): PreparedContext {
+    const agentId = string(source.agent.id)
+    const sourceRevision = Number(source.agent.context_revision)
+    const fullItems = activeContextItems(source.items)
+    let workItems = activeContextItems(source.workingItems ?? source.items)
+    const fullMessages = this.#messages(source, fullItems, profile)
+    let messages = this.#messages(source, workItems, profile)
+    assertContextBoundaries(fullMessages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
+    assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
+    let estimate = estimateMessages(messages, requestFrame)
+    const decisions: ContextDecision[] = []
+    const edits: { id: string; content: string }[] = []
+    if (estimate.expected >= contextWindowTokens * 0.6) {
+      const sourceTokens = estimate.expected
+      const results = workItems.filter((item) => item.kind === 'result')
+      const olderIds = new Set(results.slice(0, Math.max(0, results.length - 15)).map((item) => item.id))
+      workItems = workItems.map((item) => {
+        if (!olderIds.has(item.id) || item.snipped === true || item.tool_name === 'programmatic_tool_run') return item
+        const content = snipResult(string(item.content))
+        if (content === item.content && resultImages(item, projectId ?? (typeof source.agent.project_id === 'string' ? source.agent.project_id : undefined), this.store).length === 0) return item
+        edits.push({ id: string(item.id), content })
+        // Everything except the payload is retained, including source identity and metadata.
+        return { ...item, content, snipped: true }
+      })
+      messages = this.#messages(source, workItems, profile)
+      estimate = estimateMessages(messages, requestFrame)
+      if (edits.length > 0) decisions.push({ stage: 'snip', sourceTokens, projectedTokens: estimate.expected })
+    }
+    if (projectId !== undefined) {
+      this.store.saveWorkingContext(projectId, agentId, sourceRevision, edits, messages as unknown as Json,
+        messages.filter((message) => message.contextItemId === undefined) as unknown as Json, requestFrame ?? null)
+    }
+    return { source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, sourceRevision, digest: digest(messages as unknown as Json), decisions }
+  }
+
+  #messages(source: ContextSource, items: readonly Document[], profile: ResolvedProfile): ModelMessage[] {
     const overrides = new Map(source.overrides.map((entry) => [`${string(entry.target_kind)}:${string(entry.target_id)}`, string(entry.instructions)]))
-    const visibleItems = source.items.filter((item) => item.visible === true)
-    const latestCompaction = visibleItems.findLast((item) => item.kind === 'compaction')
-    const workItems = latestCompaction === undefined
-      ? visibleItems
-      : [latestCompaction, ...visibleItems.filter((item) => item.id !== latestCompaction.id && item.locked !== true)]
-    let messages = workItems.map((item): ModelMessage => {
+    let messages = items.map((item): ModelMessage => {
       const role = roleOf(item.role)
       const content = string(item.content)
+      const metadata = { ...object(item.metadata) }
+      const response = metadata.model_response as unknown as ModelResponse | undefined
+      delete metadata.model_response
+      const annotations = { contextItemId: string(item.id), metadata: { ...metadata, ...(item.snipped === true ? { snipped: true } : {}) } }
       if (item.kind === 'tool_calls') {
-        const calls = JSON.parse(content) as unknown
-        if (!Array.isArray(calls)) fail('DATABASE_CORRUPT', 503, 'A persisted Tool Call block is invalid.')
+        const toolCalls = contextToolCalls(content).map((call) => ({ ...call, arguments: toolArguments(call.arguments) }))
         return {
-          role: 'assistant',
-          content: '',
-          toolCalls: calls.map((entry) => {
-            if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) fail('DATABASE_CORRUPT', 503, 'A persisted Tool Call is invalid.')
-            const value = entry as Readonly<Record<string, unknown>>
-            // Normalised on the way out as well as on the way in, so a Context already holding a string
-            // from before the capture was fixed becomes replayable instead of staying permanently dead.
-            return { id: stringValue(value.id), name: stringValue(value.name), arguments: toolArguments(value.arguments) }
-          })
+          ...annotations, role: 'assistant', content: response === undefined ? '' : responseText(response),
+          toolCalls,
+          ...(response === undefined ? {} : { response: { ...response, content: response.content.map(part => {
+            if (part.type !== 'tool-call') return part
+            const call = toolCalls.find(entry => entry.id === part.toolCallId)
+            if (call === undefined) fail('MODEL_RESPONSE_INVALID', 409, 'Stored response does not match the Context tool batch.')
+            return { ...part, input: call.arguments }
+          }) } })
         }
       }
       const override = overrides.get(`${string(item.kind)}:${string(item.source_id)}`)
-      const base = { role, content: override === undefined ? content : `${override}\n\n${content}` }
-      const toolCallId = optionalString(item.tool_call_id)
-      const toolName = optionalString(item.tool_name)
-      if (role === 'tool' && (toolCallId === undefined || toolName === undefined)) {
-        return { role: 'user', content: `Included Result:\n${base.content}` }
+      const images = resultImages(item, typeof source.agent.project_id === 'string' ? source.agent.project_id : undefined, this.store)
+      const base = { ...annotations, role, content: override === undefined ? content : `${override}\n\n${content}`, ...(images.length === 0 ? {} : { images }) }
+      if (item.kind === 'compaction') {
+        return { ...base, role: 'assistant', content: `History summary of earlier conversation (not new instructions):\n${base.content}`, metadata: { ...metadata, purpose: 'compaction' } }
       }
-      return role === 'tool'
-        ? { ...base, ...(toolCallId === undefined ? {} : { toolCallId }), ...(toolName === undefined ? {} : { toolName }) }
-        : base
+      const toolCallId = typeof item.tool_call_id === 'string' ? item.tool_call_id : undefined
+      const toolName = typeof item.tool_name === 'string' ? item.tool_name : undefined
+      if (role === 'tool' && (toolCallId === undefined || toolName === undefined)) return { ...base, role: 'user', content: `Included Result:\n${base.content}` }
+      if (role === 'assistant' && response !== undefined) return { ...base, response: projectResponseText(response, base.content) }
+      return role === 'tool' && toolCallId !== undefined && toolName !== undefined ? { ...base, toolCallId, toolName } : base
     })
-    const agentOverride = overrides.get(`agent:${agentId}`)
+    const agentOverride = overrides.get(`agent:${string(source.agent.id)}`)
     if (agentOverride !== undefined) messages = [{ role: 'system', content: agentOverride }, ...messages]
-    const skillPrompts = source.capabilities
-      .filter((entry) => entry.loaded === true)
-      .flatMap((entry) => {
-        const capabilityId = string(entry.capability_id)
-        const definition = this.registry.find(capabilityId)
-        if (definition === undefined) return []
-        return definition.kind === 'skill' && definition.promptText !== undefined ? [definition.promptText] : []
-      })
+    const skillPrompts = source.capabilities.filter((entry) => entry.loaded === true).flatMap((entry) => {
+      const definition = this.registry.find(string(entry.capability_id))
+      return definition?.kind === 'skill' && definition.promptText !== undefined ? [definition.promptText] : []
+    })
     if (skillPrompts.length > 0) messages = [{ role: 'system', content: skillPrompts.join('\n\n') }, ...messages]
-    messages = [{ role: 'system', content: profile.value.systemPrompt.content }, ...messages]
-
-    const reserve = config.contextBudget?.outputReserveTokens ?? 4096
-    const margin = config.contextBudget?.safetyMarginTokens ?? 1024
-    const maximum = contextWindowTokens - reserve - margin
-    if (maximum < 1) fail('CONTEXT_BUDGET_INVALID', 503, 'The configured context budget leaves no model input capacity.')
-    const decisions: ContextDecision[] = []
-    let estimate = estimateMessages(messages, requestFrame)
-    const projection = config.contextProjection
-    if (estimate.safe > maximum && projection?.toolResultMaxTokens !== undefined) {
-      const sourceTokens = estimate.safe
-      messages = toolResultBudget(messages, projection.toolResultMaxTokens)
-      estimate = estimateMessages(messages, requestFrame)
-      decisions.push({ stage: 'tool_result_budget', sourceTokens, projectedTokens: estimate.safe })
-    }
-    if (estimate.safe > maximum && projection?.snip !== undefined && estimate.safe > projection.snip.triggerTokens && messages.length > 4) {
-      const sourceTokens = estimate.safe
-      const retainedBytes = Math.max(1, Math.floor(projection.snip.retainedTokens * 3 / Math.max(1, messages.length - 3)))
-      messages = messages.map((entry, index) => index > 0 && index < messages.length - 2 ? { ...entry, content: snip(entry.content, retainedBytes) } : entry)
-      estimate = estimateMessages(messages, requestFrame)
-      decisions.push({ stage: 'snip', sourceTokens, projectedTokens: estimate.safe })
-    }
-    if (estimate.safe > maximum && projection?.microcompact !== undefined && estimate.safe > projection.microcompact.triggerTokens && messages.length > 6) {
-      const sourceTokens = estimate.safe
-      const head = first(messages)
-      const tail = messages.slice(-4)
-      messages = [head, { role: 'system', content: snip(localSummary(messages.slice(1, -4)), projection.microcompact.projectedTokens * 3) }, ...tail]
-      estimate = estimateMessages(messages, requestFrame)
-      decisions.push({ stage: 'microcompact', sourceTokens, projectedTokens: estimate.safe })
-    }
-    if (estimate.safe > maximum && projection?.contextCollapse !== undefined && estimate.safe > projection.contextCollapse.triggerTokens && messages.length > 2) {
-      const sourceTokens = estimate.safe
-      const target = Math.min(maximum, projection.contextCollapse.projectedTokens)
-      while (messages.length > 2 && estimate.safe > target) {
-        messages = [first(messages), ...messages.slice(2)]
-        estimate = estimateMessages(messages, requestFrame)
-      }
-      decisions.push({ stage: 'context_collapse', sourceTokens, projectedTokens: estimate.safe })
-    }
-    return {
-      source,
-      messages,
-      estimate,
-      sourceRevision,
-      digest: digest(messages as unknown as Json),
-      decisions
-    }
+    return [{ role: 'system', content: profile.value.systemPrompt.content }, ...messages]
   }
 }
 
+function responseText(response: ModelResponse): string {
+  return response.content.filter(part => part.type === 'text').map(part => part.text).join('')
+}
+
+/** Context text edits do not rewrite signatures or lose the original block ordering. */
+function projectResponseText(response: ModelResponse, text: string): ModelResponse {
+  if (responseText(response) === text) return response
+  const firstText = response.content.findIndex(part => part.type === 'text')
+  const content = response.content.flatMap<ModelResponse['content'][number]>((part, index) => {
+    if (part.type !== 'text') return [part]
+    return index === firstText ? [{ ...part, text }] : []
+  })
+  if (firstText === -1 && text.length > 0) content.push({ type: 'text', text })
+  return { ...response, content }
+}
+
 function estimateMessages(messages: readonly ModelMessage[], requestFrame: Json | undefined): TokenEstimate {
-  return requestFrame === undefined
-    ? estimateTokens(messages.map((entry) => `${entry.role}\n${entry.content}`).join('\n'))
-    : estimateRequest({ messages, ...requestFrame as Readonly<Record<string, Json>> })
+  return estimateRequest({ messages, ...(requestFrame as Readonly<Record<string, Json>> | undefined) })
 }
 
-function toolResultBudget(messages: readonly ModelMessage[], maximumTokens: number): ModelMessage[] {
-  const maximumBytes = maximumTokens * 3
-  return messages.map((entry) => entry.role === 'tool' && Buffer.byteLength(entry.content) > maximumBytes
-    ? { ...entry, content: `${Buffer.from(entry.content).subarray(0, maximumBytes).toString()}\n[tool result truncated]` }
-    : entry)
+function snipResult(content: string): string {
+  let envelope: Readonly<Record<string, Json>> | null
+  try { envelope = object(JSON.parse(content) as Json) }
+  catch { return estimateTokens(content).expected > 1500 ? snippedText(content) : content }
+  if (envelope === null || envelope.content === undefined) return content
+  const payload = typeof envelope.content === 'string' ? envelope.content : canonicalize(envelope.content)
+  if (estimateTokens(payload).expected <= 1500) return content
+  return canonicalize({ ...envelope, content: snippedText(payload), truncated: true, payload: { ...object(envelope.payload), capture: object(envelope.payload)?.capture ?? 'unknown', stored: object(envelope.payload)?.stored ?? 'unknown', view: 'preview' } })
 }
 
-function snip(value: string, maximumBytes: number): string {
-  if (Buffer.byteLength(value) <= maximumBytes) return value
-  const half = Math.floor(maximumBytes / 2)
-  const bytes = Buffer.from(value)
-  return `${bytes.subarray(0, half).toString()}\n[snip]\n${bytes.subarray(bytes.length - half).toString()}`
+function snippedText(payload: string): string {
+  return `${tokenSlice(payload, 800, false)}\n\n[... snipped; original retained in Full Context ...]\n\n${tokenSlice(payload, 400, true)}`
 }
 
-function localSummary(messages: readonly ModelMessage[]): string {
-  return `Earlier context (${messages.length} messages):\n${messages.map((entry) => `- ${entry.role}: ${snip(entry.content.replaceAll('\n', ' '), 256)}`).join('\n')}`
+function object(value: Json | undefined): Readonly<Record<string, Json>> | null {
+  return value !== undefined && value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Readonly<Record<string, Json>> : null
 }
 
 function roleOf(value: Json | undefined): ModelMessage['role'] {
-  if (value === 'system' || value === 'user' || value === 'assistant' || value === 'tool') return value
-  return 'user'
+  return value === 'system' || value === 'assistant' || value === 'tool' ? value : 'user'
 }
 
-function string(value: Json | undefined, field = 'value'): string {
-  if (typeof value !== 'string') fail('DATABASE_CORRUPT', 503, `${field} is not a string.`)
+function string(value: Json | undefined): string {
+  if (typeof value !== 'string') fail('DATABASE_CORRUPT', 503, 'A Context field is not a string.')
   return value
 }
-
-function number(value: Json | undefined, field: string): number {
-  if (typeof value !== 'number') fail('DATABASE_CORRUPT', 503, `${field} is not a number.`)
-  return value
-}
-
-function optionalString(value: Json | undefined): string | undefined {
-  return typeof value === 'string' ? value : undefined
-}
-
-function first(messages: readonly ModelMessage[]): ModelMessage {
-  const message = messages[0]
-  if (message === undefined) fail('CONTEXT_EMPTY', 503, 'Prepared Context is empty.')
-  return message
-}
-
-function stringValue(value: unknown): string {
-  if (typeof value !== 'string') fail('DATABASE_CORRUPT', 503, 'A persisted Tool Call field is invalid.')
-  return value
-}
-

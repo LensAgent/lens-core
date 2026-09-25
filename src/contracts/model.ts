@@ -1,8 +1,20 @@
 import type { Json } from './domain.js'
+import type { AssistantModelMessage } from 'ai'
+
+/** Completed, ordered SDK content; signatures and encrypted state remain opaque. */
+export interface ModelResponse {
+  readonly route: string
+  readonly content: Exclude<AssistantModelMessage['content'], string>
+}
 
 export interface ModelMessage {
   readonly role: 'system' | 'user' | 'assistant' | 'tool'
   readonly content: string
+  readonly response?: ModelResponse
+  readonly images?: readonly ModelImage[]
+  readonly contextItemId?: string
+  // Source annotations (including cache-prefix flags) survive Working Context transformations.
+  readonly metadata?: Readonly<Record<string, Json>>
   readonly toolCallId?: string
   readonly toolName?: string
   readonly toolCalls?: readonly {
@@ -10,6 +22,11 @@ export interface ModelMessage {
     readonly name: string
     readonly arguments: Json
   }[]
+}
+
+export interface ModelImage {
+  readonly projectId: string
+  readonly artifactId: string
 }
 
 export interface ModelTool {
@@ -27,23 +44,20 @@ export interface ModelToolBridgeInput {
   readonly parentProviderCallId?: string
 }
 
-export interface ProgrammaticToolCalling {
-  readonly capabilityIds: readonly string[]
-  readonly maxToolCalls: number
-  execute(input: ModelToolBridgeInput, signal: AbortSignal | undefined): Promise<Json>
-}
-
 export interface ModelRequest {
   readonly model: string
+  readonly cacheIdentity?: string
+  readonly toolChoice?: 'none'
   readonly messages: readonly ModelMessage[]
   readonly tools: readonly ModelTool[]
   readonly reasoningEffort: string | null
   readonly maxOutputTokens?: number
-  readonly programmaticToolCalling?: ProgrammaticToolCalling
   readonly signal: AbortSignal
 }
 
 export type ModelStreamEvent =
+  | { readonly type: 'response'; readonly response: ModelResponse }
+  | { readonly type: 'providerWarnings'; readonly warnings: Json }
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'thinking'; readonly text: string }
   | { readonly type: 'toolStart'; readonly ordinal: number; readonly id: string; readonly name: string }
@@ -65,7 +79,7 @@ export type ModelStreamEvent =
       readonly output: Json
       readonly providerExecuted?: boolean
     }
-  | { readonly type: 'usage'; readonly inputTokens: number; readonly outputTokens: number }
+  | { readonly type: 'usage'; readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens?: number; readonly cacheWriteTokens?: number; readonly uncachedInputTokens?: number }
   | { readonly type: 'end'; readonly reason: string }
 
 export interface ModelGateway {

@@ -13,7 +13,6 @@ pnpm install
 pnpm run typecheck
 pnpm run lint
 pnpm run build
-pnpm run secret-scan
 pnpm run dev
 ```
 
@@ -28,6 +27,14 @@ node dist/entry/node.js
 
 Executor 需要独立启动；`pnpm run dev` 不会自动启动它。
 
+## 图片输入
+
+`view_image({ "path": "截图.png" })` 通过 Executor 读取工作区图片，支持 PNG、JPEG、GIF、WebP，单张不超过 5 MiB；路径权限与 `read_file` 一致。新 Agent 默认加载该工具，已有 Agent 可通过 Capability 分配和加载启用。需要同时更新 Core 和 Executor（`core-executor-rpc: 5`），并选择支持图片输入的模型。
+
+工具和 MCP 返回的图片保存为 Artifact，在下一次模型请求中作为图片内容发送；PTC 子调用的图片也会随根结果传递。图片只以 Artifact 文件持久化；Full Context 仅保存 Artifact ID，Working Context 的图片项仅保存 projectId/artifactId，MIME 和 SHA-256 留在 Artifact 元数据中。Working Context 的 Snip 可以移除较早的图片，手动 Include Result 会重新附带图片。请求快照也只保存 Artifact ID 引用；发送模型请求前才在内存中加载、校验并编码图片字节，不把 base64 或 data URL 回写到 Context、数据库或请求诊断。图片预算目前按每张约 4096 token 估算，实际消耗由模型决定。
+
+本阶段提供工具图片输入，不包含聊天附件上传入口、图片生成、音频或视频。
+
 ## 文档
 
 2026-09-19 之前的架构设计、Context、计划、研究、审查、日期快照及相关生成物已归档到 `waste/2026-09-19/`，不再作为当前规范。
@@ -37,8 +44,9 @@ Executor 需要独立启动；`pnpm run dev` 不会自动启动它。
 - [AGENTS.md](./AGENTS.md) — 仓库级工程与 Agent 工作规则。
 - [CLAUDE.md](./CLAUDE.md) — Claude Code 的最小入口。
 - [CONTEXT.md](./CONTEXT.md) — 当前术语、事实边界与工程共享语境。
-- [docs/2026-09-19/current-system-architecture.md](./docs/2026-09-19/current-system-architecture.md) — 基于当前源码与 CodeGraph 重建的系统架构快照。
-- [docs/DOCUMENT-LIFECYCLE.md](./docs/DOCUMENT-LIFECYCLE.md) — 文档治理与归档规则。
+- [docs/2026-09-19-01/current-system-architecture.md](./docs/2026-09-19-01/current-system-architecture.md) — 基于 `5195e0a` 源码与 CodeGraph 重建的系统架构快照。
+- [docs/2026-09-21-01/code-quality-review.md](./docs/2026-09-21-01/code-quality-review.md) — 基于 `e7325fd` 的模型、上下文、工具 schema、外部接入及 HTTP 质量审查、根因和修复建议；建议尚未实施。
+- [docs/document-lifecycle.md](./docs/document-lifecycle.md) — 文档命名、治理与归档规则。
 - [waste/manifest.md](./waste/manifest.md) — 历史归档清单。
 
 不要根据 `waste/` 中的历史资料推断当前行为；需要确认时直接检查当前代码和可执行证据。

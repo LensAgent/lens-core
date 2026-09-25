@@ -141,6 +141,8 @@ CREATE TABLE IF NOT EXISTS model_attempts (
   config_digest TEXT NOT NULL,
   context_revision INTEGER NOT NULL CHECK (context_revision >= 0),
   request_digest TEXT NOT NULL,
+  request_json TEXT,
+  observation_json TEXT,
   preparation_json TEXT NOT NULL,
   usage_json TEXT,
   error_code TEXT,
@@ -196,6 +198,7 @@ CREATE TABLE IF NOT EXISTS calls (
   outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
   outcome_unknown INTEGER NOT NULL CHECK (outcome_unknown IN (0, 1)),
   auto_review_passed INTEGER CHECK (auto_review_passed IN (0, 1)),
+  auto_review_json TEXT,
   revision INTEGER NOT NULL CHECK (revision >= 0),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -204,6 +207,8 @@ CREATE TABLE IF NOT EXISTS calls (
 CREATE UNIQUE INDEX IF NOT EXISTS calls_by_provider_call ON calls(attempt_id, provider_call_id) WHERE provider_call_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS results (
+  capture TEXT NOT NULL DEFAULT 'unknown' CHECK (capture IN ('complete', 'partial', 'unknown')),
+  stored TEXT NOT NULL DEFAULT 'unknown' CHECK (stored IN ('full', 'unknown')),
   id TEXT PRIMARY KEY,
   call_id TEXT NOT NULL UNIQUE REFERENCES calls(id) ON DELETE CASCADE,
   outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
@@ -281,6 +286,39 @@ CREATE TABLE IF NOT EXISTS context_overrides (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(agent_id, target_kind, target_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS todo_reminder_state (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  last_context_rowid INTEGER NOT NULL DEFAULT 0,
+  pending_tokens INTEGER NOT NULL DEFAULT 0 CHECK (pending_tokens >= 0)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS working_context_items (
+  context_item_id TEXT PRIMARY KEY REFERENCES context_items(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  source_revision INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  snipped INTEGER NOT NULL DEFAULT 0 CHECK (snipped IN (0, 1))
+) STRICT;
+CREATE INDEX IF NOT EXISTS working_context_agent ON working_context_items(agent_id);
+
+CREATE TABLE IF NOT EXISTS working_contexts (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  source_revision INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  digest TEXT NOT NULL,
+  prefixes_json TEXT NOT NULL DEFAULT '[]',
+  messages_json TEXT,
+  request_frame_json TEXT,
+  updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS context_compactions (
+  context_item_id TEXT PRIMARY KEY REFERENCES context_items(id) ON DELETE CASCADE,
+  source_revision INTEGER NOT NULL,
+  covered_item_ids_json TEXT NOT NULL,
+  focus TEXT
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS projection_decisions (

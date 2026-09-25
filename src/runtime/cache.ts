@@ -1,71 +1,136 @@
-import { digest } from '../core/codec.js'
-import type { Json, ModelMessage, ModelTool } from '../core/domain.js'
-import { estimateTokens } from './tokenizer.js'
+import { assertContextBoundaries } from '../core/context-boundaries.js'
+import type { Json, ModelMessage } from '../core/domain.js'
 
-export interface CachePlanEntry {
+export interface PrefixEntry {
   readonly ordinal: number
-  readonly container: 'message' | 'tool'
-  readonly stability: 'stable' | 'dynamic' | 'unknown'
-  readonly tokens: number
-  readonly digest: string
   readonly prefixDigest: string
-  readonly prefixReachable: boolean
-  readonly breakpoint: boolean
+  readonly prefixTokens: number
+  readonly blocks: number
+}
+export interface CacheCandidate {
+  readonly ordinal: number
+  readonly kind: 'tools' | 'system' | 'summary' | 'user' | 'tool_group' | 'tail' | 'user_mark' | 'lookback_anchor'
+  readonly status: 'applied' | 'rejected'
+  readonly reason: string | null
 }
 
-export interface CachePlan {
-  readonly status: 'planned' | 'disabled'
-  readonly fingerprintVersion: 1
-  readonly providerVisibleFingerprint: string
-  readonly barrierOrdinal: number | null
-  readonly hintsApplied: false
-  readonly entries: readonly CachePlanEntry[]
-}
-
-export function planCache(
-  messages: readonly ModelMessage[],
-  tools: readonly ModelTool[],
-  enabled: boolean,
-  minimumTokens: number,
-  maximumBreakpoints: number,
-  stability: Readonly<Record<string, 'stable' | 'dynamic' | 'unknown'>>
-): CachePlan {
-  const segments = [
-    ...messages.map((message) => ({
-      container: 'message' as const,
-      stability: stability[message.role === 'system' ? 'system' : 'context'] ?? 'unknown',
-      value: message as unknown as Json
-    })),
-    ...tools.map((tool) => ({ container: 'tool' as const, stability: stability.tools ?? 'unknown', value: tool as unknown as Json }))
-  ]
-  let prefix = ''
-  let barrier: number | null = null
-  let breakpoints = 0
-  const entries = segments.map((segment, ordinal): CachePlanEntry => {
-    const segmentDigest = digest(segment.value)
-    prefix = digest([prefix, segmentDigest])
-    if (barrier === null && segment.stability !== 'stable') barrier = ordinal
-    const tokens = estimateTokens(JSON.stringify(segment.value)).expected
-    const reachable = barrier === null
-    const breakpoint = enabled && reachable && tokens >= minimumTokens && breakpoints < maximumBreakpoints
-    if (breakpoint) breakpoints += 1
-    return {
-      ordinal,
-      container: segment.container,
-      stability: segment.stability,
-      tokens,
-      digest: segmentDigest,
-      prefixDigest: prefix,
-      prefixReachable: reachable,
-      breakpoint
-    }
-  })
-  return {
-    status: enabled ? 'planned' : 'disabled',
-    fingerprintVersion: 1,
-    providerVisibleFingerprint: digest(segments.map((segment) => segment.value)),
-    barrierOrdinal: barrier,
-    hintsApplied: false,
-    entries
+/** Select semantic cuts, never an interior of a tool protocol group. */
+export function selectCacheBreakpoints(messages: readonly ModelMessage[], entries: readonly PrefixEntry[], options: {
+  readonly mode: string; readonly maximum: number; readonly minimum: number
+  readonly positions: readonly string[]; readonly supported: readonly boolean[]; readonly toolsTokens: number; readonly hasTools: boolean; readonly ttl: '5m' | '1h'
+  readonly previous?: Json | undefined
+}) {
+  const legal = new Set(assertContextBoundaries(messages).legalCuts)
+  const candidates: { ordinal: number; kind: CacheCandidate['kind']; priority: number }[] = []
+  const add = (ordinal: number, kind: CacheCandidate['kind'], priority: number): void => { if (ordinal >= 0) candidates.push({ ordinal, kind, priority }) }
+  if (options.hasTools) candidates.push({ ordinal: -1, kind: 'tools', priority: 50 })
+  add(messages.findLastIndex((m) => m.role === 'system'), 'system', 70)
+  add(messages.findLastIndex((m) => m.metadata?.purpose === 'compaction'), 'summary', 60)
+  add(messages.findLastIndex((m) => m.role === 'user' && m.metadata?.purpose !== 'todo_reminder'), 'user', 65)
+  add(messages.findLastIndex((m, i) => m.role === 'tool' && legal.has(i + 1)), 'tool_group', 80)
+  add(messages.length - 1, 'tail', 100)
+  for (const [ordinal, message] of messages.entries()) {
+    if (userCacheMark(message)) add(ordinal, 'user_mark', 95)
   }
+  const previous = record(options.previous)
+  const oldEntries = previous?.entries
+  const oldPoints = previous?.breakpoints
+  const last = entries.at(-1)
+  if (options.mode === 'anthropic' && Array.isArray(oldEntries) && Array.isArray(oldPoints) && last !== undefined) {
+    for (const value of oldPoints as readonly Json[]) {
+      if (typeof value !== 'number') continue
+      const old = record((oldEntries as readonly Json[])[value])
+      const current = entries[value]
+      // A moving tail cannot find this old write through Anthropic's 20-block window.
+      if (current !== undefined && old?.prefixDigest === current.prefixDigest && last.blocks - current.blocks > 20) add(value, 'lookback_anchor', 90)
+    }
+  }
+  const selected = new Set<number>()
+  const reports: CacheCandidate[] = []
+  for (const candidate of candidates.sort((a, b) => b.priority - a.priority || b.ordinal - a.ordinal)) {
+    const message = messages[candidate.ordinal]
+    const entry = entries[candidate.ordinal]
+    const explicit = options.mode === 'anthropic' || options.mode === 'openai-explicit'
+    const mark = message === undefined ? undefined : cacheMark(message, options.mode)
+    let reason = !explicit ? 'cache_mode' : candidate.kind === 'user_mark' && mark?.error !== null ? mark?.error ?? 'invalid_user_mark' : !legal.has(candidate.ordinal + 1) ? 'inside_tool_group'
+      : candidate.ordinal === -1 ? (options.mode !== 'anthropic' || !options.positions.includes('tool') ? 'unsupported_position' : options.toolsTokens < options.minimum ? 'below_minimum' : selected.size >= options.maximum ? 'breakpoint_budget' : null)
+      : !options.supported[candidate.ordinal] ? 'unsupported_block'
+      : !options.positions.includes(message?.role === 'system' ? 'system' : 'message') ? 'unsupported_position'
+      : (entry?.prefixTokens ?? 0) < options.minimum ? 'below_minimum'
+      : selected.has(candidate.ordinal) ? 'duplicate_position'
+      : selected.size >= options.maximum ? 'breakpoint_budget' : null
+    if (reason === null && options.mode === 'anthropic') {
+      const marked = [...selected, candidate.ordinal].sort((a, b) => a - b).flatMap((ordinal) => {
+        const item = messages[ordinal]
+        const ttl = item === undefined ? undefined : cacheMark(item, options.mode).ttl
+        return ttl === undefined ? [] : [ttl]
+      })
+      const short = marked.indexOf('5m')
+      if (short >= 0 && marked.slice(short + 1).includes('1h')) reason = 'ttl_order'
+    }
+    reports.push({ ordinal: candidate.ordinal, kind: candidate.kind, status: reason === null ? 'applied' : 'rejected', reason })
+    if (reason === null) selected.add(candidate.ordinal)
+  }
+  const breakpoints = [...selected].sort((a, b) => a - b)
+  const ttls: Record<string, '5m' | '1h'> = {}
+  for (const ordinal of breakpoints) {
+    const explicitTtl = (index: number) => messages[index] === undefined ? undefined : cacheMark(messages[index], options.mode).ttl
+    ttls[ordinal] = breakpoints.some((index) => index <= ordinal && explicitTtl(index) === '5m') ? '5m'
+      : breakpoints.some((index) => index >= ordinal && explicitTtl(index) === '1h') ? '1h' : options.ttl
+  }
+  return { breakpoints, candidates: reports, ttls }
+}
+
+export function userCacheMark(message: ModelMessage): boolean {
+  const options = record(message.metadata?.providerOptions)
+  const anthropic = record(options?.anthropic)
+  const openai = record(options?.openai)
+  return message.metadata?.cache_prefix === true || anthropic?.cacheControl !== undefined || anthropic?.cache_control !== undefined || openai?.promptCacheBreakpoint !== undefined
+}
+
+export function cacheMark(message: ModelMessage, mode: string): { error: string | null; ttl?: '5m' | '1h' } {
+  const options = record(message.metadata?.providerOptions)
+  const anthropic = record(options?.anthropic)
+  const openai = record(options?.openai)
+  const control = anthropic?.cacheControl ?? anthropic?.cache_control
+  const point = openai?.promptCacheBreakpoint
+  if (control !== undefined) {
+    if (mode !== 'anthropic') return { error: 'user_mark_provider_mismatch' }
+    const value = record(control)
+    if (value?.type !== 'ephemeral' || (value.ttl !== undefined && value.ttl !== '5m' && value.ttl !== '1h')) return { error: 'invalid_user_mark' }
+    return { error: null, ...(value.ttl === undefined ? {} : { ttl: value.ttl }) }
+  }
+  if (point !== undefined && (mode !== 'openai-explicit' || record(point)?.mode !== 'explicit')) return { error: 'invalid_user_mark' }
+  return { error: null }
+}
+
+/** Local reusable-prefix estimates are not server hit counts. */
+export function compareCachePrefix(previous: Json | undefined, current: {
+  readonly entries: readonly { readonly prefixDigest: string; readonly prefixTokens: number }[]
+  readonly model?: string; readonly systemDigest?: string; readonly toolsDigest?: string; readonly routeDigest?: string
+  readonly toolsTokens?: number; readonly historyKinds?: readonly string[]; readonly snippedIds?: readonly string[]
+  readonly historyIds?: readonly string[]; readonly requestOptionsDigest?: string
+}) {
+  const plan = record(record(previous)?.cache_plan)
+  const entries = plan?.entries
+  if (!Array.isArray(entries)) return { comparison: 'unavailable', unchangedPrefixMessages: 0, unchangedPrefixTokens: 0, reasons: ['no_previous_request'] }
+  let count = 0
+  while (count < current.entries.length && count < entries.length && record((entries as readonly Json[])[count])?.prefixDigest === current.entries[count]?.prefixDigest) count += 1
+  const reasons: string[] = []
+  for (const [field, reason] of [['model', 'model_switch'], ['routeDigest', 'route_change'], ['systemDigest', 'system_change'], ['toolsDigest', 'tool_schema_change'], ['requestOptionsDigest', 'request_options_change']] as const) {
+    if (current[field] !== undefined && plan?.[field] !== current[field]) reasons.push(reason)
+  }
+  const oldSnips = Array.isArray(plan?.snippedIds) ? plan.snippedIds : []
+  if (current.snippedIds?.some((id) => !oldSnips.includes(id))) reasons.push('snip')
+  const oldIds = Array.isArray(plan?.historyIds) ? plan.historyIds : []
+  if (current.historyKinds?.some((kind, i) => kind === 'compaction' && !oldIds.includes(current.historyIds?.[i] ?? ''))) reasons.push('compact')
+  if (current.historyKinds?.some((kind, i) => kind === 'todo_reminder' && !oldIds.includes(current.historyIds?.[i] ?? ''))) reasons.push('todo_reminder')
+  if (reasons.length === 0) reasons.push(count === entries.length && count === current.entries.length ? 'unchanged' : count === entries.length ? 'append' : 'history_edit')
+  return { comparison: 'available', unchangedPrefixMessages: count,
+    unchangedPrefixTokens: current.entries[count - 1]?.prefixTokens ?? (plan?.model === current.model && plan?.routeDigest === current.routeDigest && plan?.toolsDigest === current.toolsDigest ? current.toolsTokens ?? 0 : 0),
+    firstChangedMessage: count < Math.max(entries.length, current.entries.length) ? count : null, reasons }
+}
+
+export function record(value: Json | undefined): Readonly<Record<string, Json>> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Readonly<Record<string, Json>> : undefined
 }

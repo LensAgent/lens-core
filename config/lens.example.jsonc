@@ -23,6 +23,15 @@
   "providers": {
     "openai": {
       "adapter": "@ai-sdk/openai",
+      // Declare the exact effort strings accepted by your endpoint. Lens sends the selected
+      // value unchanged, including "none"; it does not infer thinking modes or budgets.
+      // A Model reasoningEfforts list replaces this Provider list. The first entry is
+      // the model picker's initial choice; roles below explicitly select their own effort.
+      "reasoningEfforts": ["medium", "none", "minimal", "low", "high"],
+      // Model promptCache overrides this Provider default. Explicit modes require Provider/model support.
+      "promptCache": { "mode": "implicit" },
+      // Optional compactionThresholdTokens here sets a Provider default. A Model value overrides it.
+      // When both are omitted: max(contextWindowTokens - 25000, contextWindowTokens * 0.95).
       "options": { "apiKey": { "env": "OPENAI_API_KEY", "optional": true } },
       "models": { "gpt-5": { "contextWindowTokens": 400000 } }
     }
@@ -33,7 +42,7 @@
       "model": "openai/gpt-5",
       "modelReasoningEffort": "high",
       "policyPreset": "Write",
-      "capabilities": ["capability_search", "programmatic_tool_run", "system_echo", "read_file", "write_file", "edit_file", "glob", "grep", "terminal_command_run", "git_run", "internet_search", "update_plan", "ask_user", "compact", "subagent_create", "subagent_message", "subagent_broadcast", "subagent_wait"],
+      "capabilities": ["capability_search", "programmatic_tool_run", "system_echo", "read_file", "view_image", "write_file", "edit_file", "glob", "grep", "terminal_command_run", "todo", "ask_user", "subagent_create", "subagent_message", "subagent_broadcast", "subagent_wait"],
       "contextStrategy": "default",
       "providerRouting": { "retryMaxAttempts": 2, "fallback": [] }
     },
@@ -41,7 +50,7 @@
       "model": "openai/gpt-5",
       "modelReasoningEffort": "medium",
       "policyPreset": "Write",
-      "capabilities": ["capability_search", "programmatic_tool_run", "system_echo", "read_file", "write_file", "edit_file", "glob", "grep", "terminal_command_run", "git_run", "internet_search", "update_plan", "ask_user", "subagent_wait"],
+      "capabilities": ["capability_search", "programmatic_tool_run", "system_echo", "read_file", "view_image", "write_file", "edit_file", "glob", "grep", "terminal_command_run", "todo", "ask_user", "subagent_wait"],
       "contextStrategy": "default",
       "providerRouting": { "retryMaxAttempts": 2, "fallback": [] }
     },
@@ -65,27 +74,26 @@
   "tokenizer": { "mode": "universal_tel", "version": 1 },
   "policyPresets": {
     "Read": { "capabilities": {
-      "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "glob": "read_only", "grep": "read_only", "git_run": "read_only", "internet_search": "external", "subagent_wait": "read_only"
+      "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "view_image": "read_only", "glob": "read_only", "grep": "read_only", "subagent_wait": "read_only"
     } },
     "Write": { "capabilities": {
-      "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "write_file": "workspace_write", "edit_file": "workspace_write", "glob": "read_only", "grep": "read_only", "terminal_command_run": "external", "git_run": "workspace_write", "internet_search": "external", "update_plan": "workspace_write", "update_todo": "workspace_write", "ask_user": "read_only", "compact": "ask", "subagent_create": "workspace_write", "subagent_message": "workspace_write", "subagent_broadcast": "workspace_write", "subagent_wait": "read_only", "slash_command_list": "read_only", "slash_command_run": "ask"
+      "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "view_image": "read_only", "write_file": "workspace_write", "edit_file": "workspace_write", "glob": "read_only", "grep": "read_only", "terminal_command_run": "external", "todo": "workspace_write", "ask_user": "read_only", "subagent_create": "workspace_write", "subagent_message": "workspace_write", "subagent_broadcast": "workspace_write", "subagent_wait": "read_only", "slash_command": "ask"
     } }
   },
   "concurrency": { "instanceMax": 8, "perStepMax": 4, "perAdapterMax": 4 },
   "worker": { "timeoutMs": 120000, "outputLimitBytes": 1048576 },
   "contextBudget": { "outputReserveTokens": 8192, "safetyMarginTokens": 2048 },
+  // User controls which slash commands the LLM may discover and invoke.
+  "localPtc": { "timeoutMs": 30000, "maxToolCalls": 32 },
+  "slashCommands": { "llmVisible": [] },
   "capabilityInput": { "catalogMaxTokens": 4096, "searchResultMaxTokens": 4096 },
-  "contextProjection": {
-    "toolResultMaxTokens": 8192,
-    "snip": { "triggerTokens": 64000, "retainedTokens": 32000 },
-    "microcompact": { "triggerTokens": 96000, "projectedTokens": 48000 },
-    "contextCollapse": { "triggerTokens": 128000, "projectedTokens": 64000 },
-    "stageVersion": "v1"
-  },
-  "compaction": { "preservedSegmentTokens": 16000, "preservedSegmentBytes": 262144, "summaryMaxTokens": 8192 },
+  // Working Context Snip starts at 60% of the model window. Keep the newest 15 tool results;
+  // older results over 1500 estimated tokens retain 800 head + 400 tail tokens.
+  // Compaction retains at least 5000 tokens at whole-message/tool-exchange boundaries.
+  "compaction": { "summaryMaxTokens": 8192 },
   "autoReview": { "timeoutMs": 30000, "goalMaxBytes": 32768 },
   "executive": { "verification": [] },
-  "providerPromptCache": { "enabled": false, "minimumEligiblePrefixTokens": 1024, "maximumBreakpoints": 4 },
+  "providerPromptCache": { "enabled": true, "minimumEligiblePrefixTokens": 1024, "maximumBreakpoints": 4 },
   "historyRetention": { "purgeMode": "manual", "purgeArchivedAfterDays": null },
   "snapshot": { "maxRuntimeEntities": 50000, "pageSizeDefault": 100, "pageSizeMax": 500 },
   "sse": { "heartbeatIntervalMs": 15000, "maxBufferedEvents": 1024, "maxBufferedBytes": 1048576 }

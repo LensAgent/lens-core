@@ -122,12 +122,22 @@ export class ExecutorClient implements CapabilityAdapter {
     // change in its own file history for a later revert_call. Core never sees the file bytes or
     // their object ids -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
-    if (invocation.capabilityId === 'read_file') return result(await this.call('readFile', { ...common, path: string(input.path) }, 30000, invocation.signal))
+    if (invocation.capabilityId === 'read_file') return result(await this.call('readFile', {
+      ...common, path: string(input.path), start_line: optionalNumber(input.start_line) ?? 1,
+      max_lines: optionalNumber(input.max_lines) ?? 2000, max_bytes: optionalNumber(input.max_bytes) ?? 65536,
+      offset: optionalNumber(input.offset) ?? 0
+    }, 30000, invocation.signal))
+    if (invocation.capabilityId === 'view_image') {
+      const image = object(await this.call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
+      const bytes = Buffer.from(string(image.data), 'base64')
+      return { capture: 'complete', content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length },
+        artifacts: [{ name: string(input.path).split(/[\\/]/).pop() ?? 'image', mediaType: string(image.media_type), bytes }] }
+    }
     if (invocation.capabilityId === 'write_file') {
       return result(await this.call('writeFile', { ...common, ...change, path: string(input.path), content: bounded(text(input.content), 'content') }, 30000, invocation.signal))
     }
     if (invocation.capabilityId === 'edit_file') {
-      return result(await this.call('editFile', { ...common, ...change, path: string(input.path), old_string: string(input.old_string), new_string: bounded(text(input.new_string), 'new_string'), replace_all: input.replace_all === true }, 30000, invocation.signal))
+      return result(await this.call('editFile', { ...common, ...change, path: string(input.path), old_string: bounded(string(input.old_string), 'old_string'), new_string: bounded(text(input.new_string), 'new_string'), replace_all: input.replace_all === true }, 30000, invocation.signal))
     }
     if (invocation.capabilityId === 'glob') return result(await this.call('glob', { ...common, pattern: string(input.pattern), path: optionalString(input.path) ?? '.', include_hidden: input.include_hidden === true, max_results: optionalNumber(input.max_results) ?? 1000 }, 30000, invocation.signal))
     if (invocation.capabilityId === 'grep') return result(await this.call('grep', {
@@ -145,12 +155,6 @@ export class ExecutorClient implements CapabilityAdapter {
       const timeout = optionalNumber(input.timeout_ms) ?? worker.timeoutMs
       return processResult(await this.call('runCommand', { ...common, command: string(input.command), args: strings(input.args), cwd: optionalString(input.cwd) ?? '.', env: stringRecord(input.env), timeout_ms: timeout, output_limit_bytes: optionalNumber(input.output_limit_bytes) ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
     }
-    if (invocation.capabilityId === 'git_run') {
-      const timeout = optionalNumber(input.timeout_ms) ?? worker.timeoutMs
-      return processResult(await this.call('gitRun', { ...common, args: strings(input.args), cwd: optionalString(input.cwd) ?? '.', timeout_ms: timeout, output_limit_bytes: optionalNumber(input.output_limit_bytes) ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
-    }
-    if (invocation.capabilityId === 'internet_search') return result(await this.call('internetSearch', { query: string(input.query), max_results: optionalNumber(input.max_results) ?? 5 }, 30000, invocation.signal))
-    if (invocation.capabilityId === 'open_in_file_manager') return result(await this.call('openInFileManager', { ...common, path: optionalString(input.path) ?? '.' }, 30000, invocation.signal))
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
   }
 
@@ -158,11 +162,21 @@ export class ExecutorClient implements CapabilityAdapter {
     const invoke = this.#client[method]
     if (invoke === undefined) fail('EXECUTOR_PROTOCOL_ERROR', 503, `Executor RPC ${method} is unavailable.`)
     return new Promise((resolveResult, reject) => {
-      const call = invoke.call(this.#client, request, this.#metadata, { deadline: Date.now() + timeoutMs }, (error, response) => {
-        if (error !== null) reject(new ExecutorCallError(error.details || error.message, error.code))
-        else resolveResult(jsonValue(response))
-      })
-      signal?.addEventListener('abort', () => call.cancel(), { once: true })
+      signal?.throwIfAborted()
+      let call: grpc.ClientUnaryCall | undefined
+      const abort = (): void => { call?.cancel() }
+      signal?.addEventListener('abort', abort, { once: true })
+      try {
+        call = invoke.call(this.#client, request, this.#metadata, { deadline: Date.now() + timeoutMs }, (error, response) => {
+          signal?.removeEventListener('abort', abort)
+          if (error !== null) reject(new ExecutorCallError(error.details || error.message, error.code))
+          else resolveResult(jsonValue(response))
+        })
+        if (signal?.aborted === true) call.cancel()
+      } catch (error) {
+        signal?.removeEventListener('abort', abort)
+        throw error
+      }
     })
   }
 }
@@ -180,9 +194,9 @@ const stringSchema = { type: 'string', minLength: 1 } as const
 const stringArray = { type: 'array', items: { type: 'string' } } as const
 const environmentSchema = { type: 'object', additionalProperties: { type: 'string' } } as const
 const positive = { type: 'integer', minimum: 1 } as const
-const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, internet_search: 262144, grep: 2097152, open_in_file_manager: 4096 }
+const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, grep: 2097152 }
 const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultAssignment']>> = {
-  read_file: 'all_new_agents', write_file: 'all_new_agents', edit_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents', open_in_file_manager: 'none'
+  read_file: 'all_new_agents', view_image: 'all_new_agents', write_file: 'all_new_agents', edit_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
 }
 
 /**
@@ -190,33 +204,34 @@ const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultA
  *
  * Every Executor Capability used to be `deferred`, so a new Agent's loaded set held no way to see the
  * Workspace at all. Deferred loading is meant to keep rarely-used tool schemas out of the prompt, and
- * for `git_run` or `internet_search` that is right -- but an Agent cannot decide whether it needs to
+ * for `terminal_command_run` that is right -- but an Agent cannot decide whether it needs to
  * look at the files before it has looked at the files. Asked "does a PowerShell script run during the
  * VM build", one searched the catalogue for a VM-build capability, found none, and asked the user to
  * describe their setup -- while the answer sat in a Packer template two `glob` calls away. The failure
  * is structural, not a bad guess: discovery only works when the Agent knows what to look for, and the
  * first question about an unfamiliar Workspace is exactly when it does not.
  *
- * Three schemas is the whole cost. Writing, running commands and reaching the network stay deferred:
+ * Four schemas is the whole cost. Writing, running commands and reaching the network stay deferred:
  * those are decisions an Agent makes *after* reading, when it does know what it is looking for.
  */
-const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'glob', 'grep'])
+const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'glob', 'grep'])
 const definitions: readonly CapabilityDefinition[] = [
-  definition('read_file', 'Read file', 'Read UTF-8 file content inside the Workspace.', 'read_only', { path: stringSchema }, ['path']),
-  definition('write_file', 'Write file', 'Write UTF-8 file content inside the Workspace.', 'workspace_write', { path: stringSchema, content: { type: 'string' } }, ['path', 'content']),
-  definition('edit_file', 'Edit file', 'Replace exact text inside a Workspace file.', 'workspace_write', { path: stringSchema, old_string: stringSchema, new_string: { type: 'string' }, replace_all: { type: 'boolean' } }, ['path', 'old_string', 'new_string']),
+  definition('read_file', 'Read file', 'Read a UTF-8 text file. Defaults to the first 2000 lines or 64 KiB. Use start_line (1-based) to select a section, or pass next_offset as offset to continue, including within long lines. Do not combine a nonzero offset with start_line > 1. Content preserves original line endings; eof indicates whether more bytes remain. Binary files are rejected.', 'read_only', {
+    path: stringSchema, start_line: { ...positive, maximum: Number.MAX_SAFE_INTEGER },
+    max_lines: { ...positive, maximum: 10000 }, max_bytes: { type: 'integer', minimum: 4, maximum: 262144 },
+    offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER }
+  }, ['path']),
+  definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only', { path: stringSchema }, ['path']),
+  definition('write_file', 'Write file', 'Create or overwrite a UTF-8 file atomically, creating parent directories as needed. Existing file permissions are preserved. Use edit_file for targeted changes; previous bytes are recorded for revert_call.', 'workspace_write', { path: stringSchema, content: { type: 'string' } }, ['path', 'content']),
+  definition('edit_file', 'Edit file', 'Replace literal text in a UTF-8 file without interpreting replacement syntax. old_string must match exactly once unless replace_all is true; include surrounding context to disambiguate. Preserve the file line endings in old_string and new_string. Writes are atomic and recorded for revert_call.', 'workspace_write', { path: stringSchema, old_string: stringSchema, new_string: { type: 'string' }, replace_all: { type: 'boolean' } }, ['path', 'old_string', 'new_string']),
   definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only', { pattern: stringSchema, path: stringSchema, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 } }, ['pattern']),
-  definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files.', 'read_only', { pattern: stringSchema, path: stringSchema, glob: stringSchema, literal: { type: 'boolean' }, case_sensitive: { type: 'boolean' }, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 }, max_bytes_per_file: { ...positive, maximum: 10485760 } }, ['pattern']),
-  definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full', { command: stringSchema, args: stringArray, cwd: stringSchema, env: environmentSchema, timeout_ms: positive, output_limit_bytes: positive }, ['command']),
-  definition('git_run', 'Run Git', 'Run Git arguments inside the Workspace.', 'full', { args: stringArray, cwd: stringSchema, timeout_ms: positive, output_limit_bytes: positive }, ['args']),
-  definition('internet_search', 'Search internet', 'Search public web pages.', 'external', { query: stringSchema, max_results: { ...positive, maximum: 20 } }, ['query']),
-  definition('open_in_file_manager', 'Open in file manager', 'Open a Workspace path in the operating system file manager.', 'external', { path: stringSchema }, [])
+  definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only', { pattern: stringSchema, path: stringSchema, glob: stringSchema, literal: { type: 'boolean' }, case_sensitive: { type: 'boolean' }, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 }, max_bytes_per_file: { type: 'integer', minimum: 4, maximum: 10485760 } }, ['pattern']),
+  definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full', { command: stringSchema, args: stringArray, cwd: stringSchema, env: environmentSchema, timeout_ms: positive, output_limit_bytes: positive }, ['command'])
 ]
 
 function claims(capabilityId: string, input: Readonly<Record<string, unknown>>, paths: readonly string[]): readonly ResourceClaim[] {
-  if (capabilityId === 'internet_search') return [{ resource: 'network', mode: 'read' }]
   const path = optionalString(input.path) ?? optionalString(input.cwd) ?? '.'
-  return [{ resource: pathResource(path, paths), mode: ['write_file', 'edit_file', 'terminal_command_run', 'git_run'].includes(capabilityId) ? 'write' : 'read' }]
+  return [{ resource: pathResource(path, paths), mode: ['write_file', 'edit_file', 'terminal_command_run'].includes(capabilityId) ? 'write' : 'read' }]
 }
 
 // The resource name a file Capability claims for a path. Shared so revert_call names the same
@@ -256,7 +271,8 @@ function definition(id: string, title: string, description: string, effect: Capa
 }
 
 function result(content: Json): CapabilityOutput {
-  return { content }
+  const value = object(content)
+  return { content, capture: value.truncated === true ? 'partial' : value.truncated === false ? 'complete' : 'unknown' }
 }
 
 function bounded(value: string, field: string): string {
@@ -272,6 +288,7 @@ function processResult(content: Json): CapabilityOutput {
   const failed = exitCode !== 0 || signal !== undefined
   return {
     content,
+    capture: value.stdout_truncated === true || value.stderr_truncated === true ? 'partial' : value.stdout_truncated === false && value.stderr_truncated === false ? 'complete' : 'unknown',
     ...(failed ? { outcome: 'failed', errorCode: signal === 'TIMEOUT' ? 'WORKER_TIMEOUT' : signal === 'CANCELLED' ? 'WORKER_CANCELLED' : 'WORKER_EXIT_NONZERO' } : {})
   }
 }

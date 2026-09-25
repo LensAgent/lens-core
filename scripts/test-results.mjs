@@ -1,0 +1,510 @@
+import { ExecutorClient } from '../src/adapters/executor.ts'
+import { McpAdapter } from '../src/adapters/mcp.ts'
+import { writeFile, readFile, unlink } from 'node:fs/promises'
+import { gzipSync } from 'node:zlib'
+import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
+import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { canonicalize } from 'json-canonicalize'
+import { openDatabase } from '../src/store/database.ts'
+import { Store } from '../src/store/store.ts'
+import { EventBus } from '../src/runtime/events.ts'
+import { ArtifactStore } from '../src/runtime/artifacts.ts'
+import { CallRuntime } from '../src/runtime/calls.ts'
+import { Scheduler } from '../src/runtime/scheduler.ts'
+import { ContextEngine } from '../src/runtime/context.ts'
+import { resolveProfile } from '../src/runtime/profile.ts'
+import { storeOutput } from '../src/runtime/results.ts'
+import { estimateTokens } from '../src/runtime/tokenizer.ts'
+import { resultImages, materializeImages, imageReference } from '../src/runtime/images.ts'
+
+// Run with: pnpm exec tsx --test scripts/test-results.mjs
+const omission = '\n\n[... result truncated; full content is stored in artifacts ...]\n\n'
+const { AbortSignal, AbortController } = globalThis
+
+test('image Results survive storage, Yield, Include and reject corrupt bytes and cross-project references', async t => {
+  const f = await fixture(t)
+  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII=', 'base64')
+  const { call } = await f.dispatch({ content: { path: 'pixel.png' }, artifacts: [{ name: 'pixel.png', mediaType: 'image/png', bytes }] })
+  f.yieldResult(call)
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const item = source.items.at(-1)
+  const images = resultImages(item, f.project.id, f.store)
+  assert.equal(images.length, 1)
+  assert.deepEqual(Object.keys(images[0]).sort(), ['artifactId', 'projectId'])
+  assert.deepEqual(resultImages({ ...item, snipped: true }, f.project.id, f.store), [])
+  assert.deepEqual(resultImages({ ...item, kind: 'message' }, f.project.id, f.store), [])
+  const context = new ContextEngine(f.store, { find: () => undefined })
+  const messages = context.prepare(f.project.id, f.agent.id, {}, 100000, resolveProfile({})).messages
+  assert.deepEqual(messages.at(-1).images, images)
+  assert.ok(!JSON.stringify(messages).includes(bytes.toString('base64')))
+  f.store.includeResult(f.project.id, f.store.getCall(f.project.id, call.id).result.id, f.agent.id, f.store.getAgent(f.project.id, f.agent.id).context_revision)
+  const included = context.prepare(f.project.id, f.agent.id, {}, 100000, resolveProfile({})).messages.at(-1)
+  assert.equal(included.role, 'user')
+  assert.deepEqual(included.images, images)
+  const compiled = [{ role: 'user', content: [{ type: 'image', image: imageReference(images[0]) }] }]
+  const materialized = await materializeImages(compiled, messages, f.artifacts)
+  assert.equal(materialized[0].content[0].image, `data:image/png;base64,${bytes.toString('base64')}`)
+  const persisted = f.db.prepare('SELECT messages_json FROM working_contexts WHERE agent_id = ?').get(f.agent.id).messages_json
+  assert.deepEqual(JSON.parse(persisted).at(-1).images, images)
+  const full = f.db.prepare('SELECT content FROM context_items WHERE id = ?').get(item.id).content
+  assert.deepEqual(JSON.parse(full).artifacts, [images[0].artifactId])
+  for (const snapshot of [persisted, full, JSON.stringify(compiled), JSON.stringify(messages)]) {
+    assert.ok(!snapshot.includes(bytes.toString('base64')))
+    assert.ok(!snapshot.includes('data:image/'))
+  }
+  const other = f.store.createProject('other', [f.root])
+  assert.throws(() => resultImages(item, other.id, f.store))
+  const artifact = f.store.getArtifact(f.project.id, images[0].artifactId)
+  await writeFile(f.artifacts.resolve(artifact.relative_path), gzipSync(Buffer.from('corrupt')))
+  await assert.rejects(materializeImages(compiled, messages, f.artifacts), { code: 'ARTIFACT_INTEGRITY_FAILED' })
+})
+
+test('PTC image attachments persist without clipping raw results; parent references reuse stored images', async t => {
+  const f = await fixture(t)
+  const { result } = await f.dispatch({ content: '汉'.repeat(20000), artifacts: [{ name: 'image', mediaType: 'image/png', bytes: Buffer.from([137, 80, 78, 71]) }] }, 'program')
+  assert.equal(result.outcome, 'success')
+  assert.equal(result.truncated, false)
+  const saved = f.store.getResult(f.project.id, result.id)
+  assert.equal(saved.artifacts.length, 1)
+  const parent = await storeOutput(f.project.id, { content: 'selected', artifactReferences: [saved.artifacts[0].id] }, f.artifacts, false)
+  assert.deepEqual(parent.artifacts, [saved.artifacts[0].id])
+  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, 1)
+  const oversized = await f.dispatch({ content: {}, artifacts: [{ name: 'large', mediaType: 'image/png', bytes: Buffer.alloc(5 * 1024 * 1024 + 1) }] })
+  assert.equal(oversized.result.error_code, 'IMAGE_TOO_LARGE')
+})
+
+test('Executor and MCP images share the Result pipeline and older images can be snipped', async t => {
+  const f = await fixture(t)
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII='
+  const image = await ExecutorClient.prototype.execute.call({ config: { current: { config: { worker: {} } } }, call: async (method, request) => {
+    assert.equal(method, 'viewImage')
+    assert.deepEqual(request, { workspace_paths: [f.root], full_access: false, path: 'pixel.png' })
+    return { data, media_type: 'image/png' }
+  } }, { capabilityId: 'view_image', arguments: { path: 'pixel.png' }, workspacePaths: [f.root], signal: AbortSignal.timeout(1000) })
+  const first = await f.dispatch(image)
+  f.yieldResult(first.call)
+  const mcp = new McpAdapter('test', { call: async () => ({ content: [{ type: 'text', text: 'screenshot' }, { type: 'image', mimeType: 'image/png', data }] }) })
+  const second = await f.dispatch(await mcp.execute({ capabilityId: 'mcp:test/screenshot', arguments: {}, signal: AbortSignal.timeout(1000) }))
+  f.yieldResult(second.call)
+  for (let i = 0; i < 15; i++) f.yieldResult((await f.dispatch({ content: `later result ${i}` })).call)
+  const context = new ContextEngine(f.store, { find: () => undefined })
+  const prepared = context.prepare(f.project.id, f.agent.id, {}, 10000, resolveProfile({}))
+  assert.equal(prepared.fullMessages.flatMap(m => m.images ?? []).length, 2)
+  assert.equal(prepared.messages.flatMap(m => m.images ?? []).length, 0)
+  assert.equal(prepared.decisions[0].stage, 'snip')
+  assert.equal(context.prepare(f.project.id, f.agent.id, {}, 10000, resolveProfile({})).messages.flatMap(m => m.images ?? []).length, 0)
+})
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'lens-results-'))
+  const db = openDatabase(root, 'test.db')
+  const events = new EventBus('test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
+  const store = new Store(db, events)
+  const project = store.createProject('test', [root])
+  const workspace = store.listWorkspaces(project.id)[0]
+  const task = store.createTask(project.id, 'test')
+  const session = store.createSession(project.id, task.id, 'test')
+  const agent = store.createAgent(project.id, {
+    taskId: task.id, sessionId: session.id, workspaceId: workspace.id,
+    name: 'test', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read',
+    capabilities: {}, loadedCapabilities: []
+  })
+  store.enqueueMessage(project.id, agent.id, 'test goal')
+  const run = store.claimRun(project.id, agent.id)
+  for (const pending of run.pending) store.consumePending(project.id, pending.id)
+  const artifacts = new ArtifactStore(root, 'artifacts', store, 'filesystem')
+  const scheduler = new Scheduler({ instanceMax: 4, perStepMax: 4, perAdapterMax: 4 })
+  const runtimes = []
+  t.after(async () => {
+    await Promise.all(runtimes.map(runtime => runtime.close()))
+    await store.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  let ordinal = 0
+  function createCall(source = 'llm', capabilityId = 'test_tool') {
+    const current = ordinal++
+    return store.createCall(project.id, {
+      workspaceId: workspace.id, agentId: agent.id, stepId: run.step.id,
+      source, capabilityId, providerCallId: `tool-${current}`, callOrdinal: current,
+      arguments: {}, effect: 'read_only', state: 'QUEUED'
+    })
+  }
+  function runtime(execute, artifactStore = artifacts) {
+    const registry = {
+      get: () => ({ adapterId: 'test', outputLimitBytes: 1 }),
+      claims: () => [], execute
+    }
+    const result = new CallRuntime(store, registry, scheduler, artifactStore, events)
+    runtimes.push(result)
+    return result
+  }
+  async function dispatch(output, source = 'llm', artifactStore = artifacts) {
+    const call = createCall(source)
+    const calls = runtime(async () => output, artifactStore)
+    calls.dispatch(project.id, call.id)
+    await calls.waitAll(project.id, [call.id], AbortSignal.timeout(5000))
+    return { call, result: store.getCall(project.id, call.id).result }
+  }
+  function yieldResult(call) {
+    store.appendToolCalls(project.id, agent.id, run.step.id, [{ id: call.provider_call_id, name: call.capability_id, arguments: call.input }])
+    store.yieldResults(project.id, agent.id, [call.id])
+    const item = store.contextSource(project.id, agent.id).items.at(-1)
+    return JSON.parse(item.content)
+  }
+  return { store, project, agent, artifacts, createCall, runtime, dispatch, yieldResult, db, root, run }
+}
+
+for (const [label, unit, count] of [['ASCII', 'abcd', 12000], ['CJK', '汉', 12000], ['emoji', '😀', 6000]]) {
+  test(`${label}: 12000 boundary, full storage and 2000+500 preview`, async t => {
+    const f = await fixture(t)
+    const exact = unit.repeat(count)
+    assert.equal(estimateTokens(exact).expected, 12000)
+    const short = await storeOutput(f.project.id, { content: exact }, f.artifacts)
+    assert.equal(short.content, exact)
+    assert.equal(short.truncated, false)
+    assert.deepEqual(short.artifacts, [])
+    const full = exact + unit
+    const result = await storeOutput(f.project.id, { content: full }, f.artifacts)
+    assert.equal(result.truncated, true)
+    const [head, tail] = result.content.split(omission)
+    assert.equal(estimateTokens(head).expected, 2000)
+    assert.equal(estimateTokens(tail).expected, 500)
+    assert.ok(full.startsWith(head))
+    assert.ok(full.endsWith(tail))
+    assert.ok(head.isWellFormed() && tail.isWellFormed())
+    assert.equal((await f.artifacts.read(f.store.getArtifact(f.project.id, result.artifacts[0]))).toString(), full)
+  })
+}
+
+test('mixed Unicode retains exact endpoints without splitting surrogate pairs', async t => {
+  const f = await fixture(t)
+  const full = ('start 中 e\u0301 😀 code_123! \n').repeat(2500) + '末尾_END'
+  const result = await storeOutput(f.project.id, { content: full }, f.artifacts)
+  const [head, tail] = result.content.split(omission)
+  assert.ok(estimateTokens(head).expected <= 2000)
+  assert.ok(estimateTokens(tail).expected <= 500)
+  assert.ok(full.startsWith(head) && full.endsWith(tail))
+  assert.ok(head.isWellFormed() && tail.isWellFormed())
+  assert.ok(tail.endsWith('末尾_END'))
+})
+
+test('byte size no longer triggers clipping below the token threshold', async t => {
+  const f = await fixture(t)
+  const full = ' '.repeat(70000) + 'small'
+  const { result } = await f.dispatch({ content: full })
+  assert.equal(result.content, full)
+  assert.equal(result.truncated, false)
+})
+
+test('large JSON and attachments survive, Yield and Include use the same envelope', async t => {
+  const f = await fixture(t)
+  const full = { records: '汉'.repeat(20000), last: 'original JSON' }
+  const attachment = Buffer.from('attachment'.repeat(10000))
+  const { call, result } = await f.dispatch({ content: full, artifacts: [{ name: 'extra.txt', mediaType: 'text/plain', bytes: attachment }] })
+  assert.equal(result.outcome, 'success')
+  assert.equal(result.truncated, true)
+  const view = f.yieldResult(call)
+  assert.equal(view.outcome, 'success')
+  assert.equal(view.error_code, null)
+  assert.equal(view.error_message, null)
+  assert.equal(view.outcome_unknown, false)
+  assert.equal(view.call_id, call.id)
+  assert.equal(view.result_id, result.id)
+  assert.equal(view.artifacts.length, 2)
+  const saved = f.store.getResult(f.project.id, result.id).artifacts
+  const body = saved.find(a => a.name === 'result.json')
+  assert.equal((await f.artifacts.read(body)).toString(), canonicalize(full))
+  assert.deepEqual(JSON.parse((await f.artifacts.read(body)).toString()), full)
+  assert.deepEqual(await f.artifacts.read(saved.find(a => a.name === 'extra.txt')), attachment)
+  const included = f.store.includeResult(f.project.id, result.id, f.agent.id, f.store.getAgent(f.project.id, f.agent.id).context_revision)
+  assert.deepEqual(JSON.parse(included.content), view)
+  const context = new ContextEngine(f.store, { find: () => undefined })
+  const config = { contextBudget: { outputReserveTokens: 100, safetyMarginTokens: 100 } }
+  const prepared = context.prepare(f.project.id, f.agent.id, config, 100000, resolveProfile(config))
+  assert.deepEqual(JSON.parse(prepared.messages.find(m => m.role === 'tool').content), view)
+})
+
+test('errors and cancellation retain their terminal metadata in Context', async t => {
+  const f = await fixture(t)
+  const failed = f.createCall()
+  const runtime = f.runtime(async () => { throw Object.assign(new Error('missing file'), { code: 'ENOENT' }) })
+  runtime.dispatch(f.project.id, failed.id)
+  await runtime.waitAll(f.project.id, [failed.id], AbortSignal.timeout(5000))
+  const error = f.yieldResult(failed)
+  assert.equal(error.outcome, 'failed')
+  assert.equal(error.error_code, 'ENOENT')
+  assert.equal(error.error_message, 'missing file')
+  const cancelled = f.createCall()
+  f.store.startCall(f.project.id, cancelled.id)
+  f.store.decideCall(f.project.id, cancelled.id, 'cancel')
+  const cancellation = f.yieldResult(cancelled)
+  assert.equal(cancellation.outcome, 'cancelled')
+  assert.equal(cancellation.error_code, 'CALL_CANCELLED')
+  assert.equal(cancellation.outcome_unknown, true)
+})
+
+test('the Call cannot publish a preview before full-body storage succeeds', async t => {
+  const f = await fixture(t)
+  let release
+  let reached
+  const gate = new Promise(resolve => { release = resolve })
+  const saving = new Promise(resolve => { reached = resolve })
+  const full = '汉'.repeat(12001)
+  const runtime = f.runtime(async () => ({ content: full }), {
+    async save(projectId, outputs) {
+      assert.equal(Buffer.from(outputs[0].bytes).toString(), full)
+      reached()
+      await gate
+      return f.artifacts.save(projectId, outputs)
+    }
+  })
+  const call = f.createCall()
+  runtime.dispatch(f.project.id, call.id)
+  await saving
+  assert.equal(f.store.getCall(f.project.id, call.id).state, 'RUNNING')
+  assert.equal(f.store.getCall(f.project.id, call.id).result, null)
+  release()
+  await runtime.waitAll(f.project.id, [call.id], AbortSignal.timeout(5000))
+  assert.equal(f.yieldResult(call).truncated, true)
+})
+
+test('storage failure fails the Call instead of publishing an unrecoverable preview', async t => {
+  const f = await fixture(t)
+  const { call, result } = await f.dispatch({ content: '汉'.repeat(12001) }, 'llm', {
+    async save() { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }) }
+  })
+  assert.equal(result.outcome, 'failed')
+  const view = f.yieldResult(call)
+  assert.equal(view.error_code, 'ENOSPC')
+  assert.deepEqual(view.artifacts, [])
+  assert.equal(view.truncated, false)
+})
+
+test('PTC nested calls keep raw JSON and skip Artifact storage', async t => {
+  const f = await fixture(t)
+  const full = { content: '汉'.repeat(20000), tail: 'raw' }
+  const { result } = await f.dispatch({ content: full }, 'program', {
+    save() { assert.fail('PTC must not enter the Result storage/preview pipeline') }
+  })
+  assert.equal(result.outcome, 'success')
+  assert.deepEqual(result.content, full)
+  assert.equal(result.truncated, false)
+  assert.equal(f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.kind === 'result').length, 0)
+})
+
+test('PTC root Yield retains its existing protocol result', async t => {
+  const f = await fixture(t)
+  const call = f.createCall('llm', 'programmatic_tool_run')
+  const full = { output: '汉'.repeat(15000) }
+  f.store.startCall(f.project.id, call.id)
+  f.store.completeCall(f.project.id, call.id, 'success', full)
+  assert.deepEqual(f.yieldResult(call), { content: full, artifacts: [], truncated: false })
+})
+
+
+function reader(f, agentId = f.agent.id) {
+  const kernel = new KernelAdapter(f.store, {}, {}, () => {}, async () => {}, async () => {}, undefined, f.artifacts)
+  return { kernel, call: (capabilityId, args) => kernel.execute({ capabilityId, arguments: args,
+    projectId: f.project.id, agentId, signal: AbortSignal.timeout(5000) }).then(r => r.content) }
+}
+
+test('history and Artifact tools retrieve omitted middle content without re-execution or new Artifacts', async t => {
+  const f = await fixture(t)
+  const body = 'a'.repeat(30000) + 'MIDDLE_ERROR 汉😀' + 'b'.repeat(30000)
+  const { call } = await f.dispatch({ content: body, capture: 'partial' })
+  const envelope = f.yieldResult(call)
+  assert.deepEqual(envelope.payload, { capture: 'partial', stored: 'full', view: 'preview' })
+  const { kernel, call: read } = reader(f)
+  assert.ok(kernelCapabilities(kernel).filter(x => ['history_read', 'history_search', 'artifact_read', 'artifact_search'].includes(x.definition.id)).every(x => x.definition.effect === 'read_only'))
+  const search = await read('history_search', { query: 'artifacts' })
+  const item = search.matches.find(x => x.kind === 'result')
+  assert.ok(item)
+  f.db.prepare('UPDATE context_items SET locked = 1 WHERE id = ?').run(item.context_item_id)
+  const history = await read('history_read', { context_item_id: item.context_item_id })
+  assert.equal(history.locked, true)
+  let historyText = history.content
+  let pageOffset = history.next_offset
+  while (pageOffset !== null) {
+    const page = await read('history_read', { context_item_id: item.context_item_id, offset: pageOffset, digest: history.digest })
+    historyText += page.content
+    pageOffset = page.next_offset
+  }
+  assert.ok(historyText.includes(envelope.artifacts[0]))
+  const id = envelope.artifacts[0]
+  const found = await read('artifact_search', { artifact_id: id, query: 'MIDDLE_ERROR' })
+  assert.equal(found.matches[0].offset, 30000)
+  assert.equal(found.capture, 'partial')
+  const page = await read('artifact_read', { artifact_id: id, offset: 30000, limit: 30, sha256: found.sha256 })
+  assert.ok(page.content.startsWith('MIDDLE_ERROR 汉😀'))
+  assert.equal(page.integrity, 'verified')
+  const before = f.store.listArtifacts(f.project.id, { limit: 100 }).items.length
+  await f.dispatch({ content: page, capture: 'complete' })
+  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, before)
+  await assert.rejects(async () => read('history_read', { context_item_id: item.context_item_id, digest: 'stale' }), { code: 'HISTORY_CHANGED' })
+  await assert.rejects(async () => read('artifact_read', { artifact_id: id, limit: 20000 }), { code: 'INVALID_INPUT' })
+})
+
+test('history visibility and Artifact grants are enforced for reads and searches', async t => {
+  const f = await fixture(t)
+  const { call } = await f.dispatch({ content: 'secret'.repeat(10000) })
+  const envelope = f.yieldResult(call)
+  const item = f.store.contextSource(f.project.id, f.agent.id).items.at(-1)
+  const { call: read } = reader(f)
+  f.db.prepare('UPDATE context_items SET visible = 0 WHERE id = ?').run(item.id)
+  assert.equal((await read('history_search', { query: 'secret' })).matches.length, 0)
+  await assert.rejects(async () => read('history_read', { context_item_id: item.id }), { code: 'HISTORY_NOT_ACCESSIBLE' })
+  for (const name of ['artifact_read', 'artifact_search']) {
+    await assert.rejects(async () => read(name, { artifact_id: envelope.artifacts[0], query: 'secret' }), { code: 'ARTIFACT_NOT_ACCESSIBLE' })
+  }
+  f.db.prepare('UPDATE context_items SET visible = 1 WHERE id = ?').run(item.id)
+  const agent = f.store.getAgent(f.project.id, f.agent.id)
+  const other = f.store.createAgent(f.project.id, { taskId: agent.task_id, sessionId: agent.session_id, workspaceId: agent.workspace_id,
+    name: 'other', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  await assert.rejects(async () => reader(f, other.id).call('artifact_read', { artifact_id: envelope.artifacts[0] }), { code: 'ARTIFACT_NOT_ACCESSIBLE' })
+  await assert.rejects(async () => reader(f, other.id).call('history_read', { context_item_id: item.id }), { code: 'HISTORY_NOT_ACCESSIBLE' })
+  f.store.finishStep(f.project.id, f.run.step.id, 'success')
+  f.store.forkContext(f.project.id, f.agent.id, other.id, item.ordinal)
+  const inherited = await reader(f, other.id).call('artifact_read', { artifact_id: envelope.artifacts[0], limit: 10 })
+  assert.equal(inherited.integrity, 'verified')
+
+})
+
+test('Artifact ranges preserve UTF-8, search chunk boundaries and paginate without duplicate matches', async t => {
+  const f = await fixture(t)
+  const body = 'a'.repeat(16382) + '汉😀needle' + 'b'.repeat(17000) + 'needle'
+  const [id] = await f.artifacts.save(f.project.id, [{ name: 'test', mediaType: 'text/plain', bytes: Buffer.from(body) }])
+  const artifact = f.store.getArtifact(f.project.id, id)
+  const hit = await f.artifacts.search(artifact, '汉😀needle', 0, 1)
+  assert.equal(hit.matches[0].offset, 16382)
+  const first = await f.artifacts.search(artifact, 'needle', 0, 1)
+  assert.equal(first.has_more, true)
+  const second = await f.artifacts.search(artifact, 'needle', first.next_offset, 1)
+  assert.equal(second.matches.length, 1)
+  assert.ok(second.matches[0].offset > first.matches[0].offset)
+  assert.equal(second.has_more, false)
+  let offset = 16382
+  let text = ''
+  while (text.length < '汉😀needle'.length) {
+    const part = await f.artifacts.readRange(artifact, offset, 4)
+    text += part.content
+    assert.ok(part.end_offset > offset)
+    offset = part.end_offset
+  }
+  assert.ok(text.startsWith('汉😀needle'))
+  assert.ok(!text.includes('�'))
+  const aligned = await f.artifacts.readRange(artifact, 16383, 8)
+  assert.equal(aligned.offset, 16385)
+  assert.ok(aligned.content.startsWith('😀'))
+})
+
+test('Artifact full and partial reads reject corrupt, missing, oversized and cancelled objects', async t => {
+  const f = await fixture(t)
+  const [id] = await f.artifacts.save(f.project.id, [{ name: 'test', mediaType: 'text/plain', bytes: Buffer.from('verified content') }])
+  const artifact = f.store.getArtifact(f.project.id, id)
+  const path = f.artifacts.resolve(artifact.relative_path)
+  const original = await readFile(path)
+  await assert.rejects(f.artifacts.readRange({ ...artifact, sha256: 'wrong' }, 0, 4), { code: 'ARTIFACT_INTEGRITY_FAILED' })
+  await writeFile(path, gzipSync(Buffer.alloc(100000)))
+  await assert.rejects(f.artifacts.readRange(artifact, 0, 4), { code: 'ARTIFACT_INTEGRITY_FAILED' })
+  await writeFile(path, Buffer.from('invalid gzip'))
+  await assert.rejects(f.artifacts.read(artifact), { code: 'ARTIFACT_INTEGRITY_FAILED' })
+  await writeFile(path, original)
+  await assert.rejects(f.artifacts.readRange({ ...artifact, size_bytes: 64 * 1024 * 1024 + 1 }, 0, 4), { code: 'ARTIFACT_READ_LIMIT' })
+  const controller = new AbortController()
+  controller.abort(new Error('cancelled'))
+  await assert.rejects(f.artifacts.readRange(artifact, 0, 4, controller.signal), /cancelled/)
+  await unlink(path)
+  await assert.rejects(f.artifacts.search(artifact, 'content', 0, 1), { code: 'ARTIFACT_MISSING' })
+})
+
+test('Result capture completeness is independent of preview omission and legacy stays unknown', async t => {
+  const f = await fixture(t)
+  const first = await f.dispatch({ content: 'short but capture was cut', capture: 'partial' })
+  assert.deepEqual(f.yieldResult(first.call).payload, { capture: 'partial', stored: 'full', view: 'full' })
+  const second = await f.dispatch({ content: 'long'.repeat(15000), capture: 'complete' })
+  assert.deepEqual(f.yieldResult(second.call).payload, { capture: 'complete', stored: 'full', view: 'preview' })
+  const third = await f.dispatch({ content: 'unreported' })
+  assert.equal(f.yieldResult(third.call).payload.capture, 'unknown')
+})
+
+
+test('Executor capture flags are lifted without interpreting a partial output as failed execution', async () => {
+  const invoke = async (capabilityId, response) => ExecutorClient.prototype.execute.call({
+    config: { current: { config: { worker: { timeoutMs: 1000, outputLimitBytes: 1000 } } } },
+    call: async () => response
+  }, { capabilityId, arguments: { command: 'test', path: 'file' }, workspacePaths: [], signal: AbortSignal.timeout(1000) })
+  assert.equal((await invoke('read_file', { content: 'head', truncated: true })).capture, 'partial')
+  const result = await invoke('terminal_command_run', { exit_code: 0, stdout: 'head', stdout_truncated: true, stderr_truncated: false })
+  assert.equal(result.capture, 'partial')
+  assert.equal(result.outcome, undefined)
+  assert.equal((await invoke('terminal_command_run', { exit_code: 0, stdout_truncated: false, stderr_truncated: false })).capture, 'complete')
+  assert.equal((await invoke('read_file', { content: 'unknown legacy' })).capture, 'unknown')
+})
+
+test('Executor file reads forward range controls and retain continuation metadata', async () => {
+  const requests = []
+  const adapter = {
+    config: { current: { config: { worker: {} } } },
+    call: async (method, request) => {
+      requests.push({ method, request })
+      return { content: 'page', offset: 123, next_offset: 127, size_bytes: 200, truncated: true, eof: false }
+    }
+  }
+  const read = args => ExecutorClient.prototype.execute.call(adapter, {
+    capabilityId: 'read_file', arguments: { path: 'source.ts', ...args },
+    workspacePaths: ['/workspace'], signal: AbortSignal.timeout(1000)
+  })
+  const first = await read({ start_line: 50, max_lines: 20, max_bytes: 4096 })
+  assert.deepEqual(requests[0], { method: 'readFile', request: {
+    workspace_paths: ['/workspace'], full_access: false, path: 'source.ts',
+    start_line: 50, max_lines: 20, max_bytes: 4096, offset: 0
+  } })
+  assert.equal(first.capture, 'partial')
+  assert.equal(first.content.next_offset, 127)
+  assert.equal(first.content.eof, false)
+  await read({ offset: first.content.next_offset })
+  assert.equal(requests[1].request.offset, 127)
+  assert.equal(requests[1].request.start_line, 1)
+  assert.equal(requests[1].request.max_bytes, 65536)
+  assert.equal(requests[1].request.max_lines, 2000)
+})
+
+test('legacy Result migration defaults to unknown and history pagination honors effective overrides', async t => {
+  const f = await fixture(t)
+  const { call } = await f.dispatch({ content: 'original' })
+  f.yieldResult(call)
+  const item = f.store.contextSource(f.project.id, f.agent.id).items.at(-1)
+  f.db.prepare(`INSERT INTO context_overrides(id, agent_id, target_kind, target_id, instructions, revision, created_at, updated_at)
+    VALUES ('override_test', ?, 'result', ?, 'effective instruction', 0, 'now', 'now')`).run(f.agent.id, item.source_id)
+  const read = reader(f).call
+  assert.ok((await read('history_read', { context_item_id: item.id })).content.startsWith('effective instruction'))
+  assert.equal((await read('history_search', { query: 'effective instruction' })).matches[0].context_item_id, item.id)
+  const partial = await read('history_read', { context_item_id: item.id, limit: 4 })
+  f.db.prepare("UPDATE context_overrides SET instructions = 'changed' WHERE id = 'override_test'").run()
+  await assert.rejects(async () => read('history_read', { context_item_id: item.id, offset: partial.next_offset, digest: partial.digest }), { code: 'HISTORY_CHANGED' })
+  // Simulate the old schema, then reopen through the actual migration path.
+  f.db.exec('ALTER TABLE results DROP COLUMN capture; ALTER TABLE results DROP COLUMN stored')
+  const migrated = openDatabase(f.root, 'test.db')
+  try {
+    const result = migrated.prepare('SELECT capture, stored FROM results LIMIT 1').get()
+    assert.deepEqual(result, { capture: 'unknown', stored: 'unknown' })
+  } finally { migrated.close() }
+})
+
+
+test('readback of escaped control characters stays below preview thresholds and does not create nested Artifacts', async t => {
+  const f = await fixture(t)
+  const { call } = await f.dispatch({ content: '\0'.repeat(15000) })
+  const envelope = f.yieldResult(call)
+  const page = await reader(f).call('artifact_read', { artifact_id: envelope.artifacts[0], limit: 3000 })
+  assert.ok(estimateTokens(canonicalize(page)).expected < 12000)
+  const count = f.store.listArtifacts(f.project.id, { limit: 100 }).items.length
+  const stored = await f.dispatch({ content: page, capture: 'complete' })
+  assert.equal(stored.result.truncated, false)
+  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, count)
+})

@@ -38,17 +38,15 @@
 验证强度与改动风险和影响范围匹配。
 
 - 从 `package.json`、lockfile 和 CI 中确认实际可用命令。
-- 常用检查包括：`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`、`pnpm run secret-scan`。
-- 仅文档变更至少检查最终 diff、相对链接和格式。
+- 常用检查包括：`pnpm run typecheck`、`pnpm run lint`、`pnpm run build`。
 - 行为变更优先运行直接覆盖受影响路径的现有测试；是否新增测试取决于用户要求、现有质量门禁和实际风险。
 
 ## 文档规则
 
 - 当前文档不得依赖 `waste/` 来定义现行行为。
 - 架构、设计、Context、Plan、研究和审查类材料需要重新建立时，应明确其状态，不得把提案写成已实现事实。
-- 归档资料使用 `waste/YYYY-MM-DD/<原相对路径>`，尽量保留原文件内容和相对路径。
-- 每次归档同步更新 `waste/manifest.md`。
-- 文档规则见 [docs/DOCUMENT-LIFECYCLE.md](./docs/DOCUMENT-LIFECYCLE.md)。
+
+其余文档规则统一维护在 [docs/document-lifecycle.md](./docs/document-lifecycle.md)，文档工作按该文件执行。
 
 ## Git
 

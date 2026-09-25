@@ -5,7 +5,7 @@ import type { CapabilityRegistry } from './capabilities.js'
 import type { Scheduler } from './scheduler.js'
 import { McpElicitationError } from '../adapters/mcp.js'
 import type { EventBus } from './events.js'
-import { normalizeOutput } from './results.js'
+import { storeOutput } from './results.js'
 
 export class CallRuntime {
   readonly #running = new Map<string, Promise<void>>()
@@ -22,10 +22,13 @@ export class CallRuntime {
   dispatch(projectId: string, callId: string, parentSignal?: AbortSignal): void {
     if (this.#running.has(callId)) return
     const controller = new AbortController()
-    parentSignal?.addEventListener('abort', () => controller.abort(parentSignal.reason), { once: true })
+    const abort = (): void => controller.abort(parentSignal?.reason)
+    if (parentSignal?.aborted === true) abort()
+    else parentSignal?.addEventListener('abort', abort, { once: true })
     this.#controllers.set(callId, controller)
     const running = this.#execute(projectId, callId, controller.signal)
       .finally(() => {
+        parentSignal?.removeEventListener('abort', abort)
         this.#running.delete(callId)
         this.#controllers.delete(callId)
       })
@@ -40,12 +43,10 @@ export class CallRuntime {
   }
 
   async waitAll(projectId: string, callIds: readonly string[], signal: AbortSignal): Promise<readonly Document[]> {
-    while (!signal.aborted) {
+    return this.events.waitFor(projectId, () => {
       const calls = callIds.map((callId) => this.store.getCall(projectId, callId))
-      if (calls.every((call) => call.state === 'TERMINAL')) return calls
-      await new Promise<void>((resolve) => setTimeout(resolve, 25))
-    }
-    throw signal.reason
+      return calls.every((call) => call.state === 'TERMINAL') ? calls : undefined
+    }, signal)
   }
 
   async close(): Promise<void> {
@@ -67,15 +68,16 @@ export class CallRuntime {
       const argumentsValue = jsonValue(call.input)
       const validationArguments = originalArguments(argumentsValue)
       const claims = this.registry.claims(capabilityId, { projectId, workspaceId: string(call.workspace_id), workspacePaths, arguments: validationArguments })
-      const executionSignal = await this.scheduler.acquire(
-        callId,
-        definition.adapterId,
-        optionalString(call.step_id) ?? null,
-        claims,
-        () => { call = this.store.startCall(projectId, callId) },
-        signal
-      )
-      acquired = true
+      let executionSignal = signal
+      signal.throwIfAborted()
+      if (capabilityId === 'programmatic_tool_run' || capabilityId === 'subagent_wait') {
+        // Coordinators must not occupy a tool lease while waiting for other work.
+        call = this.store.startCall(projectId, callId)
+      } else {
+        executionSignal = await this.scheduler.acquire(callId, definition.adapterId, optionalString(call.step_id) ?? null,
+          claims, () => { call = this.store.startCall(projectId, callId) }, signal)
+        acquired = true
+      }
       const output = await this.registry.execute({
         callId,
         projectId,
@@ -87,11 +89,15 @@ export class CallRuntime {
         ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
         signal: executionSignal
       }, validationArguments)
-      const normalized = normalizeOutput(output, definition.outputLimitBytes)
-      const artifactIds = await this.artifacts.save(projectId, normalized.artifacts)
+      // Local program calls return their raw content to the program, not a Context preview.
+      const normalized = call.source === 'program' || capabilityId === 'programmatic_tool_run'
+        ? (output.artifacts?.length ?? 0) + (output.artifactReferences?.length ?? 0) > 0
+          ? await storeOutput(projectId, output, this.artifacts, false)
+          : { content: output.content, artifacts: [], truncated: false }
+        : await storeOutput(projectId, output, this.artifacts)
       if (this.store.getCall(projectId, callId).state === 'RUNNING') {
         const outcome = output.outcome ?? 'success'
-        this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, artifactIds, normalized.truncated)
+        this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
       }
     } catch (error) {
       let current = this.store.getCall(projectId, callId)
@@ -105,7 +111,7 @@ export class CallRuntime {
           projectId,
           callId,
           cancelled ? 'cancelled' : 'failed',
-          {},
+          current.capability_id === 'programmatic_tool_run' ? { error_code: cancelled ? 'CALL_CANCELLED' : errorCode(error), error_message: error instanceof Error ? error.message : String(error) } : {},
           cancelled ? 'CALL_CANCELLED' : errorCode(error),
           error instanceof Error ? error.message : String(error)
         )

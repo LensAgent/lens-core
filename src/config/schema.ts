@@ -2,10 +2,19 @@ import { Type, type Static } from '@sinclair/typebox'
 
 const NullableString = Type.Union([Type.String({ minLength: 1 }), Type.Null()])
 const PositiveInteger = Type.Integer({ minimum: 1 })
+const ReasoningEfforts = Type.Array(Type.String({ minLength: 1 }), { minItems: 1, uniqueItems: true })
 const Secret = Type.Union([
   Type.String({ minLength: 1 }),
   Type.Object({ env: Type.String({ minLength: 1 }), optional: Type.Optional(Type.Boolean()) }, { additionalProperties: false })
 ])
+const PromptCache = Type.Object({
+  mode: Type.Union([Type.Literal('off'), Type.Literal('implicit'), Type.Literal('anthropic'), Type.Literal('openai-explicit')]),
+  minimumEligiblePrefixTokens: Type.Optional(PositiveInteger),
+  maximumBreakpoints: Type.Optional(Type.Integer({ minimum: 0, maximum: 4 })),
+  positions: Type.Optional(Type.Array(Type.Union([Type.Literal('system'), Type.Literal('message'), Type.Literal('tool')]), { uniqueItems: true })),
+  ttl: Type.Optional(Type.Union([Type.Literal('5m'), Type.Literal('1h'), Type.Literal('30m')])),
+  retention: Type.Optional(Type.Union([Type.Literal('in_memory'), Type.Literal('24h')]))
+}, { additionalProperties: false })
 const Routing = Type.Object({
   retryMaxAttempts: Type.Integer({ minimum: 1, maximum: 10 }),
   fallback: Type.Array(Type.String({ minLength: 3 }))
@@ -43,16 +52,13 @@ export const ModelHarnessProfileSchema = Type.Object({
       preserveReasoningState: Type.Boolean()
     }, { additionalProperties: false })
   }, { additionalProperties: false }),
+  // Legacy hosted-PTC profile fields are accepted but no longer drive execution.
   ptc: Type.Optional(Type.Object({
     enabledByDefault: Type.Boolean(),
     maxToolCalls: PositiveInteger,
     schemaVersion: Type.String({ minLength: 1 }),
     instruction: Type.String({ minLength: 1 })
   }, { additionalProperties: false })),
-  effort: Type.Object({
-    allowed: Type.Array(Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:-]+$' }), { minItems: 1, uniqueItems: true }),
-    default: Type.String({ minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._:-]+$' })
-  }, { additionalProperties: false }),
   cache: Type.Object({
     enabledByDefault: Type.Boolean(),
     minimumEligiblePrefixTokens: PositiveInteger,
@@ -113,6 +119,8 @@ export const ConfigSchema = Type.Object({
     maxBufferBytes: Type.Optional(PositiveInteger)
   }, { additionalProperties: false }))),
   providers: Type.Record(Type.String({ minLength: 1 }), Type.Object({
+    reasoningEfforts: Type.Optional(ReasoningEfforts),
+    compactionThresholdTokens: Type.Optional(PositiveInteger),
     adapter: Type.Union([
       Type.Literal('@ai-sdk/openai'),
       Type.Literal('@ai-sdk/anthropic'),
@@ -123,12 +131,17 @@ export const ConfigSchema = Type.Object({
       baseURL: Type.Optional(Type.String({ minLength: 1 })),
       headers: Type.Optional(Type.Record(Type.String(), Type.String()))
     }, { additionalProperties: false }),
+    promptCache: Type.Optional(PromptCache),
     models: Type.Record(Type.String({ minLength: 1 }), Type.Object({
+      reasoningEfforts: Type.Optional(ReasoningEfforts),
       contextWindowTokens: PositiveInteger,
+      compactionThresholdTokens: Type.Optional(PositiveInteger),
       wireModel: Type.Optional(Type.String({ minLength: 1 })),
       harnessProfile: Type.Optional(Type.String({ minLength: 1 })),
       usageReliable: Type.Optional(Type.Boolean()),
       cacheSupported: Type.Optional(Type.Boolean()),
+      promptCache: Type.Optional(PromptCache),
+      // Legacy Provider flag; local PTC works without it.
       programmaticToolCallingSupported: Type.Optional(Type.Boolean())
     }, { additionalProperties: false }))
   }, { additionalProperties: false })),
@@ -144,6 +157,8 @@ export const ConfigSchema = Type.Object({
   concurrency: Type.Object({ instanceMax: PositiveInteger, perStepMax: PositiveInteger, perAdapterMax: PositiveInteger }, { additionalProperties: false }),
   worker: Type.Object({ timeoutMs: PositiveInteger, outputLimitBytes: PositiveInteger }, { additionalProperties: false }),
   contextBudget: Type.Optional(Type.Object({ outputReserveTokens: PositiveInteger, safetyMarginTokens: PositiveInteger }, { additionalProperties: false })),
+  localPtc: Type.Optional(Type.Object({ timeoutMs: PositiveInteger, maxToolCalls: PositiveInteger, nativeCapabilities: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true })) }, { additionalProperties: false })),
+  slashCommands: Type.Optional(Type.Object({ llmVisible: Type.Array(Type.Literal('compact'), { uniqueItems: true }) }, { additionalProperties: false })),
   capabilityInput: Type.Optional(Type.Object({ catalogMaxTokens: PositiveInteger, searchResultMaxTokens: PositiveInteger }, { additionalProperties: false })),
   contextProjection: Type.Optional(Type.Object({
     toolResultMaxTokens: Type.Optional(PositiveInteger),
@@ -153,8 +168,9 @@ export const ConfigSchema = Type.Object({
     stageVersion: Type.Optional(Type.String({ minLength: 1 }))
   }, { additionalProperties: false })),
   compaction: Type.Optional(Type.Object({
-    preservedSegmentTokens: PositiveInteger,
-    preservedSegmentBytes: PositiveInteger,
+    // Accepted for existing configuration files; the retained tail is now fixed at 5000 tokens.
+    preservedSegmentTokens: Type.Optional(PositiveInteger),
+    preservedSegmentBytes: Type.Optional(PositiveInteger),
     summaryMaxTokens: PositiveInteger
   }, { additionalProperties: false })),
   autoReview: Type.Object({ timeoutMs: PositiveInteger, goalMaxBytes: PositiveInteger }, { additionalProperties: false }),

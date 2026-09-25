@@ -1,0 +1,1383 @@
+import assert from 'node:assert/strict'
+import console from 'node:console'
+import { createServer } from 'node:http'
+import { createServer as createHarnessServer } from '../src/http/server.ts'
+import { AiModelGateway, compileModelRequest } from '../src/runtime/model.ts'
+import { adapterTarget, capabilityManifest } from '../src/runtime/manifests.ts'
+import { mkdtemp, rm, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { parse } from 'jsonc-parser'
+import { ConfigRuntime } from '../src/config/runtime.ts'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import process from 'node:process'
+import { EventLog } from '../src/store/event-log.ts'
+import { openDatabase } from '../src/store/database.ts'
+import { Store } from '../src/store/store.ts'
+import { EventBus } from '../src/runtime/events.ts'
+import { ContextEngine } from '../src/runtime/context.ts'
+import { AgentRuntime } from '../src/runtime/agent.ts'
+import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
+import { resolveProfile } from '../src/runtime/profile.ts'
+import { compactionRange, compactionThreshold } from '../src/runtime/compaction.ts'
+import { estimateTokens } from '../src/runtime/tokenizer.ts'
+import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
+import { Scheduler } from '../src/runtime/scheduler.ts'
+import { CallRuntime } from '../src/runtime/calls.ts'
+
+const { AbortController, URL, structuredClone } = globalThis
+const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
+
+test('Todo supports read/update/clear and persists without injecting its contents', async t => {
+  const f = await fixture(t)
+  const adapter = new KernelAdapter(f.store, {}, {}, () => {}, async () => ({}), async () => ({}))
+  const ids = kernelCapabilities(adapter).map(entry => entry.definition.id)
+  assert.ok(ids.includes('todo'))
+  assert.ok(!ids.includes('update_plan') && !ids.includes('update_todo'))
+  const invoke = args => new KernelAdapter(f.store, {}, {}, () => {}, async () => ({}), async () => ({})).execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'todo', arguments: args, signal: new AbortController().signal })
+  assert.deepEqual((await invoke({})).content.items, [])
+  historyForCompact(f)
+  const before = f.prepare()
+  const items = [{ content: 'UNIQUE_CHECKLIST_FACT', status: 'in_progress' }]
+  await invoke({ items })
+  assert.deepEqual((await invoke({})).content.items, items)
+  assert.deepEqual(f.prepare().messages, before.messages)
+  const revision = f.store.getTodo(f.project.id, f.agent.id).revision
+  await invoke({ items })
+  assert.equal(f.store.getTodo(f.project.id, f.agent.id).revision, revision)
+  await compact(f, undefined, async function* (request) {
+    assert.ok(!JSON.stringify(request.messages).includes('UNIQUE_CHECKLIST_FACT'))
+    yield { type: 'text', text: 'summary without checklist' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  await f.reopen()
+  assert.deepEqual((await invoke({})).content.items, items)
+  assert.ok(!f.prepare().messages.some(m => m.content.includes('UNIQUE_CHECKLIST_FACT')))
+  await invoke({ items: [] })
+  assert.deepEqual(f.store.getTodo(f.project.id, f.agent.id).items, [])
+})
+
+function enableTodo(f) {
+  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'todo', 'workspace_write', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_loads VALUES (?, 'todo', 'now')").run(f.agent.id)
+}
+
+test('Todo reminder is a user message every 30000 new tokens, survives compact/restart, and never replays on retries', async t => {
+  const f = await fixture(t)
+  enableTodo(f)
+  f.store.updateTodo(f.project.id, f.agent.id, [{ content: 'SECRET_CHECKLIST_CONTENT', status: 'pending' }])
+  const reminders = () => f.prepare().messages.filter(m => m.metadata?.purpose === 'todo_reminder')
+  f.turn('中'.repeat(29000))
+  assert.equal(reminders().length, 0)
+  f.turn('中'.repeat(1500))
+  const first = reminders()
+  assert.equal(first.length, 1)
+  assert.equal(first[0].role, 'user')
+  assert.ok(first[0].content.includes('todo({})'))
+  assert.ok(!first[0].content.includes('SECRET_CHECKLIST_CONTENT'))
+  const state = () => f.db.prepare('SELECT * FROM todo_reminder_state WHERE agent_id = ?').get(f.agent.id)
+  const counted = state()
+  f.prepare(); f.prepare()
+  assert.deepEqual(state(), counted)
+  await f.reopen()
+  assert.deepEqual(state(), counted)
+  assert.deepEqual(reminders(), first)
+  f.turn('tail ' + '新'.repeat(6000))
+  f.prepare()
+  const pending = state().pending_tokens
+  await compact(f)
+  assert.equal(state().pending_tokens, pending)
+  const before = f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.metadata?.purpose === 'todo_reminder').length
+  f.turn('中'.repeat(30000 - pending + 10))
+  const current = reminders()
+  assert.equal(current.at(-1).role, 'user')
+  assert.equal(f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.metadata?.purpose === 'todo_reminder').length, before + 1)
+})
+
+test('Todo reminder waits for the whole tool batch to complete', async t => {
+  const f = await fixture(t)
+  enableTodo(f)
+  f.store.enqueueMessage(f.project.id, f.agent.id, '中'.repeat(31000))
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'pending', name: 'todo', arguments: {} }])
+  assert.ok(!f.prepare().messages.some(m => m.metadata?.purpose === 'todo_reminder'))
+  const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id, stepId: run.step.id, source: 'llm', capabilityId: 'todo', providerCallId: 'pending', callOrdinal: 0, arguments: {}, effect: 'workspace_write', state: 'QUEUED' })
+  f.store.startCall(f.project.id, call.id)
+  f.store.completeCall(f.project.id, call.id, 'success', { items: [] })
+  f.store.yieldResults(f.project.id, f.agent.id, [call.id])
+  const messages = f.prepare().messages
+  assert.equal(messages.at(-2).role, 'tool')
+  assert.equal(messages.at(-1).metadata.purpose, 'todo_reminder')
+})
+
+test('Todo edits reject an in-flight stale compact candidate', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  await assert.rejects(compact(f, undefined, async function* () {
+    f.store.updateTodo(f.project.id, f.agent.id, [{ content: 'New direction', status: 'pending' }])
+    yield { type: 'text', text: 'stale summary' }
+    yield { type: 'end', reason: 'stop' }
+  }), { code: 'REVISION_CONFLICT' })
+})
+
+test('legacy checklist config and assignments migrate without losing data', async t => {
+  const f = await fixture(t)
+  const config = structuredClone(baseline)
+  config.roles.agent.capabilities = ['update_plan', 'update_todo']
+  config.policyPresets.Write.capabilities = { update_plan: 'ask', update_todo: 'workspace_write' }
+  const migrated = new ConfigRuntime('.').parse(JSON.stringify(config))
+  assert.deepEqual(migrated.roles.agent.capabilities, ['todo'])
+  assert.deepEqual(migrated.policyPresets.Write.capabilities, { todo: 'workspace_write' })
+  const items = [{ step: 'legacy goal', status: 'pending' }]
+  f.store.updateTodo(f.project.id, f.agent.id, items)
+  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'update_plan', 'ask', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'update_todo', 'workspace_write', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_loads VALUES (?, 'update_plan', 'now')").run(f.agent.id)
+  await f.reopen()
+  assert.deepEqual(f.store.listCapabilities(f.project.id, f.agent.id), [{ capability_id: 'todo', policy: 'workspace_write', loaded: true }])
+  assert.deepEqual(f.store.getTodo(f.project.id, f.agent.id).items, items)
+  assert.ok(!f.prepare().messages.some(m => m.content.includes('legacy goal')))
+  await f.reopen()
+  assert.equal(f.store.listCapabilities(f.project.id, f.agent.id).length, 1)
+})
+
+test('capability search returns and loads assigned matches beyond unassigned candidates without a count limit', async t => {
+  const f = await fixture(t)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const assigned = []
+  for (let index = 0; index < 50; index++) {
+    const id = `search_${String(index).padStart(2, '0')}`
+    const definition = {
+      id, title: 'needle', description: index < 25 ? 'needle needle' : 'available tool',
+      adapterId: 'test', effect: 'read_only', loadMode: 'deferred', outputLimitBytes: 1000,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+    }
+    registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [],
+      adapter: { id: 'test', execute: async () => ({ content: {} }) } })
+    if (index >= 25) assigned.push(id)
+  }
+  f.store.replaceCapabilities(f.project.id, f.agent.id, Object.fromEntries(assigned.map(id => [id, 'ask'])), [])
+  const adapter = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(adapter)) registry.register(capability)
+  const invoke = args => registry.execute({ projectId: f.project.id, agentId: f.agent.id,
+    capabilityId: 'capability_search', arguments: args, signal: new AbortController().signal })
+  assert.equal(registry.search('needle').length, 50)
+  const result = await invoke({ query: 'needle' })
+  assert.deepEqual(result.content.matches.map(entry => entry.id), assigned)
+  assert.deepEqual(result.content.loaded, assigned)
+  assert.equal(result.content.effective_from, 'next_eligible_model_attempt')
+  const assignments = f.store.listCapabilities(f.project.id, f.agent.id)
+  assert.equal(assignments.length, assigned.length)
+  assert.ok(assignments.every(entry => entry.loaded && entry.policy === 'ask'))
+  assert.deepEqual((await invoke({ query: 'needle' })).content.loaded, assigned)
+  assert.deepEqual(f.store.listCapabilities(f.project.id, f.agent.id), assignments)
+  const revision = f.store.stateRevision()
+  const empty = await invoke({ query: 'no-match' })
+  assert.deepEqual(empty.content.matches, [])
+  assert.deepEqual(empty.content.loaded, [])
+  assert.equal(f.store.stateRevision(), revision)
+  await assert.rejects(registry.execute({ projectId: f.project.id, agentId: null,
+    capabilityId: 'capability_search', arguments: { query: 'needle' }, signal: new AbortController().signal }), { code: 'AGENT_REQUIRED' })
+})
+
+function childAgent(f, parent = f.agent, forkContext = 'none') {
+  return f.store.createSubagent(f.project.id, parent.id, {
+    name: 'child', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read',
+    capabilities: {}, loadedCapabilities: [], forkContext,
+    ...(forkContext === 'none' ? { initialMessage: 'child assignment' } : {})
+  }).agent
+}
+
+test('Agent messages reach parents, siblings and roots in the same Session only', async t => {
+  const f = await fixture(t)
+  const child = childAgent(f)
+  const sibling = childAgent(f)
+  const root = f.createAgent()
+  const wakes = []
+  const adapter = new KernelAdapter(f.store, {}, {}, (_project, agent) => wakes.push(agent), async () => ({}), async () => ({}))
+  const send = target => adapter.execute({ projectId: f.project.id, agentId: child.id, capabilityId: 'subagent_message', arguments: { agent_id: target, content: 'report' }, signal: new AbortController().signal })
+  for (const target of [f.agent, sibling, root]) {
+    const result = await send(target.id)
+    assert.equal(result.content.message.source_agent_id, child.id)
+    assert.equal(result.content.message.agent_id, target.id)
+  }
+  assert.deepEqual(wakes, [f.agent.id, sibling.id, root.id])
+  const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
+  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, workspaceId: f.agent.workspace_id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  assert.throws(() => send(other.id), { code: 'AGENT_NOT_FOUND' })
+  const ingress = { clientId: 'test', key: 'report', operation: 'subagent.message', digest: 'report' }
+  const delivered = f.store.enqueueSubagentMessage(f.project.id, child.id, f.agent.id, 'http report', ingress)
+  assert.equal(delivered.message.source_agent_id, child.id)
+  assert.deepEqual(f.store.enqueueSubagentMessage(f.project.id, child.id, f.agent.id, 'http report', ingress), delivered)
+  assert.throws(() => f.store.enqueueSubagentMessage(f.project.id, child.id, other.id, 'no', { ...ingress, key: 'other' }), { code: 'AGENT_NOT_FOUND' })
+})
+
+test('Agent wait returns consumed messages once per cursor and terminal outcomes with final answers', async t => {
+  const f = await fixture(t)
+  const child = childAgent(f)
+  const signal = new AbortController().signal
+  const wait = cursor => f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1000, signal, cursor)
+  const report = f.store.enqueueMessage(f.project.id, f.agent.id, 'progress', child.id)
+  f.store.consumePending(f.project.id, report.pending.id)
+  const received = await wait()
+  assert.equal(received.status, 'message')
+  assert.equal(received.message.content, 'progress')
+  assert.equal(received.pending_message, null)
+  const run = f.store.claimRun(f.project.id, child.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  const waiting = wait(received.after_message_id)
+  f.store.appendAssistantMessage(f.project.id, child.id, run.step.id, 'final answer')
+  f.store.finishStep(f.project.id, run.step.id, 'success')
+  const done = await waiting
+  assert.equal(done.status, 'completed')
+  assert.equal(done.run.outcome, 'success')
+  assert.equal(done.message.content, 'final answer')
+  for (const outcome of ['failed', 'cancelled', 'interrupted']) {
+    f.store.enqueueMessage(f.project.id, child.id, 'next')
+    const next = f.store.claimRun(f.project.id, child.id)
+    for (const pending of next.pending) f.store.consumePending(f.project.id, pending.id)
+    f.store.finishStep(f.project.id, next.step.id, outcome, 'TEST_REASON')
+    const terminal = await wait(received.after_message_id)
+    assert.equal(terminal.status, outcome)
+    assert.equal(terminal.run.error_code, 'TEST_REASON')
+    assert.equal(terminal.message, null, 'must not return the previous run answer')
+  }
+  const idle = f.createAgent()
+  assert.equal((await f.store.waitForSubagent(f.project.id, child.id, idle.id, 1000, signal)).status, 'idle')
+  await assert.rejects(wait('invalid'), { code: 'INVALID_INPUT' })
+})
+
+test('Agent wait respects cancellation, timeout and Session boundaries', async t => {
+  const f = await fixture(t)
+  const child = childAgent(f)
+  const controller = new AbortController()
+  const waiting = f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1000, controller.signal)
+  controller.abort(new Error('stop waiting'))
+  await assert.rejects(waiting, /stop waiting/)
+  await assert.rejects(f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1, new AbortController().signal), { code: 'CALL_TIMEOUT' })
+  const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
+  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, workspaceId: f.agent.workspace_id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  await assert.rejects(f.store.waitForSubagent(f.project.id, f.agent.id, other.id, 1, new AbortController().signal), { code: 'SUBAGENT_TARGET_INVALID' })
+})
+
+test('full Subagent inherits current Working payload and open turn without inheriting live tool execution', async t => {
+  const f = await fixture(t)
+  f.turn('earlier', Array.from({ length: 16 }, () => 'x'.repeat(12000)))
+  f.prepare(10000)
+  const snipped = f.store.workingContext(f.project.id, f.agent.id).items.find(item => item.snipped)
+  assert.ok(snipped)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'CURRENT_USER_GOAL')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'live', name: 'subagent_create', arguments: { forkContext: 'full' } }])
+  const before = f.store.workingContext(f.project.id, f.agent.id)
+  const child = childAgent(f, f.agent, 'full')
+  const items = f.store.workingContext(f.project.id, child.id).items
+  assert.ok(items.some(item => item.content === 'CURRENT_USER_GOAL'))
+  assert.ok(items.some(item => item.content === snipped.content && item.snipped))
+  assert.ok(items.some(item => item.content.includes('Unfinished parent tool calls')))
+  assert.ok(!items.some(item => item.tool_call_id === 'live'))
+  assert.deepEqual(f.store.workingContext(f.project.id, f.agent.id), before)
+  const prepared = f.context.prepare(f.project.id, child.id, f.config, 100000, f.profile)
+  assert.doesNotThrow(() => compileModelRequest({ model: child.model, messages: prepared.messages, tools: [], reasoningEffort: 'none', signal: new AbortController().signal }, f.config))
+  f.store.cancelAgent(f.project.id, f.agent.id)
+  const parentState = await f.store.waitForSubagent(f.project.id, child.id, f.agent.id, 10, new AbortController().signal)
+  assert.equal(parentState.status, 'cancelled', 'copied Context is not an incoming message')
+  await f.reopen()
+  assert.ok(f.store.workingContext(f.project.id, child.id).items.some(item => item.content === snipped.content && item.snipped))
+})
+
+test('full Subagent inherits the active Working summary and tail rather than archived originals', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  await compact(f)
+  const working = f.store.workingContext(f.project.id, f.agent.id).items
+  const child = childAgent(f, f.agent, 'full')
+  assert.deepEqual(f.store.workingContext(f.project.id, child.id).items.map(item => item.content), working.map(item => item.content))
+  assert.ok(!f.store.contextSource(f.project.id, child.id).items.some(item => item.locked))
+})
+
+test('Agent wait leaves the only tool slot available for the target Agent', async t => {
+  const f = await fixture(t)
+  const child = childAgent(f)
+  const childRun = f.store.claimRun(f.project.id, child.id)
+  for (const pending of childRun.pending) f.store.consumePending(f.project.id, pending.id)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
+  const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, f.events)
+  const controller = new AbortController()
+  const timer = globalThis.setTimeout(() => controller.abort(new Error('wait blocked child tools')), 2000)
+  try {
+    const waitCall = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id, source: 'user', capabilityId: 'subagent_wait', arguments: { target_agent_id: child.id, timeout_ms: 1500 }, effect: 'read_only', state: 'QUEUED' })
+    calls.dispatch(f.project.id, waitCall.id, controller.signal)
+    const echo = f.store.createCall(f.project.id, { workspaceId: child.workspace_id, agentId: child.id, stepId: childRun.step.id, source: 'llm', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
+    calls.dispatch(f.project.id, echo.id, controller.signal)
+    await calls.waitAll(f.project.id, [echo.id], controller.signal)
+    f.store.appendAssistantMessage(f.project.id, child.id, childRun.step.id, 'child finished using tools')
+    f.store.finishStep(f.project.id, childRun.step.id, 'success')
+    await calls.waitAll(f.project.id, [waitCall.id], controller.signal)
+    const result = f.store.getResult(f.project.id, f.db.prepare('SELECT id FROM results WHERE call_id = ?').get(waitCall.id).id)
+    assert.equal(result.content.status, 'completed')
+    assert.equal(result.content.message.content, 'child finished using tools')
+  } finally {
+    globalThis.clearTimeout(timer)
+    await calls.close()
+    scheduler.close()
+  }
+})
+
+test('runtime full fork sends the current parent goal to the child model', async t => {
+  const f = await fixture(t)
+  f.config.roles.subagent.capabilities = []
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'CURRENT_PARENT_GOAL')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'spawn', name: 'subagent_create', arguments: { forkContext: 'full' } }])
+  const requests = []
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    yield { type: 'text', text: 'child answer' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  try {
+    const created = await runtime.createSubagent(f.project.id, { parentAgentId: f.agent.id, name: 'child', forkContext: 'full' }, new AbortController().signal)
+    const result = await f.store.waitForSubagent(f.project.id, f.agent.id, created.agent.id, 1000, new AbortController().signal)
+    assert.equal(result.status, 'completed')
+    assert.equal(result.message.content, 'child answer')
+    assert.ok(requests[0].messages.some(message => message.content === 'CURRENT_PARENT_GOAL'))
+    assert.doesNotThrow(() => compileModelRequest(requests[0], f.config))
+  } finally {
+    await runtime.close()
+  }
+})
+
+test('pending messages stay outside active Context until the complete tool batch is delivered', async t => {
+  const f = await fixture(t)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  const claimed = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, claimed.step.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, claimed.step.id, [{ id: 'read', name: 'read_file', arguments: {} }])
+  const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id,
+    stepId: claimed.step.id, source: 'llm', capabilityId: 'read_file', providerCallId: 'read', callOrdinal: 0,
+    arguments: {}, effect: 'read_only', state: 'QUEUED' })
+  f.store.startCall(f.project.id, call.id)
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const first = f.store.enqueueMessage(f.project.id, f.agent.id, 'first pending')
+  const second = f.store.enqueueMessage(f.project.id, f.agent.id, 'second pending')
+  const removed = f.store.enqueueMessage(f.project.id, f.agent.id, 'removed pending')
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, revision)
+  assert.ok(!JSON.stringify(f.prepare().messages).includes('pending'))
+  f.store.updatePending(f.project.id, first.pending.id, 0, 'edited pending')
+  f.store.deletePending(f.project.id, removed.pending.id, 0)
+  f.store.reorderPending(f.project.id, f.agent.id, [second.pending.id, first.pending.id])
+  assert.throws(() => f.store.consumePendingForStep(f.project.id, claimed.step.id), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  f.store.completeCall(f.project.id, call.id, 'success', 'read result')
+  f.store.yieldResults(f.project.id, f.agent.id, [call.id])
+  const step = f.store.continueRun(f.project.id, claimed.step.id)
+  const delivered = f.store.consumePendingForStep(f.project.id, step.id)
+  assert.deepEqual(delivered.map(m => m.id), [second.pending.id, first.pending.id])
+  const messages = f.prepare().messages
+  assert.deepEqual(messages.slice(-3).map(m => m.role), ['tool', 'user', 'user'])
+  assert.deepEqual(messages.slice(-2).map(m => m.content), ['second pending', 'edited pending'])
+  assert.ok(!JSON.stringify(messages).includes('removed pending'))
+  assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 0)
+  assert.deepEqual(f.store.getRunGoal(f.project.id, claimed.run.id).message_ids,
+    [claimed.pending[0].message_id, second.message.id, first.message.id])
+  assert.equal(f.store.finishStep(f.project.id, step.id, 'success').run.state, 'TERMINAL')
+  assert.equal(f.store.claimRun(f.project.id, f.agent.id), null)
+})
+
+test('idle pending edits, deletion and order are reflected in the claimed Context', async t => {
+  const f = await fixture(t)
+  const first = f.store.enqueueMessage(f.project.id, f.agent.id, 'first')
+  const second = f.store.enqueueMessage(f.project.id, f.agent.id, 'second')
+  const removed = f.store.enqueueMessage(f.project.id, f.agent.id, 'removed')
+  f.store.deletePending(f.project.id, removed.pending.id, 0)
+  assert.ok(!f.prepare().messages.some(m => m.content === 'removed'))
+  f.store.reorderPending(f.project.id, f.agent.id, [second.pending.id, first.pending.id])
+  const claimed = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, claimed.step.id)
+  assert.deepEqual(f.prepare().messages.filter(m => m.role === 'user').map(m => m.content), ['second', 'first'])
+})
+
+test('runtime delivers model and ask_user pending input after tool results without an extra turn', async t => {
+  const f = await fixture(t)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const events = f.events
+  const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  f.store.replaceCapabilities(f.project.id, f.agent.id, { system_echo: 'read_only', ask_user: 'read_only' }, ['system_echo', 'ask_user'])
+  const scheduler = new Scheduler({ instanceMax: 2, perStepMax: 2, perAdapterMax: 2 })
+  const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, events)
+  const requests = []
+  const gateway = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), stream: async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      f.store.enqueueMessage(f.project.id, f.agent.id, 'during model')
+      assert.equal(request.signal.aborted, false)
+      yield { type: 'tool', ordinal: 0, id: 'echo', name: 'system_echo', arguments: {} }
+      yield { type: 'tool', ordinal: 1, id: 'question', name: 'ask_user', arguments: { question: 'Which option?' } }
+    } else yield { type: 'text', text: 'done' }
+    yield { type: 'end', reason: 'stop' }
+  } }
+  const runtime = new AgentRuntime(f.store, { current: { config: f.config, digest: 'test' } },
+    new ContextEngine(f.store, registry), gateway, registry, calls, {}, events)
+  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  try {
+    runtime.wake(f.project.id, f.agent.id)
+    const question = await until(() => f.db.prepare("SELECT * FROM calls WHERE capability_id = 'ask_user' AND state = 'WAITING'").get())
+    f.store.enqueueMessage(f.project.id, f.agent.id, 'during ask_user')
+    assert.equal(requests.length, 1)
+    assert.ok(!JSON.stringify(f.prepare().messages).includes('during '))
+    f.store.answerCall(f.project.id, question.id, question.revision, 'chosen answer')
+    calls.dispatch(f.project.id, question.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(f.store.getRun(f.project.id, queued.run.id).outcome, 'success')
+    assert.equal(requests.length, 2)
+    const messages = requests[1].messages
+    assert.deepEqual(messages.slice(-4).map(m => m.role), ['tool', 'tool', 'user', 'user'])
+    assert.equal(messages.at(-3).toolName, 'ask_user')
+    assert.ok(messages.at(-3).content.includes('chosen answer'))
+    assert.deepEqual(messages.slice(-2).map(m => m.content), ['during model', 'during ask_user'])
+    assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 0)
+    assert.doesNotThrow(() => compileModelRequest(requests[1], f.config))
+  } finally {
+    await runtime.close()
+    await calls.close()
+    scheduler.close()
+  }
+})
+
+test('runtime keeps the same Run READY after a final answer with pending input', async t => {
+  const f = await fixture(t)
+  const requests = []
+  let queued
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'correction')
+      assert.equal(request.signal.aborted, false)
+    }
+    yield { type: 'text', text: requests.length === 1 ? 'first final' : 'second final' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  const initial = f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  try {
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, initial.run.id).state === 'TERMINAL')
+    assert.equal(queued.run.id, initial.run.id)
+    assert.equal(requests.length, 2)
+    assert.deepEqual(requests[1].messages.slice(-2).map(m => [m.role, m.content]), [['assistant', 'first final'], ['user', 'correction']])
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE agent_id = ?').get(f.agent.id).n, 1)
+    assert.equal(f.store.getRun(f.project.id, initial.run.id).outcome, 'success')
+  } finally { await runtime.close() }
+})
+
+test('runtime admits pending input before a provider retry', async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.providerRouting.retryMaxAttempts = 2
+  const requests = []
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      f.store.enqueueMessage(f.project.id, f.agent.id, 'retry correction')
+      throw new Error('transient provider failure')
+    }
+    yield { type: 'text', text: 'done' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  try {
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(f.store.getRun(f.project.id, queued.run.id).outcome, 'success')
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].messages.at(-1).content, 'retry correction')
+  } finally { await runtime.close() }
+})
+
+async function until(read) {
+  for (let i = 0; i < 400; i++) {
+    const value = read()
+    if (value) return value
+    await delay(5)
+  }
+  assert.fail('Runtime did not reach the expected state')
+}
+
+for (const newInput of [false, true]) {
+  test(`compaction failure after tools preserves delivered input on retry (new input: ${newInput})`, async t => {
+    const f = await fixture(t)
+    historyForCompact(f)
+    const registry = new CapabilityRegistry(adapterTarget('node'))
+    const events = f.events
+    const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+    for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+    f.store.replaceCapabilities(f.project.id, f.agent.id, { system_echo: 'read_only' }, ['system_echo'])
+    const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
+    const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, events)
+    const requests = []
+    let compactions = 0
+    let beforeFailure
+    const gateway = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), stream: async function* (request) {
+      if (request.messages.some(m => m.content.startsWith('Summarize the durable facts'))) {
+        compactions += 1
+        beforeFailure = f.store.contextSource(f.project.id, f.agent.id).items
+        throw new Error('compactor unavailable')
+      }
+      requests.push(request)
+      if (requests.length === 1) {
+        if (newInput) f.store.enqueueMessage(f.project.id, f.agent.id, 'new correction')
+        f.config.providers.openai.models['gpt-5'].compactionThresholdTokens = 11000
+        yield { type: 'tool', ordinal: 0, id: 'echo', name: 'system_echo', arguments: {} }
+      } else yield { type: 'text', text: 'done' }
+      yield { type: 'end', reason: 'stop' }
+    } }
+    const runtime = new AgentRuntime(f.store, { current: { config: f.config, digest: 'test' } },
+      new ContextEngine(f.store, registry), gateway, registry, calls, {}, events)
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'original request')
+    try {
+      runtime.wake(f.project.id, f.agent.id)
+      await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+      assert.equal(f.store.getRun(f.project.id, queued.run.id).error_code, 'COMPACTION_FAILED')
+      assert.equal(compactions, 1)
+      assert.deepEqual(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.map(m => m.content), newInput ? ['new correction'] : [])
+      assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM calls WHERE agent_id = ? AND outcome = 'success'").get(f.agent.id).n, 1)
+      const original = beforeFailure.find(m => m.source_id === queued.message.id)
+      delete f.config.providers.openai.models['gpt-5'].compactionThresholdTokens
+      const retry = f.store.retryAgent(f.project.id, f.agent.id)
+      runtime.wake(f.project.id, f.agent.id)
+      await until(() => f.store.getRun(f.project.id, retry.id).state === 'TERMINAL')
+      assert.equal(f.store.getRun(f.project.id, retry.id).outcome, 'success')
+      assert.equal(requests.length, 2)
+      const after = f.store.contextSource(f.project.id, f.agent.id).items
+      assert.deepEqual(after.find(m => m.id === original.id), original)
+      assert.deepEqual(requests[1].messages.slice(newInput ? -4 : -3).map(m => m.role), newInput ? ['user', 'assistant', 'tool', 'user'] : ['user', 'assistant', 'tool'])
+      assert.equal(requests[1].messages.filter(m => m.content === 'original request').length, 1)
+      if (newInput) assert.equal(requests[1].messages.at(-1).content, 'new correction')
+      assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 0)
+      assert.doesNotThrow(() => compileModelRequest(requests[1], f.config))
+    } finally {
+      await runtime.close()
+      await calls.close()
+      scheduler.close()
+    }
+  })
+}
+
+test('pending restored after compaction failure can be claimed without deleting the old Step group', async t => {
+  const f = await fixture(t)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'original')
+  const claimed = f.store.claimRun(f.project.id, f.agent.id)
+  const pending = f.store.consumePendingForStep(f.project.id, claimed.step.id)
+  for (const message of pending) f.store.restorePending(f.project.id, message)
+  f.store.finishStep(f.project.id, claimed.step.id, 'failed', 'COMPACTION_FAILED')
+  f.store.retryAgent(f.project.id, f.agent.id)
+  const retry = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, retry.step.id)
+  assert.equal(f.prepare().messages.filter(m => m.content === 'original').length, 1)
+  assert.equal(f.store.getStep(f.project.id, claimed.step.id).outcome, 'failed')
+})
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'lens-context-'))
+  let db = openDatabase(root, 'test.db')
+  const events = new EventBus('test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
+  let store = new Store(db, events)
+  const project = store.createProject('test', [root])
+  const workspace = store.listWorkspaces(project.id)[0]
+  const task = store.createTask(project.id, 'test')
+  const session = store.createSession(project.id, task.id, 'test')
+  const createAgent = () => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const agent = createAgent()
+  const config = structuredClone(baseline)
+  config.roles.compactor.providerRouting.retryMaxAttempts = 1
+  config.compaction = { summaryMaxTokens: 1000 }
+  config.contextBudget = { outputReserveTokens: 100, safetyMarginTokens: 100 }
+  const registry = { find: () => undefined, list: () => [] }
+  const profile = resolveProfile(config)
+  let context = new ContextEngine(store, registry)
+  const prepare = (window = 100000) => context.prepare(project.id, agent.id, config, window, profile)
+  function turn(text, results = []) {
+    store.enqueueMessage(project.id, agent.id, text)
+    const run = store.claimRun(project.id, agent.id)
+    for (const pending of run.pending) store.consumePending(project.id, pending.id)
+    for (const [index, content] of results.entries()) {
+      const toolId = `${run.step.id}-${index}`
+      store.appendToolCalls(project.id, agent.id, run.step.id, [{ id: toolId, name: 'read_file', arguments: { path: `file-${index}` } }])
+      const call = store.createCall(project.id, { workspaceId: workspace.id, agentId: agent.id, stepId: run.step.id, source: 'llm', capabilityId: 'read_file', providerCallId: toolId, callOrdinal: index, arguments: {}, effect: 'read_only', state: 'QUEUED' })
+      store.startCall(project.id, call.id)
+      store.completeCall(project.id, call.id, 'success', content)
+      store.yieldResults(project.id, agent.id, [call.id])
+    }
+    store.appendAssistantMessage(project.id, agent.id, run.step.id, 'done')
+    store.finishStep(project.id, run.step.id, 'success')
+  }
+  function runtime(stream, resolve = () => ({ profile, contextWindowTokens: 100000 })) {
+    const gateway = { resolve, stream }
+    return new AgentRuntime(store, { current: { config, digest: 'test' } }, context, gateway, registry, {}, {}, events)
+  }
+  const f = {
+    get store() { return store }, get db() { return db }, get context() { return context },
+    project, agent, config, profile, prepare, turn, runtime, createAgent, registry, events,
+    async reopen() {
+      await store.close()
+      db = openDatabase(root, 'test.db')
+      store = new Store(db, events)
+      context = new ContextEngine(store, registry)
+    }
+  }
+  t.after(async () => { await store.close(); await rm(root, { recursive: true, force: true }) })
+  return f
+}
+
+function compact(f, focus, stream = async function* () { yield { type: 'text', text: 'durable summary' }; yield { type: 'end', reason: 'stop' } }) {
+  return f.runtime(stream).compact(f.project.id, f.agent.id, f.store.getAgent(f.project.id, f.agent.id).context_revision, focus, new AbortController().signal)
+}
+
+function historyForCompact(f) {
+  f.turn('OLD_FACT ' + '古'.repeat(6000))
+  f.turn('TAIL_TO_KEEP ' + '新'.repeat(6000))
+}
+
+test('threshold formula and Provider/Model override precedence', () => {
+  const config = structuredClone(baseline)
+  assert.equal(compactionThreshold(config, 'openai/gpt-5', 400000), 380000)
+  assert.equal(compactionThreshold(config, 'openai/gpt-5', 1000000), 975000)
+  config.providers.openai.compactionThresholdTokens = 300000
+  assert.equal(compactionThreshold(config, 'openai/gpt-5', 400000), 300000)
+  config.providers.openai.models['gpt-5'].compactionThresholdTokens = 320000
+  assert.equal(compactionThreshold(config, 'openai/gpt-5', 400000), 320000)
+})
+
+test('configuration accepts Provider/Model thresholds and rejects impossible values', () => {
+  const runtime = new ConfigRuntime('.')
+  const config = structuredClone(baseline)
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, true)
+  config.providers.openai.compactionThresholdTokens = 350000
+  config.providers.openai.models['gpt-5'].compactionThresholdTokens = 380000
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, true)
+  config.providers.openai.models['gpt-5'].compactionThresholdTokens = 400001
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
+  config.providers.openai.models['gpt-5'].compactionThresholdTokens = 0
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
+})
+
+test('existing Full history is populated into Working when opening a pre-Working database', async t => {
+  const f = await fixture(t)
+  f.turn('existing conversation')
+  const original = f.store.contextSource(f.project.id, f.agent.id).items
+  f.db.exec('DROP TABLE working_context_items; DROP TABLE working_contexts; DROP TABLE context_compactions;')
+  await f.reopen()
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id).items, original)
+  assert.deepEqual(f.store.workingContext(f.project.id, f.agent.id).items.map(i => i.id), original.map(i => i.id))
+})
+
+test('Snip at 60% only changes results older than the last 15; metadata and Full survive restart', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', Array.from({ length: 17 }, (_, i) => `${i} START` + '中'.repeat(2000) + 'END'))
+  const originals = f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.kind === 'result')
+  f.db.prepare('UPDATE context_items SET metadata_json = ? WHERE id = ?').run(JSON.stringify({ cache_prefix: true, providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }), originals[0].id)
+  assert.equal(f.prepare(100000).decisions.length, 0)
+  const beforeRevision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const prepared = f.prepare(50000)
+  assert.equal(prepared.decisions[0].stage, 'snip')
+  const work = f.store.workingContext(f.project.id, f.agent.id)
+  assert.equal(work.items.filter(i => i.snipped).length, 2)
+  const first = work.items.find(i => i.id === originals[0].id)
+  assert.equal(JSON.parse(first.content).payload.view, 'preview')
+  assert.equal(JSON.parse(first.content).payload.capture, 'unknown')
+  assert.equal(f.store.readHistoryItem(f.project.id, f.agent.id, first.id).content, originals.find(i => i.id === first.id).content)
+  const payload = JSON.parse(first.content).content
+  const [head, tail] = payload.split('\n\n[... snipped; original retained in Full Context ...]\n\n')
+  assert.equal(estimateTokens(head).expected, 800)
+  assert.equal(estimateTokens(tail).expected, 400)
+  assert.equal(first.metadata.cache_prefix, true)
+  assert.equal(prepared.messages.find(m => m.contextItemId === first.id).metadata.cache_prefix, true)
+  assert.equal(f.store.getContextItem(f.project.id, first.id).content, originals[0].content)
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, beforeRevision)
+  await f.reopen()
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.find(i => i.id === first.id).content, first.content)
+  assert.equal(f.prepare(100000).messages.find(m => m.contextItemId === first.id).content, first.content)
+  f.turn('new message')
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.find(i => i.id === first.id).snipped, true)
+})
+
+test('1500-token results are not snipped and recent results are protected', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', ['中'.repeat(1500), ...Array.from({ length: 15 }, () => '新'.repeat(3000))])
+  f.prepare(50000)
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.filter(i => i.snipped).length, 0)
+})
+
+test('compact uses Working source, inserts at cutoff, retains tail and rebuilds persistent Working', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', Array.from({ length: 17 }, (_, i) => '前'.repeat(900) + `MIDDLE_FACT_${i}` + '后'.repeat(900)))
+  f.turn('TAIL_TO_KEEP ' + '新'.repeat(6000))
+  f.prepare(50000)
+  assert.ok(f.store.workingContext(f.project.id, f.agent.id).items.some(i => i.snipped))
+  let request
+  const summary = await compact(f, 'Preserve tool outcomes', async function* (value) {
+    request = value
+    yield { type: 'text', text: 'summary with key facts' }
+    yield { type: 'usage', inputTokens: 1234, outputTokens: 56, cacheReadTokens: 1000, cacheWriteTokens: 100, uncachedInputTokens: 134 }
+    yield { type: 'end', reason: 'stop' }
+  })
+  const serialized = JSON.stringify(request.messages)
+  assert.ok(!serialized.includes('MIDDLE_FACT_0'))
+  assert.ok(serialized.includes('MIDDLE_FACT_2'))
+  assert.ok(serialized.includes('snipped; original retained in Full Context'))
+  assert.deepEqual(f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0].usage, { input_tokens: 1234, output_tokens: 56, cache_read_tokens: 1000, cache_write_tokens: 100, uncached_input_tokens: 134 })
+  assert.ok(serialized.includes('Preserve tool outcomes'))
+  assert.ok(!serialized.includes('TAIL_TO_KEEP'))
+  assert.ok(serialized.includes('file-0'))
+  const full = f.store.contextSource(f.project.id, f.agent.id).items
+  const tail = full.find(i => i.content.startsWith('TAIL_TO_KEEP'))
+  assert.equal(summary.role, 'assistant')
+  assert.ok(summary.ordinal < tail.ordinal)
+  assert.equal(tail.locked, false)
+  const coverage = f.store.compactionSources(f.project.id, summary.id)
+  assert.ok(coverage.items.length > 0)
+  assert.ok(coverage.items.some(i => i.content.includes('MIDDLE_FACT_0')))
+  assert.ok(coverage.items.every(i => i.locked))
+  const work = f.store.workingContext(f.project.id, f.agent.id)
+  assert.equal(work.items.filter(i => i.snipped).length, 0)
+  assert.ok(work.items.some(i => i.id === summary.id))
+  assert.ok(work.messages[0].content.includes('Lens Agent'))
+  assert.ok(work.messages.some(m => m.content.startsWith('TAIL_TO_KEEP')))
+  const projected = work.messages.find(m => m.contextItemId === summary.id)
+  assert.equal(projected.role, 'assistant')
+  assert.equal(projected.metadata.purpose, 'compaction')
+  assert.ok(work.messages.indexOf(projected) < work.messages.findIndex(m => m.content.startsWith('TAIL_TO_KEEP')))
+  assert.ok(!work.messages.filter(m => m.role === 'system').some(m => m.content.includes('summary with key facts')))
+  await f.reopen()
+  assert.deepEqual(f.prepare().messages, work.messages)
+})
+
+test('range keeps whole multi-tool exchanges at the 5000-token boundary', async t => {
+  const f = await fixture(t)
+  f.turn('older ' + '旧'.repeat(6000))
+  f.turn('newer', ['新'.repeat(3000), '新'.repeat(3000)])
+  const prepared = f.prepare()
+  const range = compactionRange(prepared)
+  const retained = prepared.fullMessages.filter(m => !range.ids.includes(m.contextItemId))
+  assert.ok(retained.some(m => m.role === 'tool'))
+  for (const m of retained.filter(m => m.role === 'tool')) assert.ok(retained.some(call => call.toolCalls?.some(c => c.id === m.toolCallId)))
+  assert.ok(!range.messages.some(m => m.role === 'tool'))
+})
+
+test('successive compactions retain recursive provenance and Fork preserves the active tail', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  const first = await compact(f)
+  f.turn('SECOND_TAIL ' + '二'.repeat(6000))
+  const second = await compact(f)
+  assert.ok(f.store.compactionSources(f.project.id, second.id).covered_item_ids.includes(first.id))
+  assert.ok(f.store.compactionSources(f.project.id, first.id).items.length > 0)
+  const target = f.createAgent()
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  f.store.forkContext(f.project.id, f.agent.id, target.id, Math.max(...source.items.map(i => i.ordinal)))
+  const child = f.context.prepare(f.project.id, target.id, f.config, 100000, f.profile)
+  assert.deepEqual(child.messages.map(m => [m.role, m.content]), f.prepare().messages.map(m => [m.role, m.content]))
+  const childSummary = f.store.contextSource(f.project.id, target.id).items.find(i => i.kind === 'compaction' && !i.locked)
+  const childCoverage = f.store.compactionSources(f.project.id, childSummary.id)
+  assert.ok(childCoverage.items.every(i => i.agent_id === target.id))
+})
+
+for (const [name, summary, reason] of [['whitespace', '   ', 'stop'], ['length', 'partial', 'length'], ['missing end', 'partial', undefined]]) {
+  test(`${name} candidate cannot mutate Full or replace Working`, async t => {
+    const f = await fixture(t)
+    historyForCompact(f)
+    const before = f.prepare()
+    await assert.rejects(compact(f, undefined, async function* () {
+      yield { type: 'text', text: summary }
+      yield { type: 'usage', inputTokens: 321, outputTokens: 12 }
+      if (reason) yield { type: 'end', reason }
+    }), { code: 'COMPACTION_FAILED' })
+    assert.deepEqual(f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0].usage, { input_tokens: 321, output_tokens: 12 })
+    assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, before.sourceRevision)
+    assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(i => i.kind === 'compaction'))
+    assert.deepEqual(f.prepare().messages, before.messages)
+  })
+}
+
+test('editing Full while the compactor streams rejects the stale candidate', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  await assert.rejects(compact(f, undefined, async function* () {
+    const item = f.store.contextSource(f.project.id, f.agent.id).items[0]
+    f.store.updateContextItem(f.project.id, item.id, item.revision, 'edited fact')
+    yield { type: 'text', text: 'stale summary' }
+    yield { type: 'end', reason: 'stop' }
+  }), { code: 'REVISION_CONFLICT' })
+  assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(i => i.kind === 'compaction'))
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items[0].content, 'edited fact')
+})
+
+test('enabled slash command forwards focus to the Compactor rather than accepting a supplied summary', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  let requestedFocus
+  f.config.slashCommands = { llmVisible: ['compact'] }
+  const adapter = new KernelAdapter(f.store, {}, { current: { config: f.config } }, () => {}, async () => ({}), async (projectId, agentId, focus, signal) => {
+    requestedFocus = focus
+    return f.runtime(async function* () { yield { type: 'text', text: 'model generated' }; yield { type: 'end', reason: 'stop' } }).compactFromTool(projectId, agentId, focus, signal)
+  })
+  const result = await adapter.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: { command: 'compact', focus: 'keep errors' }, signal: new AbortController().signal })
+  assert.equal(requestedFocus, 'keep errors')
+  assert.equal(result.content.content, 'model generated')
+})
+
+test('automatic compaction admits newly arrived pending input before the main LLM call', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  f.config.providers.openai.models['gpt-5'].compactionThresholdTokens = 11000
+  let compactions = 0
+  let calls = 0
+  const runtime = f.runtime(async function* (request) {
+    const isCompactor = request.messages.some(m => m.content.startsWith('Summarize the durable facts'))
+    if (isCompactor) {
+      compactions += 1
+      const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'during compaction')
+      f.store.updatePending(f.project.id, queued.pending.id, 0, 'edited during compaction')
+    } else {
+      calls += 1
+      assert.equal(request.messages.at(-1).content, 'edited during compaction')
+    }
+    yield { type: 'text', text: isCompactor ? 'checkpoint' : 'TEST_ANSWER' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'continue')
+  runtime.wake(f.project.id, f.agent.id)
+  for (let i = 0; i < 100 && f.store.getAgent(f.project.id, f.agent.id).state !== 'IDLE'; i += 1) await delay(10)
+  await runtime.close()
+  assert.equal(compactions, 1)
+  assert.equal(calls, 1)
+  assert.ok(f.store.workingContext(f.project.id, f.agent.id).items.some(i => i.content === 'TEST_ANSWER'))
+})
+
+test('a cancelled candidate cannot activate a checkpoint', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  const controller = new AbortController()
+  const runtime = f.runtime(async function* () {
+    yield { type: 'text', text: 'candidate' }
+    yield { type: 'usage', inputTokens: 456, outputTokens: 7 }
+    controller.abort(new Error('cancelled during summary'))
+    yield { type: 'end', reason: 'stop' }
+  })
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  await assert.rejects(runtime.compact(f.project.id, f.agent.id, revision, undefined, controller.signal), /cancelled during summary/)
+  assert.deepEqual(f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0].usage, { input_tokens: 456, output_tokens: 7 })
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, revision)
+  assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(i => i.kind === 'compaction'))
+})
+
+test('one assistant block with two parallel calls and results is retained atomically', () => {
+  const fullMessages = [
+    { contextItemId: 'old', role: 'user', content: '旧'.repeat(6000) },
+    { contextItemId: 'calls', role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'tool', arguments: {} }, { id: 'b', name: 'tool', arguments: {} }] },
+    { contextItemId: 'a', role: 'tool', toolCallId: 'a', toolName: 'tool', content: '甲'.repeat(3000) },
+    { contextItemId: 'b', role: 'tool', toolCallId: 'b', toolName: 'tool', content: '乙'.repeat(3000) }
+  ]
+  const source = { items: fullMessages.map((m, i) => ({ id: m.contextItemId, kind: m.role === 'tool' ? 'result' : m.toolCalls ? 'tool_calls' : 'message', role: m.role, ordinal: i * 100 })) }
+  assert.deepEqual(compactionRange({ source, fullMessages, messages: fullMessages }).ids, ['old'])
+})
+
+test('Snip starts at 60 percent, not before it', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', ['中'.repeat(2000), ...Array.from({ length: 15 }, () => 'small')])
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const original = f.context.prepareSource(source, f.config, 100000, f.profile)
+  const thresholdWindow = original.estimate.expected / 0.6
+  assert.equal(f.context.prepareSource(source, f.config, Math.ceil(thresholdWindow) + 1, f.profile).decisions.length, 0)
+  assert.equal(f.context.prepareSource(source, f.config, Math.floor(thresholdWindow), f.profile).decisions[0].stage, 'snip')
+})
+
+test('compact Subagent inherits the checkpoint and 5000-token tail with parent provenance', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  f.config.roles.subagent.capabilities = []
+  const parentRevision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const runtime = f.runtime(async function* (request) {
+    assert.ok(JSON.stringify(request.messages).includes('focus for child'))
+    assert.ok(!JSON.stringify(request.messages).includes('TAIL_TO_KEEP'))
+    yield { type: 'text', text: 'child checkpoint' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  runtime.wake = () => {}
+  const created = await runtime.createSubagent(f.project.id, { parentAgentId: f.agent.id, name: 'child', forkContext: 'compact', compactFocus: 'focus for child' }, new AbortController().signal)
+  const childId = created.agent.id
+  const work = f.store.workingContext(f.project.id, childId)
+  assert.ok(work.items.some(i => i.content === 'child checkpoint'))
+  assert.ok(work.items.some(i => i.content.startsWith('TAIL_TO_KEEP')))
+  const checkpoint = work.items.find(i => i.kind === 'compaction')
+  assert.equal(checkpoint.role, 'assistant')
+  assert.equal(f.db.prepare('SELECT role FROM messages WHERE id = ?').get(checkpoint.source_id).role, 'assistant')
+  assert.ok(f.store.compactionSources(f.project.id, checkpoint.id).items.some(i => i.content.startsWith('OLD_FACT')))
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, parentRevision)
+  f.db.prepare("UPDATE context_items SET role = 'system' WHERE id = ?").run(checkpoint.id)
+  f.db.prepare("UPDATE messages SET role = 'system' WHERE id = ?").run(checkpoint.source_id)
+  await f.reopen()
+  assert.equal(f.db.prepare('SELECT role FROM messages WHERE id = ?').get(checkpoint.source_id).role, 'assistant')
+  assert.equal(f.store.getContextItem(f.project.id, checkpoint.id).role, 'assistant')
+})
+
+test('reorder and public Fork remain valid when Compact splits a long TurnGroup', async t => {
+  const f = await fixture(t)
+  f.turn('older ' + '旧'.repeat(6000), ['新'.repeat(6000)])
+  await compact(f)
+  f.turn('another group')
+  const full = f.store.contextSource(f.project.id, f.agent.id).items
+  const movableGroups = [...new Set(full.filter(i => !i.locked).map(i => i.turn_group_id))]
+    .filter(id => !full.some(i => i.turn_group_id === id && i.locked))
+  f.store.reorderContext(f.project.id, f.agent.id, movableGroups.reverse(), f.store.getAgent(f.project.id, f.agent.id).context_revision)
+  const boundary = full.find(i => i.kind === 'result').turn_group_id
+  const fork = f.store.createContextFork(f.project.id, f.agent.id, { throughTurnGroupId: boundary, expectedContextRevision: f.store.getAgent(f.project.id, f.agent.id).context_revision, name: 'fork', model: 'openai/gpt-5', modelReasoningEffort: 'none' })
+  assert.ok(fork)
+})
+
+test('a legacy end-appended checkpoint is replaced at the actual retained-tail cutoff', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  const first = await compact(f)
+  const tail = f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.ordinal > first.ordinal)
+  f.db.transaction(() => {
+    f.db.prepare('UPDATE context_items SET ordinal = 1000000 WHERE id = ?').run(first.id)
+    for (const item of tail) f.db.prepare('UPDATE context_items SET ordinal = ordinal - 1 WHERE id = ?').run(item.id)
+    f.db.prepare('UPDATE context_items SET ordinal = ? WHERE id = ?').run(Math.max(...tail.map(i => i.ordinal)), first.id)
+    f.db.prepare('UPDATE agents SET context_revision = context_revision + 1 WHERE id = ?').run(f.agent.id)
+  })()
+  await f.reopen()
+  const second = await compact(f)
+  const retained = f.store.contextSource(f.project.id, f.agent.id).items.find(i => i.content.startsWith('TAIL_TO_KEEP'))
+  assert.ok(second.ordinal < retained.ordinal)
+  assert.ok(f.store.compactionSources(f.project.id, second.id).covered_item_ids.includes(first.id))
+})
+
+test('Working digest tracks changes to preserved system prefixes', async t => {
+  const f = await fixture(t)
+  f.turn('hello')
+  f.prepare()
+  const previous = f.store.workingContext(f.project.id, f.agent.id).digest
+  const profile = structuredClone(f.profile)
+  profile.value.systemPrompt.content = 'A different system prefix'
+  f.context.prepare(f.project.id, f.agent.id, f.config, 100000, profile)
+  const next = f.store.workingContext(f.project.id, f.agent.id)
+  assert.notEqual(next.digest, previous)
+  assert.equal(next.prefixes[0].content, 'A different system prefix')
+})
+
+
+test('compact cutoff counts Working tokens rather than Full tokens', () => {
+  const fullMessages = [
+    { contextItemId: 'old', role: 'user', content: '旧'.repeat(6000) },
+    { contextItemId: 'middle', role: 'user', content: '中'.repeat(6000) },
+    { contextItemId: 'last', role: 'user', content: '尾'.repeat(6000) }
+  ]
+  const messages = fullMessages.map(m => m.contextItemId === 'last' ? { ...m, content: 'short Working payload' } : m)
+  const source = { items: fullMessages.map(m => ({ id: m.contextItemId, kind: 'message', role: m.role })) }
+  assert.deepEqual(compactionRange({ source, fullMessages, messages }).ids, ['old'])
+})
+
+
+test('slash commands are hidden and blocked unless enabled, with no compact tool alias', async t => {
+  const f = await fixture(t)
+  let invoked = false
+  const adapter = new KernelAdapter(f.store, {}, { current: { config: f.config } }, () => {}, async () => ({}), async () => { invoked = true; return {} })
+  const ids = kernelCapabilities(adapter).map(c => c.definition.id)
+  assert.ok(!ids.includes('compact') && !ids.includes('slash_command_list') && !ids.includes('slash_command_run'))
+  assert.equal(kernelCapabilities(adapter).find(c => c.definition.id === 'slash_command').definition.kind, 'slash_command')
+  const invocation = { projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: {}, signal: new AbortController().signal }
+  assert.deepEqual((await adapter.execute(invocation)).content.commands, [])
+  assert.throws(() => adapter.execute({ ...invocation, arguments: { command: '/compact' } }), { code: 'SLASH_COMMAND_NOT_AVAILABLE' })
+  assert.throws(() => adapter.execute({ ...invocation, capabilityId: 'compact' }), { code: 'CAPABILITY_NOT_FOUND' })
+  assert.equal(invoked, false)
+  f.config.slashCommands = { llmVisible: ['compact'] }
+  assert.equal((await adapter.execute(invocation)).content.commands[0].name, '/compact')
+  await adapter.execute({ ...invocation, arguments: { command: '/compact' } })
+  assert.equal(invoked, true)
+})
+
+
+test('Store refuses partial compact and identity edits without changing Full or Working', async t => {
+  const f = await fixture(t)
+  f.turn('old', ['result'])
+  f.turn('tail ' + '新'.repeat(6000))
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const batch = source.items.find(i => i.kind === 'tool_calls')
+  const cut = source.items.findIndex(i => i.id === batch.id) + 1
+  const before = f.store.workingContext(f.project.id, f.agent.id)
+  assert.throws(() => f.store.compactContext(f.project.id, f.agent.id, 'invalid', source.items.slice(0, cut).map(i => i.id), source.agent.context_revision), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  const changed = JSON.parse(batch.content)
+  changed[0].id = 'different-call'
+  assert.throws(() => f.store.updateContextItem(f.project.id, batch.id, batch.revision, JSON.stringify(changed)), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id), source)
+  assert.deepEqual(f.store.workingContext(f.project.id, f.agent.id), before)
+  changed[0].id = JSON.parse(batch.content)[0].id
+  changed[0].arguments.path = 'edited-path'
+  f.store.updateContextItem(f.project.id, batch.id, batch.revision, JSON.stringify(changed))
+  assert.ok(JSON.stringify(f.prepare().messages).includes('edited-path'))
+})
+
+test('visibility and reorder reject split protocol groups and roll back mutations', async t => {
+  const f = await fixture(t)
+  f.turn('first', ['result'])
+  f.turn('second')
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const result = source.items.find(i => i.kind === 'result')
+  const second = source.items.find(i => i.content === 'second')
+  // Reproduce imported history whose call and response straddle TurnGroups.
+  f.db.prepare('UPDATE context_items SET turn_group_id = ?, turn_group_ordinal = 100 WHERE id = ?').run(second.turn_group_id, result.id)
+  const before = f.store.contextSource(f.project.id, f.agent.id)
+  const revision = before.agent.context_revision
+  assert.throws(() => f.store.setContextVisibility(f.project.id, f.agent.id, [second.turn_group_id], false, revision), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id), before)
+  const groups = [...new Set(before.items.map(i => i.turn_group_id))]
+  assert.throws(() => f.store.reorderContext(f.project.id, f.agent.id, groups.reverse(), revision), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id), before)
+})
+
+test('Fork and reopened Working reject duplicate results instead of repairing execution facts', async t => {
+  const f = await fixture(t)
+  f.turn('first', ['one', 'two'])
+  const items = f.store.contextSource(f.project.id, f.agent.id).items
+  const results = items.filter(i => i.kind === 'result')
+  f.db.prepare('UPDATE context_items SET tool_call_id = ? WHERE id = ?').run(results[0].tool_call_id, results[1].id)
+  const target = f.createAgent()
+  assert.throws(() => f.store.forkContext(f.project.id, f.agent.id, target.id, Math.max(...items.map(i => i.ordinal))), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  assert.equal(f.store.contextSource(f.project.id, target.id).items.length, 0)
+  await f.reopen()
+  assert.throws(() => f.prepare(), { code: 'CONTEXT_BOUNDARY_INVALID' })
+})
+
+test('persisted Result does not close a group when its source Call is still running', async t => {
+  const f = await fixture(t)
+  f.turn('first', ['data'])
+  f.turn('tail ' + '新'.repeat(6000))
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const result = source.items.find(i => i.kind === 'result')
+  f.db.prepare("UPDATE calls SET state = 'RUNNING' WHERE id = (SELECT call_id FROM results WHERE id = ?)").run(result.source_id)
+  const prepared = f.prepare()
+  assert.ok(prepared.source.unsettledItemIds.includes(result.id))
+  assert.deepEqual(compactionRange(prepared).ids, [source.items[0].id])
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  assert.throws(() => f.store.compactContext(f.project.id, f.agent.id, 'wrong', source.items.slice(0, source.items.indexOf(result) + 1).map(i => i.id), revision), { code: 'CONTEXT_BOUNDARY_INVALID' })
+})
+
+test('Compact preserves a live PTC batch while earlier complete history can be summarized', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'continue')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'ptc-live', name: 'programmatic_tool_run', arguments: { program: 'return await tools.ask_user({question:"next?"});' } }])
+  const prepared = f.prepare()
+  const range = compactionRange(prepared)
+  const live = prepared.source.items.find(i => i.kind === 'tool_calls')
+  assert.ok(!range.ids.includes(live.id))
+  f.store.compactContext(f.project.id, f.agent.id, 'earlier work', range.ids, prepared.sourceRevision)
+  assert.ok(f.prepare().messages.some(m => m.toolCalls?.some(c => c.id === 'ptc-live')))
+  assert.equal(f.store.getContextItem(f.project.id, live.id).locked, false)
+})
+
+
+test('legacy summaries migrate once, preserving provenance and rebuilding Working roles', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  const first = await compact(f)
+  f.turn('SECOND_TAIL ' + '二'.repeat(6000))
+  const second = await compact(f)
+  const before = [first, second].map(i => f.store.getContextItem(f.project.id, i.id))
+  const coverage = f.store.compactionSources(f.project.id, second.id)
+  f.db.prepare("UPDATE context_items SET role = 'system' WHERE kind = 'compaction'").run()
+  const legacy = f.store.contextSource(f.project.id, f.agent.id)
+  const projected = f.context.prepareSource({ ...legacy, workingItems: legacy.items }, f.config, 100000, f.profile)
+  assert.equal(projected.messages.find(m => m.contextItemId === second.id).role, 'assistant')
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  await f.reopen()
+  for (const old of before) {
+    const item = f.store.getContextItem(f.project.id, old.id)
+    assert.equal(item.role, 'assistant')
+    for (const key of ['content', 'ordinal', 'locked', 'source_id']) assert.equal(item[key], old[key])
+  }
+  assert.deepEqual(f.store.compactionSources(f.project.id, second.id).covered_item_ids, coverage.covered_item_ids)
+  assert.ok(f.store.getAgent(f.project.id, f.agent.id).context_revision > revision)
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.find(i => i.id === second.id).role, 'assistant')
+  const prepared = f.prepare()
+  await f.reopen()
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, prepared.sourceRevision)
+  assert.deepEqual(f.prepare().messages, prepared.messages)
+})
+
+test('Provider wire requests keep summary as assistant history before the retained tail', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  await compact(f, undefined, async function* () {
+    yield { type: 'text', text: 'UNIQUE_HISTORY_CHECKPOINT' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  t.mock.method(console, 'error', () => {})
+  let body
+  const server = createServer(async (request, response) => {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    body = JSON.parse(chunks.join(''))
+    response.writeHead(400, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ error: { message: 'fixture stops after capturing request', type: 'invalid_request_error' } }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  for (const adapter of ['@ai-sdk/openai', '@ai-sdk/anthropic', '@ai-sdk/openai-compatible']) {
+    body = undefined
+    const config = structuredClone(f.config)
+    config.providers.openai.adapter = adapter
+    config.providers.openai.options = { apiKey: 'fixture', baseURL: `http://127.0.0.1:${server.address().port}/v1` }
+    const gateway = new AiModelGateway({ current: { config } }, adapterTarget('node'))
+    await assert.rejects(async () => {
+      for await (const event of gateway.stream({ model: 'openai/gpt-5', messages: f.prepare().messages, tools: [], reasoningEffort: null, maxOutputTokens: 100, signal: new AbortController().signal })) void event
+    })
+    assert.ok(body, adapter)
+    const messages = body.input ?? body.messages
+    const summaryIndex = messages.findIndex(m => JSON.stringify(m).includes('UNIQUE_HISTORY_CHECKPOINT'))
+    const tailIndex = messages.findIndex(m => JSON.stringify(m).includes('TAIL_TO_KEEP'))
+    assert.ok(summaryIndex >= 0 && tailIndex > summaryIndex, adapter)
+    assert.equal(messages[summaryIndex].role, 'assistant', adapter)
+    const instructions = JSON.stringify([body.instructions, body.system, messages.filter(m => ['system', 'developer'].includes(m.role))])
+    assert.ok(!instructions.includes('UNIQUE_HISTORY_CHECKPOINT'), adapter)
+  }
+})
+
+
+test('same-model retries reuse the compiled object and persist cache usage and prefix diagnostics', async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.providerRouting.retryMaxAttempts = 2
+  const compiled = []
+  const requests = []
+  const runtime = f.runtime(async function* (request, _config, prepared) {
+    compiled.push(prepared)
+    requests.push(request)
+    yield { type: 'providerWarnings', warnings: [{ type: 'unsupported', feature: 'fixture' }] }
+    if (requests.length === 1) throw new Error('transient fixture failure')
+    yield { type: 'text', text: 'answer' }
+    yield { type: 'usage', inputTokens: 100, outputTokens: 5, cacheReadTokens: 80, uncachedInputTokens: 20 }
+    yield { type: 'end', reason: 'stop' }
+  })
+  t.after(() => runtime.close())
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'run')
+  runtime.wake(f.project.id, f.agent.id)
+  for (let i = 0; i < 100 && f.store.getAgent(f.project.id, f.agent.id).state !== 'IDLE'; i++) await delay(10)
+  assert.equal(requests.length, 2)
+  assert.strictEqual(compiled[0], compiled[1])
+  const attempts = f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items
+  assert.equal(attempts[0].request_digest, attempts[1].request_digest)
+  const last = attempts.find(a => a.outcome === 'success')
+  assert.equal(last.usage.cache_read_tokens, 80)
+  assert.ok(last.observation.request_ms >= last.observation.first_output_ms)
+  assert.ok(last.observation.first_text_ms >= 0)
+  assert.equal(last.observation.cache_usage_reported, true)
+  assert.equal(last.observation.provider_warnings.length, 1)
+  assert.deepEqual(last.request.messages, compiled[0].messages)
+  assert.equal(last.preparation.cache_plan.unchangedPrefixMessages, compiled[0].messages.length)
+  assert.equal(last.preparation.cache_plan.providerVisibleFingerprint, compiled[0].cachePlan.providerVisibleFingerprint)
+})
+
+test('same-model compaction replays Working prefix and appends focus; tool events reject the candidate', async t => {
+  const f = await fixture(t)
+  f.config.roles.compactor.modelReasoningEffort = 'none'
+  historyForCompact(f)
+  const prefix = compactionRange(f.prepare()).messages
+  await compact(f, 'keep errors', async function* (request) {
+    assert.deepEqual(request.messages.slice(0, -1), prefix)
+    assert.equal(request.messages.at(-1).role, 'user')
+    assert.ok(request.messages.at(-1).content.includes('keep errors'))
+    assert.equal(request.toolChoice, 'none')
+    yield { type: 'text', text: 'summary' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  f.turn('older ' + '古'.repeat(6000))
+  f.turn('tail ' + '新'.repeat(6000))
+  const before = f.store.contextSource(f.project.id, f.agent.id)
+  await assert.rejects(compact(f, undefined, async function* () {
+    yield { type: 'toolStart', ordinal: 0, id: 'illegal', name: 'todo' }
+    yield { type: 'text', text: 'must not activate' }
+    yield { type: 'end', reason: 'stop' }
+  }), { code: 'COMPACTION_FAILED' })
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id).items, before.items)
+})
+
+test('attempt snapshots and latest-sent ordering survive reopen across compaction kinds', async t => {
+  const f = await fixture(t)
+  f.turn('history')
+  const request = { model: 'openai/gpt-5', cacheIdentity: f.agent.id, messages: f.prepare().messages, tools: [], reasoningEffort: 'none', signal: new AbortController().signal }
+  const compiled = compileModelRequest(request, f.config)
+  const create = (kind, usage = null, sent = true) => {
+    const { cachePlan, ...snapshot } = compiled
+    const attempt = f.store.createAttempt(f.project.id, { agentId: f.agent.id, stepId: null, kind, model: request.model,
+      profileId: f.profile.id, profileVersion: 1, profileDigest: f.profile.digest, configDigest: 'test', contextRevision: f.prepare().sourceRevision,
+      request: snapshot, preparation: { cache_plan: cachePlan }, capabilities: [] })
+    if (sent) {
+      f.store.transitionAttempt(f.project.id, attempt.id, 'PREPARED', 'RUNNING')
+      f.store.transitionAttempt(f.project.id, attempt.id, 'RUNNING', 'TERMINAL', 'success', usage)
+    }
+    return attempt
+  }
+  create('agent')
+  create('agent', { input_tokens: 100, output_tokens: 1, cache_read_tokens: 80 })
+  const lastAgent = create('agent', { input_tokens: 200, output_tokens: 1, cache_read_tokens: 20 })
+  const compactAttempt = create('compaction')
+  const unsent = create('agent', null, false)
+  assert.equal(f.store.latestModelAttempt(f.project.id, f.agent.id).id, compactAttempt.id)
+  assert.equal(f.store.latestModelAttempt(f.project.id, f.agent.id, 'agent').id, lastAgent.id)
+  assert.equal(f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0].id, unsent.id)
+  await f.reopen()
+  const saved = f.store.latestModelAttempt(f.project.id, f.agent.id, 'agent')
+  const restored = compileModelRequest(request, f.config, saved)
+  assert.equal(restored.cachePlan.baselineRestored, true)
+  assert.deepEqual(restored.messages, compiled.messages)
+  assert.equal(restored.cachePlan.providerVisibleFingerprint, compiled.cachePlan.providerVisibleFingerprint)
+  const stats = f.store.cacheUsage(f.project.id, f.agent.id)
+  assert.equal(stats.reported_hit_ratio, 100 / 300)
+  assert.equal(stats.reported_attempts, 2)
+  assert.equal(stats.unknown_attempts, 3)
+  assert.equal(stats.cache_write_tokens, null)
+})
+
+test('capability revocation cancels frozen retries rather than exposing the removed tool again', async t => {
+  const f = await fixture(t)
+  enableTodo(f)
+  f.config.roles.agent.providerRouting.retryMaxAttempts = 2
+  let attempts = 0
+  const runtime = f.runtime(async function* () {
+    attempts++
+    f.db.prepare("DELETE FROM capability_loads WHERE agent_id = ? AND capability_id = 'todo'").run(f.agent.id)
+    yield { type: 'providerWarnings', warnings: [] }
+    throw new Error('retry after revoke')
+  })
+  t.after(() => runtime.close())
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'continue')
+  runtime.wake(f.project.id, f.agent.id)
+  for (let i = 0; i < 100 && f.store.getAgent(f.project.id, f.agent.id).state !== 'IDLE'; i++) await delay(10)
+  assert.equal(attempts, 1)
+})
+
+test('Compactor respects different effort and model rather than claiming prefix compatibility', async t => {
+  for (const differentModel of [false, true]) {
+    const f = await fixture(t)
+    historyForCompact(f)
+    f.config.roles.compactor.modelReasoningEffort = 'high'
+    if (differentModel) {
+      f.config.providers.openai.models.other = { contextWindowTokens: 100000 }
+      f.config.roles.compactor.model = 'openai/other'
+    }
+    await compact(f, 'keep facts', async function* (request) {
+      assert.equal(request.model, differentModel ? 'openai/other' : 'openai/gpt-5')
+      assert.equal(request.reasoningEffort, 'high')
+      assert.equal(request.messages[1].role, 'system')
+      assert.deepEqual(request.tools, [])
+      yield { type: 'text', text: 'summary' }
+      yield { type: 'end', reason: 'stop' }
+    })
+    assert.equal(f.store.latestModelAttempt(f.project.id, f.agent.id).preparation.cache_plan.compactor_prefix_reused, false)
+  }
+})
+
+test('Fork changes local identities while preserving the compiled conversation payload', async t => {
+  const f = await fixture(t)
+  f.turn('first', ['one', 'two'])
+  f.turn('tail')
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const target = f.createAgent()
+  f.store.forkContext(f.project.id, f.agent.id, target.id, Math.max(...source.items.map(i => i.ordinal)))
+  const after = f.context.prepare(f.project.id, target.id, f.config, 100000, f.profile)
+  const compile = messages => compileModelRequest({ model: 'openai/gpt-5', messages, tools: [], reasoningEffort: 'none', signal: new AbortController().signal }, f.config)
+  assert.deepEqual(compile(after.messages).messages, compile(f.prepare().messages).messages)
+  assert.notEqual(after.messages.find(m => m.contextItemId).contextItemId, f.prepare().messages.find(m => m.contextItemId).contextItemId)
+})
+
+
+test('cache usage HTTP endpoint preserves unknown values and enforces project ownership', async t => {
+  const f = await fixture(t)
+  const app = createHarnessServer({
+    store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture' }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] })
+  })
+  t.after(() => app.close())
+  const response = await app.inject({ method: 'GET', url: `/api/v1/agents/${f.agent.id}/cache-usage` })
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(response.json().data.reported_hit_ratio, null)
+  assert.equal(response.json().data.cache_read_tokens, null)
+  const other = f.store.createProject('other', ['C:/other'])
+  const denied = await app.inject({ method: 'GET', url: `/api/v1/agents/${f.agent.id}/cache-usage`, headers: { 'x-lens-project-id': other.id } })
+  assert.equal(denied.statusCode, 404)
+})
+
+
+test('event-log rebuild preserves request snapshots and Todo token accounting with rowid gaps', async t => {
+  const f = await fixture(t)
+  enableTodo(f)
+  f.turn('old')
+  // A real deleted history row leaves a gap; reminder cursors must survive the rebuild.
+  const first = f.store.contextSource(f.project.id, f.agent.id).items[0]
+  f.db.prepare('DELETE FROM context_items WHERE id = ?').run(first.id)
+  f.turn('中'.repeat(30500))
+  f.prepare()
+  const expected = f.db.prepare('SELECT * FROM todo_reminder_state WHERE agent_id = ?').get(f.agent.id)
+  const root = await mkdtemp(join(tmpdir(), 'lens-cache-rebuild-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const log = new EventLog(root, 'events.jsonl', false)
+  await log.load()
+  const compiled = compileModelRequest({ model: 'openai/gpt-5', messages: f.prepare().messages, tools: [], reasoningEffort: 'none', signal: new AbortController().signal }, f.config)
+  const { cachePlan, ...snapshot } = compiled
+  const attempt = f.store.createAttempt(f.project.id, { agentId: f.agent.id, stepId: null, kind: 'agent', model: 'openai/gpt-5', profileId: f.profile.id, profileVersion: 1, profileDigest: f.profile.digest, configDigest: 'test', contextRevision: f.prepare().sourceRevision, request: snapshot, preparation: { cache_plan: cachePlan }, capabilities: [] })
+  log.append(f.store.stateRevision(), f.store.exportState())
+  await log.close()
+  const output = join(root, 'rebuilt.db')
+  await promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/entry/rebuild.ts', '--event-log', log.path, '--output', output])
+  const db = openDatabase(root, 'rebuilt.db')
+  const events = new EventBus('test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
+  const store = new Store(db, events)
+  try {
+    assert.deepEqual(store.getAttempt(f.project.id, attempt.id).request, snapshot)
+    assert.deepEqual(db.prepare('SELECT * FROM todo_reminder_state WHERE agent_id = ?').get(f.agent.id), expected)
+    store.syncTodoReminder(f.project.id, f.agent.id)
+    assert.deepEqual(db.prepare('SELECT * FROM todo_reminder_state WHERE agent_id = ?').get(f.agent.id), expected)
+  } finally { await store.close() }
+})
+
+
+test('larger-window fallback retains Snip first triggered by the native tool schema budget', async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.providerRouting.retryMaxAttempts = 1
+  f.config.roles.agent.providerRouting.fallback = ['openai/wide']
+  f.config.providers.openai.models.wide = { contextWindowTokens: 500000 }
+  f.turn('history', Array.from({ length: 18 }, () => '中'.repeat(2000)))
+  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'heavy', 'read_only', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_loads VALUES (?, 'heavy', 'now')").run(f.agent.id)
+  f.registry.find = id => id === 'heavy' ? { id, description: 'x'.repeat(80000), inputSchema: { type: 'object' } } : undefined
+  const requests = []
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) throw new Error('switch to fallback')
+    yield { type: 'text', text: 'done' }
+    yield { type: 'end', reason: 'stop' }
+  }, reference => ({ profile: f.profile, contextWindowTokens: reference === 'openai/wide' ? 500000 : 80000 }))
+  t.after(() => runtime.close())
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'continue')
+  runtime.wake(f.project.id, f.agent.id)
+  for (let i = 0; i < 100 && f.store.getAgent(f.project.id, f.agent.id).state !== 'IDLE'; i++) await delay(10)
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].model, 'openai/wide')
+  const before = requests[0].messages.filter(m => m.role === 'tool')
+  const after = requests[1].messages.filter(m => m.role === 'tool')
+  assert.ok(before.some(m => m.metadata?.snipped))
+  assert.deepEqual(after, before)
+  assert.ok(f.store.latestModelAttempt(f.project.id, f.agent.id).preparation.cache_plan.reasons.includes('model_switch'))
+})

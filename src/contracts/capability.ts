@@ -11,7 +11,7 @@ export interface CapabilityDefinition {
   readonly loadMode: 'eager' | 'deferred'
   readonly outputLimitBytes: number
   readonly defaultAssignment?: 'all_new_agents' | 'configured' | 'none'
-  readonly kind?: 'tool' | 'command' | 'skill'
+  readonly kind?: 'tool' | 'slash_command' | 'skill'
   readonly promptText?: string
 }
 
@@ -29,9 +29,13 @@ export interface CapabilityInvocation {
   readonly signal: AbortSignal
 }
 
+export type CaptureStatus = 'complete' | 'partial' | 'unknown'
+
 export interface CapabilityOutput {
+  readonly capture?: CaptureStatus
   readonly content: Json
   readonly artifacts?: readonly ArtifactOutput[]
+  readonly artifactReferences?: readonly string[]
   readonly outcome?: 'success' | 'failed'
   readonly errorCode?: string
 }
@@ -40,6 +44,21 @@ export interface ArtifactOutput {
   readonly name: string
   readonly mediaType: string
   readonly bytes: Uint8Array
+}
+
+/** Non-PTC Result view shared by automatic Yield and manual Include. */
+export type ResultEnvelope = {
+  readonly result_id: string
+  readonly call_id: string
+  readonly outcome: string
+  readonly outcome_unknown: boolean
+  readonly error_code: string | null
+  readonly error_message: string | null
+  readonly content: Json
+  readonly artifacts: readonly string[]
+  // True means this view is shortened. Referenced Artifacts retain the body received by Core.
+  readonly truncated: boolean
+  readonly payload: { readonly capture: CaptureStatus; readonly stored: 'full' | 'unknown'; readonly view: 'full' | 'preview' }
 }
 
 export interface CapabilityAdapter {
