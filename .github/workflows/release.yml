@@ -66,7 +66,9 @@ jobs:
 
       - name: Check packed artifact
         run: |
-          betterleaks dir release --redact --regex-engine stdlib --no-banner
+          mkdir -p release/unpacked
+          tar -xzf release/*.tgz -C release/unpacked
+          betterleaks dir release/unpacked --redact --regex-engine stdlib --no-banner
           npm publish release/*.tgz --dry-run --ignore-scripts --access public
 
       - name: Save validated artifact
