@@ -2584,9 +2584,12 @@ export class Store {
    */
   #describeChange(entry: EntityRef): ChangedEntity {
     const owner = OWNERSHIP[entry.type]
+    // Keyed by whichever column identifies the row. Most tables use `id`, but a plan is one row per Agent
+    // and is keyed by `agent_id` with no `id` column at all -- looking it up by `id` is not a miss, it is a
+    // SQLite error, which is why the type could not simply be listed in TABLE_BY_ENTITY.
     const row = TABLE_BY_ENTITY[entry.type] === undefined
       ? undefined
-      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE id = ?`, entry.id)[0]
+      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE ${KEY_COLUMN_BY_ENTITY[entry.type] ?? 'id'} = ?`, entry.id)[0]
     const ownerId = owner === undefined || row === undefined ? null : row[owner.column]
     return {
       type: entry.type,
@@ -3050,7 +3053,13 @@ const TABLE_BY_ENTITY: Readonly<Record<string, string | undefined>> = {
   project: 'projects', workspace: 'workspaces', task: 'tasks', session: 'sessions', agent: 'agents',
   pending_message: 'pending_messages', run: 'runs', step: 'steps', model_attempt: 'model_attempts',
   call: 'calls', message: 'messages', context_item: 'context_items',
-  context_override: 'context_overrides', result: 'results', artifact: 'artifacts'
+  context_override: 'context_overrides', result: 'results', artifact: 'artifacts',
+  agent_plan: 'agent_plans'
+}
+
+/** Where a table's identifier is not `id`. A plan is one row per Agent, keyed by the Agent. */
+const KEY_COLUMN_BY_ENTITY: Readonly<Record<string, string | undefined>> = {
+  agent_plan: 'agent_id'
 }
 
 /** The column naming each entity's owner, which a subscriber uses to refresh the owning view. */
@@ -3059,7 +3068,8 @@ const OWNERSHIP: Readonly<Record<string, { readonly column: string } | undefined
   agent: { column: 'session_id' }, pending_message: { column: 'agent_id' }, run: { column: 'agent_id' },
   step: { column: 'run_id' }, model_attempt: { column: 'step_id' }, call: { column: 'step_id' },
   message: { column: 'agent_id' }, context_item: { column: 'agent_id' },
-  context_override: { column: 'agent_id' }, result: { column: 'call_id' }, artifact: { column: 'project_id' }
+  context_override: { column: 'agent_id' }, result: { column: 'call_id' }, artifact: { column: 'project_id' },
+  agent_plan: { column: 'agent_id' }
 }
 
 /** The Route a subscriber re-reads for a changed entity. */
@@ -3078,7 +3088,9 @@ function readRouteFor(type: string, entityId: string): string {
     context_item: `/api/v1/context/${entityId}`,
     context_override: `/api/v1/context-overrides/${entityId}`,
     result: `/api/v1/results/${entityId}`,
-    artifact: `/api/v1/artifacts/${entityId}/metadata`
+    artifact: `/api/v1/artifacts/${entityId}/metadata`,
+    // The plan's entity id is the Agent's, so it reads back under that Agent rather than a plan id.
+    agent_plan: `/api/v1/agents/${entityId}/plan`
   }
   return routes[type] ?? `/api/v1/${type}/${entityId}`
 }

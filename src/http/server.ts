@@ -304,6 +304,21 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
 
   route('GET', '/api/v1/agents/:agent_id', (request) => ({ data: dependencies.store.agentDetail(project(request), param(request, 'agent_id')) }))
+  /**
+   * The Agent's plan, as written by `update_plan` / `update_todo`.
+   *
+   * There was no Route for this at all, so the one signal an Agent emits about its own progress was
+   * unreadable: the change event named a `read_route` that 404'd, and a client could only recover the plan
+   * by parsing it out of the tool Result that happened to produce it. An Agent with no plan yet is an empty
+   * list rather than a 404, because "has not planned" is a normal state a client renders, not an error.
+   */
+  route('GET', '/api/v1/agents/:agent_id/plan', (request) => {
+    const agentId = param(request, 'agent_id')
+    const plan = dependencies.store.getTodo(project(request), agentId)
+    // `items`, not `items_json`: every `*_json` column is parsed on the way out of the Store, so a client
+    // that handled the stored column name would break the moment a plan actually existed.
+    return { data: plan ?? { agent_id: agentId, items: [], revision: 0, updated_at: null } }
+  })
   route('PATCH', '/api/v1/agents/:agent_id', (request) => {
     const input = body(request)
     const current = dependencies.store.getAgent(project(request), param(request, 'agent_id'))
