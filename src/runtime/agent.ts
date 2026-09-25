@@ -752,7 +752,7 @@ export class AgentRuntime {
         tools: reusePrefix ? compactorTools : [],
         signal,
         messages: reusePrefix ? [...sourceMessages, { role: 'user', content: suffix }] as readonly ModelMessage[] : [
-          { role: 'system', content: resolved.profile.value.systemPrompt.content },
+          { role: 'system', content: resolved.profile.systemPrompt },
           { role: 'system', content: suffix },
           { role: 'user', content: source }
         ] as readonly ModelMessage[]

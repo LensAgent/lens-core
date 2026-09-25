@@ -124,7 +124,7 @@ export class ContextEngine {
       return definition?.kind === 'skill' && definition.promptText !== undefined ? [definition.promptText] : []
     })
     if (skillPrompts.length > 0) messages = [{ role: 'system', content: skillPrompts.join('\n\n') }, ...messages]
-    return [{ role: 'system', content: profile.value.systemPrompt.content }, ...messages]
+    return [{ role: 'system', content: profile.systemPrompt }, ...messages]
   }
 }
 
