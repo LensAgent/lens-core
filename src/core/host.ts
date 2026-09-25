@@ -60,7 +60,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const eventLogConfig = config.current.config.persistence?.eventLog
   const eventLog = eventLogConfig?.enabled === true ? new EventLog(root, eventLogConfig.path, eventLogConfig.fsync) : undefined
   await eventLog?.load()
-  const store = new Store(openDatabase(root, config.current.config.database.path), events, eventLog)
+  const store = new Store(openDatabase(root, config.current.config.database.path), events, eventLog, observability)
   const interrupted = store.recover()
   if (interrupted.length > 0) observability.record('store', 'recovery', 'success', 0, { interrupted: interrupted.length })
   // Not `root`. The app root is where config/lens.jsonc holds the Provider API keys and where
@@ -159,6 +159,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     events.emit(defaultProjectId, store.stateRevision(), 'config.changed', { component: 'pair', error: error.message })
   })
   config.start((snapshot) => {
+    observability.record('config', 'reload', snapshot.error === null ? 'success' : 'failed', 0, { error_code: snapshot.error === null ? null : 'CONFIG_INVALID' })
     scheduler.updateLimits(snapshot.config.concurrency)
     events.updateLimits(snapshot.config.sse)
     events.emit(defaultProjectId, store.stateRevision(), 'config.changed', {

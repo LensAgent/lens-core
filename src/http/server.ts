@@ -58,6 +58,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
         error_code: typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code : null
       })
     }
+    dependencies.observability.record('http', 'request_error', 'failed', 0, { status: failure.status, error_code: failure.code })
     void reply.status(failure.status).send({
       error: { code: failure.code, message: failure.message, retryable: retryableFailure(failure.status), details: failure.details },
       correlation_id: request.id
@@ -633,7 +634,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     }
   })
   route('GET', '/api/v1/events', async (request, reply) => streamEvents(dependencies, contexts.get(request), reply, request))
-  route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats() } }))
+  route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats(), observability: dependencies.observability.status() } }))
   // The three diagnostic windows are documented as RuntimeRecordWindow<T>, not bare arrays.
   // They are bounded in-process buffers with no replay, so `next_sequence` is the highest
   // sequence returned and `has_more` reports whether the window filled the requested limit.
@@ -1356,7 +1357,7 @@ function retryableFailure(status: number): boolean {
 }
 
 function routePath(request: FastifyRequest): string {
-  return request.routeOptions.url ?? request.url.split('?')[0] ?? 'unknown'
+  return request.routeOptions.url ?? 'unmatched'
 }
 
 function idempotencyKey(request: FastifyRequest, missingCode: string): string {

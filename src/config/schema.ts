@@ -101,7 +101,9 @@ export const ConfigSchema = Type.Object({
       path: Type.String({ minLength: 1 }),
       maxFileBytes: PositiveInteger,
       maxFiles: PositiveInteger,
-      retentionDays: PositiveInteger
+      retentionDays: PositiveInteger,
+      maxQueuedRecords: Type.Optional(PositiveInteger),
+      maxQueuedBytes: Type.Optional(PositiveInteger)
     }, { additionalProperties: false })),
     traces: Type.Optional(Type.Object({ capacity: PositiveInteger }, { additionalProperties: false }))
   }, { additionalProperties: false })),
