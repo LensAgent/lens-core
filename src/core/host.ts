@@ -13,6 +13,8 @@ import { AiModelGateway } from '../runtime/model.js'
 import { AutoReviewer } from '../runtime/review.js'
 import { ProjectRuntimes } from '../runtime/projects.js'
 import { Observability } from '../runtime/observability.js'
+import { assertPolicyPresets } from '../runtime/policy.js'
+import { definitions as kernelCapabilityDefinitions } from '../runtime/kernel-capabilities.js'
 import { adapterTarget, assertManifestSet, coreManifests } from '../runtime/manifests.js'
 import { ExecutorClient, executorCapabilities } from '../adapters/executor.js'
 import { mcpCapabilities } from '../adapters/mcp.js'
@@ -105,6 +107,13 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       observability.record('mcp', 'discover', 'failed', 0, { server_id: serverId, error_code: errorCode(error) })
     }
   }
+  // Checked here because it is the first point where both the config and the real Capability effects exist:
+  // the shared Adapters have registered and the Kernel's definitions are static. Before the first Project
+  // runtime is built, so a preset that would delete a Capability stops the start instead of a Run.
+  assertPolicyPresets(config.current.config.policyPresets, new Map([
+    ...sharedCapabilities.map((capability) => [capability.definition.id, capability.definition.effect] as const),
+    ...kernelCapabilityDefinitions.map((definition) => [definition.id, definition.effect] as const)
+  ]))
   const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId)
   runtimes.get(defaultProjectId)
   runtimes.startIdleEviction()
