@@ -107,7 +107,7 @@ export class McpClient {
         fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} could not be reached.`, { cause: error instanceof Error ? error.message : String(error) })
       }
       const document = await boundedEnvelope(response, this.config.outputLimitBytes ?? 1048576, id)
-      if (document === undefined || document.jsonrpc !== '2.0') fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned an invalid JSON-RPC response.`)
+      if (document === undefined || document.jsonrpc !== '2.0' || document.id !== id) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned an invalid JSON-RPC response.`)
       if (document.error !== undefined) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned a JSON-RPC error.`, { error: jsonValue(document.error) })
       if (!response.ok) fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} returned HTTP ${response.status}.`)
       if (!Object.hasOwn(document, 'result')) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned no result.`)

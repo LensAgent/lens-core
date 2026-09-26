@@ -37,6 +37,18 @@ test('MCP SSE completes on matching result without EOF and handles split UTF-8/C
   await disconnected
 })
 
+test('MCP JSON responses require the matching request ID', async t => {
+  for (const matching of [false, true]) {
+    const endpoint = await server(t, (request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ jsonrpc: '2.0', id: matching ? request.id : 'other', result: { ok: true } }))
+    })
+    const client = new McpClient('test', { endpoint, timeoutMs: 2000 })
+    if (matching) assert.deepEqual(await client.request('test', {}), { ok: true })
+    else await assert.rejects(client.request('test', {}), { code: 'MCP_PROTOCOL_ERROR' })
+  }
+})
+
 test('MCP bounds decoded bytes before EOF for chunked and compressed responses', async t => {
   for (const compressed of [false, true]) {
     const endpoint = await server(t, (request, response) => {
