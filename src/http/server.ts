@@ -1,7 +1,7 @@
 import { dirname } from 'node:path'
 import { once } from 'node:events'
 import { ConfigFiles } from '../config/files.js'
-import { applyPurge } from '../runtime/cleanup.js'
+import { applyPurge, executorStateId } from '../runtime/cleanup.js'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type HTTPMethods, type RouteHandlerMethod } from 'fastify'
 import { digest, expectedRevision, integer, jsonValue, optionalText, record, text } from '../core/codec.js'
 import { LensError, fail, type Json, type RuntimeEvent, type TrustedIngress } from '../core/domain.js'
@@ -288,8 +288,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('POST', '/api/v1/tasks/:task_id/archive', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), true) }))
   route('POST', '/api/v1/tasks/:task_id/restore', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), false) }))
   route('DELETE', '/api/v1/tasks/:task_id', async (request) => {
-    const purged = dependencies.store.deleteTask(project(request), param(request, 'task_id'), queryRevision(request))
-    await applyPurge(purged, dependencies.artifacts, dependencies.executor)
+    dependencies.store.deleteTask(project(request), param(request, 'task_id'), queryRevision(request), await executorStateId(dependencies.executor))
+    await applyPurge(project(request), dependencies.store, dependencies.artifacts, dependencies.executor)
     return { data: { ok: true } }
   })
   route('GET', '/api/v1/tasks/:task_id/sessions', (request) => ({ data: dependencies.store.listSessions(project(request), param(request, 'task_id'), page(request), query(request).archived === 'all') }))
@@ -646,8 +646,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/runtime/metrics', (_request, reply) => reply.type('text/plain; version=0.0.4').send(dependencies.observability.metrics()))
   route('GET', '/api/v1/runtime/operations', (request) => ({ data: { calls: dependencies.store.listCalls(project(request), { limit: dependencies.config.current.config.snapshot.pageSizeMax }, { state: 'RUNNING' }) } }))
   route('POST', '/api/v1/runtime/maintenance/run', async (request) => {
-    const purged = dependencies.store.purgeArchived(project(request), optionalText(body(request).before, 'before') ?? new Date().toISOString())
-    const files = await applyPurge(purged, dependencies.artifacts, dependencies.executor)
+    const purged = dependencies.store.purgeArchived(project(request), optionalText(body(request).before, 'before') ?? new Date().toISOString(), await executorStateId(dependencies.executor))
+    const files = await applyPurge(project(request), dependencies.store, dependencies.artifacts, dependencies.executor)
     // purged_calls is an instruction for applyPurge, not part of the Route response.
     return { data: { purged_tasks: purged.purged_tasks, orphaned_artifact_paths: purged.orphaned_artifact_paths, files } }
   })

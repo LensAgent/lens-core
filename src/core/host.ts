@@ -18,7 +18,7 @@ import { ExecutorClient, executorCapabilities } from '../adapters/executor.js'
 import { mcpCapabilities } from '../adapters/mcp.js'
 import { LspPool, lspCapabilities } from '../adapters/lsp.js'
 import { revertCapabilities } from '../adapters/revert.js'
-import { applyPurge } from '../runtime/cleanup.js'
+import { applyPurge, executorStateId } from '../runtime/cleanup.js'
 import { createServer } from '../http/server.js'
 
 export interface LaunchOptions {
@@ -254,7 +254,8 @@ async function runRetention(store: Store, artifacts: ArtifactStore, executor: Ex
     cursor = page.nextCursor ?? undefined
   } while (cursor !== undefined)
   for (const projectId of projectIds) {
-    await applyPurge(store.purgeArchived(projectId, before), artifacts, executor)
+    store.purgeArchived(projectId, before, await executorStateId(executor))
+    await applyPurge(projectId, store, artifacts, executor)
   }
 }
 

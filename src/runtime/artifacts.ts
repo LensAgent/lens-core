@@ -12,6 +12,7 @@ const maximumArtifactBytes = 64 * 1024 * 1024
 
 export class ArtifactStore {
   readonly root: string
+  #fileTail: Promise<unknown> = Promise.resolve()
 
   constructor(root: string, directory: string, readonly store: Store, readonly mode: 'filesystem' | 'content_addressed') {
     this.root = resolve(root, directory)
@@ -20,7 +21,11 @@ export class ArtifactStore {
   // Bytes are gzipped on disk; `sha256`/`size_bytes` describe the original, uncompressed content
   // (so identical logical content still dedups by hash regardless of compression, and API
   // consumers see the size they'll actually get back from read()) rather than the stored form.
-  async save(projectId: string, artifacts: readonly ArtifactOutput[]): Promise<readonly string[]> {
+  save(projectId: string, artifacts: readonly ArtifactOutput[]): Promise<readonly string[]> {
+    return this.#mutate(() => this.#save(projectId, artifacts))
+  }
+
+  async #save(projectId: string, artifacts: readonly ArtifactOutput[]): Promise<readonly string[]> {
     if (artifacts.some((artifact) => artifact.bytes.byteLength > maximumArtifactBytes)) fail('ARTIFACT_WRITE_LIMIT', 413, 'Artifact exceeds the 64 MiB verification limit.')
     const ids: string[] = []
     for (const artifact of artifacts) {
@@ -118,12 +123,22 @@ export class ArtifactStore {
       next_offset: matches.length > limit ? (matches[limit - 1]?.offset ?? offset) + 1 : null, has_more: matches.length > limit }
   }
 
-  async remove(relativePaths: readonly string[]): Promise<{ readonly deleted: number; readonly failed: number }> {
-    const results = await Promise.allSettled(relativePaths.map((entry) => unlink(this.resolve(entry))))
-    return {
-      deleted: results.filter((entry) => entry.status === 'fulfilled' || fileMissing(entry)).length,
-      failed: results.filter((entry) => entry.status === 'rejected' && !fileMissing(entry)).length
-    }
+  remove(relativePaths: readonly string[]): Promise<{ readonly deleted: number; readonly failed: number }> {
+    return this.#mutate(async () => {
+      // A formerly orphaned content-addressed object may have acquired a new owner since purge.
+      const paths = relativePaths.filter(path => !this.store.artifactPathReferenced(path))
+      const results = await Promise.allSettled(paths.map((entry) => unlink(this.resolve(entry))))
+      return {
+        deleted: results.filter((entry) => entry.status === 'fulfilled' || fileMissing(entry)).length,
+        failed: results.filter((entry) => entry.status === 'rejected' && !fileMissing(entry)).length
+      }
+    })
+  }
+
+  #mutate<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.#fileTail.then(action)
+    this.#fileTail = result.catch(() => undefined)
+    return result
   }
 
   resolve(relativePath: string): string {

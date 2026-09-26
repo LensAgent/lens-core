@@ -418,13 +418,13 @@ export class Store {
     })
   }
 
-  deleteTask(projectId: string, taskId: string, expectedRevision: number): Document {
+  deleteTask(projectId: string, taskId: string, expectedRevision: number, executorStateId: string): Document {
     return this.#write(projectId, refs(['task', taskId]), () => {
       const current = this.#require('tasks', taskId)
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
       if (current.archived_at === null) fail('TASK_NOT_ARCHIVED', 409, 'Archive the Task before deleting it.')
-      return this.#purgeTaskRows([taskId])
+      return this.#purgeTaskRows(projectId, [taskId], executorStateId)
     })
   }
 
@@ -2591,16 +2591,31 @@ export class Store {
       'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
       'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
       'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions', 'projection_decisions', 'capability_assignments', 'capability_loads',
-      'agent_plans', 'todo_reminder_state', 'ingress_requests', 'side_effect_ledgers'
+      'agent_plans', 'todo_reminder_state', 'ingress_requests', 'side_effect_ledgers', 'purge_cleanups'
     ]
     return Object.fromEntries(tables.map((table) => [table, this.#all(`SELECT ${table === 'context_items' ? 'rowid, *' : '*'} FROM ${table} ORDER BY rowid`).map(rawJson)]))
   }
 
-  purgeArchived(projectId: string, before: string): Document {
+  purgeArchived(projectId: string, before: string, executorStateId: string): Document {
     return this.#write(projectId, refs(['maintenance', projectId]), () => {
       const tasks = this.#all('SELECT id FROM tasks WHERE project_id = ? AND archived_at IS NOT NULL AND archived_at < ?', projectId, before).map((row) => String(row.id))
-      return { purged_tasks: tasks.length, ...this.#purgeTaskRows(tasks) }
+      return { purged_tasks: tasks.length, ...this.#purgeTaskRows(projectId, tasks, executorStateId) }
     })
+  }
+
+  pendingPurges(projectId: string): readonly Document[] {
+    this.getProject(projectId)
+    return this.#all('SELECT * FROM purge_cleanups WHERE project_id = ? ORDER BY created_at, id', projectId).map(doc)
+  }
+
+  completePurge(projectId: string, cleanupId: string): void {
+    this.#write(projectId, refs(['maintenance', projectId]), () => {
+      this.#database.prepare('DELETE FROM purge_cleanups WHERE project_id = ? AND id = ?').run(projectId, cleanupId)
+    })
+  }
+
+  artifactPathReferenced(relativePath: string): boolean {
+    return this.#count('SELECT COUNT(*) AS count FROM artifacts WHERE relative_path = ?', relativePath) > 0
   }
 
   snapshot(projectId: string, maxEntities: number): Document {
@@ -2886,7 +2901,7 @@ export class Store {
   // Returns what the caller still has to clean up outside the transaction: Artifact files on disk,
   // and the Calls whose file history the Executor is still holding. Neither can happen in here --
   // Store transactions do no file or network I/O.
-  #purgeTaskRows(taskIds: readonly string[]): { readonly orphaned_artifact_paths: readonly string[]; readonly purged_calls: readonly Json[] } {
+  #purgeTaskRows(projectId: string, taskIds: readonly string[], executorStateId: string): { readonly orphaned_artifact_paths: readonly string[]; readonly purged_calls: readonly Json[] } {
     for (const taskId of taskIds) {
       const references = this.#count(`SELECT COUNT(*) AS count FROM context_items ci JOIN agents target ON target.id = ci.agent_id WHERE ci.kind = 'result' AND target.task_id != ? AND ci.source_id IN (SELECT r.id FROM results r JOIN calls c ON c.id = r.call_id WHERE c.agent_id IN (SELECT id FROM agents WHERE task_id = ?))`, taskId, taskId)
       if (references > 0) fail('TASK_REFERENCED', 409, 'The archived Task has cross-Task Result references.')
@@ -2912,7 +2927,13 @@ export class Store {
       this.#database.prepare('DELETE FROM artifacts WHERE id = ?').run(artifactId)
       if (this.#count('SELECT COUNT(*) AS count FROM artifacts WHERE relative_path = ?', relativePath) === 0) orphanedPaths.add(relativePath)
     }
-    return { orphaned_artifact_paths: [...orphanedPaths], purged_calls: purgedCalls }
+    const payload = { orphaned_artifact_paths: [...orphanedPaths], purged_calls: purgedCalls }
+    if (orphanedPaths.size > 0 || purgedCalls.length > 0) {
+      if (!executorStateId) fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is required before purge.')
+      this.#database.prepare('INSERT INTO purge_cleanups(id, project_id, executor_state_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(id('purge'), projectId, executorStateId, json(payload), now())
+    }
+    return payload
   }
 
   #insertContextMessage(
