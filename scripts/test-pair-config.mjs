@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtemp, readFile, writeFile, rm, realpath } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile, rm, realpath, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -55,6 +55,22 @@ test('Pair restores existing credentials after the identical valid file is resto
   await writeFile(f.pair.path, source)
   await f.pair.reload()
   assert.equal((await f.pair.authorize(f.headers, 'http', 'test')).strongTrust, true)
+})
+
+test('managed configuration staging preserves an intervening administrator edit', async t => {
+  const f = await fixture(t)
+  const path = join(f.root, 'extra.json')
+  await writeFile(path, '{}')
+  const files = new ConfigFiles(f.root, [])
+  const document = await files.document('extra.json')
+  let checks = 0
+  await assert.rejects(files.replace('extra.json', '{"enabled":true}', document.file_digest, async () => {
+    if (++checks === 2) await writeFile(path, '{"enabled":false}')
+  }), { code: 'CONFIG_CONFLICT' })
+  assert.equal(await readFile(path, 'utf8'), '{"enabled":false}')
+  assert.ok(!(await readdir(f.root)).some(name => name.endsWith('.tmp')))
+  await files.replace('extra.json', '{}', (await files.document('extra.json')).file_digest, async () => {})
+  assert.equal(await readFile(path, 'utf8'), '{}')
 })
 
 test('configuration preserves exact source and serializes CAS with hot notifications', async t => {

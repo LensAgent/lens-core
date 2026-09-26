@@ -38,6 +38,7 @@ export class ConfigFiles {
       try {
         await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 })
         await authorize()
+        if (hash(await readFile(path, 'utf8')) !== expected) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
         await rename(temporary, path)
       } finally { await rm(temporary, { force: true }) }
     })
