@@ -1464,3 +1464,43 @@ test('Pending reorder handles ordinal gaps and rejects an invalid set atomically
   assert.throws(() => f.store.reorderPending(f.project.id, f.agent.id, [entries[0].id, entries[0].id]), { code: 'PENDING_SET_MISMATCH' })
   assert.deepEqual(f.store.exportState(), before)
 })
+
+test('change events use Result IDs, retain deleted scope, and expose readable routes', async t => {
+  const f = await fixture(t)
+  const changes = []
+  const publish = f.events.publish.bind(f.events)
+  f.events.publish = change => { changes.push(...change.changes); publish(change) }
+  f.turn('read', ['result'])
+  const result = changes.filter(c => c.type === 'result').at(-1)
+  assert.ok(f.db.prepare('SELECT id FROM results WHERE id = ?').get(result.id))
+  assert.equal(result.agent_id, f.agent.id)
+  assert.equal(result.session_id, f.agent.session_id)
+  const override = f.store.createOverride(f.project.id, f.agent.id, 'agent', f.agent.id, 'instructions')
+  f.store.deleteOverride(f.project.id, override.id, override.revision)
+  const deleted = changes.filter(c => c.type === 'context_override').at(-1)
+  assert.equal(deleted.change, 'deleted')
+  assert.equal(deleted.owner_id, f.agent.id)
+  assert.equal(deleted.project_id, f.project.id)
+  assert.equal(deleted.agent_id, f.agent.id)
+  assert.equal(deleted.session_id, f.agent.session_id)
+  f.store.updateTodo(f.project.id, f.agent.id, [{ content: 'next', status: 'pending' }])
+  f.store.appendProjectionDecision(f.project.id, f.agent.id, null, 'snip', 100, 50, {})
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'more')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.createPartition(f.project.id, run.step.id, 'parallel')
+  const app = createHarnessServer({
+    store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] })
+  })
+  t.after(() => app.close())
+  for (const type of ['result', 'agent_plan', 'projection_decision', 'call_partition']) {
+    const change = changes.filter(c => c.type === type).at(-1)
+    assert.equal(change.agent_id, f.agent.id)
+    const response = await app.inject({ method: 'GET', url: change.read_route })
+    assert.equal(response.statusCode, 200, `${type}: ${response.body}`)
+  }
+  const count = changes.length
+  assert.throws(() => f.store.reorderPending(f.project.id, f.agent.id, ['absent']))
+  assert.equal(changes.length, count)
+})

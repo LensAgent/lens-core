@@ -2402,13 +2402,16 @@ export class Store {
 
   yieldResults(projectId: string, agentId: string, callIds: readonly string[]): readonly Document[] {
     const timestamp = now()
-    return this.#write(projectId, callIds.map((entry) => ({ type: 'result', id: entry })), () => {
+    const changes: EntityRef[] = []
+    return this.#write(projectId, changes, () => {
       this.getAgent(projectId, agentId)
       const rows = callIds.map((callId) => {
         const call = this.#require('calls', callId)
+        owned(call, 'agent_id', agentId)
         if (call.state !== 'TERMINAL') fail('CALL_STATE_CONFLICT', 409, 'All Calls must be terminal before Result Yield.')
         const result = this.#database.prepare('SELECT * FROM results WHERE call_id = ?').get(callId) as Row | undefined
         if (result === undefined) fail('RESULT_NOT_FOUND', 503, 'A terminal Call has no Result.')
+        changes.push({ type: 'result', id: String(result.id) })
         return { call, result }
       }).sort((left, right) => Number(left.call.call_ordinal ?? 0) - Number(right.call.call_ordinal ?? 0))
       const yielded: Document[] = []
@@ -2672,6 +2675,7 @@ export class Store {
       return command()
     }
     const previous = this.observability === undefined ? new Map<string, string>() : this.#observationStates(changes)
+    const before = new Map(changes.map((entry) => [`${entry.type}:${entry.id}`, this.#describeChange(entry)]))
     const transaction = this.#database.transaction(() => {
       const value = command()
       this.#database.prepare('UPDATE instance SET state_revision = state_revision + 1 WHERE id = 1').run()
@@ -2684,7 +2688,11 @@ export class Store {
     const change: ChangeSet = {
       projectId,
       stateRevision: result.stateRevision,
-      changes: changes.map((entry) => this.#describeChange(entry))
+      changes: changes.map((entry) => {
+        const current = this.#describeChange(entry)
+        const prior = before.get(`${entry.type}:${entry.id}`)
+        return current.change === 'deleted' && prior !== undefined ? { ...prior, change: 'deleted', revision: null } : current
+      })
     }
     this.#events.publish(change)
     this.#observe(changes, previous)
@@ -2703,7 +2711,7 @@ export class Store {
     const owner = OWNERSHIP[entry.type]
     const row = TABLE_BY_ENTITY[entry.type] === undefined
       ? undefined
-      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE id = ?`, entry.id)[0]
+      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE ${entry.type === 'agent_plan' ? 'agent_id' : 'id'} = ?`, entry.id)[0]
     const ownerId = owner === undefined || row === undefined ? null : row[owner.column]
     return {
       type: entry.type,
@@ -2711,7 +2719,7 @@ export class Store {
       entity_type: entry.type,
       entity_id: entry.id,
       owner_id: typeof ownerId === 'string' ? ownerId : null,
-      read_route: readRouteFor(entry.type, entry.id),
+      read_route: readRouteFor(entry.type, entry.id, row),
       revision: typeof row?.revision === 'number' ? row.revision : null,
       change: row === undefined && TABLE_BY_ENTITY[entry.type] !== undefined ? 'deleted' : 'updated',
       ...this.#changeScope(entry.type, row)
@@ -3167,7 +3175,9 @@ const TABLE_BY_ENTITY: Readonly<Record<string, string | undefined>> = {
   project: 'projects', workspace: 'workspaces', task: 'tasks', session: 'sessions', agent: 'agents',
   pending_message: 'pending_messages', run: 'runs', step: 'steps', model_attempt: 'model_attempts',
   call: 'calls', message: 'messages', context_item: 'context_items',
-  context_override: 'context_overrides', result: 'results', artifact: 'artifacts'
+  context_override: 'context_overrides', result: 'results', artifact: 'artifacts',
+  call_partition: 'call_partitions', turn_group: 'context_turn_groups', projection_decision: 'projection_decisions',
+  agent_plan: 'agent_plans', side_effect_ledger: 'side_effect_ledgers'
 }
 
 /** The column naming each entity's owner, which a subscriber uses to refresh the owning view. */
@@ -3176,13 +3186,22 @@ const OWNERSHIP: Readonly<Record<string, { readonly column: string } | undefined
   agent: { column: 'session_id' }, pending_message: { column: 'agent_id' }, run: { column: 'agent_id' },
   step: { column: 'run_id' }, model_attempt: { column: 'step_id' }, call: { column: 'step_id' },
   message: { column: 'agent_id' }, context_item: { column: 'agent_id' },
-  context_override: { column: 'agent_id' }, result: { column: 'call_id' }, artifact: { column: 'project_id' }
+  context_override: { column: 'agent_id' }, result: { column: 'call_id' }, artifact: { column: 'project_id' },
+  call_partition: { column: 'step_id' }, turn_group: { column: 'agent_id' }, projection_decision: { column: 'agent_id' },
+  agent_plan: { column: 'agent_id' }, side_effect_ledger: { column: 'step_id' }
 }
 
 /** The Route a subscriber re-reads for a changed entity. */
-function readRouteFor(type: string, entityId: string): string {
+function readRouteFor(type: string, entityId: string, row?: Row): string {
   const routes: Readonly<Record<string, string | undefined>> = {
     project: `/api/v1/projects/${entityId}`,
+    workspace: `/api/v1/projects/${String(row?.project_id)}/workspaces`,
+    call_partition: `/api/v1/steps/${String(row?.step_id)}/partitions`,
+    turn_group: `/api/v1/agents/${String(row?.agent_id)}/context/turn-groups`,
+    projection_decision: `/api/v1/agents/${String(row?.agent_id)}/context/projection/decisions`,
+    agent_plan: `/api/v1/agents/${entityId}`,
+    side_effect_ledger: `/api/v1/steps/${String(row?.step_id)}`,
+    maintenance: '/api/v1/snapshot',
     task: `/api/v1/tasks/${entityId}`,
     session: `/api/v1/sessions/${entityId}`,
     agent: `/api/v1/agents/${entityId}`,
@@ -3244,7 +3263,8 @@ function attentionItems(calls: readonly Document[]): readonly Document[] {
  */
 const SCOPE_PARENT: Readonly<Record<string, { readonly type: string; readonly table: string; readonly column: string } | undefined>> = {
   step: { type: 'run', table: 'runs', column: 'run_id' },
-  partition: { type: 'step', table: 'steps', column: 'step_id' },
+  call_partition: { type: 'step', table: 'steps', column: 'step_id' },
+  side_effect_ledger: { type: 'step', table: 'steps', column: 'step_id' },
   result: { type: 'call', table: 'calls', column: 'call_id' }
 }
 
