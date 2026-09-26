@@ -1680,3 +1680,45 @@ test('different Project Skills preserve ready/SSE/Snapshot global digest compati
     controller.abort()
   } finally { controller.abort(); await app.close(); await runtimes.close() }
 })
+
+for (const nextFails of [false, true]) test(`new input after the final model attempt starts gets a fresh Run (next fails: ${nextFails})`, async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.providerRouting = { retryMaxAttempts: 1, fallback: [] }
+  f.turn('completed history', ['finished tool result'])
+  const oldCalls = f.db.prepare('SELECT * FROM calls').all()
+  const requests = []
+  let runtime
+  runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      f.store.enqueueMessage(f.project.id, f.agent.id, 'new instruction')
+      runtime.wake(f.project.id, f.agent.id)
+      throw new Error('final provider attempt failed')
+    }
+    if (nextFails) throw new Error('new request also failed')
+    yield { type: 'text', text: 'done' }; yield { type: 'end', reason: 'stop' }
+  })
+  try {
+    const first = f.store.enqueueMessage(f.project.id, f.agent.id, 'first instruction')
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => requests.length === 2 && f.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE state != 'TERMINAL'").get().n === 0)
+    assert.equal(f.store.getRun(f.project.id, first.run.id).outcome, 'failed')
+    assert.ok(requests[1].messages.some(message => message.content === 'new instruction'))
+    assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 0)
+    assert.deepEqual(f.db.prepare('SELECT * FROM calls').all(), oldCalls)
+    await delay(30)
+    assert.equal(requests.length, 2, 'failure without further input must stop')
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM runs').get().n, 3)
+  } finally { await runtime.close() }
+})
+
+test('a cancelled Run with queued input is not automatically restarted', async t => {
+  const f = await fixture(t)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'first')
+  const current = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, current.step.id)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'queued before cancellation')
+  f.store.finishStep(f.project.id, current.step.id, 'cancelled', 'USER_CANCELLED')
+  assert.equal(f.store.claimRun(f.project.id, f.agent.id), null)
+  assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 1)
+})

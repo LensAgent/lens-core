@@ -2368,6 +2368,19 @@ export class Store {
       const continueRun = outcome === 'success' && hasPending
       this.#database.prepare(`UPDATE runs SET state = ?, outcome = ?, error_code = ?, error_message = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
         .run(continueRun ? 'READY' : 'TERMINAL', continueRun ? null : outcome, continueRun ? null : errorCode, continueRun ? null : errorMessage, timestamp, runId)
+      if (outcome === 'failed' && run.state !== 'TERMINAL' && hasPending) {
+        const consumed = new Set(strings(parseJson(String(run.goal_message_ids_json))))
+        const freshInput = this.#all('SELECT message_id FROM pending_messages WHERE agent_id = ?', agentId)
+          .some(message => !consumed.has(String(message.message_id)))
+        // Restored input from a failed compaction is not a new execution request.
+        // Only input not consumed by this Run can schedule a fresh Run; old Calls stay terminal.
+        if (freshInput) {
+          const nextRunId = id('run')
+          this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, '[]', 'READY', NULL, NULL, 0, ?, ?)`)
+            .run(nextRunId, agentId, timestamp, timestamp)
+          changes.push({ type: 'run', id: nextRunId })
+        }
+      }
       this.#database.prepare(`UPDATE agents SET state = 'IDLE', revision = revision + 1, updated_at = ? WHERE id = ?`)
         .run(timestamp, agentId)
       this.#database.prepare(`UPDATE context_turn_groups SET state = ?, revision = revision + 1, completed_at = ? WHERE id = ? AND state = 'OPEN'`)

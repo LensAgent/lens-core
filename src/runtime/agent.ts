@@ -252,7 +252,7 @@ export class AgentRuntime {
         if (step.state !== 'TERMINAL') {
           this.store.finishStep(projectId, stepId, signal.aborted ? 'cancelled' : 'failed', code(error), reason(error))
         }
-        return
+        if (signal.aborted) return
       }
     }
   }
