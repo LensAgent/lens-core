@@ -31,3 +31,44 @@ test('HTTP authentication precedes parsing and unknown protected routes fail clo
   assert.equal(invalid.statusCode, 400)
   assert.equal(invalid.json().error.code, 'SCHEMA_INVALID')
 })
+
+test('SSE pauses on socket backpressure, resumes on drain and bounds persistent stalls', async t => {
+  const { EventBus } = await import('../src/runtime/events.ts')
+  const { setTimeout: delay } = await import('node:timers/promises')
+  for (const resume of [true, false]) {
+    const events = new EventBus('test', { maxBufferedEvents: 2, maxBufferedBytes: 10000 }, () => 0)
+    let raw, blocked = true, writes = 0, closed = false
+    const subscribe = events.subscribe.bind(events)
+    events.subscribe = (...args) => {
+      const sub = subscribe(...args)
+      return { ...sub, close() { closed = true; sub.close() } }
+    }
+    const app = createServer({
+      config: { revision: 0, current: { digest: 'test', config: { tls: { enabled: false }, listen: { host: '127.0.0.1' }, sse: { heartbeatIntervalMs: 150 } } } },
+      pair: { pairDigest: 'test', authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+      store: { getProject: () => ({ id: 'project' }), stateRevision: () => 0 }, events,
+      runtime: () => ({ contractDigest: () => 'test', metadataRevision: 0 }), defaultProjectId: 'project',
+      observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
+    })
+    app.addHook('onRequest', async (_, reply) => {
+      raw = reply.raw
+      const write = raw.write.bind(raw)
+      Object.defineProperty(raw, 'writableNeedDrain', { get: () => blocked })
+      raw.write = (...args) => { writes++; write(...args); return !blocked }
+    })
+    await app.listen({ host: '127.0.0.1', port: 0 })
+    const controller = new globalThis.AbortController()
+    t.after(async () => { controller.abort(); events.close(); await app.close() })
+    const response = await globalThis.fetch(`http://127.0.0.1:${app.server.address().port}/api/v1/events`, { signal: controller.signal })
+    const reader = response.body.getReader()
+    await reader.read()
+    for (let index = 0; index < 3; index++) events.emit('project', index, 'runtime.notice', { code: 'change' })
+    await delay(20)
+    assert.equal(writes, 1)
+    if (resume) { blocked = false; raw.emit('drain') }
+    await delay(200)
+    assert.equal(closed, true)
+    assert.equal(writes, resume ? 2 : 1)
+    controller.abort()
+  }
+})

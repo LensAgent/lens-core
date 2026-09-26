@@ -1,4 +1,5 @@
 import { dirname } from 'node:path'
+import { once } from 'node:events'
 import { ConfigFiles } from '../config/files.js'
 import { applyPurge } from '../runtime/cleanup.js'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type HTTPMethods, type RouteHandlerMethod } from 'fastify'
@@ -634,7 +635,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       meta: runtimeMeta(dependencies, projectId)
     }
   })
-  route('GET', '/api/v1/events', async (request, reply) => streamEvents(dependencies, contexts.get(request), reply, request))
+  route('GET', '/api/v1/events', async (request, reply) => streamEvents(dependencies, contexts.get(request), reply))
   route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats(), observability: dependencies.observability.status() } }))
   // The three diagnostic windows are documented as RuntimeRecordWindow<T>, not bare arrays.
   // They are bounded in-process buffers with no replay, so `next_sequence` is the highest
@@ -738,13 +739,21 @@ function refreshCapabilities(dependencies: Dependencies, projectId: string, agen
   return dependencies.store.replaceCapabilities(projectId, agentId, capabilities, loaded)
 }
 
-async function streamEvents(dependencies: Dependencies, context: RequestContext | undefined, reply: FastifyReply, request: FastifyRequest): Promise<void> {
+async function streamEvents(dependencies: Dependencies, context: RequestContext | undefined, reply: FastifyReply): Promise<void> {
   if (context === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted ingress is missing.')
   const subscription = dependencies.events.subscribe(context.ingress.clientId, context.projectId)
   reply.hijack()
   reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive' })
   const controller = new AbortController()
-  request.raw.once('close', () => controller.abort())
+  const abort = (): void => controller.abort()
+  reply.raw.once('close', abort)
+  reply.raw.once('error', abort)
+  const drain = async (): Promise<void> => {
+    if (reply.raw.writableNeedDrain) await once(reply.raw, 'drain', {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(dependencies.config.current.config.sse.heartbeatIntervalMs)])
+    })
+    controller.signal.throwIfAborted()
+  }
   let sequence = 0
   /**
    * Writes one SSE frame. `kind` and `occurred_at` go in the JSON body, not only in the
@@ -772,11 +781,15 @@ async function streamEvents(dependencies: Dependencies, context: RequestContext 
     state_revision: String(dependencies.store.stateRevision()),
     ...runtimeMeta(dependencies, context.projectId)
   })
-  const heartbeat = setInterval(() => send('runtime.notice', { code: 'heartbeat', state_revision: String(dependencies.store.stateRevision()), ...runtimeMeta(dependencies, context.projectId) }), dependencies.config.current.config.sse.heartbeatIntervalMs)
+  const heartbeat = setInterval(() => {
+    if (!reply.raw.writableNeedDrain && !controller.signal.aborted) send('runtime.notice', { code: 'heartbeat', state_revision: String(dependencies.store.stateRevision()), ...runtimeMeta(dependencies, context.projectId) })
+  }, dependencies.config.current.config.sse.heartbeatIntervalMs)
   try {
     for (;;) {
+      await drain()
       const event = await subscription.next(controller.signal)
       if (event === null) break
+      await drain()
       send(event.type, {
         event_id: event.id,
         project_id: event.projectId,
@@ -786,10 +799,15 @@ async function streamEvents(dependencies: Dependencies, context: RequestContext 
         ...(jsonObject(event.payload) ? event.payload : { payload: event.payload })
       })
     }
+  } catch (error) {
+    if (!controller.signal.aborted) dependencies.observability.record('http', 'sse', 'failed', 0, { error_code: error instanceof Error && error.name === 'TimeoutError' ? 'SSE_BACKPRESSURE_TIMEOUT' : 'SSE_STREAM_FAILED' })
   } finally {
     clearInterval(heartbeat)
     subscription.close()
-    reply.raw.end()
+    reply.raw.off('close', abort)
+    reply.raw.off('error', abort)
+    if (reply.raw.writableNeedDrain) reply.raw.destroy()
+    else reply.raw.end()
   }
 }
 
