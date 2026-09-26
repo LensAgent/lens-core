@@ -7,7 +7,9 @@ import { openDatabase } from '../src/store/database.ts'
 import { Store } from '../src/store/store.ts'
 import { EventBus } from '../src/runtime/events.ts'
 import { ArtifactStore } from '../src/runtime/artifacts.ts'
-import { applyPurge } from '../src/runtime/cleanup.ts'
+import { applyPurge, commitPurge } from '../src/runtime/cleanup.ts'
+import { createServer } from '../src/http/server.ts'
+import { LensError } from '../src/core/domain.ts'
 const { Buffer } = globalThis
 
 async function fixture(t) {
@@ -70,4 +72,79 @@ test('missing cleanup identity rolls back logical deletion and its event', async
   const before = f.store.exportState()
   assert.throws(() => f.store.deleteTask(f.project.id, f.task.id, f.task.revision, ''), { code: 'EXECUTOR_IDENTITY_REQUIRED' })
   assert.deepEqual(f.store.exportState(), before)
+})
+
+function httpFixture(f, executor) {
+  return createServer({
+    store: f.store, artifacts: f.artifacts, executor,
+    config: { current: { config: { tls: { enabled: false } } } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+    defaultProjectId: f.project.id, runtime: () => ({}),
+    observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
+  })
+}
+
+function emptyTask(f) {
+  const task = f.store.createTask(f.project.id, 'empty')
+  return f.store.archiveTask(f.project.id, task.id, task.revision, true)
+}
+
+test('HTTP deletes an empty Task offline without touching unrelated pending cleanup', async t => {
+  const f = await fixture(t)
+  f.store.deleteTask(f.project.id, f.task.id, f.task.revision, 'state-one')
+  const task = emptyTask(f)
+  let healthCalls = 0
+  const app = httpFixture(f, { health: async () => { healthCalls++; throw new LensError('EXECUTOR_UNAVAILABLE', 503, 'offline') } })
+  try {
+    const response = await app.inject({ method: 'DELETE', url: `/api/v1/tasks/${task.id}?expected_revision=${task.revision}` })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.throws(() => f.store.getTask(f.project.id, task.id), { code: 'TASK_NOT_FOUND' })
+    assert.equal(healthCalls, 0)
+    assert.equal(f.store.pendingPurges(f.project.id).length, 1)
+  } finally { await app.close() }
+})
+
+test('HTTP maintenance skips Executor health when neither new nor pending remote cleanup exists', async t => {
+  const f = await fixture(t)
+  // Leave the Task with Calls active (unarchived); only the empty Task is eligible.
+  f.store.archiveTask(f.project.id, f.task.id, f.task.revision, false)
+  const task = emptyTask(f)
+  let healthCalls = 0
+  const app = httpFixture(f, { health: async () => { healthCalls++; throw new Error('offline') } })
+  try {
+    for (let i = 0; i < 2; i++) {
+      const response = await app.inject({ method: 'POST', url: '/api/v1/runtime/maintenance/run', payload: { before: '2999-01-01T00:00:00.000Z' } })
+      assert.equal(response.statusCode, 200, response.body)
+      assert.equal(response.json().data.purged_tasks, i === 0 ? 1 : 0)
+    }
+    assert.throws(() => f.store.getTask(f.project.id, task.id), { code: 'TASK_NOT_FOUND' })
+    assert.equal(healthCalls, 0)
+  } finally { await app.close() }
+})
+
+test('remote purge waits for identity with no committed changes and revalidates after the await', async t => {
+  const f = await fixture(t)
+  const before = f.store.exportState()
+  await assert.rejects(commitPurge({ health: async () => {
+    assert.deepEqual(f.store.exportState(), before)
+    throw new LensError('EXECUTOR_UNAVAILABLE', 503, 'offline')
+  } }, stateId => f.store.deleteTask(f.project.id, f.task.id, f.task.revision, stateId)), { code: 'EXECUTOR_UNAVAILABLE' })
+  assert.deepEqual(f.store.exportState(), before)
+  await assert.rejects(commitPurge({ health: async () => {
+    f.store.archiveTask(f.project.id, f.task.id, f.task.revision, false)
+    return { state_id: 'state-one' }
+  } }, stateId => f.store.deleteTask(f.project.id, f.task.id, f.task.revision, stateId)), { code: 'REVISION_CONFLICT' })
+  assert.equal(f.store.getTask(f.project.id, f.task.id).archived_at, null)
+  assert.equal(f.store.pendingPurges(f.project.id).length, 0)
+})
+
+test('remote purge retains the identified target and local validation never probes Executor', async t => {
+  const f = await fixture(t)
+  let healthCalls = 0
+  const executor = { health: async () => { healthCalls++; return { state_id: 'state-one' } } }
+  await assert.rejects(commitPurge(executor, stateId => f.store.deleteTask(f.project.id, f.task.id, f.task.revision - 1, stateId)), { code: 'REVISION_CONFLICT' })
+  assert.equal(healthCalls, 0)
+  await commitPurge(executor, stateId => f.store.deleteTask(f.project.id, f.task.id, f.task.revision, stateId))
+  assert.equal(healthCalls, 1)
+  assert.equal(f.store.pendingPurges(f.project.id)[0].executor_state_id, 'state-one')
 })

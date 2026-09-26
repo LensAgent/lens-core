@@ -2909,6 +2909,7 @@ export class Store {
     const placeholders = taskIds.map(() => '?').join(',') || "''"
     const purgedCalls = this.#all(`SELECT id, workspace_id FROM calls WHERE agent_id IN (SELECT id FROM agents WHERE task_id IN (${placeholders}))`, ...taskIds)
       .map((row) => ({ call_id: String(row.id), workspace_id: String(row.workspace_id) }))
+    if (purgedCalls.length > 0 && !executorStateId) fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is required before purge.')
     const candidateArtifacts = this.#all(`
       SELECT DISTINCT a.id, a.relative_path FROM artifacts a WHERE a.id IN (
         SELECT ra.artifact_id FROM result_artifacts ra JOIN results r ON r.id = ra.result_id JOIN calls c ON c.id = r.call_id JOIN agents owner ON owner.id = c.agent_id WHERE owner.task_id IN (${placeholders})
@@ -2929,7 +2930,6 @@ export class Store {
     }
     const payload = { orphaned_artifact_paths: [...orphanedPaths], purged_calls: purgedCalls }
     if (orphanedPaths.size > 0 || purgedCalls.length > 0) {
-      if (!executorStateId) fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is required before purge.')
       this.#database.prepare('INSERT INTO purge_cleanups(id, project_id, executor_state_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
         .run(id('purge'), projectId, executorStateId, json(payload), now())
     }

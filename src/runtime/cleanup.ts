@@ -1,10 +1,19 @@
-import { fail, type Json } from '../core/domain.js'
+import { fail, LensError, type Json } from '../core/domain.js'
 import type { ExecutorClient } from '../adapters/executor.js'
 import type { Document, Store } from '../store/store.js'
 import type { ArtifactStore } from './artifacts.js'
 
-// The existing maintenance command also retries durable cleanup left by earlier purges.
-export async function executorStateId(executor: ExecutorClient): Promise<string> {
+// Store rejects a purge needing identity inside its transaction, so nothing is committed or
+// published before this fallback. Running it again also rechecks ownership and revisions.
+export async function commitPurge(executor: ExecutorClient, purge: (stateId: string) => Document): Promise<Document> {
+  try { return purge('') }
+  catch (error) {
+    if (!(error instanceof LensError) || error.code !== 'EXECUTOR_IDENTITY_REQUIRED') throw error
+  }
+  return purge(await executorStateId(executor))
+}
+
+async function executorStateId(executor: ExecutorClient): Promise<string> {
   const health = await executor.health()
   if (typeof health !== 'object' || health === null || !('state_id' in health) || typeof health.state_id !== 'string' || health.state_id.length === 0) {
     fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is unavailable; no Task was purged.')
@@ -17,14 +26,15 @@ export async function applyPurge(projectId: string, store: Store, artifacts: Art
   for (const entry of store.pendingPurges(projectId)) {
     try {
       if (typeof entry.id !== 'string') fail('DATABASE_CORRUPT', 503, 'Cleanup identity is invalid.')
-      if (await executorStateId(executor) !== entry.executor_state_id) fail('EXECUTOR_STATE_CHANGED', 409, 'The original Executor history store is not connected.')
       const payload = entry.payload as Document
+      const calls = byWorkspace(payload.purged_calls)
+      if (calls.size > 0 && await executorStateId(executor) !== entry.executor_state_id) fail('EXECUTOR_STATE_CHANGED', 409, 'The original Executor history store is not connected.')
       const paths = payload.orphaned_artifact_paths
       if (!Array.isArray(paths) || paths.some((path) => typeof path !== 'string')) fail('DATABASE_CORRUPT', 503, 'Task purge returned invalid Artifact paths.')
       const files = await artifacts.remove(paths as readonly string[])
       deleted += files.deleted
       if (files.failed > 0) fail('ARTIFACT_DELETE_FAILED', 503, 'Some Artifact files could not be removed.')
-      for (const [workspaceId, callIds] of byWorkspace(payload.purged_calls)) await executor.deleteCallHistory(workspaceId, callIds)
+      for (const [workspaceId, callIds] of calls) await executor.deleteCallHistory(workspaceId, callIds)
       store.completePurge(projectId, entry.id)
     } catch (error) {
       fail('PURGE_INCOMPLETE', 503, 'Logical deletion is committed; cleanup remains pending. Retry the maintenance command.', {
