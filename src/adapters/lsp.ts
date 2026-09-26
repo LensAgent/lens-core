@@ -33,7 +33,7 @@ export class LspPool {
     const config = this.servers[serverId]
     if (config === undefined) fail('LSP_SERVER_UNAVAILABLE', 404, 'The LSP server is not configured.')
     const sessionKey = key(serverId, projectPath, sessionId)
-    const restarted = !this.#clients.has(sessionKey)
+    const restarted = this.#clients.get(sessionKey)?.process.closed ?? true
     const client = this.#client(serverId, projectPath, sessionKey)
     client.active++
     if (client.timer !== undefined) clearTimeout(client.timer)
@@ -87,13 +87,14 @@ export class LspPool {
   }
 
   #client(serverId: string, workspacePath: string, sessionKey: string): Client {
-    const existing = this.#clients.get(sessionKey)
-    if (existing !== undefined && !existing.process.closed) return existing
-    if (existing !== undefined) {
-      if (existing.timer !== undefined) clearTimeout(existing.timer)
-      void existing.process.close()
-      this.#clients.delete(sessionKey)
+    for (const [key, client] of this.#clients) {
+      if (!client.process.closed) continue
+      if (client.timer !== undefined) clearTimeout(client.timer)
+      this.#clients.delete(key)
+      void client.process.close()
     }
+    const existing = this.#clients.get(sessionKey)
+    if (existing !== undefined) return existing
     const config = this.servers[serverId]
     if (config === undefined) fail('LSP_SERVER_UNAVAILABLE', 404, 'The LSP server is not configured.')
     if ([...this.#clients.values()].filter(client => client.serverId === serverId).length >= (config.maxSessions ?? 16)) fail('LSP_SESSION_LIMIT', 429, 'The LSP session limit has been reached.')

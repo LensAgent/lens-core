@@ -30,6 +30,7 @@ process.stdin.on('data', chunk => {
    if(mode==='slow-init')setTimeout(reply,150);else reply();
   } else if(message.method==='exit') process.exit(0);
   else if(message.method==='shutdown') send({jsonrpc:'2.0',id:message.id,result:null});
+  else if(message.method==='crash')process.exit(1);
   else if(message.method==='hang')continue;
   else if(message.id!==undefined) {
    if(mode==='stderr')process.stderr.write('x'.repeat(2000000));
@@ -119,4 +120,24 @@ test('blocked stdin is bounded and caller cancellation releases pending work', a
   assert.ok((await Promise.all(results)).every(value => value instanceof Error))
   await child.close()
   await stopped(f.pidPath)
+})
+
+test('a crashed initialized child releases the cap for a different session without waiting for idle eviction', async t => {
+  const f = await fixture(t, 'normal', { idleTimeoutMs: 60000, requestTimeoutMs: 2000 })
+  const first = await f.request()
+  await assert.rejects(f.request('crash'), { code: 'LSP_SERVER_UNAVAILABLE' })
+  await stopped(f.pidPath)
+  const second = await f.request('echo', 'two')
+  assert.notEqual(second.response.pid, first.response.pid)
+  assert.equal(second.restarted, true)
+  // The limit still applies to live clients and the successful replacement is reused.
+  await assert.rejects(f.request('echo', 'three'), { code: 'LSP_SESSION_LIMIT' })
+  const reused = await f.request('echo', 'two')
+  assert.equal(reused.response.pid, second.response.pid)
+  assert.equal(reused.restarted, false)
+  // A later explicit request for the same crashed key also starts a new process.
+  await assert.rejects(f.request('crash', 'two'), { code: 'LSP_SERVER_UNAVAILABLE' })
+  const replacement = await f.request('echo', 'two')
+  assert.notEqual(replacement.response.pid, second.response.pid)
+  assert.equal(replacement.restarted, true)
 })
