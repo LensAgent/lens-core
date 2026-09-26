@@ -558,3 +558,18 @@ test('legacy Calls keep raw input when continuation storage is added and are not
     assert.equal(store.getCall(f.project.id, call.id).result.outcome, 'cancelled')
   } finally { await store.close() }
 })
+
+test('Artifact save rejects unreadable sizes before any object is written', async t => {
+  const f = await fixture(t)
+  const limit = 64 * 1024 * 1024
+  const bytes = Buffer.alloc(limit + 1)
+  const outputs = [{ name: 'small', mediaType: 'text/plain', bytes: Buffer.from('small') }, { name: 'large', mediaType: 'application/octet-stream', bytes }]
+  await assert.rejects(f.artifacts.save(f.project.id, outputs), { code: 'ARTIFACT_WRITE_LIMIT' })
+  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, 0)
+  const { readdir } = await import('node:fs/promises')
+  await assert.rejects(readdir(f.artifacts.root), { code: 'ENOENT' })
+  const [id] = await f.artifacts.save(f.project.id, [{ ...outputs[1], bytes: bytes.subarray(0, limit) }])
+  const read = await f.artifacts.read(f.store.getArtifact(f.project.id, id))
+  assert.equal(read.byteLength, limit)
+  assert.equal(read.compare(bytes.subarray(0, limit)), 0)
+})

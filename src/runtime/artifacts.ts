@@ -8,6 +8,8 @@ import { createGunzip, gzipSync } from 'node:zlib'
 import { fail, type ArtifactOutput, type Json } from '../core/domain.js'
 import type { Document, Store } from '../store/store.js'
 
+const maximumArtifactBytes = 64 * 1024 * 1024
+
 export class ArtifactStore {
   readonly root: string
 
@@ -19,6 +21,7 @@ export class ArtifactStore {
   // (so identical logical content still dedups by hash regardless of compression, and API
   // consumers see the size they'll actually get back from read()) rather than the stored form.
   async save(projectId: string, artifacts: readonly ArtifactOutput[]): Promise<readonly string[]> {
+    if (artifacts.some((artifact) => artifact.bytes.byteLength > maximumArtifactBytes)) fail('ARTIFACT_WRITE_LIMIT', 413, 'Artifact exceeds the 64 MiB verification limit.')
     const ids: string[] = []
     for (const artifact of artifacts) {
       const sha256 = createHash('sha256').update(artifact.bytes).digest('hex')
@@ -44,7 +47,7 @@ export class ArtifactStore {
 
   /** Verify the entire object before releasing any requested bytes. Memory is bounded by the selected range. */
   async #scan(artifact: Document, consume: (chunk: Buffer, offset: number) => void, signal?: AbortSignal): Promise<void> {
-    const maximum = 64 * 1024 * 1024
+    const maximum = maximumArtifactBytes
     const size = Number(artifact.size_bytes)
     if (!Number.isSafeInteger(size) || size < 0) fail('ARTIFACT_METADATA_INVALID', 503, 'Invalid Artifact size.')
     if (size > maximum) fail('ARTIFACT_READ_LIMIT', 413, 'Artifact exceeds the 64 MiB verification limit.')
