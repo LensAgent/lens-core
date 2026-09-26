@@ -23,6 +23,7 @@ export interface ProjectRuntime {
   readonly context: ContextEngine
   readonly agents: AgentRuntime
   contractDigest(): string
+  capabilitiesDigest(): string
   refreshSkills(): void
 }
 
@@ -120,12 +121,12 @@ export class ProjectRuntimes {
       })
       for (const capability of workspaceSkills(paths.filter(path => this.sharedWorkspace(path)))) registry.register(capability)
       if (definitionsDigest() !== previous) {
-        this.events.emit(projectId, this.store.stateRevision(), 'config.changed', { component: 'capabilities', runtime_contract_digest: contractDigest() })
+        this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'snapshot_required', component: 'capabilities', project_capabilities_digest: definitionsDigest() })
       }
     }
     const contractDigest = (): string => digest({
       manifests: manifestSetDigest([...coreManifests(this.config.current.config), ...registry.contractManifests()], this.target),
-      capabilities: definitionsDigest()
+      capabilities: JSON.parse(JSON.stringify(registry.list().filter(definition => definition.kind !== 'skill'))) as Json
     })
     refreshSkills()
     return {
@@ -135,6 +136,7 @@ export class ProjectRuntimes {
       context,
       agents,
       refreshSkills,
+      capabilitiesDigest: definitionsDigest,
       contractDigest
     }
   }

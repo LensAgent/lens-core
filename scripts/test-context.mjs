@@ -1549,7 +1549,7 @@ test('HTTP pagination uses configured default and maximum page sizes', async t =
   }
 })
 
-test('Skill content edits change the runtime digest and reach the next model request', async t => {
+test('Skill edits invalidate only the project capability digest and reach the next model request', async t => {
   const f = await fixture(t)
   const { mkdir, writeFile } = await import('node:fs/promises')
   const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
@@ -1566,16 +1566,18 @@ test('Skill content edits change the runtime digest and reach the next model req
   try {
     const runtime = runtimes.get(f.project.id)
     const before = runtime.contractDigest()
+    const localBefore = runtime.capabilitiesDigest()
     const changes = []
     const emit = f.events.emit.bind(f.events)
-    f.events.emit = (...args) => { if (args[2] === 'config.changed') changes.push(args[3]); emit(...args) }
+    f.events.emit = (...args) => { if (args[2] === 'runtime.notice' && args[3].code === 'snapshot_required') changes.push(args[3]); emit(...args) }
     f.store.replaceCapabilities(f.project.id, f.agent.id, { 'skill:fixture': 'read_only' }, ['skill:fixture'])
     await writeFile(file, '# Fixture\nupdated instructions')
     const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'go')
     runtime.agents.wake(f.project.id, f.agent.id)
     await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
-    assert.notEqual(runtime.contractDigest(), before)
-    assert.ok(changes.some(change => change.runtime_contract_digest === runtime.contractDigest()))
+    assert.equal(runtime.contractDigest(), before)
+    assert.notEqual(runtime.capabilitiesDigest(), localBefore)
+    assert.ok(changes.some(change => change.project_capabilities_digest === runtime.capabilitiesDigest()))
     assert.ok(messages[0].some(message => message.content.includes('updated instructions')))
     const count = changes.length
     runtime.refreshSkills()
@@ -1633,4 +1635,48 @@ test('Run projection preserves boolean initial-step state and OpenAPI accepts ac
   const ok = ajv.compile(schemas.Success), error = ajv.compile(schemas.Error)
   assert.equal(ok((await app.inject({ url: '/api/v1/projects' })).json()), true, JSON.stringify(ok.errors))
   assert.equal(error((await app.inject({ url: '/api/v1/absent' })).json()), true, JSON.stringify(error.errors))
+})
+
+test('different Project Skills preserve ready/SSE/Snapshot global digest compatibility', async t => {
+  const f = await fixture(t)
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  const root = f.store.listWorkspaces(f.project.id)[0].paths[0]
+  const otherRoot = join(root, 'other')
+  await mkdir(join(otherRoot, 'skills', 'local'), { recursive: true })
+  const skill = join(otherRoot, 'skills', 'local', 'SKILL.md')
+  await writeFile(skill, '# Local\nonly in the other Project')
+  const other = f.store.createProject('other', [otherRoot])
+  const config = { current: { config: f.config, digest: 'config', metadataRevision: 0 } }
+  const runtimes = new ProjectRuntimes(f.store, config, new Scheduler(f.config.concurrency), {}, {}, {}, [], adapterTarget('node'), f.events, f.project.id, () => true)
+  const pair = { pairDigest: 'pair', metadataRevision: 0, authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }
+  const app = createHarnessServer({ store: f.store, config, pair, events: f.events, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: id => runtimes.get(id), ready: () => ({ mode: 'full', blockers: [] }) })
+  const controller = new AbortController()
+  try {
+    const base = runtimes.get(f.project.id), selected = runtimes.get(other.id)
+    assert.equal(base.contractDigest(), selected.contractDigest())
+    assert.notEqual(base.capabilitiesDigest(), selected.capabilitiesDigest())
+    const ready = (await app.inject({ url: '/health/ready' })).json().data
+    const snapshot = (await app.inject({ url: '/api/v1/snapshot', headers: { 'x-lens-project-id': other.id } })).json().data
+    const address = await app.listen({ host: '127.0.0.1', port: 0 })
+    const response = await globalThis.fetch(`${address}/api/v1/events`, { headers: { 'x-lens-project-id': other.id }, signal: controller.signal })
+    const reader = response.body.getReader()
+    const first = new globalThis.TextDecoder().decode((await reader.read()).value)
+    const handshake = JSON.parse(first.split('\n').find(line => line.startsWith('data:')).slice(5))
+    assert.equal(handshake.code, 'subscription.ready')
+    assert.equal(handshake.runtime_contract_digest, ready.runtime_contract_digest)
+    assert.equal(snapshot.runtime_contract_digest, ready.runtime_contract_digest)
+    assert.equal(handshake.project_capabilities_digest, selected.capabilitiesDigest())
+    const localBefore = selected.capabilitiesDigest()
+    await writeFile(skill, '# Local\nupdated local instructions')
+    selected.refreshSkills()
+    const changed = new globalThis.TextDecoder().decode((await reader.read()).value)
+    const notice = JSON.parse(changed.split('\n').find(line => line.startsWith('data:')).slice(5))
+    assert.equal(notice.code, 'snapshot_required')
+    assert.equal(notice.project_id, other.id)
+    assert.notEqual(notice.project_capabilities_digest, localBefore)
+    assert.equal(selected.contractDigest(), ready.runtime_contract_digest)
+    controller.abort()
+  } finally { controller.abort(); await app.close(); await runtimes.close() }
 })

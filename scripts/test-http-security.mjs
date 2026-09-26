@@ -47,7 +47,7 @@ test('SSE pauses on socket backpressure, resumes on drain and bounds persistent 
       config: { revision: 0, current: { digest: 'test', config: { tls: { enabled: false }, listen: { host: '127.0.0.1' }, sse: { heartbeatIntervalMs: 150 } } } },
       pair: { pairDigest: 'test', authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
       store: { getProject: () => ({ id: 'project' }), stateRevision: () => 0 }, events,
-      runtime: () => ({ contractDigest: () => 'test', metadataRevision: 0 }), defaultProjectId: 'project',
+      runtime: () => ({ contractDigest: () => 'test', capabilitiesDigest: () => 'project-test', metadataRevision: 0 }), defaultProjectId: 'project',
       observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
     })
     app.addHook('onRequest', async (_, reply) => {

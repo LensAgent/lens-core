@@ -824,6 +824,7 @@ function runtimeMeta(dependencies: Dependencies, projectId: string): Readonly<Re
     config_digest: dependencies.config.current.digest,
     pair_digest: dependencies.pair.pairDigest,
     runtime_contract_digest: dependencies.runtime(projectId).contractDigest(),
+    project_capabilities_digest: dependencies.runtime(projectId).capabilitiesDigest(),
     access_contract: accessContract(dependencies)
   }
 }
