@@ -1722,3 +1722,35 @@ test('a cancelled Run with queued input is not automatically restarted', async t
   assert.equal(f.store.claimRun(f.project.id, f.agent.id), null)
   assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 1)
 })
+
+test('idle eviction removes the old runtime before asynchronous cleanup', async t => {
+  const f = await fixture(t)
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  let requests = 0
+  const models = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), async *stream() {
+    requests++
+    yield { type: 'text', text: 'done' }
+    yield { type: 'end', reason: 'stop' }
+  } }
+  const runtimes = new ProjectRuntimes(f.store, { current: { config: f.config, digest: 'test' } }, new Scheduler(f.config.concurrency), {}, models, {}, [], adapterTarget('node'), f.events, 'another-project')
+  const old = runtimes.get(f.project.id)
+  const close = old.agents.close.bind(old.agents)
+  let release, entered
+  const blocked = new Promise(resolve => { release = resolve })
+  const closing = new Promise(resolve => { entered = resolve })
+  old.agents.close = async () => { await close(); entered(); await blocked }
+  try {
+    runtimes.startIdleEviction(20)
+    await closing
+    const fresh = runtimes.get(f.project.id)
+    assert.notEqual(fresh, old)
+    // Prevent a second idle eviction while the old close finishes.
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'new input')
+    release()
+    await delay(40)
+    assert.equal(runtimes.get(f.project.id), fresh)
+    fresh.agents.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(requests, 1)
+  } finally { release(); await runtimes.close() }
+})

@@ -88,9 +88,8 @@ export class ProjectRuntimes {
         entry.lastAccessedAt = timestamp
         continue
       }
-      const lastAccessedAt = entry.lastAccessedAt
+      this.#runtimes.delete(projectId)
       await Promise.allSettled([entry.runtime.agents.close(), entry.runtime.calls.close(entry.runtime.projectId)])
-      if (entry.lastAccessedAt === lastAccessedAt && !this.store.hasActiveRuntimeObjects(projectId)) this.#runtimes.delete(projectId)
     }
   }
 
