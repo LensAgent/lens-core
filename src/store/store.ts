@@ -568,7 +568,7 @@ export class Store {
       session_id: run.agent_id ?? null,
       agent_session_id: run.agent_id ?? null,
       retry_of_run_id: run.retry_of_run_id ?? null,
-      initial_step_pending: run.initial_step_pending === 1,
+      initial_step_pending: run.initial_step_pending === true,
       tool_continuation_pending: false,
       phase: this.#runPhase(run),
       status: state === 'TERMINAL' && outcome !== null ? terminal[outcome] ?? 'FAILED' : this.#runPhase(run) === 'WAITING_USER' ? 'WAITING' : state,
@@ -3209,6 +3209,7 @@ const OWNERSHIP: Readonly<Record<string, { readonly column: string } | undefined
 
 /** The Route a subscriber re-reads for a changed entity. */
 function readRouteFor(type: string, entityId: string, row?: Row): string {
+  if (row === undefined && ['workspace', 'call_partition', 'turn_group', 'projection_decision', 'side_effect_ledger'].includes(type)) return '/api/v1/snapshot'
   const routes: Readonly<Record<string, string | undefined>> = {
     project: `/api/v1/projects/${entityId}`,
     workspace: `/api/v1/projects/${String(row?.project_id)}/workspaces`,

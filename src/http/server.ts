@@ -159,7 +159,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     // from, and readiness failure is exactly when it needs the distinction: without the identity
     // in the 503 the two look alike, and offering a hard kill on that basis can terminate an
     // unrelated process. `pid` is what the endpoint-owner lookup verifies against.
-    if (ready.mode !== 'full') return reply.status(503).send({ error: { code: 'RUNTIME_NOT_READY', message: 'Lens Core is not ready.', details: { blockers: ready.blockers, ...componentSummary() } } })
+    if (ready.mode !== 'full') return reply.status(503).send({ error: { code: 'RUNTIME_NOT_READY', message: 'Lens Core is not ready.', retryable: true, details: { blockers: ready.blockers, ...componentSummary() } } })
     return {
       data: {
         status: 'ready',
@@ -311,7 +311,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       model_reasoning_effort: defaults.modelReasoningEffort,
       policy_preset: defaults.policyPreset,
       initial_prompt: initialPrompt ?? null,
-      initial_message: initialMessage ?? null
+      initial_message: initialMessage ?? null,
+      agent_name: optionalText(input.agent_name, 'agent_name', 256) ?? title
     }
     const command = ingressCommand(request, 'session.create', payload, 'SESSION_REQUEST_KEY_REQUIRED')
     const created = dependencies.store.createSessionWithAgent(projectId, {
@@ -478,7 +479,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       arguments: argumentsValue
     }, 'DIRECT_REQUEST_KEY_REQUIRED')
     const replay = dependencies.store.ingressReplay(command)
-    if (replay !== null) return reply.status(202).send({ data: replay })
+    if (replay !== null) return reply.status(202).send({ data: dependencies.store.callSummary(project(request), stringValue(replay.id)) })
     const effect = dependencies.runtime(project(request)).registry.effect(capabilityId, argumentsValue)
     const call = dependencies.store.createCall(project(request), {
       workspaceId,
@@ -581,6 +582,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       model_reasoning_effort: defaults.modelReasoningEffort,
       policy_preset: defaults.policyPreset,
       focus: typeof input.focus === 'string' ? input.focus : null,
+      fork_context: jsonValue(input.fork_context),
+      initial_prompt: optionalText(input.initial_prompt, 'initial_prompt') ?? null,
       message: message ?? null
     }, 'IDEMPOTENCY_KEY_INVALID')
     const forkContext = input.fork_context
@@ -654,7 +657,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('GET', '/api/v1/runtime/storage', () => ({ data: dependencies.store.storageStats() }))
 
-  app.setNotFoundHandler((_request, reply) => reply.status(404).send({ error: { code: 'ROUTE_NOT_FOUND', message: 'The requested Route does not exist.', details: {} } }))
+  app.setNotFoundHandler((_request, reply) => reply.status(404).send({ error: { code: 'ROUTE_NOT_FOUND', message: 'The requested Route does not exist.', retryable: false, details: {} } }))
   return app
 }
 
@@ -1102,21 +1105,21 @@ function openapi(specs: readonly { readonly method: string; readonly path: strin
       schemas: {
         Success: {
           type: 'object',
-          required: ['data'],
-          properties: { data: {}, meta: { type: 'object', additionalProperties: true } },
+          required: ['data', 'correlation_id'],
+          properties: { data: {}, correlation_id: { type: 'string' }, meta: { type: 'object', additionalProperties: true } },
           additionalProperties: false
         },
         Error: {
           type: 'object',
-          required: ['error'],
+          required: ['error', 'correlation_id'],
           properties: {
             error: {
               type: 'object',
-              required: ['code', 'message', 'details'],
-              properties: { code: { type: 'string' }, message: { type: 'string' }, details: {} },
+              required: ['code', 'message', 'details', 'retryable'],
+              properties: { code: { type: 'string' }, message: { type: 'string' }, retryable: { type: 'boolean' }, details: {} },
               additionalProperties: false
             },
-            request_id: { type: 'string' }
+            correlation_id: { type: 'string' }
           },
           additionalProperties: false
         }

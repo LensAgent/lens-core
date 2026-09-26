@@ -1582,3 +1582,55 @@ test('Skill content edits change the runtime digest and reach the next model req
     assert.equal(changes.length, count)
   } finally { await runtimes.close() }
 })
+
+test('HTTP idempotent Calls keep their DTO, recheck trust, and bind Session/Subagent parameters', async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.capabilities = []
+  f.config.roles.subagent.capabilities = []
+  const agents = f.runtime(async function* () { yield { type: 'text', text: 'done' }; yield { type: 'end', reason: 'stop' } })
+  let trusted = true, dispatches = 0
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: trusted }) }, observability: { record() {} },
+    models: { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }) },
+    defaultProjectId: f.project.id, runtime: () => ({ agents, registry: { list: () => [], effect: () => 'read_only' }, calls: { dispatch() { dispatches++ } } }),
+    ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(async () => { await app.close(); await agents.close() })
+  const post = (url, key, payload) => app.inject({ method: 'POST', url, headers: { 'idempotency-key': key }, payload })
+  const input = { capability_id: 'echo', workspace_id: f.agent.workspace_id, arguments: { value: 1 } }
+  const first = await post('/api/v1/calls', 'call', input)
+  assert.equal(first.statusCode, 202, first.body)
+  const replay = await post('/api/v1/calls', 'call', input)
+  assert.deepEqual(replay.json().data, first.json().data)
+  assert.equal(dispatches, 1)
+  assert.equal((await post('/api/v1/calls', 'call', { ...input, arguments: { value: 2 } })).statusCode, 409)
+  trusted = false
+  assert.equal((await post('/api/v1/calls', 'call', input)).statusCode, 403)
+  trusted = true
+  const sessionUrl = `/api/v1/tasks/${f.agent.task_id}/sessions`
+  const session = await post(sessionUrl, 'session', { title: 'session', agent_name: 'one' })
+  assert.equal(session.statusCode, 201, session.body)
+  assert.equal((await post(sessionUrl, 'session', { title: 'session', agent_name: 'two' })).statusCode, 409)
+  const subUrl = `/api/v1/agents/${f.agent.id}/subagents`
+  const child = { name: 'child', fork_context: 'none', initial_prompt: 'one' }
+  const created = await post(subUrl, 'child', child)
+  assert.equal(created.statusCode, 201, created.body)
+  assert.equal((await post(subUrl, 'child', { ...child, fork_context: 'full' })).statusCode, 409)
+  assert.equal((await post(subUrl, 'child', { ...child, initial_prompt: 'two' })).statusCode, 409)
+})
+
+test('Run projection preserves boolean initial-step state and OpenAPI accepts actual envelopes', async t => {
+  const f = await fixture(t)
+  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'go')
+  f.db.prepare('UPDATE runs SET initial_step_pending = 1 WHERE id = ?').run(queued.run.id)
+  assert.equal(f.store.runDetail(f.project.id, queued.run.id).run.initial_step_pending, true)
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const schemas = (await app.inject({ url: '/api/v1/openapi.json' })).json().components.schemas
+  const { Ajv } = await import('ajv')
+  const ajv = new Ajv({ strict: false })
+  const ok = ajv.compile(schemas.Success), error = ajv.compile(schemas.Error)
+  assert.equal(ok((await app.inject({ url: '/api/v1/projects' })).json()), true, JSON.stringify(ok.errors))
+  assert.equal(error((await app.inject({ url: '/api/v1/absent' })).json()), true, JSON.stringify(error.errors))
+})
