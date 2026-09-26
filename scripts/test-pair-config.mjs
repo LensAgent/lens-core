@@ -110,3 +110,30 @@ test('additional configuration uses server-listed filenames and version checks',
   await files.replace('extra.json', '{"enabled":true}', current.file_digest, () => f.pair.requireStrong(f.headers))
   await assert.rejects(files.replace('extra.json', '{}', current.file_digest, () => f.pair.requireStrong(f.headers)), { code: 'CONFIG_CONFLICT' })
 })
+
+for (const change of ['downgrade', 'revoke', 'remove', 'edit']) test(`Pair staging cannot overwrite a concurrent ${change}`, async t => {
+  const f = await fixture(t)
+  const original = await f.pair.document()
+  const admin = JSON.parse(original.content)
+  if (change === 'downgrade') admin.clients[0].strongTrust = false
+  if (change === 'revoke') admin.clients[0].isVerified = false
+  if (change === 'remove') admin.clients = []
+  if (change === 'edit') admin.clients[0].label = 'administrator change'
+  const adminSource = JSON.stringify(admin)
+  const requireStrong = f.pair.requireStrong.bind(f.pair)
+  let checks = 0
+  t.mock.method(f.pair, 'requireStrong', async headers => {
+    if (++checks === 2) {
+      const { readdir } = await import('node:fs/promises')
+      assert.ok((await readdir(f.root)).some(name => name.endsWith('.tmp')), 'recheck follows staging')
+      await writeFile(f.pair.path, adminSource)
+    }
+    return requireStrong(headers)
+  })
+  const expected = change === 'edit' ? 'CONFIG_CONFLICT' : change === 'downgrade' ? 'STRONG_TRUST_REQUIRED' : 'CLIENT_UNVERIFIED'
+  await assert.rejects(f.pair.replace(original.content, original.file_digest, f.headers), { code: expected })
+  assert.equal(checks, 2)
+  assert.equal(await readFile(f.pair.path, 'utf8'), adminSource)
+  const { readdir } = await import('node:fs/promises')
+  assert.ok((await readdir(f.root)).every(name => !name.endsWith('.tmp')))
+})

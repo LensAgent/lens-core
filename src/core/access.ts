@@ -87,12 +87,12 @@ export class PairStore {
     fail('CLIENT_ID_INVALID', 400, 'X-Lens-Client-Kind must be native or browser.')
   }
 
-  async authorize(headers: Headers, transport: 'http' | 'https', correlationId: string): Promise<TrustedIngress> {
+  async authorize(headers: Headers, transport: 'http' | 'https', correlationId: string, registerUnknown = true): Promise<TrustedIngress> {
     await this.reload()
     const client = this.identify(headers)
     const record = this.#records.get(client.clientId)
     if (record?.isVerified !== true) {
-      if (record === undefined) await this.#appendUnknown(client)
+      if (record === undefined && registerUnknown) await this.#appendUnknown(client)
       fail('CLIENT_UNVERIFIED', 403, 'The client has not been verified.', { client_id: client.clientId })
     }
     const authorization = headers.authorization
@@ -104,7 +104,8 @@ export class PairStore {
   }
 
   async requireStrong(headers: Headers): Promise<void> {
-    const ingress = await this.authorize(headers, 'http', 'configuration')
+    // Called inside the write queue too; never enqueue registration behind that same write.
+    const ingress = await this.authorize(headers, 'http', 'configuration', false)
     if (!ingress.strongTrust) fail('STRONG_TRUST_REQUIRED', 403, 'This operation requires a strongly trusted client.')
   }
 
@@ -115,11 +116,14 @@ export class PairStore {
 
   replace(source: string, expectedDigest: string, headers: Headers): Promise<void> {
     const operation = this.#writeTail.then(async () => {
-      await this.requireStrong(headers)
-      const current = await this.document()
-      if (current.file_digest !== expectedDigest) fail('CONFIG_CONFLICT', 409, 'The pair file changed.')
+      const check = async (): Promise<void> => {
+        await this.requireStrong(headers)
+        const current = await this.document()
+        if (current.file_digest !== expectedDigest) fail('CONFIG_CONFLICT', 409, 'The pair file changed.')
+      }
+      await check()
       parsePair(source)
-      await this.#save(source)
+      await this.#save(source, check)
     })
     this.#writeTail = operation.catch(() => undefined)
     return operation
@@ -141,10 +145,11 @@ export class PairStore {
     return operation
   }
 
-  async #save(source: string): Promise<void> {
+  async #save(source: string, beforeCommit?: () => Promise<void>): Promise<void> {
     const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
     try {
       await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
+      await beforeCommit?.()
       await rename(temporary, this.path)
       await this.reload()
     } finally { await rm(temporary, { force: true }) }
