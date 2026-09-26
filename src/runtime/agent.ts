@@ -73,7 +73,8 @@ export class AgentRuntime {
     readonly registry: CapabilityRegistry,
     readonly calls: CallRuntime,
     readonly reviewer: AutoReviewer,
-    readonly events: EventBus
+    readonly events: EventBus,
+    readonly refreshCapabilities: () => void = () => {}
   ) {}
 
   wake(projectId: string, agentId: string): void {
@@ -205,6 +206,7 @@ export class AgentRuntime {
       try {
         for (let stepCount = 0; stepCount < 64; stepCount += 1) {
           signal.throwIfAborted()
+          this.refreshCapabilities()
           consumedPending.push(...this.store.consumePendingForStep(projectId, stepId))
           const agent = this.store.getAgent(projectId, agentId)
           const configSnapshot = this.config.current

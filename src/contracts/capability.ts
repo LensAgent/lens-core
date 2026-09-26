@@ -9,6 +9,7 @@ export interface CapabilityDefinition {
   readonly effect: EffectScope
   readonly adapterId: string
   readonly loadMode: 'eager' | 'deferred'
+  /** Adapter metadata, not a universal byte cap; concrete adapters enforce their own limits. */
   readonly outputLimitBytes: number
   readonly defaultAssignment?: 'all_new_agents' | 'configured' | 'none'
   readonly kind?: 'tool' | 'slash_command' | 'skill'

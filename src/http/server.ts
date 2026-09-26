@@ -133,6 +133,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const bodySchema = requestBody(normalizedMethod, path)
     app.route({ method, url: path, handler, ...(bodySchema === null ? {} : { schema: { body: bodySchema } }) })
   }
+  const page = (request: FastifyRequest): ReturnType<typeof pageOptions> => pageOptions(request, dependencies.config.current.config.snapshot)
   const project = (request: FastifyRequest): string => {
     const context = contexts.get(request)
     if (context === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted ingress is missing.')
@@ -1405,11 +1406,11 @@ function param(request: FastifyRequest, name: string): string {
   return text((request.params as Readonly<Record<string, unknown>>)[name], name, 256)
 }
 
-function page(request: FastifyRequest): { readonly cursor?: string; readonly limit: number } {
+function pageOptions(request: FastifyRequest, limits: { readonly pageSizeDefault: number; readonly pageSizeMax: number }): { readonly cursor?: string; readonly limit: number } {
   const values = query(request)
   const cursor = optionalText(values.cursor, 'cursor', 4096)
-  const rawLimit = values.limit === undefined ? 100 : typeof values.limit === 'string' ? Number(values.limit) : values.limit
-  const limit = Math.min(integer(rawLimit, 'limit', 1), 500)
+  const rawLimit = values.limit === undefined ? limits.pageSizeDefault : typeof values.limit === 'string' ? Number(values.limit) : values.limit
+  const limit = Math.min(integer(rawLimit, 'limit', 1), limits.pageSizeMax)
   return { ...(cursor === undefined ? {} : { cursor }), limit }
 }
 

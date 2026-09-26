@@ -1521,3 +1521,64 @@ test('declared structured output is required for success but not for tool errors
   output = { content: { message: 'tool error' }, outcome: 'failed' }
   assert.deepEqual(await registry.execute({ capabilityId: definition.id, arguments: {} }), output)
 })
+
+test('configuration validation identifies legacy settings that do not enforce runtime limits', async t => {
+  const f = await fixture(t)
+  const runtime = new ConfigRuntime('.')
+  const validation = runtime.validate(JSON.stringify(f.config))
+  assert.equal(validation.valid, true)
+  assert.ok(validation.warnings.some(w => w.path === '/capabilityInput' && w.code === 'CONFIG_NOT_IMPLEMENTED'))
+  const config = structuredClone(f.config)
+  delete config.capabilityInput
+  assert.ok(!runtime.validate(JSON.stringify(config)).warnings.some(w => w.path === '/capabilityInput'))
+})
+
+test('HTTP pagination uses configured default and maximum page sizes', async t => {
+  const f = await fixture(t)
+  f.config.snapshot.pageSizeDefault = 2
+  f.config.snapshot.pageSizeMax = 3
+  for (let i = 0; i < 5; i++) f.store.createProject(`project-${i}`, [])
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  for (const [query, expected] of [['', 2], ['?limit=100', 3], ['?limit=1', 1]]) {
+    const response = await app.inject({ url: `/api/v1/projects${query}` })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(response.json().data.items.length, expected)
+  }
+})
+
+test('Skill content edits change the runtime digest and reach the next model request', async t => {
+  const f = await fixture(t)
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  const root = f.store.listWorkspaces(f.project.id)[0].paths[0]
+  await mkdir(join(root, 'skills', 'fixture'), { recursive: true })
+  const file = join(root, 'skills', 'fixture', 'SKILL.md')
+  await writeFile(file, '# Fixture\nfirst instructions')
+  const messages = []
+  const models = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), stream: async function* (request) {
+    messages.push(request.messages)
+    yield { type: 'text', text: 'done' }; yield { type: 'end', reason: 'stop' }
+  } }
+  const runtimes = new ProjectRuntimes(f.store, { current: { config: f.config, digest: 'test' } }, new Scheduler(f.config.concurrency), {}, models, {}, [], adapterTarget('node'), f.events, f.project.id, () => true)
+  try {
+    const runtime = runtimes.get(f.project.id)
+    const before = runtime.contractDigest()
+    const changes = []
+    const emit = f.events.emit.bind(f.events)
+    f.events.emit = (...args) => { if (args[2] === 'config.changed') changes.push(args[3]); emit(...args) }
+    f.store.replaceCapabilities(f.project.id, f.agent.id, { 'skill:fixture': 'read_only' }, ['skill:fixture'])
+    await writeFile(file, '# Fixture\nupdated instructions')
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'go')
+    runtime.agents.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.notEqual(runtime.contractDigest(), before)
+    assert.ok(changes.some(change => change.runtime_contract_digest === runtime.contractDigest()))
+    assert.ok(messages[0].some(message => message.content.includes('updated instructions')))
+    const count = changes.length
+    runtime.refreshSkills()
+    assert.equal(changes.length, count)
+  } finally { await runtimes.close() }
+})

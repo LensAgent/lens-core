@@ -1,3 +1,5 @@
+import { digest } from '../core/codec.js'
+import type { Json } from '../core/domain.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { Store } from '../store/store.js'
 import type { ArtifactStore } from './artifacts.js'
@@ -96,7 +98,7 @@ export class ProjectRuntimes {
     for (const capability of this.sharedCapabilities) registry.register(capability)
     const context = new ContextEngine(this.store, registry)
     const calls = new CallRuntime(this.store, registry, this.scheduler, this.artifacts, this.events)
-    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events)
+    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshSkills())
     const kernel = new KernelAdapter(
       this.store,
       registry,
@@ -108,14 +110,23 @@ export class ProjectRuntimes {
       this.artifacts
     )
     for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+    const definitionsDigest = (): string => digest(JSON.parse(JSON.stringify(registry.list())) as Json)
     const refreshSkills = (): void => {
+      const previous = definitionsDigest()
       registry.removeKind('skill')
       const paths = this.store.listWorkspaces(projectId).flatMap((workspace) => {
         const value = workspace.paths
         return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
       })
       for (const capability of workspaceSkills(paths.filter(path => this.sharedWorkspace(path)))) registry.register(capability)
+      if (definitionsDigest() !== previous) {
+        this.events.emit(projectId, this.store.stateRevision(), 'config.changed', { component: 'capabilities', runtime_contract_digest: contractDigest() })
+      }
     }
+    const contractDigest = (): string => digest({
+      manifests: manifestSetDigest([...coreManifests(this.config.current.config), ...registry.contractManifests()], this.target),
+      capabilities: definitionsDigest()
+    })
     refreshSkills()
     return {
       projectId,
@@ -124,10 +135,7 @@ export class ProjectRuntimes {
       context,
       agents,
       refreshSkills,
-      contractDigest: () => manifestSetDigest([
-        ...coreManifests(this.config.current.config),
-        ...registry.contractManifests()
-      ], this.target)
+      contractDigest
     }
   }
 }

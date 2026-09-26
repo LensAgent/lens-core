@@ -36,6 +36,7 @@ export interface ConfigDocument {
   readonly active_config_digest: string
   readonly file_valid: boolean
   readonly validation_errors: readonly Json[]
+  readonly validation_warnings: readonly Json[]
   readonly applied_hot: readonly string[]
   readonly pending_restart: readonly string[]
 }
@@ -119,12 +120,12 @@ export class ConfigRuntime {
     return document
   }
 
-  validate(source: string): { readonly valid: boolean; readonly normalized_digest: string | null; readonly errors: readonly Json[] } {
+  validate(source: string): { readonly valid: boolean; readonly normalized_digest: string | null; readonly errors: readonly Json[]; readonly warnings: readonly Json[] } {
     try {
       const config = this.parse(source)
-      return { valid: true, normalized_digest: hash(canonicalize(config)), errors: [] }
+      return { valid: true, normalized_digest: hash(canonicalize(config)), errors: [], warnings: unsupportedSettings(config) }
     } catch (error) {
-      return { valid: false, normalized_digest: null, errors: validationDetails(error) }
+      return { valid: false, normalized_digest: null, errors: validationDetails(error), warnings: [] }
     }
   }
 
@@ -190,6 +191,7 @@ export class ConfigRuntime {
       validation_errors: snapshot.error === null
         ? []
         : [{ path: '/', code: 'CONFIG_INVALID', message: snapshot.error }],
+      validation_warnings: unsupportedSettings(snapshot.fileConfig),
       applied_hot: snapshot.appliedHot,
       pending_restart: snapshot.pendingRestart
     }
@@ -352,4 +354,21 @@ function appliedHot(current: HarnessConfig, candidate: HarnessConfig): readonly 
     .filter((key) => !restartOnly.has(key))
     .filter((key) => JSON.stringify(current[key as keyof HarnessConfig]) !== JSON.stringify(candidate[key as keyof HarnessConfig]))
     .sort()
+}
+
+function unsupportedSettings(config: HarnessConfig): Json[] {
+  const warnings: Json[] = []
+  const warn = (path: string): void => { warnings.push({ path, code: 'CONFIG_NOT_IMPLEMENTED', message: 'This setting is accepted for existing files but does not control runtime behavior.' }) }
+  if (config.capabilityInput !== undefined) warn('/capabilityInput')
+  if (config.contextProjection !== undefined) warn('/contextProjection')
+  for (const [id, profile] of Object.entries(config.modelHarnessProfiles ?? {})) {
+    const root = `/modelHarnessProfiles/${id}`
+    warn(`${root}/context/segmentOrder`)
+    warn(`${root}/semantics/structuredOutput`)
+    warn(`${root}/semantics/toolDescriptionStyle`)
+    warn(`${root}/semantics/recoveryConstraints/preserveReasoningState`)
+    warn(`${root}/cache`)
+    if (profile.ptc !== undefined) warn(`${root}/ptc`)
+  }
+  return warnings
 }
