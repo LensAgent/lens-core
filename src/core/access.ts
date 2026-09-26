@@ -160,6 +160,7 @@ export class PairStore {
     try { next = await readPairFile(this.path) } catch (error) {
       for (const clientId of this.#records.keys()) this.onRevoked(clientId)
       this.#records.clear()
+      this.#digest = ''
       throw error
     }
     const nextDigest = tokenHash(JSON.stringify(next))

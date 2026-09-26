@@ -47,6 +47,16 @@ test('Pair requires credential possession and applies downgrade, rotation and re
   await assert.rejects(f.pair.authorize(f.headers, 'http', 'test'), { code: 'PAIR_FILE_INVALID' })
 })
 
+test('Pair restores existing credentials after the identical valid file is restored', async t => {
+  const f = await fixture(t)
+  const source = await readFile(f.pair.path, 'utf8')
+  await writeFile(f.pair.path, '{')
+  await assert.rejects(f.pair.reload(), { code: 'PAIR_FILE_INVALID' })
+  await writeFile(f.pair.path, source)
+  await f.pair.reload()
+  assert.equal((await f.pair.authorize(f.headers, 'http', 'test')).strongTrust, true)
+})
+
 test('configuration preserves exact source and serializes CAS with hot notifications', async t => {
   const f = await fixture(t)
   const source = '// preserved comment\r\n' + f.source
