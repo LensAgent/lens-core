@@ -1413,3 +1413,54 @@ test('new input immediately after cancelling WAITING starts a new Run without re
     assert.ok(requests[1].messages.some(message => message.role === 'tool' && message.content.includes('CALL_CANCELLED')))
   } finally { await runtime.close(); await calls.close(); scheduler.close() }
 })
+
+test('preview is read-only on success and revision conflict, including pending Todo reminders', async t => {
+  const f = await fixture(t)
+  enableTodo(f)
+  f.turn('中'.repeat(31000), Array.from({ length: 17 }, () => '中'.repeat(2000)))
+  const app = createHarnessServer({
+    store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    models: { resolve: () => ({ contextWindowTokens: 50000, profile: f.profile }) },
+    defaultProjectId: f.project.id, runtime: () => ({ context: f.context }), ready: () => ({ mode: 'full', blockers: [] })
+  })
+  t.after(() => app.close())
+  const before = f.store.exportState()
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  for (const [expected, status] of [[revision - 1, 409], [revision, 200]]) {
+    const response = await app.inject({ method: 'POST', url: `/api/v1/agents/${f.agent.id}/context/preview`, payload: { expected_context_revision: expected } })
+    assert.equal(response.statusCode, status, response.body)
+    assert.deepEqual(f.store.exportState(), before)
+    if (status === 200) assert.equal(response.json().data.decisions[0].stage, 'snip')
+  }
+})
+
+test('projection reset restores only Working snips and invalidates prepared messages', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', Array.from({ length: 17 }, () => '中'.repeat(2000)))
+  const full = f.store.contextSource(f.project.id, f.agent.id).items
+  f.prepare(50000)
+  assert.ok(f.store.workingContext(f.project.id, f.agent.id).items.some(i => i.snipped))
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const before = f.store.exportState()
+  assert.throws(() => f.store.resetProjection(f.project.id, f.agent.id, revision, ['unknown']), { code: 'VALIDATION_ERROR' })
+  assert.deepEqual(f.store.exportState(), before)
+  f.store.resetProjection(f.project.id, f.agent.id, revision, ['snip'])
+  const working = f.store.workingContext(f.project.id, f.agent.id)
+  assert.equal(working.messages, null)
+  assert.ok(working.items.every(i => !i.snipped))
+  assert.deepEqual(working.items.map(i => i.content), full.map(i => i.content))
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id).items, full)
+  assert.throws(() => f.store.resetProjection(f.project.id, f.agent.id, revision), { code: 'REVISION_CONFLICT' })
+})
+
+test('Pending reorder handles ordinal gaps and rejects an invalid set atomically', async t => {
+  const f = await fixture(t)
+  const entries = ['one', 'two', 'three'].map(text => f.store.enqueueMessage(f.project.id, f.agent.id, text).pending)
+  f.store.deletePending(f.project.id, entries[1].id, entries[1].revision)
+  const reordered = f.store.reorderPending(f.project.id, f.agent.id, [entries[2].id, entries[0].id])
+  assert.deepEqual(reordered.map(i => i.ordinal), [0, 1])
+  const before = f.store.exportState()
+  assert.throws(() => f.store.reorderPending(f.project.id, f.agent.id, [entries[0].id, entries[0].id]), { code: 'PENDING_SET_MISMATCH' })
+  assert.deepEqual(f.store.exportState(), before)
+})

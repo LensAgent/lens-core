@@ -1112,7 +1112,8 @@ export class Store {
       const rows = this.#all('SELECT id FROM pending_messages WHERE agent_id = ? ORDER BY ordinal', agentId).map((row) => String(row.id))
       if (rows.length !== ids.length || rows.some((entry) => !ids.includes(entry))) fail('PENDING_SET_MISMATCH', 409, 'The pending Message set changed.')
       const temporary = this.#database.prepare('UPDATE pending_messages SET ordinal = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-      ids.forEach((entry, ordinal) => temporary.run(ordinal + ids.length, now(), entry))
+      const offset = this.#nextOrdinal('pending_messages', 'agent_id', agentId)
+      ids.forEach((entry, ordinal) => temporary.run(ordinal + offset, now(), entry))
       ids.forEach((entry, ordinal) => temporary.run(ordinal, now(), entry))
       return this.#all('SELECT * FROM pending_messages WHERE agent_id = ? ORDER BY ordinal', agentId).map(doc)
     })
@@ -2190,9 +2191,13 @@ export class Store {
     return this.#write(projectId, refs(['agent', agentId]), () => {
       const agent = this.getAgent(projectId, agentId)
       if (agent.context_revision !== expectedContextRevision) fail('REVISION_CONFLICT', 409, 'The Context changed before this command was applied.')
-      if (stages === undefined) this.#database.prepare('DELETE FROM projection_decisions WHERE agent_id = ?').run(agentId)
-      else this.#database.prepare(`DELETE FROM projection_decisions WHERE agent_id = ? AND stage IN (${stages.map(() => '?').join(',')})`).run(agentId, ...stages)
-      return { agent_id: agentId, context_revision: agent.context_revision }
+      if (stages?.some((stage) => stage !== 'snip')) fail('VALIDATION_ERROR', 400, 'Only the snip projection can be reset.')
+      if (stages === undefined || stages.includes('snip')) {
+        this.#database.prepare("DELETE FROM projection_decisions WHERE agent_id = ? AND stage = 'snip'").run(agentId)
+        this.#database.prepare(`UPDATE working_context_items SET content = (SELECT content FROM context_items WHERE id = context_item_id), snipped = 0 WHERE agent_id = ? AND snipped = 1`).run(agentId)
+        this.#touchContext(agentId)
+      }
+      return { agent_id: agentId, context_revision: Number(this.getAgent(projectId, agentId).context_revision) }
     })
   }
 

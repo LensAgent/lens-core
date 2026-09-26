@@ -430,8 +430,9 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('POST', '/api/v1/agents/:agent_id/context/preview', (request) => {
     const agent = dependencies.store.getAgent(project(request), param(request, 'agent_id'))
     const model = dependencies.models.resolve(stringValue(agent.model))
-    const prepared = dependencies.runtime(project(request)).context.prepare(project(request), param(request, 'agent_id'), dependencies.config.current.config, model.contextWindowTokens, model.profile)
-    if (prepared.sourceRevision !== expectedRevision(body(request).expected_context_revision)) fail('REVISION_CONFLICT', 409, 'The Context changed before preview.')
+    if (agent.context_revision !== expectedRevision(body(request).expected_context_revision)) fail('REVISION_CONFLICT', 409, 'The Context changed before preview.')
+    const source = dependencies.store.contextSource(project(request), param(request, 'agent_id'))
+    const prepared = dependencies.runtime(project(request)).context.prepareSource(source, dependencies.config.current.config, model.contextWindowTokens, model.profile)
     return { data: prepared }
   })
   route('POST', '/api/v1/agents/:agent_id/context/compact', async (request, reply) => ({ data: await dependencies.runtime(project(request)).agents.compact(
