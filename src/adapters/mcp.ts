@@ -132,12 +132,10 @@ export class McpAdapter implements CapabilityAdapter {
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const separator = invocation.capabilityId.indexOf('/', 4)
     if (separator < 0) fail('CAPABILITY_NOT_FOUND', 404, 'The MCP Capability ID is invalid.')
-    const input = object(invocation.arguments)
-    const argumentsValue = input.arguments === undefined ? invocation.arguments : jsonValue(input.arguments)
-    const answer = input.answer === undefined ? undefined : jsonValue(input.answer)
-    const prompt = input.prompt === undefined ? undefined : object(input.prompt)
+    const answer = invocation.continuation?.answer
+    const prompt = invocation.continuation?.prompt === undefined ? undefined : object(invocation.continuation.prompt)
     const requestState = prompt?.request_state === undefined ? undefined : string(prompt.request_state)
-    return output(await this.client.call(invocation.capabilityId.slice(separator + 1), argumentsValue, answer, requestState, invocation.signal))
+    return output(await this.client.call(invocation.capabilityId.slice(separator + 1), invocation.arguments, answer, requestState, invocation.signal))
   }
 }
 

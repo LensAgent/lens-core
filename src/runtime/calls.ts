@@ -67,7 +67,8 @@ export class CallRuntime {
       // in one Workspace able to act on data in another.
       const workspacePaths = this.store.projectWorkspacePaths(projectId, string(call.workspace_id))
       const argumentsValue = jsonValue(call.input)
-      const validationArguments = originalArguments(argumentsValue)
+      const validationArguments = argumentsValue
+      const continuation = call.continuation as { readonly prompt?: Json; readonly answer?: Json } | null | undefined
       const claims = this.registry.claims(capabilityId, { projectId, workspaceId: string(call.workspace_id), workspacePaths, arguments: validationArguments })
       let executionSignal = signal
       signal.throwIfAborted()
@@ -84,7 +85,8 @@ export class CallRuntime {
         projectId,
         agentId: optionalString(call.agent_id) ?? null,
         capabilityId,
-        arguments: capabilityId === 'ask_user' || capabilityId.startsWith('mcp:') ? argumentsValue : validationArguments,
+        arguments: argumentsValue,
+        ...(continuation == null ? {} : { continuation }),
         workspacePaths,
         workspaceId: string(call.workspace_id),
         ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
@@ -147,9 +149,4 @@ function optionalString(value: Json | undefined): string | undefined {
 function jsonValue(value: Json | undefined): Json {
   if (value === undefined) fail('DATABASE_CORRUPT', 503, 'Call input is missing.')
   return value
-}
-
-function originalArguments(value: Json): Json {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value
-  return 'arguments' in value && ('answer' in value || 'prompt' in value) ? value.arguments : value
 }

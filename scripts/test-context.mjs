@@ -1504,3 +1504,20 @@ test('change events use Result IDs, retain deleted scope, and expose readable ro
   assert.throws(() => f.store.reorderPending(f.project.id, f.agent.id, ['absent']))
   assert.equal(changes.length, count)
 })
+
+test('declared structured output is required for success but not for tool errors', async () => {
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const definition = { id: 'structured_test', title: 'test', description: 'test', inputSchema: {},
+    outputSchema: { type: 'object', required: ['value'], properties: { value: { type: 'number' } } },
+    effect: 'read_only', adapterId: 'test', loadMode: 'eager', outputLimitBytes: 1000 }
+  let output
+  registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => output } })
+  for (const content of [{}, { structured_content: { value: 'wrong' } }]) {
+    output = { content }
+    await assert.rejects(registry.execute({ capabilityId: definition.id, arguments: {} }), { code: 'RESULT_NORMALIZATION_FAILED' })
+  }
+  output = { content: { structured_content: { value: 1 } } }
+  assert.deepEqual(await registry.execute({ capabilityId: definition.id, arguments: {} }), output)
+  output = { content: { message: 'tool error' }, outcome: 'failed' }
+  assert.deepEqual(await registry.execute({ capabilityId: definition.id, arguments: {} }), output)
+})

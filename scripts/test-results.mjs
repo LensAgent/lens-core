@@ -508,3 +508,53 @@ test('readback of escaped control characters stays below preview thresholds and 
   assert.equal(stored.result.truncated, false)
   assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, count)
 })
+
+test('Call arguments stay unchanged through approval and two MCP input rounds', async t => {
+  const f = await fixture(t)
+  const { McpAdapter, McpElicitationError } = await import('../src/adapters/mcp.ts')
+  const args = { arguments: { answer: 'business' }, answer: 'data', prompt: { request_state: 'data' } }
+  const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id,
+    source: 'user', capabilityId: 'mcp:test/tool', arguments: args, effect: 'read_only', state: 'WAITING', waitReason: 'user_input',
+    prompt: { kind: 'policy_approval', question: 'approve?', options: ['approve', 'reject'] } })
+  f.store.decideCall(f.project.id, call.id, 'approve', call.revision)
+  let round = 0
+  const adapter = new McpAdapter('test', { async call(name, input, answer, state) {
+    assert.deepEqual(input, args)
+    assert.deepEqual(answer, round === 0 ? undefined : {})
+    assert.equal(state, round === 0 ? undefined : `state-${round}`)
+    if (round++ < 2) throw new McpElicitationError({ kind: 'mcp_input_required', request_state: `state-${round}`, input_requests: {} })
+    return { content: [{ type: 'text', text: 'done' }] }
+  } })
+  const calls = f.runtime(invocation => adapter.execute(invocation))
+  for (let index = 0; index < 3; index++) {
+    calls.dispatch(f.project.id, call.id)
+    // Dispatch cleanup must finish before the user's next explicit continuation.
+    await new Promise(resolve => globalThis.setImmediate(resolve))
+    const current = f.store.getCall(f.project.id, call.id)
+    assert.deepEqual(current.input, args)
+    assert.deepEqual(f.store.callDetail(f.project.id, call.id).arguments, args)
+    if (index < 2) {
+      assert.equal(current.state, 'WAITING')
+      assert.throws(() => f.store.answerCall(f.project.id, call.id, current.revision - 1, 'stale'), { code: 'REVISION_CONFLICT' })
+      f.store.answerCall(f.project.id, call.id, current.revision, {})
+    } else assert.equal(current.state, 'TERMINAL')
+  }
+  const terminal = f.store.getCall(f.project.id, call.id)
+  assert.throws(() => f.store.answerCall(f.project.id, call.id, terminal.revision, 'late'), { code: 'CALL_STATE_CONFLICT' })
+})
+
+test('legacy Calls keep raw input when continuation storage is added and are not replayed', async t => {
+  const f = await fixture(t)
+  const old = { arguments: { path: 'original' }, prompt: { kind: 'question' } }
+  const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, source: 'user', capabilityId: 'test', arguments: old, effect: 'read_only', state: 'WAITING', waitReason: 'user_input' })
+  f.db.exec('ALTER TABLE calls DROP COLUMN continuation_json')
+  const migrated = openDatabase(f.root, 'test.db')
+  const store = new Store(migrated, new EventBus('legacy', { maxBufferedEvents: 10, maxBufferedBytes: 10000 }, () => 0))
+  try {
+    assert.deepEqual(store.callDetail(f.project.id, call.id).arguments, old)
+    store.recover()
+    assert.equal(store.getCall(f.project.id, call.id).state, 'TERMINAL')
+    assert.deepEqual(store.getCall(f.project.id, call.id).input, old)
+    assert.equal(store.getCall(f.project.id, call.id).result.outcome, 'cancelled')
+  } finally { await store.close() }
+})

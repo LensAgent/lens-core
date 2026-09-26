@@ -21,6 +21,7 @@ export interface CapabilityInvocation {
   readonly agentId: string | null
   readonly capabilityId: string
   readonly arguments: Json
+  readonly continuation?: { readonly prompt?: Json; readonly answer?: Json }
   readonly workspacePaths: readonly string[]
   // Identifies the Workspace to the Executor, which keys its file history on
   // (workspace_id, call_id). Paths alone are not enough: they are mutable and multi-root.

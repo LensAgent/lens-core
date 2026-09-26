@@ -155,10 +155,10 @@ export class CapabilityRegistry {
   async execute(invocation: CapabilityInvocation, validationArguments: Json = invocation.arguments): Promise<CapabilityOutput> {
     const entry = this.#validated(invocation.capabilityId, validationArguments)
     const output = await entry.adapter.execute(invocation)
-    if (entry.validateOutput !== undefined) {
+    if (entry.validateOutput !== undefined && output.outcome !== 'failed') {
       const content = jsonObject(output.content)
       const structured = content?.structured_content
-      if (structured !== undefined && !entry.validateOutput(structured)) {
+      if (structured === undefined || !entry.validateOutput(structured)) {
         fail('RESULT_NORMALIZATION_FAILED', 422, 'Capability output does not match the declared Schema.')
       }
     }

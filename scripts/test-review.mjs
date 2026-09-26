@@ -178,9 +178,9 @@ test('assessment persists; denial and technical failure both offer manual approv
     assert.equal(reviewed.auto_review_passed, assessment.status === 'failed' ? null : approved)
     assert.equal(reviewed.state, approved ? 'QUEUED' : 'WAITING')
     if (!approved) {
-      assert.ok(reviewed.input.prompt.question.includes(assessment.rationale))
+      assert.ok(reviewed.continuation.prompt.question.includes(assessment.rationale))
       f.store.decideCall(f.project.id, c.id, 'approve')
-      assert.deepEqual(f.store.getCall(f.project.id, c.id).input.arguments, { path: 'a' })
+      assert.deepEqual(f.store.getCall(f.project.id, c.id).input, { path: 'a' })
     }
     assert.throws(() => f.store.reviewCall(f.project.id, c.id, assessment), { code: 'CALL_STATE_CONFLICT' })
   }

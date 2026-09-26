@@ -523,9 +523,8 @@ export class AgentRuntime {
         capabilityId: block.name,
         providerCallId: block.providerId,
         callOrdinal: block.ordinal,
-        arguments: decision.state === 'WAITING' && !decision.autoReview
-          ? { arguments: block.arguments, prompt: policyPrompt(block.name) }
-          : block.arguments,
+        arguments: block.arguments,
+        ...(decision.state === 'WAITING' && !decision.autoReview ? { prompt: policyPrompt(block.name) } : {}),
         effect,
         policy,
         state: decision.state,
@@ -682,9 +681,8 @@ export class AgentRuntime {
       source: 'program',
       capabilityId: input.capabilityId,
       providerCallId: input.providerCallId,
-      arguments: decision?.state === 'WAITING' && !decision.autoReview
-        ? { arguments: input.arguments, prompt: policyPrompt(input.capabilityId) }
-        : input.arguments,
+      arguments: input.arguments,
+      ...(decision?.state === 'WAITING' && !decision.autoReview ? { prompt: policyPrompt(input.capabilityId) } : {}),
       effect,
       ...(policy === undefined ? {} : { policy }),
       state: decision?.state ?? 'QUEUED',

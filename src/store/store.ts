@@ -1431,6 +1431,7 @@ export class Store {
     readonly providerCallId?: string
     readonly callOrdinal?: number
     readonly arguments: Json
+    readonly prompt?: Json
     readonly effect: string
     readonly policy?: string
     readonly state: 'WAITING' | 'QUEUED'
@@ -1447,8 +1448,8 @@ export class Store {
       if (input.agentId !== undefined) this.getAgent(projectId, input.agentId)
       if (input.stepId !== undefined) this.getStep(projectId, input.stepId)
       if (input.attemptId !== undefined) this.getAttempt(projectId, input.attemptId)
-      this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, attempt_id, partition_id, parent_call_id, source, capability_id, provider_call_id, call_ordinal, input_json, effect, policy, state, wait_reason, outcome, outcome_unknown, auto_review_passed, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0, ?, ?)`)
-        .run(callId, projectId, input.workspaceId, input.agentId ?? null, input.stepId ?? null, input.attemptId ?? null, input.partitionId ?? null, input.parentCallId ?? null, input.source, input.capabilityId, input.providerCallId ?? null, input.callOrdinal ?? null, json(input.arguments), input.effect, input.policy ?? null, input.state, input.waitReason ?? null, input.autoReviewPassed === undefined ? null : input.autoReviewPassed ? 1 : 0, timestamp, timestamp)
+      this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, attempt_id, partition_id, parent_call_id, source, capability_id, provider_call_id, call_ordinal, input_json, continuation_json, effect, policy, state, wait_reason, outcome, outcome_unknown, auto_review_passed, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0, ?, ?)`)
+        .run(callId, projectId, input.workspaceId, input.agentId ?? null, input.stepId ?? null, input.attemptId ?? null, input.partitionId ?? null, input.parentCallId ?? null, input.source, input.capabilityId, input.providerCallId ?? null, input.callOrdinal ?? null, json(input.arguments), json(input.prompt === undefined ? {} : { prompt: input.prompt }), input.effect, input.policy ?? null, input.state, input.waitReason ?? null, input.autoReviewPassed === undefined ? null : input.autoReviewPassed ? 1 : 0, timestamp, timestamp)
       const call = this.getCall(projectId, callId)
       if (input.ingress !== undefined) this.#recordIngress(input.ingress, call)
       return call
@@ -1489,15 +1490,12 @@ export class Store {
     const call = this.#callRow(projectId, callId)
     const result = this.#database.prepare('SELECT id FROM results WHERE call_id = ?').get(callId) as Row | undefined
     const summary = this.#callSummaries([call])[0] ?? {}
-    const input = jsonRecord(call.input)
     return {
       id: call.id ?? null,
       call_id: call.id ?? null,
       summary,
       provider_call_id: call.provider_call_id ?? null,
-      // `input_json` holds the arguments directly, except once a user answer has been merged in, when
-      // it becomes `{ arguments, answer }` -- the same test `answerCall` makes before rewriting it.
-      arguments: input !== null && 'arguments' in input ? input.arguments ?? null : call.input ?? null,
+      arguments: call.input ?? null,
       user_prompt: summary.user_prompt ?? null,
       result_id: result === undefined ? null : String(result.id),
       agent_id: call.agent_id ?? null
@@ -1541,7 +1539,7 @@ export class Store {
       legacy_state: legacyCallState(call),
       auto_review_passed: call.auto_review_passed ?? null,
       auto_review: call.auto_review ?? null,
-      user_prompt: jsonRecord(jsonRecord(call.input)?.prompt),
+      user_prompt: jsonRecord(jsonRecord(call.continuation)?.prompt),
       outcome: call.outcome ?? null,
       outcome_unknown: call.outcome_unknown === true,
       yielded_at: null,
@@ -1613,13 +1611,13 @@ export class Store {
       if (expectedRevision !== undefined) this.#expect(current, expectedRevision)
       const state = String(current.state)
       if (decision !== 'cancel') {
-        const prompt = jsonRecord(jsonRecord(parseJson(String(current.input_json)))?.prompt)
+        const prompt = jsonRecord(jsonRecord(doc(current).continuation)?.prompt)
         if (state !== 'WAITING' || current.wait_reason !== 'user_input' || prompt?.kind !== 'policy_approval') {
           fail('CALL_STATE_CONFLICT', 409, 'The Call is not waiting for a policy decision.')
         }
       }
       if (decision === 'approve') {
-        this.#database.prepare(`UPDATE calls SET state = 'QUEUED', wait_reason = NULL, revision = revision + 1, updated_at = ? WHERE id = ?`).run(now(), callId)
+        this.#database.prepare(`UPDATE calls SET state = 'QUEUED', wait_reason = NULL, continuation_json = '{}', revision = revision + 1, updated_at = ? WHERE id = ?`).run(now(), callId)
         return { call: this.getCall(projectId, callId), result: null }
       }
       if (state === 'TERMINAL') fail('CALL_STATE_CONFLICT', 409, 'The Call is already terminal.')
@@ -1639,8 +1637,8 @@ export class Store {
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
       if (current.state !== 'WAITING' || current.wait_reason !== 'user_input') fail('CALL_STATE_CONFLICT', 409, 'The Call is not waiting for user input.')
-      const input = parseJson(String(current.input_json))
-      const prompt = jsonRecord(input)?.prompt
+      const continuation = jsonRecord(doc(current).continuation)
+      const prompt = continuation?.prompt
       validateAnswer(jsonRecord(prompt), answer)
       if (jsonRecord(prompt)?.kind === 'policy_approval' && policyAnswer(answer) === 'reject') {
         const resultId = id('result')
@@ -1650,11 +1648,9 @@ export class Store {
           .run(resultId, callId, timestamp)
         return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
       }
-      const nextInput = typeof input === 'object' && input !== null && !Array.isArray(input) && 'arguments' in input
-        ? { ...input, answer }
-        : { arguments: input, answer }
-      this.#database.prepare(`UPDATE calls SET input_json = ?, state = 'QUEUED', wait_reason = NULL, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(json(nextInput), now(), callId)
+      const nextContinuation = jsonRecord(prompt)?.kind === 'policy_approval' ? {} : { ...continuation, answer }
+      this.#database.prepare(`UPDATE calls SET continuation_json = ?, state = 'QUEUED', wait_reason = NULL, revision = revision + 1, updated_at = ? WHERE id = ?`)
+        .run(json(nextContinuation), now(), callId)
       return { call: this.getCall(projectId, callId), result: null }
     })
   }
@@ -1664,10 +1660,9 @@ export class Store {
       const current = this.#require('calls', callId)
       owned(current, 'project_id', projectId)
       if (current.state !== 'WAITING' || current.wait_reason !== 'policy_review') fail('CALL_STATE_CONFLICT', 409, 'The Call is not waiting for policy review.')
-      const input = parseJson(String(current.input_json))
       const approved = review.status === 'reviewed' && review.outcome === 'allow'
-      this.#database.prepare(`UPDATE calls SET input_json = ?, state = ?, wait_reason = ?, auto_review_passed = ?, auto_review_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(approved ? json(input) : json({ arguments: input, prompt: policyPrompt(String(current.capability_id), review.rationale) }), approved ? 'QUEUED' : 'WAITING', approved ? null : 'user_input', review.status === 'failed' ? null : approved ? 1 : 0, json(review), now(), callId)
+      this.#database.prepare(`UPDATE calls SET continuation_json = ?, state = ?, wait_reason = ?, auto_review_passed = ?, auto_review_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+        .run(approved ? json({}) : json({ prompt: policyPrompt(String(current.capability_id), review.rationale) }), approved ? 'QUEUED' : 'WAITING', approved ? null : 'user_input', review.status === 'failed' ? null : approved ? 1 : 0, json(review), now(), callId)
       return this.getCall(projectId, callId)
     })
   }
@@ -1791,8 +1786,8 @@ export class Store {
       const current = this.#require('calls', callId)
       owned(current, 'project_id', projectId)
       if (current.state !== 'RUNNING') fail('CALL_STATE_CONFLICT', 409, 'Only a running Call can request user input.')
-      this.#database.prepare(`UPDATE calls SET state = 'WAITING', wait_reason = 'user_input', input_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(json({ arguments: parseJson(String(current.input_json)), prompt }), now(), callId)
+      this.#database.prepare(`UPDATE calls SET state = 'WAITING', wait_reason = 'user_input', continuation_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+        .run(json({ prompt }), now(), callId)
       return this.getCall(projectId, callId)
     })
   }
