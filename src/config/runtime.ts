@@ -47,7 +47,7 @@ export class ConfigRuntime {
   #snapshot: ConfigSnapshot | undefined
   #watcher: FSWatcher | undefined
   #reloadTail: Promise<void> = Promise.resolve()
-  #source = ''
+  #source: string | null = null
   #onChange: ((snapshot: ConfigSnapshot) => void) | undefined
 
   constructor(root: string, path = 'config/lens.jsonc') {
@@ -65,6 +65,7 @@ export class ConfigRuntime {
     try {
       source = await readFile(this.path, 'utf8')
     } catch (error) {
+      this.#source = null
       fail('CONFIG_INVALID', 503, 'The configuration file could not be read.', { reason: message(error) })
     }
     this.#source = source
@@ -156,10 +157,11 @@ export class ConfigRuntime {
           await this.load()
         } catch (error) {
           const current = this.current
-          const source = await readFile(this.path, 'utf8').catch(() => '')
+          const source = await readFile(this.path, 'utf8').catch(() => null)
+          this.#source = source
           const next: ConfigSnapshot = {
             ...current,
-            fileDigest: hash(source),
+            fileDigest: hash(source ?? ''),
             metadataRevision: current.metadataRevision + 1,
             error: message(error)
           }
@@ -180,17 +182,17 @@ export class ConfigRuntime {
     const content = this.#source
     return {
       content,
-      content_omitted: false,
+      content_omitted: content === null,
       // Documented as a decimal string, like the revisions, so a client never has to guess
       // whether a large size arrived as a number.
-      file_size_bytes: String(Buffer.byteLength(content)),
+      file_size_bytes: String(Buffer.byteLength(content ?? '')),
       file_digest: snapshot.fileDigest,
       active_config_digest: snapshot.digest,
-      file_valid: snapshot.error === null,
+      file_valid: snapshot.error === null && content !== null,
       // `SchemaIssue` carries a path and a stable code beside the message.
-      validation_errors: snapshot.error === null
+      validation_errors: snapshot.error === null && content !== null
         ? []
-        : [{ path: '/', code: 'CONFIG_INVALID', message: snapshot.error }],
+        : [{ path: '/', code: 'CONFIG_INVALID', message: snapshot.error ?? 'The configuration file could not be read.' }],
       validation_warnings: unsupportedSettings(snapshot.fileConfig),
       applied_hot: snapshot.appliedHot,
       pending_restart: snapshot.pendingRestart
