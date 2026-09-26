@@ -1096,6 +1096,7 @@ function openapi(specs: readonly { readonly method: string; readonly path: strin
       [spec.method]: {
         operationId: operationId(spec.method, spec.path),
         parameters: parameters(spec.method, spec.path),
+        ...(spec.path.startsWith('/api/v1/') ? { security: [{ PairBearer: [] }] } : {}),
         ...(body === null ? {} : { requestBody: { required: true, content: { 'application/json': { schema: body } } } }),
         responses: responses(spec.method, spec.path)
       }
@@ -1106,6 +1107,13 @@ function openapi(specs: readonly { readonly method: string; readonly path: strin
     info: { title: 'Lens Core API', version: '1.0.0' },
     paths,
     components: {
+      securitySchemes: {
+        PairBearer: {
+          type: 'http',
+          scheme: 'bearer',
+          description: 'Pair credential issued by the local administrator. Send the client identity headers alongside Authorization: Bearer <credential>.'
+        }
+      },
       schemas: {
         Success: {
           type: 'object',
@@ -1263,25 +1271,26 @@ function idempotentRoute(method: string, path: string): boolean {
 }
 
 function responses(method: string, path: string): Json {
-  if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errorResponses() }
-  if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errorResponses() }
+  const errors = errorResponses(path.startsWith('/api/v1/'))
+  if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
+  if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
   if (path === '/api/v1/artifacts/:artifact_id') {
     const content = { 'application/octet-stream': { schema: { type: 'string', contentEncoding: 'binary' } } }
     return {
       '200': { description: 'Artifact bytes', content },
       '206': { description: 'Artifact byte range', content },
-      ...errorResponses()
+      ...errors
     }
   }
   const status = method === 'post' && (/\/projects$|\/workspaces$|\/tasks$|\/sessions$|\/agents$|\/subagents$|\/context-overrides$|\/context\/fork$|\/results\/:result_id\/include$/.test(path)) ? '201'
     : method === 'post' && (path === '/health/shutdown' || path.endsWith('/messages') || path === '/api/v1/calls' || path.endsWith('/subagent-messages') || path.endsWith('/subagent-broadcasts')) ? '202'
       : '200'
-  return { [status]: { description: 'Success', content: { 'application/json': { schema: { '$ref': '#/components/schemas/Success' } } } }, ...errorResponses() }
+  return { [status]: { description: 'Success', content: { 'application/json': { schema: { '$ref': '#/components/schemas/Success' } } } }, ...errors }
 }
 
-function errorResponses(): Readonly<Record<string, Json>> {
+function errorResponses(protectedRoute: boolean): Readonly<Record<string, Json>> {
   const response = { description: 'Error', content: { 'application/json': { schema: { '$ref': '#/components/schemas/Error' } } } }
-  return Object.fromEntries(['400', '403', '404', '409', '413', '416', '422', '428', '500', '502', '503'].map((status) => [status, response]))
+  return Object.fromEntries(['400', ...(protectedRoute ? ['401'] : []), '403', '404', '409', '413', '416', '422', '428', '500', '502', '503'].map((status) => [status, response]))
 }
 
 function operationId(method: string, path: string): string {

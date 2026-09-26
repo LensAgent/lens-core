@@ -179,3 +179,35 @@ test('invalid but readable configuration returns its actual text and matching di
   assert.equal(invalid.file_valid, false)
   assert.equal(invalid.file_digest, createHash('sha256').update(invalid.content).digest('hex'))
 })
+
+test('OpenAPI declares Pair bearer auth and 401 only on protected operations', async t => {
+  const f = await fixture(t)
+  const app = createServer({ config: f.config, pair: f.pair, events: { instanceEpoch: 'test' }, store: { getProject: () => ({ id: 'project' }) },
+    runtime: () => ({}), defaultProjectId: 'project', observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] }) })
+  try {
+    const response = await app.inject({ url: '/api/v1/openapi.json', headers: f.headers })
+    assert.equal(response.statusCode, 200, response.body)
+    const spec = response.json()
+    assert.equal(spec.components.securitySchemes.PairBearer.type, 'http')
+    assert.equal(spec.components.securitySchemes.PairBearer.scheme, 'bearer')
+    assert.equal(spec.security, undefined)
+    for (const [path, methods] of Object.entries(spec.paths)) {
+      for (const operation of Object.values(methods)) {
+        if (path.startsWith('/api/v1/')) {
+          assert.deepEqual(operation.security, [{ PairBearer: [] }], path)
+          assert.equal(operation.responses['401'].content['application/json'].schema.$ref, '#/components/schemas/Error')
+        } else {
+          assert.equal(operation.security, undefined, path)
+          assert.equal(operation.responses['401'], undefined, path)
+        }
+      }
+    }
+    const denied = await app.inject({ url: '/api/v1/config', headers: { ...f.headers, authorization: '' } })
+    assert.equal(denied.statusCode, 401)
+    assert.equal(denied.json().error.code, 'CLIENT_CREDENTIAL_INVALID')
+    const { Ajv } = await import('ajv')
+    const validate = new Ajv({ strict: false }).compile(spec.components.schemas.Error)
+    assert.equal(validate(denied.json()), true)
+    assert.equal((await app.inject({ url: '/health/live' })).statusCode, 200)
+  } finally { await app.close() }
+})
