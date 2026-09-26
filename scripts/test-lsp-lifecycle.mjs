@@ -27,14 +27,16 @@ process.stdin.on('data', chunk => {
    if(mode==='hang-init')continue;
    if(mode==='reject') { send({jsonrpc:'2.0',id:message.id,error:{code:-1,message:'fixture'}});continue; }
    const reply=()=>send({jsonrpc:'2.0',id:message.id,result:{}});
-   if(mode==='slow-init')setTimeout(reply,150);else reply();
+   if(mode==='long-init')setTimeout(reply,30500);
+   else if(mode==='slow-init')setTimeout(reply,150);else reply();
   } else if(message.method==='exit') process.exit(0);
   else if(message.method==='shutdown') send({jsonrpc:'2.0',id:message.id,result:null});
   else if(message.method==='crash')process.exit(1);
   else if(message.method==='hang')continue;
   else if(message.id!==undefined) {
    if(mode==='stderr')process.stderr.write('x'.repeat(2000000));
-   send({jsonrpc:'2.0',id:message.id,result:{pid:process.pid}});
+   const reply=()=>send({jsonrpc:'2.0',id:message.id,result:{pid:process.pid}});
+   if(mode==='long-request')setTimeout(reply,30500);else reply();
   }
  }
 });
@@ -58,6 +60,13 @@ async function stopped(pidPath) {
   }
   assert.fail('LSP child remained alive')
 }
+
+test('configured LSP timeouts above 30 seconds apply to initialization and requests', async t => {
+  await Promise.all(['long-init', 'long-request'].map(async mode => {
+    const f = await fixture(t, mode, { requestTimeoutMs: 45000 })
+    assert.ok((await f.request()).response.pid > 0)
+  }))
+})
 
 test('initialization failure and timeout release the actual child process', async t => {
   for (const mode of ['reject', 'hang-init']) {

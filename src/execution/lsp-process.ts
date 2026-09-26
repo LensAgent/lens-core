@@ -20,7 +20,7 @@ export class LspProcess {
   #queuedBytes = 0
   readonly #lifetime = new AbortController()
 
-  constructor(command: string, args: readonly string[], cwd: string, readonly maxFrameBytes: number, readonly maxBufferBytes: number) {
+  constructor(command: string, args: readonly string[], cwd: string, readonly maxFrameBytes: number, readonly maxBufferBytes: number, readonly requestTimeoutMs = 30000) {
     this.#child = spawn(command, args, { cwd, env: processEnvironment(), shell: false, windowsHide: true })
     this.#child.stderr.resume()
     this.#child.stdout.on('data', (chunk: Buffer) => this.#receive(chunk))
@@ -50,7 +50,7 @@ export class LspProcess {
     if (signal?.aborted === true) return Promise.reject(abortError(signal.reason))
     if (this.#pending.size >= 128) return Promise.reject(lspError('LSP_PROTOCOL_ERROR', 'Too many pending LSP requests.'))
     const deadline = new AbortController()
-    const timeout = setTimeout(() => deadline.abort(lspError('LSP_SERVER_UNAVAILABLE', 'The LSP request timed out.')), 30000)
+    const timeout = setTimeout(() => deadline.abort(lspError('LSP_SERVER_UNAVAILABLE', 'The LSP request timed out.')), this.requestTimeoutMs)
     signal = signal === undefined ? deadline.signal : AbortSignal.any([signal, deadline.signal])
     const id = this.#nextId++
     return new Promise((resolve, reject) => {

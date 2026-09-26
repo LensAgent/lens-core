@@ -98,7 +98,7 @@ export class LspPool {
     const config = this.servers[serverId]
     if (config === undefined) fail('LSP_SERVER_UNAVAILABLE', 404, 'The LSP server is not configured.')
     if ([...this.#clients.values()].filter(client => client.serverId === serverId).length >= (config.maxSessions ?? 16)) fail('LSP_SESSION_LIMIT', 429, 'The LSP session limit has been reached.')
-    const process = new LspProcess(config.command, config.args ?? [], workspacePath, config.maxFrameBytes ?? 4194304, config.maxBufferBytes ?? 8388608)
+    const process = new LspProcess(config.command, config.args ?? [], workspacePath, config.maxFrameBytes ?? 4194304, config.maxBufferBytes ?? 8388608, config.requestTimeoutMs ?? 30000)
     const client: Client = { serverId, process, controller: new AbortController(), promise: Promise.resolve(process), active: 0, ready: false, timer: undefined }
     this.#clients.set(sessionKey, client)
     client.promise = (async () => {
