@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, realpath, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createServer } from 'node:net'
+import { setTimeout as delay } from 'node:timers/promises'
+import { test } from 'node:test'
+import { parse } from 'jsonc-parser'
+import { launchCore } from '../src/core/host.ts'
+import { ExecutorClient } from '../src/adapters/executor.ts'
+import { Store } from '../src/store/store.ts'
+import { ProjectRuntimes } from '../src/runtime/projects.ts'
+import { Observability } from '../src/runtime/observability.ts'
+const { URL, fetch } = globalThis
+
+async function fixture(t) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lens-host-')))
+  let launched
+  t.after(async () => {
+    await launched?.close().catch(() => {})
+    await rm(root, { recursive: true, force: true })
+  })
+  const listener = createServer()
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve))
+  const port = listener.address().port
+  await new Promise(resolve => listener.close(resolve))
+  const config = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
+  config.listen = { host: '127.0.0.1', port }
+  config.observability.logs.enabled = false
+  config.persistence.eventLog.enabled = false
+  config.shutdown = { graceMs: 100 }
+  t.mock.method(ExecutorClient.prototype, 'health', async () => ({}))
+  const launch = async () => {
+    await writeFile(join(root, 'lens.jsonc'), JSON.stringify(config))
+    launched = await launchCore({ installRoot: root, configPath: 'lens.jsonc' })
+    return launched
+  }
+  return { root, config, launch }
+}
+
+test('startup TLS failure closes resources already created and keeps original error', async t => {
+  const f = await fixture(t)
+  f.config.tls = { enabled: true, keyFile: 'missing-key', certFile: 'missing-cert' }
+  let readInstance, executorClosed = false
+  const recover = Store.prototype.recover
+  t.mock.method(Store.prototype, 'recover', function () { readInstance = () => this.instance(); return recover.call(this) })
+  const close = ExecutorClient.prototype.close
+  t.mock.method(ExecutorClient.prototype, 'close', function () { executorClosed = true; close.call(this) })
+  await assert.rejects(f.launch(), { code: 'ENOENT' })
+  assert.equal(executorClosed, true)
+  assert.throws(() => readInstance(), /not open|closed/i)
+})
+
+for (const mode of ['reject', 'hang']) test(`shutdown ${mode} still closes later resources and rejects the shared close promise`, async t => {
+  const f = await fixture(t)
+  const runtime = await f.launch()
+  let storeClosed = false, logsClosed = false
+  const runtimeClose = ProjectRuntimes.prototype.close
+  t.mock.method(ProjectRuntimes.prototype, 'close', async function () {
+    await runtimeClose.call(this)
+    if (mode === 'hang') await new Promise(() => {})
+    else throw new Error('failed close')
+  })
+  const storeClose = Store.prototype.close
+  t.mock.method(Store.prototype, 'close', async function () { storeClosed = true; await storeClose.call(this) })
+  const logClose = Observability.prototype.close
+  t.mock.method(Observability.prototype, 'close', async function () { logsClosed = true; await logClose.call(this) })
+  const first = runtime.close()
+  assert.equal(runtime.close(), first)
+  await assert.rejects(first, /cleanup failed/)
+  assert.equal(storeClosed, true)
+  assert.equal(logsClosed, true)
+})
+
+test('Pair file recovery clears the startup blocker through the existing watcher', async t => {
+  const f = await fixture(t)
+  f.config.shutdown.graceMs = 2000
+  const pairPath = join(f.root, 'config', 'pair.json')
+  await mkdir(join(f.root, 'config'))
+  await writeFile(pairPath, 'invalid')
+  const runtime = await f.launch()
+  t.after(() => runtime.close())
+  assert.equal((await fetch(`${runtime.url}/health/ready`)).status, 503)
+  await writeFile(pairPath, '{"clients":[]}')
+  let status
+  for (let i = 0; i < 50; i++) {
+    status = (await fetch(`${runtime.url}/health/ready`)).status
+    if (status === 200) break
+    await delay(20)
+  }
+  assert.equal(status, 200)
+})
+
+test('CLI exits nonzero when runtime shutdown fails', async t => {
+  const f = await fixture(t)
+  await mkdir(join(f.root, 'config'))
+  await writeFile(join(f.root, 'config', 'lens.jsonc'), JSON.stringify(f.config))
+  const { spawn } = await import('node:child_process')
+  const { once } = await import('node:events')
+  const { default: process } = await import('node:process')
+  const source = `
+    const { ExecutorClient } = await import(${JSON.stringify(new URL('../src/adapters/executor.ts', import.meta.url).href)});
+    const { ProjectRuntimes } = await import(${JSON.stringify(new URL('../src/runtime/projects.ts', import.meta.url).href)});
+    const { run } = await import(${JSON.stringify(new URL('../src/entry/run.ts', import.meta.url).href)});
+    ExecutorClient.prototype.health = async () => ({});
+    const close = ProjectRuntimes.prototype.close;
+    ProjectRuntimes.prototype.close = async function () { await close.call(this); throw new Error('fixture close failure'); };
+    await run('node'); process.emit('SIGTERM');
+  `
+  const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', source], { cwd: f.root, stdio: 'ignore' })
+  t.after(() => { if (child.exitCode === null) child.kill() })
+  const [code] = await once(child, 'exit')
+  assert.equal(code, 1)
+})

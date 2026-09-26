@@ -59,10 +59,10 @@ export class PairStore {
     await this.reload()
   }
 
-  start(onError?: (error: Error) => void): void {
+  start(onError?: (error: Error) => void, onReload?: () => void): void {
     this.#watcher = watch(dirname(this.path), (_event, filename) => {
       if (filename !== null && filename !== basename(this.path)) return
-      this.#writeTail = this.#writeTail.then(() => this.reload()).catch((error: unknown) => {
+      this.#writeTail = this.#writeTail.then(async () => { await this.reload(); onReload?.() }).catch((error: unknown) => {
         this.#metadataRevision += 1
         onError?.(error instanceof Error ? error : new Error(String(error)))
       })

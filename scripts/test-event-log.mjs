@@ -99,6 +99,6 @@ test('host stays alive and reports event_log readiness blocker after a write fai
     assert.equal(api.status, 503)
     assert.equal((await api.json()).error.code, 'RUNTIME_NOT_READY')
   } finally {
-    await runtime.close()
+    await assert.rejects(runtime.close(), /cleanup failed/)
   }
 })

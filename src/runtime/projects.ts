@@ -72,7 +72,9 @@ export class ProjectRuntimes {
     this.#evictionTimer = undefined
     const runtimes = [...this.#runtimes.values()].map((entry) => entry.runtime)
     this.#runtimes.clear()
-    await Promise.allSettled(runtimes.flatMap((runtime) => [runtime.agents.close(), runtime.calls.close(runtime.projectId)]))
+    const results = await Promise.allSettled(runtimes.flatMap((runtime) => [runtime.agents.close(), runtime.calls.close(runtime.projectId)]))
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    if (failures.length > 0) throw new AggregateError(failures.map((result): unknown => result.reason), 'Project runtime cleanup failed.')
   }
 
   async #evictIdle(maxIdleMs: number): Promise<void> {
