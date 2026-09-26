@@ -68,6 +68,35 @@ test('configured LSP timeouts above 30 seconds apply to initialization and reque
   }))
 })
 
+test('LSP close waits for exit notification and bounds a blocked notification', async t => {
+  const f = await fixture(t, 'normal')
+  for (const blocked of [false, true]) {
+    const child = new LspProcess(process.execPath, [f.script, f.pidPath, 'normal'], f.root, 65536, 70000)
+    t.after(() => child.close())
+    await child.request('initialize', {})
+    child.markInitialized()
+    const notify = child.notify.bind(child)
+    let sent = false, aborted = false
+    child.notify = async (method, params, closing, signal) => {
+      if (method === 'exit') {
+        assert.ok(signal)
+        if (blocked) {
+          await delay(5000, undefined, { signal }).catch(error => { aborted = true; throw error })
+        } else {
+          await delay(30)
+          assert.equal(child.closed, false)
+        }
+      }
+      await notify(method, params, closing, signal)
+      if (method === 'exit') sent = true
+    }
+    await child.close()
+    assert.equal(sent, !blocked)
+    assert.equal(aborted, blocked)
+    await stopped(f.pidPath)
+  }
+})
+
 test('initialization failure and timeout release the actual child process', async t => {
   for (const mode of ['reject', 'hang-init']) {
     const f = await fixture(t, mode, { requestTimeoutMs: 2000 })

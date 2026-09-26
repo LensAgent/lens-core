@@ -96,9 +96,11 @@ export class LspProcess {
     if (this.#initialized && !this.#closed) {
       const controller = new AbortController()
       const timeout = setTimeout(() => controller.abort(), 1000)
-      try { await this.request('shutdown', null, controller.signal, true) } catch { /* Process termination follows. */ }
+      try {
+        await this.request('shutdown', null, controller.signal, true)
+        await this.notify('exit', null, true, controller.signal)
+      } catch { /* Process termination follows. */ }
       finally { clearTimeout(timeout) }
-      void this.notify('exit', null, true).catch(() => undefined)
     }
     await terminate(this.#child)
     this.#fail(lspError('LSP_SERVER_UNAVAILABLE', 'The LSP session was closed.'))
