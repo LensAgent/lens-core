@@ -1186,7 +1186,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path.endsWith('/context/reorder')) return objectSchema({ ordered_turn_group_ids: stringArraySchema, expected_context_revision: revisionSchema }, ['ordered_turn_group_ids', 'expected_context_revision'])
   if (path.endsWith('/context/projection/reset')) return objectSchema({
     expected_context_revision: revisionSchema,
-    stages: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: ['tool_result_budget', 'snip', 'microcompact', 'context_collapse'] } }
+    stages: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: ['snip'] } }
   }, ['expected_context_revision'])
   if (path.endsWith('/context/preview')) return objectSchema({ expected_context_revision: revisionSchema }, ['expected_context_revision'])
   if (path.endsWith('/context/compact')) return objectSchema({ expected_context_revision: revisionSchema, focus: stringSchema }, ['expected_context_revision'])

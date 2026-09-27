@@ -1754,3 +1754,26 @@ test('idle eviction removes the old runtime before asynchronous cleanup', async 
     assert.equal(requests, 1)
   } finally { release(); await runtimes.close() }
 })
+
+
+test('projection reset HTTP and OpenAPI accept only implemented stages', async t => {
+  const f = await fixture(t)
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  try {
+    const path = '/api/v1/agents/{agent_id}/context/projection/reset'
+    const spec = (await app.inject({ url: '/api/v1/openapi.json' })).json()
+    assert.deepEqual(spec.paths[path].post.requestBody.content['application/json'].schema.properties.stages.items.enum, ['snip'])
+    for (const stages of [['snip'], undefined, ['microcompact'], ['context_collapse'], ['tool_result_budget']]) {
+      const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+      const response = await app.inject({ method: 'POST', url: `/api/v1/agents/${f.agent.id}/context/projection/reset`,
+        payload: { expected_context_revision: revision, ...(stages === undefined ? {} : { stages }) } })
+      assert.equal(response.statusCode, stages === undefined || stages[0] === 'snip' ? 200 : 400)
+      if (response.statusCode === 400) {
+        assert.equal(response.json().error.code, 'SCHEMA_INVALID')
+        assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, revision)
+      }
+    }
+  } finally { await app.close() }
+})
