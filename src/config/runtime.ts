@@ -370,7 +370,7 @@ function unsupportedSettings(config: HarnessConfig): Json[] {
     warn(`${root}/semantics/structuredOutput`)
     warn(`${root}/semantics/toolDescriptionStyle`)
     warn(`${root}/semantics/recoveryConstraints/preserveReasoningState`)
-    warn(`${root}/cache`)
+    warn(`${root}/cache/segmentStability`)
     if (profile.ptc !== undefined) warn(`${root}/ptc`)
   }
   return warnings
