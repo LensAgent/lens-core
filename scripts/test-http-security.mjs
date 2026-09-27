@@ -72,3 +72,32 @@ test('SSE pauses on socket backpressure, resumes on drain and bounds persistent 
     controller.abort()
   }
 })
+
+
+test('Workspace validation preserves shared-filesystem mismatch separately from outages', async t => {
+  let failure = new LensError('SHARED_WORKSPACE_REQUIRED', 409, 'Core and Executor do not share this Workspace.')
+  const app = createServer({
+    config: { current: { config: { tls: { enabled: false } } } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+    store: { getProject: () => ({ id: 'project' }) },
+    executor: { validatePaths: async () => { throw failure } },
+    runtime: () => ({}), defaultProjectId: 'project',
+    observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
+  })
+  t.after(() => app.close())
+  const routes = [
+    ['POST', '/api/v1/projects', { name: 'test', workspace_paths: ['/fixture'] }],
+    ['POST', '/api/v1/projects/project/workspaces', { name: 'test', paths: ['/fixture'] }],
+    ['PATCH', '/api/v1/projects/project/workspaces/workspace', { name: 'test', paths: ['/fixture'], expected_revision: 0 }]
+  ]
+  for (const [method, url, payload] of routes) {
+    const response = await app.inject({ method, url, payload })
+    assert.equal(response.statusCode, 409)
+    assert.equal(response.json().error.code, 'SHARED_WORKSPACE_REQUIRED')
+  }
+  failure = new Error('transport unavailable')
+  const [method, url, payload] = routes[0]
+  const response = await app.inject({ method, url, payload })
+  assert.equal(response.statusCode, 503)
+  assert.equal(response.json().error.code, 'EXECUTOR_UNAVAILABLE')
+})

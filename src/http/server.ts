@@ -993,6 +993,7 @@ async function validateWorkspacePaths(dependencies: Dependencies, workspacePaths
   try {
     return await dependencies.executor.validatePaths(workspacePaths, undefined, createIfMissing)
   } catch (error) {
+    if (error instanceof LensError && error.code === 'SHARED_WORKSPACE_REQUIRED') throw error
     if (error instanceof ExecutorCallError && error.refused) {
       fail('WORKSPACE_PATH_INVALID', 422, error.message, { workspace_paths: [...workspacePaths] })
     }
