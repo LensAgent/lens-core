@@ -25,6 +25,11 @@ export class Observability {
   #sequence = 0
   #writeTail: Promise<void> = Promise.resolve()
   #retentionChecked = false
+  #queuedRecords = 0
+  #queuedBytes = 0
+  #lastWriteError: string | null = null
+  #lastWarningAt = 0
+  #closed = false
 
   constructor(root: string, config: HarnessConfig['observability']) {
     this.#root = root
@@ -36,23 +41,46 @@ export class Observability {
     const record: RuntimeRecord = {
       sequence: ++this.#sequence,
       occurred_at: now(),
-      component,
-      operation,
-      outcome,
+      component: component.slice(0, 128),
+      operation: operation.slice(0, 256),
+      outcome: outcome.slice(0, 128),
       duration_ms: durationMs,
-      fields
+      fields: safeFields(fields)
     }
     this.#push(this.#logs, record)
     this.#push(this.#traces, record)
     if (component === 'agent' || component === 'call') this.#push(this.#agentOps, record)
     this.increment(`${component}_${operation}_${outcome}`)
-    if (this.#logConfig?.enabled === true) {
-      this.#writeTail = this.#writeTail.then(() => this.#write(record)).catch(() => undefined)
+    if (this.#logConfig?.enabled === true && !this.#closed) {
+      const bytes = Buffer.byteLength(JSON.stringify(record))
+      if (this.#queuedRecords >= (this.#logConfig.maxQueuedRecords ?? 1024) || this.#queuedBytes + bytes > (this.#logConfig.maxQueuedBytes ?? 4194304)) {
+        this.increment('log_records_dropped')
+        return
+      }
+      this.#queuedRecords++
+      this.#queuedBytes += bytes
+      this.#writeTail = this.#writeTail.then(() => this.#write(record)).catch((error: unknown) => {
+        this.#lastWriteError = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code.slice(0, 64) : 'LOG_WRITE_FAILED'
+        this.increment('log_write_failures')
+        if (Date.now() - this.#lastWarningAt > 60000) {
+          this.#lastWarningAt = Date.now()
+          process.stderr.write('Lens observability: log sink failed; see runtime diagnostics.\n')
+        }
+      }).finally(() => { this.#queuedRecords--; this.#queuedBytes -= bytes })
     }
   }
 
   increment(name: string, amount = 1): void {
-    this.#metrics.set(metricName(name), (this.#metrics.get(metricName(name)) ?? 0) + amount)
+    const key = metricName(name).slice(0, 128)
+    if (!this.#metrics.has(key) && this.#metrics.size >= 1024) {
+      this.#metrics.set('metric_series_dropped', (this.#metrics.get('metric_series_dropped') ?? 0) + 1)
+      return
+    }
+    this.#metrics.set(key, (this.#metrics.get(key) ?? 0) + amount)
+  }
+
+  status(): Readonly<Record<string, Json>> {
+    return { queued_records: this.#queuedRecords, queued_bytes: this.#queuedBytes, last_write_error: this.#lastWriteError, metric_series: this.#metrics.size }
   }
 
   logs(limit: number): readonly RuntimeRecord[] {
@@ -74,6 +102,7 @@ export class Observability {
   }
 
   async close(): Promise<void> {
+    this.#closed = true
     await this.#writeTail
   }
 
@@ -91,14 +120,14 @@ export class Observability {
       this.#retentionChecked = true
       await pruneLogs(path, config.retentionDays)
     }
-    const size = await stat(path).then((entry) => entry.size, () => 0)
+    const size = await stat(path).then((entry) => entry.size, (error: unknown) => { if (missing(error)) return 0; throw error })
     if (size >= config.maxFileBytes) {
-      if (config.maxFiles === 1) await unlink(path).catch(() => undefined)
-      else await unlink(`${path}.${config.maxFiles - 1}`).catch(() => undefined)
+      if (config.maxFiles === 1) await allowMissing(unlink(path))
+      else await allowMissing(unlink(`${path}.${config.maxFiles - 1}`))
       for (let index = config.maxFiles - 2; index >= 1; index -= 1) {
-        await rename(`${path}.${index}`, `${path}.${index + 1}`).catch(() => undefined)
+        await allowMissing(rename(`${path}.${index}`, `${path}.${index + 1}`))
       }
-      if (config.maxFiles > 1) await rename(path, `${path}.1`).catch(() => undefined)
+      if (config.maxFiles > 1) await allowMissing(rename(path, `${path}.1`))
     }
     await appendFile(path, `${JSON.stringify(record)}\n`, 'utf8')
   }
@@ -108,14 +137,25 @@ async function pruneLogs(path: string, retentionDays: number): Promise<void> {
   const threshold = Date.now() - retentionDays * 86400000
   const directory = dirname(path)
   const name = basename(path)
-  for (const entry of await readdir(directory).catch(() => [])) {
+  for (const entry of await readdir(directory)) {
     if (entry !== name && !entry.startsWith(`${name}.`)) continue
     const candidate = resolve(directory, entry)
-    const modified = await stat(candidate).then((value) => value.mtimeMs, () => Date.now())
-    if (modified < threshold) await unlink(candidate).catch(() => undefined)
+    const modified = await stat(candidate).then((value) => value.mtimeMs, (error: unknown) => { if (missing(error)) return Date.now(); throw error })
+    if (modified < threshold) await allowMissing(unlink(candidate))
   }
 }
 
 function metricName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9_]/g, '_')
+}
+
+// Operational records contain identifiers and bounded status facts, never request bodies.
+function safeFields(fields: Readonly<Record<string, Json>>): Readonly<Record<string, Json>> {
+  const allowed = new Set(['project_id', 'requested_project_id', 'agent_id', 'call_id', 'run_id', 'step_id', 'state', 'outcome', 'outcome_unknown', 'error_code', 'error_name', 'status', 'reason', 'grace_ms', 'interrupted', 'server_id'])
+  return Object.fromEntries(Object.entries(fields).filter(([key, value]) => allowed.has(key) && (value === null || typeof value !== 'object')).map(([key, value]) => [key, typeof value === 'string' ? value.slice(0, 256) : value]))
+}
+
+function missing(error: unknown): boolean { return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT' }
+async function allowMissing(operation: Promise<void>): Promise<void> {
+  try { await operation } catch (error) { if (!missing(error)) throw error }
 }

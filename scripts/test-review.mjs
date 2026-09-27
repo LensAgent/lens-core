@@ -178,9 +178,9 @@ test('assessment persists; denial and technical failure both offer manual approv
     assert.equal(reviewed.auto_review_passed, assessment.status === 'failed' ? null : approved)
     assert.equal(reviewed.state, approved ? 'QUEUED' : 'WAITING')
     if (!approved) {
-      assert.ok(reviewed.input.prompt.question.includes(assessment.rationale))
+      assert.ok(reviewed.continuation.prompt.question.includes(assessment.rationale))
       f.store.decideCall(f.project.id, c.id, 'approve')
-      assert.deepEqual(f.store.getCall(f.project.id, c.id).input.arguments, { path: 'a' })
+      assert.deepEqual(f.store.getCall(f.project.id, c.id).input, { path: 'a' })
     }
     assert.throws(() => f.store.reviewCall(f.project.id, c.id, assessment), { code: 'CALL_STATE_CONFLICT' })
   }
@@ -257,4 +257,39 @@ test('existing database gains review storage idempotently without losing Calls',
   } finally { migrated.close() }
   const reopened = openDatabase(f.root, 'test.db')
   reopened.close()
+})
+
+test('policy denial closes only its Call and other batch members execute', async t => {
+  for (const deniedIndex of [0, 1, 2]) {
+    const f = await storage(t)
+    const config = structuredClone(baseline)
+    const registry = new CapabilityRegistry(adapterTarget('node'))
+    const executed = []
+    for (let i = 0; i < 3; i++) {
+      const definition = { id: `batch_${i}`, title: 'Batch', description: 'Fixture.', adapterId: 'test', effect: i === deniedIndex ? 'full' : 'read_only', loadMode: 'eager', outputLimitBytes: 1000, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
+      registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => { executed.push(i); return { content: 'ok' } } } })
+    }
+    f.store.replaceCapabilities(f.project.id, f.agent.id, { batch_0: 'read_only', batch_1: 'read_only', batch_2: 'read_only' }, ['batch_0', 'batch_1', 'batch_2'])
+    const scheduler = new Scheduler({ instanceMax: 3, perStepMax: 3, perAdapterMax: 3 })
+    const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, f.events)
+    const requests = []
+    const gateway = { resolve: () => ({ profile: resolveProfile(config), contextWindowTokens: 100000 }), async *stream(request) {
+      requests.push(request)
+      if (requests.length === 1) for (let i = 0; i < 3; i++) yield { type: 'tool', ordinal: i, id: `wire_${i}`, name: `batch_${i}`, arguments: {} }
+      else yield { type: 'text', text: 'done' }
+      yield { type: 'end', reason: 'stop' }
+    } }
+    const runtime = new AgentRuntime(f.store, { current: { config, digest: 'test' } }, new ContextEngine(f.store, registry), gateway, registry, calls, {}, f.events)
+    try {
+      const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'run batch')
+      runtime.wake(f.project.id, f.agent.id)
+      for (let i = 0; i < 200 && f.store.getRun(f.project.id, queued.run.id).state !== 'TERMINAL'; i++) await delay(5)
+      assert.deepEqual(executed.sort(), [0, 1, 2].filter(i => i !== deniedIndex))
+      assert.equal(requests.length, 2)
+      assert.equal(requests[1].messages.filter(m => m.role === 'tool').length, 3)
+      const rows = f.store.listCalls(f.project.id, { limit: 10 }).items
+      assert.ok(rows.every(c => c.state === 'TERMINAL'))
+      assert.equal(rows.find(c => c.capability_id === `batch_${deniedIndex}`).error_code, 'POLICY_DENIED')
+    } finally { await runtime.close(); await calls.close(); scheduler.close() }
+  }
 })

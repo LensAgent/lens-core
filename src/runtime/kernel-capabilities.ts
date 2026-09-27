@@ -30,10 +30,7 @@ export class KernelAdapter implements CapabilityAdapter {
   ) {}
 
   execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
-    const envelope = object(invocation.arguments)
-    const input = envelope.arguments === undefined
-      ? envelope
-      : { ...object(jsonValue(envelope.arguments)), ...(envelope.answer === undefined ? {} : { answer: envelope.answer }) }
+    const input = object(invocation.arguments)
     if (invocation.capabilityId === 'system_echo') return output(jsonValue(input))
     if (invocation.capabilityId === 'programmatic_tool_run') {
       if (this.runProgram === undefined) fail('PTC_UNAVAILABLE', 503, 'Local PTC runtime is unavailable.')
@@ -95,14 +92,14 @@ export class KernelAdapter implements CapabilityAdapter {
       return output(this.store.updateTodo(invocation.projectId, agentId, jsonValue(input.items)))
     }
     if (invocation.capabilityId === 'ask_user') {
-      if (input.answer === undefined) throw new UserInputRequiredError({
+      if (invocation.continuation?.answer === undefined) throw new UserInputRequiredError({
         kind: 'question',
         question: text(input.question, 'question'),
         options: jsonValue(input.options ?? []),
         allow_freeform: input.allow_freeform !== false,
         multi_select: input.multi_select === true
       })
-      return output({ answer: jsonValue(input.answer) })
+      return output({ answer: invocation.continuation.answer })
     }
     if (invocation.capabilityId === 'subagent_create') return this.#createSubagent(invocation.projectId, agentId, input, invocation.signal)
     if (invocation.capabilityId === 'subagent_message') return this.#messageSubagent(invocation.projectId, agentId, input)

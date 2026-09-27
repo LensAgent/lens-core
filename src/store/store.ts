@@ -1,3 +1,4 @@
+import type { Observability } from '../runtime/observability.js'
 import { assertContextBoundaries, assertContextTransition, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
 import { digest, id, json, now, parseJson } from '../core/codec.js'
 import { fail, LensError, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type ModelMessage, type ModelResponse, type Page, type ResultEnvelope } from '../core/domain.js'
@@ -49,8 +50,18 @@ export class Store {
   readonly #database: Sqlite
   readonly #events: EventBus
   readonly #eventLog: EventLog | undefined
+  #batchChanges: EntityRef[] | undefined
 
-  constructor(database: Sqlite, events: EventBus, eventLog?: EventLog) {
+  /** Persist a model tool batch before reviews or execution can yield control. */
+  commitToolBatch(projectId: string, command: () => readonly string[]): readonly string[] {
+    const changes: EntityRef[] = []
+    return this.#write(projectId, changes, () => {
+      this.#batchChanges = changes
+      try { return command() } finally { this.#batchChanges = undefined }
+    })
+  }
+
+  constructor(database: Sqlite, events: EventBus, eventLog?: EventLog, readonly observability?: Observability) {
     this.#database = database
     this.#events = events
     this.#eventLog = eventLog
@@ -100,25 +111,14 @@ export class Store {
         JOIN runs r ON r.id = s.run_id
         WHERE ma.kind = 'compaction' AND ma.state IN ('PREPARED', 'RUNNING')
       `).map((row) => String(row.id)))
-      const interruptedAgentIds = new Set(this.#all(`SELECT DISTINCT agent_id FROM runs WHERE state IN ('RUNNING', 'WAITING')`).map((row) => String(row.agent_id)))
+      const interruptedAgentIds = new Set(this.#all(`SELECT DISTINCT agent_id FROM runs WHERE state != 'TERMINAL'`).map((row) => String(row.agent_id)))
       const attempts = this.#all("SELECT id FROM model_attempts WHERE state IN ('PREPARED', 'RUNNING')")
       for (const row of attempts) interrupted.push({ type: 'model_attempt', id: String(row.id) })
       this.#database.prepare(`UPDATE model_attempts SET state = 'TERMINAL', outcome = 'interrupted', error_code = 'PROCESS_INTERRUPTED', updated_at = ? WHERE state IN ('PREPARED', 'RUNNING')`).run(timestamp)
 
-      const calls = this.#all(`SELECT id, state, capability_id FROM calls WHERE state = 'RUNNING' OR (step_id IS NOT NULL AND state IN ('WAITING', 'QUEUED'))`)
-      for (const row of calls) {
-        const callId = String(row.id)
-        interrupted.push({ type: 'call', id: callId })
-        const running = row.state === 'RUNNING'
-        const outcome = running ? 'interrupted' : 'cancelled'
-        const errorCode = running ? 'PROCESS_INTERRUPTED' : 'RECOVERY_CANCELLED'
-        this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = ?, outcome_unknown = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-          .run(outcome, running ? 1 : 0, timestamp, callId)
-        const recoveryContent = row.capability_id === 'programmatic_tool_run'
-          ? json({ error_code: errorCode, error_message: 'The Agent workflow was interrupted by process shutdown.', outcome_unknown: running })
-          : '{}'
-        this.#database.prepare(`INSERT OR IGNORE INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at) VALUES (?, ?, ?, ?, ?, 'The Agent workflow was interrupted by process shutdown.', ?)`)
-          .run(id('result'), callId, outcome, recoveryContent, errorCode, timestamp)
+      interrupted.push(...this.#materializeInterruptedCalls(timestamp))
+      for (const row of this.#all("SELECT * FROM calls WHERE state != 'TERMINAL'")) {
+        interrupted.push(...this.#interruptCall(row, row.state === 'RUNNING' ? 'PROCESS_INTERRUPTED' : 'RECOVERY_CANCELLED', 'Execution stopped when the process exited; the Call will not be resumed.', timestamp))
       }
 
       interrupted.push(...this.#recoverResultContext(timestamp))
@@ -156,7 +156,7 @@ export class Store {
       }
       this.#database.prepare(`UPDATE context_turn_groups SET state = 'ABORTED', revision = revision + 1, completed_at = ? WHERE state = 'OPEN'`).run(timestamp)
 
-      const runs = this.#all("SELECT id FROM runs WHERE state IN ('RUNNING', 'WAITING')")
+      const runs = this.#all("SELECT id FROM runs WHERE state != 'TERMINAL'")
       for (const row of runs) {
         const runId = String(row.id)
         const compactionFailed = compactionRunIds.has(runId)
@@ -172,6 +172,7 @@ export class Store {
       if (interrupted.length > 0) this.#database.prepare('UPDATE instance SET state_revision = state_revision + 1 WHERE id = 1').run()
     })
     transaction()
+    this.#observe(interrupted)
     return interrupted
   }
 
@@ -417,13 +418,13 @@ export class Store {
     })
   }
 
-  deleteTask(projectId: string, taskId: string, expectedRevision: number): Document {
+  deleteTask(projectId: string, taskId: string, expectedRevision: number, executorStateId: string): Document {
     return this.#write(projectId, refs(['task', taskId]), () => {
       const current = this.#require('tasks', taskId)
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
       if (current.archived_at === null) fail('TASK_NOT_ARCHIVED', 409, 'Archive the Task before deleting it.')
-      return this.#purgeTaskRows([taskId])
+      return this.#purgeTaskRows(projectId, [taskId], executorStateId)
     })
   }
 
@@ -450,16 +451,10 @@ export class Store {
       'SELECT id FROM agents WHERE session_id = ? AND parent_agent_id IS NULL ORDER BY created_at, id LIMIT 1',
       sessionId
     )[0]
-    const running = this.#count(
-      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
-       WHERE a.session_id = ? AND r.state = 'RUNNING'`,
-      sessionId
-    )
-    const waiting = this.#count(
-      `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
-       WHERE a.session_id = ? AND r.state = 'WAITING'`,
-      sessionId
-    )
+    const phases = this.#all("SELECT r.* FROM runs r JOIN agents a ON a.id = r.agent_id WHERE a.session_id = ? AND r.state != 'TERMINAL'", sessionId)
+      .map(run => this.#runPhase(doc(run)))
+    const waiting = phases.filter(phase => phase === 'WAITING_USER').length
+    const running = phases.filter(phase => phase !== 'WAITING_USER' && phase !== 'QUEUED').length
     const pending = this.#count(
       `SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id
        WHERE a.session_id = ? AND r.state <> 'TERMINAL'`,
@@ -573,9 +568,10 @@ export class Store {
       session_id: run.agent_id ?? null,
       agent_session_id: run.agent_id ?? null,
       retry_of_run_id: run.retry_of_run_id ?? null,
-      initial_step_pending: run.initial_step_pending === 1,
+      initial_step_pending: run.initial_step_pending === true,
       tool_continuation_pending: false,
-      status: state === 'TERMINAL' && outcome !== null ? terminal[outcome] ?? 'FAILED' : state,
+      phase: this.#runPhase(run),
+      status: state === 'TERMINAL' && outcome !== null ? terminal[outcome] ?? 'FAILED' : this.#runPhase(run) === 'WAITING_USER' ? 'WAITING' : state,
       started_at: run.started_at ?? null,
       ended_at: run.ended_at ?? null,
       error_code: run.error_code ?? null
@@ -747,6 +743,24 @@ export class Store {
    * `ended_at` have no storage at all, so they report `false`/`null` rather than a fabricated value,
    * and `revision` is null because `steps` carries no revision column to report.
    */
+  #runPhase(run: Document): string {
+    if (run.state === 'TERMINAL') return 'TERMINAL'
+    if (run.state === 'READY') return 'QUEUED'
+    const step = this.#database.prepare("SELECT * FROM steps WHERE run_id = ? AND state != 'TERMINAL' ORDER BY ordinal DESC LIMIT 1").get(run.id) as Row | undefined
+    return step === undefined ? 'PREPARING' : this.#stepPhase(doc(step))
+  }
+
+  #stepPhase(step: Document): string {
+    if (step.state === 'TERMINAL') return 'TERMINAL'
+    if (this.#count("SELECT COUNT(*) AS count FROM model_attempts WHERE step_id = ? AND state IN ('PREPARED', 'RUNNING')", step.id) > 0) return 'MODEL_STREAMING'
+    const calls = this.#all("SELECT state, wait_reason FROM calls WHERE step_id = ? AND state != 'TERMINAL'", step.id)
+    if (calls.some(call => call.state === 'RUNNING')) return 'TOOLS_RUNNING'
+    if (calls.some(call => call.state === 'WAITING' && call.wait_reason === 'policy_review')) return 'POLICY_REVIEW'
+    if (calls.some(call => call.state === 'WAITING')) return 'WAITING_USER'
+    if (calls.some(call => call.state === 'QUEUED')) return 'TOOLS_QUEUED'
+    return 'PREPARING'
+  }
+
   #stepRuntime(step: Document): Document {
     const state = step.state ?? null
     const outcome = typeof step.outcome === 'string' ? step.outcome : null
@@ -762,8 +776,9 @@ export class Store {
       outcome,
       status: state === 'TERMINAL'
         ? terminal[outcome ?? ''] ?? 'FAILED'
-        : state === 'WAITING' ? 'WAITING_CALLS' : 'MODEL_STREAMING',
-      stream_closed: state !== 'RUNNING',
+        : this.#stepPhase(step),
+      phase: this.#stepPhase(step),
+      stream_closed: this.#stepPhase(step) !== 'MODEL_STREAMING',
       reactive_compaction_attempted: false,
       assistant_message_id: null,
       ended_at: null,
@@ -1097,7 +1112,8 @@ export class Store {
       const rows = this.#all('SELECT id FROM pending_messages WHERE agent_id = ? ORDER BY ordinal', agentId).map((row) => String(row.id))
       if (rows.length !== ids.length || rows.some((entry) => !ids.includes(entry))) fail('PENDING_SET_MISMATCH', 409, 'The pending Message set changed.')
       const temporary = this.#database.prepare('UPDATE pending_messages SET ordinal = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-      ids.forEach((entry, ordinal) => temporary.run(ordinal + ids.length, now(), entry))
+      const offset = this.#nextOrdinal('pending_messages', 'agent_id', agentId)
+      ids.forEach((entry, ordinal) => temporary.run(ordinal + offset, now(), entry))
       ids.forEach((entry, ordinal) => temporary.run(ordinal, now(), entry))
       return this.#all('SELECT * FROM pending_messages WHERE agent_id = ? ORDER BY ordinal', agentId).map(doc)
     })
@@ -1415,6 +1431,7 @@ export class Store {
     readonly providerCallId?: string
     readonly callOrdinal?: number
     readonly arguments: Json
+    readonly prompt?: Json
     readonly effect: string
     readonly policy?: string
     readonly state: 'WAITING' | 'QUEUED'
@@ -1431,8 +1448,8 @@ export class Store {
       if (input.agentId !== undefined) this.getAgent(projectId, input.agentId)
       if (input.stepId !== undefined) this.getStep(projectId, input.stepId)
       if (input.attemptId !== undefined) this.getAttempt(projectId, input.attemptId)
-      this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, attempt_id, partition_id, parent_call_id, source, capability_id, provider_call_id, call_ordinal, input_json, effect, policy, state, wait_reason, outcome, outcome_unknown, auto_review_passed, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0, ?, ?)`)
-        .run(callId, projectId, input.workspaceId, input.agentId ?? null, input.stepId ?? null, input.attemptId ?? null, input.partitionId ?? null, input.parentCallId ?? null, input.source, input.capabilityId, input.providerCallId ?? null, input.callOrdinal ?? null, json(input.arguments), input.effect, input.policy ?? null, input.state, input.waitReason ?? null, input.autoReviewPassed === undefined ? null : input.autoReviewPassed ? 1 : 0, timestamp, timestamp)
+      this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, attempt_id, partition_id, parent_call_id, source, capability_id, provider_call_id, call_ordinal, input_json, continuation_json, effect, policy, state, wait_reason, outcome, outcome_unknown, auto_review_passed, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0, ?, ?)`)
+        .run(callId, projectId, input.workspaceId, input.agentId ?? null, input.stepId ?? null, input.attemptId ?? null, input.partitionId ?? null, input.parentCallId ?? null, input.source, input.capabilityId, input.providerCallId ?? null, input.callOrdinal ?? null, json(input.arguments), json(input.prompt === undefined ? {} : { prompt: input.prompt }), input.effect, input.policy ?? null, input.state, input.waitReason ?? null, input.autoReviewPassed === undefined ? null : input.autoReviewPassed ? 1 : 0, timestamp, timestamp)
       const call = this.getCall(projectId, callId)
       if (input.ingress !== undefined) this.#recordIngress(input.ingress, call)
       return call
@@ -1473,15 +1490,12 @@ export class Store {
     const call = this.#callRow(projectId, callId)
     const result = this.#database.prepare('SELECT id FROM results WHERE call_id = ?').get(callId) as Row | undefined
     const summary = this.#callSummaries([call])[0] ?? {}
-    const input = jsonRecord(call.input)
     return {
       id: call.id ?? null,
       call_id: call.id ?? null,
       summary,
       provider_call_id: call.provider_call_id ?? null,
-      // `input_json` holds the arguments directly, except once a user answer has been merged in, when
-      // it becomes `{ arguments, answer }` -- the same test `answerCall` makes before rewriting it.
-      arguments: input !== null && 'arguments' in input ? input.arguments ?? null : call.input ?? null,
+      arguments: call.input ?? null,
       user_prompt: summary.user_prompt ?? null,
       result_id: result === undefined ? null : String(result.id),
       agent_id: call.agent_id ?? null
@@ -1525,7 +1539,7 @@ export class Store {
       legacy_state: legacyCallState(call),
       auto_review_passed: call.auto_review_passed ?? null,
       auto_review: call.auto_review ?? null,
-      user_prompt: jsonRecord(jsonRecord(call.input)?.prompt),
+      user_prompt: jsonRecord(jsonRecord(call.continuation)?.prompt),
       outcome: call.outcome ?? null,
       outcome_unknown: call.outcome_unknown === true,
       yielded_at: null,
@@ -1597,13 +1611,13 @@ export class Store {
       if (expectedRevision !== undefined) this.#expect(current, expectedRevision)
       const state = String(current.state)
       if (decision !== 'cancel') {
-        const prompt = jsonRecord(jsonRecord(parseJson(String(current.input_json)))?.prompt)
+        const prompt = jsonRecord(jsonRecord(doc(current).continuation)?.prompt)
         if (state !== 'WAITING' || current.wait_reason !== 'user_input' || prompt?.kind !== 'policy_approval') {
           fail('CALL_STATE_CONFLICT', 409, 'The Call is not waiting for a policy decision.')
         }
       }
       if (decision === 'approve') {
-        this.#database.prepare(`UPDATE calls SET state = 'QUEUED', wait_reason = NULL, revision = revision + 1, updated_at = ? WHERE id = ?`).run(now(), callId)
+        this.#database.prepare(`UPDATE calls SET state = 'QUEUED', wait_reason = NULL, continuation_json = '{}', revision = revision + 1, updated_at = ? WHERE id = ?`).run(now(), callId)
         return { call: this.getCall(projectId, callId), result: null }
       }
       if (state === 'TERMINAL') fail('CALL_STATE_CONFLICT', 409, 'The Call is already terminal.')
@@ -1623,8 +1637,8 @@ export class Store {
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
       if (current.state !== 'WAITING' || current.wait_reason !== 'user_input') fail('CALL_STATE_CONFLICT', 409, 'The Call is not waiting for user input.')
-      const input = parseJson(String(current.input_json))
-      const prompt = jsonRecord(input)?.prompt
+      const continuation = jsonRecord(doc(current).continuation)
+      const prompt = continuation?.prompt
       validateAnswer(jsonRecord(prompt), answer)
       if (jsonRecord(prompt)?.kind === 'policy_approval' && policyAnswer(answer) === 'reject') {
         const resultId = id('result')
@@ -1634,11 +1648,9 @@ export class Store {
           .run(resultId, callId, timestamp)
         return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
       }
-      const nextInput = typeof input === 'object' && input !== null && !Array.isArray(input) && 'arguments' in input
-        ? { ...input, answer }
-        : { arguments: input, answer }
-      this.#database.prepare(`UPDATE calls SET input_json = ?, state = 'QUEUED', wait_reason = NULL, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(json(nextInput), now(), callId)
+      const nextContinuation = jsonRecord(prompt)?.kind === 'policy_approval' ? {} : { ...continuation, answer }
+      this.#database.prepare(`UPDATE calls SET continuation_json = ?, state = 'QUEUED', wait_reason = NULL, revision = revision + 1, updated_at = ? WHERE id = ?`)
+        .run(json(nextContinuation), now(), callId)
       return { call: this.getCall(projectId, callId), result: null }
     })
   }
@@ -1648,10 +1660,9 @@ export class Store {
       const current = this.#require('calls', callId)
       owned(current, 'project_id', projectId)
       if (current.state !== 'WAITING' || current.wait_reason !== 'policy_review') fail('CALL_STATE_CONFLICT', 409, 'The Call is not waiting for policy review.')
-      const input = parseJson(String(current.input_json))
       const approved = review.status === 'reviewed' && review.outcome === 'allow'
-      this.#database.prepare(`UPDATE calls SET input_json = ?, state = ?, wait_reason = ?, auto_review_passed = ?, auto_review_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(approved ? json(input) : json({ arguments: input, prompt: policyPrompt(String(current.capability_id), review.rationale) }), approved ? 'QUEUED' : 'WAITING', approved ? null : 'user_input', review.status === 'failed' ? null : approved ? 1 : 0, json(review), now(), callId)
+      this.#database.prepare(`UPDATE calls SET continuation_json = ?, state = ?, wait_reason = ?, auto_review_passed = ?, auto_review_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+        .run(approved ? json({}) : json({ prompt: policyPrompt(String(current.capability_id), review.rationale) }), approved ? 'QUEUED' : 'WAITING', approved ? null : 'user_input', review.status === 'failed' ? null : approved ? 1 : 0, json(review), now(), callId)
       return this.getCall(projectId, callId)
     })
   }
@@ -1730,6 +1741,38 @@ export class Store {
     return changes
   }
 
+  interruptCall(projectId: string, callId: string, errorCode: string, message: string): Document {
+    const changes: EntityRef[] = []
+    return this.#write(projectId, changes, () => {
+      const call = this.#require('calls', callId)
+      owned(call, 'project_id', projectId)
+      changes.push(...this.#interruptCall(call, errorCode, message, now()))
+      return this.getCall(projectId, callId)
+    })
+  }
+
+  interruptProjectCalls(projectId: string): void {
+    const changes: EntityRef[] = []
+    this.#write(projectId, changes, () => {
+      for (const call of this.#all("SELECT * FROM calls WHERE project_id = ? AND state != 'TERMINAL'", projectId)) {
+        changes.push(...this.#interruptCall(call, 'PROCESS_INTERRUPTED', 'The runtime stopped; this Call will not be resumed.', now()))
+      }
+    })
+  }
+
+  #interruptCall(call: Row, errorCode: string, message: string, timestamp: string): readonly EntityRef[] {
+    if (call.state === 'TERMINAL') return []
+    const running = call.state === 'RUNNING'
+    const outcome = errorCode === 'CALL_CANCELLED' || !running ? 'cancelled' : 'interrupted'
+    const detail = running ? `${message} External side effects may already have occurred.` : message
+    this.#database.prepare("UPDATE calls SET state = 'TERMINAL', wait_reason = NULL, outcome = ?, outcome_unknown = ?, revision = revision + 1, updated_at = ? WHERE id = ?")
+      .run(outcome, running ? 1 : 0, timestamp, call.id)
+    const resultId = id('result')
+    this.#database.prepare('INSERT OR IGNORE INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(resultId, call.id, outcome, json({ error_code: errorCode, error_message: detail, outcome_unknown: running }), errorCode, detail, timestamp)
+    return [{ type: 'call', id: String(call.id) }, { type: 'result', id: resultId }]
+  }
+
   startCall(projectId: string, callId: string): Document {
     return this.#write(projectId, refs(['call', callId]), () => {
       const result = this.#database.prepare(`UPDATE calls SET state = 'RUNNING', revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'QUEUED'`).run(now(), callId)
@@ -1743,8 +1786,8 @@ export class Store {
       const current = this.#require('calls', callId)
       owned(current, 'project_id', projectId)
       if (current.state !== 'RUNNING') fail('CALL_STATE_CONFLICT', 409, 'Only a running Call can request user input.')
-      this.#database.prepare(`UPDATE calls SET state = 'WAITING', wait_reason = 'user_input', input_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
-        .run(json({ arguments: parseJson(String(current.input_json)), prompt }), now(), callId)
+      this.#database.prepare(`UPDATE calls SET state = 'WAITING', wait_reason = 'user_input', continuation_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+        .run(json({ prompt }), now(), callId)
       return this.getCall(projectId, callId)
     })
   }
@@ -2143,9 +2186,13 @@ export class Store {
     return this.#write(projectId, refs(['agent', agentId]), () => {
       const agent = this.getAgent(projectId, agentId)
       if (agent.context_revision !== expectedContextRevision) fail('REVISION_CONFLICT', 409, 'The Context changed before this command was applied.')
-      if (stages === undefined) this.#database.prepare('DELETE FROM projection_decisions WHERE agent_id = ?').run(agentId)
-      else this.#database.prepare(`DELETE FROM projection_decisions WHERE agent_id = ? AND stage IN (${stages.map(() => '?').join(',')})`).run(agentId, ...stages)
-      return { agent_id: agentId, context_revision: agent.context_revision }
+      if (stages?.some((stage) => stage !== 'snip')) fail('VALIDATION_ERROR', 400, 'Only the snip projection can be reset.')
+      if (stages === undefined || stages.includes('snip')) {
+        this.#database.prepare("DELETE FROM projection_decisions WHERE agent_id = ? AND stage = 'snip'").run(agentId)
+        this.#database.prepare(`UPDATE working_context_items SET content = (SELECT content FROM context_items WHERE id = context_item_id), snipped = 0 WHERE agent_id = ? AND snipped = 1`).run(agentId)
+        this.#touchContext(agentId)
+      }
+      return { agent_id: agentId, context_revision: Number(this.getAgent(projectId, agentId).context_revision) }
     })
   }
 
@@ -2308,17 +2355,31 @@ export class Store {
     const runId = String(step.run_id)
     const run = this.#require('runs', runId)
     const agentId = String(run.agent_id)
-    return this.#write(projectId, refs(['step', stepId], ['run', runId], ['agent', agentId]), () => {
+    const changes = [...refs(['step', stepId], ['run', runId], ['agent', agentId])]
+    return this.#write(projectId, changes, () => {
       const timestamp = now()
       this.#database.prepare(`UPDATE steps SET state = 'TERMINAL', outcome = ?, error_code = ?, error_message = ?, updated_at = ? WHERE id = ? AND state != 'TERMINAL'`)
         .run(outcome, errorCode, errorMessage, timestamp, stepId)
       const hasPending = this.#count('SELECT COUNT(*) AS count FROM pending_messages WHERE agent_id = ?', agentId) > 0
+      for (const call of this.#all("SELECT c.* FROM calls c JOIN steps s ON s.id = c.step_id WHERE s.run_id = ? AND c.state != 'TERMINAL'", runId)) {
+        changes.push(...this.#interruptCall(call, errorCode ?? 'RUN_ENDED', errorMessage ?? 'The Run ended before this Call completed.', timestamp))
+      }
+      changes.push(...this.#recoverResultContext(timestamp, agentId))
       const continueRun = outcome === 'success' && hasPending
       this.#database.prepare(`UPDATE runs SET state = ?, outcome = ?, error_code = ?, error_message = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
         .run(continueRun ? 'READY' : 'TERMINAL', continueRun ? null : outcome, continueRun ? null : errorCode, continueRun ? null : errorMessage, timestamp, runId)
-      if (!continueRun && hasPending && errorCode !== 'COMPACTION_FAILED') {
-        this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, '[]', 'READY', NULL, NULL, 0, ?, ?)`)
-          .run(id('run'), agentId, timestamp, timestamp)
+      if (outcome === 'failed' && run.state !== 'TERMINAL' && hasPending) {
+        const consumed = new Set(strings(parseJson(String(run.goal_message_ids_json))))
+        const freshInput = this.#all('SELECT message_id FROM pending_messages WHERE agent_id = ?', agentId)
+          .some(message => !consumed.has(String(message.message_id)))
+        // Restored input from a failed compaction is not a new execution request.
+        // Only input not consumed by this Run can schedule a fresh Run; old Calls stay terminal.
+        if (freshInput) {
+          const nextRunId = id('run')
+          this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, '[]', 'READY', NULL, NULL, 0, ?, ?)`)
+            .run(nextRunId, agentId, timestamp, timestamp)
+          changes.push({ type: 'run', id: nextRunId })
+        }
       }
       this.#database.prepare(`UPDATE agents SET state = 'IDLE', revision = revision + 1, updated_at = ? WHERE id = ?`)
         .run(timestamp, agentId)
@@ -2349,19 +2410,23 @@ export class Store {
 
   yieldResults(projectId: string, agentId: string, callIds: readonly string[]): readonly Document[] {
     const timestamp = now()
-    return this.#write(projectId, callIds.map((entry) => ({ type: 'result', id: entry })), () => {
+    const changes: EntityRef[] = []
+    return this.#write(projectId, changes, () => {
       this.getAgent(projectId, agentId)
       const rows = callIds.map((callId) => {
         const call = this.#require('calls', callId)
+        owned(call, 'agent_id', agentId)
         if (call.state !== 'TERMINAL') fail('CALL_STATE_CONFLICT', 409, 'All Calls must be terminal before Result Yield.')
         const result = this.#database.prepare('SELECT * FROM results WHERE call_id = ?').get(callId) as Row | undefined
         if (result === undefined) fail('RESULT_NOT_FOUND', 503, 'A terminal Call has no Result.')
+        changes.push({ type: 'result', id: String(result.id) })
         return { call, result }
       }).sort((left, right) => Number(left.call.call_ordinal ?? 0) - Number(right.call.call_ordinal ?? 0))
       const yielded: Document[] = []
       for (const { call, result } of rows) {
         if (typeof call.provider_call_id !== 'string') fail('DATABASE_CORRUPT', 503, 'An LLM Call has no Provider Call ID.')
         if (typeof call.step_id !== 'string') fail('DATABASE_CORRUPT', 503, 'An LLM Call has no Step.')
+        if (this.#count("SELECT COUNT(*) AS count FROM context_items WHERE agent_id = ? AND kind = 'result' AND source_id = ? AND tool_call_id IS NOT NULL", agentId, result.id) > 0) continue
         const turnGroupId = String(this.#require('steps', call.step_id).turn_group_id)
         this.#insertResultContext(agentId, turnGroupId, call, result, timestamp,
           this.#nextOrdinal('context_items', 'agent_id', agentId), this.#nextOrdinal('context_items', 'turn_group_id', turnGroupId))
@@ -2380,7 +2445,28 @@ export class Store {
     return contextId
   }
 
-  #recoverResultContext(timestamp: string): readonly EntityRef[] {
+  // Old partial batches may have persisted tool IDs but no Call. Create only an
+  // interrupted fact anchored to the recorded Step; never schedule these tools.
+  #materializeInterruptedCalls(timestamp: string): readonly EntityRef[] {
+    const changes: EntityRef[] = []
+    for (const batch of this.#all("SELECT * FROM context_items WHERE kind = 'tool_calls' AND visible = 1 AND locked = 0")) {
+      const metadata = jsonRecord(parseJson(typeof batch.metadata_json === 'string' ? batch.metadata_json : null))
+      if (typeof metadata?.source_step_id !== 'string') continue
+      const step = this.#database.prepare('SELECT s.*, a.workspace_id, t.project_id FROM steps s JOIN runs r ON r.id = s.run_id JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE s.id = ? AND r.agent_id = ? AND s.turn_group_id = ?').get(metadata.source_step_id, batch.agent_id, batch.turn_group_id) as Row | undefined
+      if (step === undefined) continue
+      for (const [ordinal, tool] of contextToolCalls(String(batch.content)).entries()) {
+        if (this.#count('SELECT COUNT(*) AS count FROM calls WHERE step_id = ? AND provider_call_id = ? AND parent_call_id IS NULL', step.id, tool.id) > 0) continue
+        const callId = id('call')
+        this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, source, capability_id, provider_call_id, call_ordinal, input_json, effect, state, outcome_unknown, revision, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, 'llm', ?, ?, ?, '{}', 'full', 'QUEUED', 0, 0, ?, ?)`)
+          .run(callId, step.project_id, step.workspace_id, batch.agent_id, step.id, tool.name, tool.id, ordinal, timestamp, timestamp)
+        changes.push(...this.#interruptCall(this.#require('calls', callId), 'PROCESS_INTERRUPTED', 'Execution was interrupted before a Call was recorded; no automatic retry will occur.', timestamp))
+      }
+    }
+    return changes
+  }
+
+  #recoverResultContext(timestamp: string, onlyAgentId?: string): readonly EntityRef[] {
     const changes: EntityRef[] = []
     const touched = new Set<string>()
     const batches = this.#all(`SELECT i.id FROM context_items i WHERE i.kind = 'tool_calls' AND i.visible = 1 AND i.locked = 0
@@ -2392,6 +2478,7 @@ export class Store {
       // Earlier insertions can move this batch; always use current ordinals.
       const batch = this.#require('context_items', String(batchId))
       const agentId = String(batch.agent_id)
+      if (onlyAgentId !== undefined && agentId !== onlyAgentId) continue
       const groupId = String(batch.turn_group_id)
       const tools = contextToolCalls(String(batch.content))
       const toolIds = new Set(tools.map((tool) => tool.id))
@@ -2467,11 +2554,15 @@ export class Store {
   }
 
   cancelAgent(projectId: string, agentId: string): readonly Document[] {
-    return this.#write(projectId, refs(['agent', agentId]), () => {
+    const changes = [...refs(['agent', agentId]), ...this.#all("SELECT id FROM runs WHERE agent_id = ? AND state != 'TERMINAL'", agentId).map(row => ({ type: 'run', id: String(row.id) }))]
+    return this.#write(projectId, changes, () => {
       this.getAgent(projectId, agentId)
       const timestamp = now()
       this.#database.prepare(`UPDATE model_attempts SET state = 'TERMINAL', outcome = 'cancelled', error_code = 'USER_CANCELLED', updated_at = ? WHERE agent_id = ? AND state != 'TERMINAL'`).run(timestamp, agentId)
-      this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = 'cancelled', outcome_unknown = CASE WHEN state = 'RUNNING' THEN 1 ELSE 0 END, revision = revision + 1, updated_at = ? WHERE agent_id = ? AND state != 'TERMINAL'`).run(timestamp, agentId)
+      for (const call of this.#all("SELECT * FROM calls WHERE agent_id = ? AND state != 'TERMINAL'", agentId)) {
+        changes.push(...this.#interruptCall(call, 'CALL_CANCELLED', 'The Agent was stopped; this Call will not be resumed.', timestamp))
+      }
+      changes.push(...this.#recoverResultContext(timestamp, agentId))
       this.#database.prepare(`UPDATE steps SET state = 'TERMINAL', outcome = 'cancelled', error_code = 'USER_CANCELLED', updated_at = ? WHERE run_id IN (SELECT id FROM runs WHERE agent_id = ?) AND state != 'TERMINAL'`).run(timestamp, agentId)
       this.#database.prepare(`UPDATE runs SET state = 'TERMINAL', outcome = 'cancelled', error_code = 'USER_CANCELLED', revision = revision + 1, updated_at = ? WHERE agent_id = ? AND state != 'TERMINAL'`).run(timestamp, agentId)
       this.#database.prepare(`UPDATE agents SET state = 'IDLE', revision = revision + 1, updated_at = ? WHERE id = ?`).run(timestamp, agentId)
@@ -2513,16 +2604,31 @@ export class Store {
       'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
       'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
       'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions', 'projection_decisions', 'capability_assignments', 'capability_loads',
-      'agent_plans', 'todo_reminder_state', 'ingress_requests', 'side_effect_ledgers'
+      'agent_plans', 'todo_reminder_state', 'ingress_requests', 'side_effect_ledgers', 'purge_cleanups'
     ]
     return Object.fromEntries(tables.map((table) => [table, this.#all(`SELECT ${table === 'context_items' ? 'rowid, *' : '*'} FROM ${table} ORDER BY rowid`).map(rawJson)]))
   }
 
-  purgeArchived(projectId: string, before: string): Document {
+  purgeArchived(projectId: string, before: string, executorStateId: string): Document {
     return this.#write(projectId, refs(['maintenance', projectId]), () => {
       const tasks = this.#all('SELECT id FROM tasks WHERE project_id = ? AND archived_at IS NOT NULL AND archived_at < ?', projectId, before).map((row) => String(row.id))
-      return { purged_tasks: tasks.length, ...this.#purgeTaskRows(tasks) }
+      return { purged_tasks: tasks.length, ...this.#purgeTaskRows(projectId, tasks, executorStateId) }
     })
+  }
+
+  pendingPurges(projectId: string): readonly Document[] {
+    this.getProject(projectId)
+    return this.#all('SELECT * FROM purge_cleanups WHERE project_id = ? ORDER BY created_at, id', projectId).map(doc)
+  }
+
+  completePurge(projectId: string, cleanupId: string): void {
+    this.#write(projectId, refs(['maintenance', projectId]), () => {
+      this.#database.prepare('DELETE FROM purge_cleanups WHERE project_id = ? AND id = ?').run(projectId, cleanupId)
+    })
+  }
+
+  artifactPathReferenced(relativePath: string): boolean {
+    return this.#count('SELECT COUNT(*) AS count FROM artifacts WHERE relative_path = ?', relativePath) > 0
   }
 
   snapshot(projectId: string, maxEntities: number): Document {
@@ -2555,7 +2661,44 @@ export class Store {
       .run(input.clientId, input.key, input.operation, input.digest, json(response), now())
   }
 
+  #observationStates(changes: readonly EntityRef[]): Map<string, string> {
+    const values = new Map<string, string>()
+    for (const entry of changes) {
+      if (!['call', 'run', 'agent'].includes(entry.type)) continue
+      const row = this.#database.prepare(`SELECT state, ${entry.type === 'agent' ? 'NULL' : 'outcome'} AS outcome FROM ${entry.type}s WHERE id = ?`).get(entry.id) as Row | undefined
+      if (row !== undefined) values.set(`${entry.type}:${entry.id}`, `${String(row.state)}:${String(row.outcome)}`)
+    }
+    return values
+  }
+
+  #observe(changes: readonly EntityRef[], previous = new Map<string, string>()): void {
+    if (this.observability === undefined) return
+    const seen = new Set<string>()
+    for (const entry of changes) {
+      const key = `${entry.type}:${entry.id}`
+      if (seen.has(key) || !['call', 'run', 'agent'].includes(entry.type)) continue
+      seen.add(key)
+      const row = this.#database.prepare(`SELECT * FROM ${entry.type}s WHERE id = ?`).get(entry.id) as Row | undefined
+      if (row === undefined || previous.get(key) === `${String(row.state)}:${typeof row.outcome === 'string' ? row.outcome : 'null'}`) continue
+      const result = entry.type === 'call' ? this.#database.prepare('SELECT error_code FROM results WHERE call_id = ?').get(entry.id) as Row | undefined : undefined
+      this.observability.record(entry.type === 'call' ? 'call' : 'agent', entry.type, String(row.outcome ?? row.state).toLowerCase(), 0, {
+        [`${entry.type}_id`]: entry.id,
+        project_id: typeof row.project_id === 'string' ? row.project_id : null,
+        agent_id: entry.type === 'agent' ? entry.id : typeof row.agent_id === 'string' ? row.agent_id : null,
+        state: String(row.state), outcome: typeof row.outcome === 'string' ? row.outcome : null,
+        error_code: typeof result?.error_code === 'string' ? result.error_code : typeof row.error_code === 'string' ? row.error_code : null,
+        outcome_unknown: row.outcome_unknown === 1
+      })
+    }
+  }
+
   #write<T>(projectId: string, changes: readonly EntityRef[], command: () => T): T {
+    if (this.#batchChanges !== undefined) {
+      this.#batchChanges.push(...changes)
+      return command()
+    }
+    const previous = this.observability === undefined ? new Map<string, string>() : this.#observationStates(changes)
+    const before = new Map(changes.map((entry) => [`${entry.type}:${entry.id}`, this.#describeChange(entry)]))
     const transaction = this.#database.transaction(() => {
       const value = command()
       this.#database.prepare('UPDATE instance SET state_revision = state_revision + 1 WHERE id = 1').run()
@@ -2568,9 +2711,14 @@ export class Store {
     const change: ChangeSet = {
       projectId,
       stateRevision: result.stateRevision,
-      changes: changes.map((entry) => this.#describeChange(entry))
+      changes: changes.map((entry) => {
+        const current = this.#describeChange(entry)
+        const prior = before.get(`${entry.type}:${entry.id}`)
+        return current.change === 'deleted' && prior !== undefined ? { ...prior, change: 'deleted', revision: null } : current
+      })
     }
     this.#events.publish(change)
+    this.#observe(changes, previous)
     return result.value
   }
 
@@ -2586,7 +2734,7 @@ export class Store {
     const owner = OWNERSHIP[entry.type]
     const row = TABLE_BY_ENTITY[entry.type] === undefined
       ? undefined
-      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE id = ?`, entry.id)[0]
+      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE ${entry.type === 'agent_plan' ? 'agent_id' : 'id'} = ?`, entry.id)[0]
     const ownerId = owner === undefined || row === undefined ? null : row[owner.column]
     return {
       type: entry.type,
@@ -2594,7 +2742,7 @@ export class Store {
       entity_type: entry.type,
       entity_id: entry.id,
       owner_id: typeof ownerId === 'string' ? ownerId : null,
-      read_route: readRouteFor(entry.type, entry.id),
+      read_route: readRouteFor(entry.type, entry.id, row),
       revision: typeof row?.revision === 'number' ? row.revision : null,
       change: row === undefined && TABLE_BY_ENTITY[entry.type] !== undefined ? 'deleted' : 'updated',
       ...this.#changeScope(entry.type, row)
@@ -2766,7 +2914,7 @@ export class Store {
   // Returns what the caller still has to clean up outside the transaction: Artifact files on disk,
   // and the Calls whose file history the Executor is still holding. Neither can happen in here --
   // Store transactions do no file or network I/O.
-  #purgeTaskRows(taskIds: readonly string[]): { readonly orphaned_artifact_paths: readonly string[]; readonly purged_calls: readonly Json[] } {
+  #purgeTaskRows(projectId: string, taskIds: readonly string[], executorStateId: string): { readonly orphaned_artifact_paths: readonly string[]; readonly purged_calls: readonly Json[] } {
     for (const taskId of taskIds) {
       const references = this.#count(`SELECT COUNT(*) AS count FROM context_items ci JOIN agents target ON target.id = ci.agent_id WHERE ci.kind = 'result' AND target.task_id != ? AND ci.source_id IN (SELECT r.id FROM results r JOIN calls c ON c.id = r.call_id WHERE c.agent_id IN (SELECT id FROM agents WHERE task_id = ?))`, taskId, taskId)
       if (references > 0) fail('TASK_REFERENCED', 409, 'The archived Task has cross-Task Result references.')
@@ -2774,6 +2922,7 @@ export class Store {
     const placeholders = taskIds.map(() => '?').join(',') || "''"
     const purgedCalls = this.#all(`SELECT id, workspace_id FROM calls WHERE agent_id IN (SELECT id FROM agents WHERE task_id IN (${placeholders}))`, ...taskIds)
       .map((row) => ({ call_id: String(row.id), workspace_id: String(row.workspace_id) }))
+    if (purgedCalls.length > 0 && !executorStateId) fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is required before purge.')
     const candidateArtifacts = this.#all(`
       SELECT DISTINCT a.id, a.relative_path FROM artifacts a WHERE a.id IN (
         SELECT ra.artifact_id FROM result_artifacts ra JOIN results r ON r.id = ra.result_id JOIN calls c ON c.id = r.call_id JOIN agents owner ON owner.id = c.agent_id WHERE owner.task_id IN (${placeholders})
@@ -2792,7 +2941,12 @@ export class Store {
       this.#database.prepare('DELETE FROM artifacts WHERE id = ?').run(artifactId)
       if (this.#count('SELECT COUNT(*) AS count FROM artifacts WHERE relative_path = ?', relativePath) === 0) orphanedPaths.add(relativePath)
     }
-    return { orphaned_artifact_paths: [...orphanedPaths], purged_calls: purgedCalls }
+    const payload = { orphaned_artifact_paths: [...orphanedPaths], purged_calls: purgedCalls }
+    if (orphanedPaths.size > 0 || purgedCalls.length > 0) {
+      this.#database.prepare('INSERT INTO purge_cleanups(id, project_id, executor_state_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(id('purge'), projectId, executorStateId, json(payload), now())
+    }
+    return payload
   }
 
   #insertContextMessage(
@@ -3050,7 +3204,9 @@ const TABLE_BY_ENTITY: Readonly<Record<string, string | undefined>> = {
   project: 'projects', workspace: 'workspaces', task: 'tasks', session: 'sessions', agent: 'agents',
   pending_message: 'pending_messages', run: 'runs', step: 'steps', model_attempt: 'model_attempts',
   call: 'calls', message: 'messages', context_item: 'context_items',
-  context_override: 'context_overrides', result: 'results', artifact: 'artifacts'
+  context_override: 'context_overrides', result: 'results', artifact: 'artifacts',
+  call_partition: 'call_partitions', turn_group: 'context_turn_groups', projection_decision: 'projection_decisions',
+  agent_plan: 'agent_plans', side_effect_ledger: 'side_effect_ledgers'
 }
 
 /** The column naming each entity's owner, which a subscriber uses to refresh the owning view. */
@@ -3059,13 +3215,23 @@ const OWNERSHIP: Readonly<Record<string, { readonly column: string } | undefined
   agent: { column: 'session_id' }, pending_message: { column: 'agent_id' }, run: { column: 'agent_id' },
   step: { column: 'run_id' }, model_attempt: { column: 'step_id' }, call: { column: 'step_id' },
   message: { column: 'agent_id' }, context_item: { column: 'agent_id' },
-  context_override: { column: 'agent_id' }, result: { column: 'call_id' }, artifact: { column: 'project_id' }
+  context_override: { column: 'agent_id' }, result: { column: 'call_id' }, artifact: { column: 'project_id' },
+  call_partition: { column: 'step_id' }, turn_group: { column: 'agent_id' }, projection_decision: { column: 'agent_id' },
+  agent_plan: { column: 'agent_id' }, side_effect_ledger: { column: 'step_id' }
 }
 
 /** The Route a subscriber re-reads for a changed entity. */
-function readRouteFor(type: string, entityId: string): string {
+function readRouteFor(type: string, entityId: string, row?: Row): string {
+  if (row === undefined && ['workspace', 'call_partition', 'turn_group', 'projection_decision', 'side_effect_ledger'].includes(type)) return '/api/v1/snapshot'
   const routes: Readonly<Record<string, string | undefined>> = {
     project: `/api/v1/projects/${entityId}`,
+    workspace: `/api/v1/projects/${String(row?.project_id)}/workspaces`,
+    call_partition: `/api/v1/steps/${String(row?.step_id)}/partitions`,
+    turn_group: `/api/v1/agents/${String(row?.agent_id)}/context/turn-groups`,
+    projection_decision: `/api/v1/agents/${String(row?.agent_id)}/context/projection/decisions`,
+    agent_plan: `/api/v1/agents/${entityId}`,
+    side_effect_ledger: `/api/v1/steps/${String(row?.step_id)}`,
+    maintenance: '/api/v1/snapshot',
     task: `/api/v1/tasks/${entityId}`,
     session: `/api/v1/sessions/${entityId}`,
     agent: `/api/v1/agents/${entityId}`,
@@ -3127,7 +3293,8 @@ function attentionItems(calls: readonly Document[]): readonly Document[] {
  */
 const SCOPE_PARENT: Readonly<Record<string, { readonly type: string; readonly table: string; readonly column: string } | undefined>> = {
   step: { type: 'run', table: 'runs', column: 'run_id' },
-  partition: { type: 'step', table: 'steps', column: 'step_id' },
+  call_partition: { type: 'step', table: 'steps', column: 'step_id' },
+  side_effect_ledger: { type: 'step', table: 'steps', column: 'step_id' },
   result: { type: 'call', table: 'calls', column: 'call_id' }
 }
 

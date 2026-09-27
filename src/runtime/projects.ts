@@ -1,3 +1,5 @@
+import { digest } from '../core/codec.js'
+import type { Json } from '../core/domain.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { Store } from '../store/store.js'
 import type { ArtifactStore } from './artifacts.js'
@@ -21,6 +23,7 @@ export interface ProjectRuntime {
   readonly context: ContextEngine
   readonly agents: AgentRuntime
   contractDigest(): string
+  capabilitiesDigest(): string
   refreshSkills(): void
 }
 
@@ -39,7 +42,8 @@ export class ProjectRuntimes {
     readonly sharedCapabilities: readonly RegisteredCapability[],
     readonly target: AdapterTarget,
     readonly events: EventBus,
-    readonly pinnedProjectId: string
+    readonly pinnedProjectId: string,
+    readonly sharedWorkspace: (path: string) => boolean = () => false
   ) {}
 
   get(projectId: string): ProjectRuntime {
@@ -71,7 +75,9 @@ export class ProjectRuntimes {
     this.#evictionTimer = undefined
     const runtimes = [...this.#runtimes.values()].map((entry) => entry.runtime)
     this.#runtimes.clear()
-    await Promise.allSettled(runtimes.flatMap((runtime) => [runtime.agents.close(), runtime.calls.close()]))
+    const results = await Promise.allSettled(runtimes.flatMap((runtime) => [runtime.agents.close(), runtime.calls.close(runtime.projectId)]))
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    if (failures.length > 0) throw new AggregateError(failures.map((result): unknown => result.reason), 'Project runtime cleanup failed.')
   }
 
   async #evictIdle(maxIdleMs: number): Promise<void> {
@@ -82,9 +88,8 @@ export class ProjectRuntimes {
         entry.lastAccessedAt = timestamp
         continue
       }
-      const lastAccessedAt = entry.lastAccessedAt
-      await Promise.allSettled([entry.runtime.agents.close(), entry.runtime.calls.close()])
-      if (entry.lastAccessedAt === lastAccessedAt && !this.store.hasActiveRuntimeObjects(projectId)) this.#runtimes.delete(projectId)
+      this.#runtimes.delete(projectId)
+      await Promise.allSettled([entry.runtime.agents.close(), entry.runtime.calls.close(entry.runtime.projectId)])
     }
   }
 
@@ -93,7 +98,7 @@ export class ProjectRuntimes {
     for (const capability of this.sharedCapabilities) registry.register(capability)
     const context = new ContextEngine(this.store, registry)
     const calls = new CallRuntime(this.store, registry, this.scheduler, this.artifacts, this.events)
-    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events)
+    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshSkills())
     const kernel = new KernelAdapter(
       this.store,
       registry,
@@ -105,16 +110,32 @@ export class ProjectRuntimes {
       this.artifacts
     )
     for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+    const definitionsDigest = (): string => digest(JSON.parse(JSON.stringify(registry.list())) as Json)
     const refreshSkills = (): void => {
-      registry.removeKind('skill')
+      const previous = definitionsDigest()
       const paths = this.store.listWorkspaces(projectId).flatMap((workspace) => {
         const value = workspace.paths
         return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
       })
-      for (const capability of workspaceSkills(paths)) registry.register(capability)
+      let skills: readonly RegisteredCapability[]
+      try {
+        skills = workspaceSkills(paths.filter(path => this.sharedWorkspace(path)))
+      } catch {
+        // Keep the last complete catalog when a Workspace temporarily becomes inaccessible.
+        this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'skill_refresh_failed', component: 'capabilities', message: 'Workspace Skills could not be refreshed; the previous catalog remains active.' })
+        return
+      }
+      registry.removeKind('skill')
+      for (const capability of skills) registry.register(capability)
+      if (definitionsDigest() !== previous) {
+        this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'snapshot_required', component: 'capabilities', project_capabilities_digest: definitionsDigest() })
+      }
     }
+    const contractDigest = (): string => digest({
+      manifests: manifestSetDigest([...coreManifests(this.config.current.config), ...registry.contractManifests()], this.target),
+      capabilities: JSON.parse(JSON.stringify(registry.list().filter(definition => definition.kind !== 'skill'))) as Json
+    })
     refreshSkills()
-    for (const callId of this.store.queuedDirectCallIds(projectId)) calls.dispatch(projectId, callId)
     return {
       projectId,
       registry,
@@ -122,10 +143,8 @@ export class ProjectRuntimes {
       context,
       agents,
       refreshSkills,
-      contractDigest: () => manifestSetDigest([
-        ...coreManifests(this.config.current.config),
-        ...registry.contractManifests()
-      ], this.target)
+      capabilitiesDigest: definitionsDigest,
+      contractDigest
     }
   }
 }

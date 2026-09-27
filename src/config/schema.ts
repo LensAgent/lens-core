@@ -78,6 +78,7 @@ export const ConfigSchema = Type.Object({
     graceMs: Type.Integer({ minimum: 0, maximum: 600000, default: 30000 })
   }, { additionalProperties: false })),
   executor: Type.Object({
+    sharedFilesystem: Type.Optional(Type.Boolean({ default: false })),
     address: Type.String({ minLength: 1 }),
     identityPath: Type.Optional(Type.String({ minLength: 1 })),
     tls: Type.Optional(Type.Object({
@@ -100,7 +101,9 @@ export const ConfigSchema = Type.Object({
       path: Type.String({ minLength: 1 }),
       maxFileBytes: PositiveInteger,
       maxFiles: PositiveInteger,
-      retentionDays: PositiveInteger
+      retentionDays: PositiveInteger,
+      maxQueuedRecords: Type.Optional(PositiveInteger),
+      maxQueuedBytes: Type.Optional(PositiveInteger)
     }, { additionalProperties: false })),
     traces: Type.Optional(Type.Object({ capacity: PositiveInteger }, { additionalProperties: false }))
   }, { additionalProperties: false })),
@@ -116,7 +119,10 @@ export const ConfigSchema = Type.Object({
     project: Type.Optional(Type.String()),
     initializationOptions: Type.Optional(Type.Unknown()),
     maxFrameBytes: Type.Optional(PositiveInteger),
-    maxBufferBytes: Type.Optional(PositiveInteger)
+    maxBufferBytes: Type.Optional(PositiveInteger),
+    requestTimeoutMs: Type.Optional(PositiveInteger),
+    maxSessions: Type.Optional(PositiveInteger),
+    idleTimeoutMs: Type.Optional(PositiveInteger)
   }, { additionalProperties: false }))),
   providers: Type.Record(Type.String({ minLength: 1 }), Type.Object({
     reasoningEfforts: Type.Optional(ReasoningEfforts),

@@ -1306,7 +1306,7 @@ test('cache usage HTTP endpoint preserves unknown values and enforces project ow
   const f = await fixture(t)
   const app = createHarnessServer({
     store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture' }) }, observability: { record() {} },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] })
   })
   t.after(() => app.close())
@@ -1380,4 +1380,440 @@ test('larger-window fallback retains Snip first triggered by the native tool sch
   assert.ok(before.some(m => m.metadata?.snipped))
   assert.deepEqual(after, before)
   assert.ok(f.store.latestModelAttempt(f.project.id, f.agent.id).preparation.cache_plan.reasons.includes('model_switch'))
+})
+
+test('new input immediately after cancelling WAITING starts a new Run without replay', async t => {
+  const f = await fixture(t)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  f.store.replaceCapabilities(f.project.id, f.agent.id, { ask_user: 'read_only' }, ['ask_user'])
+  const scheduler = new Scheduler({ instanceMax: 2, perStepMax: 2, perAdapterMax: 2 })
+  const calls = new CallRuntime(f.store, registry, scheduler, { save: async () => [] }, f.events)
+  const requests = []
+  const gateway = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), async *stream(request) {
+    requests.push(request)
+    if (requests.length === 1) yield { type: 'tool', ordinal: 0, id: 'question', name: 'ask_user', arguments: { question: 'Choose?' } }
+    else yield { type: 'text', text: 'continued' }
+    yield { type: 'end', reason: 'stop' }
+  } }
+  const runtime = new AgentRuntime(f.store, { current: { config: f.config, digest: 'test' } }, new ContextEngine(f.store, registry), gateway, registry, calls, {}, f.events)
+  try {
+    f.store.enqueueMessage(f.project.id, f.agent.id, 'first')
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => f.db.prepare("SELECT id FROM calls WHERE state = 'WAITING'").get())
+    runtime.cancel(f.project.id, f.agent.id)
+    const next = f.store.enqueueMessage(f.project.id, f.agent.id, 'next')
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, next.run.id).state === 'TERMINAL')
+    assert.equal(f.store.getRun(f.project.id, next.run.id).outcome, 'success')
+    assert.equal(requests.length, 2)
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM calls').get().count, 1)
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM runs').get().count, 2)
+    assert.ok(requests[1].messages.some(message => message.role === 'tool' && message.content.includes('CALL_CANCELLED')))
+  } finally { await runtime.close(); await calls.close(); scheduler.close() }
+})
+
+test('preview is read-only on success and revision conflict, including pending Todo reminders', async t => {
+  const f = await fixture(t)
+  enableTodo(f)
+  f.turn('中'.repeat(31000), Array.from({ length: 17 }, () => '中'.repeat(2000)))
+  const app = createHarnessServer({
+    store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    models: { resolve: () => ({ contextWindowTokens: 50000, profile: f.profile }) },
+    defaultProjectId: f.project.id, runtime: () => ({ context: f.context }), ready: () => ({ mode: 'full', blockers: [] })
+  })
+  t.after(() => app.close())
+  const before = f.store.exportState()
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  for (const [expected, status] of [[revision - 1, 409], [revision, 200]]) {
+    const response = await app.inject({ method: 'POST', url: `/api/v1/agents/${f.agent.id}/context/preview`, payload: { expected_context_revision: expected } })
+    assert.equal(response.statusCode, status, response.body)
+    assert.deepEqual(f.store.exportState(), before)
+    if (status === 200) assert.equal(response.json().data.decisions[0].stage, 'snip')
+  }
+})
+
+test('projection reset restores only Working snips and invalidates prepared messages', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', Array.from({ length: 17 }, () => '中'.repeat(2000)))
+  const full = f.store.contextSource(f.project.id, f.agent.id).items
+  f.prepare(50000)
+  assert.ok(f.store.workingContext(f.project.id, f.agent.id).items.some(i => i.snipped))
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const before = f.store.exportState()
+  assert.throws(() => f.store.resetProjection(f.project.id, f.agent.id, revision, ['unknown']), { code: 'VALIDATION_ERROR' })
+  assert.deepEqual(f.store.exportState(), before)
+  f.store.resetProjection(f.project.id, f.agent.id, revision, ['snip'])
+  const working = f.store.workingContext(f.project.id, f.agent.id)
+  assert.equal(working.messages, null)
+  assert.ok(working.items.every(i => !i.snipped))
+  assert.deepEqual(working.items.map(i => i.content), full.map(i => i.content))
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id).items, full)
+  assert.throws(() => f.store.resetProjection(f.project.id, f.agent.id, revision), { code: 'REVISION_CONFLICT' })
+})
+
+test('Pending reorder handles ordinal gaps and rejects an invalid set atomically', async t => {
+  const f = await fixture(t)
+  const entries = ['one', 'two', 'three'].map(text => f.store.enqueueMessage(f.project.id, f.agent.id, text).pending)
+  f.store.deletePending(f.project.id, entries[1].id, entries[1].revision)
+  const reordered = f.store.reorderPending(f.project.id, f.agent.id, [entries[2].id, entries[0].id])
+  assert.deepEqual(reordered.map(i => i.ordinal), [0, 1])
+  const before = f.store.exportState()
+  assert.throws(() => f.store.reorderPending(f.project.id, f.agent.id, [entries[0].id, entries[0].id]), { code: 'PENDING_SET_MISMATCH' })
+  assert.deepEqual(f.store.exportState(), before)
+})
+
+test('change events use Result IDs, retain deleted scope, and expose readable routes', async t => {
+  const f = await fixture(t)
+  const changes = []
+  const publish = f.events.publish.bind(f.events)
+  f.events.publish = change => { changes.push(...change.changes); publish(change) }
+  f.turn('read', ['result'])
+  const result = changes.filter(c => c.type === 'result').at(-1)
+  assert.ok(f.db.prepare('SELECT id FROM results WHERE id = ?').get(result.id))
+  assert.equal(result.agent_id, f.agent.id)
+  assert.equal(result.session_id, f.agent.session_id)
+  const override = f.store.createOverride(f.project.id, f.agent.id, 'agent', f.agent.id, 'instructions')
+  f.store.deleteOverride(f.project.id, override.id, override.revision)
+  const deleted = changes.filter(c => c.type === 'context_override').at(-1)
+  assert.equal(deleted.change, 'deleted')
+  assert.equal(deleted.owner_id, f.agent.id)
+  assert.equal(deleted.project_id, f.project.id)
+  assert.equal(deleted.agent_id, f.agent.id)
+  assert.equal(deleted.session_id, f.agent.session_id)
+  f.store.updateTodo(f.project.id, f.agent.id, [{ content: 'next', status: 'pending' }])
+  f.store.appendProjectionDecision(f.project.id, f.agent.id, null, 'snip', 100, 50, {})
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'more')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.createPartition(f.project.id, run.step.id, 'parallel')
+  const app = createHarnessServer({
+    store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] })
+  })
+  t.after(() => app.close())
+  for (const type of ['result', 'agent_plan', 'projection_decision', 'call_partition']) {
+    const change = changes.filter(c => c.type === type).at(-1)
+    assert.equal(change.agent_id, f.agent.id)
+    const response = await app.inject({ method: 'GET', url: change.read_route })
+    assert.equal(response.statusCode, 200, `${type}: ${response.body}`)
+  }
+  const count = changes.length
+  assert.throws(() => f.store.reorderPending(f.project.id, f.agent.id, ['absent']))
+  assert.equal(changes.length, count)
+})
+
+test('declared structured output is required for success but not for tool errors', async () => {
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const definition = { id: 'structured_test', title: 'test', description: 'test', inputSchema: {},
+    outputSchema: { type: 'object', required: ['value'], properties: { value: { type: 'number' } } },
+    effect: 'read_only', adapterId: 'test', loadMode: 'eager', outputLimitBytes: 1000 }
+  let output
+  registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => output } })
+  for (const content of [{}, { structured_content: { value: 'wrong' } }]) {
+    output = { content }
+    await assert.rejects(registry.execute({ capabilityId: definition.id, arguments: {} }), { code: 'RESULT_NORMALIZATION_FAILED' })
+  }
+  output = { content: { structured_content: { value: 1 } } }
+  assert.deepEqual(await registry.execute({ capabilityId: definition.id, arguments: {} }), output)
+  output = { content: { message: 'tool error' }, outcome: 'failed' }
+  assert.deepEqual(await registry.execute({ capabilityId: definition.id, arguments: {} }), output)
+})
+
+test('configuration validation identifies legacy settings that do not enforce runtime limits', async t => {
+  const f = await fixture(t)
+  const runtime = new ConfigRuntime('.')
+  const validation = runtime.validate(JSON.stringify(f.config))
+  assert.equal(validation.valid, true)
+  assert.ok(validation.warnings.some(w => w.path === '/capabilityInput' && w.code === 'CONFIG_NOT_IMPLEMENTED'))
+  const config = structuredClone(f.config)
+  delete config.capabilityInput
+  assert.ok(!runtime.validate(JSON.stringify(config)).warnings.some(w => w.path === '/capabilityInput'))
+})
+
+test('HTTP pagination uses configured default and maximum page sizes', async t => {
+  const f = await fixture(t)
+  f.config.snapshot.pageSizeDefault = 2
+  f.config.snapshot.pageSizeMax = 3
+  for (let i = 0; i < 5; i++) f.store.createProject(`project-${i}`, [])
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  for (const [query, expected] of [['', 2], ['?limit=100', 3], ['?limit=1', 1]]) {
+    const response = await app.inject({ url: `/api/v1/projects${query}` })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(response.json().data.items.length, expected)
+  }
+})
+
+test('Skill edits invalidate only the project capability digest and reach the next model request', async t => {
+  const f = await fixture(t)
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  const root = f.store.listWorkspaces(f.project.id)[0].paths[0]
+  await mkdir(join(root, 'skills', 'fixture'), { recursive: true })
+  const file = join(root, 'skills', 'fixture', 'SKILL.md')
+  await writeFile(file, '# Fixture\nfirst instructions')
+  const messages = []
+  const models = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), stream: async function* (request) {
+    messages.push(request.messages)
+    yield { type: 'text', text: 'done' }; yield { type: 'end', reason: 'stop' }
+  } }
+  const runtimes = new ProjectRuntimes(f.store, { current: { config: f.config, digest: 'test' } }, new Scheduler(f.config.concurrency), {}, models, {}, [], adapterTarget('node'), f.events, f.project.id, () => true)
+  try {
+    const runtime = runtimes.get(f.project.id)
+    const before = runtime.contractDigest()
+    const localBefore = runtime.capabilitiesDigest()
+    const changes = []
+    const emit = f.events.emit.bind(f.events)
+    f.events.emit = (...args) => { if (args[2] === 'runtime.notice' && args[3].code === 'snapshot_required') changes.push(args[3]); emit(...args) }
+    f.store.replaceCapabilities(f.project.id, f.agent.id, { 'skill:fixture': 'read_only' }, ['skill:fixture'])
+    await writeFile(file, '# Fixture\nupdated instructions')
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'go')
+    runtime.agents.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(runtime.contractDigest(), before)
+    assert.notEqual(runtime.capabilitiesDigest(), localBefore)
+    assert.ok(changes.some(change => change.project_capabilities_digest === runtime.capabilitiesDigest()))
+    assert.ok(messages[0].some(message => message.content.includes('updated instructions')))
+    const count = changes.length
+    runtime.refreshSkills()
+    assert.equal(changes.length, count)
+  } finally { await runtimes.close() }
+})
+
+test('HTTP idempotent Calls keep their DTO, recheck trust, and bind Session/Subagent parameters', async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.capabilities = []
+  f.config.roles.subagent.capabilities = []
+  const agents = f.runtime(async function* () { yield { type: 'text', text: 'done' }; yield { type: 'end', reason: 'stop' } })
+  let trusted = true, dispatches = 0
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: trusted }) }, observability: { record() {} },
+    models: { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }) },
+    defaultProjectId: f.project.id, runtime: () => ({ agents, registry: { list: () => [], effect: () => 'read_only' }, calls: { dispatch() { dispatches++ } } }),
+    ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(async () => { await app.close(); await agents.close() })
+  const post = (url, key, payload) => app.inject({ method: 'POST', url, headers: { 'idempotency-key': key }, payload })
+  const input = { capability_id: 'echo', workspace_id: f.agent.workspace_id, arguments: { value: 1 } }
+  const first = await post('/api/v1/calls', 'call', input)
+  assert.equal(first.statusCode, 202, first.body)
+  const replay = await post('/api/v1/calls', 'call', input)
+  assert.deepEqual(replay.json().data, first.json().data)
+  assert.equal(dispatches, 1)
+  assert.equal((await post('/api/v1/calls', 'call', { ...input, arguments: { value: 2 } })).statusCode, 409)
+  trusted = false
+  assert.equal((await post('/api/v1/calls', 'call', input)).statusCode, 403)
+  trusted = true
+  const sessionUrl = `/api/v1/tasks/${f.agent.task_id}/sessions`
+  const session = await post(sessionUrl, 'session', { title: 'session', agent_name: 'one' })
+  assert.equal(session.statusCode, 201, session.body)
+  assert.equal((await post(sessionUrl, 'session', { title: 'session', agent_name: 'two' })).statusCode, 409)
+  const subUrl = `/api/v1/agents/${f.agent.id}/subagents`
+  const child = { name: 'child', fork_context: 'none', initial_prompt: 'one' }
+  const created = await post(subUrl, 'child', child)
+  assert.equal(created.statusCode, 201, created.body)
+  assert.equal((await post(subUrl, 'child', { ...child, fork_context: 'full' })).statusCode, 409)
+  assert.equal((await post(subUrl, 'child', { ...child, initial_prompt: 'two' })).statusCode, 409)
+})
+
+test('Run projection preserves boolean initial-step state and OpenAPI accepts actual envelopes', async t => {
+  const f = await fixture(t)
+  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'go')
+  f.db.prepare('UPDATE runs SET initial_step_pending = 1 WHERE id = ?').run(queued.run.id)
+  assert.equal(f.store.runDetail(f.project.id, queued.run.id).run.initial_step_pending, true)
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const schemas = (await app.inject({ url: '/api/v1/openapi.json' })).json().components.schemas
+  const { Ajv } = await import('ajv')
+  const ajv = new Ajv({ strict: false })
+  const ok = ajv.compile(schemas.Success), error = ajv.compile(schemas.Error)
+  assert.equal(ok((await app.inject({ url: '/api/v1/projects' })).json()), true, JSON.stringify(ok.errors))
+  assert.equal(error((await app.inject({ url: '/api/v1/absent' })).json()), true, JSON.stringify(error.errors))
+})
+
+test('different Project Skills preserve ready/SSE/Snapshot global digest compatibility', async t => {
+  const f = await fixture(t)
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  const root = f.store.listWorkspaces(f.project.id)[0].paths[0]
+  const otherRoot = join(root, 'other')
+  await mkdir(join(otherRoot, 'skills', 'local'), { recursive: true })
+  const skill = join(otherRoot, 'skills', 'local', 'SKILL.md')
+  await writeFile(skill, '# Local\nonly in the other Project')
+  const other = f.store.createProject('other', [otherRoot])
+  const config = { current: { config: f.config, digest: 'config', metadataRevision: 0 } }
+  const runtimes = new ProjectRuntimes(f.store, config, new Scheduler(f.config.concurrency), {}, {}, {}, [], adapterTarget('node'), f.events, f.project.id, () => true)
+  const pair = { pairDigest: 'pair', metadataRevision: 0, authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }
+  const app = createHarnessServer({ store: f.store, config, pair, events: f.events, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: id => runtimes.get(id), ready: () => ({ mode: 'full', blockers: [] }) })
+  const controller = new AbortController()
+  try {
+    const base = runtimes.get(f.project.id), selected = runtimes.get(other.id)
+    assert.equal(base.contractDigest(), selected.contractDigest())
+    assert.notEqual(base.capabilitiesDigest(), selected.capabilitiesDigest())
+    const ready = (await app.inject({ url: '/health/ready' })).json().data
+    const snapshot = (await app.inject({ url: '/api/v1/snapshot', headers: { 'x-lens-project-id': other.id } })).json().data
+    const address = await app.listen({ host: '127.0.0.1', port: 0 })
+    const response = await globalThis.fetch(`${address}/api/v1/events`, { headers: { 'x-lens-project-id': other.id }, signal: controller.signal })
+    const reader = response.body.getReader()
+    const first = new globalThis.TextDecoder().decode((await reader.read()).value)
+    const handshake = JSON.parse(first.split('\n').find(line => line.startsWith('data:')).slice(5))
+    assert.equal(handshake.code, 'subscription.ready')
+    assert.equal(handshake.runtime_contract_digest, ready.runtime_contract_digest)
+    assert.equal(snapshot.runtime_contract_digest, ready.runtime_contract_digest)
+    assert.equal(handshake.project_capabilities_digest, selected.capabilitiesDigest())
+    const localBefore = selected.capabilitiesDigest()
+    await writeFile(skill, '# Local\nupdated local instructions')
+    selected.refreshSkills()
+    const changed = new globalThis.TextDecoder().decode((await reader.read()).value)
+    const notice = JSON.parse(changed.split('\n').find(line => line.startsWith('data:')).slice(5))
+    assert.equal(notice.code, 'snapshot_required')
+    assert.equal(notice.project_id, other.id)
+    assert.notEqual(notice.project_capabilities_digest, localBefore)
+    assert.equal(selected.contractDigest(), ready.runtime_contract_digest)
+    controller.abort()
+  } finally { controller.abort(); await app.close(); await runtimes.close() }
+})
+
+for (const nextFails of [false, true]) test(`new input after the final model attempt starts gets a fresh Run (next fails: ${nextFails})`, async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.providerRouting = { retryMaxAttempts: 1, fallback: [] }
+  f.turn('completed history', ['finished tool result'])
+  const oldCalls = f.db.prepare('SELECT * FROM calls').all()
+  const requests = []
+  let runtime
+  runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      f.store.enqueueMessage(f.project.id, f.agent.id, 'new instruction')
+      runtime.wake(f.project.id, f.agent.id)
+      throw new Error('final provider attempt failed')
+    }
+    if (nextFails) throw new Error('new request also failed')
+    yield { type: 'text', text: 'done' }; yield { type: 'end', reason: 'stop' }
+  })
+  try {
+    const first = f.store.enqueueMessage(f.project.id, f.agent.id, 'first instruction')
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => requests.length === 2 && f.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE state != 'TERMINAL'").get().n === 0)
+    assert.equal(f.store.getRun(f.project.id, first.run.id).outcome, 'failed')
+    assert.ok(requests[1].messages.some(message => message.content === 'new instruction'))
+    assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 0)
+    assert.deepEqual(f.db.prepare('SELECT * FROM calls').all(), oldCalls)
+    await delay(30)
+    assert.equal(requests.length, 2, 'failure without further input must stop')
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM runs').get().n, 3)
+  } finally { await runtime.close() }
+})
+
+test('a cancelled Run with queued input is not automatically restarted', async t => {
+  const f = await fixture(t)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'first')
+  const current = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, current.step.id)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'queued before cancellation')
+  f.store.finishStep(f.project.id, current.step.id, 'cancelled', 'USER_CANCELLED')
+  assert.equal(f.store.claimRun(f.project.id, f.agent.id), null)
+  assert.equal(f.store.listPending(f.project.id, f.agent.id, { limit: 100 }).items.length, 1)
+})
+
+test('idle eviction removes the old runtime before asynchronous cleanup', async t => {
+  const f = await fixture(t)
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  let requests = 0
+  const models = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), async *stream() {
+    requests++
+    yield { type: 'text', text: 'done' }
+    yield { type: 'end', reason: 'stop' }
+  } }
+  const runtimes = new ProjectRuntimes(f.store, { current: { config: f.config, digest: 'test' } }, new Scheduler(f.config.concurrency), {}, models, {}, [], adapterTarget('node'), f.events, 'another-project')
+  const old = runtimes.get(f.project.id)
+  const close = old.agents.close.bind(old.agents)
+  let release, entered
+  const blocked = new Promise(resolve => { release = resolve })
+  const closing = new Promise(resolve => { entered = resolve })
+  old.agents.close = async () => { await close(); entered(); await blocked }
+  try {
+    runtimes.startIdleEviction(20)
+    await closing
+    const fresh = runtimes.get(f.project.id)
+    assert.notEqual(fresh, old)
+    // Prevent a second idle eviction while the old close finishes.
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'new input')
+    release()
+    await delay(40)
+    assert.equal(runtimes.get(f.project.id), fresh)
+    fresh.agents.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(requests, 1)
+  } finally { release(); await runtimes.close() }
+})
+
+
+test('projection reset HTTP and OpenAPI accept only implemented stages', async t => {
+  const f = await fixture(t)
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  try {
+    const path = '/api/v1/agents/{agent_id}/context/projection/reset'
+    const spec = (await app.inject({ url: '/api/v1/openapi.json' })).json()
+    assert.deepEqual(spec.paths[path].post.requestBody.content['application/json'].schema.properties.stages.items.enum, ['snip'])
+    for (const stages of [['snip'], undefined, ['microcompact'], ['context_collapse'], ['tool_result_budget']]) {
+      const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+      const response = await app.inject({ method: 'POST', url: `/api/v1/agents/${f.agent.id}/context/projection/reset`,
+        payload: { expected_context_revision: revision, ...(stages === undefined ? {} : { stages }) } })
+      assert.equal(response.statusCode, stages === undefined || stages[0] === 'snip' ? 200 : 400)
+      if (response.statusCode === 400) {
+        assert.equal(response.json().error.code, 'SCHEMA_INVALID')
+        assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, revision)
+      }
+    }
+  } finally { await app.close() }
+})
+
+test('unavailable Workspace retains the complete Skill catalog without failing new Runs', async t => {
+  const f = await fixture(t)
+  const { mkdir, writeFile, rename } = await import('node:fs/promises')
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  const root = f.store.listWorkspaces(f.project.id)[0].paths[0]
+  const workspace = join(root, 'skill-workspace'), offline = join(root, 'offline-workspace')
+  await mkdir(join(workspace, 'skills', 'fixture'), { recursive: true })
+  await writeFile(join(workspace, 'skills', 'fixture', 'SKILL.md'), '# Fixture\noriginal instructions')
+  f.store.createWorkspace(f.project.id, 'skills', [workspace], false)
+  let requests = 0
+  const models = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), async *stream() {
+    requests++
+    yield { type: 'text', text: 'done' }; yield { type: 'end', reason: 'stop' }
+  } }
+  const notices = []
+  const emit = f.events.emit.bind(f.events)
+  f.events.emit = (...args) => { if (args[2] === 'runtime.notice') notices.push(args[3]); emit(...args) }
+  const runtimes = new ProjectRuntimes(f.store, { current: { config: f.config, digest: 'test' } }, new Scheduler(f.config.concurrency), {}, models, {}, [], adapterTarget('node'), f.events, f.project.id, () => true)
+  try {
+    const runtime = runtimes.get(f.project.id)
+    const before = runtime.capabilitiesDigest(), definitions = runtime.registry.list()
+    assert.ok(definitions.some(entry => entry.id === 'skill:fixture'))
+    await rename(workspace, offline)
+    runtime.refreshSkills()
+    assert.deepEqual(runtime.registry.list(), definitions)
+    assert.equal(runtime.capabilitiesDigest(), before)
+    assert.ok(notices.some(notice => notice.code === 'skill_refresh_failed'))
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'go')
+    runtime.agents.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(requests, 1)
+    await rename(offline, workspace)
+    await writeFile(join(workspace, 'skills', 'fixture', 'SKILL.md'), '# Fixture\nupdated instructions')
+    runtime.refreshSkills()
+    assert.notEqual(runtime.capabilitiesDigest(), before)
+    assert.ok(notices.some(notice => notice.code === 'snapshot_required'))
+    assert.ok(runtime.registry.list().find(entry => entry.id === 'skill:fixture').promptText.includes('updated instructions'))
+  } finally { await runtimes.close() }
 })

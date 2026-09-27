@@ -355,3 +355,30 @@ test('OpenAI and Anthropic SSE retain real cache accounting and distinguish omit
     }
   }
 })
+
+
+test('active profile cache controls remain effective and are not warned as unsupported', async () => {
+  const { ConfigRuntime } = await import('../src/config/runtime.ts')
+  const { resolveProfile } = await import('../src/runtime/profile.ts')
+  const c = config('@ai-sdk/anthropic', 'anthropic')
+  delete c.providerPromptCache
+  const profile = structuredClone(resolveProfile(c).value)
+  c.modelHarnessProfiles = { fixture: profile }
+  c.providers.openai.models['gpt-5'].harnessProfile = 'fixture'
+  profile.cache.enabledByDefault = true
+  profile.cache.minimumEligiblePrefixTokens = 1
+  profile.cache.maximumBreakpoints = 1
+  const validation = new ConfigRuntime('.').validate(JSON.stringify(c))
+  assert.equal(validation.valid, true)
+  const warnings = validation.warnings.filter(warning => warning.path.startsWith('/modelHarnessProfiles/fixture/cache'))
+  assert.deepEqual(warnings.map(warning => warning.path), ['/modelHarnessProfiles/fixture/cache/segmentStability'])
+  assert.equal(compileModelRequest(request(), c).cachePlan.breakpoints.length, 1)
+  profile.cache.maximumBreakpoints = 0
+  assert.deepEqual(compileModelRequest(request(), c).cachePlan.breakpoints, [])
+  profile.cache.maximumBreakpoints = 1
+  profile.cache.minimumEligiblePrefixTokens = 100000
+  assert.deepEqual(compileModelRequest(request(), c).cachePlan.breakpoints, [])
+  profile.cache.minimumEligiblePrefixTokens = 1
+  profile.cache.enabledByDefault = false
+  assert.equal(compileModelRequest(request(), c).cachePlan.mode, 'off')
+})

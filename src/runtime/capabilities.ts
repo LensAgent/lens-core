@@ -109,7 +109,7 @@ export class CapabilityRegistry {
    * values for the same global field, and the handshake check comparing readiness against
    * `subscription.ready` could never pass for a Project whose Skills differed from the default
    * one's: a permanent resync loop rather than a transient mismatch. A changed Skill is still
-   * visible through `metadata_revision` and the Agent's Assignment digest.
+   * visible through `project_capabilities_digest` and Project-scoped Snapshot invalidation.
    */
   contractManifests(): readonly AdapterManifest[] {
     const contract = new Set(this.list().filter((definition) => definition.kind !== 'skill').map((definition) => definition.id))
@@ -155,10 +155,10 @@ export class CapabilityRegistry {
   async execute(invocation: CapabilityInvocation, validationArguments: Json = invocation.arguments): Promise<CapabilityOutput> {
     const entry = this.#validated(invocation.capabilityId, validationArguments)
     const output = await entry.adapter.execute(invocation)
-    if (entry.validateOutput !== undefined) {
+    if (entry.validateOutput !== undefined && output.outcome !== 'failed') {
       const content = jsonObject(output.content)
       const structured = content?.structured_content
-      if (structured !== undefined && !entry.validateOutput(structured)) {
+      if (structured === undefined || !entry.validateOutput(structured)) {
         fail('RESULT_NORMALIZATION_FAILED', 422, 'Capability output does not match the declared Schema.')
       }
     }

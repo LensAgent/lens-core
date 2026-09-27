@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
-import { readFile, rename, writeFile } from 'node:fs/promises'
+import { readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path'
 import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv'
 import { canonicalize } from 'json-canonicalize'
@@ -36,6 +36,7 @@ export interface ConfigDocument {
   readonly active_config_digest: string
   readonly file_valid: boolean
   readonly validation_errors: readonly Json[]
+  readonly validation_warnings: readonly Json[]
   readonly applied_hot: readonly string[]
   readonly pending_restart: readonly string[]
 }
@@ -46,6 +47,8 @@ export class ConfigRuntime {
   #snapshot: ConfigSnapshot | undefined
   #watcher: FSWatcher | undefined
   #reloadTail: Promise<void> = Promise.resolve()
+  #source: string | null = null
+  #onChange: ((snapshot: ConfigSnapshot) => void) | undefined
 
   constructor(root: string, path = 'config/lens.jsonc') {
     this.path = resolve(root, path)
@@ -62,11 +65,13 @@ export class ConfigRuntime {
     try {
       source = await readFile(this.path, 'utf8')
     } catch (error) {
+      this.#source = null
       fail('CONFIG_INVALID', 503, 'The configuration file could not be read.', { reason: message(error) })
     }
+    this.#source = source
     const previous = this.#snapshot
     const fileDigest = hash(source)
-    if (previous?.fileDigest === fileDigest) return previous
+    if (previous?.fileDigest === fileDigest && previous.error === null) return previous
     const candidate = this.parse(source)
     const config = previous === undefined ? candidate : effective(previous.config, candidate)
     const next: ConfigSnapshot = {
@@ -80,6 +85,12 @@ export class ConfigRuntime {
       error: null
     }
     this.#snapshot = next
+    if (previous !== undefined) {
+      try { this.#onChange?.(next) } catch {
+        this.#snapshot = { ...next, error: 'CONFIG_APPLY_FAILED', appliedHot: [] }
+        fail('CONFIG_APPLY_FAILED', 503, 'Configuration was saved but could not be applied.')
+      }
+    }
     return next
   }
 
@@ -110,53 +121,55 @@ export class ConfigRuntime {
     return document
   }
 
-  validate(source: string): { readonly valid: boolean; readonly normalized_digest: string | null; readonly errors: readonly Json[] } {
+  validate(source: string): { readonly valid: boolean; readonly normalized_digest: string | null; readonly errors: readonly Json[]; readonly warnings: readonly Json[] } {
     try {
       const config = this.parse(source)
-      return { valid: true, normalized_digest: hash(canonicalize(config)), errors: [] }
+      return { valid: true, normalized_digest: hash(canonicalize(config)), errors: [], warnings: unsupportedSettings(config) }
     } catch (error) {
-      return { valid: false, normalized_digest: null, errors: validationDetails(error) }
+      return { valid: false, normalized_digest: null, errors: validationDetails(error), warnings: [] }
     }
   }
 
-  replace(source: string, expectedFileDigest: string): Promise<ConfigSnapshot> {
-    if (expectedFileDigest !== this.current.fileDigest) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
-    // Resolved against the file, because the document the client edited was rendered from the file.
-    // Using the effective config would fail to restore a secret belonging to a restart-only setting
-    // that has been saved but not yet applied -- the placeholder would be written as the value.
-    const persisted = restoreSecrets(source, this.current.fileConfig)
-    this.parse(persisted)
+  replace(source: string, expectedFileDigest: string, authorize: () => void | Promise<void> = () => {}): Promise<ConfigSnapshot> {
     const operation = this.#reloadTail.then(async () => {
+      await authorize()
+      const currentSource = await readFile(this.path, 'utf8')
+      if (expectedFileDigest !== hash(currentSource)) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
+      this.parse(source)
       const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temporary, persisted, 'utf8')
-      await rename(temporary, this.path)
-      return this.load()
+      try {
+        await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
+        await authorize()
+        if (expectedFileDigest !== hash(await readFile(this.path, 'utf8'))) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
+        await rename(temporary, this.path)
+        return await this.load()
+      } finally { await rm(temporary, { force: true }) }
     })
     this.#reloadTail = operation.then(() => undefined, () => undefined)
     return operation
   }
 
   start(onChange: (snapshot: ConfigSnapshot) => void): void {
+    this.#onChange = onChange
     this.#watcher = watch(dirname(this.path), (_event, filename) => {
       if (filename !== null && filename !== basename(this.path)) return
       this.#reloadTail = this.#reloadTail.then(async () => {
         try {
-          const previous = this.current
-          const next = await this.load()
-          if (next !== previous) onChange(next)
+          await this.load()
         } catch (error) {
           const current = this.current
-          const source = await readFile(this.path, 'utf8').catch(() => '')
+          const source = await readFile(this.path, 'utf8').catch(() => null)
+          this.#source = source
           const next: ConfigSnapshot = {
             ...current,
-            fileDigest: hash(source),
+            fileDigest: hash(source ?? ''),
             metadataRevision: current.metadataRevision + 1,
             error: message(error)
           }
           this.#snapshot = next
-          onChange(next)
+          try { onChange(next) } catch { /* Snapshot retains the visible application error. */ }
         }
-      })
+      }).catch(() => undefined)
     })
   }
 
@@ -165,33 +178,23 @@ export class ConfigRuntime {
     this.#watcher = undefined
   }
 
-  publicConfig(): Json {
-    return redact(this.current.config) as Json
-  }
-
-  /** The file as a client should see it: every saved setting, with secrets redacted. */
-  publicFileConfig(): Json {
-    return redact(this.current.fileConfig) as Json
-  }
-
   document(): ConfigDocument {
     const snapshot = this.current
-    // Rendered from the file, not the effective config, so a restart-only setting that has been
-    // saved is visible and survives the next read/modify/write.
-    const content = snapshot.error === null ? `${JSON.stringify(this.publicFileConfig(), null, 2)}\n` : null
+    const content = this.#source
     return {
       content,
       content_omitted: content === null,
       // Documented as a decimal string, like the revisions, so a client never has to guess
       // whether a large size arrived as a number.
-      file_size_bytes: String(content === null ? 0 : Buffer.byteLength(content)),
+      file_size_bytes: String(Buffer.byteLength(content ?? '')),
       file_digest: snapshot.fileDigest,
       active_config_digest: snapshot.digest,
-      file_valid: snapshot.error === null,
+      file_valid: snapshot.error === null && content !== null,
       // `SchemaIssue` carries a path and a stable code beside the message.
-      validation_errors: snapshot.error === null
+      validation_errors: snapshot.error === null && content !== null
         ? []
-        : [{ path: '/', code: 'CONFIG_INVALID', message: snapshot.error }],
+        : [{ path: '/', code: 'CONFIG_INVALID', message: snapshot.error ?? 'The configuration file could not be read.' }],
+      validation_warnings: unsupportedSettings(snapshot.fileConfig),
       applied_hot: snapshot.appliedHot,
       pending_restart: snapshot.pendingRestart
     }
@@ -206,51 +209,6 @@ export function resolveSecret(value: string | { readonly env: string; readonly o
     fail('MODEL_CREDENTIAL_MISSING', 503, `Environment variable ${value.env} is required.`)
   }
   return secret
-}
-
-function redact(value: unknown, key = '', headerValue = false): unknown {
-  if (typeof value === 'string' && (key === 'apiKey' || headerValue)) return '[redacted]'
-  if (Array.isArray(value)) return value.map((entry) => redact(entry, '', headerValue))
-  if (typeof value !== 'object' || value === null) return value
-  return Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => [
-    entryKey,
-    redact(entry, entryKey, headerValue || key === 'headers')
-  ]))
-}
-
-function restoreSecrets(source: string, current: HarnessConfig): string {
-  const candidate = parse(source) as unknown
-  if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) return source
-  let changed = false
-  const document = candidate as Record<string, unknown>
-  const providers = record(document.providers)
-  for (const [providerId, provider] of Object.entries(providers ?? {})) {
-    const options = record(record(provider)?.options)
-    if (options?.apiKey !== '[redacted]') continue
-    const existing = current.providers[providerId]?.options.apiKey
-    if (existing !== undefined) {
-      options.apiKey = existing
-      changed = true
-    }
-  }
-  const servers = record(document.mcpServers)
-  for (const [serverId, server] of Object.entries(servers ?? {})) {
-    const headers = record(record(server)?.headers)
-    if (headers === null) continue
-    for (const [name, value] of Object.entries(headers)) {
-      if (value !== '[redacted]') continue
-      const existing = current.mcpServers?.[serverId]?.headers?.[name]
-      if (existing !== undefined) {
-        headers[name] = existing
-        changed = true
-      }
-    }
-  }
-  return changed ? `${JSON.stringify(document, null, 2)}\n` : source
-}
-
-function record(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
 }
 
 function hash(value: string): string {
@@ -399,4 +357,21 @@ function appliedHot(current: HarnessConfig, candidate: HarnessConfig): readonly 
     .filter((key) => !restartOnly.has(key))
     .filter((key) => JSON.stringify(current[key as keyof HarnessConfig]) !== JSON.stringify(candidate[key as keyof HarnessConfig]))
     .sort()
+}
+
+function unsupportedSettings(config: HarnessConfig): Json[] {
+  const warnings: Json[] = []
+  const warn = (path: string): void => { warnings.push({ path, code: 'CONFIG_NOT_IMPLEMENTED', message: 'This setting is accepted for existing files but does not control runtime behavior.' }) }
+  if (config.capabilityInput !== undefined) warn('/capabilityInput')
+  if (config.contextProjection !== undefined) warn('/contextProjection')
+  for (const [id, profile] of Object.entries(config.modelHarnessProfiles ?? {})) {
+    const root = `/modelHarnessProfiles/${id}`
+    warn(`${root}/context/segmentOrder`)
+    warn(`${root}/semantics/structuredOutput`)
+    warn(`${root}/semantics/toolDescriptionStyle`)
+    warn(`${root}/semantics/recoveryConstraints/preserveReasoningState`)
+    warn(`${root}/cache/segmentStability`)
+    if (profile.ptc !== undefined) warn(`${root}/ptc`)
+  }
+  return warnings
 }

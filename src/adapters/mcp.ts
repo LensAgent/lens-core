@@ -70,7 +70,8 @@ export class McpClient {
     const id = randomUUID()
     const controller = new AbortController()
     const onAbort = (): void => controller.abort(signal?.reason)
-    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted === true) onAbort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
     const timeout = setTimeout(() => controller.abort(new Error('MCP request timed out.')), this.config.timeoutMs ?? 30000)
     try {
       let response: Response
@@ -105,12 +106,8 @@ export class McpClient {
         if (signal?.aborted === true) throw signal.reason
         fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} could not be reached.`, { cause: error instanceof Error ? error.message : String(error) })
       }
-      const source = await boundedText(response, this.config.outputLimitBytes ?? 1048576)
-      const envelopes = response.headers.get('content-type')?.includes('text/event-stream') === true
-        ? sseData(source).map(parseEnvelope)
-        : [parseEnvelope(source)]
-      const document = envelopes.find((entry) => entry.id === id)
-      if (document === undefined || document.jsonrpc !== '2.0') fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned an invalid JSON-RPC response.`)
+      const document = await boundedEnvelope(response, this.config.outputLimitBytes ?? 1048576, id)
+      if (document === undefined || document.jsonrpc !== '2.0' || document.id !== id) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned an invalid JSON-RPC response.`)
       if (document.error !== undefined) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned a JSON-RPC error.`, { error: jsonValue(document.error) })
       if (!response.ok) fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} returned HTTP ${response.status}.`)
       if (!Object.hasOwn(document, 'result')) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned no result.`)
@@ -132,12 +129,10 @@ export class McpAdapter implements CapabilityAdapter {
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const separator = invocation.capabilityId.indexOf('/', 4)
     if (separator < 0) fail('CAPABILITY_NOT_FOUND', 404, 'The MCP Capability ID is invalid.')
-    const input = object(invocation.arguments)
-    const argumentsValue = input.arguments === undefined ? invocation.arguments : jsonValue(input.arguments)
-    const answer = input.answer === undefined ? undefined : jsonValue(input.answer)
-    const prompt = input.prompt === undefined ? undefined : object(input.prompt)
+    const answer = invocation.continuation?.answer
+    const prompt = invocation.continuation?.prompt === undefined ? undefined : object(invocation.continuation.prompt)
     const requestState = prompt?.request_state === undefined ? undefined : string(prompt.request_state)
-    return output(await this.client.call(invocation.capabilityId.slice(separator + 1), argumentsValue, answer, requestState, invocation.signal))
+    return output(await this.client.call(invocation.capabilityId.slice(separator + 1), invocation.arguments, answer, requestState, invocation.signal))
   }
 }
 
@@ -231,10 +226,40 @@ function resolveHeaders(serverId: string, headers: NonNullable<NonNullable<Harne
   return result
 }
 
-async function boundedText(response: Response, limit: number): Promise<string> {
-  const bytes = Buffer.from(await response.arrayBuffer())
-  if (bytes.byteLength > limit) fail('MCP_PROTOCOL_ERROR', 502, 'MCP response exceeded its configured limit.')
-  return bytes.toString()
+async function boundedEnvelope(response: Response, limit: number, id: string): Promise<Record<string, unknown> | undefined> {
+  const reader: ReadableStreamDefaultReader<Uint8Array> | undefined = response.body?.getReader()
+  if (reader === undefined) return undefined
+  const decoder = new TextDecoder()
+  const sse = response.headers.get('content-type')?.includes('text/event-stream') === true
+  let received = 0
+  let source = ''
+  let trailingCr = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      received += value?.byteLength ?? 0
+      if (received > limit) fail('MCP_PROTOCOL_ERROR', 502, 'MCP response exceeded its configured limit.')
+      let text = trailingCr + decoder.decode(value, { stream: !done })
+      trailingCr = !done && text.endsWith('\r') ? '\r' : ''
+      if (trailingCr) text = text.slice(0, -1)
+      source += sse ? text.replaceAll('\r\n', '\n').replaceAll('\r', '\n') : text
+      if (sse) {
+        let end: number
+        while ((end = source.indexOf('\n\n')) >= 0) {
+          const block = source.slice(0, end)
+          source = source.slice(end + 2)
+          for (const data of sseData(block)) {
+            const document = parseEnvelope(data)
+            if (document.id === id) return document
+          }
+        }
+      }
+      if (done) return sse ? undefined : parseEnvelope(source)
+    }
+  } finally {
+    try { await reader.cancel() } catch { /* A failed/aborted stream is already closed. */ }
+    reader.releaseLock()
+  }
 }
 
 function sseData(source: string): readonly string[] {

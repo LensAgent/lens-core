@@ -9,6 +9,7 @@ export interface CapabilityDefinition {
   readonly effect: EffectScope
   readonly adapterId: string
   readonly loadMode: 'eager' | 'deferred'
+  /** Adapter metadata, not a universal byte cap; concrete adapters enforce their own limits. */
   readonly outputLimitBytes: number
   readonly defaultAssignment?: 'all_new_agents' | 'configured' | 'none'
   readonly kind?: 'tool' | 'slash_command' | 'skill'
@@ -21,6 +22,7 @@ export interface CapabilityInvocation {
   readonly agentId: string | null
   readonly capabilityId: string
   readonly arguments: Json
+  readonly continuation?: { readonly prompt?: Json; readonly answer?: Json }
   readonly workspacePaths: readonly string[]
   // Identifies the Workspace to the Executor, which keys its file history on
   // (workspace_id, call_id). Paths alone are not enough: they are mutable and multi-root.

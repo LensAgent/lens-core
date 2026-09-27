@@ -1,3 +1,4 @@
+import { once } from 'node:events'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 
 interface Pending {
@@ -15,9 +16,13 @@ export class LspProcess {
   #initialized = false
   #closed = false
   #closing: Promise<void> | undefined
+  #writeTail: Promise<void> = Promise.resolve()
+  #queuedBytes = 0
+  readonly #lifetime = new AbortController()
 
-  constructor(command: string, args: readonly string[], cwd: string, readonly maxFrameBytes: number, readonly maxBufferBytes: number) {
+  constructor(command: string, args: readonly string[], cwd: string, readonly maxFrameBytes: number, readonly maxBufferBytes: number, readonly requestTimeoutMs = 30000) {
     this.#child = spawn(command, args, { cwd, env: processEnvironment(), shell: false, windowsHide: true })
+    this.#child.stderr.resume()
     this.#child.stdout.on('data', (chunk: Buffer) => this.#receive(chunk))
     this.#child.stdin.on('error', () => this.#fail(lspError('LSP_SERVER_UNAVAILABLE', 'The LSP input stream failed.')))
     this.#child.once('error', () => this.#fail(lspError('LSP_SERVER_UNAVAILABLE', 'The LSP server could not start.')))
@@ -43,34 +48,37 @@ export class LspProcess {
   request(method: string, params: unknown, signal?: AbortSignal, allowClosing = false): Promise<unknown> {
     if (this.#closed || (this.#closing !== undefined && !allowClosing)) return Promise.reject(lspError('LSP_SERVER_UNAVAILABLE', 'The LSP session is closed.'))
     if (signal?.aborted === true) return Promise.reject(abortError(signal.reason))
+    if (this.#pending.size >= 128) return Promise.reject(lspError('LSP_PROTOCOL_ERROR', 'Too many pending LSP requests.'))
+    const deadline = new AbortController()
+    const timeout = setTimeout(() => deadline.abort(lspError('LSP_SERVER_UNAVAILABLE', 'The LSP request timed out.')), this.requestTimeoutMs)
+    signal = signal === undefined ? deadline.signal : AbortSignal.any([signal, deadline.signal])
     const id = this.#nextId++
     return new Promise((resolve, reject) => {
       const onAbort = (): void => {
         if (!this.#pending.delete(id)) return
-        try { this.notify('$/cancelRequest', { id }, allowClosing) } catch { /* The local cancellation remains authoritative. */ }
-        reject(abortError(signal?.reason))
+        void this.notify('$/cancelRequest', { id }, allowClosing).catch(() => undefined)
+        finish(() => reject(abortError(signal.reason)))
       }
       const finish = (operation: () => void): void => {
-        signal?.removeEventListener('abort', onAbort)
+        clearTimeout(timeout)
+        signal.removeEventListener('abort', onAbort)
         operation()
       }
       this.#pending.set(id, {
         resolve: (value) => finish(() => resolve(value)),
         reject: (error) => finish(() => reject(error))
       })
-      signal?.addEventListener('abort', onAbort, { once: true })
-      try {
-        this.#send({ jsonrpc: '2.0', id, method, params })
-      } catch (error) {
+      signal.addEventListener('abort', onAbort, { once: true })
+      void this.#send({ jsonrpc: '2.0', id, method, params }, signal).catch((error: unknown) => {
         this.#pending.delete(id)
         finish(() => reject(asError(error)))
-      }
+      })
     })
   }
 
-  notify(method: string, params: unknown, allowClosing = false): void {
+  async notify(method: string, params: unknown, allowClosing = false, signal?: AbortSignal): Promise<void> {
     if (this.#closed || (this.#closing !== undefined && !allowClosing)) throw lspError('LSP_SERVER_UNAVAILABLE', 'The LSP session is closed.')
-    this.#send({ jsonrpc: '2.0', method, params })
+    await this.#send({ jsonrpc: '2.0', method, params }, signal)
   }
 
   drainNotifications(): readonly unknown[] {
@@ -88,20 +96,30 @@ export class LspProcess {
     if (this.#initialized && !this.#closed) {
       const controller = new AbortController()
       const timeout = setTimeout(() => controller.abort(), 1000)
-      try { await this.request('shutdown', null, controller.signal, true) } catch { /* Process termination follows. */ }
+      try {
+        await this.request('shutdown', null, controller.signal, true)
+        await this.notify('exit', null, true, controller.signal)
+      } catch { /* Process termination follows. */ }
       finally { clearTimeout(timeout) }
-      try { this.notify('exit', null, true) } catch { /* The process may already be gone. */ }
     }
     await terminate(this.#child)
     this.#fail(lspError('LSP_SERVER_UNAVAILABLE', 'The LSP session was closed.'))
   }
 
-  #send(value: unknown): void {
-    if (!this.#child.stdin.writable) throw lspError('LSP_SERVER_UNAVAILABLE', 'The LSP server is not writable.')
+  #send(value: unknown, signal?: AbortSignal): Promise<void> {
     const content = Buffer.from(JSON.stringify(value))
-    if (content.byteLength > this.maxFrameBytes) throw lspError('LSP_PROTOCOL_ERROR', 'The LSP frame exceeds the configured limit.')
-    this.#child.stdin.write(`Content-Length: ${content.byteLength}\r\n\r\n`)
-    this.#child.stdin.write(content)
+    if (content.byteLength > this.maxFrameBytes) return Promise.reject(lspError('LSP_PROTOCOL_ERROR', 'The LSP frame exceeds the configured limit.'))
+    const frame = Buffer.concat([Buffer.from(`Content-Length: ${content.byteLength}\r\n\r\n`), content])
+    if (this.#queuedBytes + frame.byteLength > this.maxBufferBytes) return Promise.reject(lspError('LSP_PROTOCOL_ERROR', 'The LSP write queue is full.'))
+    this.#queuedBytes += frame.byteLength
+    const combined = signal === undefined ? this.#lifetime.signal : AbortSignal.any([signal, this.#lifetime.signal])
+    const operation = this.#writeTail.then(async () => {
+      combined.throwIfAborted()
+      if (!this.#child.stdin.writable) throw lspError('LSP_SERVER_UNAVAILABLE', 'The LSP server is not writable.')
+      if (!this.#child.stdin.write(frame)) await once(this.#child.stdin, 'drain', { signal: combined })
+    }).finally(() => { this.#queuedBytes -= frame.byteLength })
+    this.#writeTail = operation.catch(() => undefined)
+    return operation
   }
 
   #receive(chunk: Buffer): void {
@@ -141,7 +159,7 @@ export class LspProcess {
   #dispatch(message: Readonly<Record<string, unknown>>): void {
     if (typeof message.method === 'string') {
       if (typeof message.id === 'number' || typeof message.id === 'string') {
-        this.#send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Server-initiated requests are not supported.' } })
+        void this.#send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Server-initiated requests are not supported.' } }).catch((error: unknown) => this.#protocolFailure(asError(error).message))
       } else {
         const bytes = Buffer.byteLength(JSON.stringify(message))
         while (this.#notifications.length > 0 && (this.#notifications.length >= 128 || this.#notificationBytes + bytes > this.maxBufferBytes)) {
@@ -171,6 +189,7 @@ export class LspProcess {
   #fail(error: Error): void {
     if (this.#closed && this.#pending.size === 0) return
     this.#closed = true
+    this.#lifetime.abort(error)
     for (const pending of this.#pending.values()) pending.reject(error)
     this.#pending.clear()
   }
@@ -196,10 +215,12 @@ function processEnvironment(explicit: Readonly<Record<string, string>> = {}): No
 }
 
 async function terminate(child: ChildProcessWithoutNullStreams): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
   const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
   child.kill('SIGTERM')
-  const graceful = await Promise.race([closed.then(() => true), new Promise<false>((resolve) => setTimeout(() => resolve(false), 1000))])
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const graceful = await Promise.race([closed.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 1000) })])
+  if (timer !== undefined) clearTimeout(timer)
   if (!graceful) {
     child.kill('SIGKILL')
     await closed

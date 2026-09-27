@@ -1,4 +1,7 @@
-import { applyPurge } from '../runtime/cleanup.js'
+import { dirname } from 'node:path'
+import { once } from 'node:events'
+import { ConfigFiles } from '../config/files.js'
+import { applyPurge, commitPurge } from '../runtime/cleanup.js'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type HTTPMethods, type RouteHandlerMethod } from 'fastify'
 import { digest, expectedRevision, integer, jsonValue, optionalText, record, text } from '../core/codec.js'
 import { LensError, fail, type Json, type RuntimeEvent, type TrustedIngress } from '../core/domain.js'
@@ -40,6 +43,8 @@ interface RequestContext {
 
 export function createServer(dependencies: Dependencies): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 4 * 1024 * 1024, requestIdHeader: 'x-correlation-id', ajv: { customOptions: { removeAdditional: false } }, ...(dependencies.https === undefined ? {} : { https: dependencies.https }) })
+  let managedFiles: ConfigFiles | undefined
+  const files = (): ConfigFiles => managedFiles ??= new ConfigFiles(dirname(dependencies.config.path), [dependencies.config.path, dependencies.pair.path])
   const contexts = new WeakMap<FastifyRequest, RequestContext>()
   const starts = new WeakMap<FastifyRequest, number>()
   const specs: { readonly method: string; readonly path: string }[] = []
@@ -54,18 +59,28 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
         error_code: typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code : null
       })
     }
+    dependencies.observability.record('http', 'request_error', 'failed', 0, { status: failure.status, error_code: failure.code })
     void reply.status(failure.status).send({
       error: { code: failure.code, message: failure.message, retryable: retryableFailure(failure.status), details: failure.details },
       correlation_id: request.id
     })
   })
 
-  app.addHook('onRequest', async (request) => {
+  app.addHook('onRequest', async (request, reply) => {
     starts.set(request, performance.now())
     if (!request.url.startsWith('/api/v1/')) return
+    if (!dependencies.config.current.config.tls.enabled && !loopbackAddress(request.socket.remoteAddress)) {
+      fail('HTTPS_REQUIRED', 403, 'Remote clients must use HTTPS.')
+    }
     const readiness = dependencies.ready()
     if (readiness.mode !== 'full') fail('RUNTIME_NOT_READY', 503, 'Lens Core is not ready.', { blockers: readiness.blockers })
     const ingress = await dependencies.pair.authorize(request.headers, dependencies.config.current.config.tls.enabled ? 'https' : 'http', request.id)
+    const path = request.url.split('?')[0] ?? ''
+    const sensitive = path === '/api/v1/config' || path === '/api/v1/config/validate' || path.startsWith('/api/v1/config/files')
+    if (sensitive || !['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
+      if (!ingress.strongTrust) fail('STRONG_TRUST_REQUIRED', 403, 'This operation requires a strongly trusted client.')
+    }
+    if (sensitive) reply.header('Cache-Control', 'no-store')
     const projectId = resolveProjectId(request, dependencies.defaultProjectId)
     // Name the Project that was not found. An anonymous 404 here is indistinguishable from a
     // missing Route, and the id is supplied by the caller in a header, so echoing it back is
@@ -118,6 +133,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const bodySchema = requestBody(normalizedMethod, path)
     app.route({ method, url: path, handler, ...(bodySchema === null ? {} : { schema: { body: bodySchema } }) })
   }
+  const page = (request: FastifyRequest): ReturnType<typeof pageOptions> => pageOptions(request, dependencies.config.current.config.snapshot)
   const project = (request: FastifyRequest): string => {
     const context = contexts.get(request)
     if (context === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted ingress is missing.')
@@ -143,7 +159,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     // from, and readiness failure is exactly when it needs the distinction: without the identity
     // in the 503 the two look alike, and offering a hard kill on that basis can terminate an
     // unrelated process. `pid` is what the endpoint-owner lookup verifies against.
-    if (ready.mode !== 'full') return reply.status(503).send({ error: { code: 'RUNTIME_NOT_READY', message: 'Lens Core is not ready.', details: { blockers: ready.blockers, ...componentSummary() } } })
+    if (ready.mode !== 'full') return reply.status(503).send({ error: { code: 'RUNTIME_NOT_READY', message: 'Lens Core is not ready.', retryable: true, details: { blockers: ready.blockers, ...componentSummary() } } })
     return {
       data: {
         status: 'ready',
@@ -187,8 +203,32 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('PUT', '/api/v1/config', async (request) => {
     const input = body(request)
-    await dependencies.config.replace(text(input.content, 'content', 4 * 1024 * 1024), text(input.expected_file_digest, 'expected_file_digest'))
+    await dependencies.config.replace(text(input.content, 'content', 4 * 1024 * 1024), text(input.expected_file_digest, 'expected_file_digest'), () => dependencies.pair.requireStrong(request.headers))
     return { data: dependencies.config.document(), meta: configMeta(dependencies) }
+  })
+  route('GET', '/api/v1/access', (request) => ({ data: { client_id: contexts.get(request)?.ingress.clientId ?? null, strong_trust: contexts.get(request)?.ingress.strongTrust === true } }))
+  route('GET', '/api/v1/config/files', async () => ({ data: [{ id: 'lens', format: 'jsonc' }, { id: 'pair', format: 'json' }, ...(await files().list()).map(id => ({ id, format: id.endsWith('jsonc') ? 'jsonc' : 'json' }))] }))
+  route('GET', '/api/v1/config/files/:file_id', async (request) => {
+    const fileId = param(request, 'file_id')
+    if (fileId === 'lens') return { data: dependencies.config.document() }
+    if (fileId === 'pair') return { data: await dependencies.pair.document() }
+    return { data: await files().document(fileId) }
+  })
+  route('PUT', '/api/v1/config/files/:file_id', async (request) => {
+    const input = body(request)
+    const source = text(input.content, 'content', 4 * 1024 * 1024)
+    const expected = text(input.expected_file_digest, 'expected_file_digest')
+    const fileId = param(request, 'file_id')
+    if (fileId === 'lens') {
+      await dependencies.config.replace(source, expected, () => dependencies.pair.requireStrong(request.headers))
+      return { data: dependencies.config.document() }
+    }
+    if (fileId === 'pair') {
+      await dependencies.pair.replace(source, expected, request.headers)
+      return { data: { saved: true } }
+    }
+    await files().replace(fileId, source, expected, () => dependencies.pair.requireStrong(request.headers))
+    return { data: await files().document(fileId) }
   })
   route('GET', '/api/v1/config/options', (request) => ({ data: configOptions(dependencies, project(request)) }))
   route('GET', '/api/v1/capabilities', (request) => {
@@ -249,8 +289,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('POST', '/api/v1/tasks/:task_id/archive', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), true) }))
   route('POST', '/api/v1/tasks/:task_id/restore', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), false) }))
   route('DELETE', '/api/v1/tasks/:task_id', async (request) => {
-    const purged = dependencies.store.deleteTask(project(request), param(request, 'task_id'), queryRevision(request))
-    await applyPurge(purged, dependencies.artifacts, dependencies.executor)
+    const purged = await commitPurge(dependencies.executor, stateId => dependencies.store.deleteTask(project(request), param(request, 'task_id'), queryRevision(request), stateId))
+    if ([purged.purged_calls, purged.orphaned_artifact_paths].some(value => Array.isArray(value) && value.length > 0)) {
+      await applyPurge(project(request), dependencies.store, dependencies.artifacts, dependencies.executor)
+    }
     return { data: { ok: true } }
   })
   route('GET', '/api/v1/tasks/:task_id/sessions', (request) => ({ data: dependencies.store.listSessions(project(request), param(request, 'task_id'), page(request), query(request).archived === 'all') }))
@@ -271,7 +313,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       model_reasoning_effort: defaults.modelReasoningEffort,
       policy_preset: defaults.policyPreset,
       initial_prompt: initialPrompt ?? null,
-      initial_message: initialMessage ?? null
+      initial_message: initialMessage ?? null,
+      agent_name: optionalText(input.agent_name, 'agent_name', 256) ?? title
     }
     const command = ingressCommand(request, 'session.create', payload, 'SESSION_REQUEST_KEY_REQUIRED')
     const created = dependencies.store.createSessionWithAgent(projectId, {
@@ -392,8 +435,9 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('POST', '/api/v1/agents/:agent_id/context/preview', (request) => {
     const agent = dependencies.store.getAgent(project(request), param(request, 'agent_id'))
     const model = dependencies.models.resolve(stringValue(agent.model))
-    const prepared = dependencies.runtime(project(request)).context.prepare(project(request), param(request, 'agent_id'), dependencies.config.current.config, model.contextWindowTokens, model.profile)
-    if (prepared.sourceRevision !== expectedRevision(body(request).expected_context_revision)) fail('REVISION_CONFLICT', 409, 'The Context changed before preview.')
+    if (agent.context_revision !== expectedRevision(body(request).expected_context_revision)) fail('REVISION_CONFLICT', 409, 'The Context changed before preview.')
+    const source = dependencies.store.contextSource(project(request), param(request, 'agent_id'))
+    const prepared = dependencies.runtime(project(request)).context.prepareSource(source, dependencies.config.current.config, model.contextWindowTokens, model.profile)
     return { data: prepared }
   })
   route('POST', '/api/v1/agents/:agent_id/context/compact', async (request, reply) => ({ data: await dependencies.runtime(project(request)).agents.compact(
@@ -437,7 +481,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       arguments: argumentsValue
     }, 'DIRECT_REQUEST_KEY_REQUIRED')
     const replay = dependencies.store.ingressReplay(command)
-    if (replay !== null) return reply.status(202).send({ data: replay })
+    if (replay !== null) return reply.status(202).send({ data: dependencies.store.callSummary(project(request), stringValue(replay.id)) })
     const effect = dependencies.runtime(project(request)).registry.effect(capabilityId, argumentsValue)
     const call = dependencies.store.createCall(project(request), {
       workspaceId,
@@ -540,6 +584,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       model_reasoning_effort: defaults.modelReasoningEffort,
       policy_preset: defaults.policyPreset,
       focus: typeof input.focus === 'string' ? input.focus : null,
+      fork_context: jsonValue(input.fork_context),
+      initial_prompt: optionalText(input.initial_prompt, 'initial_prompt') ?? null,
       message: message ?? null
     }, 'IDEMPOTENCY_KEY_INVALID')
     const forkContext = input.fork_context
@@ -595,8 +641,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       meta: runtimeMeta(dependencies, projectId)
     }
   })
-  route('GET', '/api/v1/events', async (request, reply) => streamEvents(dependencies, contexts.get(request), reply, request))
-  route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats() } }))
+  route('GET', '/api/v1/events', async (request, reply) => streamEvents(dependencies, contexts.get(request), reply))
+  route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats(), observability: dependencies.observability.status() } }))
   // The three diagnostic windows are documented as RuntimeRecordWindow<T>, not bare arrays.
   // They are bounded in-process buffers with no replay, so `next_sequence` is the highest
   // sequence returned and `has_more` reports whether the window filled the requested limit.
@@ -606,14 +652,15 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/runtime/metrics', (_request, reply) => reply.type('text/plain; version=0.0.4').send(dependencies.observability.metrics()))
   route('GET', '/api/v1/runtime/operations', (request) => ({ data: { calls: dependencies.store.listCalls(project(request), { limit: dependencies.config.current.config.snapshot.pageSizeMax }, { state: 'RUNNING' }) } }))
   route('POST', '/api/v1/runtime/maintenance/run', async (request) => {
-    const purged = dependencies.store.purgeArchived(project(request), optionalText(body(request).before, 'before') ?? new Date().toISOString())
-    const files = await applyPurge(purged, dependencies.artifacts, dependencies.executor)
+    const before = optionalText(body(request).before, 'before') ?? new Date().toISOString()
+    const purged = await commitPurge(dependencies.executor, stateId => dependencies.store.purgeArchived(project(request), before, stateId))
+    const files = await applyPurge(project(request), dependencies.store, dependencies.artifacts, dependencies.executor)
     // purged_calls is an instruction for applyPurge, not part of the Route response.
     return { data: { purged_tasks: purged.purged_tasks, orphaned_artifact_paths: purged.orphaned_artifact_paths, files } }
   })
   route('GET', '/api/v1/runtime/storage', () => ({ data: dependencies.store.storageStats() }))
 
-  app.setNotFoundHandler((_request, reply) => reply.status(404).send({ error: { code: 'ROUTE_NOT_FOUND', message: 'The requested Route does not exist.', details: {} } }))
+  app.setNotFoundHandler((_request, reply) => reply.status(404).send({ error: { code: 'ROUTE_NOT_FOUND', message: 'The requested Route does not exist.', retryable: false, details: {} } }))
   return app
 }
 
@@ -699,13 +746,21 @@ function refreshCapabilities(dependencies: Dependencies, projectId: string, agen
   return dependencies.store.replaceCapabilities(projectId, agentId, capabilities, loaded)
 }
 
-async function streamEvents(dependencies: Dependencies, context: RequestContext | undefined, reply: FastifyReply, request: FastifyRequest): Promise<void> {
+async function streamEvents(dependencies: Dependencies, context: RequestContext | undefined, reply: FastifyReply): Promise<void> {
   if (context === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted ingress is missing.')
   const subscription = dependencies.events.subscribe(context.ingress.clientId, context.projectId)
   reply.hijack()
   reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive' })
   const controller = new AbortController()
-  request.raw.once('close', () => controller.abort())
+  const abort = (): void => controller.abort()
+  reply.raw.once('close', abort)
+  reply.raw.once('error', abort)
+  const drain = async (): Promise<void> => {
+    if (reply.raw.writableNeedDrain) await once(reply.raw, 'drain', {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(dependencies.config.current.config.sse.heartbeatIntervalMs)])
+    })
+    controller.signal.throwIfAborted()
+  }
   let sequence = 0
   /**
    * Writes one SSE frame. `kind` and `occurred_at` go in the JSON body, not only in the
@@ -733,11 +788,15 @@ async function streamEvents(dependencies: Dependencies, context: RequestContext 
     state_revision: String(dependencies.store.stateRevision()),
     ...runtimeMeta(dependencies, context.projectId)
   })
-  const heartbeat = setInterval(() => send('runtime.notice', { code: 'heartbeat', state_revision: String(dependencies.store.stateRevision()), ...runtimeMeta(dependencies, context.projectId) }), dependencies.config.current.config.sse.heartbeatIntervalMs)
+  const heartbeat = setInterval(() => {
+    if (!reply.raw.writableNeedDrain && !controller.signal.aborted) send('runtime.notice', { code: 'heartbeat', state_revision: String(dependencies.store.stateRevision()), ...runtimeMeta(dependencies, context.projectId) })
+  }, dependencies.config.current.config.sse.heartbeatIntervalMs)
   try {
     for (;;) {
+      await drain()
       const event = await subscription.next(controller.signal)
       if (event === null) break
+      await drain()
       send(event.type, {
         event_id: event.id,
         project_id: event.projectId,
@@ -747,10 +806,15 @@ async function streamEvents(dependencies: Dependencies, context: RequestContext 
         ...(jsonObject(event.payload) ? event.payload : { payload: event.payload })
       })
     }
+  } catch (error) {
+    if (!controller.signal.aborted) dependencies.observability.record('http', 'sse', 'failed', 0, { error_code: error instanceof Error && error.name === 'TimeoutError' ? 'SSE_BACKPRESSURE_TIMEOUT' : 'SSE_STREAM_FAILED' })
   } finally {
     clearInterval(heartbeat)
     subscription.close()
-    reply.raw.end()
+    reply.raw.off('close', abort)
+    reply.raw.off('error', abort)
+    if (reply.raw.writableNeedDrain) reply.raw.destroy()
+    else reply.raw.end()
   }
 }
 
@@ -760,6 +824,7 @@ function runtimeMeta(dependencies: Dependencies, projectId: string): Readonly<Re
     config_digest: dependencies.config.current.digest,
     pair_digest: dependencies.pair.pairDigest,
     runtime_contract_digest: dependencies.runtime(projectId).contractDigest(),
+    project_capabilities_digest: dependencies.runtime(projectId).capabilitiesDigest(),
     access_contract: accessContract(dependencies)
   }
 }
@@ -928,6 +993,7 @@ async function validateWorkspacePaths(dependencies: Dependencies, workspacePaths
   try {
     return await dependencies.executor.validatePaths(workspacePaths, undefined, createIfMissing)
   } catch (error) {
+    if (error instanceof LensError && error.code === 'SHARED_WORKSPACE_REQUIRED') throw error
     if (error instanceof ExecutorCallError && error.refused) {
       fail('WORKSPACE_PATH_INVALID', 422, error.message, { workspace_paths: [...workspacePaths] })
     }
@@ -1031,6 +1097,7 @@ function openapi(specs: readonly { readonly method: string; readonly path: strin
       [spec.method]: {
         operationId: operationId(spec.method, spec.path),
         parameters: parameters(spec.method, spec.path),
+        ...(spec.path.startsWith('/api/v1/') ? { security: [{ PairBearer: [] }] } : {}),
         ...(body === null ? {} : { requestBody: { required: true, content: { 'application/json': { schema: body } } } }),
         responses: responses(spec.method, spec.path)
       }
@@ -1041,24 +1108,31 @@ function openapi(specs: readonly { readonly method: string; readonly path: strin
     info: { title: 'Lens Core API', version: '1.0.0' },
     paths,
     components: {
+      securitySchemes: {
+        PairBearer: {
+          type: 'http',
+          scheme: 'bearer',
+          description: 'Pair credential issued by the local administrator. Send the client identity headers alongside Authorization: Bearer <credential>.'
+        }
+      },
       schemas: {
         Success: {
           type: 'object',
-          required: ['data'],
-          properties: { data: {}, meta: { type: 'object', additionalProperties: true } },
+          required: ['data', 'correlation_id'],
+          properties: { data: {}, correlation_id: { type: 'string' }, meta: { type: 'object', additionalProperties: true } },
           additionalProperties: false
         },
         Error: {
           type: 'object',
-          required: ['error'],
+          required: ['error', 'correlation_id'],
           properties: {
             error: {
               type: 'object',
-              required: ['code', 'message', 'details'],
-              properties: { code: { type: 'string' }, message: { type: 'string' }, details: {} },
+              required: ['code', 'message', 'details', 'retryable'],
+              properties: { code: { type: 'string' }, message: { type: 'string' }, retryable: { type: 'boolean' }, details: {} },
               additionalProperties: false
             },
-            request_id: { type: 'string' }
+            correlation_id: { type: 'string' }
           },
           additionalProperties: false
         }
@@ -1078,7 +1152,7 @@ function requestBody(method: string, path: string): Json | null {
   // not rejected before it reaches the handler.
   if (path === '/health/shutdown') return null
   if (path === '/api/v1/config/validate') return objectSchema({ content: { type: 'string', minLength: 1 } }, ['content'])
-  if (path === '/api/v1/config') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
+  if (path === '/api/v1/config' || path === '/api/v1/config/files/:file_id') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
   if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema, create_if_missing: booleanSchema }, ['name', 'workspace_paths'])
   if (path === '/api/v1/projects/:project_id') return objectSchema({ name: stringSchema, expected_revision: revisionSchema }, ['name', 'expected_revision'])
   if (path === '/api/v1/projects/browse/open') return objectSchema({ workspace_paths: stringArraySchema, path: stringSchema }, ['workspace_paths', 'path'])
@@ -1113,7 +1187,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path.endsWith('/context/reorder')) return objectSchema({ ordered_turn_group_ids: stringArraySchema, expected_context_revision: revisionSchema }, ['ordered_turn_group_ids', 'expected_context_revision'])
   if (path.endsWith('/context/projection/reset')) return objectSchema({
     expected_context_revision: revisionSchema,
-    stages: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: ['tool_result_budget', 'snip', 'microcompact', 'context_collapse'] } }
+    stages: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: ['snip'] } }
   }, ['expected_context_revision'])
   if (path.endsWith('/context/preview')) return objectSchema({ expected_context_revision: revisionSchema }, ['expected_context_revision'])
   if (path.endsWith('/context/compact')) return objectSchema({ expected_context_revision: revisionSchema, focus: stringSchema }, ['expected_context_revision'])
@@ -1198,25 +1272,26 @@ function idempotentRoute(method: string, path: string): boolean {
 }
 
 function responses(method: string, path: string): Json {
-  if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errorResponses() }
-  if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errorResponses() }
+  const errors = errorResponses(path.startsWith('/api/v1/'))
+  if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
+  if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
   if (path === '/api/v1/artifacts/:artifact_id') {
     const content = { 'application/octet-stream': { schema: { type: 'string', contentEncoding: 'binary' } } }
     return {
       '200': { description: 'Artifact bytes', content },
       '206': { description: 'Artifact byte range', content },
-      ...errorResponses()
+      ...errors
     }
   }
   const status = method === 'post' && (/\/projects$|\/workspaces$|\/tasks$|\/sessions$|\/agents$|\/subagents$|\/context-overrides$|\/context\/fork$|\/results\/:result_id\/include$/.test(path)) ? '201'
     : method === 'post' && (path === '/health/shutdown' || path.endsWith('/messages') || path === '/api/v1/calls' || path.endsWith('/subagent-messages') || path.endsWith('/subagent-broadcasts')) ? '202'
       : '200'
-  return { [status]: { description: 'Success', content: { 'application/json': { schema: { '$ref': '#/components/schemas/Success' } } } }, ...errorResponses() }
+  return { [status]: { description: 'Success', content: { 'application/json': { schema: { '$ref': '#/components/schemas/Success' } } } }, ...errors }
 }
 
-function errorResponses(): Readonly<Record<string, Json>> {
+function errorResponses(protectedRoute: boolean): Readonly<Record<string, Json>> {
   const response = { description: 'Error', content: { 'application/json': { schema: { '$ref': '#/components/schemas/Error' } } } }
-  return Object.fromEntries(['400', '403', '404', '409', '413', '416', '422', '428', '500', '502', '503'].map((status) => [status, response]))
+  return Object.fromEntries(['400', ...(protectedRoute ? ['401'] : []), '403', '404', '409', '413', '416', '422', '428', '500', '502', '503'].map((status) => [status, response]))
 }
 
 function operationId(method: string, path: string): string {
@@ -1319,7 +1394,7 @@ function retryableFailure(status: number): boolean {
 }
 
 function routePath(request: FastifyRequest): string {
-  return request.routeOptions.url ?? request.url.split('?')[0] ?? 'unknown'
+  return request.routeOptions.url ?? 'unmatched'
 }
 
 function idempotencyKey(request: FastifyRequest, missingCode: string): string {
@@ -1348,11 +1423,11 @@ function param(request: FastifyRequest, name: string): string {
   return text((request.params as Readonly<Record<string, unknown>>)[name], name, 256)
 }
 
-function page(request: FastifyRequest): { readonly cursor?: string; readonly limit: number } {
+function pageOptions(request: FastifyRequest, limits: { readonly pageSizeDefault: number; readonly pageSizeMax: number }): { readonly cursor?: string; readonly limit: number } {
   const values = query(request)
   const cursor = optionalText(values.cursor, 'cursor', 4096)
-  const rawLimit = values.limit === undefined ? 100 : typeof values.limit === 'string' ? Number(values.limit) : values.limit
-  const limit = Math.min(integer(rawLimit, 'limit', 1), 500)
+  const rawLimit = values.limit === undefined ? limits.pageSizeDefault : typeof values.limit === 'string' ? Number(values.limit) : values.limit
+  const limit = Math.min(integer(rawLimit, 'limit', 1), limits.pageSizeMax)
   return { ...(cursor === undefined ? {} : { cursor }), limit }
 }
 

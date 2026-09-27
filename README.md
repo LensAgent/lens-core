@@ -18,6 +18,13 @@ pnpm run dev
 
 默认配置模板位于 `config/lens.example.jsonc`。本地运行时复制为 `config/lens.jsonc`。配置与 `config/pair.json` 的相对路径均以进程 `cwd` 为根。
 
+客户端首次连接会登记未批准身份。本机管理员使用 `pnpm run pair:approve -- --client <client-id> --strong-trust` 批准并签发凭据；已安装包可执行 `node dist/entry/pair.js --client <client-id> --strong-trust`。省略 `--strong-trust` 签发只读客户端凭据。命令只返回一次凭据，管理员应通过受保护渠道交给客户端；再次签发会撤销旧凭据。
+
+在 Facet 侧栏输入凭据。凭据只保存在当前页面内存中，HTTP、Artifact 和 SSE 请求统一携带认证。Pair 记录的 `strongTrust` 默认关闭；单独设置 `isVerified` 或复制设备身份字段不能获得访问权限。强信任客户端可在 General 中编辑受管理配置文件原文，包括 Pair 信任记录；普通客户端不允许配置原文读取或修改，也不能启动 Agent/工具等可绕过配置权限的操作。配置原文不进入请求日志。
+
+配置文件接口列出 Core 主配置、Pair 文件，以及主配置所在目录中现有的非模板 JSON/JSONC 配置文件。其他配置保存后由其 owner 在重启时读取；API 不接受任意路径。远端组件的独立配置由该组件的本机管理员管理，不通过 Core 猜测远端文件路径。LAN 上传输凭据应使用 HTTPS。
+
+
 已安装包的入口与构建产物入口：
 
 ```bash
@@ -54,3 +61,5 @@ Executor 需要独立启动；`pnpm run dev` 不会自动启动它。
 ## 许可证
 
 本项目使用 [MIT License](./LICENSE)。
+
+本地 LSP 和工作区 Skills 要求在 `executor` 中显式设置 `sharedFilesystem: true`。Core 使用短暂的随机文件探针验证 Executor 能读取同一工作区，探针随后删除；未通过验证的路径不用于本地 Skills，LSP 请求明确失败。默认按远端文件系统处理。文件读、写、任意命令和 revert 在单 Core 调度器内使用保守的执行域锁，写操作串行、读操作可并发，不根据 Core 的 OS 猜测远端路径。该锁不约束其他 Core 或外部进程；未引入跨进程分布式锁或新的 RPC。

@@ -117,7 +117,7 @@ test('HTTP catalog and Agent edits use the effective Model list', async t => {
   const app = createHarnessServer({
     store: { getProject: () => ({ id: 'project' }), getAgent: () => agent, updateAgent: (_project, _agent, _revision, input) => { updated = input; return input } },
     config: { current: { config: c, digest: 'test', metadataRevision: 1 } },
-    pair: { authorize: async () => ({ clientId: 'fixture' }), metadataRevision: 1 },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }), metadataRevision: 1 },
     models: new AiModelGateway({ current: { config: c } }, adapterTarget('node')),
     observability: { record() {} }, defaultProjectId: 'project', runtime: () => ({ registry: { list: () => [] } }),
     ready: () => ({ mode: 'full', blockers: [] })

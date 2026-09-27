@@ -12,7 +12,7 @@ function listenForShutdown(server: LensRuntime): void {
   const close = (): void => {
     if (closing) return
     closing = true
-    void server.close().finally(() => process.exit(0))
+    void server.close().then(() => process.exit(0), () => process.exit(1))
   }
   // The graceful stop a process manager is expected to use: a request on the Server's control
   // path, not a signal. The signal handlers stay for an interactive terminal and for anything that

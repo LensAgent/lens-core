@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { digest, now } from './codec.js'
 import { fail, type TrustedIngress } from './domain.js'
@@ -22,6 +22,8 @@ interface PairRecord {
   readonly hardware_id: string | null
   readonly browser_fingerprint: string | null
   readonly isVerified: boolean
+  readonly strongTrust: boolean
+  readonly credentialHash: string | null
   readonly label: string | null
   readonly first_seen_at: string
   readonly last_seen_at: string
@@ -57,10 +59,10 @@ export class PairStore {
     await this.reload()
   }
 
-  start(onError?: (error: Error) => void): void {
+  start(onError?: (error: Error) => void, onReload?: () => void): void {
     this.#watcher = watch(dirname(this.path), (_event, filename) => {
       if (filename !== null && filename !== basename(this.path)) return
-      this.#writeTail = this.#writeTail.then(() => this.reload()).catch((error: unknown) => {
+      this.#writeTail = this.#writeTail.then(async () => { await this.reload(); onReload?.() }).catch((error: unknown) => {
         this.#metadataRevision += 1
         onError?.(error instanceof Error ? error : new Error(String(error)))
       })
@@ -85,24 +87,91 @@ export class PairStore {
     fail('CLIENT_ID_INVALID', 400, 'X-Lens-Client-Kind must be native or browser.')
   }
 
-  async authorize(headers: Headers, transport: 'http' | 'https', correlationId: string): Promise<TrustedIngress> {
+  async authorize(headers: Headers, transport: 'http' | 'https', correlationId: string, registerUnknown = true): Promise<TrustedIngress> {
+    await this.reload()
     const client = this.identify(headers)
     const record = this.#records.get(client.clientId)
     if (record?.isVerified !== true) {
-      if (record === undefined) await this.#appendUnknown(client)
+      if (record === undefined && registerUnknown) await this.#appendUnknown(client)
       fail('CLIENT_UNVERIFIED', 403, 'The client has not been verified.', { client_id: client.clientId })
     }
-    return { source: 'user', clientId: client.clientId, transport, correlationId }
+    const authorization = headers.authorization
+    const token = typeof authorization === 'string' && authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
+    if (record.credentialHash === null || !/^[A-Za-z0-9_-]{43}$/.test(token) || !timingSafeEqual(Buffer.from(record.credentialHash, 'hex'), Buffer.from(tokenHash(token), 'hex'))) {
+      fail('CLIENT_CREDENTIAL_INVALID', 401, 'A valid Pair credential is required.')
+    }
+    return { source: 'user', clientId: client.clientId, transport, correlationId, strongTrust: record.strongTrust }
+  }
+
+  async requireStrong(headers: Headers): Promise<void> {
+    // Called inside the write queue too; never enqueue registration behind that same write.
+    const ingress = await this.authorize(headers, 'http', 'configuration', false)
+    if (!ingress.strongTrust) fail('STRONG_TRUST_REQUIRED', 403, 'This operation requires a strongly trusted client.')
+  }
+
+  async document(): Promise<{ content: string; file_digest: string }> {
+    const content = await readFile(this.path, 'utf8')
+    return { content, file_digest: tokenHash(content) }
+  }
+
+  replace(source: string, expectedDigest: string, headers: Headers): Promise<void> {
+    const operation = this.#writeTail.then(async () => {
+      const check = async (): Promise<void> => {
+        await this.requireStrong(headers)
+        const current = await this.document()
+        if (current.file_digest !== expectedDigest) fail('CONFIG_CONFLICT', 409, 'The pair file changed.')
+      }
+      await check()
+      parsePair(source)
+      await this.#save(source, check)
+    })
+    this.#writeTail = operation.catch(() => undefined)
+    return operation
+  }
+
+  /** Local administration only: the credential is returned once, never stored in plaintext. */
+  issueCredential(clientId: string, strongTrust: boolean): Promise<string> {
+    const operation = this.#writeTail.then(async () => {
+      const records = await readPairFile(this.path)
+      const index = records.findIndex(record => record.client_id === clientId)
+      const current = records[index]
+      if (current === undefined) fail('CLIENT_NOT_FOUND', 404, 'Connect the client first to register its identity.')
+      const token = randomBytes(32).toString('base64url')
+      records[index] = { ...current, isVerified: true, strongTrust, credentialHash: tokenHash(token) }
+      await this.#save(`${JSON.stringify({ clients: records }, null, 2)}\n`)
+      return token
+    })
+    this.#writeTail = operation.then(() => undefined, () => undefined)
+    return operation
+  }
+
+  async #save(source: string, beforeCommit?: () => Promise<void>): Promise<void> {
+    const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
+      await beforeCommit?.()
+      await rename(temporary, this.path)
+      await this.reload()
+    } finally { await rm(temporary, { force: true }) }
   }
 
   async reload(): Promise<void> {
-    const next = await readPairFile(this.path)
+    let next: PairRecord[]
+    try { next = await readPairFile(this.path) } catch (error) {
+      for (const clientId of this.#records.keys()) this.onRevoked(clientId)
+      this.#records.clear()
+      this.#digest = ''
+      throw error
+    }
+    const nextDigest = tokenHash(JSON.stringify(next))
+    if (nextDigest === this.#digest) return
     const previous = this.#records
     this.#records = new Map(next.map((entry) => [entry.client_id, entry]))
-    this.#digest = digest(next.filter((entry) => entry.isVerified).map((entry) => entry.client_id).sort())
+    this.#digest = nextDigest
     this.#metadataRevision += 1
     for (const [clientId, record] of previous) {
-      if (record.isVerified && this.#records.get(clientId)?.isVerified !== true) this.onRevoked(clientId)
+      const current = this.#records.get(clientId)
+      if (record.isVerified && (current?.isVerified !== true || current.credentialHash !== record.credentialHash || current.strongTrust !== record.strongTrust)) this.onRevoked(clientId)
     }
   }
 
@@ -122,6 +191,8 @@ export class PairStore {
         hardware_id: identityValue.hardwareId,
         browser_fingerprint: identityValue.browserFingerprint,
         isVerified: false,
+        strongTrust: false,
+        credentialHash: null,
         label: null,
         first_seen_at: timestamp,
         last_seen_at: timestamp
@@ -129,7 +200,7 @@ export class PairStore {
       const source = `${JSON.stringify({ clients: records }, null, 2)}\n`
       if (Buffer.byteLength(source) > 1_048_576) fail('PAIR_FILE_CAPACITY', 503, 'The pair file reached its size limit.')
       const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temporary, source, 'utf8')
+      await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
       await rename(temporary, this.path)
       await this.reload()
     })
@@ -139,24 +210,30 @@ export class PairStore {
 }
 
 async function readPairFile(path: string): Promise<PairRecord[]> {
-  let document: unknown
-  try {
-    const source = await readFile(path, 'utf8')
-    if (Buffer.byteLength(source) > 1_048_576) fail('PAIR_FILE_CAPACITY', 503, 'The pair file reached its size limit.')
-    document = JSON.parse(source)
-  } catch (error) {
-    if (error instanceof Error && error.name === 'LensError') throw error
-    fail('PAIR_FILE_INVALID', 503, 'The pair file could not be loaded.')
-  }
-  if (typeof document !== 'object' || document === null || Array.isArray(document)) fail('PAIR_FILE_INVALID', 503, 'The pair file is invalid.')
-  const clients = (document as Readonly<Record<string, unknown>>).clients
-  if (!Array.isArray(clients) || clients.length > 4096) fail('PAIR_FILE_INVALID', 503, 'The pair file is invalid.')
-  return clients.map(pairRecord)
+  let source: string
+  try { source = await readFile(path, 'utf8') } catch { fail('PAIR_FILE_INVALID', 503, 'The pair file could not be loaded.') }
+  return parsePair(source)
 }
+
+function parsePair(source: string): PairRecord[] {
+  if (Buffer.byteLength(source) > 1_048_576) fail('PAIR_FILE_CAPACITY', 503, 'The pair file reached its size limit.')
+  let document: unknown
+  try { document = JSON.parse(source) } catch { fail('PAIR_FILE_INVALID', 400, 'The pair file is not valid JSON.') }
+  if (typeof document !== 'object' || document === null || Array.isArray(document)) fail('PAIR_FILE_INVALID', 400, 'The pair file is invalid.')
+  const clients = (document as Readonly<Record<string, unknown>>).clients
+  if (!Array.isArray(clients) || clients.length > 4096) fail('PAIR_FILE_INVALID', 400, 'The pair file is invalid.')
+  const records = clients.map(pairRecord)
+  if (new Set(records.map(record => record.client_id)).size !== records.length) fail('PAIR_FILE_INVALID', 400, 'Duplicate client identities.')
+  return records
+}
+
+function tokenHash(value: string): string { return createHash('sha256').update(value).digest('hex') }
 
 function pairRecord(value: unknown): PairRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) fail('PAIR_FILE_INVALID', 503, 'A pair record is invalid.')
   const row = value as Readonly<Record<string, unknown>>
+  if (row.strongTrust !== undefined && typeof row.strongTrust !== 'boolean') fail('PAIR_FILE_INVALID', 400, 'strongTrust must be a boolean.')
+  if (row.credentialHash !== undefined && row.credentialHash !== null && (typeof row.credentialHash !== 'string' || !/^[a-f0-9]{64}$/.test(row.credentialHash))) fail('PAIR_FILE_INVALID', 400, 'Invalid credential digest.')
   const kind = row.client_kind
   if (kind !== 'native' && kind !== 'browser') fail('PAIR_FILE_INVALID', 503, 'A pair client kind is invalid.')
   const label = row.label === null ? null : string(row.label, 'label', 256)
@@ -167,6 +244,8 @@ function pairRecord(value: unknown): PairRecord {
     hardware_id: nullableString(row.hardware_id),
     browser_fingerprint: nullableString(row.browser_fingerprint),
     isVerified: row.isVerified === true,
+    strongTrust: row.strongTrust === true,
+    credentialHash: typeof row.credentialHash === 'string' ? row.credentialHash : null,
     label,
     first_seen_at: string(row.first_seen_at, 'first_seen_at'),
     last_seen_at: string(row.last_seen_at, 'last_seen_at')

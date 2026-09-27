@@ -191,6 +191,7 @@ CREATE TABLE IF NOT EXISTS calls (
   provider_call_id TEXT,
   call_ordinal INTEGER CHECK (call_ordinal >= 0),
   input_json TEXT NOT NULL,
+  continuation_json TEXT,
   effect TEXT NOT NULL CHECK (effect IN ('read_only', 'workspace_write', 'external', 'full')),
   policy TEXT CHECK (policy IN ('read_only', 'workspace_write', 'external', 'ask', 'auto_approve', 'full_access')),
   state TEXT NOT NULL CHECK (state IN ('WAITING', 'QUEUED', 'RUNNING', 'TERMINAL')),
@@ -369,6 +370,14 @@ CREATE TABLE IF NOT EXISTS side_effect_ledgers (
   id TEXT PRIMARY KEY,
   step_id TEXT NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
   content TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS purge_cleanups (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  executor_state_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 ) STRICT;
 
