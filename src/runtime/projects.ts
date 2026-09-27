@@ -113,12 +113,20 @@ export class ProjectRuntimes {
     const definitionsDigest = (): string => digest(JSON.parse(JSON.stringify(registry.list())) as Json)
     const refreshSkills = (): void => {
       const previous = definitionsDigest()
-      registry.removeKind('skill')
       const paths = this.store.listWorkspaces(projectId).flatMap((workspace) => {
         const value = workspace.paths
         return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
       })
-      for (const capability of workspaceSkills(paths.filter(path => this.sharedWorkspace(path)))) registry.register(capability)
+      let skills: readonly RegisteredCapability[]
+      try {
+        skills = workspaceSkills(paths.filter(path => this.sharedWorkspace(path)))
+      } catch {
+        // Keep the last complete catalog when a Workspace temporarily becomes inaccessible.
+        this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'skill_refresh_failed', component: 'capabilities', message: 'Workspace Skills could not be refreshed; the previous catalog remains active.' })
+        return
+      }
+      registry.removeKind('skill')
+      for (const capability of skills) registry.register(capability)
       if (definitionsDigest() !== previous) {
         this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'snapshot_required', component: 'capabilities', project_capabilities_digest: definitionsDigest() })
       }

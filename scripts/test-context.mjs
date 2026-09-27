@@ -1777,3 +1777,43 @@ test('projection reset HTTP and OpenAPI accept only implemented stages', async t
     }
   } finally { await app.close() }
 })
+
+test('unavailable Workspace retains the complete Skill catalog without failing new Runs', async t => {
+  const f = await fixture(t)
+  const { mkdir, writeFile, rename } = await import('node:fs/promises')
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  const root = f.store.listWorkspaces(f.project.id)[0].paths[0]
+  const workspace = join(root, 'skill-workspace'), offline = join(root, 'offline-workspace')
+  await mkdir(join(workspace, 'skills', 'fixture'), { recursive: true })
+  await writeFile(join(workspace, 'skills', 'fixture', 'SKILL.md'), '# Fixture\noriginal instructions')
+  f.store.createWorkspace(f.project.id, 'skills', [workspace], false)
+  let requests = 0
+  const models = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), async *stream() {
+    requests++
+    yield { type: 'text', text: 'done' }; yield { type: 'end', reason: 'stop' }
+  } }
+  const notices = []
+  const emit = f.events.emit.bind(f.events)
+  f.events.emit = (...args) => { if (args[2] === 'runtime.notice') notices.push(args[3]); emit(...args) }
+  const runtimes = new ProjectRuntimes(f.store, { current: { config: f.config, digest: 'test' } }, new Scheduler(f.config.concurrency), {}, models, {}, [], adapterTarget('node'), f.events, f.project.id, () => true)
+  try {
+    const runtime = runtimes.get(f.project.id)
+    const before = runtime.capabilitiesDigest(), definitions = runtime.registry.list()
+    assert.ok(definitions.some(entry => entry.id === 'skill:fixture'))
+    await rename(workspace, offline)
+    runtime.refreshSkills()
+    assert.deepEqual(runtime.registry.list(), definitions)
+    assert.equal(runtime.capabilitiesDigest(), before)
+    assert.ok(notices.some(notice => notice.code === 'skill_refresh_failed'))
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'go')
+    runtime.agents.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(requests, 1)
+    await rename(offline, workspace)
+    await writeFile(join(workspace, 'skills', 'fixture', 'SKILL.md'), '# Fixture\nupdated instructions')
+    runtime.refreshSkills()
+    assert.notEqual(runtime.capabilitiesDigest(), before)
+    assert.ok(notices.some(notice => notice.code === 'snapshot_required'))
+    assert.ok(runtime.registry.list().find(entry => entry.id === 'skill:fixture').promptText.includes('updated instructions'))
+  } finally { await runtimes.close() }
+})
