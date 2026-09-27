@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { executorCapabilities, verifySharedWorkspace } from '../src/adapters/executor.ts'
+import { ExecutorClient, executorCapabilities, verifySharedWorkspace } from '../src/adapters/executor.ts'
+import { createServer } from '../src/http/server.ts'
 import { revertCapabilities } from '../src/adapters/revert.ts'
 import { claimsConflict } from '../src/runtime/capabilities.ts'
 import { Scheduler } from '../src/runtime/scheduler.ts'
@@ -45,4 +46,49 @@ test('LSP refuses unverified remote paths before resolving or spawning locally',
   const pool = new LspPool({ fixture: { command: 'must-not-start' } }, async () => { throw new Error('shared filesystem not verified') })
   await assert.rejects(pool.request('fixture', ['remote-only-path'], 'one', 'workspace/symbol', {}, new AbortController().signal), /not verified/)
   await pool.close()
+})
+
+test('local probe creation failures are shared-workspace errors before any remote read', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lens-probe-failure-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = join(root, 'file')
+  await writeFile(file, 'not a directory')
+  let reads = 0
+  for (const path of [join(root, 'missing'), file]) {
+    await assert.rejects(verifySharedWorkspace(path, async () => { reads++; return true }), { code: 'SHARED_WORKSPACE_REQUIRED', status: 409 })
+  }
+  assert.equal(reads, 0)
+  assert.deepEqual(await readdir(root), ['file'])
+})
+
+test('HTTP classifies actual shared probes separately from Executor transport failures', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lens-probe-http-'))
+  const config = { current: { config: { tls: { enabled: false }, executor: { address: '127.0.0.1:1', sharedFilesystem: true } } } }
+  const executor = await ExecutorClient.create(root, config)
+  let mode = 'missing', reads = 0
+  // Stub only RPC: validation, shared-path tracking and local probe I/O remain real.
+  t.mock.method(executor, 'call', async (method, input) => {
+    if (method === 'validateWorkspacePaths') return { resolved_paths: input.workspace_paths }
+    assert.equal(method, 'readFile')
+    reads++
+    if (mode === 'outage') throw new Error('transport unavailable')
+    return { content: mode === 'mismatch' ? 'different filesystem' : await readFile(input.path, 'utf8') }
+  })
+  const app = createServer({ config, executor,
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+    store: { getProject: () => ({ id: 'project' }), createProject: () => ({ id: 'created' }) },
+    runtime: () => ({}), defaultProjectId: 'project', observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
+  })
+  try {
+    for (const [scenario, status, code] of [['missing', 409, 'SHARED_WORKSPACE_REQUIRED'], ['mismatch', 409, 'SHARED_WORKSPACE_REQUIRED'], ['outage', 503, 'EXECUTOR_UNAVAILABLE'], ['success', 201, undefined]]) {
+      mode = scenario
+      const path = mode === 'missing' ? join(root, 'missing') : root
+      const response = await app.inject({ method: 'POST', url: '/api/v1/projects', payload: { name: 'test', workspace_paths: [path] } })
+      assert.equal(response.statusCode, status, response.body)
+      assert.equal(response.json().error?.code, code)
+      assert.equal(executor.sharedWorkspace(path), mode === 'success')
+      if (mode === 'missing') assert.equal(reads, 0)
+      assert.deepEqual(await readdir(root), [])
+    }
+  } finally { await app.close(); executor.close(); await rm(root, { recursive: true, force: true }) }
 })

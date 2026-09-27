@@ -256,10 +256,15 @@ function claims(capabilityId: string): readonly ResourceClaim[] {
 export async function verifySharedWorkspace(root: string, read: (path: string, expected: string) => Promise<boolean>): Promise<void> {
   let directory: string | undefined
   try {
-    directory = await mkdtemp(join(root, '.lens-shared-'))
-    const path = join(directory, 'probe')
     const expected = randomBytes(32).toString('hex')
-    await writeFile(path, expected, { mode: 0o600 })
+    let path: string
+    try {
+      directory = await mkdtemp(join(root, '.lens-shared-'))
+      path = join(directory, 'probe')
+      await writeFile(path, expected, { mode: 0o600 })
+    } catch {
+      fail('SHARED_WORKSPACE_REQUIRED', 409, 'Core could not create a shared Workspace probe.')
+    }
     if (!await read(path, expected)) fail('SHARED_WORKSPACE_REQUIRED', 409, 'Core and Executor do not share this Workspace.')
   } finally {
     if (directory !== undefined) await rm(directory, { recursive: true, force: true })
