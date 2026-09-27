@@ -91,7 +91,7 @@ test('configuration preserves exact source and serializes CAS with hot notificat
   assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
   assert.equal(results.find(r => r.status === 'rejected').reason.code, 'CONFIG_CONFLICT')
   await writeFile(f.config.path, source + '\n// external')
-  for (let i = 0; i < 100 && !f.config.document().content.endsWith('// external'); i++) await delay(10)
+  for (let i = 0; i < 100 && notifications.length < 3; i++) await delay(10)
   assert.ok(f.config.document().content.endsWith('// external'))
   assert.equal(notifications.length, 3)
 })
@@ -236,4 +236,19 @@ test('OpenAPI declares Pair bearer auth and 401 only on protected operations', a
     assert.equal(validate(denied.json()), true)
     assert.equal((await app.inject({ url: '/health/live' })).statusCode, 200)
   } finally { await app.close() }
+})
+
+
+test('main configuration staging preserves an intervening administrator edit', async t => {
+  const f = await fixture(t)
+  const external = f.source + '\n// administrator edit'
+  let checks = 0
+  await assert.rejects(f.config.replace(f.source + '\n// submitted edit', f.config.current.fileDigest, async () => {
+    if (++checks === 2) await writeFile(f.config.path, external)
+  }), { code: 'CONFIG_CONFLICT' })
+  assert.equal(await readFile(f.config.path, 'utf8'), external)
+  assert.ok(!(await readdir(f.root)).some(name => name.endsWith('.tmp')))
+  await f.config.load()
+  await f.config.replace(f.source, f.config.current.fileDigest)
+  assert.equal(await readFile(f.config.path, 'utf8'), f.source)
 })

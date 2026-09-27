@@ -140,6 +140,7 @@ export class ConfigRuntime {
       try {
         await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
         await authorize()
+        if (expectedFileDigest !== hash(await readFile(this.path, 'utf8'))) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
         await rename(temporary, this.path)
         return await this.load()
       } finally { await rm(temporary, { force: true }) }
