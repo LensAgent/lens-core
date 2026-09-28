@@ -4,7 +4,6 @@ import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { digest, now } from './codec.js'
 import { fail, type TrustedIngress } from './domain.js'
-import { qualifiesForAutoApproval } from './access-policy.js'
 
 type Headers = Readonly<Record<string, string | string[] | undefined>>
 
@@ -86,29 +85,11 @@ export class PairStore {
     fail('CLIENT_ID_INVALID', 400, 'X-Lens-Client-Kind must be native or browser.')
   }
 
-  /**
-   * Decides whether a caller may proceed, approving a local component on first contact.
-   *
-   * `peerAddress` is the raw socket address. A forwarded header cannot be used for this: it is supplied by the
-   * caller, so locality derived from one would be locality anyone could claim.
-   *
-   * A client already recorded unverified stays refused. Approval is a decision a person made, and revoking one
-   * must not be undone by the next request.
-   */
-  async authorize(
-    headers: Headers,
-    transport: 'http' | 'https',
-    correlationId: string,
-    peerAddress?: string
-  ): Promise<TrustedIngress> {
+  async authorize(headers: Headers, transport: 'http' | 'https', correlationId: string): Promise<TrustedIngress> {
     const client = this.identify(headers)
     const record = this.#records.get(client.clientId)
-    if (record === undefined && qualifiesForAutoApproval(client.kind, peerAddress, headers)) {
-      await this.#appendUnknown(client, true)
-      return { source: 'user', clientId: client.clientId, transport, correlationId }
-    }
     if (record?.isVerified !== true) {
-      if (record === undefined) await this.#appendUnknown(client, false)
+      if (record === undefined) await this.#appendUnknown(client)
       fail('CLIENT_UNVERIFIED', 403, 'The client has not been verified.', { client_id: client.clientId })
     }
     return { source: 'user', clientId: client.clientId, transport, correlationId }
@@ -125,7 +106,7 @@ export class PairStore {
     }
   }
 
-  #appendUnknown(identityValue: Identity, verified: boolean): Promise<void> {
+  #appendUnknown(identityValue: Identity): Promise<void> {
     const write = this.#writeTail.then(async () => {
       const records = await readPairFile(this.path)
       if (records.some((entry) => entry.client_id === identityValue.clientId)) {
@@ -140,9 +121,8 @@ export class PairStore {
         mac: identityValue.mac,
         hardware_id: identityValue.hardwareId,
         browser_fingerprint: identityValue.browserFingerprint,
-        isVerified: verified,
-        // Records how it came to be approved, so a person reviewing the file can tell it from their own decision.
-        label: verified ? 'Approved automatically: local native client' : null,
+        isVerified: false,
+        label: null,
         first_seen_at: timestamp,
         last_seen_at: timestamp
       })

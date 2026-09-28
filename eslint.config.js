@@ -25,11 +25,6 @@ export default defineConfig(
     rules: { '@typescript-eslint/require-await': 'off' }
   },
   {
-    // `describe` and `it` from node:test return promises the runner owns; flagging them adds `void` noise.
-    files: ['src/**/*.test.ts'],
-    rules: { '@typescript-eslint/no-floating-promises': 'off' }
-  },
-  {
     files: ['scripts/**/*.mjs'],
     extends: [tseslint.configs.disableTypeChecked],
     languageOptions: {

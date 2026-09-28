@@ -3,7 +3,6 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, 
 import { digest, expectedRevision, integer, jsonValue, optionalText, record, text } from '../core/codec.js'
 import { LensError, fail, type Json, type RuntimeEvent, type TrustedIngress } from '../core/domain.js'
 import type { PairStore } from '../core/access.js'
-import { loopbackAddress } from '../core/access-policy.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { Document, IngressCommand, Store } from '../store/store.js'
 import { ExecutorCallError } from '../adapters/executor.js'
@@ -66,14 +65,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     if (!request.url.startsWith('/api/v1/')) return
     const readiness = dependencies.ready()
     if (readiness.mode !== 'full') fail('RUNTIME_NOT_READY', 503, 'Lens Core is not ready.', { blockers: readiness.blockers })
-    const ingress = await dependencies.pair.authorize(
-      request.headers,
-      dependencies.config.current.config.tls.enabled ? 'https' : 'http',
-      request.id,
-      // The raw socket address, never `request.ip`: the latter honours forwarded headers, and a caller-supplied
-      // header must not be able to make a remote caller look local enough to approve itself.
-      request.socket.remoteAddress
-    )
+    const ingress = await dependencies.pair.authorize(request.headers, dependencies.config.current.config.tls.enabled ? 'https' : 'http', request.id)
     const projectId = resolveProjectId(request, dependencies.defaultProjectId)
     // Name the Project that was not found. An anonymous 404 here is indistinguishable from a
     // missing Route, and the id is supplied by the caller in a header, so echoing it back is
@@ -829,6 +821,13 @@ function requireLoopback(request: FastifyRequest): void {
   }
 }
 
+function loopbackAddress(address: string | undefined): boolean {
+  // Absent for a non-IP socket. Refusing is the safe answer: the caller cannot be shown to be local.
+  if (address === undefined) return false
+  // A dual-stack listener reports an IPv4 peer as `::ffff:127.0.0.1`.
+  const normalized = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+  return normalized === '::1' || /^127\./.test(normalized)
+}
 
 /**
  * CORE-15. 02A defines this as the catalog a client needs to offer model, reasoning-effort,
