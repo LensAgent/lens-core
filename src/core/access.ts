@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { digest, now } from './codec.js'
 import { fail, type TrustedIngress } from './domain.js'
+import { qualifiesForAutoApproval } from './access-policy.js'
 
 type Headers = Readonly<Record<string, string | string[] | undefined>>
 
@@ -87,20 +88,64 @@ export class PairStore {
     fail('CLIENT_ID_INVALID', 400, 'X-Lens-Client-Kind must be native or browser.')
   }
 
-  async authorize(headers: Headers, transport: 'http' | 'https', correlationId: string, registerUnknown = true): Promise<TrustedIngress> {
+  /**
+   * Decides whether a caller may proceed.
+   *
+   * A component running on this machine is admitted without anyone pairing it by hand. Judged on three things,
+   * each doing work: the connection arrives on loopback, the caller identifies itself as native, and nothing
+   * relayed the request. What the pair file can defend is the reasoning -- a local process running as this user
+   * could read the same files and run the same tools directly, so refusing it protects nothing, while a caller
+   * from another machine and a browser still require a person.
+   *
+   * A browser is excluded however local it is, because a page can reach 127.0.0.1 and a fingerprint is whatever
+   * the other end claims. Relayed requests are excluded because Facet proxies browser traffic from loopback, so
+   * without that condition Facet would lend its locality to every caller behind it.
+   *
+   * `strongTrust` is deliberately not granted this way. Raw configuration holds Provider credentials, and
+   * reaching it still requires a credential somebody issued on purpose, so the exemption buys ordinary API
+   * access and nothing more.
+   *
+   * `peerAddress` must be the raw socket address. A forwarded header is supplied by the caller, so locality
+   * derived from one would be locality anyone could claim.
+   */
+  async authorize(
+    headers: Headers,
+    transport: 'http' | 'https',
+    correlationId: string,
+    registerUnknown = true,
+    peerAddress?: string
+  ): Promise<TrustedIngress> {
     await this.reload()
     const client = this.identify(headers)
-    const record = this.#records.get(client.clientId)
+    // Evaluated per request, never stored. A record admitted locally must not let the same client in later from
+    // a browser, or through a proxy, without a credential.
+    const local = qualifiesForAutoApproval(client.kind, peerAddress, headers)
+    let record = this.#records.get(client.clientId)
+    if (record === undefined && local && registerUnknown) {
+      await this.#appendUnknown(client, true)
+      record = this.#records.get(client.clientId)
+    }
     if (record?.isVerified !== true) {
-      if (record === undefined && registerUnknown) await this.#appendUnknown(client)
+      if (record === undefined && registerUnknown) await this.#appendUnknown(client, false)
       fail('CLIENT_UNVERIFIED', 403, 'The client has not been verified.', { client_id: client.clientId })
     }
     const authorization = headers.authorization
     const token = typeof authorization === 'string' && authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
-    if (record.credentialHash === null || !/^[A-Za-z0-9_-]{43}$/.test(token) || !timingSafeEqual(Buffer.from(record.credentialHash, 'hex'), Buffer.from(tokenHash(token), 'hex'))) {
+    const credentialValid = record.credentialHash !== null
+      && /^[A-Za-z0-9_-]{43}$/.test(token)
+      && timingSafeEqual(Buffer.from(record.credentialHash, 'hex'), Buffer.from(tokenHash(token), 'hex'))
+    if (!credentialValid && !local) {
       fail('CLIENT_CREDENTIAL_INVALID', 401, 'A valid Pair credential is required.')
     }
-    return { source: 'user', clientId: client.clientId, transport, correlationId, strongTrust: record.strongTrust }
+    return {
+      source: 'user',
+      clientId: client.clientId,
+      transport,
+      correlationId,
+      // Strong trust follows the credential, not the network. A client granted it keeps it only while presenting
+      // the credential it was granted with.
+      strongTrust: record.strongTrust && credentialValid
+    }
   }
 
   async requireStrong(headers: Headers): Promise<void> {
@@ -175,7 +220,7 @@ export class PairStore {
     }
   }
 
-  #appendUnknown(identityValue: Identity): Promise<void> {
+  #appendUnknown(identityValue: Identity, verified: boolean): Promise<void> {
     const write = this.#writeTail.then(async () => {
       const records = await readPairFile(this.path)
       if (records.some((entry) => entry.client_id === identityValue.clientId)) {
@@ -190,10 +235,12 @@ export class PairStore {
         mac: identityValue.mac,
         hardware_id: identityValue.hardwareId,
         browser_fingerprint: identityValue.browserFingerprint,
-        isVerified: false,
+        isVerified: verified,
+        // Never strongly trusted and never given a credential by this path: an automatic approval grants
+        // ordinary API access, and anything more stays a deliberate act.
         strongTrust: false,
         credentialHash: null,
-        label: null,
+        label: verified ? 'Approved automatically: local native client' : null,
         first_seen_at: timestamp,
         last_seen_at: timestamp
       })
