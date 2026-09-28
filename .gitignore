@@ -83,3 +83,4 @@ Thumbs.db
 
 # Note: source, architecture, migration, and waste history documents remain tracked.
 Dockerfile
+waste/*
