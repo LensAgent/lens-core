@@ -66,7 +66,7 @@ const definitions: readonly CapabilityDefinition[] = [
 ]
 
 function definition(id: string, title: string, description: string, properties: Readonly<Record<string, Json>>, required: readonly string[], output: Readonly<Record<string, Json>>): CapabilityDefinition {
-  return { id, title, description, adapterId: 'web', effect: 'full', loadMode: 'deferred', defaultAssignment: 'all_new_agents', outputLimitBytes: responseLimit,
+  return { id, title, description, adapterId: 'web', effect: 'external', loadMode: 'deferred', defaultAssignment: 'all_new_agents', outputLimitBytes: responseLimit,
     inputSchema: { type: 'object', additionalProperties: false, properties, required },
     outputSchema: { type: 'object', additionalProperties: false, properties: output, required: Object.keys(output) } }
 }

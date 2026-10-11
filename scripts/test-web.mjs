@@ -3,8 +3,12 @@ import { test } from 'node:test'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { gzipSync } from 'node:zlib'
+import { readFileSync } from 'node:fs'
+import { URL } from 'node:url'
+import { parse } from 'jsonc-parser'
 import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
+import { decidePolicy } from '../src/runtime/policy.ts'
 import { webCapabilities, searchContent } from '../src/adapters/web.ts'
 
 const { AbortController, AbortSignal, Buffer, setTimeout } = globalThis
@@ -116,5 +120,15 @@ test('Search parser accepts JSON and SSE, joins text blocks and rejects service 
 test('Web schemas reject unknown fields and out-of-range input before network access', async () => {
   for (const args of [{ unexpected: true }, { timeout: 121 }, { format: 'pdf' }]) {
     await assert.rejects(invoke('http://127.0.0.1', args), { code: 'CAPABILITY_ARGUMENT_INVALID' })
+  }
+})
+
+test('Configured web policies admit both web tools while restricted network policies deny them', () => {
+  const config = parse(readFileSync(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
+  for (const [capabilityId, args] of [['web_search', { query: 'documentation' }], ['web_fetch', { url: 'https://example.com' }]]) {
+    const effect = registry.effect(capabilityId, args)
+    assert.equal(decidePolicy(config.policyPresets.Write.capabilities[capabilityId], effect).state, 'QUEUED')
+    assert.throws(() => decidePolicy('read_only', effect), { code: 'POLICY_DENIED' })
+    assert.throws(() => decidePolicy('workspace_write', effect), { code: 'POLICY_DENIED' })
   }
 })
