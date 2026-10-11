@@ -4,7 +4,7 @@
 
 ## 仓库与运行
 
-仓库根目录本身就是可安装、构建和运行的 Node.js 项目。文件、终端、Git 和搜索能力由独立仓库 `lens-remote-executor` 提供；本仓库通过 gRPC 与其通信。两侧各自维护一份 `proto/executor.proto`，修改 RPC 契约时需要同步。
+仓库根目录本身就是可安装、构建和运行的 Node.js 项目。文件和终端能力由独立仓库 `lens-remote-executor` 提供；本仓库通过 gRPC 与其通信。两侧各自维护一份 `proto/executor.proto`，修改 RPC 契约时需要同步。
 
 要求 Node.js 24 或更高版本。
 
@@ -36,7 +36,7 @@ Executor 需要独立启动；`pnpm run dev` 不会自动启动它。
 
 ## 图片输入
 
-`view_image({ "path": "截图.png" })` 通过 Executor 读取工作区图片，支持 PNG、JPEG、GIF、WebP，单张不超过 5 MiB；路径权限与 `read_file` 一致。新 Agent 默认加载该工具，已有 Agent 可通过 Capability 分配和加载启用。需要同时更新 Core 和 Executor（`core-executor-rpc: 5`），并选择支持图片输入的模型。
+`view_image({ "path": "截图.png" })` 通过 Executor 读取工作区图片，支持 PNG、JPEG、GIF、WebP，单张不超过 5 MiB；路径权限与 `read_file` 一致。新 Agent 默认加载该工具，已有 Agent 可通过 Capability 分配和加载启用。需要同时更新 Core 和 Executor（`core-executor-rpc: 7`），并选择支持图片输入的模型。
 
 工具和 MCP 返回的图片保存为 Artifact，在下一次模型请求中作为图片内容发送；PTC 子调用的图片也会随根结果传递。图片只以 Artifact 文件持久化；Full Context 仅保存 Artifact ID，Working Context 的图片项仅保存 projectId/artifactId，MIME 和 SHA-256 留在 Artifact 元数据中。Working Context 的 Snip 可以移除较早的图片，手动 Include Result 会重新附带图片。请求快照也只保存 Artifact ID 引用；发送模型请求前才在内存中加载、校验并编码图片字节，不把 base64 或 data URL 回写到 Context、数据库或请求诊断。图片预算目前按每张约 4096 token 估算，实际消耗由模型决定。
 

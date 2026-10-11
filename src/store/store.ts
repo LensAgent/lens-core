@@ -1773,11 +1773,64 @@ export class Store {
     return [{ type: 'call', id: String(call.id) }, { type: 'result', id: resultId }]
   }
 
-  startCall(projectId: string, callId: string): Document {
+  callAdmission(projectId: string, callId: string): 'ready' | 'blocked' | 'inactive' {
+    return this.#callAdmission(projectId, this.#callRow(projectId, callId))
+  }
+
+  #callAdmission(projectId: string, call: Document): 'ready' | 'blocked' | 'inactive' {
+    if (call.state !== 'QUEUED') return 'inactive'
+    if (typeof call.parent_call_id === 'string') {
+      const parent = this.#callRow(projectId, call.parent_call_id)
+      if (parent.state !== 'RUNNING') fail('CALL_PARENT_INACTIVE', 409, 'The parent Call is no longer running.')
+      if (call.source !== 'program' || parent.capability_id !== 'programmatic_tool_run' ||
+        typeof call.agent_id !== 'string' || typeof call.step_id !== 'string' || typeof call.attempt_id !== 'string' ||
+        parent.agent_id !== call.agent_id || parent.step_id !== call.step_id || parent.attempt_id !== call.attempt_id) {
+        fail('CALL_PARENT_INVALID', 409, 'The nested Call does not belong to its program parent.')
+      }
+      const frozen = this.#database.prepare('SELECT 1 FROM attempt_capabilities WHERE attempt_id = ? AND capability_id = ?')
+        .get(call.attempt_id, call.capability_id)
+      if (frozen === undefined) fail('CAPABILITY_NOT_LOADED', 403, 'The nested Capability is outside the frozen model attempt.')
+      const selected = jsonRecord(parent.input)?.capabilityIds
+      if (Array.isArray(selected) && !selected.includes(call.capability_id ?? null)) {
+        fail('CAPABILITY_NOT_LOADED', 403, 'The nested Capability is outside the parent program selection.')
+      }
+      // Program dependencies are inside the parent; its unfinished top-level batch cannot gate a child.
+      return 'ready'
+    }
+    if (typeof call.partition_id !== 'string') return 'ready'
+    const partition = this.#require('call_partitions', call.partition_id)
+    if (partition.step_id !== call.step_id) fail('CALL_PARTITION_INVALID', 409, 'The Call does not belong to its partition Step.')
+    const predecessor = this.#database.prepare(`SELECT 1 FROM calls c JOIN call_partitions p ON p.id = c.partition_id
+      WHERE p.step_id = ? AND p.ordinal < ? AND c.parent_call_id IS NULL
+      AND c.attempt_id IS ? AND c.state != 'TERMINAL' LIMIT 1`)
+      .get(partition.step_id, partition.ordinal, call.attempt_id ?? null)
+    return predecessor === undefined ? 'ready' : 'blocked'
+  }
+
+  startCall(projectId: string, callId: string, validate?: (call: Document) => void): Document {
     return this.#write(projectId, refs(['call', callId]), () => {
+      const call = this.#callRow(projectId, callId)
+      const admission = this.#callAdmission(projectId, call)
+      if (admission === 'blocked') fail('CALL_BLOCKED', 409, 'An earlier top-level partition has not finished.')
+      if (admission === 'inactive') fail('CALL_STATE_CONFLICT', 409, 'The Call is not queued.')
+      validate?.(call)
       const result = this.#database.prepare(`UPDATE calls SET state = 'RUNNING', revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'QUEUED'`).run(now(), callId)
       if (result.changes !== 1) fail('CALL_STATE_CONFLICT', 409, 'The Call is not queued.')
       return this.getCall(projectId, callId)
+    })
+  }
+
+  failQueuedCall(projectId: string, callId: string, errorCode: string, errorMessage: string | null, content: Json = {}): { readonly call: Document; readonly result: Document } {
+    const resultId = id('result')
+    const timestamp = now()
+    return this.#write(projectId, refs(['call', callId], ['result', resultId]), () => {
+      this.#callRow(projectId, callId)
+      const update = this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = 'failed', wait_reason = NULL,
+        outcome_unknown = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'QUEUED'`).run(timestamp, callId)
+      if (update.changes !== 1) fail('CALL_STATE_CONFLICT', 409, 'Only a queued Call can fail without executing.')
+      this.#database.prepare(`INSERT INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at)
+        VALUES (?, ?, 'failed', ?, ?, ?, ?)`).run(resultId, callId, json(content), errorCode, errorMessage, timestamp)
+      return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
     })
   }
 

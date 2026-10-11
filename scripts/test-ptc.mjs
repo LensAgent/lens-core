@@ -91,7 +91,12 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const runtimeConfig = { current: { config, digest: 'test' } }
   const registry = new CapabilityRegistry(adapterTarget('node'))
   const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
-  const artifacts = options.image ? new ArtifactStore(root, 'artifacts', store, 'filesystem') : { save() { assert.fail('PTC must bypass Artifact storage') } }
+  const artifacts = options.image ? new ArtifactStore(root, 'artifacts', store, 'filesystem') : {
+    async save(_, attachments) {
+      if (options.trailingTool) { assert.deepEqual(attachments, []); return [] }
+      assert.fail('PTC must bypass Artifact storage')
+    }
+  }
   const calls = new CallRuntime(store, registry, scheduler, artifacts, events)
   const context = new ContextEngine(store, registry)
   const requests = []
@@ -105,6 +110,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
       assert.ok(request.tools.some(t => t.id === 'programmatic_tool_run'))
       if (requests.length === 1) {
         yield { type: 'tool', ordinal: 0, id: 'root', name: 'programmatic_tool_run', arguments: { program, language: 'typescript' } }
+        if (options.trailingTool) yield { type: 'tool', ordinal: 1, id: 'after-root', name: 'system_echo', arguments: { value: 9 } }
       } else yield { type: 'text', text: 'finished' }
       yield { type: 'end', reason: 'stop' }
     }
@@ -118,6 +124,13 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   registry.register({ definition: slow, manifest: capabilityManifest(slow), claims: () => [], adapter: { id: 'test', execute: async invocation => { await delay(10000, undefined, { signal: invocation.signal }); return { content: 'late' } } } })
   const assignment = { ask_user: 'read_only', slow: 'read_only', programmatic_tool_run: 'full_access', system_echo: 'read_only', large: 'read_only', ...policies }
   const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: assignment, loadedCapabilities: Object.keys(assignment).filter(id => !options.initiallyUnloaded?.includes(id)) })
+  if (options.onStart) {
+    const start = store.startCall.bind(store)
+    t.mock.method(store, 'startCall', (...args) => {
+      options.onStart(store.getCall(args[0], args[1]), { store, db, project, agent })
+      return start(...args)
+    })
+  }
   t.after(async () => { await agents.close(); await calls.close(); scheduler.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
   store.enqueueMessage(project.id, agent.id, 'run local program')
   agents.wake(project.id, agent.id)
@@ -144,6 +157,26 @@ test('actual Agent loop runs local PTC at concurrency one and yields only root s
   const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content)
   assert.deepEqual(result.content.value, [20000, 7])
   assert.equal(f.requests[1].messages.filter(m => m.role === 'tool').length, 1)
+})
+
+test('PTC nested parallel calls finish while the parent runs and later top-level calls wait', async t => {
+  let childrenStarted = 0
+  const f = await fixture(t, 'const values = await Promise.all([tools.system_echo({value:7}), tools.large({})]); return [values[0].content.value, values[1].content.length];', {}, 3000, {
+    trailingTool: true,
+    onStart(call, { db }) {
+      if (call.source !== 'program') return
+      childrenStarted++
+      assert.equal(db.prepare('SELECT state FROM calls WHERE id = ?').get(call.parent_call_id).state, 'RUNNING')
+      assert.equal(db.prepare("SELECT state FROM calls WHERE provider_call_id = 'after-root'").get().state, 'QUEUED')
+    }
+  })
+  assert.equal(childrenStarted, 2)
+  assert.equal(f.rows.length, 4)
+  assert.ok(f.rows.every(call => call.outcome === 'success'), JSON.stringify(f.rows.map(call => ({
+    source: call.source, capability: call.capability_id, outcome: call.outcome,
+    error: f.store.getCall(f.project.id, call.id).result?.error_code
+  }))))
+  assert.equal(f.requests[1].messages.filter(message => message.role === 'tool').length, 2)
 })
 
 test('PTC child images reach the next model request even when the program selects only text', async t => {

@@ -6,10 +6,13 @@ import type { Scheduler } from './scheduler.js'
 import { McpElicitationError } from '../adapters/mcp.js'
 import type { EventBus } from './events.js'
 import { storeOutput } from './results.js'
+import { digest } from '../core/codec.js'
 
 export class CallRuntime {
   readonly #running = new Map<string, Promise<void>>()
   readonly #controllers = new Map<string, AbortController>()
+  #closed = false
+  #failure: unknown
 
   constructor(
     readonly store: Store,
@@ -20,6 +23,7 @@ export class CallRuntime {
   ) {}
 
   dispatch(projectId: string, callId: string, parentSignal?: AbortSignal): void {
+    if (this.#closed) fail('CALL_RUNTIME_CLOSED', 503, 'The Call runtime is closed.')
     if (this.#running.has(callId)) return
     const controller = new AbortController()
     const abort = (): void => controller.abort(parentSignal?.reason)
@@ -27,6 +31,12 @@ export class CallRuntime {
     else parentSignal?.addEventListener('abort', abort, { once: true })
     this.#controllers.set(callId, controller)
     const running = this.#execute(projectId, callId, controller.signal)
+      .catch((error: unknown) => {
+        this.#failure ??= error
+        this.#closed = true
+        for (const active of this.#controllers.values()) active.abort(error)
+        this.store.observability?.record('runtime', 'call_dispatch', 'failed', 0, { error_code: errorCode(error) })
+      })
       .finally(() => {
         parentSignal?.removeEventListener('abort', abort)
         this.#running.delete(callId)
@@ -50,68 +60,111 @@ export class CallRuntime {
   }
 
   async close(projectId?: string): Promise<void> {
-    if (projectId !== undefined) this.store.interruptProjectCalls(projectId)
+    this.#closed = true
+    if (projectId !== undefined) {
+      try { this.store.interruptProjectCalls(projectId) }
+      catch (error) { this.#failure ??= error }
+    }
     for (const controller of this.#controllers.values()) controller.abort(new Error('Call runtime closed.'))
     await Promise.allSettled(this.#running.values())
+    if (this.#failure !== undefined) {
+      throw this.#failure instanceof Error ? this.#failure : new Error('The Call runtime failed.', { cause: this.#failure })
+    }
   }
 
   async #execute(projectId: string, callId: string, signal: AbortSignal): Promise<void> {
-    let call = this.store.getCall(projectId, callId)
-    if (call.state !== 'QUEUED') return
     let acquired = false
+    let unsubscribeParent: (() => void) | undefined
     try {
-      const capabilityId = string(call.capability_id)
-      const definition = this.registry.get(capabilityId)
-      // Every Workspace in the Project, the Call's own first. A Project is one working set: an
-      // Agent bound to one folder can still read and search the others, which is what makes a Skill
-      // in one Workspace able to act on data in another.
-      const workspacePaths = this.store.projectWorkspacePaths(projectId, string(call.workspace_id))
-      const argumentsValue = jsonValue(call.input)
-      const validationArguments = argumentsValue
-      const continuation = call.continuation as { readonly prompt?: Json; readonly answer?: Json } | null | undefined
-      const claims = this.registry.claims(capabilityId, { projectId, workspaceId: string(call.workspace_id), workspacePaths, arguments: validationArguments })
-      let executionSignal = signal
-      signal.throwIfAborted()
-      if (capabilityId === 'programmatic_tool_run' || capabilityId === 'subagent_wait') {
-        // Coordinators must not occupy a tool lease while waiting for other work.
-        call = this.store.startCall(projectId, callId)
-      } else {
-        executionSignal = await this.scheduler.acquire(callId, definition.adapterId, optionalString(call.step_id) ?? null,
-          claims, () => { call = this.store.startCall(projectId, callId) }, signal)
-        acquired = true
+      let call = this.store.getCall(projectId, callId)
+      if (call.state !== 'QUEUED') return
+      if (typeof call.parent_call_id === 'string') {
+        const parentId = call.parent_call_id
+        unsubscribeParent = this.events.onProjectChange(projectId, () => {
+          try {
+            if (this.store.getCall(projectId, parentId).state !== 'RUNNING') {
+              this.#controllers.get(callId)?.abort(new Error('The parent Call stopped.'))
+            }
+          } catch (error) { this.#controllers.get(callId)?.abort(error) }
+        })
       }
-      const output = await this.registry.execute({
-        callId,
-        projectId,
-        agentId: optionalString(call.agent_id) ?? null,
-        capabilityId,
-        arguments: argumentsValue,
-        ...(continuation == null ? {} : { continuation }),
-        workspacePaths,
-        workspaceId: string(call.workspace_id),
-        ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
-        signal: executionSignal
-      }, validationArguments)
-      if (signal.aborted) {
-        this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
+      for (;;) {
+        call = await this.events.waitFor(projectId, () => {
+          const current = this.store.getCall(projectId, callId)
+          if (current.state !== 'QUEUED') return current
+          const admission = this.store.callAdmission(projectId, callId)
+          this.#validateCall(projectId, current)
+          return admission === 'blocked' ? undefined : current
+        }, signal)
+        if (call.state !== 'QUEUED') return
+        const capabilityId = string(call.capability_id)
+        const definition = this.registry.get(capabilityId)
+        // Every Workspace in the Project, the Call's own first. A Project is one working set: an
+        // Agent bound to one folder can still read and search the others, which is what makes a Skill
+        // in one Workspace able to act on data in another.
+        const workspacePaths = this.store.projectWorkspacePaths(projectId, string(call.workspace_id))
+        const argumentsValue = jsonValue(call.input)
+        const validationArguments = argumentsValue
+        const continuation = call.continuation as { readonly prompt?: Json; readonly answer?: Json } | null | undefined
+        const claims = this.registry.claims(capabilityId, { projectId, workspaceId: string(call.workspace_id), workspacePaths, arguments: validationArguments })
+        let executionSignal = signal
+        signal.throwIfAborted()
+        const start = (): void => {
+          call = this.store.startCall(projectId, callId, (current) => {
+            signal.throwIfAborted()
+            this.#validateCall(projectId, current)
+          })
+        }
+        try {
+          if (capabilityId === 'programmatic_tool_run' || capabilityId === 'subagent_wait') {
+            // Coordinators must not occupy a tool lease while waiting for other work.
+            start()
+          } else {
+            executionSignal = await this.scheduler.acquire(callId, definition.adapterId, optionalString(call.step_id) ?? null,
+              claims, start, signal)
+            acquired = true
+          }
+        } catch (error) {
+          if (!signal.aborted && error instanceof LensError && error.code === 'CALL_BLOCKED') continue
+          throw error
+        }
+        const output = await this.registry.execute({
+          callId,
+          projectId,
+          agentId: optionalString(call.agent_id) ?? null,
+          capabilityId,
+          arguments: argumentsValue,
+          ...(continuation == null ? {} : { continuation }),
+          workspacePaths,
+          workspaceId: string(call.workspace_id),
+          ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
+          signal: executionSignal
+        }, validationArguments)
+        if (signal.aborted) {
+          this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
+          return
+        }
+        if (this.store.getCall(projectId, callId).state !== 'RUNNING') return
+        // Local program calls return their raw content to the program, not a Context preview.
+        const normalized = call.source === 'program' || capabilityId === 'programmatic_tool_run'
+          ? (output.artifacts?.length ?? 0) + (output.artifactReferences?.length ?? 0) > 0
+            ? await storeOutput(projectId, output, this.artifacts, false)
+            : { content: output.content, artifacts: [], truncated: false }
+          : await storeOutput(projectId, output, this.artifacts)
+        if (this.store.getCall(projectId, callId).state === 'RUNNING') {
+          const outcome = output.outcome ?? 'success'
+          this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
+        }
         return
-      }
-      if (this.store.getCall(projectId, callId).state !== 'RUNNING') return
-      // Local program calls return their raw content to the program, not a Context preview.
-      const normalized = call.source === 'program' || capabilityId === 'programmatic_tool_run'
-        ? (output.artifacts?.length ?? 0) + (output.artifactReferences?.length ?? 0) > 0
-          ? await storeOutput(projectId, output, this.artifacts, false)
-          : { content: output.content, artifacts: [], truncated: false }
-        : await storeOutput(projectId, output, this.artifacts)
-      if (this.store.getCall(projectId, callId).state === 'RUNNING') {
-        const outcome = output.outcome ?? 'success'
-        this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
       }
     } catch (error) {
       let current = this.store.getCall(projectId, callId)
-      if (current.state === 'QUEUED' && !signal.aborted) current = this.store.startCall(projectId, callId)
       if (signal.aborted) {
         this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
+      } else if (current.state === 'QUEUED') {
+        this.store.failQueuedCall(projectId, callId, errorCode(error), error instanceof Error ? error.message : String(error),
+          current.capability_id === 'programmatic_tool_run' || current.source === 'program'
+            ? { error_code: errorCode(error), error_message: error instanceof Error ? error.message : String(error) } : {})
       } else if (current.state === 'RUNNING' && (error instanceof McpElicitationError || error instanceof UserInputRequiredError)) {
         current = this.store.waitCall(projectId, callId, error.prompt)
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: current.agent_id ?? null })
@@ -126,7 +179,32 @@ export class CallRuntime {
         )
       }
     } finally {
+      unsubscribeParent?.()
       if (acquired) this.scheduler.release(callId)
+    }
+  }
+
+  #validateCall(projectId: string, call: Document): void {
+    if (typeof call.attempt_id !== 'string' || typeof call.agent_id !== 'string') return
+    const capabilityId = string(call.capability_id)
+    const attempt = this.store.getAttempt(projectId, call.attempt_id)
+    if (attempt.agent_id !== call.agent_id || attempt.step_id !== call.step_id) {
+      fail('CALL_ATTEMPT_INVALID', 409, 'The Call does not belong to its model attempt.')
+    }
+    const capabilities = Array.isArray(attempt.capabilities) ? attempt.capabilities as readonly Json[] : []
+    const frozen = capabilities.find(entry => jsonObject(entry) && entry.capability_id === capabilityId)
+    if (frozen === undefined || !jsonObject(frozen)) {
+      fail('CAPABILITY_NOT_LOADED', 403, 'The Capability is outside the frozen model attempt.')
+    }
+    const definition = this.registry.get(capabilityId)
+    if (digest(frozen.schema ?? null) !== digest(definition.inputSchema)) {
+      fail('CAPABILITY_MANIFEST_CHANGED', 409, 'The Capability input Schema changed after the model attempt.')
+    }
+    const assignment = this.store.getCapabilityAssignment(projectId, call.agent_id, capabilityId)
+    if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, 'The Capability is no longer loaded.')
+    if (assignment.policy !== call.policy) fail('CALL_POLICY_CHANGED', 403, 'The Capability policy changed after the Call was authorized.')
+    if (this.registry.effect(capabilityId, jsonValue(call.input)) !== call.effect) {
+      fail('CAPABILITY_MANIFEST_CHANGED', 409, 'The Capability effect changed after the Call was authorized.')
     }
   }
 }
@@ -149,4 +227,8 @@ function optionalString(value: Json | undefined): string | undefined {
 function jsonValue(value: Json | undefined): Json {
   if (value === undefined) fail('DATABASE_CORRUPT', 503, 'Call input is missing.')
   return value
+}
+
+function jsonObject(value: Json): value is Readonly<Record<string, Json>> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
