@@ -4,7 +4,7 @@ import { capabilityManifest } from '../runtime/manifests.js'
 import type { Store } from '../store/store.js'
 import type { ExecutorClient } from './executor.js'
 
-// Restores files changed by previous write_file/edit_file Calls. terminal_command_run is
+// Restores files changed by previous edit_file/patch_file Calls. terminal_command_run is
 // not tracked -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
 //
 // The file history lives in the Executor, which is where the files are, so this adapter is a thin
@@ -57,7 +57,7 @@ export function revertCapabilities(store: Store, executor: ExecutorClient): read
   const definition: CapabilityDefinition = {
     id: 'revert_call',
     title: 'Revert Call',
-    description: 'Restore files to their state before one or more previous write_file or edit_file Calls. Refuses if a file no longer holds what that Call wrote, unless force is set. terminal_command_run changes cannot be reverted.',
+    description: 'Restore files to their state before one or more previous edit_file or patch_file Calls. Refuses if a file no longer holds what that Call wrote, unless force is set. terminal_command_run changes cannot be reverted.',
     adapterId: 'revert',
     effect: 'workspace_write',
     loadMode: 'deferred',

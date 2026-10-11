@@ -74,7 +74,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   // Not `root`. The app root is where config/lens.jsonc holds the Provider API keys and where
   // config/pair.json holds the client allowlist, so making it the default Workspace put both inside
   // the one directory an Agent's file Capabilities are allowed to reach: `read_file` would reach the
-  // credentials, and `write_file` on the pair file would let an Agent mark its own client verified.
+  // credentials, and `edit_file` on the pair file would let an Agent mark its own client verified.
   // A dedicated subdirectory keeps a working default without making the containment boundary and the
   // secret store the same path.
   const defaultWorkspace = resolve(root, 'workspace')

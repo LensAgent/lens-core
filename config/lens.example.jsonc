@@ -42,7 +42,7 @@
       "model": "openai/gpt-5",
       "modelReasoningEffort": "high",
       "policyPreset": "Write",
-      "capabilities": ["capability_search", "programmatic_tool_run", "system_echo", "read_file", "view_image", "write_file", "edit_file", "glob", "grep", "terminal_command_run", "todo", "ask_user", "subagent_create", "subagent_message", "subagent_broadcast", "subagent_wait"],
+      "capabilities": ["capability_search", "programmatic_tool_run", "system_echo", "read_file", "view_image", "patch_file", "edit_file", "glob", "grep", "terminal_command_run", "todo", "ask_user", "subagent_create", "subagent_message", "subagent_broadcast", "subagent_wait"],
       "contextStrategy": "default",
       "providerRouting": { "retryMaxAttempts": 2, "fallback": [] }
     },
@@ -50,7 +50,7 @@
       "model": "openai/gpt-5",
       "modelReasoningEffort": "medium",
       "policyPreset": "Write",
-      "capabilities": ["capability_search", "programmatic_tool_run", "system_echo", "read_file", "view_image", "write_file", "edit_file", "glob", "grep", "terminal_command_run", "todo", "ask_user", "subagent_wait"],
+      "capabilities": ["capability_search", "programmatic_tool_run", "system_echo", "read_file", "view_image", "patch_file", "edit_file", "glob", "grep", "terminal_command_run", "todo", "ask_user", "subagent_wait"],
       "contextStrategy": "default",
       "providerRouting": { "retryMaxAttempts": 2, "fallback": [] }
     },
@@ -77,7 +77,7 @@
       "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "view_image": "read_only", "glob": "read_only", "grep": "read_only", "subagent_wait": "read_only"
     } },
     "Write": { "capabilities": {
-      "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "view_image": "read_only", "write_file": "workspace_write", "edit_file": "workspace_write", "glob": "read_only", "grep": "read_only", "terminal_command_run": "external", "todo": "workspace_write", "ask_user": "read_only", "subagent_create": "workspace_write", "subagent_message": "workspace_write", "subagent_broadcast": "workspace_write", "subagent_wait": "read_only", "slash_command": "ask"
+      "capability_search": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "view_image": "read_only", "patch_file": "workspace_write", "edit_file": "workspace_write", "glob": "read_only", "grep": "read_only", "terminal_command_run": "external", "todo": "workspace_write", "ask_user": "read_only", "subagent_create": "workspace_write", "subagent_message": "workspace_write", "subagent_broadcast": "workspace_write", "subagent_wait": "read_only", "slash_command": "ask"
     } }
   },
   "concurrency": { "instanceMax": 8, "perStepMax": 4, "perAdapterMax": 4 },

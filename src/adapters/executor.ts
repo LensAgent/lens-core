@@ -44,7 +44,7 @@ const executorProtoPath = resolve(dirname(fileURLToPath(import.meta.url)), '../.
 
 // Set explicitly instead of inheriting @grpc/grpc-js's 4 MiB receive default. Keep in step with the
 // same constant in lens-remote-executor's src/main.ts: the Executor's server-side receive limit is
-// what actually bounds a write_file request, so both sides have to agree.
+// what actually bounds a file-edit request, so both sides have to agree.
 const maxMessageBytes = 16 * 1024 * 1024
 // Rejected in Core with a usable message rather than letting the transport fail with
 // RESOURCE_EXHAUSTED. Below maxMessageBytes so the rest of the request always fits.
@@ -136,7 +136,7 @@ export class ExecutorClient implements CapabilityAdapter {
     const input = object(invocation.arguments)
     const common = { workspace_paths: invocation.workspacePaths, full_access: invocation.fullAccess === true }
     const worker = this.config.current.config.worker
-    // write_file/edit_file carry the Workspace and Call identity so the Executor can record the
+    // edit_file/patch_file carry the Workspace and Call identity so the Executor can record the
     // change in its own file history for a later revert_call. Core never sees the file bytes or
     // their object ids -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
@@ -151,12 +151,17 @@ export class ExecutorClient implements CapabilityAdapter {
       return { capture: 'complete', content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length },
         artifacts: [{ name: string(input.path).split(/[\\/]/).pop() ?? 'image', mediaType: string(image.media_type), bytes }] }
     }
-    if (invocation.capabilityId === 'write_file') {
-      return result(await this.call('writeFile', { ...common, ...change, path: string(input.path), content: bounded(text(input.content), 'content') }, 30000, invocation.signal))
-    }
     if (invocation.capabilityId === 'edit_file') {
-      return result(await this.call('editFile', { ...common, ...change, path: string(input.path), old_string: bounded(string(input.old_string), 'old_string'), new_string: bounded(text(input.new_string), 'new_string'), replace_all: input.replace_all === true }, 30000, invocation.signal))
+      const edits = input.edits === undefined ? [] : editEntries(input.edits)
+      const content = input.content === undefined ? undefined : bounded(text(input.content), 'content')
+      const size = edits.reduce((bytes, edit) => bytes + Buffer.byteLength(edit.old_string) + Buffer.byteLength(edit.new_string), 0)
+      if (size > contentLimitBytes) fail('FILE_TOO_LARGE', 413, 'Total edit input exceeds 8 MiB.')
+      return this.#fileChange('editFile', { ...common, ...change, path: string(input.path), operation: string(input.operation),
+        ...(content === undefined ? {} : { content }), edits }, invocation.signal)
     }
+    if (invocation.capabilityId === 'patch_file') return this.#fileChange('patchFile', {
+      ...common, ...change, path: string(input.path), patch: bounded(string(input.patch), 'patch')
+    }, invocation.signal)
     if (invocation.capabilityId === 'glob') return result(await this.call('glob', { ...common, pattern: string(input.pattern), path: optionalString(input.path) ?? '.', include_hidden: input.include_hidden === true, max_results: optionalNumber(input.max_results) ?? 1000 }, 30000, invocation.signal))
     if (invocation.capabilityId === 'grep') return result(await this.call('grep', {
       ...common,
@@ -174,6 +179,18 @@ export class ExecutorClient implements CapabilityAdapter {
       return processResult(await this.call('runCommand', { ...common, command: string(input.command), args: strings(input.args), cwd: optionalString(input.cwd) ?? '.', env: stringRecord(input.env), timeout_ms: timeout, output_limit_bytes: optionalNumber(input.output_limit_bytes) ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
+  }
+
+  async #fileChange(method: string, request: ObjectValue, signal: AbortSignal): Promise<CapabilityOutput> {
+    try { return { content: { structured_content: await this.call(method, request, 30000, signal) }, capture: 'complete' } }
+    catch (error) {
+      if (!(error instanceof ExecutorCallError)) throw error
+      let details: unknown
+      try { details = JSON.parse(error.message) as unknown } catch { throw error }
+      if (typeof details !== 'object' || details === null || !('code' in details) || typeof details.code !== 'string'
+        || !/^(?:FILE|EDIT|PATCH)_[A-Z_]+$/u.test(details.code)) throw error
+      return { outcome: 'failed', errorCode: details.code, capture: 'complete', content: { error: jsonValue(details) } }
+    }
   }
 
   call(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal): Promise<Json> {
@@ -212,9 +229,14 @@ const stringSchema = { type: 'string', minLength: 1 } as const
 const stringArray = { type: 'array', items: { type: 'string' } } as const
 const environmentSchema = { type: 'object', additionalProperties: { type: 'string' } } as const
 const positive = { type: 'integer', minimum: 1 } as const
-const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, grep: 2097152 }
+const fileChangeSchema: Readonly<Record<string, Json>> = {
+  type: 'object', additionalProperties: false,
+  properties: { path: stringSchema, changed: { type: 'boolean' }, units_applied: { type: 'integer', minimum: 0 }, bytes_written: { type: 'integer', minimum: 0 } },
+  required: ['path', 'changed', 'units_applied', 'bytes_written']
+}
+const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, patch_file: 262144, grep: 2097152 }
 const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultAssignment']>> = {
-  read_file: 'all_new_agents', view_image: 'all_new_agents', write_file: 'all_new_agents', edit_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
+  read_file: 'all_new_agents', view_image: 'all_new_agents', edit_file: 'all_new_agents', patch_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
 }
 
 /**
@@ -234,14 +256,18 @@ const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultA
  */
 const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'glob', 'grep'])
 const definitions: readonly CapabilityDefinition[] = [
-  definition('read_file', 'Read file', 'Read a UTF-8 text file. Defaults to the first 2000 lines or 64 KiB. Use start_line (1-based) to select a section, or pass next_offset as offset to continue, including within long lines. Do not combine a nonzero offset with start_line > 1. Content preserves original line endings; eof indicates whether more bytes remain. Binary files are rejected.', 'read_only', {
+  definition('read_file', 'Read file or directory', 'Read a UTF-8 text file or list a directory. Directory names are sorted, include hidden entries, and append / to subdirectories. Defaults to the first 2000 lines or entries, or 64 KiB. Use start_line (1-based), or pass next_offset as UTF-8 byte offset to continue. Do not combine a nonzero offset with start_line > 1. File content preserves line endings. kind identifies file/directory; eof indicates completion. Binary files are rejected.', 'read_only', {
     path: stringSchema, start_line: { ...positive, maximum: Number.MAX_SAFE_INTEGER },
     max_lines: { ...positive, maximum: 10000 }, max_bytes: { type: 'integer', minimum: 4, maximum: 262144 },
     offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER }
   }, ['path']),
   definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only', { path: stringSchema }, ['path']),
-  definition('write_file', 'Write file', 'Create or overwrite a UTF-8 file atomically, creating parent directories as needed. Existing file permissions are preserved. Use edit_file for targeted changes; previous bytes are recorded for revert_call.', 'workspace_write', { path: stringSchema, content: { type: 'string' } }, ['path', 'content']),
-  definition('edit_file', 'Edit file', 'Replace literal text in a UTF-8 file without interpreting replacement syntax. old_string must match exactly once unless replace_all is true; include surrounding context to disambiguate. Preserve the file line endings in old_string and new_string. Writes are atomic and recorded for revert_call.', 'workspace_write', { path: stringSchema, old_string: stringSchema, new_string: { type: 'string' }, replace_all: { type: 'boolean' } }, ['path', 'old_string', 'new_string']),
+  definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded for revert_call.', 'workspace_write', {
+    path: stringSchema, operation: { type: 'string', enum: ['create', 'edit', 'rewrite'] }, content: { type: 'string' },
+    edits: { type: 'array', minItems: 1, maxItems: 128, items: { type: 'object', additionalProperties: false,
+      properties: { old_string: stringSchema, new_string: { type: 'string' }, replace_all: { type: 'boolean', default: false } }, required: ['old_string', 'new_string'] } }
+  }, ['path', 'operation'], fileChangeSchema),
+  definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write', { path: stringSchema, patch: stringSchema }, ['path', 'patch'], fileChangeSchema),
   definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only', { pattern: stringSchema, path: stringSchema, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 } }, ['pattern']),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only', { pattern: stringSchema, path: stringSchema, glob: stringSchema, literal: { type: 'boolean' }, case_sensitive: { type: 'boolean' }, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 }, max_bytes_per_file: { type: 'integer', minimum: 4, maximum: 10485760 } }, ['pattern']),
   definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full', { command: stringSchema, args: stringArray, cwd: stringSchema, env: environmentSchema, timeout_ms: positive, output_limit_bytes: positive }, ['command'])
@@ -250,7 +276,7 @@ const definitions: readonly CapabilityDefinition[] = [
 function claims(capabilityId: string): readonly ResourceClaim[] {
   // Core cannot canonicalize a remote filesystem. Cover all aliases and command
   // side effects in this scheduler's execution domain; concurrent reads remain safe.
-  return [{ resource: '*', mode: ['write_file', 'edit_file', 'terminal_command_run'].includes(capabilityId) ? 'write' : 'read' }]
+  return [{ resource: '*', mode: ['edit_file', 'patch_file', 'terminal_command_run'].includes(capabilityId) ? 'write' : 'read' }]
 }
 
 export async function verifySharedWorkspace(root: string, read: (path: string, expected: string) => Promise<boolean>): Promise<void> {
@@ -295,8 +321,16 @@ async function loadIdentity(path: string): Promise<ExecutorIdentity> {
   return value
 }
 
-function definition(id: string, title: string, description: string, effect: CapabilityDefinition['effect'], properties: Readonly<Record<string, Json>>, required: readonly string[]): CapabilityDefinition {
-  return { id, title, description, effect, adapterId: 'executor', loadMode: eagerCapabilities.has(id) ? 'eager' : 'deferred', outputLimitBytes: outputLimits[id] ?? 1048576, defaultAssignment: defaultAssignments[id] ?? 'configured', inputSchema: { type: 'object', additionalProperties: false, properties, required } }
+function definition(id: string, title: string, description: string, effect: CapabilityDefinition['effect'], properties: Readonly<Record<string, Json>>, required: readonly string[], outputSchema?: Readonly<Record<string, Json>>): CapabilityDefinition {
+  return { id, title, description, effect, adapterId: 'executor', loadMode: eagerCapabilities.has(id) ? 'eager' : 'deferred', outputLimitBytes: outputLimits[id] ?? 1048576, defaultAssignment: defaultAssignments[id] ?? 'configured', inputSchema: { type: 'object', additionalProperties: false, properties, required }, ...(outputSchema === undefined ? {} : { outputSchema }) }
+}
+
+function editEntries(value: unknown): readonly { readonly old_string: string; readonly new_string: string; readonly replace_all: boolean }[] {
+  if (!Array.isArray(value)) fail('INVALID_INPUT', 400, 'edits must be an array.')
+  return value.map((entry: unknown) => {
+    const edit = object(jsonValue(entry))
+    return { old_string: string(edit.old_string), new_string: text(edit.new_string), replace_all: edit.replace_all === true }
+  })
 }
 
 function result(content: Json): CapabilityOutput {

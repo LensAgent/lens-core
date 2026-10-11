@@ -36,11 +36,25 @@ Executor 需要独立启动；`pnpm run dev` 不会自动启动它。
 
 ## 图片输入
 
-`view_image({ "path": "截图.png" })` 通过 Executor 读取工作区图片，支持 PNG、JPEG、GIF、WebP，单张不超过 5 MiB；路径权限与 `read_file` 一致。新 Agent 默认加载该工具，已有 Agent 可通过 Capability 分配和加载启用。需要同时更新 Core 和 Executor（`core-executor-rpc: 7`），并选择支持图片输入的模型。
+`view_image({ "path": "截图.png" })` 通过 Executor 读取工作区图片，支持 PNG、JPEG、GIF、WebP，单张不超过 5 MiB；路径权限与 `read_file` 一致。新 Agent 默认加载该工具，已有 Agent 可通过 Capability 分配和加载启用。需要同时更新 Core 和 Executor（`core-executor-rpc: 8`），并选择支持图片输入的模型。
 
 工具和 MCP 返回的图片保存为 Artifact，在下一次模型请求中作为图片内容发送；PTC 子调用的图片也会随根结果传递。图片只以 Artifact 文件持久化；Full Context 仅保存 Artifact ID，Working Context 的图片项仅保存 projectId/artifactId，MIME 和 SHA-256 留在 Artifact 元数据中。Working Context 的 Snip 可以移除较早的图片，手动 Include Result 会重新附带图片。请求快照也只保存 Artifact ID 引用；发送模型请求前才在内存中加载、校验并编码图片字节，不把 base64 或 data URL 回写到 Context、数据库或请求诊断。图片预算目前按每张约 4096 token 估算，实际消耗由模型决定。
 
 本阶段提供工具图片输入，不包含聊天附件上传入口、图片生成、音频或视频。
+
+## 文件工具
+
+`read_file` 可读取 UTF-8 文件或列出目录。目录包含隐藏项，名称按序排列，子目录带 `/` 后缀；响应的 `kind` 为 `file` 或 `directory`。`start_line` 从 1 开始选择行或目录项，`max_lines` 限定返回数量；`offset` 和 `next_offset` 始终表示 UTF-8 字节位置，配合 `eof` 分页。目录在分页期间发生变化时应重新读取。
+
+`edit_file` 合并创建、整文件重写和批量字符串替换：
+
+- `create`：提供 `content`，目标必须不存在；创建父目录并原子发布，拒绝覆盖已有目标。
+- `rewrite`：提供 `content`，目标必须为现有 UTF-8 常规文件。
+- `edit`：提供非空 `edits` 数组，省略 `content`。每项包含 `old_string`、`new_string` 和可选 `replace_all`，按顺序在内存中替换；默认要求唯一精确匹配，全部成功后提交一次。
+
+`patch_file` 接受单个 `path` 与 `patch` 更新块正文。块头为 `@@` 或 `@@ 精确行锚点`，正文分别用空格、`+`、`-` 标记上下文、新增、删除行。所有块基于同一份原文件，必须唯一命中且区间不重叠；`*** End of File` 限定匹配到文件末尾。没有旧内容的纯新增块仅用于空文件，且只能有一个块。未修改区段保持原字节；新增行采用附近的行尾风格。
+
+edit 最多 128 个替换项，patch 最多 128 个块；输入文本总量、原文件和最终文件分别不超过 8 MiB。成功结果的 `structured_content` 为 `{path, changed, units_applied, bytes_written}`，未发生内容变化时 `bytes_written` 为 0。两个工具共用文件历史、调用重放、原子提交和 `revert_call`。原 `write_file` 与旧的单替换 `edit_file` 输入已移除；调用方需使用协议 8 的新合同，在途调用的原始参数不会自动改写。
 
 ## 文档
 
