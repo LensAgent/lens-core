@@ -68,6 +68,16 @@ edit 最多 128 个替换项，patch 最多 128 个块；输入文本总量、�
 
 工作区 Skill 可位于 `skills/`、`.agents/skills/` 或 `.codex/skills/` 下的子目录。`SKILL.md` 可用 YAML 前置元数据声明 `name` 和 `description`；没有元数据时沿用目录名称和正文标题。文件资源仅在实际加载该 Skill 时枚举，目录刷新不重复扫描所有资源。工作区仍须通过共享文件系统验证。
 
+## 网页工具
+
+`web_search` 接受 `query`，并支持 `num_results`（1–50）、`livecrawl`（`fallback` / `preferred`）、`type`（`auto` / `fast` / `deep`）和 `context_max_characters`（1–1048576）。搜索使用公共搜索服务，返回带来源的检索文本；总超时 25 秒。
+
+`web_fetch` 接受 HTTP(S) `url`、`format`（默认 `markdown`，也可为 `text` / `html`）和秒数 `timeout`（默认 30，最大 120）。超时覆盖域名解析、最多 5 次重定向、响应头与响应体；流式读取和解压后的响应均限制为 5 MiB。Markdown 中的相对链接按最终 URL 解析，二进制响应作为 Artifact 保存。
+
+默认只允许公共网络地址；持有 `full_access` 的调用可访问私有地址。URL 不接受内嵌凭据，每次重定向重新校验目标并固定连接到已验证的解析地址。网页和搜索结果作为外部证据处理，工具返回内容不授予新的指令权限。
+
+搜索与 `full_access` 网页获取遵循 Node 的标准代理设置，可通过 `NODE_USE_ENV_PROXY=1` 或 `--use-env-proxy` 启用。仅公共地址的网页获取使用直接连接，保证连接地址与本地校验结果一致。
+
 ## 文档
 
 2026-09-19 之前的架构设计、Context、计划、研究、审查、日期快照及相关生成物已归档到 `waste/2026-09-19/`，不再作为当前规范。
