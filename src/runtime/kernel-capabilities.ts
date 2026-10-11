@@ -54,6 +54,19 @@ export class KernelAdapter implements CapabilityAdapter {
     }
     const agentId = invocation.agentId
     if (agentId === null) fail('AGENT_REQUIRED', 409, 'This Capability requires an Agent.')
+    if (invocation.capabilityId === 'skill') {
+      const assigned = new Map(this.store.listCapabilities(invocation.projectId, agentId).map(entry => [string(entry.capability_id), entry]))
+      const available = this.registry.list().filter(entry => entry.kind === 'skill' && assigned.has(entry.id))
+      if (input.name === undefined) return output({ skills: available.map(entry => ({ name: entry.id.slice(6), title: entry.title,
+        description: entry.description, loaded: assigned.get(entry.id)?.loaded === true })) })
+      const name = text(input.name, 'name')
+      const selected = available.find(entry => entry.id === `skill:${name}`)
+      if (selected === undefined) fail('SKILL_NOT_AVAILABLE', 404, 'The Skill is not available to this Agent; list skills first.')
+      return this.registry.execute({ ...invocation, capabilityId: selected.id, arguments: {} }).then(result => {
+        this.store.loadCapabilities(invocation.projectId, agentId, { [selected.id]: string(assigned.get(selected.id)?.policy) })
+        return output({ ...object(result.content), name, loaded: true, file_list_sampled: true, effective_from: 'next_eligible_model_attempt' })
+      })
+    }
     if (invocation.capabilityId === 'history_search') {
       const query = input.query === undefined ? '' : text(input.query, 'query')
       if (Buffer.byteLength(query) > 256) fail('INVALID_INPUT', 400, 'Query exceeds 256 UTF-8 bytes.')
@@ -193,6 +206,7 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('artifact_read', 'Read Artifact', 'Read UTF-8 text from an Artifact referenced by your visible history. UTF-8 byte offset/limit; use next_offset and sha256 for continued reads. Verifies full SHA-256 and size before returning, with a 64 MiB verification limit. Returns only a bounded range; verification does not imply original capture was complete.', 'read_only', { artifact_id: stringSchema, offset: integerSchema, limit: { type: 'integer', minimum: 4, maximum: 3000 }, sha256: stringSchema }, ['artifact_id']),
   definition('artifact_search', 'Search Artifact', 'Literal case-sensitive UTF-8 search in an accessible Artifact; query up to 256 bytes. Returns byte offsets for artifact_read. Use next_offset to continue. Full integrity verification is limited to 64 MiB.', 'read_only', { artifact_id: stringSchema, query: stringSchema, offset: integerSchema, limit: { type: 'integer', minimum: 1, maximum: 10 }, sha256: stringSchema }, ['artifact_id', 'query']),
   definition('capability_search', 'Search capabilities', 'Find and automatically load all matching capabilities assigned to the current Agent, ranked by relevance, without a result count limit. Requires an Agent. Loaded capabilities become available from the next eligible model attempt; existing policies still apply.', 'read_only', { query: stringSchema }, ['query']),
+  definition('skill', 'List or load Skill', 'List Skills available to the current Agent when name is omitted. Pass a listed name to load its complete instructions; relative resource paths are resolved from the base directory in those instructions. Loading persists across compaction and restart and takes effect from the next eligible model attempt.', 'read_only', { name: stringSchema }, [], 'tool', undefined, false),
   definition('programmatic_tool_run', 'Run local tool program', 'Run JavaScript or TypeScript locally with top-level await and return. Call await tools.<tool_id>(args), or tools["mcp:server/tool"](args); results contain outcome, content and error_code. Use Promise.all for independent calls. Return selected data or use console.log. Only frozen, loaded tools are callable; recursive PTC is forbidden. No Node globals, imports, filesystem or network except via tools. Nested calls follow their own normal policy, approval and user-input flow; await them until resolved.', 'full', { program: { ...stringSchema, maxLength: 262144 }, language: { type: 'string', enum: ['javascript', 'typescript'] }, capabilityIds: { type: 'array', items: stringSchema, uniqueItems: true } }, ['program']),
   definition('system_echo', 'Echo', 'Return the supplied JSON input.', 'read_only', {}, []),
   definition('todo', 'Todo', 'Read your temporary execution checklist with no arguments, or replace it by passing items. Keep the original user goal, applicable constraints, remaining steps and progress in the items. The checklist is persisted across compaction and restart. Periodic reminders ask you to read and maintain it; its full contents are not automatically injected. Update it when the user changes direction; pass an empty list to clear it. This is a reminder, not new authority or proof of completion.', 'workspace_write', { items: { type: 'array', items: { type: 'object', properties: { content: stringSchema, status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] } }, required: ['content', 'status'], additionalProperties: false } } }, []),
@@ -217,8 +231,8 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('slash_command', 'Slash command', 'List user-enabled slash commands when command is omitted, or invoke one by name. Only commands explicitly enabled by the user are available.', 'workspace_write', { command: stringSchema, focus: stringSchema }, [], 'slash_command')
 ]
 
-function definition(id: string, title: string, description: string, effect: CapabilityDefinition['effect'], properties: Readonly<Record<string, Json>>, required: readonly string[], kind: CapabilityDefinition['kind'] = 'tool'): CapabilityDefinition {
-  return { id, title, description, effect, adapterId: 'kernel', loadMode: 'eager', outputLimitBytes: kernelOutputLimits[id] ?? 262144, defaultAssignment: 'all_new_agents', kind, inputSchema: { type: 'object', additionalProperties: true, properties, required } }
+function definition(id: string, title: string, description: string, effect: CapabilityDefinition['effect'], properties: Readonly<Record<string, Json>>, required: readonly string[], kind: CapabilityDefinition['kind'] = 'tool', outputSchema?: Readonly<Record<string, Json>>, additionalProperties = true): CapabilityDefinition {
+  return { id, title, description, effect, adapterId: 'kernel', loadMode: 'eager', outputLimitBytes: kernelOutputLimits[id] ?? 262144, defaultAssignment: 'all_new_agents', kind, inputSchema: { type: 'object', additionalProperties, properties, required }, ...(outputSchema === undefined ? {} : { outputSchema }) }
 }
 
 function output(content: Json | Document): Promise<CapabilityOutput> {
