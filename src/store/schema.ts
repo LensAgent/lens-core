@@ -239,7 +239,7 @@ CREATE TABLE IF NOT EXISTS result_artifacts (
   PRIMARY KEY(result_id, artifact_id)
 ) STRICT;
 
--- No table for write_file/edit_file file history: it belongs to the Executor, which owns the files
+-- No table for edit_file/patch_file file history: it belongs to the Executor, which owns the files
 -- and therefore the only authoritative view of what they contained. Core keeps Call semantics and
 -- asks the Executor to revert by call_id. See
 -- docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.

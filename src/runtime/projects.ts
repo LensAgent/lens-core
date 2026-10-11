@@ -13,6 +13,7 @@ import { ContextEngine } from './context.js'
 import { AgentRuntime } from './agent.js'
 import { KernelAdapter, kernelCapabilities } from './kernel-capabilities.js'
 import { workspaceSkills } from './skills.js'
+import { webCapabilities } from '../adapters/web.js'
 import { coreManifests, manifestSetDigest, type AdapterTarget } from './manifests.js'
 import type { EventBus } from './events.js'
 
@@ -96,6 +97,7 @@ export class ProjectRuntimes {
   #build(projectId: string): ProjectRuntime {
     const registry = new CapabilityRegistry(this.target)
     for (const capability of this.sharedCapabilities) registry.register(capability)
+    for (const capability of webCapabilities()) registry.register(capability)
     const context = new ContextEngine(this.store, registry)
     const calls = new CallRuntime(this.store, registry, this.scheduler, this.artifacts, this.events)
     const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshSkills())

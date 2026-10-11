@@ -1773,11 +1773,64 @@ export class Store {
     return [{ type: 'call', id: String(call.id) }, { type: 'result', id: resultId }]
   }
 
-  startCall(projectId: string, callId: string): Document {
+  callAdmission(projectId: string, callId: string): 'ready' | 'blocked' | 'inactive' {
+    return this.#callAdmission(projectId, this.#callRow(projectId, callId))
+  }
+
+  #callAdmission(projectId: string, call: Document): 'ready' | 'blocked' | 'inactive' {
+    if (call.state !== 'QUEUED') return 'inactive'
+    if (typeof call.parent_call_id === 'string') {
+      const parent = this.#callRow(projectId, call.parent_call_id)
+      if (parent.state !== 'RUNNING') fail('CALL_PARENT_INACTIVE', 409, 'The parent Call is no longer running.')
+      if (call.source !== 'program' || parent.capability_id !== 'programmatic_tool_run' ||
+        typeof call.agent_id !== 'string' || typeof call.step_id !== 'string' || typeof call.attempt_id !== 'string' ||
+        parent.agent_id !== call.agent_id || parent.step_id !== call.step_id || parent.attempt_id !== call.attempt_id) {
+        fail('CALL_PARENT_INVALID', 409, 'The nested Call does not belong to its program parent.')
+      }
+      const frozen = this.#database.prepare('SELECT 1 FROM attempt_capabilities WHERE attempt_id = ? AND capability_id = ?')
+        .get(call.attempt_id, call.capability_id)
+      if (frozen === undefined) fail('CAPABILITY_NOT_LOADED', 403, 'The nested Capability is outside the frozen model attempt.')
+      const selected = jsonRecord(parent.input)?.capabilityIds
+      if (Array.isArray(selected) && !selected.includes(call.capability_id ?? null)) {
+        fail('CAPABILITY_NOT_LOADED', 403, 'The nested Capability is outside the parent program selection.')
+      }
+      // Program dependencies are inside the parent; its unfinished top-level batch cannot gate a child.
+      return 'ready'
+    }
+    if (typeof call.partition_id !== 'string') return 'ready'
+    const partition = this.#require('call_partitions', call.partition_id)
+    if (partition.step_id !== call.step_id) fail('CALL_PARTITION_INVALID', 409, 'The Call does not belong to its partition Step.')
+    const predecessor = this.#database.prepare(`SELECT 1 FROM calls c JOIN call_partitions p ON p.id = c.partition_id
+      WHERE p.step_id = ? AND p.ordinal < ? AND c.parent_call_id IS NULL
+      AND c.attempt_id IS ? AND c.state != 'TERMINAL' LIMIT 1`)
+      .get(partition.step_id, partition.ordinal, call.attempt_id ?? null)
+    return predecessor === undefined ? 'ready' : 'blocked'
+  }
+
+  startCall(projectId: string, callId: string, validate?: (call: Document) => void): Document {
     return this.#write(projectId, refs(['call', callId]), () => {
+      const call = this.#callRow(projectId, callId)
+      const admission = this.#callAdmission(projectId, call)
+      if (admission === 'blocked') fail('CALL_BLOCKED', 409, 'An earlier top-level partition has not finished.')
+      if (admission === 'inactive') fail('CALL_STATE_CONFLICT', 409, 'The Call is not queued.')
+      validate?.(call)
       const result = this.#database.prepare(`UPDATE calls SET state = 'RUNNING', revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'QUEUED'`).run(now(), callId)
       if (result.changes !== 1) fail('CALL_STATE_CONFLICT', 409, 'The Call is not queued.')
       return this.getCall(projectId, callId)
+    })
+  }
+
+  failQueuedCall(projectId: string, callId: string, errorCode: string, errorMessage: string | null, content: Json = {}): { readonly call: Document; readonly result: Document } {
+    const resultId = id('result')
+    const timestamp = now()
+    return this.#write(projectId, refs(['call', callId], ['result', resultId]), () => {
+      this.#callRow(projectId, callId)
+      const update = this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = 'failed', wait_reason = NULL,
+        outcome_unknown = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'QUEUED'`).run(timestamp, callId)
+      if (update.changes !== 1) fail('CALL_STATE_CONFLICT', 409, 'Only a queued Call can fail without executing.')
+      this.#database.prepare(`INSERT INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at)
+        VALUES (?, ?, 'failed', ?, ?, ?, ?)`).run(resultId, callId, json(content), errorCode, errorMessage, timestamp)
+      return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
     })
   }
 
@@ -1903,26 +1956,53 @@ export class Store {
     this.getAgent(projectId, agentId)
     const row = this.#database.prepare(`SELECT ci.*, CASE WHEN co.instructions IS NULL THEN ci.content
       ELSE co.instructions || char(10) || char(10) || ci.content END AS content
-      FROM context_items ci LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
+      , a.session_id, a.task_id, a.name AS agent_name, a.parent_agent_id
+      FROM context_items ci JOIN agents a ON a.id = ci.agent_id JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
       AND co.target_kind = ci.kind AND co.target_id = ci.source_id
-      WHERE ci.id = ? AND ci.agent_id = ? AND ci.visible = 1`).get(contextId, agentId) as Row | undefined
-    if (row === undefined) fail('HISTORY_NOT_ACCESSIBLE', 404, 'History item is not visible to this Agent.')
+      WHERE ci.id = ? AND t.project_id = ? AND ci.visible = 1`).get(contextId, projectId) as Row | undefined
+    if (row === undefined) fail('HISTORY_NOT_ACCESSIBLE', 404, 'History item is not visible in this Project.')
     return doc(row)
   }
 
-  searchHistory(projectId: string, agentId: string, query: string, after: number, limit: number): Document {
+  searchHistory(projectId: string, agentId: string, query: string, after: number, limit: number,
+    scope: { readonly agent_id?: string; readonly session_id?: string; readonly task_id?: string; readonly after_context_item_id?: string } = {}): Document {
     this.getAgent(projectId, agentId)
+    if (scope.agent_id !== undefined) this.getAgent(projectId, scope.agent_id)
+    if (scope.session_id !== undefined) this.getSession(projectId, scope.session_id)
+    if (scope.task_id !== undefined) this.getTask(projectId, scope.task_id)
+    const filters = ['t.project_id = ?', 'ci.visible = 1', 'ci.ordinal > ?']
+    const parameters: (string | number)[] = [projectId, after]
+    for (const field of ['agent_id', 'session_id', 'task_id'] as const) {
+      const value = scope[field]
+      if (value === undefined) continue
+      filters.push(`${field === 'agent_id' ? 'ci' : 'a'}.${field} = ?`)
+      parameters.push(value)
+    }
+    if (scope.after_context_item_id !== undefined) {
+      const cursor = this.readHistoryItem(projectId, agentId, scope.after_context_item_id)
+      for (const field of ['agent_id', 'session_id', 'task_id'] as const) {
+        if (scope[field] !== undefined && scope[field] !== cursor[field]) fail('INVALID_INPUT', 400, 'History continuation must use the same scope.')
+      }
+      const owner = this.getAgent(projectId, stringField(cursor.agent_id))
+      filters.push('(a.created_at, a.id, ci.ordinal) > (?, ?, ?)')
+      parameters.push(stringField(owner.created_at), stringField(cursor.agent_id), Number(cursor.ordinal))
+    }
     const rows = this.#all(`WITH history AS (
-      SELECT ci.id, ci.source_id, ci.ordinal, ci.role, ci.kind, ci.locked, ci.revision,
+      SELECT ci.id, ci.source_id, ci.agent_id, a.session_id, a.task_id, a.name AS agent_name, a.parent_agent_id,
+      a.created_at AS agent_created_at, ci.ordinal, ci.role, ci.kind, ci.locked, ci.revision,
       CASE WHEN co.instructions IS NULL THEN ci.content ELSE co.instructions || char(10) || char(10) || ci.content END AS body
-      FROM context_items ci LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
+      FROM context_items ci JOIN agents a ON a.id = ci.agent_id JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
       AND co.target_kind = ci.kind AND co.target_id = ci.source_id
-      WHERE ci.agent_id = ? AND ci.visible = 1 AND ci.ordinal > ?)
-      SELECT id AS context_item_id, source_id, ordinal, role, kind, locked, revision,
+      WHERE ${filters.join(' AND ')})
+      SELECT id AS context_item_id, source_id, agent_id, session_id, task_id, agent_name, parent_agent_id, ordinal, role, kind, locked, revision,
       substr(body, max(1, instr(body, ?) - 50), 160) AS snippet
-      FROM history WHERE ? = '' OR instr(body, ?) > 0 ORDER BY ordinal LIMIT ?`, agentId, after, query, query, query, limit + 1)
+      FROM history WHERE ? = '' OR instr(body, ?) > 0 ORDER BY agent_created_at, agent_id, ordinal LIMIT ?`, ...parameters, query, query, query, limit + 1)
     const matches = rows.slice(0, limit).map(doc)
-    return { matches, has_more: rows.length > limit, next_after_ordinal: rows.length > limit ? matches.at(-1)?.ordinal ?? null : null }
+    return { matches, has_more: rows.length > limit,
+      next_after_context_item_id: rows.length > limit ? matches.at(-1)?.context_item_id ?? null : null,
+      next_after_ordinal: rows.length > limit && scope.agent_id !== undefined ? matches.at(-1)?.ordinal ?? null : null }
   }
 
   listArtifacts(projectId: string, options: PageOptions): Page<Document> {

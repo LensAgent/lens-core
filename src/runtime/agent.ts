@@ -500,9 +500,8 @@ export class AgentRuntime {
           state: 'QUEUED'
         })
         const callId = string(call.id)
-        this.store.startCall(projectId, callId)
         const errorCode = code(error)
-        this.store.completeCall(projectId, callId, 'failed', { error_code: errorCode }, errorCode, asError(error).message)
+        this.store.failQueuedCall(projectId, callId, errorCode, asError(error).message, { error_code: errorCode })
         callIds.push(callId)
         partitionId = null
         partitionClaims = []
@@ -693,8 +692,7 @@ export class AgentRuntime {
     const callId = string(call.id)
     state.providerCalls.set(input.providerCallId, callId)
     if (definition === null || errorCode !== null) {
-      this.store.startCall(projectId, callId)
-      this.store.completeCall(projectId, callId, 'failed', { error_code: errorCode ?? 'CAPABILITY_NOT_FOUND' }, errorCode ?? 'CAPABILITY_NOT_FOUND')
+      this.store.failQueuedCall(projectId, callId, errorCode ?? 'CAPABILITY_NOT_FOUND', null, { error_code: errorCode ?? 'CAPABILITY_NOT_FOUND' })
     } else {
       if (decision?.state === 'WAITING' && !decision.autoReview) {
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: state.agent.id ?? null })

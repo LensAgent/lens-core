@@ -16,13 +16,13 @@ test('remote writes, commands and revert conflict across OS paths, aliases and w
   const capabilities = [...executorCapabilities({}), ...revertCapabilities({}, {})]
   const claims = (id, path) => capabilities.find(entry => entry.definition.id === id).claims({ projectId: 'project', workspaceId: path, workspacePaths: [path], arguments: { path, cwd: path, call_ids: ['call'] } })
   const reads = ['C:\\work\\A.txt', '/work/a.txt', '/alias/a.txt'].map(path => claims('read_file', path))
-  for (const operation of ['write_file', 'edit_file', 'terminal_command_run', 'revert_call']) {
+  for (const operation of ['edit_file', 'patch_file', 'terminal_command_run', 'revert_call']) {
     for (const read of reads) assert.equal(claimsConflict(claims(operation, '/different/workspace'), read), true)
   }
   assert.equal(claimsConflict(reads[0], reads[1]), false)
   const scheduler = new Scheduler({ instanceMax: 4, perStepMax: 4, perAdapterMax: 4 })
   const started = []
-  await scheduler.acquire('writer', 'executor', null, claims('write_file', '/alias'), () => started.push('write'))
+  await scheduler.acquire('writer', 'executor', null, claims('edit_file', '/alias'), () => started.push('write'))
   const pending = scheduler.acquire('reader', 'executor', null, reads[0], () => started.push('read'))
   assert.deepEqual(started, ['write'])
   scheduler.release('writer')

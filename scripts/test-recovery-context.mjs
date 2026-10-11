@@ -109,20 +109,37 @@ test('reused wire IDs use source Steps and legacy unique batches remain recovera
 })
 
 test('PTC recovery projects only the root and exposes interruption, leaving child results out of the protocol', async t => {
-  const f = await fixture(t)
-  f.batch([['ptc', 'programmatic_tool_run']])
-  const root = f.call('ptc', 'programmatic_tool_run')
-  const child = f.call('ptc:0', 'system_echo', 'QUEUED', 0, f.run.step, root.id)
-  f.store.startCall(f.project.id, root.id)
-  f.store.startCall(f.project.id, child.id)
-  f.store.recover()
-  const results = f.items().filter(i => i.kind === 'result')
-  assert.equal(results.length, 1)
-  assert.equal(results[0].tool_name, 'programmatic_tool_run')
-  assert.equal(JSON.parse(results[0].content).content.error_code, 'PROCESS_INTERRUPTED')
-  assert.equal(JSON.parse(results[0].content).content.outcome_unknown, true)
-  assert.equal(f.store.getCall(f.project.id, child.id).state, 'TERMINAL')
-  assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
+  for (const legacy of [false, true]) {
+    const f = await fixture(t)
+    f.batch([['ptc', 'programmatic_tool_run']])
+    let root, child
+    if (legacy) {
+      root = f.call('ptc', 'programmatic_tool_run')
+      child = f.call('ptc:0', 'system_echo', 'QUEUED', 0, f.run.step, root.id)
+      // Existing legacy rows may lack an Attempt; recovery reads them without admitting new execution.
+      f.db.prepare("UPDATE calls SET state = 'RUNNING' WHERE id IN (?, ?)").run(root.id, child.id)
+    } else {
+      const profile = resolveProfile({})
+      const attempt = f.store.createAttempt(f.project.id, { agentId: f.agent.id, stepId: f.run.step.id,
+        kind: 'agent', model: 'openai/gpt-5', profileId: profile.id, profileVersion: profile.value.version,
+        profileDigest: profile.digest, configDigest: 'test', contextRevision: f.store.getAgent(f.project.id, f.agent.id).context_revision,
+        request: {}, preparation: {}, capabilities: ['programmatic_tool_run', 'system_echo'].map(id => ({ id, schema: { type: 'object' } })) })
+      const common = { workspaceId: f.agent.workspace_id, agentId: f.agent.id, stepId: f.run.step.id,
+        attemptId: attempt.id, arguments: {}, effect: 'read_only', state: 'QUEUED' }
+      root = f.store.createCall(f.project.id, { ...common, source: 'llm', capabilityId: 'programmatic_tool_run', providerCallId: 'ptc', callOrdinal: 0 })
+      child = f.store.createCall(f.project.id, { ...common, source: 'program', parentCallId: root.id, capabilityId: 'system_echo', providerCallId: 'ptc:0' })
+      f.store.startCall(f.project.id, root.id)
+      f.store.startCall(f.project.id, child.id)
+    }
+    f.store.recover()
+    const results = f.items().filter(i => i.kind === 'result')
+    assert.equal(results.length, 1)
+    assert.equal(results[0].tool_name, 'programmatic_tool_run')
+    assert.equal(JSON.parse(results[0].content).content.error_code, 'PROCESS_INTERRUPTED')
+    assert.equal(JSON.parse(results[0].content).content.outcome_unknown, true)
+    assert.equal(f.store.getCall(f.project.id, child.id).state, 'TERMINAL')
+    assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
+  }
 })
 
 test('a tool block anchored to a Step gets an interruption error without execution', async t => {

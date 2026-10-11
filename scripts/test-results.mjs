@@ -366,12 +366,64 @@ test('history visibility and Artifact grants are enforced for reads and searches
   const other = f.store.createAgent(f.project.id, { taskId: agent.task_id, sessionId: agent.session_id, workspaceId: agent.workspace_id,
     name: 'other', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   await assert.rejects(async () => reader(f, other.id).call('artifact_read', { artifact_id: envelope.artifacts[0] }), { code: 'ARTIFACT_NOT_ACCESSIBLE' })
-  await assert.rejects(async () => reader(f, other.id).call('history_read', { context_item_id: item.id }), { code: 'HISTORY_NOT_ACCESSIBLE' })
+  assert.equal((await reader(f, other.id).call('history_read', { context_item_id: item.id })).agent_id, f.agent.id)
   f.store.finishStep(f.project.id, f.run.step.id, 'success')
   f.store.forkContext(f.project.id, f.agent.id, other.id, item.ordinal)
   const inherited = await reader(f, other.id).call('artifact_read', { artifact_id: envelope.artifacts[0], limit: 10 })
   assert.equal(inherited.integrity, 'verified')
 
+})
+
+test('history crosses sessions, tasks and subagents with stable paging and project isolation', async t => {
+  const f = await fixture(t)
+  const source = f.store.getAgent(f.project.id, f.agent.id)
+  const session = f.store.createSession(f.project.id, source.task_id, 'another session')
+  const task = f.store.createTask(f.project.id, 'another task')
+  const secondSession = f.store.createSession(f.project.id, task.id, 'task session')
+  const actor = (projectId, taskId, sessionId, workspaceId, parentAgentId = null) => f.store.createAgent(projectId, {
+    taskId, sessionId, workspaceId, ...(parentAgentId === null ? {} : { parentAgentId }), name: 'history actor', model: 'test/model', modelReasoningEffort: 'none',
+    policyPreset: 'Read', capabilities: {}, loadedCapabilities: []
+  })
+  const sibling = actor(f.project.id, source.task_id, session.id, source.workspace_id)
+  const other = actor(f.project.id, task.id, secondSession.id, source.workspace_id)
+  const child = actor(f.project.id, task.id, secondSession.id, source.workspace_id, other.id)
+  const foreignProject = f.store.createProject('foreign project', [f.root])
+  const foreignTask = f.store.createTask(foreignProject.id, 'foreign task')
+  const foreignSession = f.store.createSession(foreignProject.id, foreignTask.id, 'foreign session')
+  const foreign = actor(foreignProject.id, foreignTask.id, foreignSession.id, f.store.listWorkspaces(foreignProject.id)[0].id)
+  const addHistory = (projectId, agent) => {
+    f.store.enqueueMessage(projectId, agent.id, 'needle ' + agent.id)
+    const claimed = f.store.claimRun(projectId, agent.id)
+    for (const pending of claimed.pending) f.store.consumePending(projectId, pending.id)
+    f.store.appendAssistantMessage(projectId, agent.id, claimed.step.id, 'completed')
+    f.store.finishStep(projectId, claimed.step.id, 'success')
+    return f.store.contextSource(projectId, agent.id).items.find(item => item.role === 'user')
+  }
+  const items = [sibling, other, child].map(agent => addHistory(f.project.id, agent))
+  const foreignItem = addHistory(foreignProject.id, foreign)
+  const read = reader(f).call
+  const found = []
+  let after_context_item_id
+  do {
+    const page = await read('history_search', { query: 'needle', limit: 1, ...(after_context_item_id === undefined ? {} : { after_context_item_id }) })
+    found.push(...page.matches)
+    after_context_item_id = page.next_after_context_item_id
+  } while (after_context_item_id !== null)
+  assert.deepEqual(new Set(found.map(item => item.agent_id)), new Set([sibling.id, other.id, child.id]))
+  assert.equal(new Set(found.map(item => item.context_item_id)).size, 3)
+  assert.equal((await read('history_search', { query: 'needle', session_id: secondSession.id })).matches.length, 2)
+  assert.equal((await read('history_search', { query: 'needle', task_id: task.id })).matches.length, 2)
+  assert.equal((await read('history_search', { query: 'needle', agent_id: child.id })).matches.length, 1)
+  const childRead = await read('history_read', { context_item_id: items[2].id })
+  assert.equal(childRead.parent_agent_id, other.id)
+  assert.equal(childRead.session_id, secondSession.id)
+  assert.equal(childRead.task_id, task.id)
+  assert.ok(childRead.content.includes(child.id))
+  await assert.rejects(async () => read('history_read', { context_item_id: foreignItem.id }), { code: 'HISTORY_NOT_ACCESSIBLE' })
+  await assert.rejects(async () => read('history_search', { query: 'needle', agent_id: foreign.id }))
+  f.db.prepare('UPDATE context_items SET visible = 0 WHERE id = ?').run(items[0].id)
+  assert.equal((await read('history_search', { query: 'needle' })).matches.length, 2)
+  await assert.rejects(async () => read('history_read', { context_item_id: items[0].id }), { code: 'HISTORY_NOT_ACCESSIBLE' })
 })
 
 test('Artifact ranges preserve UTF-8, search chunk boundaries and paginate without duplicate matches', async t => {

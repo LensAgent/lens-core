@@ -4,7 +4,7 @@
 
 ## 仓库与运行
 
-仓库根目录本身就是可安装、构建和运行的 Node.js 项目。文件、终端、Git 和搜索能力由独立仓库 `lens-remote-executor` 提供；本仓库通过 gRPC 与其通信。两侧各自维护一份 `proto/executor.proto`，修改 RPC 契约时需要同步。
+仓库根目录本身就是可安装、构建和运行的 Node.js 项目。文件和终端能力由独立仓库 `lens-remote-executor` 提供；本仓库通过 gRPC 与其通信。两侧各自维护一份 `proto/executor.proto`，修改 RPC 契约时需要同步。
 
 要求 Node.js 24 或更高版本。
 
@@ -36,11 +36,53 @@ Executor 需要独立启动；`pnpm run dev` 不会自动启动它。
 
 ## 图片输入
 
-`view_image({ "path": "截图.png" })` 通过 Executor 读取工作区图片，支持 PNG、JPEG、GIF、WebP，单张不超过 5 MiB；路径权限与 `read_file` 一致。新 Agent 默认加载该工具，已有 Agent 可通过 Capability 分配和加载启用。需要同时更新 Core 和 Executor（`core-executor-rpc: 5`），并选择支持图片输入的模型。
+`view_image({ "path": "截图.png" })` 通过 Executor 读取工作区图片，支持 PNG、JPEG、GIF、WebP，单张不超过 5 MiB；路径权限与 `read_file` 一致。新 Agent 默认加载该工具，已有 Agent 可通过 Capability 分配和加载启用。需要同时更新 Core 和 Executor（`core-executor-rpc: 8`），并选择支持图片输入的模型。
 
 工具和 MCP 返回的图片保存为 Artifact，在下一次模型请求中作为图片内容发送；PTC 子调用的图片也会随根结果传递。图片只以 Artifact 文件持久化；Full Context 仅保存 Artifact ID，Working Context 的图片项仅保存 projectId/artifactId，MIME 和 SHA-256 留在 Artifact 元数据中。Working Context 的 Snip 可以移除较早的图片，手动 Include Result 会重新附带图片。请求快照也只保存 Artifact ID 引用；发送模型请求前才在内存中加载、校验并编码图片字节，不把 base64 或 data URL 回写到 Context、数据库或请求诊断。图片预算目前按每张约 4096 token 估算，实际消耗由模型决定。
 
 本阶段提供工具图片输入，不包含聊天附件上传入口、图片生成、音频或视频。
+
+## 文件工具
+
+`read_file` 可读取 UTF-8 文件或列出目录。目录包含隐藏项，名称按序排列，子目录带 `/` 后缀；响应的 `kind` 为 `file` 或 `directory`。`start_line` 从 1 开始选择行或目录项，`max_lines` 限定返回数量；`offset` 和 `next_offset` 始终表示 UTF-8 字节位置，配合 `eof` 分页。目录在分页期间发生变化时应重新读取。
+
+`edit_file` 合并创建、整文件重写和批量字符串替换：
+
+- `create`：提供 `content`，目标必须不存在；创建父目录并原子发布，拒绝覆盖已有目标。
+- `rewrite`：提供 `content`，目标必须为现有 UTF-8 常规文件。
+- `edit`：提供非空 `edits` 数组，省略 `content`。每项包含 `old_string`、`new_string` 和可选 `replace_all`，按顺序在内存中替换；默认要求唯一精确匹配，全部成功后提交一次。
+
+`patch_file` 接受单个 `path` 与 `patch` 更新块正文。块头为 `@@` 或 `@@ 精确行锚点`，正文分别用空格、`+`、`-` 标记上下文、新增、删除行。所有块基于同一份原文件，必须唯一命中且区间不重叠；`*** End of File` 限定匹配到文件末尾。没有旧内容的纯新增块仅用于空文件，且只能有一个块。未修改区段保持原字节；新增行采用附近的行尾风格。
+
+edit 最多 128 个替换项，patch 最多 128 个块；输入文本总量、原文件和最终文件分别不超过 8 MiB。成功结果的 `structured_content` 为 `{path, changed, units_applied, bytes_written}`，未发生内容变化时 `bytes_written` 为 0。两个工具共用文件历史、调用重放、原子提交和 `revert_call`。原 `write_file` 与旧的单替换 `edit_file` 输入已移除；调用方需使用协议 8 的新合同，在途调用的原始参数不会自动改写。
+
+## 历史读取
+
+`history_search` 默认检索当前 Project 内各 Session、Task 和 Agent 的可见 Full Context，包括子代理和 Compact 之前的记录。可用 `agent_id`、`session_id`、`task_id` 筛选。结果携带来源身份与 `context_item_id`；分页使用返回的 `next_after_context_item_id` 作为下一次的 `after_context_item_id`，保持原筛选条件，避免不同代理重复的 ordinal 导致漏读。
+
+`history_read` 根据 `context_item_id` 读取上述范围内的完整条目，用 UTF-8 字节 `offset`/`limit` 分页，并用 `digest` 检查连续读取期间的变化。用户隐藏的记录和其他 Project 的记录不开放；历史消息和工具调用仅作为证据，不自动成为当前指令或待执行调用。
+
+## Skill 工具
+
+`skill({})` 列出分配给当前 Agent 的 Skill 名称、描述和加载状态；`skill({"name":"名称"})` 返回完整指令、资源基目录和最多 10 个资源文件样本，并持久化加载状态，后续模型请求继续包含这些指令。目录中的符号链接不作为资源遍历。
+
+工作区 Skill 可位于 `skills/`、`.agents/skills/` 或 `.codex/skills/` 下的子目录。`SKILL.md` 可用 YAML 前置元数据声明 `name` 和 `description`；没有元数据时沿用目录名称和正文标题。文件资源仅在实际加载该 Skill 时枚举，目录刷新不重复扫描所有资源。工作区仍须通过共享文件系统验证。
+
+## 网页工具
+
+`web_search` 接受 `query`，并支持 `num_results`（1–50）、`livecrawl`（`fallback` / `preferred`）、`type`（`auto` / `fast` / `deep`）和 `context_max_characters`（1–1048576）。搜索使用公共搜索服务，返回带来源的检索文本；总超时 25 秒。
+
+`web_fetch` 接受 HTTP(S) `url`、`format`（默认 `markdown`，也可为 `text` / `html`）和秒数 `timeout`（默认 30，最大 120）。超时覆盖域名解析、最多 5 次重定向、响应头与响应体；流式读取和解压后的响应均限制为 5 MiB。Markdown 中的相对链接按最终 URL 解析，二进制响应作为 Artifact 保存。
+
+默认只允许公共网络地址；持有 `full_access` 的调用可访问私有地址。URL 不接受内嵌凭据，每次重定向重新校验目标并固定连接到已验证的解析地址。网页和搜索结果作为外部证据处理，工具返回内容不授予新的指令权限。
+
+搜索与 `full_access` 网页获取遵循 Node 的标准代理设置，可通过 `NODE_USE_ENV_PROXY=1` 或 `--use-env-proxy` 启用。仅公共地址的网页获取使用直接连接，保证连接地址与本地校验结果一致。
+
+## 时间工具
+
+`get_system_time({})` 返回 `unix_ms`、`utc` 和 `local`，三个字段表示同一时刻。UTC 使用 `YYYY-MM-DDTHH:mm:ssZ`；本地时间使用 `YYYY-MM-DDTHH:mm:ss±HH:mm`，仅包含偏移，不包含地区或时区名称。
+
+`sleep_milliseconds({"milliseconds":1000})` 在当前工具调用中等待固定毫秒数，然后返回 `started_at_unix_ms` 和 `ended_at_unix_ms`。支持取消；`0` 立即返回，最大值为 `2147483647`。实际结束时刻可能因事件循环调度延后。
 
 ## 文档
 
