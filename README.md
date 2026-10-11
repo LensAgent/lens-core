@@ -78,6 +78,12 @@ edit 最多 128 个替换项，patch 最多 128 个块；输入文本总量、�
 
 搜索与 `full_access` 网页获取遵循 Node 的标准代理设置，可通过 `NODE_USE_ENV_PROXY=1` 或 `--use-env-proxy` 启用。仅公共地址的网页获取使用直接连接，保证连接地址与本地校验结果一致。
 
+## 时间工具
+
+`get_system_time({})` 返回 `unix_ms`、`utc` 和 `local`，三个字段表示同一时刻。UTC 使用 `YYYY-MM-DDTHH:mm:ssZ`；本地时间使用 `YYYY-MM-DDTHH:mm:ss±HH:mm`，仅包含偏移，不包含地区或时区名称。
+
+`sleep_milliseconds({"milliseconds":1000})` 在当前工具调用中等待固定毫秒数，然后返回 `started_at_unix_ms` 和 `ended_at_unix_ms`。支持取消；`0` 立即返回，最大值为 `2147483647`。实际结束时刻可能因事件循环调度延后。
+
 ## 文档
 
 2026-09-19 之前的架构设计、Context、计划、研究、审查、日期快照及相关生成物已归档到 `waste/2026-09-19/`，不再作为当前规范。
