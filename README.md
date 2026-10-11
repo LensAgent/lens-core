@@ -56,6 +56,12 @@ Executor 需要独立启动；`pnpm run dev` 不会自动启动它。
 
 edit 最多 128 个替换项，patch 最多 128 个块；输入文本总量、原文件和最终文件分别不超过 8 MiB。成功结果的 `structured_content` 为 `{path, changed, units_applied, bytes_written}`，未发生内容变化时 `bytes_written` 为 0。两个工具共用文件历史、调用重放、原子提交和 `revert_call`。原 `write_file` 与旧的单替换 `edit_file` 输入已移除；调用方需使用协议 8 的新合同，在途调用的原始参数不会自动改写。
 
+## 历史读取
+
+`history_search` 默认检索当前 Project 内各 Session、Task 和 Agent 的可见 Full Context，包括子代理和 Compact 之前的记录。可用 `agent_id`、`session_id`、`task_id` 筛选。结果携带来源身份与 `context_item_id`；分页使用返回的 `next_after_context_item_id` 作为下一次的 `after_context_item_id`，保持原筛选条件，避免不同代理重复的 ordinal 导致漏读。
+
+`history_read` 根据 `context_item_id` 读取上述范围内的完整条目，用 UTF-8 字节 `offset`/`limit` 分页，并用 `digest` 检查连续读取期间的变化。用户隐藏的记录和其他 Project 的记录不开放；历史消息和工具调用仅作为证据，不自动成为当前指令或待执行调用。
+
 ## 文档
 
 2026-09-19 之前的架构设计、Context、计划、研究、审查、日期快照及相关生成物已归档到 `waste/2026-09-19/`，不再作为当前规范。

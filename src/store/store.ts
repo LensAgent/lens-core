@@ -1956,26 +1956,53 @@ export class Store {
     this.getAgent(projectId, agentId)
     const row = this.#database.prepare(`SELECT ci.*, CASE WHEN co.instructions IS NULL THEN ci.content
       ELSE co.instructions || char(10) || char(10) || ci.content END AS content
-      FROM context_items ci LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
+      , a.session_id, a.task_id, a.name AS agent_name, a.parent_agent_id
+      FROM context_items ci JOIN agents a ON a.id = ci.agent_id JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
       AND co.target_kind = ci.kind AND co.target_id = ci.source_id
-      WHERE ci.id = ? AND ci.agent_id = ? AND ci.visible = 1`).get(contextId, agentId) as Row | undefined
-    if (row === undefined) fail('HISTORY_NOT_ACCESSIBLE', 404, 'History item is not visible to this Agent.')
+      WHERE ci.id = ? AND t.project_id = ? AND ci.visible = 1`).get(contextId, projectId) as Row | undefined
+    if (row === undefined) fail('HISTORY_NOT_ACCESSIBLE', 404, 'History item is not visible in this Project.')
     return doc(row)
   }
 
-  searchHistory(projectId: string, agentId: string, query: string, after: number, limit: number): Document {
+  searchHistory(projectId: string, agentId: string, query: string, after: number, limit: number,
+    scope: { readonly agent_id?: string; readonly session_id?: string; readonly task_id?: string; readonly after_context_item_id?: string } = {}): Document {
     this.getAgent(projectId, agentId)
+    if (scope.agent_id !== undefined) this.getAgent(projectId, scope.agent_id)
+    if (scope.session_id !== undefined) this.getSession(projectId, scope.session_id)
+    if (scope.task_id !== undefined) this.getTask(projectId, scope.task_id)
+    const filters = ['t.project_id = ?', 'ci.visible = 1', 'ci.ordinal > ?']
+    const parameters: (string | number)[] = [projectId, after]
+    for (const field of ['agent_id', 'session_id', 'task_id'] as const) {
+      const value = scope[field]
+      if (value === undefined) continue
+      filters.push(`${field === 'agent_id' ? 'ci' : 'a'}.${field} = ?`)
+      parameters.push(value)
+    }
+    if (scope.after_context_item_id !== undefined) {
+      const cursor = this.readHistoryItem(projectId, agentId, scope.after_context_item_id)
+      for (const field of ['agent_id', 'session_id', 'task_id'] as const) {
+        if (scope[field] !== undefined && scope[field] !== cursor[field]) fail('INVALID_INPUT', 400, 'History continuation must use the same scope.')
+      }
+      const owner = this.getAgent(projectId, stringField(cursor.agent_id))
+      filters.push('(a.created_at, a.id, ci.ordinal) > (?, ?, ?)')
+      parameters.push(stringField(owner.created_at), stringField(cursor.agent_id), Number(cursor.ordinal))
+    }
     const rows = this.#all(`WITH history AS (
-      SELECT ci.id, ci.source_id, ci.ordinal, ci.role, ci.kind, ci.locked, ci.revision,
+      SELECT ci.id, ci.source_id, ci.agent_id, a.session_id, a.task_id, a.name AS agent_name, a.parent_agent_id,
+      a.created_at AS agent_created_at, ci.ordinal, ci.role, ci.kind, ci.locked, ci.revision,
       CASE WHEN co.instructions IS NULL THEN ci.content ELSE co.instructions || char(10) || char(10) || ci.content END AS body
-      FROM context_items ci LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
+      FROM context_items ci JOIN agents a ON a.id = ci.agent_id JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
       AND co.target_kind = ci.kind AND co.target_id = ci.source_id
-      WHERE ci.agent_id = ? AND ci.visible = 1 AND ci.ordinal > ?)
-      SELECT id AS context_item_id, source_id, ordinal, role, kind, locked, revision,
+      WHERE ${filters.join(' AND ')})
+      SELECT id AS context_item_id, source_id, agent_id, session_id, task_id, agent_name, parent_agent_id, ordinal, role, kind, locked, revision,
       substr(body, max(1, instr(body, ?) - 50), 160) AS snippet
-      FROM history WHERE ? = '' OR instr(body, ?) > 0 ORDER BY ordinal LIMIT ?`, agentId, after, query, query, query, limit + 1)
+      FROM history WHERE ? = '' OR instr(body, ?) > 0 ORDER BY agent_created_at, agent_id, ordinal LIMIT ?`, ...parameters, query, query, query, limit + 1)
     const matches = rows.slice(0, limit).map(doc)
-    return { matches, has_more: rows.length > limit, next_after_ordinal: rows.length > limit ? matches.at(-1)?.ordinal ?? null : null }
+    return { matches, has_more: rows.length > limit,
+      next_after_context_item_id: rows.length > limit ? matches.at(-1)?.context_item_id ?? null : null,
+      next_after_ordinal: rows.length > limit && scope.agent_id !== undefined ? matches.at(-1)?.ordinal ?? null : null }
   }
 
   listArtifacts(projectId: string, options: PageOptions): Page<Document> {
