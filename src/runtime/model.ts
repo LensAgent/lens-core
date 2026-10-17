@@ -1,4 +1,6 @@
 import { assertContextBoundaries } from '../core/context-boundaries.js'
+import { randomUUID } from 'node:crypto'
+import { type ModelAuditLog, sha256 } from './model-audit.js'
 import { createAnthropic } from '@ai-sdk/anthropic'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
@@ -25,7 +27,7 @@ export interface ResolvedModel {
 }
 
 export class AiModelGateway implements ModelGateway {
-  constructor(readonly config: ConfigRuntime, readonly target: AdapterTarget, readonly artifacts?: ArtifactStore) {}
+  constructor(readonly config: ConfigRuntime, readonly target: AdapterTarget, readonly artifacts?: ArtifactStore, readonly audit?: ModelAuditLog) {}
 
   resolve(reference: string, config: HarnessConfig = this.config.current.config): ResolvedModel {
     const { providerId, modelId } = splitReference(reference)
@@ -49,7 +51,15 @@ export class AiModelGateway implements ModelGateway {
     const modelConfig = providerConfig?.models[modelId]
     if (providerConfig === undefined || modelConfig === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
     assertProviderManifest(providerManifest(config, providerId), request.model, this.target)
-    const resolved = createModel(providerId, modelConfig.wireModel ?? modelId, providerConfig, compiled.bodyOptions)
+    const requestId = randomUUID()
+    const report = this.audit === undefined ? undefined : (event: Readonly<Record<string, unknown>>): void => {
+      this.audit?.append({ ...event, model_request_id: requestId, context: request.auditContext ?? null,
+        provider_id: providerId, model_id: modelConfig.wireModel ?? modelId,
+        input_manifest: request.messages.map(message => ({ role: message.role, context_item_id: message.contextItemId ?? null,
+          content_sha256: sha256(message.content), content_bytes: Buffer.byteLength(message.content),
+          tool_call_id: message.toolCallId ?? null, images: message.images ?? [] })) })
+    }
+    const resolved = createModel(providerId, modelConfig.wireModel ?? modelId, providerConfig, compiled.bodyOptions, report)
     const ordinals = new Map<string, number>()
     const result = streamText({
       model: resolved.model,
@@ -62,6 +72,8 @@ export class AiModelGateway implements ModelGateway {
       ...(compiled.maxOutputTokens === null ? {} : { maxOutputTokens: compiled.maxOutputTokens }),
       abortSignal: request.signal
     })
+    let streamCompleted = false
+    try {
     let ordinal = 0
     let finishReason: string | undefined
     const openBlocks = new Set<string>()
@@ -137,8 +149,13 @@ export class AiModelGateway implements ModelGateway {
     // JSON serialization removes SDK optional undefined fields without interpreting opaque metadata.
     const response = JSON.parse(JSON.stringify({ route: responseRoute(providerId, providerConfig, modelId), content })) as ModelResponse
     assertReasoningState(response, providerConfig.adapter, resolveProfile(config, modelConfig.harnessProfile))
+    report?.({ event_type: 'model_stream_completed', outcome: 'validated_response', finish_reason: finishReason })
+    streamCompleted = true
     yield { type: 'response', response }
     yield { type: 'end', reason: finishReason }
+    } finally {
+      if (!streamCompleted) report?.({ event_type: 'model_stream_incomplete', outcome: 'unknown', cancelled: request.signal.aborted })
+    }
   }
 }
 
@@ -284,17 +301,31 @@ interface ProviderModel {
   readonly model: LanguageModel
 }
 
-function createModel(providerId: string, modelId: string, config: ConfigRuntime['current']['config']['providers'][string], bodyOptions: Readonly<Record<string, Json>>): ProviderModel {
+function createModel(providerId: string, modelId: string, config: ConfigRuntime['current']['config']['providers'][string], bodyOptions: Readonly<Record<string, Json>>, report?: (event: Readonly<Record<string, unknown>>) => void): ProviderModel {
   const apiKey = resolveSecret(config.options.apiKey)
   // Effort is user-owned. SDK enums must not reject or transform it before the
   // endpoint sees it. Preserve other SDK-generated fields, headers and cancellation.
-  const transport = Object.keys(bodyOptions).length === 0 ? {} : { fetch: ((url, init) => {
+  const transport = { fetch: (async (url, init) => {
     const body = JSON.parse(init?.body as string) as Record<string, Json>
     for (const [key, value] of Object.entries(bodyOptions)) {
       const fields = record(value)
       body[key] = fields === undefined ? value : { ...record(body[key]), ...fields }
     }
-    return fetch(url, { ...init, body: JSON.stringify(body) })
+    const serialized = JSON.stringify(body)
+    const destination = new URL(url instanceof Request ? url.url : url)
+    const transportId = randomUUID()
+    const base = { transport_id: transportId, destination_origin: destination.origin,
+      destination_path_sha256: sha256(destination.pathname), body_sha256: sha256(serialized), body_bytes: Buffer.byteLength(serialized) }
+    report?.({ ...base, event_type: 'model_send_started' })
+    let response: Response
+    try { response = await fetch(url, { ...init, body: serialized, redirect: 'error' }) }
+    catch (error) {
+      report?.({ ...base, event_type: 'model_send_failed', outcome: 'unknown' })
+      throw error
+    }
+    report?.({ ...base, event_type: 'model_response_headers', status: response.status,
+      outcome: 'headers_received_stream_not_confirmed' })
+    return response
   }) satisfies typeof fetch }
   if (config.adapter === '@ai-sdk/openai') {
     const provider = createOpenAI({ ...transport, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })

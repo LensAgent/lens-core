@@ -130,6 +130,7 @@ export class CallRuntime {
         }
         const output = await this.registry.execute({
           callId,
+          ...(typeof call.agent_id === 'string' ? { taskId: string(this.store.getAgent(projectId, call.agent_id).task_id) } : {}),
           projectId,
           agentId: optionalString(call.agent_id) ?? null,
           capabilityId,

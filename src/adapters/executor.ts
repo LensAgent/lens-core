@@ -85,6 +85,20 @@ export class ExecutorClient implements CapabilityAdapter {
     return this.call('health', {}, 5000, signal)
   }
 
+  async taskAudit(projectId: string, taskId: string, limit: number, cursor?: string): Promise<Json> {
+    const response = object(await this.call('queryTaskAudit', { project_id: projectId, task_id: taskId, limit, cursor: cursor ?? '' }, 30000))
+    if (!Array.isArray(response.events_json) || response.events_json.some(value => typeof value !== 'string')) {
+      fail('EXECUTOR_AUDIT_INVALID', 502, 'Executor returned an invalid audit page.')
+    }
+    let items: Json[]
+    try { items = response.events_json.map((value: string) => jsonValue(JSON.parse(value) as unknown)) }
+    catch { fail('EXECUTOR_AUDIT_INVALID', 502, 'Executor returned invalid audit events.') }
+    return { items, next_cursor: typeof response.next_cursor === 'string' && response.next_cursor !== '' ? response.next_cursor : null,
+      coverage: { model_transport: 'not_queried', executor_access: 'executor_observed_requesting_declared_client_only',
+        exports: 'not_recorded', employee_identity: 'not_authenticated', completeness: 'partial', incomplete_tail: response.incomplete_tail === true },
+      integrity: string(response.integrity), ordering: string(response.ordering), scope: string(response.scope) }
+  }
+
   browse(path: string, signal?: AbortSignal): Promise<Json> {
     return this.call('listAllowedParent', { path }, 30000, signal)
   }
@@ -134,21 +148,28 @@ export class ExecutorClient implements CapabilityAdapter {
 
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const input = object(invocation.arguments)
+    const audit = new grpc.Metadata()
+    audit.set('x-lens-call-id', invocation.callId)
+    audit.set('x-lens-project-id', invocation.projectId)
+    audit.set('x-lens-workspace-id', invocation.workspaceId)
+    if (invocation.agentId !== null) audit.set('x-lens-agent-id', invocation.agentId)
+    if (invocation.taskId !== undefined) audit.set('x-lens-task-id', invocation.taskId)
+    const call = (method: string, request: ObjectValue, timeout: number, signal: AbortSignal): Promise<Json> => this.call(method, request, timeout, signal, audit)
     const common = { workspace_paths: invocation.workspacePaths, full_access: invocation.fullAccess === true }
     const worker = this.config.current.config.worker
     // edit_file/patch_file carry the Workspace and Call identity so the Executor can record the
     // change in its own file history for a later revert_call. Core never sees the file bytes or
     // their object ids -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
-    if (invocation.capabilityId === 'read_file') return result(await this.call('readFile', {
+    if (invocation.capabilityId === 'read_file') return result(await call('readFile', {
       ...common, path: string(input.path), start_line: optionalNumber(input.start_line) ?? 1,
       max_lines: optionalNumber(input.max_lines) ?? 2000, max_bytes: optionalNumber(input.max_bytes) ?? 65536,
       offset: optionalNumber(input.offset) ?? 0
     }, 30000, invocation.signal))
     if (invocation.capabilityId === 'view_image') {
-      const image = object(await this.call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
+      const image = object(await call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
       const bytes = Buffer.from(string(image.data), 'base64')
-      return { capture: 'complete', content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length },
+      return { capture: 'complete', content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length, ...(image.evidence == null ? {} : { evidence: jsonValue(image.evidence) }) },
         artifacts: [{ name: string(input.path).split(/[\\/]/).pop() ?? 'image', mediaType: string(image.media_type), bytes }] }
     }
     if (invocation.capabilityId === 'edit_file') {
@@ -157,13 +178,13 @@ export class ExecutorClient implements CapabilityAdapter {
       const size = edits.reduce((bytes, edit) => bytes + Buffer.byteLength(edit.old_string) + Buffer.byteLength(edit.new_string), 0)
       if (size > contentLimitBytes) fail('FILE_TOO_LARGE', 413, 'Total edit input exceeds 8 MiB.')
       return this.#fileChange('editFile', { ...common, ...change, path: string(input.path), operation: string(input.operation),
-        ...(content === undefined ? {} : { content }), edits }, invocation.signal)
+        ...(content === undefined ? {} : { content }), edits }, invocation.signal, audit)
     }
     if (invocation.capabilityId === 'patch_file') return this.#fileChange('patchFile', {
       ...common, ...change, path: string(input.path), patch: bounded(string(input.patch), 'patch')
-    }, invocation.signal)
-    if (invocation.capabilityId === 'glob') return result(await this.call('glob', { ...common, pattern: string(input.pattern), path: optionalString(input.path) ?? '.', include_hidden: input.include_hidden === true, max_results: optionalNumber(input.max_results) ?? 1000 }, 30000, invocation.signal))
-    if (invocation.capabilityId === 'grep') return result(await this.call('grep', {
+    }, invocation.signal, audit)
+    if (invocation.capabilityId === 'glob') return result(await call('glob', { ...common, pattern: string(input.pattern), path: optionalString(input.path) ?? '.', include_hidden: input.include_hidden === true, max_results: optionalNumber(input.max_results) ?? 1000 }, 30000, invocation.signal))
+    if (invocation.capabilityId === 'grep') return result(await call('grep', {
       ...common,
       pattern: string(input.pattern),
       path: optionalString(input.path) ?? '.',
@@ -176,13 +197,13 @@ export class ExecutorClient implements CapabilityAdapter {
     }, 30000, invocation.signal))
     if (invocation.capabilityId === 'terminal_command_run') {
       const timeout = optionalNumber(input.timeout_ms) ?? worker.timeoutMs
-      return processResult(await this.call('runCommand', { ...common, command: string(input.command), args: strings(input.args), cwd: optionalString(input.cwd) ?? '.', env: stringRecord(input.env), timeout_ms: timeout, output_limit_bytes: optionalNumber(input.output_limit_bytes) ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
+      return processResult(await call('runCommand', { ...common, command: string(input.command), args: strings(input.args), cwd: optionalString(input.cwd) ?? '.', env: stringRecord(input.env), timeout_ms: timeout, output_limit_bytes: optionalNumber(input.output_limit_bytes) ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
   }
 
-  async #fileChange(method: string, request: ObjectValue, signal: AbortSignal): Promise<CapabilityOutput> {
-    try { return { content: { structured_content: await this.call(method, request, 30000, signal) }, capture: 'complete' } }
+  async #fileChange(method: string, request: ObjectValue, signal: AbortSignal, audit: grpc.Metadata): Promise<CapabilityOutput> {
+    try { return { content: { structured_content: await this.call(method, request, 30000, signal, audit) }, capture: 'complete' } }
     catch (error) {
       if (!(error instanceof ExecutorCallError)) throw error
       let details: unknown
@@ -193,7 +214,9 @@ export class ExecutorClient implements CapabilityAdapter {
     }
   }
 
-  call(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal): Promise<Json> {
+  call(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal, audit?: grpc.Metadata): Promise<Json> {
+    const metadata = this.#metadata.clone()
+    if (audit !== undefined) metadata.merge(audit)
     const invoke = this.#client[method]
     if (invoke === undefined) fail('EXECUTOR_PROTOCOL_ERROR', 503, `Executor RPC ${method} is unavailable.`)
     return new Promise((resolveResult, reject) => {
@@ -202,7 +225,7 @@ export class ExecutorClient implements CapabilityAdapter {
       const abort = (): void => { call?.cancel() }
       signal?.addEventListener('abort', abort, { once: true })
       try {
-        call = invoke.call(this.#client, request, this.#metadata, { deadline: Date.now() + timeoutMs }, (error, response) => {
+        call = invoke.call(this.#client, request, metadata, { deadline: Date.now() + timeoutMs }, (error, response) => {
           signal?.removeEventListener('abort', abort)
           if (error !== null) reject(new ExecutorCallError(error.details || error.message, error.code))
           else resolveResult(jsonValue(response))

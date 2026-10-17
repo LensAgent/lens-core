@@ -18,6 +18,7 @@ export interface CapabilityDefinition {
 
 export interface CapabilityInvocation {
   readonly callId: string
+  readonly taskId?: string
   readonly projectId: string
   readonly agentId: string | null
   readonly capabilityId: string

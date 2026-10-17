@@ -381,7 +381,7 @@ export class AgentRuntime {
           ...detail
         })
       }
-      const request = requestBase
+      const request = { ...requestBase, auditContext: { projectId, taskId: string(agent.task_id), agentId: string(agent.id), attemptId, purpose: 'agent' as const } }
       this.store.transitionAttempt(projectId, attemptId, 'PREPARED', 'RUNNING')
       let text = ''
       let response: ModelResponse | undefined
@@ -552,7 +552,9 @@ export class AgentRuntime {
     const goal = string(this.store.getRunGoal(projectId, runId).content)
     const definition = this.registry.get(string(call.capability_id))
     const evidence = [...context.evidence, { capability_description: definition.description, input_schema: jsonValue(definition.inputSchema) }]
-    let review = await this.reviewer.review(goal, call, signal, { ...context, evidence }).catch(() => {
+    let review = await this.reviewer.review(goal, call, signal, { ...context, evidence }, {
+      projectId, taskId: string(this.store.getAgent(projectId, agentId).task_id), agentId, callId, purpose: 'auto-review'
+    }).catch(() => {
       signal.throwIfAborted()
       return reviewFailure('AUTO_REVIEW_FAILED', 'Auto review could not complete; user approval is required.')
     })
@@ -804,7 +806,7 @@ export class AgentRuntime {
       let finishReason: string | undefined
       const observation = attemptObservation()
       try {
-        for await (const event of this.gateway.stream(request, configSnapshot.config, compiled)) {
+        for await (const event of this.gateway.stream({ ...request, auditContext: { projectId, taskId: string(this.store.getAgent(projectId, agentId).task_id), agentId, attemptId, purpose: 'compaction' } }, configSnapshot.config, compiled)) {
           observation.observe(event)
           if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') throw new Error('The Compactor must not call tools.')
           if (event.type === 'text') summary += event.text

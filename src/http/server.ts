@@ -19,8 +19,10 @@ import type { Observability } from '../runtime/observability.js'
 import type { ExecutorClient } from '../adapters/executor.js'
 import { modelReasoningEfforts, resolveReasoningEffort } from '../runtime/profile.js'
 import { componentIdentity } from '../core/identity.js'
+import type { TaskAuditReader } from '../runtime/task-audit.js'
 
 interface Dependencies {
+  readonly taskAudit?: TaskAuditReader
   readonly https?: { readonly key: Buffer; readonly cert: Buffer }
   readonly config: ConfigRuntime
   readonly pair: PairStore
@@ -85,7 +87,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       request.socket.remoteAddress
     )
     const path = request.url.split('?')[0] ?? ''
-    const sensitive = path === '/api/v1/config' || path === '/api/v1/config/validate' || path.startsWith('/api/v1/config/files')
+    const sensitive = path === '/api/v1/config' || path === '/api/v1/config/validate' || path.startsWith('/api/v1/config/files') || /^\/api\/v1\/tasks\/[^/]+\/audit$/.test(path)
     if (sensitive || !['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
       if (!ingress.strongTrust) fail('STRONG_TRUST_REQUIRED', 403, 'This operation requires a strongly trusted client.')
     }
@@ -294,6 +296,31 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/tasks', (request) => ({ data: dependencies.store.listAllTasks(project(request), page(request), query(request).archived === 'all') }))
   route('POST', '/api/v1/tasks', (request, reply) => reply.status(201).send({ data: dependencies.store.createTask(project(request), text(body(request).title, 'title', 256)) }))
   route('GET', '/api/v1/tasks/:task_id', (request) => ({ data: dependencies.store.taskDetail(project(request), param(request, 'task_id')) }))
+  route('GET', '/api/v1/tasks/:task_id/audit', async (request) => {
+    const projectId = project(request)
+    const taskId = param(request, 'task_id')
+    dependencies.store.getTask(projectId, taskId)
+    const options = page(request)
+    const source = optionalText(query(request).source, 'source') ?? 'core'
+    if (source !== 'core' && source !== 'executor') fail('AUDIT_SOURCE_INVALID', 400, 'Audit source must be core or executor.')
+    if (source === 'executor') {
+      try { return { data: await dependencies.executor.taskAudit(projectId, taskId, options.limit, options.cursor) } }
+      catch (error) {
+        if (error instanceof ExecutorCallError) {
+          if (error.grpcCode === 3) fail('AUDIT_CURSOR_INVALID', 400, 'Executor rejected the audit query or cursor.')
+          if (error.grpcCode === 9) fail('AUDIT_CURSOR_STALE', 409, 'Executor audit cursor is stale.')
+          if ([7, 16].includes(error.grpcCode)) fail('EXECUTOR_AUDIT_FORBIDDEN', 403, 'Executor refused the audit query.')
+          if (error.grpcCode === 15) fail('AUDIT_INTEGRITY_ERROR', 503, 'Executor audit integrity check failed.')
+          if (error.grpcCode === 8) fail('AUDIT_QUERY_LIMIT', 503, 'Executor audit query exceeded its scan or response limits.')
+          if (error.grpcCode === 12) fail('EXECUTOR_AUDIT_UNSUPPORTED', 503, 'Executor does not support audit queries; deploy a matching protocol version.')
+        }
+        if (error instanceof LensError) throw error
+        fail('EXECUTOR_AUDIT_UNAVAILABLE', 503, 'Executor audit storage or transport is unavailable.')
+      }
+    }
+    if (dependencies.taskAudit === undefined) fail('AUDIT_UNAVAILABLE', 503, 'Task audit storage is not configured.')
+    return { data: await dependencies.taskAudit.query(projectId, taskId, options.limit, options.cursor) }
+  })
   route('PATCH', '/api/v1/tasks/:task_id', (request) => ({ data: dependencies.store.updateTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), text(body(request).title, 'title', 256)) }))
   route('POST', '/api/v1/tasks/:task_id/archive', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), true) }))
   route('POST', '/api/v1/tasks/:task_id/restore', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), false) }))
@@ -1241,6 +1268,9 @@ function objectSchema(properties: Readonly<Record<string, Json>>, required: read
 
 function parameters(method: string, path: string): Json {
   const result: Json[] = []
+  if (method === 'get' && path === '/api/v1/tasks/:task_id/audit') {
+    result.push({ name: 'source', in: 'query', required: false, schema: { type: 'string', enum: ['core', 'executor'], default: 'core' } })
+  }
   for (const match of path.matchAll(/:([a-zA-Z0-9_]+)/g)) {
     result.push({ name: match[1] ?? '', in: 'path', required: true, schema: stringSchema })
   }
@@ -1253,7 +1283,7 @@ function parameters(method: string, path: string): Json {
       { name: 'X-Lens-Project-Id', in: 'header', required: false, schema: stringSchema }
     )
   }
-  if (method === 'get' && (/\/tasks$|\/sessions$|\/runs$|\/steps$|\/calls$|\/artifacts$|\/context$|\/timeline$|\/model-attempts$|\/partitions$|\/turn-groups$|\/decisions$|\/logs$|\/traces$|\/agent-ops$/.test(path))) {
+  if (method === 'get' && (/\/audit$|\/tasks$|\/sessions$|\/runs$|\/steps$|\/calls$|\/artifacts$|\/context$|\/timeline$|\/model-attempts$|\/partitions$|\/turn-groups$|\/decisions$|\/logs$|\/traces$|\/agent-ops$/.test(path))) {
     result.push(
       { name: 'cursor', in: 'query', required: false, schema: stringSchema },
       { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 500 } }

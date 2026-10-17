@@ -10,6 +10,8 @@ import { EventBus } from '../runtime/events.js'
 import { Scheduler } from '../runtime/scheduler.js'
 import { ArtifactStore } from '../runtime/artifacts.js'
 import { AiModelGateway } from '../runtime/model.js'
+import { ModelAuditLog } from '../runtime/model-audit.js'
+import { TaskAuditReader } from '../runtime/task-audit.js'
 import { AutoReviewer } from '../runtime/review.js'
 import { ProjectRuntimes } from '../runtime/projects.js'
 import { Observability } from '../runtime/observability.js'
@@ -93,7 +95,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const scheduler = new Scheduler(config.current.config.concurrency)
   rollback.push(() => scheduler.close())
   const artifacts = new ArtifactStore(root, config.current.config.artifacts.directory, store, config.current.config.persistence?.contentStore?.mode ?? 'filesystem')
-  const models = new AiModelGateway(config, target, artifacts)
+  const modelAudit = new ModelAuditLog(resolve(root, 'audit', `${id('model-audit')}.jsonl`))
+  const models = new AiModelGateway(config, target, artifacts, modelAudit)
   const reviewer = new AutoReviewer(models, config)
   if (config.current.config.executor.sharedFilesystem === true) {
     let cursor: string | undefined
@@ -149,6 +152,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     runtime: (projectId) => runtimes.get(projectId),
     refreshProject: (projectId) => runtimes.refresh(projectId),
     models,
+    taskAudit: new TaskAuditReader(resolve(root, 'audit')),
     artifacts,
     observability,
     executor,
