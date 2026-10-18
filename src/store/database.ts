@@ -19,6 +19,7 @@ export type Sqlite = Database.Database
  * framework.
  */
 const ADDED_COLUMNS: readonly { readonly table: string; readonly column: string; readonly definition: string }[] = [
+  { table: 'workspaces', column: 'executor_id', definition: "TEXT NOT NULL DEFAULT 'remote' CHECK (executor_id IN ('local', 'remote'))" },
   { table: 'calls', column: 'auto_review_json', definition: 'TEXT' },
   { table: 'calls', column: 'continuation_json', definition: 'TEXT' },
   // Why a Run failed, not just that it did. `error_code` alone made every Provider rejection, TLS fault

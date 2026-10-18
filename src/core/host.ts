@@ -16,7 +16,8 @@ import { AutoReviewer } from '../runtime/review.js'
 import { ProjectRuntimes } from '../runtime/projects.js'
 import { Observability } from '../runtime/observability.js'
 import { adapterTarget, assertManifestSet, coreManifests } from '../runtime/manifests.js'
-import { ExecutorClient, executorCapabilities } from '../adapters/executor.js'
+import { ExecutorClient } from '../adapters/executor.js'
+import { ExecutorRouter } from '../adapters/executor-router.js'
 import { mcpCapabilities } from '../adapters/mcp.js'
 import { LspPool, lspCapabilities } from '../adapters/lsp.js'
 import { revertCapabilities } from '../adapters/revert.js'
@@ -86,8 +87,14 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
 
   const executor = await ExecutorClient.create(root, config)
   rollback.push(() => executor.close())
+  const localConfig = config.current.config.localExecutor
+  if (localConfig && !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/u.test(localConfig.address)) throw new Error('localExecutor must use a loopback address.')
+  const localExecutor = localConfig ? await ExecutorClient.create(root, config, { ...localConfig, sharedFilesystem: true }) : undefined
+  if (localExecutor) rollback.push(() => localExecutor.close())
+  const executorRouter = new ExecutorRouter(store, executor, localExecutor)
   try {
     await executor.health()
+    await localExecutor?.health()
   } catch (error) {
     blockers.add('executor')
     observability.record('executor', 'health', 'failed', 0, { error_code: errorCode(error) })
@@ -103,7 +110,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     do {
       const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
       for (const project of page.items) {
-        try { await executor.verifySharedPaths(store.listWorkspaces(string(project.id)).flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])) }
+        try { await executor.verifySharedPaths(store.listWorkspaces(string(project.id)).filter(workspace => workspace.executor_id !== 'local').flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])) }
         catch { observability.record('executor', 'shared_workspace', 'failed', 0, { error_code: 'SHARED_WORKSPACE_REQUIRED' }) }
       }
       cursor = page.nextCursor ?? undefined
@@ -115,9 +122,9 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   })
   rollback.push(() => lsp.close())
   const sharedCapabilities = [
-    ...executorCapabilities(executor),
+    ...executorRouter.capabilities(),
     ...lspCapabilities(config.current.config.lspServers ?? {}, lsp),
-    ...revertCapabilities(store, executor)
+    ...revertCapabilities(store, executorRouter)
   ]
   // An MCP server that cannot be reached loses its own tools and nothing else. It used to add a
   // startup blocker, which put the whole runtime into health_only: one unreachable optional
@@ -133,7 +140,19 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       observability.record('mcp', 'discover', 'failed', 0, { server_id: serverId, error_code: errorCode(error) })
     }
   }
-  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, path => executor.sharedWorkspace(path))
+  if (localExecutor) {
+    let cursor: string | undefined
+    do {
+      const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
+      for (const project of page.items) {
+        const paths = store.listWorkspaces(string(project.id)).filter(workspace => workspace.executor_id === 'local').flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])
+        try { await localExecutor.verifySharedPaths(paths) }
+        catch { observability.record('executor', 'local_shared_workspace', 'failed', 0, { error_code: 'SHARED_WORKSPACE_REQUIRED' }) }
+      }
+      cursor = page.nextCursor ?? undefined
+    } while (cursor !== undefined)
+  }
+  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorId === 'local' ? localExecutor?.sharedWorkspace(path) === true : executor.sharedWorkspace(path))
   rollback.push(() => runtimes.close())
   runtimes.get(defaultProjectId)
   runtimes.startIdleEviction()
@@ -156,6 +175,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     artifacts,
     observability,
     executor,
+    executorRouter,
+    ...(localExecutor ? { localExecutor } : {}),
     defaultProjectId,
     ready: () => {
       const current = [...blockers, ...(eventLog?.failed === true ? ['event_log'] : [])]
@@ -188,7 +209,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     })
   })
   const maintenanceTimer = setInterval(() => {
-    void runRetention(store, artifacts, executor, config).catch((error: unknown) => {
+    void runRetention(store, artifacts, executorRouter, config).catch((error: unknown) => {
       observability.record('maintenance', 'retention', 'failed', 0, { error_code: errorCode(error) })
     })
   }, 60 * 60 * 1000)
@@ -209,6 +230,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         () => events.close(),
         () => lsp.close(),
         () => executor.close(),
+        () => localExecutor?.close(),
         () => serverClosing,
         () => store.close(),
         () => observability.close()
@@ -244,7 +266,7 @@ async function closeResources(actions: readonly (() => void | Promise<void>)[], 
   if (failures.length > 0) throw new AggregateError(failures, 'Core cleanup failed or timed out.')
 }
 
-async function runRetention(store: Store, artifacts: ArtifactStore, executor: ExecutorClient, config: ConfigRuntime): Promise<void> {
+async function runRetention(store: Store, artifacts: ArtifactStore, executor: Pick<ExecutorClient, 'health' | 'deleteCallHistory'>, config: ConfigRuntime): Promise<void> {
   const retention = config.current.config.historyRetention
   if (retention.purgeMode !== 'after_days' || retention.purgeArchivedAfterDays === null) return
   const before = new Date(Date.now() - retention.purgeArchivedAfterDays * 24 * 60 * 60 * 1000).toISOString()

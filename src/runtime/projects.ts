@@ -44,7 +44,7 @@ export class ProjectRuntimes {
     readonly target: AdapterTarget,
     readonly events: EventBus,
     readonly pinnedProjectId: string,
-    readonly sharedWorkspace: (path: string) => boolean = () => false
+    readonly sharedWorkspace: (path: string, executorId?: string) => boolean = () => false
   ) {}
 
   get(projectId: string): ProjectRuntime {
@@ -117,11 +117,11 @@ export class ProjectRuntimes {
       const previous = definitionsDigest()
       const paths = this.store.listWorkspaces(projectId).flatMap((workspace) => {
         const value = workspace.paths
-        return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
+        return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && this.sharedWorkspace(entry, workspace.executor_id === 'local' ? 'local' : 'remote')) : []
       })
       let skills: readonly RegisteredCapability[]
       try {
-        skills = workspaceSkills(paths.filter(path => this.sharedWorkspace(path)))
+        skills = workspaceSkills(paths)
       } catch {
         // Keep the last complete catalog when a Workspace temporarily becomes inaccessible.
         this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'skill_refresh_failed', component: 'capabilities', message: 'Workspace Skills could not be refreshed; the previous catalog remains active.' })

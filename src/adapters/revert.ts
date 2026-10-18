@@ -7,6 +7,7 @@ import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
 import type { Store } from '../store/store.js'
 import type { ExecutorClient } from './executor.js'
+import { ExecutorRouter } from './executor-router.js'
 
 // Restores files changed by previous edit_file/patch_file Calls. terminal_command_run is
 // not tracked -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
@@ -22,7 +23,7 @@ import type { ExecutorClient } from './executor.js'
 export class RevertAdapter implements CapabilityAdapter {
   readonly id = 'revert'
 
-  constructor(readonly store: Store, readonly executor: ExecutorClient) {}
+  constructor(readonly store: Store, readonly executor: ExecutorClient | ExecutorRouter) {}
 
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const input = invocation.arguments as Static<typeof revertInput>
@@ -35,7 +36,8 @@ export class RevertAdapter implements CapabilityAdapter {
       const target = this.store.getCall(invocation.projectId, callId)
       if (target.workspace_id !== invocation.workspaceId) fail('CALL_ARGUMENTS_INVALID', 422, `Call ${callId} belongs to a different Workspace.`)
     }
-    const response = object(await this.executor.call('revertCall', {
+    const executor = this.executor instanceof ExecutorRouter ? this.executor.workspace(invocation.projectId, invocation.workspaceId) : this.executor
+    const response = object(await executor.call('revertCall', {
       workspace_paths: invocation.workspacePaths,
       workspace_id: invocation.workspaceId,
       call_ids: callIds,
@@ -57,7 +59,7 @@ export class RevertAdapter implements CapabilityAdapter {
   }
 }
 
-export function revertCapabilities(store: Store, executor: ExecutorClient): readonly RegisteredCapability[] {
+export function revertCapabilities(store: Store, executor: ExecutorClient | ExecutorRouter): readonly RegisteredCapability[] {
   const definition: CapabilityDefinition = {
     id: 'revert_call',
     title: 'Revert Call',

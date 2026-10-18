@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { ExecutorRouter } from '../src/adapters/executor-router.ts'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Store } from '../src/store/store.ts'
+import { openDatabase } from '../src/store/database.ts'
+import { EventBus } from '../src/runtime/events.ts'
+
+function fixture() {
+  const calls = []
+  const store = {
+    getWorkspace(project, id) {
+      if (project !== 'p' || !['l', 'r'].includes(id)) throw new Error('Workspace not in Project')
+      return { workspace_id: id, executor_id: id === 'l' ? 'local' : 'remote', paths: ['C:/same-path'] }
+    },
+    listWorkspaces(project) { return ['l', 'r'].map(id => this.getWorkspace(project, id)) }
+  }
+  const endpoint = id => ({
+    execute: async invocation => { calls.push({ id, ...invocation }); return { content: { endpoint: id } } },
+    health: async () => ({ state_id: id, uptime: Math.random() })
+  })
+  const router = new ExecutorRouter(store, endpoint('remote'), endpoint('local'))
+  const invocation = { projectId: 'p', workspaceId: 'l', capabilityId: 'read_file', arguments: { path: 'file.txt' }, workspacePaths: ['ignored'], fullAccess: true }
+  return { router, calls, invocation }
+}
+
+test('identical paths route by persisted Workspace endpoint, not path syntax', async () => {
+  const { router, calls, invocation } = fixture()
+  await router.execute(invocation)
+  await router.execute({ ...invocation, arguments: { path: 'file.txt', source_workspace_id: 'r' } })
+  assert.deepEqual(calls.map(call => call.id), ['local', 'remote'])
+  assert.equal(calls[0].fullAccess, true)
+  assert.equal(calls[1].fullAccess, false)
+  assert.equal(calls[1].workspaceId, 'r')
+  assert.deepEqual(calls[1].workspacePaths, ['C:/same-path'])
+})
+
+test('cross-Workspace reads enforce Project ownership and never permit writes or commands', async () => {
+  const { router, calls, invocation } = fixture()
+  for (const capabilityId of ['edit_file', 'patch_file', 'terminal_command_run']) {
+    await assert.rejects(router.execute({ ...invocation, capabilityId, arguments: { source_workspace_id: 'r' } }), { code: 'WORKSPACE_WRITE_DENIED' })
+  }
+  await assert.rejects(router.execute({ ...invocation, arguments: { source_workspace_id: 'foreign' } }), /not in Project/)
+  assert.equal(calls.length, 0)
+})
+
+test('local endpoint fails closed and cleanup identity is stable across health requests', async () => {
+  const { router } = fixture()
+  assert.deepEqual(await router.health(), await router.health())
+  assert.throws(() => new ExecutorRouter({}, {}).endpoint('local'), { code: 'LOCAL_EXECUTOR_NOT_CONFIGURED' })
+  const reads = router.capabilities().find(item => item.definition.id === 'read_file')
+  assert.equal(reads.definition.inputSchema.properties.source_workspace_id.type, 'string')
+  assert.equal(router.capabilities().find(item => item.definition.id === 'list_workspaces').definition.loadMode, 'eager')
+})
+
+test('Workspace endpoint bindings persist across reopening and legacy callers stay remote', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lens-workspace-endpoints-'))
+  let store
+  t.after(async () => { await store?.close(); await rm(root, { recursive: true, force: true }) })
+  const open = () => new Store(openDatabase(root, 'test.db'), new EventBus('test', { maxBufferedEvents: 10, maxBufferedBytes: 100000 }, () => 0))
+  store = open()
+  const project = store.createProject('local business', ['C:/same'], 'local')
+  const local = store.listWorkspaces(project.id)[0]
+  const remote = store.createWorkspace(project.id, 'remote sources', ['C:/same'], false)
+  assert.equal(local.executor_id, 'local')
+  assert.equal(remote.executor_id, 'remote')
+  await store.close()
+  store = open()
+  assert.equal(store.getWorkspace(project.id, local.id).executor_id, 'local')
+  assert.equal(store.getWorkspace(project.id, remote.id).executor_id, 'remote')
+})
