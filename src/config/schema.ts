@@ -81,6 +81,7 @@ export const ConfigSchema = Type.Object({
     sharedFilesystem: Type.Optional(Type.Boolean({ default: false })),
     address: Type.String({ minLength: 1 }),
     identityPath: Type.Optional(Type.String({ minLength: 1 })),
+    credentialPath: Type.Optional(Type.String({ minLength: 1 })),
     tls: Type.Optional(Type.Object({
       enabled: Type.Boolean(),
       caFile: Type.Optional(Type.String({ minLength: 1 })),

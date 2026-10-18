@@ -8,6 +8,9 @@
   // -- a Worker ignoring cancellation, an LSP child not exiting -- stops holding the process past
   // this point; anything left unconfirmed is resolved by Recovery on the next start.
   "shutdown": { "graceMs": 30000 },
+  // For Executor per-Core directory policy, also set identityPath and credentialPath to private files
+  // relative to this Core's root. credentialPath contains the service token, not a browser Pair token.
+  // Remote service credentials require executor.tls.enabled=true. Restart Core after changing these.
   "executor": { "address": "127.0.0.1:50051" },
   "artifacts": { "directory": "artifacts" },
   "persistence": {

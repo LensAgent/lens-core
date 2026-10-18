@@ -74,7 +74,17 @@ export class ExecutorClient implements CapabilityAdapter {
     const credentials = await channelCredentials(root, config)
     const clientIdentity = config.identityPath === undefined ? undefined : await loadIdentity(resolve(root, config.identityPath))
     const options = { 'grpc.max_receive_message_length': maxMessageBytes, 'grpc.max_send_message_length': maxMessageBytes }
-    return new ExecutorClient(new loaded.lens.executor.v1.Executor(config.address, credentials, options) as DynamicClient, runtime, clientIdentity)
+    const adapter = new ExecutorClient(new loaded.lens.executor.v1.Executor(config.address, credentials, options) as DynamicClient, runtime, clientIdentity)
+    if (config.credentialPath !== undefined) {
+      if (config.tls?.enabled !== true && !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/u.test(config.address)) {
+        adapter.close()
+        throw new Error('Core Executor service credentials require TLS outside loopback.')
+      }
+      const token = (await readFile(resolve(root, config.credentialPath), 'utf8')).trim()
+      if (!/^[A-Za-z0-9_-]{43}$/u.test(token)) throw new Error('Invalid Core Executor service credential.')
+      adapter.#metadata.set('x-lens-core-credential', token)
+    }
+    return adapter
   }
 
   close(): void {
