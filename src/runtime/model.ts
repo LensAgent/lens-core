@@ -26,6 +26,14 @@ export interface ResolvedModel {
   readonly cacheSupported: boolean
 }
 
+type CompiledTool = ModelTool & { readonly providerOptions?: NonNullable<AiMessage['providerOptions']> }
+
+/** The SDK sends input definitions to Providers; output contracts remain local SDK metadata. */
+export function providerToolDefinitions(definitions: readonly CompiledTool[]): readonly Omit<CompiledTool, 'outputSchema'>[] {
+  return definitions.map(({ id, description, inputSchema, providerOptions }) => ({ id, description, inputSchema,
+    ...(providerOptions === undefined ? {} : { providerOptions }) }))
+}
+
 export class AiModelGateway implements ModelGateway {
   constructor(readonly config: ConfigRuntime, readonly target: AdapterTarget, readonly artifacts?: ArtifactStore, readonly audit?: ModelAuditLog) {}
 
@@ -194,7 +202,8 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
     fail('CONFIG_INVALID', 400, `Cache TTL does not match ${mode}.`)
   }
   const routeDigest = digest({ providerId, model: model.wireModel ?? modelId, adapter: provider.adapter, options: provider.options as unknown as Json })
-  const rawTools = request.tools.map(({ id, description, inputSchema }) => ({ id, description, inputSchema })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  const rawTools = request.tools.map(({ id, description, inputSchema, outputSchema }) => ({ id, description, inputSchema,
+    ...(outputSchema === undefined ? {} : { outputSchema }) })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   const systems = request.messages.filter((message) => message.role === 'system')
   const logical = [...systems, ...imageMessages(request.messages.filter((message) => message.role !== 'system'))]
   const baselineSource = { systems: systems.map(({ role, content }) => ({ role, content })), tools: rawTools }
@@ -205,7 +214,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   // Restore the actual finalized header, not a newly rendered variant, on restart/retry.
   const baseline = reuseBaseline ? savedBaseline as unknown as { sourceDigest: string; messages: AiMessage[]; tools: ModelTool[] }
     : { sourceDigest, messages: JSON.parse(canonicalize(baselineSource.systems)) as AiMessage[], tools: JSON.parse(canonicalize(rawTools)) as ModelTool[] }
-  const definitions: (ModelTool & { providerOptions?: NonNullable<AiMessage['providerOptions']> })[] = [...baseline.tools]
+  const definitions: CompiledTool[] = [...baseline.tools]
   const messages = JSON.parse(canonicalize([
     ...baseline.messages, ...logical.filter((message) => message.role !== 'system').map(message => aiMessage(message, route))
   ])) as AiMessage[]
@@ -232,10 +241,11 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   }
   const minimum = settings?.minimumEligiblePrefixTokens ?? config.providerPromptCache?.minimumEligiblePrefixTokens ?? profile.value.cache.minimumEligiblePrefixTokens
   const maximum = Math.min(4, settings?.maximumBreakpoints ?? config.providerPromptCache?.maximumBreakpoints ?? profile.value.cache.maximumBreakpoints)
-  const toolsTokens = estimateTokens(canonicalize(definitions)).expected
+  const visibleDefinitions = providerToolDefinitions(definitions)
+  const toolsTokens = estimateTokens(canonicalize(visibleDefinitions)).expected
   let cumulative = toolsTokens
   let blocks = definitions.length
-  let prefix = digest({ routeDigest, tools: definitions as unknown as Json, providerOptions, bodyOptions })
+  let prefix = digest({ routeDigest, tools: visibleDefinitions as unknown as Json, providerOptions, bodyOptions })
   const entries = messages.map((message, ordinal) => {
     cumulative += estimateTokens(canonicalize(message)).expected
     if (message.role === 'user' && Array.isArray(message.content)) cumulative += message.content.filter(part => part.type === 'image').length * imageTokenEstimate
@@ -276,14 +286,14 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   // This Anthropic SDK removes schemas for `none`. Keep the cacheable schema prefix;
   // the Compactor consumer rejects every tool event and never executes one.
   const toolChoice = request.toolChoice === 'none' && provider.adapter !== '@ai-sdk/anthropic' ? 'none' as const : 'auto' as const
-  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: definitions as unknown as Json, providerOptions, bodyOptions, toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
+  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: providerToolDefinitions(definitions) as unknown as Json, providerOptions, bodyOptions, toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
   return {
     version: 1, model: request.model, wireModel: model.wireModel ?? modelId, adapter: provider.adapter, routeDigest,
     baseline, messages, tools: definitions, providerOptions, bodyOptions, toolChoice, reasoningEffort,
     maxOutputTokens: request.maxOutputTokens ?? null,
     cachePlan: { status: mode === 'off' ? 'disabled' : 'planned', mode, fingerprintVersion: 2, providerVisibleFingerprint: fingerprint,
       hintsApplied: breakpoints.length > 0, breakpoints, candidates, ttls, entries, cacheIdentity: request.cacheIdentity ?? null,
-      model: request.model, routeDigest, systemDigest: digest(baseline.messages as unknown as Json), toolsDigest: digest(baseline.tools as unknown as Json), toolsTokens,
+      model: request.model, routeDigest, systemDigest: digest(baseline.messages as unknown as Json), toolsDigest: digest(providerToolDefinitions(baseline.tools) as unknown as Json), toolsTokens,
       requestOptionsDigest: digest({ providerOptions, bodyOptions }), baselineRestored: reuseBaseline,
       historyIds: logical.map((message) => message.contextItemId ?? ''), historyKinds: logical.map((message) => typeof message.metadata?.purpose === 'string' ? message.metadata.purpose : message.role),
       snippedIds: logical.filter((message) => message.metadata?.snipped === true).map((message) => message.contextItemId ?? '') }
@@ -351,7 +361,7 @@ function compatibleUsage(usage: Record<string, unknown> | null | undefined) {
     outputTokens: { total: output, text: output === undefined || reasoning === undefined ? undefined : Math.max(0, output - reasoning), reasoning } }
 }
 
-function tools(definitions: readonly (ModelTool & { providerOptions?: NonNullable<AiMessage['providerOptions']> })[]): ToolSet {
+function tools(definitions: readonly CompiledTool[]): ToolSet {
   return Object.fromEntries(definitions.map((definition) => [definition.id, tool({
     description: definition.description,
     ...(definition.providerOptions === undefined ? {} : { providerOptions: definition.providerOptions }),

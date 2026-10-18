@@ -11,7 +11,7 @@ import type { CapabilityRegistry } from './capabilities.js'
 import { claimsConflict, type ResourceClaim } from './capabilities.js'
 import type { ContextEngine } from './context.js'
 import { type PreparedContext } from './context.js'
-import { compileModelRequest, type AiModelGateway } from './model.js'
+import { compileModelRequest, providerToolDefinitions, type AiModelGateway } from './model.js'
 import { isImageMediaType } from './images.js'
 import { decidePolicy, policyPrompt } from './policy.js'
 import { reviewFailure, type AutoReviewer } from './review.js'
@@ -287,7 +287,7 @@ export class AgentRuntime {
       const reasoningEffort = resolveReasoningEffort(configSnapshot.config, model, string(agent.model_reasoning_effort))
       const maximumOutputTokens = configSnapshot.config.contextBudget?.outputReserveTokens ?? 4096
       const requestFrame = {
-        tools: tools as unknown as Json,
+        tools: providerToolDefinitions(tools) as unknown as Json,
         reasoning_effort: reasoningEffort,
         max_output_tokens: maximumOutputTokens,
         provider_visible_options: {
@@ -776,7 +776,7 @@ export class AgentRuntime {
           { role: 'user', content: source }
         ] as readonly ModelMessage[]
       } as const
-      if (estimateTokens(JSON.stringify({ messages: request.messages, tools: request.tools })).expected + request.maxOutputTokens > resolved.contextWindowTokens) {
+      if (estimateTokens(JSON.stringify({ messages: request.messages, tools: providerToolDefinitions(request.tools) })).expected + request.maxOutputTokens > resolved.contextWindowTokens) {
         lastError = new Error('The complete Compaction source exceeds the Compactor context window.')
         continue
       }
