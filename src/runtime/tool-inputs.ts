@@ -1,5 +1,6 @@
 import { JsonObject, StringEnum, ToolObject, Type } from './tool-schema.js'
 import type { Json } from '../core/domain.js'
+import type { TObject, TProperties } from '@sinclair/typebox'
 
 const identifier = (description: string) => Type.String({ minLength: 1, description })
 const offset = Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
@@ -188,3 +189,18 @@ export const revertInput = ToolObject({
 })
 
 export const skillInput = ToolObject({})
+
+export const workspaceInputs = { list_workspaces: ToolObject({}) } as const
+
+function sourceWorkspaceInput<P extends TProperties>(schema: TObject<P>) {
+  return { ...schema, ...ToolObject({ ...schema.properties,
+    source_workspace_id: Type.Optional(identifier('Source Workspace ID returned by list_workspaces in the current Project. Omit for the active Workspace; the Workspace binding selects the execution endpoint.'))
+  }) }
+}
+
+export const routedExecutorInputs = {
+  read_file: sourceWorkspaceInput(executorInputs.read_file),
+  view_image: sourceWorkspaceInput(executorInputs.view_image),
+  glob: sourceWorkspaceInput(executorInputs.glob),
+  grep: sourceWorkspaceInput(executorInputs.grep)
+} as const

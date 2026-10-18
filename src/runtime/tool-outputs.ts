@@ -1,5 +1,5 @@
 import { JsonObject, JsonValue, StringEnum, ToolObject, Type } from './tool-schema.js'
-import { executorInputs, kernelInputs, webInputs } from './tool-inputs.js'
+import { executorInputs, kernelInputs, webInputs, workspaceInputs } from './tool-inputs.js'
 import type { TSchema } from '@sinclair/typebox'
 
 const text = Type.String()
@@ -103,3 +103,9 @@ export const webOutputs = {
 export const lspOutput = ToolObject({ method: id, response: JsonValue, notifications: Type.Array(JsonValue), restarted: Type.Boolean() })
 export const revertOutput = ToolObject({ reverted_calls: Type.Array(ToolObject({ call_id: id,
   files: Type.Array(ToolObject({ path: id, action: StringEnum(['restored', 'deleted']) })) })) })
+
+export const workspaceOutputs = {
+  list_workspaces: ToolObject({ workspaces: Type.Array(ToolObject({ id, project_id: id, name: text,
+    paths: Type.Array(text), executor_id: StringEnum(['local', 'remote']), is_default: Type.Boolean(), revision: count
+  }, { additionalProperties: JsonValue })) })
+} as const satisfies Record<keyof typeof workspaceInputs, TSchema>
