@@ -1,3 +1,4 @@
+import { skillInput } from './tool-inputs.js'
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -48,7 +49,7 @@ export function workspaceSkills(workspacePaths: readonly string[]): readonly Reg
           id,
           title,
           description: typeof values.description === 'string' ? values.description : `Load the ${title} instructions from this Workspace.`,
-          inputSchema: { type: 'object', additionalProperties: false },
+          inputSchema: skillInput,
           effect: 'read_only' as const,
           adapterId: adapter.id,
           loadMode: 'deferred' as const,

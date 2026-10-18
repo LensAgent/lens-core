@@ -1,0 +1,187 @@
+import { JsonObject, StringEnum, ToolObject, Type } from './tool-schema.js'
+import type { Json } from '../core/domain.js'
+
+const identifier = (description: string) => Type.String({ minLength: 1, description })
+const offset = Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
+  description: 'Zero-based UTF-8 byte offset. Omit to start at byte 0.' }))
+const rangeLimit = Type.Optional(Type.Integer({ minimum: 4, maximum: 3000,
+  description: 'Maximum UTF-8 bytes to return. Omit for 2000 bytes.' }))
+const matchLimit = Type.Optional(Type.Integer({ minimum: 1, maximum: 10,
+  description: 'Maximum matches to return. Omit for 10 matches.' }))
+const workspacePath = identifier('Absolute path or path relative to the first Workspace root; Workspace access rules apply.')
+const searchPath = Type.Optional(Type.String({ minLength: 1,
+  description: 'Directory to search. Absolute or relative to the first Workspace root; omit for that root.' }))
+const maxResults = Type.Optional(Type.Integer({ minimum: 1, maximum: 10000,
+  description: 'Maximum results to return. Omit for 1000 results.' }))
+const includeHidden = Type.Optional(Type.Boolean({ description: 'Include hidden entries. Omit for false.' }))
+
+export const kernelInputs = {
+  history_search: ToolObject({
+    query: Type.Optional(identifier('Literal case-sensitive text, at most 256 UTF-8 bytes. Omit to list visible history.')),
+    agent_id: Type.Optional(identifier('Restrict to this Agent in the current Project, including a subagent.')),
+    session_id: Type.Optional(identifier('Restrict to this Session in the current Project.')),
+    task_id: Type.Optional(identifier('Restrict to this Task in the current Project.')),
+    after_context_item_id: Type.Optional(identifier('Continue from next_after_context_item_id returned by the previous page; keep the same filters.')),
+    after_ordinal: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
+      description: 'Exclusive ordinal lower bound applied separately to each Agent. Omit for no ordinal filter.' })),
+    limit: matchLimit
+  }),
+  history_read: ToolObject({
+    context_item_id: identifier('Visible context item ID returned by history_search in the current Project.'),
+    offset, limit: rangeLimit,
+    digest: Type.Optional(identifier('Digest from the previous page; rejects reading if the history item changed.'))
+  }),
+  artifact_read: ToolObject({
+    artifact_id: identifier('Artifact ID referenced by the current Agent\'s visible history.'),
+    offset, limit: rangeLimit,
+    sha256: Type.Optional(identifier('Expected SHA-256 from the previous page; rejects a different Artifact body.'))
+  }),
+  artifact_search: ToolObject({
+    artifact_id: identifier('Artifact ID referenced by the current Agent\'s visible history.'),
+    query: identifier('Literal case-sensitive search text, at most 256 UTF-8 bytes.'),
+    offset, limit: matchLimit,
+    sha256: Type.Optional(identifier('Expected SHA-256 from the previous page; rejects a different Artifact body.'))
+  }),
+  capability_search: ToolObject({ query: identifier('Search terms for capabilities assigned to the current Agent. All matches are loaded.') }),
+  skill: ToolObject({ name: Type.Optional(identifier('Exact name from the available Skill list. Omit to list Skills.')) }),
+  get_system_time: ToolObject({}),
+  sleep_milliseconds: ToolObject({ milliseconds: Type.Integer({ minimum: 0, maximum: 2147483647,
+    description: 'Fixed duration in milliseconds. Zero returns immediately; cancellation ends the wait early.' }) }),
+  programmatic_tool_run: ToolObject({
+    program: Type.String({ minLength: 1, maxLength: 262144,
+      description: 'JavaScript or TypeScript source with top-level await. Call loaded tools through tools.<id>(arguments) and return selected data.' }),
+    language: Type.Optional(StringEnum(['javascript', 'typescript'], { description: 'Source language. Omit for javascript.' })),
+    capabilityIds: Type.Optional(Type.Array(identifier('Capability ID in the current frozen model attempt.'), { uniqueItems: true,
+      description: 'Capabilities exposed to this program. Omit for all frozen loaded tools except programmatic_tool_run; an empty array exposes none.' }))
+  }),
+  system_echo: Type.Unsafe<Record<string, Json>>({ ...JsonObject,
+    description: 'Arbitrary JSON object to return unchanged.' }),
+  todo: ToolObject({ items: Type.Optional(Type.Array(ToolObject({
+    content: identifier('Checklist item describing the user goal, a constraint, a step, or progress.'),
+    status: StringEnum(['pending', 'in_progress', 'completed'], { description: 'Current execution status of this item.' })
+  }), { description: 'Replace the complete checklist. Omit to read it; an empty array clears it.' })) }),
+  ask_user: ToolObject({
+    question: identifier('Self-contained question shown to the user.'),
+    options: Type.Optional(Type.Array(ToolObject({
+      label: identifier('User-visible option label.'),
+      value: identifier('Value returned when this option is selected.'),
+      description: Type.Optional(Type.String({ description: 'Optional explanation of this choice.' }))
+    }), { maxItems: 100, description: 'Suggested choices, in display order. Omit for no suggested choices.' })),
+    allow_freeform: Type.Optional(Type.Boolean({ description: 'Allow a text answer in addition to choices. Omit for true.' })),
+    multi_select: Type.Optional(Type.Boolean({ description: 'Allow selecting several choices. Omit for false.' }))
+  }),
+  subagent_create: ToolObject({
+    name: identifier('Display name for the child Agent in the current Task.'),
+    forkContext: StringEnum(['full', 'compact', 'none'], {
+      description: 'full copies current Working Context as history; compact summarizes it; none starts without inherited history.' }),
+    model: Type.Optional(identifier('Configured provider/model reference. Omit to use the configured subagent model.')),
+    modelReasoningEffort: Type.Optional(identifier('Configured reasoning effort for the selected model. Omit to use its configured effort.')),
+    initialPrompt: Type.Optional(identifier('Initial instructions for the child Agent.')),
+    focus: Type.Optional(identifier('Details to emphasize when forkContext is compact.')),
+    message: Type.Optional(identifier('Initial user message that starts work in the child Agent.'))
+  }),
+  subagent_message: ToolObject({
+    agent_id: identifier('Recipient Agent ID in the same Session, including a parent or sibling.'),
+    content: identifier('Message text to copy to the recipient.')
+  }),
+  subagent_broadcast: ToolObject({ content: identifier('Message text to copy to every direct child Agent.') }),
+  subagent_wait: ToolObject({
+    target_agent_id: identifier('Agent ID in the same Session whose next message or terminal state is awaited.'),
+    after_message_id: Type.Optional(identifier('Message cursor returned by the previous wait; returns only newer messages.')),
+    timeout_ms: Type.Optional(Type.Integer({ minimum: 1, maximum: 120000,
+      description: 'Maximum wait in milliseconds. Omit for 30000 ms.' }))
+  }),
+  slash_command: ToolObject({
+    command: Type.Optional(identifier('Enabled command name, with or without a leading slash. Omit to list commands.')),
+    focus: Type.Optional(identifier('Details to preserve when invoking compact.'))
+  })
+} as const
+
+export const executorInputs = {
+  read_file: ToolObject({
+    path: workspacePath,
+    start_line: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+      description: 'One-based first line or directory entry. Omit for 1; values above 1 require offset to be omitted or zero.' })),
+    max_lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 10000,
+      description: 'Maximum lines or directory entries to return. Omit for 2000.' })),
+    max_bytes: Type.Optional(Type.Integer({ minimum: 4, maximum: 262144,
+      description: 'Maximum UTF-8 bytes to return. Omit for 65536 bytes.' })),
+    offset
+  }),
+  view_image: ToolObject({ path: workspacePath }),
+  edit_file: ToolObject({
+    path: workspacePath,
+    operation: StringEnum(['create', 'edit', 'rewrite'], { description: 'create requires a missing file; edit and rewrite require an existing regular UTF-8 file.' }),
+    content: Type.Optional(Type.String({ description: 'Complete file content for create or rewrite. Empty content is valid. Omit for edit. Limited to 8 MiB of UTF-8 bytes.' })),
+    edits: Type.Optional(Type.Array(ToolObject({
+      old_string: identifier('Exact nonempty text to replace; must match uniquely unless replace_all is true.'),
+      new_string: Type.String({ description: 'Replacement text; an empty string deletes the match.' }),
+      replace_all: Type.Optional(Type.Boolean({ description: 'Replace every exact match. Omit for false.' }))
+    }), { minItems: 1, maxItems: 128,
+      description: 'Ordered replacements for edit. Omit for create or rewrite. Total old and new text is limited to 8 MiB of UTF-8 bytes.' }))
+  }),
+  patch_file: ToolObject({ path: workspacePath, patch: identifier('Contextual update hunks beginning with @@. Preserve whitespace; at most 128 hunks and 8 MiB of UTF-8 bytes.') }),
+  glob: ToolObject({
+    pattern: identifier('Wildcard pattern selecting files under the search directory.'),
+    path: searchPath, include_hidden: includeHidden, max_results: maxResults
+  }),
+  grep: ToolObject({
+    pattern: identifier('Search expression; interpreted as literal text only when literal is true.'),
+    path: searchPath,
+    glob: Type.Optional(identifier('Wildcard filter for searched files. Omit to search all eligible files.')),
+    literal: Type.Optional(Type.Boolean({ description: 'Interpret pattern as literal text. Omit for false (regular expression).' })),
+    case_sensitive: Type.Optional(Type.Boolean({ description: 'Match case exactly. Omit for true.' })),
+    include_hidden: includeHidden, max_results: maxResults,
+    max_bytes_per_file: Type.Optional(Type.Integer({ minimum: 4, maximum: 10485760,
+      description: 'Maximum bytes scanned per file. Omit for 1048576 bytes. Larger files make the result incomplete.' }))
+  }),
+  terminal_command_run: ToolObject({
+    command: identifier('Executable name or path, invoked directly without a shell.'),
+    args: Type.Optional(Type.Array(Type.String({ description: 'One literal command-line argument; an empty argument is valid.' }),
+      { description: 'Arguments passed to the executable in order. Omit for no arguments.' })),
+    cwd: Type.Optional(Type.String({ minLength: 1, description: 'Working directory, absolute or relative to the first Workspace root. Omit for that root.' })),
+    env: Type.Optional(Type.Unsafe<Record<string, string>>({ type: 'object', additionalProperties: Type.String(),
+      description: 'Environment variable overrides. Values are strings, including empty strings. Omit for no overrides.' })),
+    timeout_ms: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+      description: 'Execution timeout in milliseconds. Omit to use worker.timeoutMs from the active configuration.' })),
+    output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+      description: 'Captured output limit in bytes. Omit to use worker.outputLimitBytes from the active configuration.' }))
+  })
+} as const
+
+export const webInputs = {
+  web_search: ToolObject({
+    query: Type.String({ minLength: 1, maxLength: 4096, description: 'Public web search query, up to 4096 characters.' }),
+    num_results: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: 'Requested result count. Omit for 8.' })),
+    livecrawl: Type.Optional(StringEnum(['fallback', 'preferred'], { description: 'Whether live crawling is a fallback or preferred. Omit for fallback.' })),
+    type: Type.Optional(StringEnum(['auto', 'fast', 'deep'], { description: 'Search depth. Omit for auto.' })),
+    context_max_characters: Type.Optional(Type.Integer({ minimum: 1, maximum: 1048576,
+      description: 'Requested search context length in characters. Omit for 10000.' }))
+  }),
+  web_fetch: ToolObject({
+    url: identifier('Absolute HTTP(S) URL without embedded credentials.'),
+    format: Type.Optional(StringEnum(['text', 'markdown', 'html'], { description: 'Output text format. Omit for markdown.' })),
+    timeout: Type.Optional(Type.Number({ minimum: 0.001, maximum: 120,
+      description: 'Whole-request deadline in seconds, including redirects and body reading. Omit for 30 seconds.' }))
+  })
+} as const
+
+export const lspMethods = ['textDocument/didOpen', 'textDocument/didChange', 'textDocument/didClose', 'textDocument/didSave',
+  'textDocument/diagnostic', 'textDocument/hover', 'textDocument/definition', 'textDocument/references',
+  'textDocument/rename', 'textDocument/codeAction', 'textDocument/completion', 'project/diagnostic', 'project/symbol', 'workspace/symbol'] as const
+
+export const lspInput = ToolObject({
+  server_id: identifier('Configured Language Server ID available in the current Project.'),
+  session_id: Type.Optional(identifier('Language Server session identity. Omit for default.')),
+  method: StringEnum(lspMethods, { description: 'Allowed Language Server request or notification method.' }),
+  params: Type.Optional(Type.Unsafe<Record<string, Json>>({ ...JsonObject,
+    description: 'Method-specific protocol parameters. Omit for an empty object. File URIs must obey Workspace access rules.' }))
+})
+
+export const revertInput = ToolObject({
+  call_ids: Type.Array(identifier('ID of an edit_file or patch_file Call in the current Workspace.'), {
+    minItems: 1, description: 'Calls whose file changes should be reverted. Duplicate IDs are handled once.' }),
+  force: Type.Optional(Type.Boolean({ description: 'Allow reverting over content changed since those Calls. Omit for false.' }))
+})
+
+export const skillInput = ToolObject({})
