@@ -156,16 +156,18 @@ export class CapabilityRegistry {
   async execute(invocation: CapabilityInvocation, validationArguments: Json = invocation.arguments): Promise<CapabilityOutput> {
     const entry = this.#validated(invocation.capabilityId, validationArguments)
     const output = await entry.adapter.execute(invocation)
-    if (entry.validateOutput !== undefined && output.outcome !== 'failed') {
-      const content = jsonObject(output.content)
-      const structured = content?.structured_content
-      if (structured === undefined) fail('RESULT_NORMALIZATION_FAILED', 422, 'Successful tool output requires content.structured_content.', {
+    const { contentFormat, ...result } = output
+    const structured = jsonObject(output.content)?.structured_content
+    const validateOutput = output.outcome === 'failed' ? undefined : entry.validateOutput
+    if (contentFormat === 'structured' || validateOutput !== undefined) {
+      if (structured === undefined) fail('RESULT_NORMALIZATION_FAILED', 422, 'Structured tool output requires content.structured_content.', {
         capability_id: invocation.capabilityId, phase: 'output',
         issues: [{ path: '/content/structured_content', keyword: 'required', message: 'Missing structured_content.', params: { missingProperty: 'structured_content' } }]
       })
-      if (!entry.validateOutput(structured)) failToolSchema(invocation.capabilityId, 'output', entry.validateOutput.errors ?? [])
+      if (validateOutput !== undefined && !validateOutput(structured)) failToolSchema(invocation.capabilityId, 'output', validateOutput.errors ?? [])
+      if (contentFormat === 'structured') return { ...result, content: structured }
     }
-    return output
+    return result
   }
 
   #validated(capabilityId: string, argumentsValue: Json): Entry {

@@ -36,6 +36,8 @@ export interface CapabilityInvocation {
 export type CaptureStatus = 'complete' | 'partial' | 'unknown'
 
 export interface CapabilityOutput {
+  /** Adapter-owned framing, consumed by the Registry before persistence or presentation. */
+  readonly contentFormat?: 'structured'
   readonly capture?: CaptureStatus
   readonly content: Json
   readonly artifacts?: readonly ArtifactOutput[]

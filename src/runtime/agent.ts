@@ -1,4 +1,3 @@
-import { toolResultData } from '../core/codec.js'
 import { schemaFailureContent } from './tool-schema-errors.js'
 import { performance } from 'node:perf_hooks'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
@@ -721,7 +720,7 @@ export class AgentRuntime {
     return {
       outcome_unknown: call.outcome_unknown ?? false,
       outcome: result.outcome ?? 'failed',
-      content: toolResultData(result.content ?? {}),
+      content: result.content ?? {},
       ...(Array.isArray(artifactIds) && artifactIds.length > 0 ? { artifact_ids: artifactIds } : {}),
       error_code: result.error_code ?? null,
       error_message: result.error_message ?? null

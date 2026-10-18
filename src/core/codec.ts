@@ -22,15 +22,6 @@ export function parseJson(value: string | null): Json | null {
   return value === null ? null : JSON.parse(value) as Json
 }
 
-/** Project a structured tool envelope for business-data consumers; retain legacy and multipart bodies. */
-export function toolResultData(content: Json): Json {
-  if (typeof content === 'object' && content !== null && !Array.isArray(content)) {
-    const value = content as Readonly<Record<string, Json>>
-    if (Object.keys(value).length === 1 && value.structured_content !== undefined) return value.structured_content
-  }
-  return content
-}
-
 export function jsonValue(value: unknown): Json {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
   if (typeof value === 'number' && Number.isFinite(value)) return value

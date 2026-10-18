@@ -3,7 +3,7 @@ import { structuredOutput } from './tool-schema.js'
 import { kernelInputs } from './tool-inputs.js'
 import type { ToolInvocation } from './tool-schema.js'
 import { type ArtifactStore, utf8Page } from './artifacts.js'
-import { digest, jsonValue, toolResultData } from '../core/codec.js'
+import { digest, jsonValue } from '../core/codec.js'
 import { UserInputRequiredError, fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { Document, Store } from '../store/store.js'
@@ -74,7 +74,7 @@ export class KernelAdapter implements CapabilityAdapter {
       if (selected === undefined) fail('SKILL_NOT_AVAILABLE', 404, 'The Skill is not available to this Agent; list skills first.')
       return this.registry.execute({ ...invocation, capabilityId: selected.id, arguments: {} }).then(result => {
         this.store.loadCapabilities(invocation.projectId, agentId, { [selected.id]: string(assigned.get(selected.id)?.policy) })
-        return output({ ...object(toolResultData(result.content)), name, loaded: true, file_list_sampled: true, effective_from: 'next_eligible_model_attempt' })
+        return output({ ...object(result.content), name, loaded: true, file_list_sampled: true, effective_from: 'next_eligible_model_attempt' })
       })
     }
     if (capabilityId === 'history_search') {

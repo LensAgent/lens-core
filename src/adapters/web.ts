@@ -32,14 +32,14 @@ export class WebAdapter implements CapabilityAdapter {
         contextMaxCharacters: input.context_max_characters ?? 10000
       } } })
       const response = await receive(new URL(searchEndpoint), signal, false, body)
-      return { capture: 'complete', content: { structured_content: { query, provider: 'exa', content: searchContent(response.bytes.toString('utf8')) } } }
+      return { contentFormat: 'structured', capture: 'complete', content: { structured_content: { query, provider: 'exa', content: searchContent(response.bytes.toString('utf8')) } } }
     }
     if (capabilityId !== 'web_fetch') fail('CAPABILITY_NOT_FOUND', 404, 'The Web Capability does not exist.')
     const response = await receive(webUrl(input.url), signal, invocation.fullAccess === true)
     const format = input.format ?? 'markdown'
     const mediaType = response.mediaType.split(';')[0]?.trim().toLowerCase() ?? ''
     if (mediaType !== '' && !mediaType.startsWith('text/') && !/(?:json|xml|javascript|svg\+xml)$/u.test(mediaType)) {
-      return { capture: 'complete', content: { structured_content: { url: response.url, format, media_type: mediaType, content: 'Binary response saved as an artifact.' } },
+      return { contentFormat: 'structured', capture: 'complete', content: { structured_content: { url: response.url, format, media_type: mediaType, content: 'Binary response saved as an artifact.' } },
         artifacts: [{ name: 'response', mediaType, bytes: response.bytes }] }
     }
     const charset = /charset\s*=\s*["']?([^\s;"']+)/iu.exec(response.mediaType)?.[1] ?? 'utf-8'
@@ -47,7 +47,7 @@ export class WebAdapter implements CapabilityAdapter {
     try { content = new TextDecoder(charset, { fatal: true }).decode(response.bytes) }
     catch { return fail('WEB_FETCH_ENCODING', 422, 'Response cannot be decoded using its declared text encoding.') }
     if ((mediaType === 'text/html' || mediaType === 'application/xhtml+xml') && format !== 'html') content = htmlContent(content, format, response.url)
-    return { capture: 'complete', content: { structured_content: { url: response.url, format, media_type: mediaType, content } } }
+    return { contentFormat: 'structured', capture: 'complete', content: { structured_content: { url: response.url, format, media_type: mediaType, content } } }
   }
 }
 

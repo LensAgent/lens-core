@@ -16,8 +16,8 @@ export const JsonValue = Type.Unsafe<Json>({ description: 'An arbitrary JSON val
 export const JsonObject = Type.Unsafe<Record<string, Json>>({ type: 'object', additionalProperties: true })
 
 /** Business data is validated before result capture, truncation, and Artifact persistence. */
-export function structuredOutput(content: Json, metadata: Omit<CapabilityOutput, 'content'> = {}): CapabilityOutput {
-  return { ...metadata, content: { structured_content: content } }
+export function structuredOutput(content: Json, metadata: Omit<CapabilityOutput, 'content' | 'contentFormat'> = {}): CapabilityOutput {
+  return { ...metadata, contentFormat: 'structured', content: { structured_content: content } }
 }
 
 /** Registry validation establishes this discriminated argument type before adapter dispatch. */

@@ -183,7 +183,7 @@ export class ExecutorClient implements CapabilityAdapter {
     if (capabilityId === 'view_image') {
       const image = object(await call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
       const bytes = Buffer.from(string(image.data), 'base64')
-      return { capture: 'complete', content: { structured_content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length, ...(image.evidence == null ? {} : { evidence: jsonValue(image.evidence) }) } },
+      return { contentFormat: 'structured', capture: 'complete', content: { structured_content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length, ...(image.evidence == null ? {} : { evidence: jsonValue(image.evidence) }) } },
         artifacts: [{ name: string(input.path).split(/[\\/]/).pop() ?? 'image', mediaType: string(image.media_type), bytes }] }
     }
     if (capabilityId === 'edit_file') {
@@ -217,7 +217,7 @@ export class ExecutorClient implements CapabilityAdapter {
   }
 
   async #fileChange(method: string, request: ObjectValue, signal: AbortSignal, audit: grpc.Metadata): Promise<CapabilityOutput> {
-    try { return { content: { structured_content: await this.call(method, request, 30000, signal, audit) }, capture: 'complete' } }
+    try { return { contentFormat: 'structured', content: { structured_content: await this.call(method, request, 30000, signal, audit) }, capture: 'complete' } }
     catch (error) {
       if (!(error instanceof ExecutorCallError)) throw error
       let details: unknown
@@ -370,6 +370,7 @@ function processResult(content: Json): CapabilityOutput {
   const exitCode = typeof value.exit_code === 'number' ? value.exit_code : -1
   const failed = exitCode !== 0 || signal !== undefined
   return {
+    contentFormat: 'structured',
     content: { structured_content: content },
     capture: value.stdout_truncated === true || value.stderr_truncated === true ? 'partial' : value.stdout_truncated === false && value.stderr_truncated === false ? 'complete' : 'unknown',
     ...(failed ? { outcome: 'failed', errorCode: signal === 'TIMEOUT' ? 'WORKER_TIMEOUT' : signal === 'CANCELLED' ? 'WORKER_CANCELLED' : 'WORKER_EXIT_NONZERO' } : {})

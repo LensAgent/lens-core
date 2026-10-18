@@ -50,6 +50,7 @@ export class RevertAdapter implements CapabilityAdapter {
     const conflicts = array(response.conflicts)
     if (conflicts.length > 0) {
       return {
+        contentFormat: 'structured',
         content: { structured_content: { reverted_calls: [], conflicts } },
         outcome: 'failed',
         errorCode: 'REVERT_CONFLICT'
