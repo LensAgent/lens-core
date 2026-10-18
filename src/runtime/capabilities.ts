@@ -2,6 +2,7 @@ import { isAbsolute, resolve, sep } from 'node:path'
 import { Ajv, type ValidateFunction } from 'ajv'
 import { fail, type AdapterManifest, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type EffectScope, type Json } from '../core/domain.js'
 import { assertCapabilityManifest, type AdapterTarget } from './manifests.js'
+import { failToolSchema } from './tool-schema-errors.js'
 
 export interface ResourceClaim {
   readonly resource: string
@@ -158,9 +159,11 @@ export class CapabilityRegistry {
     if (entry.validateOutput !== undefined && output.outcome !== 'failed') {
       const content = jsonObject(output.content)
       const structured = content?.structured_content
-      if (structured === undefined || !entry.validateOutput(structured)) {
-        fail('RESULT_NORMALIZATION_FAILED', 422, 'Capability output does not match the declared Schema.')
-      }
+      if (structured === undefined) fail('RESULT_NORMALIZATION_FAILED', 422, 'Successful tool output requires content.structured_content.', {
+        capability_id: invocation.capabilityId, phase: 'output',
+        issues: [{ path: '/content/structured_content', keyword: 'required', message: 'Missing structured_content.', params: { missingProperty: 'structured_content' } }]
+      })
+      if (!entry.validateOutput(structured)) failToolSchema(invocation.capabilityId, 'output', entry.validateOutput.errors ?? [])
     }
     return output
   }
@@ -168,10 +171,7 @@ export class CapabilityRegistry {
   #validated(capabilityId: string, argumentsValue: Json): Entry {
     const entry = this.#entry(capabilityId)
     if (!entry.validate(argumentsValue)) {
-      fail('CAPABILITY_ARGUMENT_INVALID', 400, 'Capability arguments do not match the declared Schema.', {
-        capability_id: capabilityId,
-        issues: (entry.validate.errors ?? []).map((error) => ({ path: error.instancePath, message: error.message ?? 'invalid' }))
-      })
+      failToolSchema(capabilityId, 'input', entry.validate.errors ?? [])
     }
     return entry
   }

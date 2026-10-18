@@ -1,4 +1,5 @@
 import { toolResultData } from '../core/codec.js'
+import { schemaFailureContent } from './tool-schema-errors.js'
 import { performance } from 'node:perf_hooks'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { runLocalProgram } from './ptc.js'
@@ -502,7 +503,7 @@ export class AgentRuntime {
         })
         const callId = string(call.id)
         const errorCode = code(error)
-        this.store.failQueuedCall(projectId, callId, errorCode, asError(error).message, { error_code: errorCode })
+        this.store.failQueuedCall(projectId, callId, errorCode, asError(error).message, schemaFailureContent(error) ?? { error_code: errorCode })
         callIds.push(callId)
         partitionId = null
         partitionClaims = []
@@ -660,6 +661,8 @@ export class AgentRuntime {
     const partition = this.store.createPartition(projectId, state.stepId, 'serial')
     let definition: ReturnType<CapabilityRegistry['get']> | null = null
     let errorCode: string | null = null
+    let errorMessage: string | null = null
+    let failureContent: Readonly<Record<string, Json>> | undefined
     let effect: EffectScope = 'full'
     let policy: Policy | undefined
     let decision: ReturnType<typeof decidePolicy> | undefined
@@ -674,6 +677,8 @@ export class AgentRuntime {
       decision = decidePolicy(policy, effect)
     } catch (error) {
       errorCode = code(error)
+      errorMessage = asError(error).message
+      failureContent = schemaFailureContent(error)
     }
     const call = this.store.createCall(projectId, {
       workspaceId: string(state.agent.workspace_id),
@@ -695,7 +700,7 @@ export class AgentRuntime {
     const callId = string(call.id)
     state.providerCalls.set(input.providerCallId, callId)
     if (definition === null || errorCode !== null) {
-      this.store.failQueuedCall(projectId, callId, errorCode ?? 'CAPABILITY_NOT_FOUND', null, { error_code: errorCode ?? 'CAPABILITY_NOT_FOUND' })
+      this.store.failQueuedCall(projectId, callId, errorCode ?? 'CAPABILITY_NOT_FOUND', errorMessage, failureContent ?? { error_code: errorCode ?? 'CAPABILITY_NOT_FOUND' })
     } else {
       if (decision?.state === 'WAITING' && !decision.autoReview) {
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: state.agent.id ?? null })
