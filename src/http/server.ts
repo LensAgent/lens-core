@@ -250,10 +250,21 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('GET', '/api/v1/capabilities/:capability_id', (request) => ({ data: dependencies.runtime(project(request)).registry.get(param(request, 'capability_id')) }))
 
+  async function projectExecutorOperation<T>(operation: () => Promise<T>): Promise<T> {
+    try { return await operation() }
+    catch (error) {
+      if (error instanceof ExecutorCallError) {
+        if ([7, 16].includes(error.grpcCode)) fail('EXECUTOR_ACCESS_DENIED', 403, 'Executor denied this operation. Select an authorized server directory; native folder dialogs may be disabled.')
+        if ([3, 5].includes(error.grpcCode)) fail('EXECUTOR_PATH_INVALID', 400, 'Executor could not browse the requested server directory.')
+        fail('EXECUTOR_UNAVAILABLE', 503, 'Executor is unavailable.')
+      }
+      throw error
+    }
+  }
   route('GET', '/api/v1/projects', (request) => ({ data: dependencies.store.listProjects(page(request), archiveMode(request)) }))
-  route('GET', '/api/v1/projects/browse', async (request, reply) => ({ data: await dependencies.executor.browse(optionalText(query(request).path, 'path') ?? process.cwd(), clientSignal(request, reply)) }))
+  route('GET', '/api/v1/projects/browse', async (request, reply) => ({ data: await projectExecutorOperation(() => dependencies.executor.browse(optionalText(query(request).path, 'path') ?? '.', clientSignal(request, reply))) }))
   route('POST', '/api/v1/projects/browse/open', async (request, reply) => ({ data: await dependencies.executor.open(paths(body(request).workspace_paths), text(body(request).path, 'path'), clientSignal(request, reply)) }))
-  route('POST', '/api/v1/projects/choose-folder', async (request, reply) => ({ data: await dependencies.executor.chooseFolder(optionalText(body(request).initial_path, 'initial_path'), clientSignal(request, reply)) }))
+  route('POST', '/api/v1/projects/choose-folder', async (request, reply) => ({ data: await projectExecutorOperation(() => dependencies.executor.chooseFolder(optionalText(body(request).initial_path, 'initial_path'), clientSignal(request, reply))) }))
   route('POST', '/api/v1/projects', async (request, reply) => {
     const input = body(request)
     const workspacePaths = paths(input.workspace_paths ?? input.paths)
