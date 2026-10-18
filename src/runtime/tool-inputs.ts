@@ -50,7 +50,7 @@ export const kernelInputs = {
     description: 'Fixed duration in milliseconds. Zero returns immediately; cancellation ends the wait early.' }) }),
   programmatic_tool_run: ToolObject({
     program: Type.String({ minLength: 1, maxLength: 262144,
-      description: 'JavaScript or TypeScript source with top-level await. Call loaded tools through tools.<id>(arguments) and return selected data.' }),
+      description: 'JavaScript or TypeScript source with top-level await, at most 262144 UTF-8 bytes. Call loaded tools through tools.<id>(arguments) and return selected data.' }),
     language: Type.Optional(StringEnum(['javascript', 'typescript'], { description: 'Source language. Omit for javascript.' })),
     capabilityIds: Type.Optional(Type.Array(identifier('Capability ID in the current frozen model attempt.'), { uniqueItems: true,
       description: 'Capabilities exposed to this program. Omit for all frozen loaded tools except programmatic_tool_run; an empty array exposes none.' }))
@@ -68,20 +68,24 @@ export const kernelInputs = {
       value: identifier('Value returned when this option is selected.'),
       description: Type.Optional(Type.String({ description: 'Optional explanation of this choice.' }))
     }), { maxItems: 100, description: 'Suggested choices, in display order. Omit for no suggested choices.' })),
-    allow_freeform: Type.Optional(Type.Boolean({ description: 'Allow a text answer in addition to choices. Omit for true.' })),
+    allow_freeform: Type.Optional(Type.Boolean({ description: 'Allow a text answer in addition to choices. Omit for true. False requires at least one option.' })),
     multi_select: Type.Optional(Type.Boolean({ description: 'Allow selecting several choices. Omit for false.' }))
   }, { allOf: [{ if: { properties: { allow_freeform: { const: false } }, required: ['allow_freeform'] },
     then: { required: ['options'], properties: { options: { minItems: 1 } } } }] }),
   subagent_create: ToolObject({
     name: identifier('Display name for the child Agent in the current Task.'),
     forkContext: StringEnum(['full', 'compact', 'none'], {
-      description: 'full copies current Working Context as history; compact summarizes it; none starts without inherited history.' }),
+      description: 'full copies current Working Context as history; compact summarizes it; none starts without inherited history and requires initialPrompt or message.' }),
     model: Type.Optional(identifier('Configured provider/model reference. Omit to use the configured subagent model.')),
     modelReasoningEffort: Type.Optional(identifier('Configured reasoning effort for the selected model. Omit to use its configured effort.')),
     initialPrompt: Type.Optional(identifier('Initial instructions for the child Agent.')),
     focus: Type.Optional(identifier('Details to emphasize when forkContext is compact.')),
     message: Type.Optional(identifier('Initial user message that starts work in the child Agent.'))
-  }, { allOf: [{ if: { required: ['focus'] }, then: { properties: { forkContext: { const: 'compact' } } } }] }),
+  }, { allOf: [
+    { if: { required: ['focus'] }, then: { properties: { forkContext: { const: 'compact' } } } },
+    { if: { properties: { forkContext: { const: 'none' } }, required: ['forkContext'] },
+      then: { anyOf: [{ required: ['initialPrompt'] }, { required: ['message'] }] } }
+  ] }),
   subagent_message: ToolObject({
     agent_id: identifier('Recipient Agent ID in the same Session, including a parent or sibling.'),
     content: identifier('Message text to copy to the recipient.')
@@ -146,9 +150,9 @@ export const executorInputs = {
     cwd: Type.Optional(Type.String({ minLength: 1, description: 'Working directory, absolute or relative to the first Workspace root. Omit for that root.' })),
     env: Type.Optional(Type.Unsafe<Record<string, string>>({ type: 'object', additionalProperties: Type.String(),
       description: 'Environment variable overrides. Values are strings, including empty strings. Omit for no overrides.' })),
-    timeout_ms: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+    timeout_ms: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647,
       description: 'Execution timeout in milliseconds. Omit to use worker.timeoutMs from the active configuration.' })),
-    output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+    output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647,
       description: 'Captured output limit in bytes. Omit to use worker.outputLimitBytes from the active configuration.' }))
   })
 } as const
