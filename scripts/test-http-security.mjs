@@ -79,7 +79,7 @@ test('Workspace validation preserves shared-filesystem mismatch separately from 
   const app = createServer({
     config: { current: { config: { tls: { enabled: false } } } },
     pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
-    store: { getProject: () => ({ id: 'project' }) },
+    store: { getProject: () => ({ id: 'project' }), getWorkspace: () => ({ executor_id: 'remote' }) },
     executor: { validatePaths: async () => { throw failure } },
     runtime: () => ({}), defaultProjectId: 'project',
     observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })

@@ -89,6 +89,11 @@ export const ConfigSchema = Type.Object({
       keyFile: Type.Optional(Type.String({ minLength: 1 }))
     }, { additionalProperties: false }))
   }, { additionalProperties: false }),
+  localExecutor: Type.Optional(Type.Object({
+    address: Type.String({ minLength: 1 }),
+    identityPath: Type.String({ minLength: 1 }),
+    credentialPath: Type.Optional(Type.String({ minLength: 1 }))
+  }, { additionalProperties: false })),
   artifacts: Type.Object({ directory: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
   persistence: Type.Optional(Type.Object({
     eventLog: Type.Optional(Type.Object({

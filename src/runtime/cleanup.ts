@@ -1,11 +1,12 @@
 import { fail, LensError, type Json } from '../core/domain.js'
 import type { ExecutorClient } from '../adapters/executor.js'
+type CleanupExecutor = Pick<ExecutorClient, 'health' | 'deleteCallHistory'>
 import type { Document, Store } from '../store/store.js'
 import type { ArtifactStore } from './artifacts.js'
 
 // Store rejects a purge needing identity inside its transaction, so nothing is committed or
 // published before this fallback. Running it again also rechecks ownership and revisions.
-export async function commitPurge(executor: ExecutorClient, purge: (stateId: string) => Document): Promise<Document> {
+export async function commitPurge(executor: CleanupExecutor, purge: (stateId: string) => Document): Promise<Document> {
   try { return purge('') }
   catch (error) {
     if (!(error instanceof LensError) || error.code !== 'EXECUTOR_IDENTITY_REQUIRED') throw error
@@ -13,7 +14,7 @@ export async function commitPurge(executor: ExecutorClient, purge: (stateId: str
   return purge(await executorStateId(executor))
 }
 
-async function executorStateId(executor: ExecutorClient): Promise<string> {
+async function executorStateId(executor: CleanupExecutor): Promise<string> {
   const health = await executor.health()
   if (typeof health !== 'object' || health === null || !('state_id' in health) || typeof health.state_id !== 'string' || health.state_id.length === 0) {
     fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is unavailable; no Task was purged.')
@@ -21,7 +22,7 @@ async function executorStateId(executor: ExecutorClient): Promise<string> {
   return health.state_id
 }
 
-export async function applyPurge(projectId: string, store: Store, artifacts: ArtifactStore, executor: ExecutorClient): Promise<{ readonly deleted: number; readonly failed: number }> {
+export async function applyPurge(projectId: string, store: Store, artifacts: ArtifactStore, executor: CleanupExecutor): Promise<{ readonly deleted: number; readonly failed: number }> {
   let deleted = 0
   for (const entry of store.pendingPurges(projectId)) {
     try {

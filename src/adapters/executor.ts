@@ -56,7 +56,7 @@ export class ExecutorClient implements CapabilityAdapter {
   readonly #metadata = new grpc.Metadata()
   readonly #sharedPaths = new Set<string>()
 
-  private constructor(client: DynamicClient, readonly config: ConfigRuntime, identity?: ExecutorIdentity) {
+  private constructor(client: DynamicClient, readonly config: ConfigRuntime, readonly endpoint: HarnessConfig['executor'], identity?: ExecutorIdentity) {
     this.#client = client
     if (identity !== undefined) {
       this.#metadata.set('x-lens-client-kind', 'native')
@@ -65,8 +65,8 @@ export class ExecutorClient implements CapabilityAdapter {
     }
   }
 
-  static async create(root: string, runtime: ConfigRuntime): Promise<ExecutorClient> {
-    const config = runtime.current.config.executor
+  static async create(root: string, runtime: ConfigRuntime, endpoint: HarnessConfig['executor'] = runtime.current.config.executor): Promise<ExecutorClient> {
+    const config = endpoint
     const packageDefinition = protoLoader.loadSync(executorProtoPath, { keepCase: true, longs: Number, defaults: true, oneofs: true })
     const loaded = grpc.loadPackageDefinition(packageDefinition) as unknown as {
       lens: { executor: { v1: { Executor: grpc.ServiceClientConstructor } } }
@@ -74,7 +74,7 @@ export class ExecutorClient implements CapabilityAdapter {
     const credentials = await channelCredentials(root, config)
     const clientIdentity = config.identityPath === undefined ? undefined : await loadIdentity(resolve(root, config.identityPath))
     const options = { 'grpc.max_receive_message_length': maxMessageBytes, 'grpc.max_send_message_length': maxMessageBytes }
-    const adapter = new ExecutorClient(new loaded.lens.executor.v1.Executor(config.address, credentials, options) as DynamicClient, runtime, clientIdentity)
+    const adapter = new ExecutorClient(new loaded.lens.executor.v1.Executor(config.address, credentials, options) as DynamicClient, runtime, config, clientIdentity)
     if (config.credentialPath !== undefined) {
       if (config.tls?.enabled !== true && !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/u.test(config.address)) {
         adapter.close()
@@ -131,7 +131,7 @@ export class ExecutorClient implements CapabilityAdapter {
   sharedWorkspace(path: string): boolean { return this.#sharedPaths.has(path) }
 
   async verifySharedPaths(paths: readonly string[], signal?: AbortSignal): Promise<void> {
-    if (this.config.current.config.executor.sharedFilesystem !== true) return
+    if (this.endpoint.sharedFilesystem !== true) return
     for (const root of paths) {
       this.#sharedPaths.delete(root)
       await verifySharedWorkspace(root, async (path, expected) => {
