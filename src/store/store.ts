@@ -1,6 +1,6 @@
 import type { Observability } from '../runtime/observability.js'
 import { assertContextBoundaries, assertContextTransition, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
-import { digest, id, json, now, parseJson } from '../core/codec.js'
+import { digest, id, json, now, parseJson, toolResultData } from '../core/codec.js'
 import { fail, LensError, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type ModelMessage, type ModelResponse, type Page, type ResultEnvelope } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
 import { estimateTokens } from '../runtime/tokenizer.js'
@@ -1884,7 +1884,7 @@ export class Store {
    */
   resultDocument(projectId: string, resultId: string): Document {
     const result = this.getResult(projectId, resultId)
-    const content = result.content ?? null
+    const content = toolResultData(result.content ?? null)
     const artifacts: readonly Json[] = Array.isArray(result.artifacts) ? (result.artifacts as readonly Json[]) : []
     return {
       id: result.id ?? null,

@@ -1,3 +1,5 @@
+import { lspOutput } from '../runtime/tool-outputs.js'
+import { structuredOutput } from '../runtime/tool-schema.js'
 import { lspInput, lspMethods } from '../runtime/tool-inputs.js'
 import { StringEnum, ToolObject, type Static } from '../runtime/tool-schema.js'
 import { existsSync, realpathSync } from 'node:fs'
@@ -142,7 +144,7 @@ export class LspAdapter implements CapabilityAdapter {
     const method = string(input.method)
     if (!allowedMethods.has(method)) fail('CALL_ARGUMENTS_INVALID', 422, `LSP method ${method} is not allowed.`)
     if (invocation.workspacePaths.length === 0) fail('WORKSPACE_INVALID', 503, 'LSP requires a Workspace root.')
-    return { content: await this.pool.request(serverId, invocation.workspacePaths, optionalString(input.session_id) ?? 'default', method, jsonValue(input.params ?? {}), invocation.signal) }
+    return structuredOutput(await this.pool.request(serverId, invocation.workspacePaths, optionalString(input.session_id) ?? 'default', method, jsonValue(input.params ?? {}), invocation.signal))
   }
 }
 
@@ -161,7 +163,8 @@ export function lspCapabilities(config: NonNullable<HarnessConfig['lspServers']>
     defaultAssignment: 'configured',
     inputSchema: ToolObject({ ...lspInput.properties,
       server_id: StringEnum(serverIds, { description: 'Configured Language Server ID available in this Project.' })
-    })
+    }),
+    outputSchema: lspOutput
   }
   return [{
     definition,

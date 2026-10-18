@@ -1,3 +1,5 @@
+import { executorOutputs } from '../runtime/tool-outputs.js'
+import { structuredOutput } from '../runtime/tool-schema.js'
 import { executorInputs } from '../runtime/tool-inputs.js'
 import type { ToolInvocation } from '../runtime/tool-schema.js'
 import { randomBytes } from 'node:crypto'
@@ -181,7 +183,7 @@ export class ExecutorClient implements CapabilityAdapter {
     if (capabilityId === 'view_image') {
       const image = object(await call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
       const bytes = Buffer.from(string(image.data), 'base64')
-      return { capture: 'complete', content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length, ...(image.evidence == null ? {} : { evidence: jsonValue(image.evidence) }) },
+      return { capture: 'complete', content: { structured_content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length, ...(image.evidence == null ? {} : { evidence: jsonValue(image.evidence) }) } },
         artifacts: [{ name: string(input.path).split(/[\\/]/).pop() ?? 'image', mediaType: string(image.media_type), bytes }] }
     }
     if (capabilityId === 'edit_file') {
@@ -260,12 +262,6 @@ export function executorCapabilities(adapter: ExecutorClient): readonly Register
   }))
 }
 
-const stringSchema = { type: 'string', minLength: 1 } as const
-const fileChangeSchema: Readonly<Record<string, Json>> = {
-  type: 'object', additionalProperties: false,
-  properties: { path: stringSchema, changed: { type: 'boolean' }, units_applied: { type: 'integer', minimum: 0 }, bytes_written: { type: 'integer', minimum: 0 } },
-  required: ['path', 'changed', 'units_applied', 'bytes_written']
-}
 const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, patch_file: 262144, grep: 2097152 }
 const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultAssignment']>> = {
   read_file: 'all_new_agents', view_image: 'all_new_agents', edit_file: 'all_new_agents', patch_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
@@ -290,8 +286,8 @@ const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image
 const definitions: readonly CapabilityDefinition[] = [
   definition('read_file', 'Read file or directory', 'Read a UTF-8 text file or list a directory. Directory names are sorted, include hidden entries, and append / to subdirectories. Defaults to the first 2000 lines or entries, or 64 KiB. Use start_line (1-based), or pass next_offset as UTF-8 byte offset to continue. Do not combine a nonzero offset with start_line > 1. File content preserves line endings. kind identifies file/directory; eof indicates completion. Binary files are rejected.', 'read_only'),
   definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only'),
-  definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded for revert_call.', 'workspace_write', fileChangeSchema),
-  definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write', fileChangeSchema),
+  definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded for revert_call.', 'workspace_write'),
+  definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write'),
   definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only'),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only'),
   definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full')
@@ -345,8 +341,8 @@ async function loadIdentity(path: string): Promise<ExecutorIdentity> {
   return value
 }
 
-function definition(id: keyof typeof executorInputs, title: string, description: string, effect: CapabilityDefinition['effect'], outputSchema?: Readonly<Record<string, Json>>): CapabilityDefinition {
-  return { id, title, description, effect, adapterId: 'executor', loadMode: eagerCapabilities.has(id) ? 'eager' : 'deferred', outputLimitBytes: outputLimits[id] ?? 1048576, defaultAssignment: defaultAssignments[id] ?? 'configured', inputSchema: executorInputs[id], ...(outputSchema === undefined ? {} : { outputSchema }) }
+function definition(id: keyof typeof executorInputs, title: string, description: string, effect: CapabilityDefinition['effect']): CapabilityDefinition {
+  return { id, title, description, effect, adapterId: 'executor', loadMode: eagerCapabilities.has(id) ? 'eager' : 'deferred', outputLimitBytes: outputLimits[id] ?? 1048576, defaultAssignment: defaultAssignments[id] ?? 'configured', inputSchema: executorInputs[id], outputSchema: executorOutputs[id] }
 }
 
 function editEntries(value: unknown): readonly { readonly old_string: string; readonly new_string: string; readonly replace_all: boolean }[] {
@@ -359,7 +355,7 @@ function editEntries(value: unknown): readonly { readonly old_string: string; re
 
 function result(content: Json): CapabilityOutput {
   const value = object(content)
-  return { content, capture: value.truncated === true ? 'partial' : value.truncated === false ? 'complete' : 'unknown' }
+  return structuredOutput(content, { capture: value.truncated === true ? 'partial' : value.truncated === false ? 'complete' : 'unknown' })
 }
 
 function bounded(value: string, field: string): string {
@@ -374,7 +370,7 @@ function processResult(content: Json): CapabilityOutput {
   const exitCode = typeof value.exit_code === 'number' ? value.exit_code : -1
   const failed = exitCode !== 0 || signal !== undefined
   return {
-    content,
+    content: { structured_content: content },
     capture: value.stdout_truncated === true || value.stderr_truncated === true ? 'partial' : value.stdout_truncated === false && value.stderr_truncated === false ? 'complete' : 'unknown',
     ...(failed ? { outcome: 'failed', errorCode: signal === 'TIMEOUT' ? 'WORKER_TIMEOUT' : signal === 'CANCELLED' ? 'WORKER_CANCELLED' : 'WORKER_EXIT_NONZERO' } : {})
   }
@@ -398,8 +394,6 @@ function text(value: unknown): string {
 function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
-
-
 
 
 function jsonValue(value: unknown): Json {

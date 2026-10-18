@@ -1,7 +1,9 @@
+import { kernelOutputs } from './tool-outputs.js'
+import { structuredOutput } from './tool-schema.js'
 import { kernelInputs } from './tool-inputs.js'
 import type { ToolInvocation } from './tool-schema.js'
 import { type ArtifactStore, utf8Page } from './artifacts.js'
-import { digest, jsonValue } from '../core/codec.js'
+import { digest, jsonValue, toolResultData } from '../core/codec.js'
 import { UserInputRequiredError, fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { Document, Store } from '../store/store.js'
@@ -35,14 +37,14 @@ export class KernelAdapter implements CapabilityAdapter {
   execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const { capabilityId, arguments: input } = invocation as ToolInvocation<typeof kernelInputs>
     if (capabilityId === 'system_echo') return output(jsonValue(input))
-    if (capabilityId === 'get_system_time') return output({ structured_content: systemTime() })
+    if (capabilityId === 'get_system_time') return output(systemTime())
     if (capabilityId === 'sleep_milliseconds') {
       const milliseconds = boundedInteger(input.milliseconds, 0, 0, 2147483647)
-      return sleepMilliseconds(milliseconds, invocation.signal).then(result => output({ structured_content: result }))
+      return sleepMilliseconds(milliseconds, invocation.signal).then(output)
     }
     if (capabilityId === 'programmatic_tool_run') {
       if (this.runProgram === undefined) fail('PTC_UNAVAILABLE', 503, 'Local PTC runtime is unavailable.')
-      return this.runProgram(invocation)
+      return this.runProgram(invocation).then(({ content, ...metadata }) => structuredOutput(content, metadata))
     }
     if (capabilityId === 'capability_search') {
       const agentId = invocation.agentId
@@ -72,7 +74,7 @@ export class KernelAdapter implements CapabilityAdapter {
       if (selected === undefined) fail('SKILL_NOT_AVAILABLE', 404, 'The Skill is not available to this Agent; list skills first.')
       return this.registry.execute({ ...invocation, capabilityId: selected.id, arguments: {} }).then(result => {
         this.store.loadCapabilities(invocation.projectId, agentId, { [selected.id]: string(assigned.get(selected.id)?.policy) })
-        return output({ ...object(result.content), name, loaded: true, file_list_sampled: true, effective_from: 'next_eligible_model_attempt' })
+        return output({ ...object(toolResultData(result.content)), name, loaded: true, file_list_sampled: true, effective_from: 'next_eligible_model_attempt' })
       })
     }
     if (capabilityId === 'history_search') {
@@ -199,12 +201,6 @@ export function kernelCapabilities(adapter: KernelAdapter): readonly RegisteredC
   }))
 }
 
-const integerSchema = { type: 'integer', minimum: 0 } as const
-const timeOutputSchema: Readonly<Record<string, Json>> = { type: 'object', additionalProperties: false,
-  properties: { unix_ms: integerSchema, utc: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$' },
-    local: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}[+-]\\d{2}:\\d{2}$' } }, required: ['unix_ms', 'utc', 'local'] }
-const sleepOutputSchema: Readonly<Record<string, Json>> = { type: 'object', additionalProperties: false,
-  properties: { started_at_unix_ms: integerSchema, ended_at_unix_ms: integerSchema }, required: ['started_at_unix_ms', 'ended_at_unix_ms'] }
 const kernelOutputLimits: Readonly<Record<string, number>> = {
   programmatic_tool_run: 1048576, system_echo: 1048576, slash_command: 1048576
 }
@@ -215,9 +211,9 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('artifact_read', 'Read Artifact', 'Read UTF-8 text from an Artifact referenced by your visible history. UTF-8 byte offset/limit; use next_offset and sha256 for continued reads. Verifies full SHA-256 and size before returning, with a 64 MiB verification limit. Returns only a bounded range; verification does not imply original capture was complete.', 'read_only'),
   definition('artifact_search', 'Search Artifact', 'Literal case-sensitive UTF-8 search in an accessible Artifact; query up to 256 bytes. Returns byte offsets for artifact_read. Use next_offset to continue. Full integrity verification is limited to 64 MiB.', 'read_only'),
   definition('capability_search', 'Search capabilities', 'Find and automatically load all matching capabilities assigned to the current Agent, ranked by relevance, without a result count limit. Requires an Agent. Loaded capabilities become available from the next eligible model attempt; existing policies still apply.', 'read_only'),
-  definition('skill', 'List or load Skill', 'List Skills available to the current Agent when name is omitted. Pass a listed name to load its complete instructions; relative resource paths are resolved from the base directory in those instructions. Loading persists across compaction and restart and takes effect from the next eligible model attempt.', 'read_only', 'tool', undefined),
-  definition('get_system_time', 'Get system time', 'Get the current Unix timestamp in milliseconds, UTC time (YYYY-MM-DDTHH:mm:ssZ), and local system time (YYYY-MM-DDTHH:mm:ss+HH:mm or -HH:mm). The local value contains only the UTC offset, without region or time-zone names.', 'read_only', 'tool', timeOutputSchema),
-  definition('sleep_milliseconds', 'Sleep for milliseconds', 'Wait for the requested fixed duration in milliseconds inside this tool call, then return the actual start and end Unix millisecond timestamps. The wait is cancellable. Zero returns immediately; maximum 2147483647 ms.', 'read_only', 'tool', sleepOutputSchema),
+  definition('skill', 'List or load Skill', 'List Skills available to the current Agent when name is omitted. Pass a listed name to load its complete instructions; relative resource paths are resolved from the base directory in those instructions. Loading persists across compaction and restart and takes effect from the next eligible model attempt.', 'read_only'),
+  definition('get_system_time', 'Get system time', 'Get the current Unix timestamp in milliseconds, UTC time (YYYY-MM-DDTHH:mm:ssZ), and local system time (YYYY-MM-DDTHH:mm:ss+HH:mm or -HH:mm). The local value contains only the UTC offset, without region or time-zone names.', 'read_only'),
+  definition('sleep_milliseconds', 'Sleep for milliseconds', 'Wait for the requested fixed duration in milliseconds inside this tool call, then return the actual start and end Unix millisecond timestamps. The wait is cancellable. Zero returns immediately; maximum 2147483647 ms.', 'read_only'),
   definition('programmatic_tool_run', 'Run local tool program', 'Run JavaScript or TypeScript locally with top-level await and return. Call await tools.<tool_id>(args), or tools["mcp:server/tool"](args); results contain outcome, content and error_code. Use Promise.all for independent calls. Return selected data or use console.log. Only frozen, loaded tools are callable; recursive PTC is forbidden. No Node globals, imports, filesystem or network except via tools. Nested calls follow their own normal policy, approval and user-input flow; await them until resolved.', 'full'),
   definition('system_echo', 'Echo', 'Return the supplied JSON input.', 'read_only'),
   definition('todo', 'Todo', 'Read your temporary execution checklist with no arguments, or replace it by passing items. Keep the original user goal, applicable constraints, remaining steps and progress in the items. The checklist is persisted across compaction and restart. Periodic reminders ask you to read and maintain it; its full contents are not automatically injected. Update it when the user changes direction; pass an empty list to clear it. This is a reminder, not new authority or proof of completion.', 'workspace_write'),
@@ -229,12 +225,12 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('slash_command', 'Slash command', 'List user-enabled slash commands when command is omitted, or invoke one by name. Only commands explicitly enabled by the user are available.', 'workspace_write', 'slash_command')
 ]
 
-function definition(id: keyof typeof kernelInputs, title: string, description: string, effect: CapabilityDefinition['effect'], kind: CapabilityDefinition['kind'] = 'tool', outputSchema?: Readonly<Record<string, Json>>): CapabilityDefinition {
-  return { id, title, description, effect, adapterId: 'kernel', loadMode: 'eager', outputLimitBytes: kernelOutputLimits[id] ?? 262144, defaultAssignment: 'all_new_agents', kind, inputSchema: kernelInputs[id], ...(outputSchema === undefined ? {} : { outputSchema }) }
+function definition(id: keyof typeof kernelInputs, title: string, description: string, effect: CapabilityDefinition['effect'], kind: CapabilityDefinition['kind'] = 'tool'): CapabilityDefinition {
+  return { id, title, description, effect, adapterId: 'kernel', loadMode: 'eager', outputLimitBytes: kernelOutputLimits[id] ?? 262144, defaultAssignment: 'all_new_agents', kind, inputSchema: kernelInputs[id], outputSchema: kernelOutputs[id] }
 }
 
 function output(content: Json | Document): Promise<CapabilityOutput> {
-  return Promise.resolve({ content: content as Json, capture: 'complete' })
+  return Promise.resolve(structuredOutput(content as Json, { capture: 'complete' }))
 }
 
 function object(value: Json): Readonly<Record<string, unknown>> {

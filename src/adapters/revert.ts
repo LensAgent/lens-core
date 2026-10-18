@@ -1,3 +1,5 @@
+import { revertOutput } from '../runtime/tool-outputs.js'
+import { structuredOutput } from '../runtime/tool-schema.js'
 import { revertInput } from '../runtime/tool-inputs.js'
 import type { Static } from '../runtime/tool-schema.js'
 import { fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
@@ -46,12 +48,12 @@ export class RevertAdapter implements CapabilityAdapter {
     const conflicts = array(response.conflicts)
     if (conflicts.length > 0) {
       return {
-        content: { reverted_calls: [], conflicts },
+        content: { structured_content: { reverted_calls: [], conflicts } },
         outcome: 'failed',
         errorCode: 'REVERT_CONFLICT'
       }
     }
-    return { content: { reverted_calls: array(response.calls) } }
+    return structuredOutput({ reverted_calls: array(response.calls) })
   }
 }
 
@@ -65,7 +67,8 @@ export function revertCapabilities(store: Store, executor: ExecutorClient): read
     loadMode: 'deferred',
     outputLimitBytes: 262144,
     defaultAssignment: 'none',
-    inputSchema: revertInput
+    inputSchema: revertInput,
+    outputSchema: revertOutput
   }
   return [{
     definition,

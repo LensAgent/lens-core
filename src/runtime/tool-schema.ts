@@ -1,5 +1,5 @@
 import { Type, type ObjectOptions, type Static, type StringOptions, type TProperties, type TSchema } from '@sinclair/typebox'
-import type { CapabilityInvocation, Json } from '../core/domain.js'
+import type { CapabilityInvocation, CapabilityOutput, Json } from '../core/domain.js'
 
 export { Type, type Static } from '@sinclair/typebox'
 
@@ -14,6 +14,11 @@ export function StringEnum<const V extends readonly string[]>(values: V, options
 
 export const JsonValue = Type.Unsafe<Json>({ description: 'An arbitrary JSON value.' })
 export const JsonObject = Type.Unsafe<Record<string, Json>>({ type: 'object', additionalProperties: true })
+
+/** Business data is validated before result capture, truncation, and Artifact persistence. */
+export function structuredOutput(content: Json, metadata: Omit<CapabilityOutput, 'content'> = {}): CapabilityOutput {
+  return { ...metadata, content: { structured_content: content } }
+}
 
 /** Registry validation establishes this discriminated argument type before adapter dispatch. */
 export type ToolInvocation<S extends Readonly<Record<string, TSchema>>> = Omit<CapabilityInvocation, 'capabilityId' | 'arguments'> & {

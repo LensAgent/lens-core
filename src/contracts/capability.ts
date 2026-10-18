@@ -5,6 +5,7 @@ export interface CapabilityDefinition {
   readonly title: string
   readonly description: string
   readonly inputSchema: Readonly<Record<string, Json>>
+  /** Validates successful content.structured_content before capture and projection. */
   readonly outputSchema?: Readonly<Record<string, Json>>
   readonly effect: EffectScope
   readonly adapterId: string
