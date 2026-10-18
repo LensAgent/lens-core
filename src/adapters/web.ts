@@ -22,7 +22,7 @@ export class WebAdapter implements CapabilityAdapter {
 
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const { capabilityId, arguments: input } = invocation as ToolInvocation<typeof webInputs>
-    const timeout = capabilityId === 'web_fetch' ? Math.ceil(Number(input.timeout ?? 30) * 1000) : 25000
+    const timeout = capabilityId === 'web_fetch' ? Math.ceil((input.timeout ?? 30) * 1000) : 25000
     const signal = AbortSignal.any([invocation.signal, AbortSignal.timeout(timeout)])
     if (capabilityId === 'web_search') {
       const query = input.query

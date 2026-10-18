@@ -69,7 +69,8 @@ export const kernelInputs = {
     }), { maxItems: 100, description: 'Suggested choices, in display order. Omit for no suggested choices.' })),
     allow_freeform: Type.Optional(Type.Boolean({ description: 'Allow a text answer in addition to choices. Omit for true.' })),
     multi_select: Type.Optional(Type.Boolean({ description: 'Allow selecting several choices. Omit for false.' }))
-  }),
+  }, { allOf: [{ if: { properties: { allow_freeform: { const: false } }, required: ['allow_freeform'] },
+    then: { required: ['options'], properties: { options: { minItems: 1 } } } }] }),
   subagent_create: ToolObject({
     name: identifier('Display name for the child Agent in the current Task.'),
     forkContext: StringEnum(['full', 'compact', 'none'], {
@@ -79,7 +80,7 @@ export const kernelInputs = {
     initialPrompt: Type.Optional(identifier('Initial instructions for the child Agent.')),
     focus: Type.Optional(identifier('Details to emphasize when forkContext is compact.')),
     message: Type.Optional(identifier('Initial user message that starts work in the child Agent.'))
-  }),
+  }, { allOf: [{ if: { required: ['focus'] }, then: { properties: { forkContext: { const: 'compact' } } } }] }),
   subagent_message: ToolObject({
     agent_id: identifier('Recipient Agent ID in the same Session, including a parent or sibling.'),
     content: identifier('Message text to copy to the recipient.')
@@ -93,8 +94,8 @@ export const kernelInputs = {
   }),
   slash_command: ToolObject({
     command: Type.Optional(identifier('Enabled command name, with or without a leading slash. Omit to list commands.')),
-    focus: Type.Optional(identifier('Details to preserve when invoking compact.'))
-  })
+    focus: Type.Optional(identifier('Details to preserve when invoking compact; requires command.'))
+  }, { dependencies: { focus: ['command'] } })
 } as const
 
 export const executorInputs = {
@@ -107,7 +108,7 @@ export const executorInputs = {
     max_bytes: Type.Optional(Type.Integer({ minimum: 4, maximum: 262144,
       description: 'Maximum UTF-8 bytes to return. Omit for 65536 bytes.' })),
     offset
-  }),
+  }, { not: { properties: { start_line: { minimum: 2 }, offset: { minimum: 1 } }, required: ['start_line', 'offset'] } }),
   view_image: ToolObject({ path: workspacePath }),
   edit_file: ToolObject({
     path: workspacePath,
@@ -119,7 +120,9 @@ export const executorInputs = {
       replace_all: Type.Optional(Type.Boolean({ description: 'Replace every exact match. Omit for false.' }))
     }), { minItems: 1, maxItems: 128,
       description: 'Ordered replacements for edit. Omit for create or rewrite. Total old and new text is limited to 8 MiB of UTF-8 bytes.' }))
-  }),
+  }, { allOf: [{ if: { properties: { operation: { const: 'edit' } }, required: ['operation'] },
+    then: { required: ['edits'], not: { required: ['content'] } },
+    else: { required: ['content'], not: { required: ['edits'] } } }] }),
   patch_file: ToolObject({ path: workspacePath, patch: identifier('Contextual update hunks beginning with @@. Preserve whitespace; at most 128 hunks and 8 MiB of UTF-8 bytes.') }),
   glob: ToolObject({
     pattern: identifier('Wildcard pattern selecting files under the search directory.'),

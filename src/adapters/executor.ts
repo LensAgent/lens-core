@@ -174,9 +174,9 @@ export class ExecutorClient implements CapabilityAdapter {
     // their object ids -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
     if (capabilityId === 'read_file') return result(await call('readFile', {
-      ...common, path: string(input.path), start_line: optionalNumber(input.start_line) ?? 1,
-      max_lines: optionalNumber(input.max_lines) ?? 2000, max_bytes: optionalNumber(input.max_bytes) ?? 65536,
-      offset: optionalNumber(input.offset) ?? 0
+      ...common, path: string(input.path), start_line: input.start_line ?? 1,
+      max_lines: input.max_lines ?? 2000, max_bytes: input.max_bytes ?? 65536,
+      offset: input.offset ?? 0
     }, 30000, invocation.signal))
     if (capabilityId === 'view_image') {
       const image = object(await call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
@@ -195,21 +195,21 @@ export class ExecutorClient implements CapabilityAdapter {
     if (capabilityId === 'patch_file') return this.#fileChange('patchFile', {
       ...common, ...change, path: string(input.path), patch: bounded(string(input.patch), 'patch')
     }, invocation.signal, audit)
-    if (capabilityId === 'glob') return result(await call('glob', { ...common, pattern: string(input.pattern), path: optionalString(input.path) ?? '.', include_hidden: input.include_hidden === true, max_results: optionalNumber(input.max_results) ?? 1000 }, 30000, invocation.signal))
+    if (capabilityId === 'glob') return result(await call('glob', { ...common, pattern: string(input.pattern), path: input.path ?? '.', include_hidden: input.include_hidden === true, max_results: input.max_results ?? 1000 }, 30000, invocation.signal))
     if (capabilityId === 'grep') return result(await call('grep', {
       ...common,
       pattern: string(input.pattern),
-      path: optionalString(input.path) ?? '.',
-      glob: optionalString(input.glob) ?? '',
+      path: input.path ?? '.',
+      glob: input.glob ?? '',
       include_hidden: input.include_hidden === true,
       literal: input.literal === true,
       case_insensitive: input.case_sensitive === false,
-      max_results: optionalNumber(input.max_results) ?? 1000,
-      max_bytes_per_file: optionalNumber(input.max_bytes_per_file) ?? 1048576
+      max_results: input.max_results ?? 1000,
+      max_bytes_per_file: input.max_bytes_per_file ?? 1048576
     }, 30000, invocation.signal))
     if (capabilityId === 'terminal_command_run') {
-      const timeout = optionalNumber(input.timeout_ms) ?? worker.timeoutMs
-      return processResult(await call('runCommand', { ...common, command: string(input.command), args: strings(input.args), cwd: optionalString(input.cwd) ?? '.', env: stringRecord(input.env), timeout_ms: timeout, output_limit_bytes: optionalNumber(input.output_limit_bytes) ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
+      const timeout = input.timeout_ms ?? worker.timeoutMs
+      return processResult(await call('runCommand', { ...common, command: string(input.command), args: input.args ?? [], cwd: input.cwd ?? '.', env: input.env ?? {}, timeout_ms: timeout, output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
   }
@@ -399,21 +399,8 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-function optionalNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
-}
 
-function strings(value: unknown): readonly string[] {
-  if (value === undefined) return []
-  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) fail('INVALID_INPUT', 400, 'args must be a string array.')
-  return value as readonly string[]
-}
 
-function stringRecord(value: unknown): Readonly<Record<string, string>> {
-  if (value === undefined) return {}
-  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.values(value).some((entry) => typeof entry !== 'string')) fail('INVALID_INPUT', 400, 'env must be a string map.')
-  return value as Readonly<Record<string, string>>
-}
 
 function jsonValue(value: unknown): Json {
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number') return value
