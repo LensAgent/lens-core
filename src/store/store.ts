@@ -195,7 +195,7 @@ export class Store {
     return doc(this.#require('projects', projectId))
   }
 
-  createProject(name: string, paths: readonly string[], executorId: 'local' | 'remote' = 'remote'): Document {
+  createProject(name: string, paths: readonly string[], executorId: string = 'remote'): Document {
     const projectId = id('project')
     const workspaceId = id('workspace')
     const timestamp = now()
@@ -205,7 +205,7 @@ export class Store {
       this.#database.prepare(`INSERT INTO workspaces(id, project_id, name, is_default, revision, created_at, updated_at) VALUES (?, ?, 'Default', 1, 0, ?, ?)`)
         .run(workspaceId, projectId, timestamp, timestamp)
       this.#replaceWorkspacePaths(workspaceId, paths)
-      this.#database.prepare('UPDATE workspaces SET executor_id = ? WHERE id = ?').run(executorId, workspaceId)
+      this.#database.prepare('UPDATE workspaces SET executor_ref = ? WHERE id = ?').run(executorId, workspaceId)
       return this.getProject(projectId)
     })
   }
@@ -268,7 +268,7 @@ export class Store {
     return this.#workspace(row)
   }
 
-  createWorkspace(projectId: string, name: string, paths: readonly string[], makeDefault: boolean, executorId: 'local' | 'remote' = 'remote'): Document {
+  createWorkspace(projectId: string, name: string, paths: readonly string[], makeDefault: boolean, executorId: string = 'remote'): Document {
     const workspaceId = id('workspace')
     const timestamp = now()
     return this.#write(projectId, refs(['workspace', workspaceId]), () => {
@@ -282,7 +282,7 @@ export class Store {
           .run(workspaceId, projectId, name, makeDefault ? 1 : 0, timestamp, timestamp)
       })
       this.#replaceWorkspacePaths(workspaceId, paths)
-      this.#database.prepare('UPDATE workspaces SET executor_id = ? WHERE id = ?').run(executorId, workspaceId)
+      this.#database.prepare('UPDATE workspaces SET executor_ref = ? WHERE id = ?').run(executorId, workspaceId)
       return this.getWorkspace(projectId, workspaceId)
     })
   }
@@ -3093,7 +3093,9 @@ export class Store {
 
   #workspace(row: Row): Document {
     const paths = this.#all('SELECT path FROM workspace_paths WHERE workspace_id = ? ORDER BY ordinal', String(row.id)).map((entry) => String(entry.path))
-    return { ...doc(row), paths }
+    const value = { ...doc(row) }
+    delete value.executor_ref
+    return { ...value, executor_id: typeof row.executor_ref === 'string' ? row.executor_ref : String(row.executor_id), paths }
   }
 
   workspaceOwner(workspaceId: string): { readonly projectId: string } {

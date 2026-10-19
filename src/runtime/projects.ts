@@ -117,7 +117,7 @@ export class ProjectRuntimes {
       const previous = definitionsDigest()
       const paths = this.store.listWorkspaces(projectId).flatMap((workspace) => {
         const value = workspace.paths
-        return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && this.sharedWorkspace(entry, workspace.executor_id === 'local' ? 'local' : 'remote')) : []
+        return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && this.sharedWorkspace(entry, typeof workspace.executor_id === 'string' ? workspace.executor_id : 'remote')) : []
       })
       let skills: readonly RegisteredCapability[]
       try {

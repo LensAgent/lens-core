@@ -91,7 +91,13 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   if (localConfig && !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/u.test(localConfig.address)) throw new Error('localExecutor must use a loopback address.')
   const localExecutor = localConfig ? await ExecutorClient.create(root, config, { ...localConfig, sharedFilesystem: true }) : undefined
   if (localExecutor) rollback.push(() => localExecutor.close())
-  const executorRouter = new ExecutorRouter(store, executor, localExecutor)
+  const additionalExecutors = new Map<string, ExecutorClient>()
+  for (const [id, endpoint] of Object.entries(config.current.config.executors ?? {})) {
+    const client = await ExecutorClient.create(root, config, endpoint)
+    rollback.push(() => client.close())
+    additionalExecutors.set(id, client)
+  }
+  const executorRouter = new ExecutorRouter(store, executor, localExecutor, additionalExecutors)
   try {
     await executor.health()
     await localExecutor?.health()
@@ -110,7 +116,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     do {
       const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
       for (const project of page.items) {
-        try { await executor.verifySharedPaths(store.listWorkspaces(string(project.id)).filter(workspace => workspace.executor_id !== 'local').flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])) }
+        try { await executor.verifySharedPaths(store.listWorkspaces(string(project.id)).filter(workspace => workspace.executor_id === 'remote').flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])) }
         catch { observability.record('executor', 'shared_workspace', 'failed', 0, { error_code: 'SHARED_WORKSPACE_REQUIRED' }) }
       }
       cursor = page.nextCursor ?? undefined
@@ -152,7 +158,20 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       cursor = page.nextCursor ?? undefined
     } while (cursor !== undefined)
   }
-  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorId === 'local' ? localExecutor?.sharedWorkspace(path) === true : executor.sharedWorkspace(path))
+  for (const [executorId, client] of additionalExecutors) {
+    if (client.endpoint.sharedFilesystem !== true) continue
+    let cursor: string | undefined
+    do {
+      const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
+      for (const project of page.items) {
+        const paths = store.listWorkspaces(string(project.id)).filter(workspace => workspace.executor_id === executorId).flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])
+        try { await client.verifySharedPaths(paths) }
+        catch { observability.record('executor', 'shared_workspace', 'failed', 0, { error_code: 'SHARED_WORKSPACE_REQUIRED', executor_id: executorId }) }
+      }
+      cursor = page.nextCursor ?? undefined
+    } while (cursor !== undefined)
+  }
+  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorRouter.endpoint(executorId ?? 'remote').sharedWorkspace(path))
   rollback.push(() => runtimes.close())
   runtimes.get(defaultProjectId)
   runtimes.startIdleEviction()
@@ -231,6 +250,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         () => lsp.close(),
         () => executor.close(),
         () => localExecutor?.close(),
+        ...[...additionalExecutors.values()].map(client => () => client.close()),
         () => serverClosing,
         () => store.close(),
         () => observability.close()

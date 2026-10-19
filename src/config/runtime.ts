@@ -325,6 +325,7 @@ function effective(current: HarnessConfig, candidate: HarnessConfig): HarnessCon
   delete hot.mcpServers
   delete hot.lspServers
   delete hot.localExecutor
+  delete hot.executors
   return {
     ...hot,
     listen: current.listen,
@@ -332,6 +333,7 @@ function effective(current: HarnessConfig, candidate: HarnessConfig): HarnessCon
     database: current.database,
     executor: current.executor,
     ...(current.localExecutor === undefined ? {} : { localExecutor: current.localExecutor }),
+    ...(current.executors === undefined ? {} : { executors: current.executors }),
     artifacts: current.artifacts,
     ...(current.pairPath === undefined ? {} : { pairPath: current.pairPath }),
     ...(current.persistence === undefined ? {} : { persistence: current.persistence }),
@@ -346,7 +348,7 @@ function effective(current: HarnessConfig, candidate: HarnessConfig): HarnessCon
  * `pending_restart`. Returns the changed setting names rather than a flag so a client can say
  * which ones are waiting.
  */
-const RESTART_SETTINGS = ['listen', 'tls', 'database', 'executor', 'localExecutor', 'artifacts', 'pairPath', 'persistence', 'observability', 'mcpServers', 'lspServers'] as const
+const RESTART_SETTINGS = ['listen', 'tls', 'database', 'executor', 'localExecutor', 'executors', 'artifacts', 'pairPath', 'persistence', 'observability', 'mcpServers', 'lspServers'] as const
 
 function restartPending(current: HarnessConfig, candidate: HarnessConfig): readonly string[] {
   return RESTART_SETTINGS.filter((key) => JSON.stringify(current[key]) !== JSON.stringify(candidate[key]))

@@ -94,6 +94,18 @@ export const ConfigSchema = Type.Object({
     identityPath: Type.String({ minLength: 1 }),
     credentialPath: Type.Optional(Type.String({ minLength: 1 }))
   }, { additionalProperties: false })),
+  executors: Type.Optional(Type.Record(Type.String({ pattern: '^(?!local$|remote$)[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$' }), Type.Object({
+    name: Type.String({ minLength: 1, maxLength: 128 }),
+    address: Type.String({ minLength: 1 }),
+    identityPath: Type.String({ minLength: 1 }),
+    credentialPath: Type.Optional(Type.String({ minLength: 1 })),
+    sharedFilesystem: Type.Optional(Type.Boolean()),
+    defaultWorkspacePath: Type.Optional(Type.String({ minLength: 1 })),
+    tls: Type.Optional(Type.Object({
+      enabled: Type.Boolean(), caFile: Type.Optional(Type.String({ minLength: 1 })),
+      certFile: Type.Optional(Type.String({ minLength: 1 })), keyFile: Type.Optional(Type.String({ minLength: 1 }))
+    }, { additionalProperties: false }))
+  }, { additionalProperties: false }))),
   artifacts: Type.Object({ directory: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
   persistence: Type.Optional(Type.Object({
     eventLog: Type.Optional(Type.Object({
