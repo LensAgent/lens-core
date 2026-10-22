@@ -17,6 +17,13 @@
   // Existing Workspaces remain bound to executor ("remote"); new ones explicitly select local/remote.
   // Local Workspace Skills require a shared-filesystem byte probe; remote paths are never read by Core.
   // "localExecutor": { "address": "127.0.0.1:50052", "identityPath": "config/local-executor-identity.json" },
+  // Additional named connections, managed by Launcher. Workspace executor_id selects the exact ID.
+  // Remote paths are entered in Facet and validated on that server; registration grants no access.
+  // "executors": {
+  //   "procurement": { "name": "Procurement server", "address": "server.example:50051",
+  //     "identityPath": "config/executor-procurement-identity.json", "credentialPath": "config/procurement-token.txt",
+  //     "tls": { "enabled": true, "caFile": "config/company-ca.pem" } }
+  // },
   "artifacts": { "directory": "artifacts" },
   "persistence": {
     "eventLog": { "enabled": false, "path": "data/lens.events.jsonl", "fsync": false },

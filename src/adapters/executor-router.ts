@@ -8,21 +8,26 @@ import { routedExecutorInputs, workspaceInputs } from '../runtime/tool-inputs.js
 import { workspaceOutputs } from '../runtime/tool-outputs.js'
 import { structuredOutput } from '../runtime/tool-schema.js'
 
-export type ExecutorId = 'local' | 'remote'
+export type ExecutorId = string
 
 /** Workspace bindings, not path syntax or model declarations, select the machine. */
 export class ExecutorRouter implements CapabilityAdapter {
   readonly id = 'executor'
-  constructor(readonly store: Store, readonly remote: ExecutorClient, readonly local?: ExecutorClient) {}
+  constructor(readonly store: Store, readonly remote: ExecutorClient, readonly local?: ExecutorClient, readonly additional: ReadonlyMap<string, ExecutorClient> = new Map()) {}
 
   endpoint(id: ExecutorId): ExecutorClient {
     if (id === 'remote') return this.remote
+    const configured = this.additional.get(id)
+    if (configured) return configured
+    if (id !== 'local') fail('EXECUTOR_NOT_CONFIGURED', 409, 'The Workspace Executor is not configured. Its files were not routed elsewhere.')
     if (!this.local) fail('LOCAL_EXECUTOR_NOT_CONFIGURED', 409, 'Configure a loopback local Executor before selecting local folders.')
     return this.local
   }
 
   workspace(projectId: string, workspaceId: string): ExecutorClient {
-    return this.endpoint(this.store.getWorkspace(projectId, workspaceId).executor_id === 'local' ? 'local' : 'remote')
+    const id = this.store.getWorkspace(projectId, workspaceId).executor_id
+    if (typeof id !== 'string') fail('EXECUTOR_NOT_CONFIGURED', 409, 'Workspace Executor binding is invalid.')
+    return this.endpoint(id)
   }
 
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
@@ -59,13 +64,15 @@ export class ExecutorRouter implements CapabilityAdapter {
 
   async health(): Promise<Json> {
     const remote = await this.remote.health()
-    if (!this.local) return remote
-    const local = await this.local.health()
+    if (!this.local && this.additional.size === 0) return remote
     const state = (value: Json): string => {
       if (typeof value !== 'object' || value === null || !('state_id' in value) || typeof value.state_id !== 'string') fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is unavailable.')
       return value.state_id
     }
-    return { state_id: digest({ remote: state(remote), local: state(local) }) }
+    const states: Record<string, Json> = { remote: state(remote) }
+    if (this.local) states.local = state(await this.local.health())
+    for (const [id, client] of this.additional) states[id] = state(await client.health())
+    return { state_id: digest(states) }
   }
 
   async deleteCallHistory(workspaceId: string, callIds: readonly string[]): Promise<Json> {

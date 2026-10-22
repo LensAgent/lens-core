@@ -64,10 +64,24 @@ test('Workspace endpoint bindings persist across reopening and legacy callers st
   const project = store.createProject('local business', ['C:/same'], 'local')
   const local = store.listWorkspaces(project.id)[0]
   const remote = store.createWorkspace(project.id, 'remote sources', ['C:/same'], false)
+  const named = store.createWorkspace(project.id, 'procurement', ['D:/Shared'], false, 'procurement-server')
+  assert.equal(named.executor_id, 'procurement-server')
   assert.equal(local.executor_id, 'local')
   assert.equal(remote.executor_id, 'remote')
   await store.close()
   store = open()
   assert.equal(store.getWorkspace(project.id, local.id).executor_id, 'local')
   assert.equal(store.getWorkspace(project.id, remote.id).executor_id, 'remote')
+  assert.equal(store.getWorkspace(project.id, named.id).executor_id, 'procurement-server')
+})
+
+test('named Executors route exactly and missing IDs fail closed', async () => {
+  const { router, invocation } = fixture()
+  const calls = []
+  const store = { getWorkspace: () => ({ executor_id: 'procurement', paths: ['D:/Shared'] }) }
+  const named = new ExecutorRouter(store, router.remote, router.local, new Map([['procurement', { execute: async input => { calls.push(input); return { content: {} } } }]]))
+  await named.execute(invocation)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].workspacePaths, ['D:/Shared'])
+  assert.throws(() => named.endpoint('removed-server'), { code: 'EXECUTOR_NOT_CONFIGURED' })
 })

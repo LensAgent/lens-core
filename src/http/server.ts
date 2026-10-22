@@ -1,4 +1,4 @@
-import { dirname } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { once } from 'node:events'
 import { ConfigFiles } from '../config/files.js'
 import { applyPurge, commitPurge } from '../runtime/cleanup.js'
@@ -257,7 +257,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     try { return await operation() }
     catch (error) {
       if (error instanceof ExecutorCallError) {
-        if ([7, 16].includes(error.grpcCode)) fail('EXECUTOR_ACCESS_DENIED', 403, 'Executor denied this operation. Select an authorized server directory; native folder dialogs may be disabled.')
+        if ([7, 16].includes(error.grpcCode)) fail('EXECUTOR_ACCESS_DENIED', 403, 'Executor denied access. Check Core approval, directory authorization and whether this operation is allowed before retrying.')
         if ([3, 5].includes(error.grpcCode)) fail('EXECUTOR_PATH_INVALID', 400, 'Executor could not browse the requested server directory.')
         fail('EXECUTOR_UNAVAILABLE', 503, 'Executor is unavailable.')
       }
@@ -267,13 +267,29 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/projects', (request) => ({ data: dependencies.store.listProjects(page(request), archiveMode(request)) }))
   const endpoint = (value: unknown): ExecutorClient => {
     const selected = executorId(value)
+    if (dependencies.executorRouter) return dependencies.executorRouter.endpoint(selected)
     if (selected === 'remote') return dependencies.executor
+    if (selected !== 'local') fail('EXECUTOR_NOT_CONFIGURED', 409, 'Executor is not configured.')
     if (!dependencies.localExecutor) fail('LOCAL_EXECUTOR_NOT_CONFIGURED', 409, 'Local Executor is not configured.')
     return dependencies.localExecutor
   }
+  route('GET', '/api/v1/executors', () => {
+    const config = dependencies.config.current.config
+    const entries = [
+      { executor_id: 'remote', name: config.executor.sharedFilesystem === true && !dependencies.localExecutor ? 'This computer' : 'Primary Executor', is_local: config.executor.sharedFilesystem === true && !dependencies.localExecutor, default_workspace_path: config.executor.sharedFilesystem === true ? resolve(dirname(dependencies.config.path), '../workspace') : null },
+      ...(dependencies.localExecutor ? [{ executor_id: 'local', name: 'This computer', is_local: true, default_workspace_path: resolve(dirname(dependencies.config.path), '../workspace') }] : []),
+      ...Object.entries(config.executors ?? {}).map(([id, value]) => ({ executor_id: id, name: value.name, is_local: false, default_workspace_path: null }))
+    ]
+    return { data: { items: entries } }
+  })
   route('GET', '/api/v1/projects/browse', async (request, reply) => ({ data: await projectExecutorOperation(() => endpoint(query(request).executor_id).browse(optionalText(query(request).path, 'path') ?? '.', clientSignal(request, reply))) }))
   route('POST', '/api/v1/projects/browse/open', async (request, reply) => ({ data: await endpoint(body(request).executor_id).open(paths(body(request).workspace_paths), text(body(request).path, 'path'), clientSignal(request, reply)) }))
-  route('POST', '/api/v1/projects/choose-folder', async (request, reply) => ({ data: await projectExecutorOperation(() => dependencies.executor.chooseFolder(optionalText(body(request).initial_path, 'initial_path'), clientSignal(request, reply))) }))
+  route('POST', '/api/v1/projects/choose-folder', async (request, reply) => {
+    const selected = executorId(body(request).executor_id)
+    const isLocal = selected === 'local' ? dependencies.localExecutor !== undefined : selected === 'remote' && dependencies.config.current.config.executor.sharedFilesystem === true && !dependencies.localExecutor
+    if (!isLocal) fail('NATIVE_FOLDER_PICKER_LOCAL_ONLY', 400, 'Native folder selection is only available on this computer. Enter a remote folder path manually.')
+    return { data: await projectExecutorOperation(() => endpoint(selected).chooseFolder(optionalText(body(request).initial_path, 'initial_path'), clientSignal(request, reply))) }
+  })
   route('POST', '/api/v1/projects', async (request, reply) => {
     const input = body(request)
     const workspacePaths = paths(input.workspace_paths ?? input.paths)
@@ -1042,10 +1058,10 @@ function schemaDetails(error: object): Readonly<Record<string, Json>> {
  * failure to answer is the Executor's (`EXECUTOR_UNAVAILABLE`, 503, retryable). Collapsing both
  * into the latter told the user to retry a path that would always be rejected, and hid the reason.
  */
-function executorId(value: unknown): 'local' | 'remote' {
+function executorId(value: unknown): string {
   if (value === undefined || value === 'remote') return 'remote'
-  if (value === 'local') return 'local'
-  fail('EXECUTOR_INVALID', 400, 'executor_id must be local or remote.')
+  if (typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/u.test(value)) return value
+  fail('EXECUTOR_INVALID', 400, 'executor_id must be a configured Executor identifier.')
 }
 
 async function validateWorkspacePaths(dependencies: Pick<Dependencies, 'executor'>, workspacePaths: readonly string[], createIfMissing: boolean): Promise<Json> {
@@ -1212,12 +1228,12 @@ function requestBody(method: string, path: string): Json | null {
   if (path === '/health/shutdown') return null
   if (path === '/api/v1/config/validate') return objectSchema({ content: { type: 'string', minLength: 1 } }, ['content'])
   if (path === '/api/v1/config' || path === '/api/v1/config/files/:file_id') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
-  if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema, executor_id: { type: 'string', enum: ['local', 'remote'] }, create_if_missing: booleanSchema }, ['name', 'workspace_paths'])
+  if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema, executor_id: stringSchema, create_if_missing: booleanSchema }, ['name', 'workspace_paths'])
   if (path === '/api/v1/projects/:project_id') return objectSchema({ name: stringSchema, expected_revision: revisionSchema }, ['name', 'expected_revision'])
-  if (path === '/api/v1/projects/browse/open') return objectSchema({ workspace_paths: stringArraySchema, path: stringSchema, executor_id: { type: 'string', enum: ['local', 'remote'] } }, ['workspace_paths', 'path'])
-  if (path === '/api/v1/projects/choose-folder') return objectSchema({ initial_path: stringSchema })
+  if (path === '/api/v1/projects/browse/open') return objectSchema({ workspace_paths: stringArraySchema, path: stringSchema, executor_id: stringSchema }, ['workspace_paths', 'path'])
+  if (path === '/api/v1/projects/choose-folder') return objectSchema({ initial_path: stringSchema, executor_id: stringSchema })
   if (path === '/api/v1/calls/revert-preview') return objectSchema({ call_ids: stringArraySchema }, ['call_ids'])
-  if (/\/projects\/:project_id\/workspaces(?:\/:workspace_id)?$/.test(path)) return objectSchema({ name: stringSchema, paths: stringArraySchema, executor_id: { type: 'string', enum: ['local', 'remote'] }, is_default: booleanSchema, create_if_missing: booleanSchema, expected_revision: revisionSchema }, method === 'patch' ? ['name', 'paths', 'expected_revision'] : ['name', 'paths'])
+  if (/\/projects\/:project_id\/workspaces(?:\/:workspace_id)?$/.test(path)) return objectSchema({ name: stringSchema, paths: stringArraySchema, executor_id: stringSchema, is_default: booleanSchema, create_if_missing: booleanSchema, expected_revision: revisionSchema }, method === 'patch' ? ['name', 'paths', 'expected_revision'] : ['name', 'paths'])
   if (path.endsWith('/archive') || path.endsWith('/restore')) return objectSchema({ expected_revision: revisionSchema }, ['expected_revision'])
   if (path === '/api/v1/tasks' || path === '/api/v1/projects/:project_id/tasks') return objectSchema({ title: stringSchema }, ['title'])
   if (path === '/api/v1/tasks/:task_id') return objectSchema({ title: stringSchema, expected_revision: revisionSchema }, ['title', 'expected_revision'])
@@ -1302,7 +1318,7 @@ function parameters(method: string, path: string): Json {
     result.push({ name: 'source', in: 'query', required: false, schema: { type: 'string', enum: ['core', 'executor'], default: 'core' } })
   }
   if (method === 'get' && (path === '/api/v1/projects/browse' || path === '/api/v1/tasks/:task_id/audit')) {
-    result.push({ name: 'executor_id', in: 'query', required: false, schema: { type: 'string', enum: ['local', 'remote'], default: 'remote' } })
+    result.push({ name: 'executor_id', in: 'query', required: false, schema: stringSchema })
   }
   for (const match of path.matchAll(/:([a-zA-Z0-9_]+)/g)) {
     result.push({ name: match[1] ?? '', in: 'path', required: true, schema: stringSchema })

@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS projects (
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS workspaces (
+  executor_ref TEXT,
   executor_id TEXT NOT NULL DEFAULT 'remote' CHECK (executor_id IN ('local', 'remote')),
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

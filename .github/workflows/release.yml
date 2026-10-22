@@ -69,9 +69,10 @@ jobs:
           mkdir -p release/unpacked
           tar -xzf release/*.tgz -C release/unpacked
           betterleaks dir release/unpacked --redact --regex-engine stdlib --no-banner
-          npm publish release/*.tgz --dry-run --ignore-scripts --access public
+          npm publish ./release/*.tgz --dry-run --ignore-scripts --access public
 
       - name: Save validated artifact
+        if: inputs.publish != true
         uses: actions/upload-artifact@v4
         with:
           name: validated-package
@@ -79,6 +80,6 @@ jobs:
 
       - name: Publish package
         if: inputs.publish == true
-        run: npm publish release/*.tgz --ignore-scripts --access public
+        run: npm publish ./release/*.tgz --ignore-scripts --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
