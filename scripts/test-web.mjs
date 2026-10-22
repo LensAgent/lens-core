@@ -34,16 +34,16 @@ test('Fetch converts HTML, resolves relative resources after redirect and retain
     if (req.url === '/redirect') { res.writeHead(302, { location: '/docs/page' }); res.end(); return }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(html)
   })
-  const markdown = (await invoke(`${root}/redirect`)).content.structured_content
+  const markdown = (await invoke(`${root}/redirect`)).content
   assert.equal(markdown.url, `${root}/docs/page`)
   assert.ok(markdown.content.includes('# Guide'))
   assert.ok(markdown.content.includes(`${root}/docs/next`))
   assert.ok(markdown.content.includes(`${root}/image.png`))
   assert.ok(!markdown.content.includes('hidden-'))
-  const text = (await invoke(root, { format: 'text' })).content.structured_content.content
+  const text = (await invoke(root, { format: 'text' })).content.content
   assert.ok(text.includes('Guide\n\nA & B next'))
   assert.ok(!text.includes('hidden-'))
-  assert.equal((await invoke(root, { format: 'html' })).content.structured_content.content, html)
+  assert.equal((await invoke(root, { format: 'html' })).content.content, html)
 })
 
 test('Public-only fetch rejects private addresses and non-HTTP URLs before contacting a server', async () => {
@@ -69,7 +69,7 @@ test('Binary responses become artifacts; HTTP errors do not become successful pa
   })
   const output = await invoke(root)
   assert.deepEqual(output.artifacts[0].bytes, Buffer.from([0, 1, 255]))
-  assert.equal(output.content.structured_content.media_type, 'application/octet-stream')
+  assert.equal(output.content.media_type, 'application/octet-stream')
   await assert.rejects(invoke(`${root}/missing`), { code: 'WEB_HTTP_ERROR' })
 })
 

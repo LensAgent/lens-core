@@ -144,7 +144,7 @@ export class KernelAdapter implements CapabilityAdapter {
         typeof input.after_message_id === 'string' ? input.after_message_id : undefined
       ).then(output)
     }
-    if (capabilityId === 'slash_command') {
+    if (invocation.capabilityId === 'slash_command') {
       const available = this.config.current.config.slashCommands?.llmVisible ?? []
       if (input.command === undefined) {
         return output({ commands: available.map((name) => ({ name: `/${name}`, description: 'Compact Working Context; optional focus highlights details to preserve.' })) })

@@ -197,9 +197,9 @@ export const skillInput = ToolObject({})
 export const workspaceInputs = { list_workspaces: ToolObject({}) } as const
 
 function sourceWorkspaceInput<P extends TProperties>(schema: TObject<P>) {
-  return { ...schema, ...ToolObject({ ...schema.properties,
+  return ToolObject({ ...schema.properties,
     source_workspace_id: Type.Optional(identifier('Source Workspace ID returned by list_workspaces in the current Project. Omit for the active Workspace; the Workspace binding selects the execution endpoint.'))
-  }) }
+  }, schema)
 }
 
 export const routedExecutorInputs = {

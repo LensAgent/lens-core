@@ -37,7 +37,12 @@ test('Todo supports read/update/clear and persists without injecting its content
   const ids = kernelCapabilities(adapter).map(entry => entry.definition.id)
   assert.ok(ids.includes('todo'))
   assert.ok(!ids.includes('update_plan') && !ids.includes('update_todo'))
-  const invoke = args => new KernelAdapter(f.store, {}, {}, () => {}, async () => ({}), async () => ({})).execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'todo', arguments: args, signal: new AbortController().signal })
+  const invoke = args => {
+    const registry = new CapabilityRegistry(adapterTarget('node'))
+    const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+    registry.register(kernelCapabilities(kernel).find(entry => entry.definition.id === 'todo'))
+    return registry.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'todo', arguments: args, signal: new AbortController().signal })
+  }
   assert.deepEqual((await invoke({})).content.items, [])
   historyForCompact(f)
   const before = f.prepare()
@@ -198,8 +203,10 @@ test('Agent messages reach parents, siblings and roots in the same Session only'
   const sibling = childAgent(f)
   const root = f.createAgent()
   const wakes = []
-  const adapter = new KernelAdapter(f.store, {}, {}, (_project, agent) => wakes.push(agent), async () => ({}), async () => ({}))
-  const send = target => adapter.execute({ projectId: f.project.id, agentId: child.id, capabilityId: 'subagent_message', arguments: { agent_id: target, content: 'report' }, signal: new AbortController().signal })
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const adapter = new KernelAdapter(f.store, registry, {}, (_project, agent) => wakes.push(agent), async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(adapter)) registry.register(capability)
+  const send = target => registry.execute({ projectId: f.project.id, agentId: child.id, capabilityId: 'subagent_message', arguments: { agent_id: target, content: 'report' }, signal: new AbortController().signal })
   for (const target of [f.agent, sibling, root]) {
     const result = await send(target.id)
     assert.equal(result.content.message.source_agent_id, child.id)
@@ -208,7 +215,7 @@ test('Agent messages reach parents, siblings and roots in the same Session only'
   assert.deepEqual(wakes, [f.agent.id, sibling.id, root.id])
   const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
   const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, workspaceId: f.agent.workspace_id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
-  assert.throws(() => send(other.id), { code: 'AGENT_NOT_FOUND' })
+  await assert.rejects(send(other.id), { code: 'AGENT_NOT_FOUND' })
   const ingress = { clientId: 'test', key: 'report', operation: 'subagent.message', digest: 'report' }
   const delivered = f.store.enqueueSubagentMessage(f.project.id, child.id, f.agent.id, 'http report', ingress)
   assert.equal(delivered.message.source_agent_id, child.id)
@@ -329,6 +336,56 @@ test('Agent wait leaves the only tool slot available for the target Agent', asyn
     globalThis.clearTimeout(timer)
     await calls.close()
     scheduler.close()
+  }
+})
+
+test('subagent_create returns the created Agent and Run through the registry with and without an initial message', async t => {
+  const f = await fixture(t)
+  f.config.roles.subagent.capabilities = []
+  f.turn('inherited assignment')
+  const requests = []
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    yield { type: 'text', text: 'child answer' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const kernel = new KernelAdapter(f.store, registry, { current: { config: f.config } }, () => {},
+    runtime.createSubagent.bind(runtime), async () => ({}))
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  try {
+    for (const args of [
+      { name: 'inherited child', forkContext: 'full' },
+      { name: 'assigned child', forkContext: 'none', message: 'explicit assignment' }
+    ]) {
+      const before = f.store.listAgents(f.project.id, 'task_id', f.agent.task_id).length
+      const { content: created } = await registry.execute({ projectId: f.project.id, agentId: f.agent.id,
+        capabilityId: 'subagent_create', arguments: args, signal: new AbortController().signal })
+      assert.equal(created.agent.name, args.name)
+      assert.equal(created.agent.parent_agent_id, f.agent.id)
+      assert.equal(created.agent.session_id, f.agent.session_id)
+      assert.equal(created.agent.task_id, f.agent.task_id)
+      assert.equal(created.run.agent_id, created.agent.id)
+      assert.equal(f.store.listAgents(f.project.id, 'task_id', f.agent.task_id).length, before + 1)
+      if (args.message === undefined) {
+        assert.equal(created.message, null)
+        assert.equal(created.pending, null)
+      } else {
+        assert.equal(created.message.content, args.message)
+        assert.equal(created.message.agent_id, created.agent.id)
+        assert.equal(created.pending.message_id, created.message.id)
+      }
+      const finished = await f.store.waitForSubagent(f.project.id, f.agent.id, created.agent.id, 1000, new AbortController().signal)
+      assert.equal(finished.status, 'completed')
+      assert.equal(finished.run.id, created.run.id)
+      assert.equal(finished.run.outcome, 'success')
+      assert.equal(finished.message.content, 'child answer')
+    }
+    assert.equal(requests.length, 2)
+    assert.ok(requests[0].messages.some(message => message.content === 'inherited assignment'))
+    assert.ok(requests[1].messages.some(message => message.content === 'explicit assignment'))
+  } finally {
+    await runtime.close()
   }
 })
 
@@ -825,11 +882,13 @@ test('enabled slash command forwards focus to the Compactor rather than acceptin
   historyForCompact(f)
   let requestedFocus
   f.config.slashCommands = { llmVisible: ['compact'] }
-  const adapter = new KernelAdapter(f.store, {}, { current: { config: f.config } }, () => {}, async () => ({}), async (projectId, agentId, focus, signal) => {
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const adapter = new KernelAdapter(f.store, registry, { current: { config: f.config } }, () => {}, async () => ({}), async (projectId, agentId, focus, signal) => {
     requestedFocus = focus
     return f.runtime(async function* () { yield { type: 'text', text: 'model generated' }; yield { type: 'end', reason: 'stop' } }).compactFromTool(projectId, agentId, focus, signal)
   })
-  const result = await adapter.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: { command: 'compact', focus: 'keep errors' }, signal: new AbortController().signal })
+  for (const capability of kernelCapabilities(adapter)) registry.register(capability)
+  const result = await registry.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: { command: 'compact', focus: 'keep errors' }, signal: new AbortController().signal })
   assert.equal(requestedFocus, 'keep errors')
   assert.equal(result.content.content, 'model generated')
 })
@@ -990,18 +1049,23 @@ test('compact cutoff counts Working tokens rather than Full tokens', () => {
 test('slash commands are hidden and blocked unless enabled, with no compact tool alias', async t => {
   const f = await fixture(t)
   let invoked = false
-  const adapter = new KernelAdapter(f.store, {}, { current: { config: f.config } }, () => {}, async () => ({}), async () => { invoked = true; return {} })
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const adapter = new KernelAdapter(f.store, registry, { current: { config: f.config } }, () => {}, async () => ({}), async () => {
+    invoked = true
+    return { id: 'compaction', agent_id: f.agent.id, kind: 'compaction', content: 'summary' }
+  })
+  for (const capability of kernelCapabilities(adapter)) registry.register(capability)
   const ids = kernelCapabilities(adapter).map(c => c.definition.id)
   assert.ok(!ids.includes('compact') && !ids.includes('slash_command_list') && !ids.includes('slash_command_run'))
   assert.equal(kernelCapabilities(adapter).find(c => c.definition.id === 'slash_command').definition.kind, 'slash_command')
   const invocation = { projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: {}, signal: new AbortController().signal }
-  assert.deepEqual((await adapter.execute(invocation)).content.commands, [])
-  assert.throws(() => adapter.execute({ ...invocation, arguments: { command: '/compact' } }), { code: 'SLASH_COMMAND_NOT_AVAILABLE' })
-  assert.throws(() => adapter.execute({ ...invocation, capabilityId: 'compact' }), { code: 'CAPABILITY_NOT_FOUND' })
+  assert.deepEqual((await registry.execute(invocation)).content.commands, [])
+  await assert.rejects(registry.execute({ ...invocation, arguments: { command: '/compact' } }), { code: 'SLASH_COMMAND_NOT_AVAILABLE' })
+  await assert.rejects(registry.execute({ ...invocation, capabilityId: 'compact' }), { code: 'CAPABILITY_NOT_FOUND' })
   assert.equal(invoked, false)
   f.config.slashCommands = { llmVisible: ['compact'] }
-  assert.equal((await adapter.execute(invocation)).content.commands[0].name, '/compact')
-  await adapter.execute({ ...invocation, arguments: { command: '/compact' } })
+  assert.equal((await registry.execute(invocation)).content.commands[0].name, '/compact')
+  await registry.execute({ ...invocation, arguments: { command: '/compact' } })
   assert.equal(invoked, true)
 })
 

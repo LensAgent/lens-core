@@ -1,5 +1,6 @@
 import { JsonObject, JsonValue, StringEnum, ToolObject, Type } from './tool-schema.js'
-import { executorInputs, kernelInputs, webInputs, workspaceInputs } from './tool-inputs.js'
+import { kernelInputs } from './tool-inputs.js'
+import type { executorInputs, webInputs, workspaceInputs } from './tool-inputs.js'
 import type { TSchema } from '@sinclair/typebox'
 
 const text = Type.String()
@@ -61,8 +62,7 @@ export const kernelOutputs = {
   todo: ToolObject({ items: Type.Array(kernelInputs.todo.properties.items.items), revision: count,
     agent_id: Type.Optional(id), updated_at: Type.Optional(text) }),
   ask_user: ToolObject({ answer: JsonValue }),
-  subagent_create: ToolObject({ id, task_id: id, session_id: id, parent_agent_id: id, name: text, state: text },
-    { additionalProperties: JsonValue }),
+  subagent_create: ToolObject({ agent: document, message: nullableDocument, pending: nullableDocument, run: document }),
   subagent_message: ToolObject({ message: document, pending: document, run: document }),
   subagent_broadcast: ToolObject({ messages: Type.Array(document) }),
   subagent_wait: Type.Union([

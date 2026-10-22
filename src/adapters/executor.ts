@@ -209,7 +209,7 @@ export class ExecutorClient implements CapabilityAdapter {
       max_results: input.max_results ?? 1000,
       max_bytes_per_file: input.max_bytes_per_file ?? 1048576
     }, 30000, invocation.signal))
-    if (capabilityId === 'terminal_command_run') {
+    if (invocation.capabilityId === 'terminal_command_run') {
       const timeout = input.timeout_ms ?? worker.timeoutMs
       return processResult(await call('runCommand', { ...common, command: string(input.command), args: input.args ?? [], cwd: input.cwd ?? '.', env: input.env ?? {}, timeout_ms: timeout, output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
     }

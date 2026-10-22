@@ -9,7 +9,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import { DomUtils, ElementType, parseDocument } from 'htmlparser2'
 import render from 'dom-serializer'
 import TurndownService from 'turndown'
-import { fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
+import { fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput } from '../core/domain.js'
 import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
 
@@ -34,7 +34,7 @@ export class WebAdapter implements CapabilityAdapter {
       const response = await receive(new URL(searchEndpoint), signal, false, body)
       return { contentFormat: 'structured', capture: 'complete', content: { structured_content: { query, provider: 'exa', content: searchContent(response.bytes.toString('utf8')) } } }
     }
-    if (capabilityId !== 'web_fetch') fail('CAPABILITY_NOT_FOUND', 404, 'The Web Capability does not exist.')
+    if (invocation.capabilityId !== 'web_fetch') fail('CAPABILITY_NOT_FOUND', 404, 'The Web Capability does not exist.')
     const response = await receive(webUrl(input.url), signal, invocation.fullAccess === true)
     const format = input.format ?? 'markdown'
     const mediaType = response.mediaType.split(';')[0]?.trim().toLowerCase() ?? ''
