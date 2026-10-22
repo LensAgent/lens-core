@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { ExecutorRouter } from '../src/adapters/executor-router.ts'
 import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
 import { adapterTarget, capabilityManifest } from '../src/runtime/manifests.ts'
 import { executorInputs, kernelInputs, routedExecutorInputs } from '../src/runtime/tool-inputs.ts'
@@ -39,6 +40,24 @@ test('Registry reports invalid successful output and preserves explicit tool fai
   await assert.rejects(invoke({}), { code: 'RESULT_NORMALIZATION_FAILED' })
   output = structuredOutput({ message: 'Tool failed.' }, { outcome: 'failed', errorCode: 'FIXTURE_FAILED' })
   assert.deepEqual(await invoke({}), { content: { message: 'Tool failed.' }, outcome: 'failed', errorCode: 'FIXTURE_FAILED' })
+})
+
+test('list_workspaces preserves named Executor IDs through Registry validation', async () => {
+  const workspaces = ['local', 'remote', 'named-executor'].map((executor_id, index) => ({
+    id: `workspace-${index}`, project_id: 'project', name: executor_id, paths: [],
+    executor_id, is_default: index === 0, revision: 0
+  }))
+  const router = new ExecutorRouter({ listWorkspaces: () => workspaces }, {})
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  registry.register(router.capabilities().find(entry => entry.definition.id === 'list_workspaces'))
+  const invoke = () => registry.execute({ capabilityId: 'list_workspaces', projectId: 'project', arguments: {} })
+  assert.deepEqual((await invoke()).content, { workspaces })
+  workspaces[2].executor_id = ''
+  await assert.rejects(invoke(), error => {
+    assert.equal(error.code, 'RESULT_NORMALIZATION_FAILED')
+    assert.ok(error.details.issues.some(issue => issue.path === '/content/structured_content/workspaces/2/executor_id' && issue.keyword === 'minLength'))
+    return true
+  })
 })
 
 const inputCases = [

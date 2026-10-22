@@ -106,6 +106,6 @@ export const revertOutput = ToolObject({ reverted_calls: Type.Array(ToolObject({
 
 export const workspaceOutputs = {
   list_workspaces: ToolObject({ workspaces: Type.Array(ToolObject({ id, project_id: id, name: text,
-    paths: Type.Array(text), executor_id: StringEnum(['local', 'remote']), is_default: Type.Boolean(), revision: count
+    paths: Type.Array(text), executor_id: id, is_default: Type.Boolean(), revision: count
   }, { additionalProperties: JsonValue })) })
 } as const satisfies Record<keyof typeof workspaceInputs, TSchema>
