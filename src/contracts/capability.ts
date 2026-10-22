@@ -5,6 +5,7 @@ export interface CapabilityDefinition {
   readonly title: string
   readonly description: string
   readonly inputSchema: Readonly<Record<string, Json>>
+  /** Validates successful content.structured_content before capture and projection. */
   readonly outputSchema?: Readonly<Record<string, Json>>
   readonly effect: EffectScope
   readonly adapterId: string
@@ -35,6 +36,8 @@ export interface CapabilityInvocation {
 export type CaptureStatus = 'complete' | 'partial' | 'unknown'
 
 export interface CapabilityOutput {
+  /** Adapter-owned framing, consumed by the Registry before persistence or presentation. */
+  readonly contentFormat?: 'structured'
   readonly capture?: CaptureStatus
   readonly content: Json
   readonly artifacts?: readonly ArtifactOutput[]

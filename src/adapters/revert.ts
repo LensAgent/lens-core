@@ -1,3 +1,7 @@
+import { revertOutput } from '../runtime/tool-outputs.js'
+import { structuredOutput } from '../runtime/tool-schema.js'
+import { revertInput } from '../runtime/tool-inputs.js'
+import type { Static } from '../runtime/tool-schema.js'
 import { fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
 import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
@@ -22,7 +26,7 @@ export class RevertAdapter implements CapabilityAdapter {
   constructor(readonly store: Store, readonly executor: ExecutorClient | ExecutorRouter) {}
 
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
-    const input = object(invocation.arguments)
+    const input = invocation.arguments as Static<typeof revertInput>
     const callIds = [...new Set(stringArray(input.call_ids))]
     if (callIds.length === 0) fail('CALL_ARGUMENTS_INVALID', 422, 'call_ids must not be empty.')
     // The Executor keys history by (workspace_id, call_id) and is only told this Call's Workspace,
@@ -46,12 +50,13 @@ export class RevertAdapter implements CapabilityAdapter {
     const conflicts = array(response.conflicts)
     if (conflicts.length > 0) {
       return {
-        content: { reverted_calls: [], conflicts },
+        contentFormat: 'structured',
+        content: { structured_content: { reverted_calls: [], conflicts } },
         outcome: 'failed',
         errorCode: 'REVERT_CONFLICT'
       }
     }
-    return { content: { reverted_calls: array(response.calls) } }
+    return structuredOutput({ reverted_calls: array(response.calls) })
   }
 }
 
@@ -65,15 +70,8 @@ export function revertCapabilities(store: Store, executor: ExecutorClient | Exec
     loadMode: 'deferred',
     outputLimitBytes: 262144,
     defaultAssignment: 'none',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        call_ids: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
-        force: { type: 'boolean' }
-      },
-      required: ['call_ids']
-    }
+    inputSchema: revertInput,
+    outputSchema: revertOutput
   }
   return [{
     definition,

@@ -17,7 +17,7 @@ const invoke = (capabilityId, args = {}, signal = AbortSignal.timeout(3000)) => 
 
 test('System time returns one instant in Unix milliseconds, UTC and local offset format', async () => {
   const before = Date.now()
-  const value = (await invoke('get_system_time')).content.structured_content
+  const value = (await invoke('get_system_time')).content
   assert.ok(value.unix_ms >= before && value.unix_ms <= Date.now())
   assert.match(value.utc, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u)
   assert.match(value.local, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/u)
@@ -41,11 +41,11 @@ test('Sleep remains pending for its duration and returns actual start and end ti
   let completed = false
   const waiting = invoke('sleep_milliseconds', { milliseconds: 50 }).then(result => { completed = true; return result })
   assert.equal(completed, false)
-  const result = (await waiting).content.structured_content
+  const result = (await waiting).content
   assert.ok(result.started_at_unix_ms >= before)
   assert.ok(result.ended_at_unix_ms - result.started_at_unix_ms >= 48)
   assert.ok(result.ended_at_unix_ms <= Date.now())
-  const zero = (await invoke('sleep_milliseconds', { milliseconds: 0 })).content.structured_content
+  const zero = (await invoke('sleep_milliseconds', { milliseconds: 0 })).content
   assert.ok(zero.ended_at_unix_ms >= zero.started_at_unix_ms)
 })
 

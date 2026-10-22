@@ -1,3 +1,7 @@
+import { executorOutputs } from '../runtime/tool-outputs.js'
+import { structuredOutput } from '../runtime/tool-schema.js'
+import { executorInputs } from '../runtime/tool-inputs.js'
+import type { ToolInvocation } from '../runtime/tool-schema.js'
 import { randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
@@ -157,7 +161,7 @@ export class ExecutorClient implements CapabilityAdapter {
   }
 
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
-    const input = object(invocation.arguments)
+    const { capabilityId, arguments: input } = invocation as ToolInvocation<typeof executorInputs>
     const audit = new grpc.Metadata()
     audit.set('x-lens-call-id', invocation.callId)
     audit.set('x-lens-project-id', invocation.projectId)
@@ -171,18 +175,18 @@ export class ExecutorClient implements CapabilityAdapter {
     // change in its own file history for a later revert_call. Core never sees the file bytes or
     // their object ids -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
-    if (invocation.capabilityId === 'read_file') return result(await call('readFile', {
-      ...common, path: string(input.path), start_line: optionalNumber(input.start_line) ?? 1,
-      max_lines: optionalNumber(input.max_lines) ?? 2000, max_bytes: optionalNumber(input.max_bytes) ?? 65536,
-      offset: optionalNumber(input.offset) ?? 0
+    if (capabilityId === 'read_file') return result(await call('readFile', {
+      ...common, path: string(input.path), start_line: input.start_line ?? 1,
+      max_lines: input.max_lines ?? 2000, max_bytes: input.max_bytes ?? 65536,
+      offset: input.offset ?? 0
     }, 30000, invocation.signal))
-    if (invocation.capabilityId === 'view_image') {
+    if (capabilityId === 'view_image') {
       const image = object(await call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
       const bytes = Buffer.from(string(image.data), 'base64')
-      return { capture: 'complete', content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length, ...(image.evidence == null ? {} : { evidence: jsonValue(image.evidence) }) },
+      return { contentFormat: 'structured', capture: 'complete', content: { structured_content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length, ...(image.evidence == null ? {} : { evidence: jsonValue(image.evidence) }) } },
         artifacts: [{ name: string(input.path).split(/[\\/]/).pop() ?? 'image', mediaType: string(image.media_type), bytes }] }
     }
-    if (invocation.capabilityId === 'edit_file') {
+    if (capabilityId === 'edit_file') {
       const edits = input.edits === undefined ? [] : editEntries(input.edits)
       const content = input.content === undefined ? undefined : bounded(text(input.content), 'content')
       const size = edits.reduce((bytes, edit) => bytes + Buffer.byteLength(edit.old_string) + Buffer.byteLength(edit.new_string), 0)
@@ -190,30 +194,30 @@ export class ExecutorClient implements CapabilityAdapter {
       return this.#fileChange('editFile', { ...common, ...change, path: string(input.path), operation: string(input.operation),
         ...(content === undefined ? {} : { content }), edits }, invocation.signal, audit)
     }
-    if (invocation.capabilityId === 'patch_file') return this.#fileChange('patchFile', {
+    if (capabilityId === 'patch_file') return this.#fileChange('patchFile', {
       ...common, ...change, path: string(input.path), patch: bounded(string(input.patch), 'patch')
     }, invocation.signal, audit)
-    if (invocation.capabilityId === 'glob') return result(await call('glob', { ...common, pattern: string(input.pattern), path: optionalString(input.path) ?? '.', include_hidden: input.include_hidden === true, max_results: optionalNumber(input.max_results) ?? 1000 }, 30000, invocation.signal))
-    if (invocation.capabilityId === 'grep') return result(await call('grep', {
+    if (capabilityId === 'glob') return result(await call('glob', { ...common, pattern: string(input.pattern), path: input.path ?? '.', include_hidden: input.include_hidden === true, max_results: input.max_results ?? 1000 }, 30000, invocation.signal))
+    if (capabilityId === 'grep') return result(await call('grep', {
       ...common,
       pattern: string(input.pattern),
-      path: optionalString(input.path) ?? '.',
-      glob: optionalString(input.glob) ?? '',
+      path: input.path ?? '.',
+      glob: input.glob ?? '',
       include_hidden: input.include_hidden === true,
       literal: input.literal === true,
       case_insensitive: input.case_sensitive === false,
-      max_results: optionalNumber(input.max_results) ?? 1000,
-      max_bytes_per_file: optionalNumber(input.max_bytes_per_file) ?? 1048576
+      max_results: input.max_results ?? 1000,
+      max_bytes_per_file: input.max_bytes_per_file ?? 1048576
     }, 30000, invocation.signal))
     if (invocation.capabilityId === 'terminal_command_run') {
-      const timeout = optionalNumber(input.timeout_ms) ?? worker.timeoutMs
-      return processResult(await call('runCommand', { ...common, command: string(input.command), args: strings(input.args), cwd: optionalString(input.cwd) ?? '.', env: stringRecord(input.env), timeout_ms: timeout, output_limit_bytes: optionalNumber(input.output_limit_bytes) ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
+      const timeout = input.timeout_ms ?? worker.timeoutMs
+      return processResult(await call('runCommand', { ...common, command: string(input.command), args: input.args ?? [], cwd: input.cwd ?? '.', env: input.env ?? {}, timeout_ms: timeout, output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
   }
 
   async #fileChange(method: string, request: ObjectValue, signal: AbortSignal, audit: grpc.Metadata): Promise<CapabilityOutput> {
-    try { return { content: { structured_content: await this.call(method, request, 30000, signal, audit) }, capture: 'complete' } }
+    try { return { contentFormat: 'structured', content: { structured_content: await this.call(method, request, 30000, signal, audit) }, capture: 'complete' } }
     catch (error) {
       if (!(error instanceof ExecutorCallError)) throw error
       let details: unknown
@@ -258,15 +262,6 @@ export function executorCapabilities(adapter: ExecutorClient): readonly Register
   }))
 }
 
-const stringSchema = { type: 'string', minLength: 1 } as const
-const stringArray = { type: 'array', items: { type: 'string' } } as const
-const environmentSchema = { type: 'object', additionalProperties: { type: 'string' } } as const
-const positive = { type: 'integer', minimum: 1 } as const
-const fileChangeSchema: Readonly<Record<string, Json>> = {
-  type: 'object', additionalProperties: false,
-  properties: { path: stringSchema, changed: { type: 'boolean' }, units_applied: { type: 'integer', minimum: 0 }, bytes_written: { type: 'integer', minimum: 0 } },
-  required: ['path', 'changed', 'units_applied', 'bytes_written']
-}
 const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, patch_file: 262144, grep: 2097152 }
 const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultAssignment']>> = {
   read_file: 'all_new_agents', view_image: 'all_new_agents', edit_file: 'all_new_agents', patch_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
@@ -289,21 +284,13 @@ const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultA
  */
 const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'glob', 'grep'])
 const definitions: readonly CapabilityDefinition[] = [
-  definition('read_file', 'Read file or directory', 'Read a UTF-8 text file or list a directory. Directory names are sorted, include hidden entries, and append / to subdirectories. Defaults to the first 2000 lines or entries, or 64 KiB. Use start_line (1-based), or pass next_offset as UTF-8 byte offset to continue. Do not combine a nonzero offset with start_line > 1. File content preserves line endings. kind identifies file/directory; eof indicates completion. Binary files are rejected.', 'read_only', {
-    path: stringSchema, start_line: { ...positive, maximum: Number.MAX_SAFE_INTEGER },
-    max_lines: { ...positive, maximum: 10000 }, max_bytes: { type: 'integer', minimum: 4, maximum: 262144 },
-    offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER }
-  }, ['path']),
-  definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only', { path: stringSchema }, ['path']),
-  definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded for revert_call.', 'workspace_write', {
-    path: stringSchema, operation: { type: 'string', enum: ['create', 'edit', 'rewrite'] }, content: { type: 'string' },
-    edits: { type: 'array', minItems: 1, maxItems: 128, items: { type: 'object', additionalProperties: false,
-      properties: { old_string: stringSchema, new_string: { type: 'string' }, replace_all: { type: 'boolean', default: false } }, required: ['old_string', 'new_string'] } }
-  }, ['path', 'operation'], fileChangeSchema),
-  definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write', { path: stringSchema, patch: stringSchema }, ['path', 'patch'], fileChangeSchema),
-  definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only', { pattern: stringSchema, path: stringSchema, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 } }, ['pattern']),
-  definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only', { pattern: stringSchema, path: stringSchema, glob: stringSchema, literal: { type: 'boolean' }, case_sensitive: { type: 'boolean' }, include_hidden: { type: 'boolean' }, max_results: { ...positive, maximum: 10000 }, max_bytes_per_file: { type: 'integer', minimum: 4, maximum: 10485760 } }, ['pattern']),
-  definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full', { command: stringSchema, args: stringArray, cwd: stringSchema, env: environmentSchema, timeout_ms: positive, output_limit_bytes: positive }, ['command'])
+  definition('read_file', 'Read file or directory', 'Read a UTF-8 text file or list a directory. Directory names are sorted, include hidden entries, and append / to subdirectories. Defaults to the first 2000 lines or entries, or 64 KiB. Use start_line (1-based), or pass next_offset as UTF-8 byte offset to continue. Do not combine a nonzero offset with start_line > 1. File content preserves line endings. kind identifies file/directory; eof indicates completion. Binary files are rejected.', 'read_only'),
+  definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only'),
+  definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded for revert_call.', 'workspace_write'),
+  definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write'),
+  definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only'),
+  definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only'),
+  definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full')
 ]
 
 function claims(capabilityId: string): readonly ResourceClaim[] {
@@ -354,8 +341,8 @@ async function loadIdentity(path: string): Promise<ExecutorIdentity> {
   return value
 }
 
-function definition(id: string, title: string, description: string, effect: CapabilityDefinition['effect'], properties: Readonly<Record<string, Json>>, required: readonly string[], outputSchema?: Readonly<Record<string, Json>>): CapabilityDefinition {
-  return { id, title, description, effect, adapterId: 'executor', loadMode: eagerCapabilities.has(id) ? 'eager' : 'deferred', outputLimitBytes: outputLimits[id] ?? 1048576, defaultAssignment: defaultAssignments[id] ?? 'configured', inputSchema: { type: 'object', additionalProperties: false, properties, required }, ...(outputSchema === undefined ? {} : { outputSchema }) }
+function definition(id: keyof typeof executorInputs, title: string, description: string, effect: CapabilityDefinition['effect']): CapabilityDefinition {
+  return { id, title, description, effect, adapterId: 'executor', loadMode: eagerCapabilities.has(id) ? 'eager' : 'deferred', outputLimitBytes: outputLimits[id] ?? 1048576, defaultAssignment: defaultAssignments[id] ?? 'configured', inputSchema: executorInputs[id], outputSchema: executorOutputs[id] }
 }
 
 function editEntries(value: unknown): readonly { readonly old_string: string; readonly new_string: string; readonly replace_all: boolean }[] {
@@ -368,7 +355,7 @@ function editEntries(value: unknown): readonly { readonly old_string: string; re
 
 function result(content: Json): CapabilityOutput {
   const value = object(content)
-  return { content, capture: value.truncated === true ? 'partial' : value.truncated === false ? 'complete' : 'unknown' }
+  return structuredOutput(content, { capture: value.truncated === true ? 'partial' : value.truncated === false ? 'complete' : 'unknown' })
 }
 
 function bounded(value: string, field: string): string {
@@ -383,7 +370,8 @@ function processResult(content: Json): CapabilityOutput {
   const exitCode = typeof value.exit_code === 'number' ? value.exit_code : -1
   const failed = exitCode !== 0 || signal !== undefined
   return {
-    content,
+    contentFormat: 'structured',
+    content: { structured_content: content },
     capture: value.stdout_truncated === true || value.stderr_truncated === true ? 'partial' : value.stdout_truncated === false && value.stderr_truncated === false ? 'complete' : 'unknown',
     ...(failed ? { outcome: 'failed', errorCode: signal === 'TIMEOUT' ? 'WORKER_TIMEOUT' : signal === 'CANCELLED' ? 'WORKER_CANCELLED' : 'WORKER_EXIT_NONZERO' } : {})
   }
@@ -408,21 +396,6 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-function optionalNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
-}
-
-function strings(value: unknown): readonly string[] {
-  if (value === undefined) return []
-  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) fail('INVALID_INPUT', 400, 'args must be a string array.')
-  return value as readonly string[]
-}
-
-function stringRecord(value: unknown): Readonly<Record<string, string>> {
-  if (value === undefined) return {}
-  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.values(value).some((entry) => typeof entry !== 'string')) fail('INVALID_INPUT', 400, 'env must be a string map.')
-  return value as Readonly<Record<string, string>>
-}
 
 function jsonValue(value: unknown): Json {
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number') return value

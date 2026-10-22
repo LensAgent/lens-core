@@ -1,8 +1,10 @@
-import { ExecutorClient } from '../src/adapters/executor.ts'
+import { ExecutorClient, executorCapabilities } from '../src/adapters/executor.ts'
 import { McpAdapter } from '../src/adapters/mcp.ts'
 import { writeFile, readFile, unlink } from 'node:fs/promises'
 import { gzipSync } from 'node:zlib'
 import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
+import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
+import { adapterTarget } from '../src/runtime/manifests.ts'
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -308,8 +310,10 @@ test('PTC root Yield retains its existing protocol result', async t => {
 
 
 function reader(f, agentId = f.agent.id) {
-  const kernel = new KernelAdapter(f.store, {}, {}, () => {}, async () => {}, async () => {}, undefined, f.artifacts)
-  return { kernel, call: (capabilityId, args) => kernel.execute({ capabilityId, arguments: args,
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => {}, async () => {}, undefined, f.artifacts)
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  return { kernel, call: (capabilityId, args) => registry.execute({ capabilityId, arguments: args,
     projectId: f.project.id, agentId, signal: AbortSignal.timeout(5000) }).then(r => r.content) }
 }
 
@@ -346,7 +350,7 @@ test('history and Artifact tools retrieve omitted middle content without re-exec
   await f.dispatch({ content: page, capture: 'complete' })
   assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, before)
   await assert.rejects(async () => read('history_read', { context_item_id: item.context_item_id, digest: 'stale' }), { code: 'HISTORY_CHANGED' })
-  await assert.rejects(async () => read('artifact_read', { artifact_id: id, limit: 20000 }), { code: 'INVALID_INPUT' })
+  await assert.rejects(async () => read('artifact_read', { artifact_id: id, limit: 20000 }), { code: 'CAPABILITY_ARGUMENT_INVALID' })
 })
 
 test('history visibility and Artifact grants are enforced for reads and searches', async t => {
@@ -359,7 +363,7 @@ test('history visibility and Artifact grants are enforced for reads and searches
   assert.equal((await read('history_search', { query: 'secret' })).matches.length, 0)
   await assert.rejects(async () => read('history_read', { context_item_id: item.id }), { code: 'HISTORY_NOT_ACCESSIBLE' })
   for (const name of ['artifact_read', 'artifact_search']) {
-    await assert.rejects(async () => read(name, { artifact_id: envelope.artifacts[0], query: 'secret' }), { code: 'ARTIFACT_NOT_ACCESSIBLE' })
+    await assert.rejects(async () => read(name, { artifact_id: envelope.artifacts[0], ...(name === 'artifact_search' ? { query: 'secret' } : {}) }), { code: 'ARTIFACT_NOT_ACCESSIBLE' })
   }
   f.db.prepare('UPDATE context_items SET visible = 1 WHERE id = ?').run(item.id)
   const agent = f.store.getAgent(f.project.id, f.agent.id)
@@ -500,14 +504,17 @@ test('Executor capture flags are lifted without interpreting a partial output as
 
 test('Executor file reads forward range controls and retain continuation metadata', async () => {
   const requests = []
+  const registry = new CapabilityRegistry(adapterTarget('node'))
   const adapter = {
+    id: 'executor', execute: ExecutorClient.prototype.execute,
     config: { current: { config: { worker: {} } } },
     call: async (method, request) => {
       requests.push({ method, request })
-      return { content: 'page', offset: 123, next_offset: 127, size_bytes: 200, truncated: true, eof: false }
+      return { content: 'page', offset: 123, next_offset: 127, size_bytes: 200, truncated: true, eof: false, kind: 'file', total_entries: 0 }
     }
   }
-  const read = args => ExecutorClient.prototype.execute.call(adapter, {
+  registry.register(executorCapabilities(adapter).find(capability => capability.definition.id === 'read_file'))
+  const read = args => registry.execute({
     capabilityId: 'read_file', arguments: { path: 'source.ts', ...args },
     workspacePaths: ['/workspace'], signal: AbortSignal.timeout(1000)
   })

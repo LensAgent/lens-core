@@ -1,3 +1,7 @@
+import { lspOutput } from '../runtime/tool-outputs.js'
+import { structuredOutput } from '../runtime/tool-schema.js'
+import { lspInput, lspMethods } from '../runtime/tool-inputs.js'
+import { StringEnum, ToolObject, type Static } from '../runtime/tool-schema.js'
 import { existsSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -135,12 +139,12 @@ export class LspAdapter implements CapabilityAdapter {
   constructor(readonly pool: LspPool) {}
 
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
-    const input = object(invocation.arguments)
+    const input = invocation.arguments as Static<typeof lspInput>
     const serverId = string(input.server_id)
     const method = string(input.method)
     if (!allowedMethods.has(method)) fail('CALL_ARGUMENTS_INVALID', 422, `LSP method ${method} is not allowed.`)
     if (invocation.workspacePaths.length === 0) fail('WORKSPACE_INVALID', 503, 'LSP requires a Workspace root.')
-    return { content: await this.pool.request(serverId, invocation.workspacePaths, optionalString(input.session_id) ?? 'default', method, jsonValue(input.params ?? {}), invocation.signal) }
+    return structuredOutput(await this.pool.request(serverId, invocation.workspacePaths, optionalString(input.session_id) ?? 'default', method, jsonValue(input.params ?? {}), invocation.signal))
   }
 }
 
@@ -157,17 +161,10 @@ export function lspCapabilities(config: NonNullable<HarnessConfig['lspServers']>
     loadMode: 'deferred',
     outputLimitBytes: 1048576,
     defaultAssignment: 'configured',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        server_id: { type: 'string', enum: serverIds },
-        session_id: { type: 'string', minLength: 1 },
-        method: { type: 'string', enum: [...allowedMethods] },
-        params: { type: 'object', additionalProperties: true }
-      },
-      required: ['server_id', 'method']
-    }
+    inputSchema: ToolObject({ ...lspInput.properties,
+      server_id: StringEnum(serverIds, { description: 'Configured Language Server ID available in this Project.' })
+    }),
+    outputSchema: lspOutput
   }
   return [{
     definition,
@@ -178,22 +175,7 @@ export function lspCapabilities(config: NonNullable<HarnessConfig['lspServers']>
   }]
 }
 
-const allowedMethods = new Set([
-  'textDocument/didOpen',
-  'textDocument/didChange',
-  'textDocument/didClose',
-  'textDocument/didSave',
-  'textDocument/diagnostic',
-  'textDocument/hover',
-  'textDocument/definition',
-  'textDocument/references',
-  'textDocument/rename',
-  'textDocument/codeAction',
-  'textDocument/completion',
-  'project/diagnostic',
-  'project/symbol',
-  'workspace/symbol'
-])
+const allowedMethods = new Set<string>(lspMethods)
 
 const writeMethods = new Set(['textDocument/rename', 'textDocument/codeAction'])
 
