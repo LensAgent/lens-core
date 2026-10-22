@@ -9,7 +9,7 @@ export interface PrefixEntry {
 }
 export interface CacheCandidate {
   readonly ordinal: number
-  readonly kind: 'tools' | 'system' | 'summary' | 'user' | 'tool_group' | 'tail' | 'user_mark' | 'lookback_anchor'
+  readonly kind: 'tools' | 'system_start' | 'system' | 'summary' | 'user' | 'tool_group' | 'tail' | 'user_mark' | 'previous_prefix' | 'lookback_anchor'
   readonly status: 'applied' | 'rejected'
   readonly reason: string | null
 }
@@ -23,27 +23,36 @@ export function selectCacheBreakpoints(messages: readonly ModelMessage[], entrie
   const legal = new Set(assertContextBoundaries(messages).legalCuts)
   const candidates: { ordinal: number; kind: CacheCandidate['kind']; priority: number }[] = []
   const add = (ordinal: number, kind: CacheCandidate['kind'], priority: number): void => { if (ordinal >= 0) candidates.push({ ordinal, kind, priority }) }
-  if (options.hasTools) candidates.push({ ordinal: -1, kind: 'tools', priority: 50 })
-  add(messages.findLastIndex((m) => m.role === 'system'), 'system', 70)
+  if (options.hasTools) candidates.push({ ordinal: -1, kind: 'tools', priority: 80 })
+  const firstSystem = messages.findIndex((m) => m.role === 'system')
+  const lastSystem = messages.findLastIndex((m) => m.role === 'system')
+  if (firstSystem !== lastSystem) add(firstSystem, 'system_start', 90)
+  add(lastSystem, 'system', 85)
   add(messages.findLastIndex((m) => m.metadata?.purpose === 'compaction'), 'summary', 60)
   add(messages.findLastIndex((m) => m.role === 'user' && m.metadata?.purpose !== 'todo_reminder'), 'user', 65)
-  add(messages.findLastIndex((m, i) => m.role === 'tool' && legal.has(i + 1)), 'tool_group', 80)
+  add(messages.findLastIndex((m, i) => m.role === 'tool' && legal.has(i + 1)), 'tool_group', 70)
   add(messages.length - 1, 'tail', 100)
   for (const [ordinal, message] of messages.entries()) {
-    if (userCacheMark(message)) add(ordinal, 'user_mark', 95)
+    if (userCacheMark(message)) add(ordinal, 'user_mark', 120)
   }
   const previous = record(options.previous)
   const oldEntries = previous?.entries
   const oldPoints = previous?.breakpoints
   const last = entries.at(-1)
-  if (options.mode === 'anthropic' && Array.isArray(oldEntries) && Array.isArray(oldPoints) && last !== undefined) {
+  if (Array.isArray(oldEntries) && Array.isArray(oldPoints) && last !== undefined) {
+    let previousPrefix = -1
     for (const value of oldPoints as readonly Json[]) {
-      if (typeof value !== 'number') continue
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) continue
       const old = record((oldEntries as readonly Json[])[value])
       const current = entries[value]
-      // A moving tail cannot find this old write through Anthropic's 20-block window.
-      if (current !== undefined && old?.prefixDigest === current.prefixDigest && last.blocks - current.blocks > 20) add(value, 'lookback_anchor', 90)
+      if (current === undefined || old?.prefixDigest !== current.prefixDigest) continue
+      // OpenAI needs an explicit lookup boundary; Anthropic needs an anchor beyond its lookback window.
+      if (options.mode === 'openai-explicit' || (options.mode === 'anthropic' && last.blocks - current.blocks > 20)) {
+        previousPrefix = Math.max(previousPrefix, value)
+      }
     }
+    // One matching boundary leaves room to write the growing tail instead of retaining every old point.
+    add(previousPrefix, options.mode === 'anthropic' ? 'lookback_anchor' : 'previous_prefix', 110)
   }
   const selected = new Set<number>()
   const reports: CacheCandidate[] = []

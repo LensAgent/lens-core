@@ -8,6 +8,7 @@ import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabil
 import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
 import { ContextEngine } from '../src/runtime/context.ts'
+import { compileModelRequest } from '../src/runtime/model.ts'
 import { resolveProfile } from '../src/runtime/profile.ts'
 import { openDatabase } from '../src/store/database.ts'
 import { Store } from '../src/store/store.ts'
@@ -15,7 +16,7 @@ import { EventBus } from '../src/runtime/events.ts'
 
 const { AbortSignal } = globalThis
 
-test('Skill catalog metadata, explicit loading, resources and restart persistence', async t => {
+test('Skill catalog, prompt prefix stability, refresh, unloading and restart persistence', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'lens-skills-')))
   let store
   t.after(async () => { await store?.close(); await rm(root, { recursive: true, force: true }) })
@@ -46,8 +47,48 @@ test('Skill catalog metadata, explicit loading, resources and restart persistenc
   assert.deepEqual(loaded.files, ['scripts/check.ps1'])
   assert.equal(loaded.file_list_sampled, true)
   assert.equal(store.listCapabilities(project.id, agent.id).find(item => item.capability_id === 'skill:declared-name').loaded, true)
-  const messages = new ContextEngine(store, registry).prepare(project.id, agent.id, {}, 100000, resolveProfile({})).messages
+  store.createOverride(project.id, agent.id, 'agent', agent.id, 'Agent-specific instructions')
+  const context = new ContextEngine(store, registry)
+  const profile = resolveProfile({})
+  const messages = context.prepare(project.id, agent.id, {}, 100000, profile).messages
   assert.ok(messages.some(message => message.content.includes('Use the helper')))
+  assert.equal(messages[0].content, profile.value.systemPrompt.content)
+  assert.equal(messages.at(-1).content, 'Agent-specific instructions')
+
+  const laterDirectory = join(root, '.agents', 'skills', 'later')
+  await mkdir(laterDirectory)
+  await writeFile(join(laterDirectory, 'SKILL.md'), '---\nname: z-later\n---\n# Later skill\n\nVerify the final result.\n')
+  registry.register(workspaceSkills([root]).find(skill => skill.definition.id === 'skill:z-later'))
+  store.replaceCapabilities(project.id, agent.id,
+    { 'skill:z-later': 'read_only', skill: 'read_only', 'skill:declared-name': 'read_only' },
+    ['skill:declared-name', 'skill'])
+  await registry.execute({ ...invocation, arguments: { name: 'z-later' } })
+  const appended = context.prepare(project.id, agent.id, {}, 100000, profile).messages
+  assert.deepEqual(appended.slice(0, 2), messages.slice(0, 2))
+  assert.equal(appended.length, messages.length + 1)
+  assert.ok(appended[2].content.includes('Verify the final result.'))
+  assert.deepEqual(appended.at(-1), messages.at(-1))
+
+  const modelConfig = { providers: { test: { adapter: '@ai-sdk/openai-compatible', options: {}, models: { model: {} }, promptCache: { mode: 'implicit' } } },
+    providerPromptCache: { enabled: true, minimumEligiblePrefixTokens: 1 } }
+  const modelRequest = { model: agent.model, reasoningEffort: null, tools: [], signal: invocation.signal }
+  const before = compileModelRequest({ ...modelRequest, messages }, modelConfig)
+  const after = compileModelRequest({ ...modelRequest, messages: appended }, modelConfig, { request: before })
+  assert.deepEqual(after.messages.slice(0, 2), before.messages.slice(0, 2))
+  assert.equal(after.cachePlan.entries[1].prefixDigest, before.cachePlan.entries[1].prefixDigest)
+
+  await writeFile(join(directory, 'SKILL.md'), '---\nname: declared-name\n---\n# Package checks\n\nUse the updated package checks.\n')
+  registry.removeKind('skill')
+  for (const skill of workspaceSkills([root])) registry.register(skill)
+  const refreshed = context.prepare(project.id, agent.id, {}, 100000, profile).messages
+  assert.ok(refreshed[1].content.includes('Use the updated package checks.'))
+  assert.equal(refreshed.some(message => message.content.includes('Use the helper')), false)
+  assert.deepEqual(refreshed.slice(2), appended.slice(2))
+
+  store.setCapabilityLoaded(project.id, agent.id, 'skill:z-later', false)
+  const unloaded = context.prepare(project.id, agent.id, {}, 100000, profile).messages
+  assert.deepEqual(unloaded, [refreshed[0], refreshed[1], refreshed[3]])
+  assert.equal(unloaded.some(message => message.content.includes('Verify the final result.')), false)
   await assert.rejects(registry.execute({ ...invocation, arguments: { name: 'not-assigned' } }), { code: 'SKILL_NOT_AVAILABLE' })
   await store.close()
   store = new Store(openDatabase(root, 'test.db'), new EventBus('reopen', { maxBufferedEvents: 10, maxBufferedBytes: 100000 }, () => 0))

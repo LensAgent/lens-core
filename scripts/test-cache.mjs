@@ -151,6 +151,12 @@ test('explicit hints and stable key reach real HTTP requests; none preserves too
         assert.deepEqual(body.prompt_cache_options, { mode: 'explicit', ttl: '30m' })
         assert.deepEqual(body.input[0].content[0].prompt_cache_breakpoint, { mode: 'explicit' })
         assert.deepEqual(body.input.at(-1).content[0].prompt_cache_breakpoint, { mode: 'explicit' })
+        const first = compileModelRequest(r, c)
+        const continued = { ...r, messages: [...r.messages, { role: 'assistant', content: 'answer' }, { role: 'user', content: 'continue' }] }
+        const next = compileModelRequest(continued, c, { request: first, preparation: { cache_plan: first.cachePlan } })
+        await assert.rejects(async () => { for await (const event of gateway.stream(continued, c, next)) void event })
+        assert.deepEqual(endpoint.body().input.slice(0, body.input.length), body.input)
+        assert.deepEqual(endpoint.body().input.at(-1).content[0].prompt_cache_breakpoint, { mode: 'explicit' })
       } else assert.ok(!JSON.stringify(body).includes('prompt_cache_breakpoint'))
     } else assert.ok(!JSON.stringify(body).includes('cache_control'))
   }
@@ -232,6 +238,109 @@ test('semantic cuts and user marks share budget without splitting a parallel too
   assert.ok(compiled.cachePlan.candidates.some(x => x.kind === 'summary'))
 })
 
+test('OpenAI explicit preserves the previous boundary while extending the cacheable tail', () => {
+  const c = config('@ai-sdk/openai', 'openai-explicit')
+  c.providerPromptCache.minimumEligiblePrefixTokens = 1024
+  const initial = request([{ role: 'system', content: 'system' }, { role: 'user', content: '文'.repeat(3000) }])
+  const before = compileModelRequest(initial, c)
+  assert.deepEqual(before.cachePlan.breakpoints, [1])
+  const saved = JSON.parse(JSON.stringify({ request: before, preparation: { cache_plan: before.cachePlan } }))
+  const next = { ...initial, messages: [...initial.messages, { role: 'assistant', content: 'answer' }, { role: 'user', content: 'next' }] }
+  const after = compileModelRequest(next, c, saved)
+  assert.deepEqual(after.cachePlan.breakpoints, [1, 3])
+  assert.equal(after.cachePlan.entries[1].prefixDigest, before.cachePlan.entries[1].prefixDigest)
+  assert.equal(after.cachePlan.baselineRestored, true)
+  for (const maximum of [2, 1, 0]) {
+    c.providerPromptCache.maximumBreakpoints = maximum
+    const compiled = compileModelRequest(next, c, saved)
+    assert.deepEqual(compiled.cachePlan.breakpoints, maximum === 2 ? [1, 3] : maximum === 1 ? [1] : [])
+    if (maximum < 2) assert.ok(compiled.cachePlan.candidates.some(x => x.kind === 'tail' && x.reason === 'breakpoint_budget'))
+    if (maximum === 0) assert.ok(compiled.cachePlan.candidates.some(x => x.kind === 'previous_prefix' && x.reason === 'breakpoint_budget'))
+  }
+})
+
+test('OpenAI previous boundaries require matching prefixes and obey current cache settings', () => {
+  const c = config('@ai-sdk/openai', 'openai-explicit')
+  const initial = request([...request().messages, { role: 'assistant', content: 'answer' }])
+  const before = compileModelRequest(initial, c)
+  const saved = { preparation: { cache_plan: before.cachePlan } }
+  const next = { ...initial, messages: [...initial.messages, { role: 'user', content: 'next' }] }
+  const selected = compiled => compiled.cachePlan.candidates.find(x => x.kind === 'previous_prefix')
+  assert.equal(selected(compileModelRequest(next, c, saved)).ordinal, 2)
+  for (const [index, expected] of [[2, 1], [1, 0], [0, undefined]]) {
+    const edited = { ...next, messages: next.messages.map((m, i) => i === index ? { ...m, content: 'edited' } : m) }
+    assert.equal(selected(compileModelRequest(edited, c, saved))?.ordinal, expected)
+  }
+  assert.equal(selected(compileModelRequest({ ...next, cacheIdentity: 'another-agent' }, c, saved)), undefined)
+  assert.equal(selected(compileModelRequest({ ...next, tools: [{ id: 'new', description: 'New', inputSchema: { type: 'object' } }] }, c, saved)), undefined)
+  const switched = structuredClone(c)
+  switched.providers.openai.models['gpt-5'].wireModel = 'another-model'
+  assert.equal(selected(compileModelRequest(next, switched, saved)), undefined)
+  c.providers.openai.promptCache.positions = ['system']
+  assert.equal(selected(compileModelRequest(next, c, saved)).reason, 'unsupported_position')
+  delete c.providers.openai.promptCache.positions
+  c.providerPromptCache.minimumEligiblePrefixTokens = 100000
+  assert.equal(selected(compileModelRequest(next, c, saved)).reason, 'below_minimum')
+})
+
+test('manual cache marks take precedence over previous and moving boundaries', () => {
+  const c = config('@ai-sdk/openai', 'openai-explicit')
+  const initial = request([...request().messages, { role: 'assistant', content: 'answer' }])
+  const before = compileModelRequest(initial, c)
+  const saved = { preparation: { cache_plan: before.cachePlan } }
+  c.providerPromptCache.maximumBreakpoints = 1
+  const next = { ...initial, messages: [...initial.messages, { role: 'user', content: 'next' }] }
+  next.messages[1] = { ...next.messages[1], metadata: { cache_prefix: true } }
+  assert.deepEqual(compileModelRequest(next, c, saved).cachePlan.breakpoints, [1])
+  c.providerPromptCache.maximumBreakpoints = 0
+  assert.deepEqual(compileModelRequest(next, c, saved).cachePlan.breakpoints, [])
+  c.providerPromptCache.maximumBreakpoints = 1
+  next.messages[1].metadata = { providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }
+  const invalid = compileModelRequest(next, c, saved)
+  assert.deepEqual(invalid.cachePlan.breakpoints, [2])
+  assert.ok(invalid.cachePlan.candidates.some(x => x.kind === 'user_mark' && x.reason === 'user_mark_provider_mismatch'))
+})
+
+test('automatic cache boundaries preserve tools and stable system layers before dynamic history', () => {
+  const r = request([
+    { role: 'system', content: 'stable base instructions' },
+    { role: 'system', content: 'project instructions' },
+    { role: 'user', content: 'task' },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c', name: 'echo', arguments: {} }] },
+    { role: 'tool', content: 'result', toolCallId: 'c', toolName: 'echo' },
+    { role: 'assistant', content: 'answer' }
+  ])
+  r.tools = [{ id: 'echo', description: 'Echo', inputSchema: { type: 'object' } }]
+  for (const [adapter, mode, points] of [
+    ['@ai-sdk/anthropic', 'anthropic', [-1, 0, 1, 5]],
+    ['@ai-sdk/openai', 'openai-explicit', [0, 1, 4, 5]]
+  ]) {
+    const c = config(adapter, mode)
+    const first = compileModelRequest(r, c)
+    assert.deepEqual(first.cachePlan.breakpoints, points)
+    const edited = { ...r, messages: r.messages.map((m, i) => i === 1 ? { ...m, content: 'updated project instructions' } : m) }
+    const next = compileModelRequest(edited, c, { preparation: { cache_plan: first.cachePlan } })
+    assert.ok(next.cachePlan.breakpoints.includes(0))
+    assert.deepEqual(next.messages[0], first.messages[0])
+    assert.equal(next.cachePlan.entries[0].prefixDigest, first.cachePlan.entries[0].prefixDigest)
+    assert.notEqual(next.cachePlan.entries[1].prefixDigest, first.cachePlan.entries[1].prefixDigest)
+  }
+})
+
+test('OpenAI can reuse a compactor boundary independently of the restored agent baseline', () => {
+  const c = config('@ai-sdk/openai', 'openai-explicit')
+  const initial = request()
+  const agent = compileModelRequest(initial, c)
+  const compactor = compileModelRequest({ ...initial, toolChoice: 'none', messages: [...initial.messages, { role: 'user', content: 'summarize' }] }, c,
+    { request: agent, preparation: { cache_plan: agent.cachePlan } })
+  const previous = JSON.parse(JSON.stringify({ request: agent, preparation: { cache_plan: compactor.cachePlan } }))
+  const next = compileModelRequest({ ...initial, messages: [...initial.messages, { role: 'assistant', content: 'answer' }, { role: 'user', content: 'next' }] }, c, previous)
+  assert.equal(next.cachePlan.baselineRestored, true)
+  assert.ok(next.cachePlan.candidates.some(x => x.kind === 'previous_prefix' && x.ordinal === 1 && x.status === 'applied'))
+  const compacted = compileModelRequest(request([initial.messages[0], { role: 'assistant', content: 'summary' }, { role: 'user', content: 'next' }]), c, previous)
+  assert.ok(!compacted.cachePlan.candidates.some(x => x.kind === 'previous_prefix' && x.ordinal > 0))
+})
+
 test('Anthropic keeps a previously written anchor beyond 20 actual content blocks', () => {
   const c = config('@ai-sdk/anthropic', 'anthropic')
   c.providerPromptCache.maximumBreakpoints = 2
@@ -245,6 +354,9 @@ test('Anthropic keeps a previously written anchor beyond 20 actual content block
   assert.deepEqual(after.cachePlan.breakpoints, [1, next.messages.length - 1])
   assert.ok(after.cachePlan.candidates.some(x => x.kind === 'lookback_anchor' && x.ordinal === 1 && x.status === 'applied'))
   assert.ok(after.cachePlan.entries.at(-1).blocks - before.cachePlan.entries.at(-1).blocks > 20)
+  c.providerPromptCache.maximumBreakpoints = 1
+  const limited = compileModelRequest(next, c, { preparation: { cache_plan: before.cachePlan } })
+  assert.deepEqual(limited.cachePlan.breakpoints, [1])
 })
 
 test('user TTLs are honored in legal order and incompatible marks get explicit reasons', () => {

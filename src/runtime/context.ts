@@ -123,8 +123,8 @@ export class ContextEngine {
       const definition = this.registry.find(string(entry.capability_id))
       return definition?.kind === 'skill' && definition.promptText !== undefined ? [definition.promptText] : []
     })
-    if (skillPrompts.length > 0) messages = [{ role: 'system', content: skillPrompts.join('\n\n') }, ...messages]
-    return [{ role: 'system', content: profile.value.systemPrompt.content }, ...messages]
+    return [{ role: 'system', content: profile.value.systemPrompt.content },
+      ...skillPrompts.map((content): ModelMessage => ({ role: 'system', content })), ...messages]
   }
 }
 
