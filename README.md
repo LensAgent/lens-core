@@ -76,7 +76,7 @@ edit 最多 128 个替换项，patch 最多 128 个块；输入文本总量、�
 
 ## SDK 输入与缓存
 
-OpenAI Responses 和 OpenAI-compatible Chat 保留消息原有顺序。Anthropic 的原生后置 system 必须位于 user 或完整工具结果组之后，并紧接 assistant 或结束请求；不合法的位置会在发送前报错。Provider 或 Model 可显式设置 `lateSystemMessages: "user"`，把后置控制指令原位转换为带来源标记的 user 内容，适配任意追加顺序；这会降低其 API 层权限，不再是原生 system。默认值为 `"native"`，Model 设置优先于 Provider，初始 system 提示在两种模式下均保留。该选项只适用于 Anthropic。
+OpenAI Responses 和 OpenAI-compatible Chat 保留消息原有顺序。Anthropic 保留开头连续的 system 提示，并统一把后置控制指令原位转换为带 `Lens instruction update:` 来源标记的 user 内容块，适配连续追加、重试和历史回放；API 层权限为 user。转换只发生在 SDK 请求编译阶段，持久化上下文仍保留原始角色和内容，后续追加不会改写已转换的前缀。该行为固定启用，无需 Provider 或 Model 配置。
 
 原生工具名使用三种协议共同支持的 ASCII 字符集和 64 字符上限。不符合要求的内部能力 ID（例如 MCP ID）采用稳定摘要别名发送，描述中保留能力 ID 以便识别；流式调用、持久化历史和执行权限仍使用原内部 ID，加载顺序不会改变别名。
 

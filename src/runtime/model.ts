@@ -189,8 +189,6 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const provider = config.providers[providerId]
   const model = provider?.models[modelId]
   if (provider === undefined || model === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
-  const lateSystemMessages = model.lateSystemMessages ?? provider.lateSystemMessages
-  if (lateSystemMessages !== undefined && provider.adapter !== '@ai-sdk/anthropic') fail('CONFIG_INVALID', 400, 'Late system message adaptation applies only to Anthropic.')
   const profile = resolveProfile(config, model.harnessProfile)
   const reasoningEffort = request.reasoningEffort === null ? null : resolveReasoningEffort(config, request.model, request.reasoningEffort)
   const bodyOptions = reasoningBody(provider.adapter, reasoningEffort)
@@ -225,7 +223,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
       ...(outputSchema === undefined ? {} : { outputSchema }) }
   }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   const logical = imageMessages(provider.adapter === '@ai-sdk/anthropic'
-    ? anthropicMessages(request.messages, lateSystemMessages ?? 'native') : request.messages)
+    ? anthropicMessages(request.messages) : request.messages)
   const firstHistory = logical.findIndex((message) => message.role !== 'system')
   const headerLength = firstHistory < 0 ? logical.length : firstHistory
   const systems = logical.slice(0, headerLength)

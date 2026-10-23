@@ -3,7 +3,6 @@ import console from 'node:console'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { parse } from 'jsonc-parser'
-import { ConfigRuntime } from '../src/config/runtime.ts'
 import { AiModelGateway, compileModelRequest } from '../src/runtime/model.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
 
@@ -13,12 +12,11 @@ const system = content => ({ role: 'system', content })
 const user = content => ({ role: 'user', content })
 const assistant = content => ({ role: 'assistant', content })
 
-function config(mode) {
+function config() {
   const value = structuredClone(template)
   value.providers.openai.adapter = '@ai-sdk/anthropic'
   value.providers.openai.options = { apiKey: 'fixture' }
   value.providers.openai.promptCache = { mode: 'off' }
-  if (mode !== undefined) value.providers.openai.lateSystemMessages = mode
   return value
 }
 
@@ -38,21 +36,34 @@ function capture(t, value) {
   } }
 }
 
-test('Anthropic native instructions keep authority only at protocol-valid positions', async t => {
+test('Anthropic always lowers late instructions at user, assistant and tool-result boundaries', async t => {
   const f = capture(t, config())
-  await f.send([system('Base'), user('Question'), system('Update one'), system('Update two')])
-  assert.deepEqual(f.bodies[0].messages.map(message => message.role), ['user', 'system'])
-  assert.deepEqual(f.bodies[0].messages[1].content.map(part => part.text), ['Update one', 'Update two'])
   for (const messages of [
+    [system('Base'), system('Initial task'), user('Question'), system('Update one'), system('Update two')],
     [system('Base'), user('Question'), assistant('Answer'), system('Update')],
     [system('Base'), user('Question'), system('Update'), user('Later input')],
-    [user('Question'), system('Update')]
-  ]) await assert.rejects(f.send(messages), { code: 'MODEL_MESSAGE_ORDER_UNSUPPORTED' })
-  assert.equal(f.bodies.length, 1, 'invalid native placement must fail before transport')
+    [system('Base'), user('Question'),
+      { role: 'assistant', content: '', toolCalls: ['a', 'b'].map(id => ({ id, name: 'echo', arguments: {} })) },
+      ...['a', 'b'].map(id => ({ role: 'tool', toolCallId: id, toolName: 'echo', content: 'ok' })), system('Loaded skill')]
+  ]) {
+    await f.send(messages)
+    const body = f.bodies.at(-1)
+    assert.ok(body.messages.every(message => ['user', 'assistant'].includes(message.role)))
+    const headerLength = messages.findIndex(message => message.role !== 'system')
+    assert.deepEqual(body.system.map(part => part.text), messages.slice(0, headerLength).map(message => message.content))
+    const blocks = body.messages.flatMap(message => message.content)
+    assert.deepEqual(blocks.filter(part => part.type === 'text').map(part => part.text), messages.slice(headerLength)
+      .filter(message => message.role !== 'tool' && !message.toolCalls)
+      .map(message => message.role === 'system' ? `Lens instruction update:\n${message.content}` : message.content))
+    if (messages.some(message => message.role === 'tool')) {
+      assert.deepEqual(body.messages.at(-1).content.map(part => part.type), ['tool_result', 'tool_result', 'text'])
+    }
+  }
+  assert.equal(f.bodies.length, 4)
 })
 
-test('Anthropic explicit user adaptation keeps old content blocks as a prefix on retries and appended input', async t => {
-  const c = config('user')
+test('Anthropic instruction adaptation keeps old content blocks as a prefix on retries and appended input', async t => {
+  const c = config()
   const f = capture(t, c)
   const messages = [system('Base'), user('Question'), system('Skill instructions')]
   const original = JSON.stringify(messages)
@@ -69,19 +80,43 @@ test('Anthropic explicit user adaptation keeps old content blocks as a prefix on
   assert.deepEqual(blocks(f.bodies[1]).slice(0, oldBlocks.length), oldBlocks)
   assert.deepEqual(f.bodies[1].system, f.bodies[0].system)
   assert.ok(f.bodies[1].messages.every(message => message.role !== 'system'))
+  assert.deepEqual(f.bodies[1].messages.at(-1).content.map(part => part.text), [
+    'Lens instruction update:\nRecovery facts', 'Lens instruction update:\nAnother skill'
+  ])
   await f.send(next, { request: after, preparation: { cache_plan: after.cachePlan } })
   assert.deepEqual(f.bodies[2], f.bodies[1])
 })
 
-test('Anthropic model override adapts a late first system without inventing an initial header', async t => {
-  const c = config('native')
-  c.providers.openai.models['gpt-5'].lateSystemMessages = 'user'
-  const f = capture(t, c)
+test('Anthropic adapts a late first system without inventing an initial header', async t => {
+  const f = capture(t, config())
   const compiled = await f.send([user('Earlier history'), system('Late instructions')])
   assert.deepEqual(compiled.baseline.messages, [])
   assert.equal(f.bodies[0].system, undefined)
   assert.deepEqual(f.bodies[0].messages[0].content.map(part => part.text), ['Earlier history', 'Lens instruction update:\nLate instructions'])
-  assert.equal(new ConfigRuntime('.').validate(JSON.stringify(c)).valid, true)
-  c.providers.openai.adapter = '@ai-sdk/openai'
-  assert.equal(new ConfigRuntime('.').validate(JSON.stringify(c)).valid, false)
+})
+
+test('Anthropic keeps late instruction identities and cache hints through appended input and persisted replay', async t => {
+  const c = config()
+  c.providerPromptCache = { enabled: true, minimumEligiblePrefixTokens: 1, maximumBreakpoints: 4 }
+  c.providers.openai.promptCache = { mode: 'anthropic', ttl: '1h' }
+  const f = capture(t, c)
+  const messages = [system('Base'), user('Question'), {
+    ...system('Skill instructions'), contextItemId: 'skill-snapshot',
+    metadata: { purpose: 'skill', providerOptions: { anthropic: { cacheControl: { type: 'ephemeral', ttl: '1h' } } } }
+  }]
+  const original = JSON.stringify(messages)
+  const before = await f.send(messages)
+  assert.equal(before.cachePlan.historyIds[2], 'skill-snapshot')
+  assert.ok(before.cachePlan.breakpoints.includes(2))
+  const oldBlocks = f.bodies[0].messages[0].content
+  assert.deepEqual(oldBlocks.at(-1), { type: 'text', text: 'Lens instruction update:\nSkill instructions', cache_control: { type: 'ephemeral', ttl: '1h' } })
+  const previous = JSON.parse(JSON.stringify({ request: before, preparation: { cache_plan: before.cachePlan } }))
+  const next = [...messages, user('More input')]
+  const after = await f.send(next, previous)
+  assert.equal(JSON.stringify(messages), original)
+  assert.deepEqual(after.baseline, before.baseline)
+  assert.equal(after.cachePlan.entries[2].prefixDigest, before.cachePlan.entries[2].prefixDigest)
+  assert.deepEqual(f.bodies[1].messages[0].content.slice(0, oldBlocks.length), oldBlocks)
+  await f.send(next, JSON.parse(JSON.stringify({ request: after, preparation: { cache_plan: after.cachePlan } })))
+  assert.deepEqual(f.bodies[2], f.bodies[1])
 })

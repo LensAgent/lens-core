@@ -144,7 +144,6 @@ export const ConfigSchema = Type.Object({
   }, { additionalProperties: false }))),
   providers: Type.Record(Type.String({ minLength: 1 }), Type.Object({
     reasoningEfforts: Type.Optional(ReasoningEfforts),
-    lateSystemMessages: Type.Optional(Type.Union([Type.Literal('native'), Type.Literal('user')])),
     compactionThresholdTokens: Type.Optional(PositiveInteger),
     adapter: Type.Union([
       Type.Literal('@ai-sdk/openai'),
@@ -159,7 +158,6 @@ export const ConfigSchema = Type.Object({
     promptCache: Type.Optional(PromptCache),
     models: Type.Record(Type.String({ minLength: 1 }), Type.Object({
       reasoningEfforts: Type.Optional(ReasoningEfforts),
-      lateSystemMessages: Type.Optional(Type.Union([Type.Literal('native'), Type.Literal('user')])),
       contextWindowTokens: PositiveInteger,
       compactionThresholdTokens: Type.Optional(PositiveInteger),
       wireModel: Type.Optional(Type.String({ minLength: 1 })),

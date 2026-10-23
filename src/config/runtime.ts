@@ -245,9 +245,6 @@ function semanticIssues(config: HarnessConfig): Json[] {
       if (modelReasoningEfforts(config, `${providerId}/${modelId}`).length === 0) issue(`/providers/${providerId}/models/${modelId}/reasoningEfforts`, 'Declare reasoningEfforts on the Model or its Provider.')
       if (modelId.length === 0 || modelId.includes('\n')) issue(`/providers/${providerId}/models/${modelId}`, 'Model ID is invalid.')
       if (model.harnessProfile !== undefined && !profiles.has(model.harnessProfile)) issue(`/providers/${providerId}/models/${modelId}/harnessProfile`, 'Model Harness Profile does not exist.')
-      if ((model.lateSystemMessages ?? provider.lateSystemMessages) !== undefined && provider.adapter !== '@ai-sdk/anthropic') {
-        issue(`/providers/${providerId}/models/${modelId}/lateSystemMessages`, 'Late system message adaptation applies only to Anthropic.')
-      }
       if (provider.adapter === '@ai-sdk/openai-compatible' && model.harnessProfile !== undefined && config.modelHarnessProfiles?.[model.harnessProfile]?.semantics.reasoningStateRoundTrip === 'required') {
         issue(`/providers/${providerId}/models/${modelId}/harnessProfile`, 'This adapter cannot guarantee required reasoning state round trips.')
       }

@@ -46,7 +46,7 @@ test('image bytes reach all three Provider protocols after a complete parallel t
       { role: 'system', content: 'Instructions loaded after the image results' }
     ])
     const compiled = compileModelRequest(r, c)
-    assert.deepEqual(compiled.messages.map(m => m.role), ['system', 'user', 'assistant', 'tool', 'tool', 'user', 'system'])
+    assert.deepEqual(compiled.messages.map(m => m.role), ['system', 'user', 'assistant', 'tool', 'tool', 'user', adapter === '@ai-sdk/anthropic' ? 'user' : 'system'])
     assert.ok(!JSON.stringify(compiled).includes(png))
     assert.equal(compiled.messages.at(-2).content[1].image, 'lens-artifact:a')
     const snapshot = JSON.stringify(compiled)
@@ -56,7 +56,10 @@ test('image bytes reach all three Provider protocols after a complete parallel t
     assert.ok(JSON.stringify(body).includes(png), adapter)
     assert.ok(!JSON.stringify(body).includes('lens-artifact:'), adapter)
     assert.equal(JSON.stringify(compiled), snapshot, 'sending must not replace persisted references with bytes')
-    if (adapter === '@ai-sdk/anthropic') assert.equal(body.messages.at(-2).content.filter(p => p.type === 'image').length, 2)
+    if (adapter === '@ai-sdk/anthropic') {
+      assert.equal(body.messages.at(-1).content.filter(p => p.type === 'image').length, 2)
+      assert.equal(body.messages.at(-1).content.at(-1).text, 'Lens instruction update:\nInstructions loaded after the image results')
+    }
     else if (adapter === '@ai-sdk/openai') assert.equal(body.input.at(-2).content.filter(p => p.type === 'input_image').length, 2)
     else assert.equal(body.messages.at(-2).content.filter(p => p.type === 'image_url').length, 2)
   }
@@ -149,7 +152,8 @@ test('late system instructions preserve real HTTP message order and the restored
     assert.deepEqual(after.baseline.messages, before.baseline.messages, adapter)
     assert.equal(after.baseline.messages.length, 2)
     assert.deepEqual(after.cachePlan.historyIds, next.messages.map(m => m.contextItemId))
-    assert.deepEqual(after.messages.map(m => m.role), next.messages.map(m => m.role))
+    assert.deepEqual(after.messages.map(m => m.role), next.messages.map((m, index) =>
+      adapter === '@ai-sdk/anthropic' && index >= 2 && m.role === 'system' ? 'user' : m.role))
     assert.equal(compareCachePrefix(saved.preparation, after.cachePlan).unchangedPrefixMessages, first.messages.length)
     await assert.rejects(async () => { for await (const event of gateway.stream(next, c, after)) void event })
     const body = endpoint.body()
@@ -157,24 +161,31 @@ test('late system instructions preserve real HTTP message order and the restored
     const oldWire = adapter === '@ai-sdk/openai' ? priorBody.input : priorBody.messages
     assert.deepEqual(wire.slice(0, oldWire.length), oldWire, adapter)
     const text = message => typeof message.content === 'string' ? message.content : message.content.map(part => part.text).join('')
-    assert.equal(text(wire.at(-2)), 'Use the loaded skill', adapter)
-    assert.equal(text(wire.at(-1)), 'Loaded skill instructions', adapter)
-    assert.ok(['system', 'developer'].includes(wire.at(-1).role), adapter)
-    if (adapter === '@ai-sdk/anthropic') assert.deepEqual(body.system, priorBody.system)
+    if (adapter === '@ai-sdk/anthropic') {
+      assert.deepEqual(wire.at(-1).content.map(part => part.text), ['Use the loaded skill', 'Lens instruction update:\nLoaded skill instructions'])
+      assert.equal(wire.at(-1).role, 'user')
+      assert.deepEqual(body.system, priorBody.system)
+    } else {
+      assert.equal(text(wire.at(-2)), 'Use the loaded skill', adapter)
+      assert.equal(text(wire.at(-1)), 'Loaded skill instructions', adapter)
+      assert.ok(['system', 'developer'].includes(wire.at(-1).role), adapter)
+    }
   }
   const noHeader = compileModelRequest(request([{ role: 'user', content: 'history' }, { role: 'system', content: 'late instructions' }]), config())
   assert.deepEqual(noHeader.baseline.messages, [])
   assert.deepEqual(noHeader.messages.map(m => m.role), ['user', 'system'])
 })
 
-test('Anthropic rejects a late first system message before its SDK can move it into the header', async t => {
+test('Anthropic sends a late first system message as marked user content without hoisting', async t => {
+  t.mock.method(console, 'error', () => {})
   const endpoint = await server(t, res => { res.writeHead(400); res.end() })
   const c = config('@ai-sdk/anthropic')
   c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
   const r = request([{ role: 'user', content: 'Earlier history' }, { role: 'system', content: 'Late first instructions' }])
   const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
-  await assert.rejects(async () => { for await (const event of gateway.stream(r)) void event }, { code: 'MODEL_MESSAGE_ORDER_UNSUPPORTED' })
-  assert.equal(endpoint.body(), undefined)
+  await assert.rejects(async () => { for await (const event of gateway.stream(r)) void event })
+  assert.equal(endpoint.body().system, undefined)
+  assert.deepEqual(endpoint.body().messages[0].content.map(part => part.text), ['Earlier history', 'Lens instruction update:\nLate first instructions'])
 })
 
 test('Provider and Model configuration select explicit modes without guessing model names', () => {
