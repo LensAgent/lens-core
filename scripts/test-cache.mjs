@@ -38,15 +38,17 @@ test('image bytes reach all three Provider protocols after a complete parallel t
     const c = config(adapter, mode)
     c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
     const r = request([
+      { role: 'system', content: 'Base instructions' },
       { role: 'user', content: 'Compare images' },
       { role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'view_image', arguments: { path: 'one.png' } }, { id: 'b', name: 'view_image', arguments: { path: 'two.png' } }] },
       { role: 'tool', content: '{}', toolCallId: 'a', toolName: 'view_image', images: [image] },
-      { role: 'tool', content: '{}', toolCallId: 'b', toolName: 'view_image', images: [image] }
+      { role: 'tool', content: '{}', toolCallId: 'b', toolName: 'view_image', images: [image] },
+      { role: 'system', content: 'Instructions loaded after the image results' }
     ])
     const compiled = compileModelRequest(r, c)
-    assert.deepEqual(compiled.messages.map(m => m.role), ['user', 'assistant', 'tool', 'tool', 'user'])
+    assert.deepEqual(compiled.messages.map(m => m.role), ['system', 'user', 'assistant', 'tool', 'tool', 'user', 'system'])
     assert.ok(!JSON.stringify(compiled).includes(png))
-    assert.equal(compiled.messages.at(-1).content[1].image, 'lens-artifact:a')
+    assert.equal(compiled.messages.at(-2).content[1].image, 'lens-artifact:a')
     const snapshot = JSON.stringify(compiled)
     const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'), artifacts)
     await assert.rejects(async () => { for await (const event of gateway.stream(r, c, compiled)) void event })
@@ -54,9 +56,9 @@ test('image bytes reach all three Provider protocols after a complete parallel t
     assert.ok(JSON.stringify(body).includes(png), adapter)
     assert.ok(!JSON.stringify(body).includes('lens-artifact:'), adapter)
     assert.equal(JSON.stringify(compiled), snapshot, 'sending must not replace persisted references with bytes')
-    if (adapter === '@ai-sdk/anthropic') assert.equal(body.messages.at(-1).content.filter(p => p.type === 'image').length, 2)
-    else if (adapter === '@ai-sdk/openai') assert.equal(body.input.at(-1).content.filter(p => p.type === 'input_image').length, 2)
-    else assert.equal(body.messages.at(-1).content.filter(p => p.type === 'image_url').length, 2)
+    if (adapter === '@ai-sdk/anthropic') assert.equal(body.messages.at(-2).content.filter(p => p.type === 'image').length, 2)
+    else if (adapter === '@ai-sdk/openai') assert.equal(body.input.at(-2).content.filter(p => p.type === 'input_image').length, 2)
+    else assert.equal(body.messages.at(-2).content.filter(p => p.type === 'image_url').length, 2)
   }
 })
 async function server(t, respond) {
@@ -99,7 +101,7 @@ test('eligibility uses cumulative prefix tokens and never exceeds configured bre
   assert.deepEqual(compileModelRequest(r, c).cachePlan.breakpoints, [])
 })
 
-test('prefix comparison preserves earlier reuse on append and snip, invalidates system/tool changes', () => {
+test('prefix comparison preserves appended system messages and detects earlier message or tool edits', () => {
   const r = request([...request().messages, { role: 'assistant', content: 'old long output' }, { role: 'user', content: 'tail' }])
   const previous = compileModelRequest(r, config()).cachePlan
   const append = compileModelRequest({ ...r, messages: [...r.messages, { role: 'assistant', content: 'new' }] }, config())
@@ -107,12 +109,72 @@ test('prefix comparison preserves earlier reuse on append and snip, invalidates 
   const edit = compileModelRequest({ ...r, messages: r.messages.map((m, i) => i === 2 ? { ...m, content: 'snip' } : m) }, config())
   assert.equal(compareCachePrefix({ cache_plan: previous }, edit.cachePlan).firstChangedMessage, 2)
   const system = compileModelRequest({ ...r, messages: [...r.messages, { role: 'system', content: 'new authority' }] }, config())
-  assert.equal(compareCachePrefix({ cache_plan: previous }, system.cachePlan).unchangedPrefixMessages, 1)
-  assert.ok(compareCachePrefix({ cache_plan: previous }, system.cachePlan).reasons.includes('system_change'))
-  assert.equal(system.messages[0].role, 'system')
+  assert.equal(compareCachePrefix({ cache_plan: previous }, system.cachePlan).unchangedPrefixMessages, 4)
+  assert.deepEqual(compareCachePrefix({ cache_plan: previous }, system.cachePlan).reasons, ['append'])
+  assert.equal(system.messages.at(-1).role, 'system')
+  const changedHeader = compileModelRequest({ ...r, messages: r.messages.map((m, i) => i === 0 ? { ...m, content: 'edited initial instructions' } : m) }, config())
+  assert.equal(compareCachePrefix({ cache_plan: previous }, changedHeader.cachePlan).unchangedPrefixMessages, 0)
+  assert.ok(compareCachePrefix({ cache_plan: previous }, changedHeader.cachePlan).reasons.includes('system_change'))
   const tools = compileModelRequest({ ...r, tools: [{ id: 'new', description: 'new', inputSchema: { type: 'object' } }] }, config())
   assert.equal(compareCachePrefix({ cache_plan: previous }, tools.cachePlan).unchangedPrefixMessages, 0)
   assert.equal(append.providerOptions.openai.promptCacheKey, edit.providerOptions.openai.promptCacheKey)
+})
+
+test('late system instructions preserve real HTTP message order and the restored initial header', async t => {
+  t.mock.method(console, 'error', () => {})
+  const endpoint = await server(t, res => {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
+  })
+  for (const adapter of ['@ai-sdk/anthropic', '@ai-sdk/openai', '@ai-sdk/openai-compatible']) {
+    const c = config(adapter)
+    c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+    const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+    const first = request([
+      { role: 'system', content: 'Base instructions', contextItemId: 'base' },
+      { role: 'system', content: 'Initial task instructions', contextItemId: 'initial' },
+      { role: 'user', content: 'Earlier request', contextItemId: 'user' },
+      { role: 'assistant', content: 'Earlier answer', contextItemId: 'answer' }
+    ])
+    const before = compileModelRequest(first, c)
+    await assert.rejects(async () => { for await (const event of gateway.stream(first, c, before)) void event })
+    const priorBody = endpoint.body()
+    const next = { ...first, messages: [...first.messages,
+      { role: 'system', content: 'Loaded skill instructions', contextItemId: 'skill', metadata: { purpose: 'skill' } },
+      { role: 'user', content: 'Use the loaded skill', contextItemId: 'next' }
+    ] }
+    const saved = JSON.parse(JSON.stringify({ request: before, preparation: { cache_plan: before.cachePlan } }))
+    const after = compileModelRequest(next, c, saved)
+    assert.equal(after.cachePlan.baselineRestored, true, adapter)
+    assert.deepEqual(after.baseline.messages, before.baseline.messages, adapter)
+    assert.equal(after.baseline.messages.length, 2)
+    assert.deepEqual(after.cachePlan.historyIds, next.messages.map(m => m.contextItemId))
+    assert.deepEqual(after.messages.map(m => m.role), next.messages.map(m => m.role))
+    assert.equal(compareCachePrefix(saved.preparation, after.cachePlan).unchangedPrefixMessages, first.messages.length)
+    await assert.rejects(async () => { for await (const event of gateway.stream(next, c, after)) void event })
+    const body = endpoint.body()
+    const wire = adapter === '@ai-sdk/openai' ? body.input : body.messages
+    const oldWire = adapter === '@ai-sdk/openai' ? priorBody.input : priorBody.messages
+    assert.deepEqual(wire.slice(0, oldWire.length), oldWire, adapter)
+    const text = message => typeof message.content === 'string' ? message.content : message.content.map(part => part.text).join('')
+    assert.equal(text(wire.at(-2)), 'Loaded skill instructions', adapter)
+    assert.equal(text(wire.at(-1)), 'Use the loaded skill', adapter)
+    assert.ok(['system', 'developer'].includes(wire.at(-2).role), adapter)
+    if (adapter === '@ai-sdk/anthropic') assert.deepEqual(body.system, priorBody.system)
+  }
+  const noHeader = compileModelRequest(request([{ role: 'user', content: 'history' }, { role: 'system', content: 'late instructions' }]), config())
+  assert.deepEqual(noHeader.baseline.messages, [])
+  assert.deepEqual(noHeader.messages.map(m => m.role), ['user', 'system'])
+})
+
+test('Anthropic rejects a late first system message before its SDK can move it into the header', async t => {
+  const endpoint = await server(t, res => { res.writeHead(400); res.end() })
+  const c = config('@ai-sdk/anthropic')
+  c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+  const r = request([{ role: 'user', content: 'Earlier history' }, { role: 'system', content: 'Late first instructions' }])
+  const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+  await assert.rejects(async () => { for await (const event of gateway.stream(r)) void event }, { code: 'MODEL_MESSAGE_ORDER_UNSUPPORTED' })
+  assert.equal(endpoint.body(), undefined)
 })
 
 test('Provider and Model configuration select explicit modes without guessing model names', () => {

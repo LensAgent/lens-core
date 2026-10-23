@@ -31,7 +31,7 @@ async function fixture(t) {
       return store.createCall(project.id, { workspaceId: workspace.id, agentId: agent.id, stepId: step.id, source: parentCallId ? 'program' : 'llm', ...(parentCallId ? { parentCallId } : {}), capabilityId: name, providerCallId: id, callOrdinal: parentCallId ? null : ordinal, arguments: {}, effect: 'read_only', state, ...(state === 'WAITING' ? { waitReason: 'user_input', policy: 'ask' } : {}) })
     },
     items() { return store.contextSource(project.id, agent.id).items },
-    prepare() { return new ContextEngine(store, { find: () => undefined }).prepare(project.id, agent.id, {}, 100000, resolveProfile({})) },
+    prepare() { return new ContextEngine(store, { find: () => undefined, list: () => [] }).prepare(project.id, agent.id, {}, 100000, resolveProfile({})) },
     async reopen() { await store.close(); db = openDatabase(root, 'test.db'); store = new Store(db, events) }
   }
 }
@@ -83,6 +83,28 @@ test('partial Yield keeps existing results and inserts missing results before la
   assert.equal(items.find(i => i.id === existing.id).content, existing.content)
   assert.ok(items.find(i => i.tool_call_id === 'a').ordinal < items.find(i => i.content === 'later message').ordinal)
   assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
+})
+
+test('restart appends its system ledger after the previously prepared complete history', async t => {
+  const f = await fixture(t)
+  f.batch([['done', 'system_echo']])
+  const call = f.call('done')
+  f.store.startCall(f.project.id, call.id)
+  f.store.completeCall(f.project.id, call.id, 'success', 'completed result')
+  f.store.yieldResults(f.project.id, f.agent.id, [call.id])
+  f.store.appendAssistantMessage(f.project.id, f.agent.id, f.run.step.id, 'Recorded progress')
+  const before = f.prepare().messages
+  await f.reopen()
+  f.store.recover()
+  const after = f.prepare().messages
+  assert.deepEqual(after.slice(0, before.length), before)
+  assert.equal(after.length, before.length + 1)
+  assert.equal(after.at(-1).role, 'system')
+  assert.equal(JSON.parse(after.at(-1).content).version, 'failed-attempt-side-effect-ledger-v1')
+  assert.doesNotThrow(() => assertContextBoundaries(after))
+  await f.reopen()
+  f.store.recover()
+  assert.deepEqual(f.prepare().messages, after)
 })
 
 test('reused wire IDs use source Steps and legacy unique batches remain recoverable', async t => {

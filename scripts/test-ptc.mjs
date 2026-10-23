@@ -93,7 +93,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
   const artifacts = options.image ? new ArtifactStore(root, 'artifacts', store, 'filesystem') : {
     async save(_, attachments) {
-      if (options.trailingTool) { assert.deepEqual(attachments, []); return [] }
+      if (options.trailingTool || options.stream) { assert.deepEqual(attachments, []); return [] }
       assert.fail('PTC must bypass Artifact storage')
     }
   }
@@ -106,6 +106,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
     async *stream(request) {
       requests.push(request)
       await options.onRequest?.({ store, project, agent, request, requests })
+      if (options.stream) { yield* options.stream({ request, requests }); return }
       assert.equal(request.programmaticToolCalling, undefined)
       assert.ok(request.tools.some(t => t.id === 'programmatic_tool_run'))
       if (requests.length === 1) {
@@ -118,11 +119,12 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const agents = new AgentRuntime(store, runtimeConfig, context, gateway, registry, calls, options.reviewer ?? {}, events)
   const kernel = new KernelAdapter(store, registry, runtimeConfig, () => {}, async () => ({}), async () => ({}), invocation => agents.executeProgram(invocation))
   for (const capability of kernelCapabilities(kernel)) registry.register(capability)
-  const definition = { id: 'large', title: 'Large', description: 'Large data', adapterId: 'test', effect: 'read_only', loadMode: 'eager', outputLimitBytes: 1, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
-  registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => ({ content: '中'.repeat(20000), ...(options.image ? { artifacts: [{ name: 'pixel.png', mediaType: 'image/png', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII=', 'base64') }] } : {}) }) } })
+  const definition = { id: 'large', title: 'Large', description: 'Large data', adapterId: 'test', effect: 'read_only', loadMode: options.deferred ? 'deferred' : 'eager', outputLimitBytes: 1, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
+  registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => ({ content: options.smallResult ? 'ok' : '中'.repeat(20000), ...(options.image ? { artifacts: [{ name: 'pixel.png', mediaType: 'image/png', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII=', 'base64') }] } : {}) }) } })
   const slow = { ...definition, id: 'slow' }
   registry.register({ definition: slow, manifest: capabilityManifest(slow), claims: () => [], adapter: { id: 'test', execute: async invocation => { await delay(10000, undefined, { signal: invocation.signal }); return { content: 'late' } } } })
   const assignment = { ask_user: 'read_only', slow: 'read_only', programmatic_tool_run: 'full_access', system_echo: 'read_only', large: 'read_only', ...policies }
+  if (options.nativeOnly) delete assignment.programmatic_tool_run
   const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: assignment, loadedCapabilities: Object.keys(assignment).filter(id => !options.initiallyUnloaded?.includes(id)) })
   if (options.onStart) {
     const start = store.startCall.bind(store)
@@ -368,4 +370,59 @@ test('loading a PTC capability affects the next frozen execution set without cha
   assert.ok(!attempts[0].capabilities.some(c => c.capability_id === 'large'))
   assert.ok(attempts[1].capabilities.some(c => c.capability_id === 'large'))
   assert.equal(attempts[0].preparation.cache_plan.toolsDigest, attempts[1].preparation.cache_plan.toolsDigest)
+})
+
+test('automatic discovery keeps native tools stable in default PTC, fixed native and native-only modes', async t => {
+  for (const mode of ['ptc', 'fixed', 'native']) {
+    await t.test(mode, async t => {
+      const steps = [
+        ['capability_search', { query: 'large' }],
+        mode === 'ptc' ? ['programmatic_tool_run', { program: 'return await tools.large({});' }] : ['large', {}]
+      ]
+      const f = await fixture(t, '', { capability_search: 'read_only' }, 3000, {
+        deferred: true, smallResult: true, initiallyUnloaded: ['large'], nativeOnly: mode === 'native',
+        ...(mode === 'fixed' ? { nativeCapabilities: ['capability_search', 'large'] } : {}),
+        async *stream({ requests }) {
+          const step = steps[requests.length - 1]
+          if (step) yield { type: 'tool', ordinal: 0, id: `call-${requests.length}`, name: step[0], arguments: step[1] }
+          else yield { type: 'text', text: 'finished' }
+          yield { type: 'end', reason: step ? 'tool-calls' : 'stop' }
+        }
+      })
+      assert.equal(f.requests.length, 3)
+      assert.equal(f.requests[0].tools.some(tool => tool.id === 'large'), mode !== 'ptc')
+      for (const request of f.requests.slice(1)) assert.deepEqual(request.tools, f.requests[0].tools)
+      const attempts = f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items.map(a => f.store.getAttempt(f.project.id, a.id)).reverse()
+      assert.ok(!attempts[0].capabilities.some(tool => tool.capability_id === 'large'))
+      assert.ok(attempts[1].capabilities.some(tool => tool.capability_id === 'large'))
+      assert.ok(attempts.every(attempt => attempt.preparation.cache_plan.toolsDigest === attempts[0].preparation.cache_plan.toolsDigest))
+      assert.equal(f.rows.find(call => call.capability_id === 'large').outcome, 'success')
+    })
+  }
+})
+
+test('fixed native disclosure does not authorize unloaded tools or expand when the PTC bridge loads', async t => {
+  const steps = [
+    ['large', {}],
+    ['capability_search', { query: 'programmatic_tool_run' }],
+    ['capability_search', { query: 'large' }],
+    ['programmatic_tool_run', { program: 'return await tools.large({});' }]
+  ]
+  const f = await fixture(t, '', { capability_search: 'read_only' }, 3000, {
+    nativeCapabilities: ['capability_search', 'large'], deferred: true, smallResult: true,
+    initiallyUnloaded: ['large', 'programmatic_tool_run'],
+    async *stream({ requests }) {
+      const step = steps[requests.length - 1]
+      if (step) yield { type: 'tool', ordinal: 0, id: `call-${requests.length}`, name: step[0], arguments: step[1] }
+      else yield { type: 'text', text: 'finished' }
+      yield { type: 'end', reason: step ? 'tool-calls' : 'stop' }
+    }
+  })
+  assert.equal(f.requests.length, 5)
+  assert.deepEqual(f.requests[0].tools.map(tool => tool.id), ['capability_search', 'large', 'programmatic_tool_run'])
+  for (const request of f.requests.slice(1)) assert.deepEqual(request.tools, f.requests[0].tools)
+  const calls = f.rows.filter(call => call.capability_id === 'large')
+  assert.equal(calls.length, 2)
+  assert.equal(f.store.getCall(f.project.id, calls[0].id).result.error_code, 'CAPABILITY_NOT_LOADED')
+  assert.equal(calls[1].outcome, 'success')
 })

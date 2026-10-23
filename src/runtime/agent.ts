@@ -266,7 +266,7 @@ export class AgentRuntime {
       ...role.providerRouting.fallback
     ]
     const executableTools = this.#modelTools(projectId, string(agent.id))
-    const manifestTools = this.#nativeTools(executableTools, configSnapshot.config)
+    const manifestTools = this.#nativeTools(this.#modelTools(projectId, string(agent.id), false), configSnapshot.config)
     let workingSource = prepared.source
     const preparedByModel = new Map<string, PreparedContext>()
     const compiledByModel = new Map<string, ReturnType<typeof compileModelRequest>>()
@@ -442,17 +442,24 @@ export class AgentRuntime {
   }
 
   #nativeTools(tools: readonly ModelTool[], config: ConfigSnapshot['config']): readonly ModelTool[] {
+    // Disclosure follows assignments, not loading. Discovery only extends the
+    // next attempt's executable set and must not rewrite the native tool prefix.
+    if (!tools.some((entry) => entry.id === 'programmatic_tool_run')) return tools
     const native = config.localPtc?.nativeCapabilities
-    if (native === undefined || !tools.some((entry) => entry.id === 'programmatic_tool_run')) return tools
-    return tools.filter((entry) => entry.id === 'programmatic_tool_run' || native.includes(entry.id))
+    return tools.filter((entry) => entry.id === 'programmatic_tool_run' ||
+      (native === undefined ? this.registry.get(entry.id).loadMode === 'eager' : native.includes(entry.id)))
   }
 
-  #modelTools(projectId: string, agentId: string): readonly ModelTool[] {
+  #modelTools(projectId: string, agentId: string, loadedOnly = true): readonly ModelTool[] {
     return this.store.listCapabilities(projectId, agentId)
-      .filter((entry) => entry.loaded === true)
+      .filter((entry) => !loadedOnly || entry.loaded === true)
       .flatMap((entry) => {
-        const definition = this.registry.find(string(entry.capability_id))
-        if (definition === undefined) return []
+        const capabilityId = string(entry.capability_id)
+        const definition = this.registry.find(capabilityId)
+        if (definition === undefined) {
+          if (capabilityId.startsWith('skill:')) return []
+          fail('CAPABILITY_MANIFEST_CHANGED', 409, `Assigned capability ${capabilityId} is no longer registered.`)
+        }
         return definition.kind === 'skill' ? null : {
           id: definition.id,
           description: definition.description,
@@ -748,14 +755,14 @@ export class AgentRuntime {
     const source = JSON.stringify({ messages: sourceMessages, ...(focus === undefined ? {} : { retention_focus: focus }) })
     const previousAgent = this.store.latestModelAttempt(projectId, agentId, 'agent')
     const previousMainRequest = record(previousAgent?.request)
-    const compactorTools = this.#nativeTools(this.#modelTools(projectId, agentId), configSnapshot.config)
+    const compactorTools = this.#nativeTools(this.#modelTools(projectId, agentId, false), configSnapshot.config)
     const compaction = configSnapshot.config.compaction
     let lastError: unknown
     for (const model of candidates) {
       signal.throwIfAborted()
       const resolved = this.gateway.resolve(model, configSnapshot.config)
-      const loaded = new Set(this.store.listCapabilities(projectId, agentId).filter((entry) => entry.loaded === true).map((entry) => entry.capability_id))
-      if (compactorTools.some((entry) => !loaded.has(entry.id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked during Compaction.')
+      const assigned = new Set(this.store.listCapabilities(projectId, agentId).map((entry) => entry.capability_id))
+      if (compactorTools.some((entry) => !assigned.has(entry.id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked during Compaction.')
       const main = this.gateway.resolve(string(prepared.source.agent.model), configSnapshot.config)
       const effort = resolveReasoningEffort(configSnapshot.config, model, role.modelReasoningEffort)
       const mainEffort = previousMainRequest?.reasoningEffort ?? resolveReasoningEffort(configSnapshot.config, string(prepared.source.agent.model), string(prepared.source.agent.model_reasoning_effort))

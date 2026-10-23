@@ -1151,15 +1151,23 @@ export class Store {
       const parentCapabilities = agent.parent_agent_id === null
         ? null
         : new Set(this.#all('SELECT capability_id FROM capability_assignments WHERE agent_id = ?', agent.parent_agent_id).map((row) => String(row.capability_id)))
+      const previousLoads = this.#all('SELECT capability_id, loaded_at FROM capability_loads WHERE agent_id = ? ORDER BY rowid', agentId)
+      const assigned = new Set(Object.keys(capabilities).filter((capabilityId) => parentCapabilities === null || parentCapabilities.has(capabilityId)))
+      const loaded = new Set(loadedCapabilities.filter((capabilityId) => assigned.has(capabilityId)))
+      this.#deactivateSkillInstructions(agentId, previousLoads.map((entry) => String(entry.capability_id)).filter((capabilityId) => !loaded.has(capabilityId)))
       this.#database.prepare('DELETE FROM capability_assignments WHERE agent_id = ?').run(agentId)
       const assign = this.#database.prepare('INSERT INTO capability_assignments(agent_id, capability_id, policy, assigned_at) VALUES (?, ?, ?, ?)')
       const load = this.#database.prepare('INSERT INTO capability_loads(agent_id, capability_id, loaded_at) VALUES (?, ?, ?)')
       const timestamp = now()
       for (const [capabilityId, policy] of Object.entries(capabilities)) {
-        if (parentCapabilities !== null && !parentCapabilities.has(capabilityId)) continue
+        if (!assigned.has(capabilityId)) continue
         assign.run(agentId, capabilityId, policy, timestamp)
-        if (loadedCapabilities.includes(capabilityId)) load.run(agentId, capabilityId, timestamp)
       }
+      for (const previous of previousLoads) {
+        const capabilityId = String(previous.capability_id)
+        if (loaded.delete(capabilityId)) load.run(agentId, capabilityId, previous.loaded_at)
+      }
+      for (const capabilityId of loaded) load.run(agentId, capabilityId, timestamp)
       return this.listCapabilities(projectId, agentId)
     })
   }
@@ -1172,7 +1180,10 @@ export class Store {
       const assignment = this.#database.prepare('SELECT 1 FROM capability_assignments WHERE agent_id = ? AND capability_id = ?').get(agentId, capabilityId)
       if (assignment === undefined) fail('CAPABILITY_NOT_ASSIGNED', 409, 'The Capability is not assigned to the Agent.')
       if (loaded) this.#database.prepare('INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) VALUES (?, ?, ?)').run(agentId, capabilityId, now())
-      else this.#database.prepare('DELETE FROM capability_loads WHERE agent_id = ? AND capability_id = ?').run(agentId, capabilityId)
+      else {
+        this.#database.prepare('DELETE FROM capability_loads WHERE agent_id = ? AND capability_id = ?').run(agentId, capabilityId)
+        this.#deactivateSkillInstructions(agentId, [capabilityId])
+      }
       return this.listCapabilities(projectId, agentId)
     })
   }
@@ -2122,6 +2133,32 @@ export class Store {
     })
   }
 
+  /** Materialize each load once, after the complete tool-result batch, in load order. */
+  syncSkillInstructions(projectId: string, agentId: string, skills: readonly { readonly capabilityId: string; readonly instructions: string }[]): void {
+    const source = this.contextSource(projectId, agentId)
+    const prompts = new Map(skills.map((skill) => [skill.capabilityId, skill.instructions]))
+    // Hidden snapshots still count: a user Context edit must not cause an automatic reload.
+    const snapshots = new Set(this.#all(`SELECT json_extract(metadata_json, '$.capability_id') AS capability_id FROM context_items
+      WHERE agent_id = ? AND json_extract(metadata_json, '$.purpose') = 'skill'
+      AND json_extract(metadata_json, '$.active') IS NOT 0`, agentId).map((row) => String(row.capability_id)))
+    const additions = this.#all('SELECT capability_id FROM capability_loads WHERE agent_id = ? ORDER BY rowid', agentId)
+      .flatMap((entry) => {
+        const capabilityId = String(entry.capability_id)
+        const instructions = prompts.get(capabilityId)
+        return snapshots.has(capabilityId) || instructions === undefined ? [] : [{ capabilityId, instructions }]
+      })
+    if (additions.length === 0) return
+    const messages = boundaryMessages(activeContextItems(source.items))
+    const boundaries = assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds })
+    if (boundaries.legalCuts.at(-1) !== messages.length) return
+    this.#write(projectId, refs(['agent', agentId]), () => {
+      for (const { capabilityId, instructions } of additions) {
+        this.#insertStandaloneContextMessage(agentId, 'system', instructions, 'message', now(),
+          { purpose: 'skill', capability_id: capabilityId, content_digest: digest(instructions) })
+      }
+    })
+  }
+
   getContextItem(projectId: string, contextItemId: string): Document {
     const row = this.#require('context_items', contextItemId)
     this.#ownedAgent(String(row.agent_id), projectId)
@@ -2899,7 +2936,10 @@ export class Store {
     for (const [capabilityId, policy] of Object.entries(input.capabilities)) {
       if (parentCapabilities !== null && !parentCapabilities.has(capabilityId)) continue
       assign.run(agentId, capabilityId, policy, timestamp)
-      if (input.loadedCapabilities.includes(capabilityId)) load.run(agentId, capabilityId, timestamp)
+    }
+    for (const capabilityId of new Set(input.loadedCapabilities)) {
+      if (input.capabilities[capabilityId] === undefined || parentCapabilities !== null && !parentCapabilities.has(capabilityId)) continue
+      load.run(agentId, capabilityId, timestamp)
     }
     this.#syncWorkingContext(agentId)
     return this.getAgent(projectId, agentId)
@@ -2978,6 +3018,15 @@ export class Store {
     }
     this.#touchContext(targetAgentId)
     return this.#all('SELECT * FROM context_items WHERE agent_id = ? ORDER BY ordinal', targetAgentId).map(doc)
+  }
+
+  #deactivateSkillInstructions(agentId: string, capabilityIds: readonly string[]): void {
+    const update = this.#database.prepare(`UPDATE context_items SET visible = 0, metadata_json = json_set(metadata_json, '$.active', json('false')),
+      revision = revision + 1, updated_at = ? WHERE agent_id = ? AND json_extract(metadata_json, '$.purpose') = 'skill'
+      AND json_extract(metadata_json, '$.capability_id') = ? AND json_extract(metadata_json, '$.active') IS NOT 0`)
+    let changed = false
+    for (const capabilityId of capabilityIds) changed = update.run(now(), agentId, capabilityId).changes > 0 || changed
+    if (changed) this.#touchContext(agentId)
   }
 
   #insertStandaloneContextMessage(agentId: string, role: 'system' | 'user' | 'assistant', content: string, kind: 'message' | 'compaction', timestamp: string, metadata: Json | null = null): void {

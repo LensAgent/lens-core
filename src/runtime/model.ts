@@ -175,6 +175,10 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const provider = config.providers[providerId]
   const model = provider?.models[modelId]
   if (provider === undefined || model === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
+  if (provider.adapter === '@ai-sdk/anthropic' && request.messages[0]?.role !== 'system' && request.messages.some((message) => message.role === 'system')) {
+    // This SDK hoists the first system block unless an initial header exists.
+    fail('MODEL_MESSAGE_ORDER_UNSUPPORTED', 400, 'Anthropic requires an initial system message to preserve later system instructions in their original position.')
+  }
   const profile = resolveProfile(config, model.harnessProfile)
   const reasoningEffort = request.reasoningEffort === null ? null : resolveReasoningEffort(config, request.model, request.reasoningEffort)
   const bodyOptions = reasoningBody(provider.adapter, reasoningEffort)
@@ -204,8 +208,10 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const routeDigest = digest({ providerId, model: model.wireModel ?? modelId, adapter: provider.adapter, options: provider.options as unknown as Json })
   const rawTools = request.tools.map(({ id, description, inputSchema, outputSchema }) => ({ id, description, inputSchema,
     ...(outputSchema === undefined ? {} : { outputSchema }) })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-  const systems = request.messages.filter((message) => message.role === 'system')
-  const logical = [...systems, ...imageMessages(request.messages.filter((message) => message.role !== 'system'))]
+  const logical = imageMessages(request.messages)
+  const firstHistory = logical.findIndex((message) => message.role !== 'system')
+  const headerLength = firstHistory < 0 ? logical.length : firstHistory
+  const systems = logical.slice(0, headerLength)
   const baselineSource = { systems: systems.map(({ role, content }) => ({ role, content })), tools: rawTools }
   const sourceDigest = digest(baselineSource as unknown as Json)
   const prior = record(previous?.request)
@@ -216,7 +222,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
     : { sourceDigest, messages: JSON.parse(canonicalize(baselineSource.systems)) as AiMessage[], tools: JSON.parse(canonicalize(rawTools)) as ModelTool[] }
   const definitions: CompiledTool[] = [...baseline.tools]
   const messages = JSON.parse(canonicalize([
-    ...baseline.messages, ...logical.filter((message) => message.role !== 'system').map(message => aiMessage(message, route))
+    ...baseline.messages, ...logical.slice(headerLength).map(message => aiMessage(message, route))
   ])) as AiMessage[]
   if (mode === 'openai-explicit') {
     for (const [index, message] of messages.entries()) {

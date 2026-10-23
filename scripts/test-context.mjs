@@ -68,6 +68,10 @@ test('Todo supports read/update/clear and persists without injecting its content
 function enableTodo(f) {
   f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'todo', 'workspace_write', 'now')").run(f.agent.id)
   f.db.prepare("INSERT INTO capability_loads VALUES (?, 'todo', 'now')").run(f.agent.id)
+  const adapter = new KernelAdapter(f.store, f.registry, {}, () => {}, async () => ({}), async () => ({}))
+  const definition = kernelCapabilities(adapter).find(entry => entry.definition.id === 'todo').definition
+  const previousFind = f.registry.find
+  f.registry.find = id => id === 'todo' ? definition : previousFind(id)
 }
 
 test('Todo reminder is a user message every 30000 new tokens, survives compact/restart, and never replays on retries', async t => {

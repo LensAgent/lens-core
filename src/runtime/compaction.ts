@@ -46,8 +46,10 @@ export function compactionRange(prepared: PreparedContext): { readonly ids: read
   }
   const covered = history.slice(0, cut)
   if (covered.length === 0) fail('COMPACTION_NOT_NEEDED', 409, 'No complete history block remains before the retained 5000-token tail.')
+  const coveredIds = new Set(covered.map((message) => message.contextItemId))
   return {
     ids: covered.map((message) => message.contextItemId as string),
-    messages: [...prepared.messages.filter((message) => message.contextItemId === undefined || (source.get(message.contextItemId)?.kind === 'message' && message.role === 'system')), ...covered]
+    messages: prepared.messages.filter((message) => message.contextItemId === undefined || coveredIds.has(message.contextItemId)
+      || (source.get(message.contextItemId)?.kind === 'message' && message.role === 'system'))
   }
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { assertContextBoundaries, assertContextTransition, contextBoundaries } from '../src/core/context-boundaries.ts'
+import { activeContextItems } from '../src/core/context.ts'
 import { compactionRange } from '../src/runtime/compaction.ts'
 import { AiModelGateway } from '../src/runtime/model.ts'
 
@@ -9,6 +10,40 @@ const { AbortController } = globalThis
 const batch = { contextItemId: 'batch', role: 'assistant', content: '', toolCalls: [{ id: 'a', name: 'echo', arguments: {} }, { id: 'b', name: 'echo', arguments: {} }] }
 const result = id => ({ contextItemId: `result-${id}`, role: 'tool', toolCallId: id, toolName: 'echo', content: 'ok' })
 const text = (id, content = 'text') => ({ contextItemId: id, role: 'user', content })
+
+test('active context preserves history order for system instructions and the current checkpoint', () => {
+  const items = [
+    { id: 'initial', role: 'system', kind: 'message', locked: true },
+    { id: 'old', role: 'user', kind: 'message', locked: true },
+    { id: 'previous-summary', role: 'assistant', kind: 'compaction', locked: true },
+    { id: 'summary', role: 'assistant', kind: 'compaction' },
+    { id: 'tail', role: 'user', kind: 'message' },
+    { id: 'skill', role: 'system', kind: 'message' },
+    { id: 'answer', role: 'assistant', kind: 'message' },
+    { id: 'ledger', role: 'system', kind: 'message' }
+  ].map((item, ordinal) => ({ ...item, ordinal, visible: true }))
+  assert.deepEqual(activeContextItems(items).map(item => item.id), ['initial', 'summary', 'tail', 'skill', 'answer', 'ledger'])
+  const legacy = [...items.filter(item => item.id !== 'summary'), items.find(item => item.id === 'summary')]
+  assert.deepEqual(activeContextItems(legacy).map(item => item.id), ['initial', 'summary', 'tail', 'skill', 'answer', 'ledger'])
+})
+
+test('compaction keeps retained system instructions in source order around complete tool groups', () => {
+  const messages = [
+    { role: 'system', content: 'Base instructions' },
+    { contextItemId: 'initial', role: 'system', content: 'Initial instructions' },
+    text('old', '古'.repeat(6000)),
+    { contextItemId: 'skill', role: 'system', content: 'Loaded skill' },
+    batch, result('a'), result('b'),
+    text('tail', '新'.repeat(6000)),
+    { contextItemId: 'later-skill', role: 'system', content: 'Later loaded skill' }
+  ]
+  const source = { items: messages.filter(m => m.contextItemId !== undefined).map(m => ({ id: m.contextItemId,
+    kind: m.toolCalls ? 'tool_calls' : m.role === 'tool' ? 'result' : 'message', role: m.role, turn_group_id: 'same-turn' })) }
+  const range = compactionRange({ source, messages })
+  assert.deepEqual(range.ids, ['old', 'batch', 'result-a', 'result-b'])
+  assert.deepEqual(range.messages, messages.filter(m => m.contextItemId !== 'tail'))
+  assert.doesNotThrow(() => assertContextBoundaries(range.messages))
+})
 
 test('parallel results may arrive out of order; only the complete batch has a cut', () => {
   const messages = [text('old'), batch, result('b'), result('a'), text('next')]

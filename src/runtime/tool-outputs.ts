@@ -27,7 +27,7 @@ const capability = ToolObject({
   effect: StringEnum(['read_only', 'workspace_write', 'external', 'full']), adapterId: id,
   loadMode: StringEnum(['eager', 'deferred']), outputLimitBytes: count,
   defaultAssignment: Type.Optional(StringEnum(['all_new_agents', 'configured', 'none'])),
-  kind: Type.Optional(StringEnum(['tool', 'slash_command', 'skill'])), promptText: Type.Optional(text)
+  kind: Type.Optional(StringEnum(['tool', 'slash_command', 'skill']))
 })
 
 export const kernelOutputs = {
@@ -50,7 +50,7 @@ export const kernelOutputs = {
     effective_from: Type.Literal('next_eligible_model_attempt') }),
   skill: Type.Union([
     ToolObject({ skills: Type.Array(ToolObject({ name: id, title: text, description: text, loaded: Type.Boolean() })) }),
-    ToolObject({ ...skillProperties, name: id, loaded: Type.Literal(true), file_list_sampled: Type.Literal(true),
+    ToolObject({ base_directory: id, files: Type.Array(text), name: id, loaded: Type.Literal(true), file_list_sampled: Type.Literal(true),
       effective_from: Type.Literal('next_eligible_model_attempt') })
   ]),
   get_system_time: ToolObject({ unix_ms: count,
