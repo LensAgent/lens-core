@@ -140,8 +140,8 @@ test('late system instructions preserve real HTTP message order and the restored
     await assert.rejects(async () => { for await (const event of gateway.stream(first, c, before)) void event })
     const priorBody = endpoint.body()
     const next = { ...first, messages: [...first.messages,
-      { role: 'system', content: 'Loaded skill instructions', contextItemId: 'skill', metadata: { purpose: 'skill' } },
-      { role: 'user', content: 'Use the loaded skill', contextItemId: 'next' }
+      { role: 'user', content: 'Use the loaded skill', contextItemId: 'next' },
+      { role: 'system', content: 'Loaded skill instructions', contextItemId: 'skill', metadata: { purpose: 'skill' } }
     ] }
     const saved = JSON.parse(JSON.stringify({ request: before, preparation: { cache_plan: before.cachePlan } }))
     const after = compileModelRequest(next, c, saved)
@@ -157,9 +157,9 @@ test('late system instructions preserve real HTTP message order and the restored
     const oldWire = adapter === '@ai-sdk/openai' ? priorBody.input : priorBody.messages
     assert.deepEqual(wire.slice(0, oldWire.length), oldWire, adapter)
     const text = message => typeof message.content === 'string' ? message.content : message.content.map(part => part.text).join('')
-    assert.equal(text(wire.at(-2)), 'Loaded skill instructions', adapter)
-    assert.equal(text(wire.at(-1)), 'Use the loaded skill', adapter)
-    assert.ok(['system', 'developer'].includes(wire.at(-2).role), adapter)
+    assert.equal(text(wire.at(-2)), 'Use the loaded skill', adapter)
+    assert.equal(text(wire.at(-1)), 'Loaded skill instructions', adapter)
+    assert.ok(['system', 'developer'].includes(wire.at(-1).role), adapter)
     if (adapter === '@ai-sdk/anthropic') assert.deepEqual(body.system, priorBody.system)
   }
   const noHeader = compileModelRequest(request([{ role: 'user', content: 'history' }, { role: 'system', content: 'late instructions' }]), config())
@@ -282,6 +282,51 @@ test('OpenAI explicit tool output breakpoints reach HTTP without changing older 
   assert.deepEqual(output.output[0].prompt_cache_breakpoint, { mode: 'explicit' })
 })
 
+test('OpenAI caches multimodal input blocks, excludes assistant output and sends the planned TTLs', async t => {
+  t.mock.method(console, 'error', () => {})
+  const endpoint = await server(t, res => {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
+  })
+  const c = config('@ai-sdk/openai', 'openai-explicit')
+  c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+  c.providers.openai.promptCache.ttl = '12h'
+  const artifacts = { store: { getArtifact: () => ({ media_type: 'image/png', size_bytes: 4 }) }, read: async () => Buffer.from([137, 80, 78, 71]) }
+  const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'), artifacts)
+  const r = request([
+    { role: 'system', content: 'Stable shared instructions' },
+    { role: 'user', content: 'Inspect the image', images: [{ projectId: 'p', artifactId: 'image' }] },
+    { role: 'assistant', content: 'Earlier answer' }
+  ])
+  const compiled = compileModelRequest(r, c)
+  assert.deepEqual(compiled.cachePlan.breakpoints, [0, 1])
+  assert.deepEqual(compiled.cachePlan.ttls, { 0: '12h', 1: '12h' })
+  assert.ok(compiled.cachePlan.candidates.some(candidate => candidate.ordinal === 2 && candidate.reason === 'unsupported_block'))
+  await assert.rejects(async () => { for await (const event of gateway.stream(r, c, compiled)) void event })
+  const body = endpoint.body()
+  assert.deepEqual(body.prompt_cache_options, { mode: 'explicit', ttl: '30m' })
+  assert.deepEqual(body.input[0].content[0].prompt_cache_breakpoint, { mode: 'explicit', ttl: '12h' })
+  assert.equal(body.input[1].content.at(-1).type, 'input_image')
+  assert.deepEqual(body.input[1].content.at(-1).prompt_cache_breakpoint, { mode: 'explicit', ttl: '12h' })
+  assert.ok(!JSON.stringify(body.input[2]).includes('prompt_cache_breakpoint'))
+
+  r.messages[1].metadata = { providerOptions: { openai: { promptCacheBreakpoint: { mode: 'explicit', ttl: '30m' } } } }
+  const mixed = compileModelRequest(r, c)
+  assert.deepEqual(mixed.cachePlan.ttls, { 0: '12h', 1: '30m' })
+  await assert.rejects(async () => { for await (const event of gateway.stream(r, c, mixed)) void event })
+  assert.deepEqual(endpoint.body().input[1].content.at(-1).prompt_cache_breakpoint, { mode: 'explicit' })
+
+  r.messages[1].metadata.providerOptions.openai.promptCacheBreakpoint.ttl = '5m'
+  const invalid = compileModelRequest(r, c)
+  assert.ok(!invalid.cachePlan.breakpoints.includes(1))
+  assert.ok(invalid.cachePlan.candidates.some(candidate => candidate.ordinal === 1 && candidate.reason === 'invalid_user_mark'))
+  const { ConfigRuntime } = await import('../src/config/runtime.ts')
+  assert.equal(new ConfigRuntime('.').validate(JSON.stringify(c)).valid, true)
+  c.providers.openai.adapter = '@ai-sdk/anthropic'
+  c.providers.openai.promptCache.mode = 'anthropic'
+  assert.equal(new ConfigRuntime('.').validate(JSON.stringify(c)).valid, false)
+})
+
 test('semantic cuts and user marks share budget without splitting a parallel tool batch', () => {
   const c = config('@ai-sdk/anthropic', 'anthropic')
   const r = request([
@@ -328,7 +373,7 @@ test('OpenAI previous boundaries require matching prefixes and obey current cach
   const saved = { preparation: { cache_plan: before.cachePlan } }
   const next = { ...initial, messages: [...initial.messages, { role: 'user', content: 'next' }] }
   const selected = compiled => compiled.cachePlan.candidates.find(x => x.kind === 'previous_prefix')
-  assert.equal(selected(compileModelRequest(next, c, saved)).ordinal, 2)
+  assert.equal(selected(compileModelRequest(next, c, saved)).ordinal, 1)
   for (const [index, expected] of [[2, 1], [1, 0], [0, undefined]]) {
     const edited = { ...next, messages: next.messages.map((m, i) => i === index ? { ...m, content: 'edited' } : m) }
     assert.equal(selected(compileModelRequest(edited, c, saved))?.ordinal, expected)
@@ -359,7 +404,7 @@ test('manual cache marks take precedence over previous and moving boundaries', (
   c.providerPromptCache.maximumBreakpoints = 1
   next.messages[1].metadata = { providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }
   const invalid = compileModelRequest(next, c, saved)
-  assert.deepEqual(invalid.cachePlan.breakpoints, [2])
+  assert.deepEqual(invalid.cachePlan.breakpoints, [3])
   assert.ok(invalid.cachePlan.candidates.some(x => x.kind === 'user_mark' && x.reason === 'user_mark_provider_mismatch'))
 })
 
@@ -375,7 +420,7 @@ test('automatic cache boundaries preserve tools and stable system layers before 
   r.tools = [{ id: 'echo', description: 'Echo', inputSchema: { type: 'object' } }]
   for (const [adapter, mode, points] of [
     ['@ai-sdk/anthropic', 'anthropic', [-1, 0, 1, 5]],
-    ['@ai-sdk/openai', 'openai-explicit', [0, 1, 4, 5]]
+    ['@ai-sdk/openai', 'openai-explicit', [0, 1, 2, 4]]
   ]) {
     const c = config(adapter, mode)
     const first = compileModelRequest(r, c)
@@ -403,19 +448,23 @@ test('OpenAI can reuse a compactor boundary independently of the restored agent 
   assert.ok(!compacted.cachePlan.candidates.some(x => x.kind === 'previous_prefix' && x.ordinal > 0))
 })
 
-test('Anthropic keeps a previously written anchor beyond 20 actual content blocks', () => {
+test('Anthropic counts parallel tool runs once and anchors the previous prefix at 20 positions', () => {
   const c = config('@ai-sdk/anthropic', 'anthropic')
   c.providerPromptCache.maximumBreakpoints = 2
   const base = request()
   const before = compileModelRequest(base, c)
   const calls = Array.from({ length: 25 }, (_, i) => ({ id: `call${i}`, name: 'echo', arguments: {} }))
-  const next = { ...base, messages: [...base.messages,
+  const parallel = { ...base, messages: [...base.messages,
     { role: 'assistant', content: '', toolCalls: calls },
     ...calls.map(call => ({ role: 'tool', content: 'result', toolCallId: call.id, toolName: call.name }))] }
+  const grouped = compileModelRequest(parallel, c, { preparation: { cache_plan: before.cachePlan } })
+  assert.equal(grouped.cachePlan.entries.at(-1).blocks - before.cachePlan.entries.at(-1).blocks, 2)
+  assert.ok(!grouped.cachePlan.candidates.some(x => x.kind === 'lookback_anchor'))
+  const next = { ...parallel, messages: [...parallel.messages, ...Array.from({ length: 18 }, (_, i) => ({ role: 'user', content: `follow-up ${i}` }))] }
   const after = compileModelRequest(next, c, { request: before, preparation: { cache_plan: before.cachePlan } })
   assert.deepEqual(after.cachePlan.breakpoints, [1, next.messages.length - 1])
   assert.ok(after.cachePlan.candidates.some(x => x.kind === 'lookback_anchor' && x.ordinal === 1 && x.status === 'applied'))
-  assert.ok(after.cachePlan.entries.at(-1).blocks - before.cachePlan.entries.at(-1).blocks > 20)
+  assert.equal(after.cachePlan.entries.at(-1).blocks - before.cachePlan.entries.at(-1).blocks, 20)
   c.providerPromptCache.maximumBreakpoints = 1
   const limited = compileModelRequest(next, c, { preparation: { cache_plan: before.cachePlan } })
   assert.deepEqual(limited.cachePlan.breakpoints, [1])

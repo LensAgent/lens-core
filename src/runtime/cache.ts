@@ -1,5 +1,8 @@
 import { assertContextBoundaries } from '../core/context-boundaries.js'
-import type { Json, ModelMessage } from '../core/domain.js'
+import { fail, type Json, type ModelMessage } from '../core/domain.js'
+import type { ModelMessage as AiMessage } from 'ai'
+
+export type CacheTtl = '5m' | '1h' | '30m' | '12h'
 
 export interface PrefixEntry {
   readonly ordinal: number
@@ -14,10 +17,64 @@ export interface CacheCandidate {
   readonly reason: string | null
 }
 
+/** Anthropic counts consecutive client tool-use/result runs as one lookback position.
+ * Match the SDK's user/tool and assistant grouping, including tool-use reordering
+ * within each thinking-delimited assistant segment. Tool definitions are external.
+ */
+export function anthropicCachePositions(messages: readonly AiMessage[]): readonly number[] {
+  let count = 0
+  let group: 'system' | 'user' | 'assistant' | undefined
+  let assistantTools = false
+  let resultRun = false
+  return messages.map((message) => {
+    const nextGroup = message.role === 'tool' ? 'user' : message.role
+    if (nextGroup !== group) {
+      assistantTools = false
+      resultRun = false
+      group = nextGroup
+    }
+    if (message.role === 'system') {
+      const changes = message.providerOptions?.anthropic?.toolChanges
+      if (changes !== undefined && !Array.isArray(changes)) fail('MODEL_CACHE_POSITION_UNSUPPORTED', 400, 'Anthropic system tool changes must be an array.')
+      count += (message.content !== '' || !changes?.length ? 1 : 0) + (changes?.length ?? 0)
+    } else if (typeof message.content === 'string') {
+      count += 1
+      resultRun = false
+    } else {
+      for (const part of message.content) {
+        if (part.type === 'tool-approval-request' || part.type === 'tool-approval-response') continue
+        if (part.type === 'text') {
+          if (part.text === '' && (message.role === 'user' || part.providerOptions === undefined)) continue
+          count += 1
+          resultRun = false
+        } else if (part.type === 'image' || (part.type === 'file' && message.role === 'user')) {
+          count += 1
+          resultRun = false
+        } else if (part.type === 'reasoning') {
+          const metadata = part.providerOptions?.anthropic
+          if (typeof metadata?.signature === 'string' || typeof metadata?.redactedData === 'string') {
+            count += 1
+            assistantTools = false
+          }
+        } else if (part.type === 'tool-call' && part.providerExecuted !== true) {
+          if (!assistantTools) count += 1
+          assistantTools = true
+        } else if (part.type === 'tool-result' && message.role === 'tool') {
+          if (!resultRun) count += 1
+          resultRun = true
+        } else {
+          fail('MODEL_CACHE_POSITION_UNSUPPORTED', 400, `Cannot determine Anthropic cache positions for ${message.role} ${part.type}.`)
+        }
+      }
+    }
+    return count
+  })
+}
+
 /** Select semantic cuts, never an interior of a tool protocol group. */
 export function selectCacheBreakpoints(messages: readonly ModelMessage[], entries: readonly PrefixEntry[], options: {
   readonly mode: string; readonly maximum: number; readonly minimum: number
-  readonly positions: readonly string[]; readonly supported: readonly boolean[]; readonly toolsTokens: number; readonly hasTools: boolean; readonly ttl: '5m' | '1h'
+  readonly positions: readonly string[]; readonly supported: readonly boolean[]; readonly toolsTokens: number; readonly hasTools: boolean; readonly ttl: CacheTtl
   readonly previous?: Json | undefined
 }) {
   const legal = new Set(assertContextBoundaries(messages).legalCuts)
@@ -47,7 +104,7 @@ export function selectCacheBreakpoints(messages: readonly ModelMessage[], entrie
       const current = entries[value]
       if (current === undefined || old?.prefixDigest !== current.prefixDigest) continue
       // OpenAI needs an explicit lookup boundary; Anthropic needs an anchor beyond its lookback window.
-      if (options.mode === 'openai-explicit' || (options.mode === 'anthropic' && last.blocks - current.blocks > 20)) {
+      if (options.mode === 'openai-explicit' || (options.mode === 'anthropic' && last.blocks - current.blocks >= 20)) {
         previousPrefix = Math.max(previousPrefix, value)
       }
     }
@@ -61,7 +118,7 @@ export function selectCacheBreakpoints(messages: readonly ModelMessage[], entrie
     const entry = entries[candidate.ordinal]
     const explicit = options.mode === 'anthropic' || options.mode === 'openai-explicit'
     const mark = message === undefined ? undefined : cacheMark(message, options.mode)
-    let reason = !explicit ? 'cache_mode' : candidate.kind === 'user_mark' && mark?.error !== null ? mark?.error ?? 'invalid_user_mark' : !legal.has(candidate.ordinal + 1) ? 'inside_tool_group'
+    let reason = !explicit ? 'cache_mode' : mark !== undefined && mark.error !== null ? mark.error : !legal.has(candidate.ordinal + 1) ? 'inside_tool_group'
       : candidate.ordinal === -1 ? (options.mode !== 'anthropic' || !options.positions.includes('tool') ? 'unsupported_position' : options.toolsTokens < options.minimum ? 'below_minimum' : selected.size >= options.maximum ? 'breakpoint_budget' : null)
       : !options.supported[candidate.ordinal] ? 'unsupported_block'
       : !options.positions.includes(message?.role === 'system' ? 'system' : 'message') ? 'unsupported_position'
@@ -81,10 +138,11 @@ export function selectCacheBreakpoints(messages: readonly ModelMessage[], entrie
     if (reason === null) selected.add(candidate.ordinal)
   }
   const breakpoints = [...selected].sort((a, b) => a - b)
-  const ttls: Record<string, '5m' | '1h'> = {}
+  const ttls: Record<string, CacheTtl> = {}
   for (const ordinal of breakpoints) {
     const explicitTtl = (index: number) => messages[index] === undefined ? undefined : cacheMark(messages[index], options.mode).ttl
-    ttls[ordinal] = breakpoints.some((index) => index <= ordinal && explicitTtl(index) === '5m') ? '5m'
+    ttls[ordinal] = options.mode === 'openai-explicit' ? explicitTtl(ordinal) ?? options.ttl
+      : breakpoints.some((index) => index <= ordinal && explicitTtl(index) === '5m') ? '5m'
       : breakpoints.some((index) => index >= ordinal && explicitTtl(index) === '1h') ? '1h' : options.ttl
   }
   return { breakpoints, candidates: reports, ttls }
@@ -97,7 +155,7 @@ export function userCacheMark(message: ModelMessage): boolean {
   return message.metadata?.cache_prefix === true || anthropic?.cacheControl !== undefined || anthropic?.cache_control !== undefined || openai?.promptCacheBreakpoint !== undefined
 }
 
-export function cacheMark(message: ModelMessage, mode: string): { error: string | null; ttl?: '5m' | '1h' } {
+export function cacheMark(message: ModelMessage, mode: string): { error: string | null; ttl?: CacheTtl } {
   const options = record(message.metadata?.providerOptions)
   const anthropic = record(options?.anthropic)
   const openai = record(options?.openai)
@@ -109,7 +167,11 @@ export function cacheMark(message: ModelMessage, mode: string): { error: string 
     if (value?.type !== 'ephemeral' || (value.ttl !== undefined && value.ttl !== '5m' && value.ttl !== '1h')) return { error: 'invalid_user_mark' }
     return { error: null, ...(value.ttl === undefined ? {} : { ttl: value.ttl }) }
   }
-  if (point !== undefined && (mode !== 'openai-explicit' || record(point)?.mode !== 'explicit')) return { error: 'invalid_user_mark' }
+  if (point !== undefined) {
+    const value = record(point)
+    if (mode !== 'openai-explicit' || value?.mode !== 'explicit' || (value.ttl !== undefined && value.ttl !== '30m' && value.ttl !== '12h')) return { error: 'invalid_user_mark' }
+    return { error: null, ...(value.ttl === undefined ? {} : { ttl: value.ttl }) }
+  }
   return { error: null }
 }
 

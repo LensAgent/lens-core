@@ -12,7 +12,7 @@ const PromptCache = Type.Object({
   minimumEligiblePrefixTokens: Type.Optional(PositiveInteger),
   maximumBreakpoints: Type.Optional(Type.Integer({ minimum: 0, maximum: 4 })),
   positions: Type.Optional(Type.Array(Type.Union([Type.Literal('system'), Type.Literal('message'), Type.Literal('tool')]), { uniqueItems: true })),
-  ttl: Type.Optional(Type.Union([Type.Literal('5m'), Type.Literal('1h'), Type.Literal('30m')])),
+  ttl: Type.Optional(Type.Union([Type.Literal('5m'), Type.Literal('1h'), Type.Literal('30m'), Type.Literal('12h')])),
   retention: Type.Optional(Type.Union([Type.Literal('in_memory'), Type.Literal('24h')]))
 }, { additionalProperties: false })
 const Routing = Type.Object({
@@ -144,6 +144,7 @@ export const ConfigSchema = Type.Object({
   }, { additionalProperties: false }))),
   providers: Type.Record(Type.String({ minLength: 1 }), Type.Object({
     reasoningEfforts: Type.Optional(ReasoningEfforts),
+    lateSystemMessages: Type.Optional(Type.Union([Type.Literal('native'), Type.Literal('user')])),
     compactionThresholdTokens: Type.Optional(PositiveInteger),
     adapter: Type.Union([
       Type.Literal('@ai-sdk/openai'),
@@ -158,6 +159,7 @@ export const ConfigSchema = Type.Object({
     promptCache: Type.Optional(PromptCache),
     models: Type.Record(Type.String({ minLength: 1 }), Type.Object({
       reasoningEfforts: Type.Optional(ReasoningEfforts),
+      lateSystemMessages: Type.Optional(Type.Union([Type.Literal('native'), Type.Literal('user')])),
       contextWindowTokens: PositiveInteger,
       compactionThresholdTokens: Type.Optional(PositiveInteger),
       wireModel: Type.Optional(Type.String({ minLength: 1 })),

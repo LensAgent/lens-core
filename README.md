@@ -74,6 +74,16 @@ edit 最多 128 个替换项，patch 最多 128 个块；输入文本总量、�
 
 工作区 Skill 可位于 `skills/`、`.agents/skills/` 或 `.codex/skills/` 下的子目录。`SKILL.md` 可用 YAML 前置元数据声明 `name` 和 `description`；没有元数据时沿用目录名称和正文标题。文件资源仅在实际加载该 Skill 时枚举，目录刷新不重复扫描所有资源。工作区仍须通过共享文件系统验证。
 
+## SDK 输入与缓存
+
+OpenAI Responses 和 OpenAI-compatible Chat 保留消息原有顺序。Anthropic 的原生后置 system 必须位于 user 或完整工具结果组之后，并紧接 assistant 或结束请求；不合法的位置会在发送前报错。Provider 或 Model 可显式设置 `lateSystemMessages: "user"`，把后置控制指令原位转换为带来源标记的 user 内容，适配任意追加顺序；这会降低其 API 层权限，不再是原生 system。默认值为 `"native"`，Model 设置优先于 Provider，初始 system 提示在两种模式下均保留。该选项只适用于 Anthropic。
+
+原生工具名使用三种协议共同支持的 ASCII 字符集和 64 字符上限。不符合要求的内部能力 ID（例如 MCP ID）采用稳定摘要别名发送，描述中保留能力 ID 以便识别；流式调用、持久化历史和执行权限仍使用原内部 ID，加载顺序不会改变别名。
+
+OpenAI 显式缓存只在可发送的输入内容块上放断点，包括用户图片和工具结果，不把 assistant 输出当作可写断点。`promptCache` 的 `openai-explicit` 模式支持 `ttl: "30m"` 或 `"12h"`；当前 SDK 的请求级寿命仍为 30m，12h 通过逐断点覆盖发送。诊断记录对应实际断点寿命，不支持的手工寿命会明确拒绝。是否支持显式缓存由配置声明，不根据模型名推断。
+
+Anthropic 缓存按其回溯位置计数：连续工具调用、连续工具结果各算一个位置，在新增位置达到 20 时保留匹配的旧前缀锚点。缓存统计沿用 Provider 返回的读写计数，未返回的值保持未知；本地前缀一致不能代替在线命中证据。
+
 ## 网页工具
 
 `web_search` 接受 `query`，并支持 `num_results`（1–50）、`livecrawl`（`fallback` / `preferred`）、`type`（`auto` / `fast` / `deep`）和 `context_max_characters`（1–1048576）。搜索使用公共搜索服务，返回带来源的检索文本；总超时 25 秒。
