@@ -76,9 +76,10 @@ export class Store {
   readonly #warming = new Map<string, StorageCursor>()
   readonly #cooling: StorageCursor = { field: 0, rowid: 0 }
   #maintenanceTimer: ReturnType<typeof setInterval> | undefined
-  #warmingTimer: ReturnType<typeof setImmediate> | undefined
+  #maintenanceImmediate: ReturnType<typeof setImmediate> | undefined
   #maintenanceJob: Promise<{ cooled: number; warmed: number }> | undefined
   #maintenanceError: string | null = null
+  #checkpointPending = false
   #initializing = true
   #closed = false
 
@@ -119,7 +120,7 @@ export class Store {
     })()
     this.#initializing = false
     if (interval > 0) {
-      this.#maintenanceTimer = setInterval(() => { void this.maintainStorage().catch(() => {}) }, interval)
+      this.#maintenanceTimer = setInterval(() => { this.#runStorageMaintenance() }, interval)
       this.#maintenanceTimer.unref()
     }
   }
@@ -127,7 +128,7 @@ export class Store {
   async close(): Promise<void> {
     this.#closed = true
     clearInterval(this.#maintenanceTimer)
-    clearImmediate(this.#warmingTimer)
+    clearImmediate(this.#maintenanceImmediate)
     try {
       await this.#maintenanceJob
     } finally {
@@ -151,7 +152,7 @@ export class Store {
       throw error
     }).finally(() => {
       this.#maintenanceJob = undefined
-      if (this.#warming.size > 0 && this.#maintenanceError === null) this.#scheduleWarming()
+      if (this.#warming.size > 0 && this.#maintenanceError === null) this.#scheduleStorageMaintenance()
     })
     return this.#maintenanceJob
   }
@@ -215,16 +216,30 @@ export class Store {
         else result.warmed++
       }
     }
+    const freePages = Number(this.#database.pragma('freelist_count', { simple: true }))
+    this.#checkpointPending ||= result.cooled + result.warmed > 0 || freePages > 0
+    if (!this.#closed && this.#checkpointPending) {
+      if (freePages > 0) this.#database.pragma('incremental_vacuum(64)')
+      // Readers may pin WAL pages. PASSIVE never waits for them; future batches retry reclamation.
+      const checkpoint = this.#database.pragma('wal_checkpoint(PASSIVE)') as readonly { readonly log: number; readonly checkpointed: number }[]
+      this.#checkpointPending = checkpoint.some(entry => entry.checkpointed < entry.log)
+    }
     return result
   }
 
-  #scheduleWarming(): void {
-    if (this.#closed || this.#warmingTimer !== undefined) return
-    this.#warmingTimer = setImmediate(() => {
-      this.#warmingTimer = undefined
-      void this.maintainStorage().catch(() => {})
+  #runStorageMaintenance(): void {
+    void this.maintainStorage().then(result => {
+      if (result.cooled + result.warmed > 0) this.#scheduleStorageMaintenance()
+    }).catch(() => {})
+  }
+
+  #scheduleStorageMaintenance(): void {
+    if (this.#closed || this.#maintenanceImmediate !== undefined) return
+    this.#maintenanceImmediate = setImmediate(() => {
+      this.#maintenanceImmediate = undefined
+      this.#runStorageMaintenance()
     })
-    this.#warmingTimer.unref()
+    this.#maintenanceImmediate.unref()
   }
 
   #touchStorage(scope: string): void {
@@ -244,7 +259,7 @@ export class Store {
     }
     if (this.#coldScopes.has(scope)) {
       if (!this.#warming.has(scope)) this.#warming.set(scope, { field: 0, rowid: 0 })
-      this.#scheduleWarming()
+      this.#scheduleStorageMaintenance()
     }
   }
 

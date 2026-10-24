@@ -64,6 +64,7 @@ test('old versions and inconsistent payload schemas are rejected before the data
 
   const malformedPath = join(root, 'malformed.db')
   const malformed = new Database(malformedPath)
+  malformed.pragma('auto_vacuum = INCREMENTAL')
   malformed.exec(schema.replace('content ANY NOT NULL', 'content TEXT NOT NULL'))
   malformed.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
   malformed.close()
@@ -71,6 +72,15 @@ test('old versions and inconsistent payload schemas are rejected before the data
   const inspect = new Database(malformedPath, { readonly: true })
   assert.equal(inspect.prepare('PRAGMA table_info(messages)').all().find(column => column.name === 'content').type, 'TEXT')
   inspect.close()
+
+  const noReclamationPath = join(root, 'without-reclamation.db')
+  const noReclamation = new Database(noReclamationPath)
+  noReclamation.exec(schema)
+  noReclamation.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
+  noReclamation.close()
+  const noReclamationBytes = await readFile(noReclamationPath)
+  assert.throws(() => openDatabase(root, noReclamationPath), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
+  assert.deepEqual(await readFile(noReclamationPath), noReclamationBytes)
 })
 
 test('all database payloads support hot TEXT, cold BLOB and logical export rebuild', async t => {

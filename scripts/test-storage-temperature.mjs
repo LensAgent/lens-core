@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { test } from 'node:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import Database from 'better-sqlite3'
 import { EventBus } from '../src/runtime/events.ts'
 import { compressBytesAsync, decodeText } from '../src/store/compression.ts'
 import { openDatabase } from '../src/store/database.ts'
@@ -219,4 +220,65 @@ test('periodic maintenance runs while Store is alive and reports compression fai
   await assert.rejects(failed.maintain(), /controlled compression failure/)
   assert.equal(failed.type(), 'text')
   assert.equal(failed.store.storageMaintenanceStatus().last_error, 'controlled compression failure')
+})
+
+test('idle cooling reclaims physical pages incrementally without a foreground full VACUUM', async t => {
+  const f = await fixture(t)
+  assert.equal(f.db.pragma('auto_vacuum', { simple: true }), 2)
+  f.store.enqueueMessage(f.project.id, f.first.agent.id, 'compressible 中文 paragraph\n'.repeat(50000))
+  const state = f.store.exportState()
+  const revision = f.store.stateRevision()
+  f.db.pragma('wal_checkpoint(TRUNCATE)')
+  const before = (await stat(f.db.name)).size
+  f.setClock(101)
+  const result = await f.maintain()
+  assert.ok(result.cooled > 0)
+  const initialFree = f.db.pragma('freelist_count', { simple: true })
+  assert.ok(initialFree > 64, 'sample leaves more than a single reclamation batch')
+  const afterFirst = (await stat(f.db.name)).size
+  assert.ok(afterFirst < before, 'PASSIVE checkpoint publishes reclaimed tail pages without a reader')
+  await f.maintain()
+  const nextFree = f.db.pragma('freelist_count', { simple: true })
+  assert.ok(initialFree - nextFree > 0 && initialFree - nextFree <= 64, 'one batch reclaims at most 64 pages')
+  for (let batch = 0; batch < 100 && f.db.pragma('freelist_count', { simple: true }) > 0; batch++) await f.maintain()
+  const after = (await stat(f.db.name)).size
+  assert.ok(after < before / 2)
+  assert.equal(f.store.stateRevision(), revision)
+  assert.deepEqual(f.store.exportState(), state)
+})
+
+test('a productive timer batch schedules another bounded batch before the next periodic tick', async t => {
+  let start
+  const started = new Promise(resolve => { start = resolve })
+  let calls = 0
+  const f = await fixture(t, { intervalMs: 1000, batchRows: 1, compress: bytes => {
+    calls++
+    start()
+    return compressBytesAsync(bytes)
+  } })
+  f.setClock(101)
+  await started
+  for (let attempt = 0; attempt < 50 && calls < 2; attempt++) await delay(10)
+  assert.ok(calls >= 2, 'progress continues through setImmediate rather than waiting another second')
+})
+
+test('a WAL reader may delay reclamation and a later batch finishes the checkpoint after it leaves', async t => {
+  const f = await fixture(t)
+  f.store.enqueueMessage(f.project.id, f.first.agent.id, 'large payload with retained reader\n'.repeat(30000))
+  f.db.pragma('wal_checkpoint(TRUNCATE)')
+  const before = (await stat(f.db.name)).size
+  const reader = new Database(f.db.name, { readonly: true })
+  t.after(() => { if (reader.open) reader.close() })
+  reader.exec('BEGIN')
+  assert.equal(reader.prepare('SELECT count(*) AS count FROM messages').get().count, 2)
+  f.setClock(101)
+  await f.maintain()
+  for (let batch = 0; batch < 100 && f.db.pragma('freelist_count', { simple: true }) > 0; batch++) await f.maintain()
+  assert.equal(reader.prepare("SELECT count(*) AS count FROM messages WHERE typeof(content) = 'text'").get().count, 2)
+  reader.exec('ROLLBACK')
+  reader.close()
+  // No new payload conversion or free pages remain; the pending PASSIVE checkpoint must still retry.
+  assert.equal(f.db.pragma('freelist_count', { simple: true }), 0)
+  await f.maintain()
+  assert.ok((await stat(f.db.name)).size < before / 2)
 })
