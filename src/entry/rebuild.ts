@@ -1,5 +1,5 @@
 import { dirname, resolve } from 'node:path'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, open, unlink } from 'node:fs/promises'
 import { openDatabase } from '../store/database.js'
 import { readLatestEventLog } from '../store/event-log.js'
 import type { Json } from '../core/domain.js'
@@ -16,6 +16,10 @@ const stateRecord = state as Readonly<Record<string, Json>>
 if (Object.keys(stateRecord).length !== STATE_TABLES.length || STATE_TABLES.some((table) => !Object.hasOwn(stateRecord, table))) {
   throw new Error('Event Log contains an unsupported database snapshot.')
 }
+// Exclusive reservation prevents an existing database (including an empty file) from being replaced.
+await (await open(output, 'wx', 0o600)).close()
+let completed = false
+try {
 const database = openDatabase(process.cwd(), output)
 const tables = STATE_TABLES
 database.pragma('foreign_keys = OFF')
@@ -43,10 +47,12 @@ const restore = database.transaction(() => {
 })
 try {
   restore()
+  completed = true
 } finally {
   database.pragma('foreign_keys = ON')
   database.close()
 }
+} finally { if (!completed) await unlink(output) }
 process.stdout.write(`rebuilt ${output} at revision ${latest?.revision ?? 0}\n`)
 
 function argument(name: string): string {

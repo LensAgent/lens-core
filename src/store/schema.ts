@@ -1,5 +1,5 @@
-/** Version 2 stores hot TEXT and cold checksummed zstd BLOB payloads. */
-export const DATABASE_FORMAT_VERSION = 2
+/** Version 3 persists cold scope ownership for indexed first access. */
+export const DATABASE_FORMAT_VERSION = 3
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -418,6 +418,10 @@ CREATE TABLE IF NOT EXISTS purge_cleanups (
   executor_state_id TEXT NOT NULL,
   payload_json ANY NOT NULL CHECK (payload_json IS NULL OR typeof(payload_json) IN ('text', 'blob')),
   created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS storage_cold_scopes (
+  scope TEXT PRIMARY KEY
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS tasks_by_project ON tasks(project_id, archived_at, updated_at DESC);

@@ -2,9 +2,10 @@ import { beginStorageAccess } from '../store/file-activity.js'
 import { mkdir, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { now } from '../core/codec.js'
+import { randomUUID } from 'node:crypto'
 import type { Json } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
-import { appendCompressedLog, assertCompressedLogFile } from '../store/compressed-log.js'
+import { appendCompressedLog, assertCompressedLogFile, scanCompressedLog } from '../store/compressed-log.js'
 
 export interface RuntimeRecord {
   readonly sequence: number
@@ -26,7 +27,8 @@ export class Observability {
   readonly #logConfig: NonNullable<HarnessConfig['observability']>['logs']
   #sequence = 0
   #writeTail: Promise<void> = Promise.resolve()
-  #retentionChecked = false
+  #nextRetentionAt = 0
+  #checkTail = true
   #queuedRecords = 0
   #queuedBytes = 0
   #lastWriteError: string | null = null
@@ -62,6 +64,7 @@ export class Observability {
       this.#queuedRecords++
       this.#queuedBytes += bytes
       this.#writeTail = this.#writeTail.then(() => this.#write(record)).catch((error: unknown) => {
+        this.#checkTail = true
         this.#lastWriteError = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code.slice(0, 64) : 'LOG_WRITE_FAILED'
         this.increment('log_write_failures')
         if (Date.now() - this.#lastWarningAt > 60000) {
@@ -120,10 +123,20 @@ export class Observability {
     const finishes = [beginStorageAccess(path)]
     try {
     await mkdir(dirname(path), { recursive: true })
-    await allowMissing(assertCompressedLogFile(path))
-    if (!this.#retentionChecked) {
+    if (this.#checkTail) {
+      try {
+        const checked = await scanCompressedLog(path, () => {})
+        if (checked.incompleteTail) {
+          // Preserve torn evidence; never append a new frame into the unfinished old frame.
+          await rename(path, `${path}.${randomUUID()}.incomplete`)
+          this.increment('log_tails_quarantined')
+        }
+      } catch (error) { if (!missing(error)) throw error }
+      this.#checkTail = false
+    }
+    if (Date.now() >= this.#nextRetentionAt) {
       await pruneLogs(path, config.retentionDays)
-      this.#retentionChecked = true
+      this.#nextRetentionAt = Date.now() + 60 * 60 * 1000
     }
     const size = await stat(path).then((entry) => entry.size, (error: unknown) => { if (missing(error)) return 0; throw error })
     if (size >= config.maxFileBytes) {
@@ -147,7 +160,7 @@ async function pruneLogs(path: string, retentionDays: number): Promise<void> {
   const directory = dirname(path)
   const name = basename(path)
   for (const entry of await readdir(directory)) {
-    if (entry !== name && !entry.startsWith(`${name}.`)) continue
+    if (entry !== name && !(entry.startsWith(`${name}.`) && /^\d+$/u.test(entry.slice(name.length + 1)))) continue
     const candidate = resolve(directory, entry)
     await allowMissing(assertCompressedLogFile(candidate))
     const modified = await stat(candidate).then((value) => value.mtimeMs, (error: unknown) => { if (missing(error)) return Date.now(); throw error })

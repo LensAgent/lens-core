@@ -39,6 +39,37 @@ async function fixture(t, options = {}) {
   }
 }
 
+test('first scope access after restart uses persisted indexed cold metadata instead of payload scans', async t => {
+  const f = await fixture(t)
+  f.setClock(101)
+  await f.maintain()
+  const scope = `task:${f.first.task.id}`
+  assert.ok(f.db.prepare('SELECT 1 FROM storage_cold_scopes WHERE scope = ?').get(scope))
+  await f.reopen()
+  const plan = f.db.prepare('EXPLAIN QUERY PLAN SELECT 1 FROM storage_cold_scopes WHERE scope = ?').all(scope)
+  assert.ok(plan.every(row => !row.detail.includes('SCAN')))
+  const statements = []
+  const prepare = f.db.prepare.bind(f.db)
+  t.mock.method(f.db, 'prepare', sql => { statements.push(sql); return prepare(sql) })
+  assert.equal(f.store.getMessage(f.project.id, f.first.message.id).content, f.first.message.content)
+  assert.ok(statements.some(sql => sql.includes('storage_cold_scopes WHERE scope = ?')))
+  assert.ok(statements.every(sql => !sql.includes('typeof(')))
+})
+
+test('expired scope activity is released after a cooling pass and fresh activity still delays cooling', async t => {
+  const f = await fixture(t)
+  assert.ok(f.store.storageMaintenanceStatus().tracked_scopes > 0)
+  f.setClock(101)
+  await f.maintain()
+  assert.equal(f.store.storageMaintenanceStatus().tracked_scopes, 0)
+  f.store.getMessage(f.project.id, f.first.message.id)
+  await f.maintain()
+  assert.equal(f.type(), 'text')
+  assert.ok(f.store.storageMaintenanceStatus().tracked_scopes > 0)
+  f.setClock(150)
+  assert.equal((await f.maintain()).cooled, 0)
+})
+
 test('hot writes stay native, task access resets the 30-minute idle threshold, and cooling leaves logical revisions unchanged', async t => {
   let compressionCalls = 0
   const f = await fixture(t, { idleMs: 30 * 60 * 1000, compress: bytes => { compressionCalls++; return compressBytesAsync(bytes) } })

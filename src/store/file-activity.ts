@@ -1,6 +1,6 @@
 import { renameSync, statSync, type Stats } from 'node:fs'
 import { readdir } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { resolve, relative, basename, sep, isAbsolute } from 'node:path'
 
 export const STORAGE_IDLE_MS = 30 * 60 * 1000
 interface Activity { last: number; generation: number; busy: number }
@@ -46,6 +46,7 @@ export class FileStorageMaintenance {
   #closed = false
   #error: unknown
   readonly #cold = new Map<string, string>()
+  readonly #failures = new Map<string, { stamp: string; generation: number; attempts: number; retryAt: number }>()
 
   constructor(readonly targets: readonly CoolingTarget[], readonly idleMs = STORAGE_IDLE_MS, intervalMs = 60000) {
     this.#timer = setInterval(() => { void this.runOnce().catch((error: unknown) => {
@@ -64,8 +65,10 @@ export class FileStorageMaintenance {
 
   async #run(now: number): Promise<void> {
     const failures: unknown[] = []
+    const seen = new Set<string>()
     for (const target of this.targets) {
       for await (const path of walk(target.directory, target.accepts)) {
+        seen.add(path)
         if (this.#closed) return
         if (!mayCoolActive(path)) continue
         const state = entry(path, now)
@@ -75,7 +78,10 @@ export class FileStorageMaintenance {
         const expected = fileIdentity(path)
         if (expected === undefined || (!warm && this.#cold.get(path) === expected)) continue
         const generation = state.generation
-        const current = () => !this.#closed && state.busy === 0 && state.generation === generation
+        const failed = this.#failures.get(path)
+        const sameFailure = failed?.stamp === expected && failed.generation === generation
+        if (sameFailure && now < failed.retryAt) continue
+        const current = () => !this.#closed && activity.get(path) === state && state.busy === 0 && state.generation === generation
         try { await target.rewrite(path, temporary => {
           // No await between the checks and replacement: synchronous audit appends cannot interleave.
           if (!current() || fileIdentity(path) !== expected) return false
@@ -83,14 +89,31 @@ export class FileStorageMaintenance {
           if (warm) this.#cold.delete(path)
           else this.#cold.set(path, fileIdentity(path) as string)
           return true
-        }, warm, current) } catch (error) {
+        }, warm, current)
+        this.#failures.delete(path)
+        } catch (error) {
           const code = (error as NodeJS.ErrnoException).code
-          if (code !== 'ENOENT' && code !== 'STORAGE_REWRITE_CANCELLED') failures.push(error)
+          if (code !== 'ENOENT' && code !== 'STORAGE_REWRITE_CANCELLED') {
+            failures.push(error)
+            const attempts = sameFailure ? failed.attempts + 1 : 1
+            this.#failures.set(path, { stamp: expected, generation, attempts, retryAt: now + Math.min(3600000, 60000 * 2 ** Math.min(attempts - 1, 6)) })
+          }
         }
       }
     }
+    for (const [path, state] of activity) {
+      if (seen.has(path) || state.busy > 0 || state.last > now || !this.targets.some(target => {
+        const within = relative(resolve(target.directory), path)
+        return within !== '..' && !within.startsWith(`..${sep}`) && !isAbsolute(within) && target.accepts(basename(path))
+      })) continue
+      activity.delete(path)
+      warming.delete(path)
+      writers.delete(path)
+      this.#cold.delete(path)
+      this.#failures.delete(path)
+    }
     if (failures.length > 0) throw new AggregateError(failures, 'Some storage files could not be converted.')
-    this.#error = undefined
+    if (this.#failures.size === 0) this.#error = undefined
   }
 
   async close(): Promise<void> {

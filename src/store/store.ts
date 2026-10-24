@@ -8,7 +8,7 @@ import { policyPrompt } from '../runtime/policy.js'
 import { activeContextItems } from '../core/context.js'
 import type { Sqlite } from './database.js'
 import type { AutoReviewResult, ReviewContext } from '../contracts/review.js'
-import type { EventLog } from './event-log.js'
+import type { EventLog, StoredSnapshot } from './event-log.js'
 import { compressBytesAsync, decompressBytesAsync, decodeJson, decodeText, encodeJson, encodeText, MAX_DATABASE_PAYLOAD_BYTES } from './compression.js'
 import { PAYLOAD_COLUMNS, STATE_TABLES } from './schema.js'
 
@@ -71,8 +71,6 @@ export class Store {
   readonly #batchRows: number
   readonly #compress: (bytes: Uint8Array) => Promise<Buffer>
   readonly #activity = new Map<string, StorageActivity>()
-  readonly #knownScopes = new Set<string>()
-  readonly #coldScopes = new Set<string>()
   readonly #warming = new Map<string, StorageCursor>()
   readonly #cooling: StorageCursor = { field: 0, rowid: 0 }
   #maintenanceTimer: ReturnType<typeof setInterval> | undefined
@@ -137,7 +135,7 @@ export class Store {
   }
 
   storageMaintenanceStatus(): Document {
-    return { running: this.#maintenanceJob !== undefined, warming_scopes: this.#warming.size, last_error: this.#maintenanceError, idle_ms: this.#idleMs }
+    return { running: this.#maintenanceJob !== undefined, warming_scopes: this.#warming.size, tracked_scopes: this.#activity.size, last_error: this.#maintenanceError, idle_ms: this.#idleMs }
   }
 
   /** One bounded batch; physical changes do not publish business revisions or events. */
@@ -168,9 +166,13 @@ export class Store {
       if (field === undefined) {
         cursor.field = 0
         cursor.rowid = 0
-        if (warm === undefined) break
+        if (warm === undefined) {
+          // Expired activity has the same eligibility as the process-start fallback; retain only live leases.
+          for (const [scope, active] of this.#activity) if (!this.#warming.has(scope) && this.#clock() - active.time >= this.#idleMs) this.#activity.delete(scope)
+          break
+        }
         this.#warming.delete(warm[0])
-        this.#coldScopes.delete(warm[0])
+        this.#database.prepare('DELETE FROM storage_cold_scopes WHERE scope = ?').run(warm[0])
         continue
       }
       const encoding = warm === undefined ? 'text' : 'blob'
@@ -208,11 +210,15 @@ export class Store {
         continue
       }
       if (warm === undefined && this.#clock() - latest.time < this.#idleMs) continue
-      const changed = this.#database.prepare(`UPDATE ${field.table} SET ${field.column} = ? WHERE rowid = ? AND ${field.column} IS ?
+      const changed = this.#database.transaction(() => {
+        const changed = this.#database.prepare(`UPDATE ${field.table} SET ${field.column} = ? WHERE rowid = ? AND ${field.column} IS ?
         AND rowid IN (SELECT p.rowid FROM ${source} WHERE (${field.scope}) = ?)`)
         .run(replacement, cursor.rowid, expected, scope).changes
+        if (changed !== 0 && warm === undefined) this.#database.prepare('INSERT OR IGNORE INTO storage_cold_scopes(scope) VALUES (?)').run(scope)
+        return changed
+      })()
       if (changed !== 0) {
-        if (warm === undefined) { result.cooled++; this.#coldScopes.add(scope) }
+        if (warm === undefined) result.cooled++
         else result.warmed++
       }
     }
@@ -246,18 +252,7 @@ export class Store {
     if (this.#initializing || this.#closed) return
     const previous = this.#activity.get(scope)
     this.#activity.set(scope, { time: this.#clock(), generation: (previous?.generation ?? 0) + 1 })
-    if (!this.#knownScopes.has(scope)) {
-      this.#knownScopes.add(scope)
-      for (const [table, columns] of Object.entries(PAYLOAD_COLUMNS)) {
-        const owner = STORAGE_OWNERS[table]
-        if (owner === undefined) continue
-        if (this.#database.prepare(`SELECT 1 FROM ${table} p ${owner.joins} WHERE (${owner.scope}) = ? AND (${columns.map(column => `typeof(p.${column}) = 'blob'`).join(' OR ')}) LIMIT 1`).get(scope) !== undefined) {
-          this.#coldScopes.add(scope)
-          break
-        }
-      }
-    }
-    if (this.#coldScopes.has(scope)) {
+    if (this.#database.prepare('SELECT 1 FROM storage_cold_scopes WHERE scope = ?').get(scope) !== undefined) {
       if (!this.#warming.has(scope)) this.#warming.set(scope, { field: 0, rowid: 0 })
       this.#scheduleStorageMaintenance()
     }
@@ -2915,6 +2910,12 @@ export class Store {
     ]))
   }
 
+  #storedSnapshot(): StoredSnapshot {
+    return Object.fromEntries(STATE_TABLES.map(table => [table,
+      this.#all(`SELECT ${table === 'context_items' ? 'rowid, *' : '*'} FROM ${table} ORDER BY rowid`)
+    ]))
+  }
+
   purgeArchived(projectId: string, before: string, executorStateId: string): Document {
     return this.#write(projectId, refs(['maintenance', projectId]), () => {
       const tasks = this.#all('SELECT id FROM tasks WHERE project_id = ? AND archived_at IS NOT NULL AND archived_at < ?', projectId, before).map((row) => String(row.id))
@@ -3019,10 +3020,10 @@ export class Store {
     const transaction = this.#database.transaction(() => {
       const value = command()
       this.#database.prepare('UPDATE instance SET state_revision = state_revision + 1 WHERE id = 1').run()
-      return { value, stateRevision: this.stateRevision() }
+      return { value, stateRevision: this.stateRevision(), snapshot: this.#eventLog !== undefined && !this.#eventLog.failed ? this.#storedSnapshot() : undefined }
     })
     const result = transaction()
-    this.#eventLog?.append(result.stateRevision, this.exportState())
+    if (result.snapshot !== undefined) this.#eventLog?.appendSnapshot(result.stateRevision, result.snapshot)
     // Resolved after the transaction commits: the owner and revision are read from the state the
     // subscriber is about to see, and an entity that is gone is reported as deleted.
     const change: ChangeSet = {
