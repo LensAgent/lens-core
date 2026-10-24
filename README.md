@@ -8,6 +8,8 @@
 
 要求 Node.js 24 或更高版本。
 
+业务正文与 JSON 载荷使用新的 zstd BLOB 存储格式，旧数据目录不能直接打开。格式边界、新目录切换、日志解码与状态重建见 [zstd 存储说明](./docs/2026-10-24-01/zstd-storage.md)。
+
 ```bash
 pnpm install
 pnpm run typecheck

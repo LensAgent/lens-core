@@ -1,11 +1,12 @@
 import { createReadStream } from 'node:fs'
-import { Writable } from 'node:stream'
+import { Transform, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, stat, rename, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, relative, resolve, sep } from 'node:path'
-import { createGunzip, gzipSync } from 'node:zlib'
-import { fail, type ArtifactOutput, type Json } from '../core/domain.js'
+import { constants, createZstdDecompress } from 'node:zlib'
+import { compressBytes, ZstdFrameValidator } from '../store/compression.js'
+import { fail, LensError, type ArtifactOutput, type Json } from '../core/domain.js'
 import type { Document, Store } from '../store/store.js'
 
 const maximumArtifactBytes = 64 * 1024 * 1024
@@ -18,7 +19,7 @@ export class ArtifactStore {
     this.root = resolve(root, directory)
   }
 
-  // Bytes are gzipped on disk; `sha256`/`size_bytes` describe the original, uncompressed content
+  // Bytes are zstd frames on disk; `sha256`/`size_bytes` describe the original, uncompressed content
   // (so identical logical content still dedups by hash regardless of compression, and API
   // consumers see the size they'll actually get back from read()) rather than the stored form.
   save(projectId: string, artifacts: readonly ArtifactOutput[]): Promise<readonly string[]> {
@@ -31,12 +32,12 @@ export class ArtifactStore {
     for (const artifact of artifacts) {
       const sha256 = createHash('sha256').update(artifact.bytes).digest('hex')
       const relativePath = this.mode === 'content_addressed'
-        ? `${sha256.slice(0, 2)}/${sha256}`
-        : `${projectId}/${sha256}-${safeName(artifact.name)}`
+        ? `${sha256.slice(0, 2)}/${sha256}.zst`
+        : `${projectId}/${sha256}-${safeName(artifact.name)}.zst`
       const path = this.resolve(relativePath)
       await mkdir(dirname(path), { recursive: true })
       const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temporary, gzipSync(artifact.bytes))
+      await writeFile(temporary, compressBytes(artifact.bytes))
       await rename(temporary, path)
       const document = this.store.createArtifact(projectId, {
         name: artifact.name,
@@ -62,7 +63,18 @@ export class ArtifactStore {
     const boundedSignal = AbortSignal.any([AbortSignal.timeout(15000), ...(signal === undefined ? [] : [signal])])
     try {
       if ((await stat(path)).size > maximum + 65536) fail('ARTIFACT_READ_LIMIT', 413, 'Compressed Artifact exceeds the read limit.')
-      await pipeline(createReadStream(path), createGunzip(), new Writable({
+      const frame = new ZstdFrameValidator()
+      const validate = new Transform({
+        transform(chunk: Buffer, _encoding, done) {
+          try { frame.push(chunk); done(null, chunk) }
+          catch { done(new LensError('ARTIFACT_INTEGRITY_FAILED', 422, 'Artifact zstd frame is invalid.')) }
+        },
+        flush(done) {
+          try { frame.finish(); done() }
+          catch { done(new LensError('ARTIFACT_INTEGRITY_FAILED', 422, 'Artifact zstd frame is incomplete.')) }
+        }
+      })
+      await pipeline(createReadStream(path), validate, createZstdDecompress({ params: { [constants.ZSTD_d_windowLogMax]: 26 } }), new Writable({
         write(chunk: Buffer, _encoding, done) {
           try {
             const offset = bytes
@@ -78,7 +90,7 @@ export class ArtifactStore {
       if (boundedSignal.aborted) throw boundedSignal.reason
       const code = (error as { code?: string }).code
       if (code === 'ENOENT') fail('ARTIFACT_MISSING', 404, 'Artifact bytes are no longer available.')
-      if (code?.startsWith('Z_')) fail('ARTIFACT_INTEGRITY_FAILED', 422, 'Artifact compression is corrupt.')
+      if (code?.startsWith('ZSTD_') || code?.startsWith('ERR_ZSTD')) fail('ARTIFACT_INTEGRITY_FAILED', 422, 'Artifact compression is corrupt.')
       throw error
     }
     if (bytes !== size || hash.digest('hex') !== artifact.sha256) fail('ARTIFACT_INTEGRITY_FAILED', 422, 'Artifact size or SHA-256 does not match.')

@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
-import { appendFile, mkdir, open, readFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { canonicalize } from 'json-canonicalize'
 import { now } from '../core/codec.js'
 import { fail, type Json } from '../core/domain.js'
+import { appendCompressedLog, scanCompressedLog } from './compressed-log.js'
+
+export const MAX_EVENT_RECORD_BYTES = 256 * 1024 * 1024
 
 interface EventRecord {
   readonly revision: number
@@ -28,11 +30,10 @@ export class EventLog {
   }
 
   async load(): Promise<void> {
-    const records = await readEventLog(this.path).catch((error: unknown) => {
-      if (isMissing(error)) return []
+    this.#hash = await visitEventLog(this.path, () => {}).catch((error: unknown) => {
+      if (isMissing(error)) return null
       throw error
     })
-    this.#hash = records.at(-1)?.hash ?? null
   }
 
   append(revision: number, state: Json): void {
@@ -41,16 +42,9 @@ export class EventLog {
       if (this.failed) return
       const base = { revision, occurred_at: now(), previous_hash: this.#hash, state }
       const record: EventRecord = { ...base, hash: hash(base as unknown as Json) }
-      await mkdir(dirname(this.path), { recursive: true })
-      await appendFile(this.path, `${JSON.stringify(record)}\n`, 'utf8')
-      if (this.fsync) {
-        const file = await open(this.path, 'r+')
-        try {
-          await file.sync()
-        } finally {
-          await file.close()
-        }
-      }
+      const bytes = Buffer.from(`${JSON.stringify(record)}\n`)
+      if (bytes.length > MAX_EVENT_RECORD_BYTES) fail('EVENT_LOG_LIMIT', 503, 'An Event Log record exceeds the 256 MiB decoded limit.')
+      await appendCompressedLog(this.path, bytes, this.fsync)
       this.#hash = record.hash
     }).catch((error: unknown) => {
       // A failed append may have written only part of a record. Do not extend that chain.
@@ -64,18 +58,61 @@ export class EventLog {
   }
 }
 
-export async function readEventLog(path: string): Promise<readonly EventRecord[]> {
-  const source = await readFile(path, 'utf8')
+/** Bounded collection for callers that need history; startup and rebuild use streaming consumers. */
+export async function readEventLog(path: string, maximumBytes = MAX_EVENT_RECORD_BYTES): Promise<readonly EventRecord[]> {
   const records: EventRecord[] = []
-  let previous: string | null = null
-  for (const line of source.split(/\r?\n/).filter(Boolean)) {
-    const value = JSON.parse(line) as EventRecord
-    const base = { revision: value.revision, occurred_at: value.occurred_at, previous_hash: value.previous_hash, state: value.state }
-    if (value.previous_hash !== previous || value.hash !== hash(base as unknown as Json)) fail('EVENT_LOG_INVALID', 503, 'The Event Log hash chain is invalid.')
-    records.push(value)
-    previous = value.hash
-  }
+  let retained = 0
+  await visitEventLog(path, (record, bytes) => {
+    retained += bytes
+    if (retained > maximumBytes) fail('EVENT_LOG_LIMIT', 503, 'The requested Event Log history exceeds the decoded limit.')
+    records.push(record)
+  })
   return records
+}
+
+export async function readLatestEventLog(path: string): Promise<EventRecord | undefined> {
+  let latest: EventRecord | undefined
+  await visitEventLog(path, record => { latest = record })
+  return latest
+}
+
+async function visitEventLog(path: string, consume: (record: EventRecord, bytes: number) => void): Promise<string | null> {
+  let previous: string | null = null
+  let fragments: Buffer[] = []
+  let recordBytes = 0
+  const source = await scanCompressedLog(path, chunk => {
+    let offset = 0
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf(10, offset)
+      const end = newline === -1 ? chunk.length : newline + 1
+      const fragment = chunk.subarray(offset, end)
+      recordBytes += fragment.length
+      if (recordBytes > MAX_EVENT_RECORD_BYTES) fail('EVENT_LOG_LIMIT', 503, 'An Event Log record exceeds the 256 MiB decoded limit.')
+      fragments.push(fragment)
+      if (newline !== -1) {
+        let value: EventRecord
+        try {
+          const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(fragments, recordBytes))
+          const parsed: unknown = JSON.parse(text)
+          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid record')
+          const candidate = parsed as Partial<EventRecord>
+          if (typeof candidate.revision !== 'number' || !Number.isSafeInteger(candidate.revision) || candidate.revision < 0 ||
+              typeof candidate.occurred_at !== 'string' || typeof candidate.hash !== 'string' ||
+              (candidate.previous_hash !== null && typeof candidate.previous_hash !== 'string') || !Object.hasOwn(candidate, 'state')) throw new Error('Invalid record')
+          value = candidate as EventRecord
+        } catch { fail('EVENT_LOG_INVALID', 503, 'The Event Log contains an invalid record.') }
+        const base = { revision: value.revision, occurred_at: value.occurred_at, previous_hash: value.previous_hash, state: value.state }
+        if (value.previous_hash !== previous || value.hash !== hash(base as unknown as Json)) fail('EVENT_LOG_INVALID', 503, 'The Event Log hash chain is invalid.')
+        consume(value, recordBytes)
+        previous = value.hash
+        fragments = []
+        recordBytes = 0
+      }
+      offset = end
+    }
+  })
+  if (source.incompleteTail || recordBytes !== 0) fail('EVENT_LOG_INVALID', 503, 'The Event Log has an incomplete final record.')
+  return previous
 }
 
 function hash(value: Json): string {

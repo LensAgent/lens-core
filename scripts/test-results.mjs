@@ -1,7 +1,7 @@
 import { ExecutorClient, executorCapabilities } from '../src/adapters/executor.ts'
 import { McpAdapter } from '../src/adapters/mcp.ts'
 import { writeFile, readFile, unlink } from 'node:fs/promises'
-import { gzipSync } from 'node:zlib'
+import { compressBytes, decodeText, encodeText } from '../src/store/compression.ts'
 import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
 import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
@@ -51,9 +51,9 @@ test('image Results survive storage, Yield, Include and reject corrupt bytes and
   const compiled = [{ role: 'user', content: [{ type: 'image', image: imageReference(images[0]) }] }]
   const materialized = await materializeImages(compiled, messages, f.artifacts)
   assert.equal(materialized[0].content[0].image, `data:image/png;base64,${bytes.toString('base64')}`)
-  const persisted = f.db.prepare('SELECT messages_json FROM working_contexts WHERE agent_id = ?').get(f.agent.id).messages_json
+  const persisted = decodeText(f.db.prepare('SELECT messages_json FROM working_contexts WHERE agent_id = ?').get(f.agent.id).messages_json)
   assert.deepEqual(JSON.parse(persisted).at(-1).images, images)
-  const full = f.db.prepare('SELECT content FROM context_items WHERE id = ?').get(item.id).content
+  const full = decodeText(f.db.prepare('SELECT content FROM context_items WHERE id = ?').get(item.id).content)
   assert.deepEqual(JSON.parse(full).artifacts, [images[0].artifactId])
   for (const snapshot of [persisted, full, JSON.stringify(compiled), JSON.stringify(messages)]) {
     assert.ok(!snapshot.includes(bytes.toString('base64')))
@@ -62,7 +62,7 @@ test('image Results survive storage, Yield, Include and reject corrupt bytes and
   const other = f.store.createProject('other', [f.root])
   assert.throws(() => resultImages(item, other.id, f.store))
   const artifact = f.store.getArtifact(f.project.id, images[0].artifactId)
-  await writeFile(f.artifacts.resolve(artifact.relative_path), gzipSync(Buffer.from('corrupt')))
+  await writeFile(f.artifacts.resolve(artifact.relative_path), compressBytes(Buffer.from('corrupt')))
   await assert.rejects(materializeImages(compiled, messages, f.artifacts), { code: 'ARTIFACT_INTEGRITY_FAILED' })
 })
 
@@ -464,10 +464,16 @@ test('Artifact full and partial reads reject corrupt, missing, oversized and can
   const artifact = f.store.getArtifact(f.project.id, id)
   const path = f.artifacts.resolve(artifact.relative_path)
   const original = await readFile(path)
+  assert.deepEqual(original.subarray(0, 4), Buffer.from([0x28, 0xb5, 0x2f, 0xfd]))
+  await writeFile(path, original.subarray(0, original.length - 1))
+  await assert.rejects(f.artifacts.read(artifact), { code: 'ARTIFACT_INTEGRITY_FAILED' })
+  await writeFile(path, Buffer.concat([original, Buffer.from([0])]))
+  await assert.rejects(f.artifacts.read(artifact), { code: 'ARTIFACT_INTEGRITY_FAILED' })
+  await writeFile(path, original)
   await assert.rejects(f.artifacts.readRange({ ...artifact, sha256: 'wrong' }, 0, 4), { code: 'ARTIFACT_INTEGRITY_FAILED' })
-  await writeFile(path, gzipSync(Buffer.alloc(100000)))
+  await writeFile(path, compressBytes(Buffer.alloc(100000)))
   await assert.rejects(f.artifacts.readRange(artifact, 0, 4), { code: 'ARTIFACT_INTEGRITY_FAILED' })
-  await writeFile(path, Buffer.from('invalid gzip'))
+  await writeFile(path, Buffer.from('invalid zstd'))
   await assert.rejects(f.artifacts.read(artifact), { code: 'ARTIFACT_INTEGRITY_FAILED' })
   await writeFile(path, original)
   await assert.rejects(f.artifacts.readRange({ ...artifact, size_bytes: 64 * 1024 * 1024 + 1 }, 0, 4), { code: 'ARTIFACT_READ_LIMIT' })
@@ -533,26 +539,22 @@ test('Executor file reads forward range controls and retain continuation metadat
   assert.equal(requests[1].request.max_lines, 2000)
 })
 
-test('legacy Result migration defaults to unknown and history pagination honors effective overrides', async t => {
+test('history pagination honors compressed overrides and legacy Result formats are rejected', async t => {
   const f = await fixture(t)
   const { call } = await f.dispatch({ content: 'original' })
   f.yieldResult(call)
   const item = f.store.contextSource(f.project.id, f.agent.id).items.at(-1)
   f.db.prepare(`INSERT INTO context_overrides(id, agent_id, target_kind, target_id, instructions, revision, created_at, updated_at)
-    VALUES ('override_test', ?, 'result', ?, 'effective instruction', 0, 'now', 'now')`).run(f.agent.id, item.source_id)
+    VALUES ('override_test', ?, 'result', ?, ?, 0, 'now', 'now')`).run(f.agent.id, item.source_id, encodeText('effective instruction'))
   const read = reader(f).call
   assert.ok((await read('history_read', { context_item_id: item.id })).content.startsWith('effective instruction'))
   assert.equal((await read('history_search', { query: 'effective instruction' })).matches[0].context_item_id, item.id)
   const partial = await read('history_read', { context_item_id: item.id, limit: 4 })
-  f.db.prepare("UPDATE context_overrides SET instructions = 'changed' WHERE id = 'override_test'").run()
+  f.db.prepare("UPDATE context_overrides SET instructions = ? WHERE id = 'override_test'").run(encodeText('changed'))
   await assert.rejects(async () => read('history_read', { context_item_id: item.id, offset: partial.next_offset, digest: partial.digest }), { code: 'HISTORY_CHANGED' })
-  // Simulate the old schema, then reopen through the actual migration path.
-  f.db.exec('ALTER TABLE results DROP COLUMN capture; ALTER TABLE results DROP COLUMN stored')
-  const migrated = openDatabase(f.root, 'test.db')
-  try {
-    const result = migrated.prepare('SELECT capture, stored FROM results LIMIT 1').get()
-    assert.deepEqual(result, { capture: 'unknown', stored: 'unknown' })
-  } finally { migrated.close() }
+  f.db.exec('ALTER TABLE results DROP COLUMN capture; ALTER TABLE results DROP COLUMN stored; PRAGMA user_version = 0')
+  assert.throws(() => openDatabase(f.root, 'test.db'), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
+  assert.ok(!f.db.prepare('PRAGMA table_info(results)').all().some(column => column.name === 'capture'))
 })
 
 
@@ -602,20 +604,15 @@ test('Call arguments stay unchanged through approval and two MCP input rounds', 
   assert.throws(() => f.store.answerCall(f.project.id, call.id, terminal.revision, 'late'), { code: 'CALL_STATE_CONFLICT' })
 })
 
-test('legacy Calls keep raw input when continuation storage is added and are not replayed', async t => {
+test('missing Call payload columns are rejected without rewriting stored arguments', async t => {
   const f = await fixture(t)
   const old = { arguments: { path: 'original' }, prompt: { kind: 'question' } }
   const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, source: 'user', capabilityId: 'test', arguments: old, effect: 'read_only', state: 'WAITING', waitReason: 'user_input' })
   f.db.exec('ALTER TABLE calls DROP COLUMN continuation_json')
-  const migrated = openDatabase(f.root, 'test.db')
-  const store = new Store(migrated, new EventBus('legacy', { maxBufferedEvents: 10, maxBufferedBytes: 10000 }, () => 0))
-  try {
-    assert.deepEqual(store.callDetail(f.project.id, call.id).arguments, old)
-    store.recover()
-    assert.equal(store.getCall(f.project.id, call.id).state, 'TERMINAL')
-    assert.deepEqual(store.getCall(f.project.id, call.id).input, old)
-    assert.equal(store.getCall(f.project.id, call.id).result.outcome, 'cancelled')
-  } finally { await store.close() }
+  assert.throws(() => openDatabase(f.root, 'test.db'), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
+  const unchanged = f.db.prepare('SELECT input_json, state FROM calls WHERE id = ?').get(call.id)
+  assert.deepEqual(JSON.parse(decodeText(unchanged.input_json)), old)
+  assert.equal(unchanged.state, 'WAITING')
 })
 
 test('Artifact save rejects unreadable sizes before any object is written', async t => {

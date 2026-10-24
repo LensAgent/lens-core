@@ -46,6 +46,7 @@
     "dev": "tsx src/entry/node.ts",
     "start": "node dist/entry/node.js",
     "storage:rebuild": "tsx src/entry/rebuild.ts",
+    "storage:decode": "tsx src/entry/decode-storage.ts",
     "pair:approve": "tsx src/entry/pair.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",

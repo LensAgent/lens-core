@@ -1,8 +1,9 @@
-import { appendFile, mkdir, readdir, rename, stat, unlink } from 'node:fs/promises'
+import { mkdir, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { now } from '../core/codec.js'
 import type { Json } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
+import { appendCompressedLog, assertCompressedLogFile, compactCompressedLog } from '../store/compressed-log.js'
 
 export interface RuntimeRecord {
   readonly sequence: number
@@ -116,9 +117,10 @@ export class Observability {
     if (config === undefined) return
     const path = resolve(this.#root, config.path)
     await mkdir(dirname(path), { recursive: true })
+    await allowMissing(assertCompressedLogFile(path))
     if (!this.#retentionChecked) {
-      this.#retentionChecked = true
       await pruneLogs(path, config.retentionDays)
+      this.#retentionChecked = true
     }
     const size = await stat(path).then((entry) => entry.size, (error: unknown) => { if (missing(error)) return 0; throw error })
     if (size >= config.maxFileBytes) {
@@ -127,9 +129,12 @@ export class Observability {
       for (let index = config.maxFiles - 2; index >= 1; index -= 1) {
         await allowMissing(rename(`${path}.${index}`, `${path}.${index + 1}`))
       }
-      if (config.maxFiles > 1) await allowMissing(rename(path, `${path}.1`))
+      if (config.maxFiles > 1) {
+        await allowMissing(rename(path, `${path}.1`))
+        await compactCompressedLog(`${path}.1`)
+      }
     }
-    await appendFile(path, `${JSON.stringify(record)}\n`, 'utf8')
+    await appendCompressedLog(path, Buffer.from(`${JSON.stringify(record)}\n`))
   }
 }
 
@@ -140,6 +145,7 @@ async function pruneLogs(path: string, retentionDays: number): Promise<void> {
   for (const entry of await readdir(directory)) {
     if (entry !== name && !entry.startsWith(`${name}.`)) continue
     const candidate = resolve(directory, entry)
+    await allowMissing(assertCompressedLogFile(candidate))
     const modified = await stat(candidate).then((value) => value.mtimeMs, (error: unknown) => { if (missing(error)) return Date.now(); throw error })
     if (modified < threshold) await allowMissing(unlink(candidate))
   }

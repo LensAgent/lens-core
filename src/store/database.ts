@@ -2,74 +2,70 @@ import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import { id, now } from '../core/codec.js'
-import { fail } from '../core/domain.js'
-import { schema } from './schema.js'
+import { fail, LensError } from '../core/domain.js'
+import { DATABASE_FORMAT_VERSION, PAYLOAD_COLUMNS, schema, STATE_TABLES } from './schema.js'
+import { decodeText, encodeText } from './compression.js'
 
 export type Sqlite = Database.Database
 
-/**
- * Columns added after a database already existed.
- *
- * `schema.ts` is one idempotent script, which works for `CREATE TABLE IF NOT EXISTS` and not for a new
- * column: SQLite has no `ADD COLUMN IF NOT EXISTS`, so a second start would fail on a duplicate. The
- * alternative was `storage:rebuild`, which discards every Task and Run to add a nullable text column.
- *
- * Each entry has to stay safe to re-run for the life of the file, so this reads the current columns
- * rather than tracking a version. Keep it small: it is a way to add a nullable column, not a migration
- * framework.
- */
-const ADDED_COLUMNS: readonly { readonly table: string; readonly column: string; readonly definition: string }[] = [
-  { table: 'workspaces', column: 'executor_ref', definition: 'TEXT' },
-  { table: 'workspaces', column: 'executor_id', definition: "TEXT NOT NULL DEFAULT 'remote' CHECK (executor_id IN ('local', 'remote'))" },
-  { table: 'calls', column: 'auto_review_json', definition: 'TEXT' },
-  { table: 'calls', column: 'continuation_json', definition: 'TEXT' },
-  // Why a Run failed, not just that it did. `error_code` alone made every Provider rejection, TLS fault
-  // and malformed Tool block read as one indistinguishable `RUNTIME_FAILED`, and `RunDetail.error.message`
-  // could only repeat the code back.
-  { table: 'runs', column: 'error_message', definition: 'TEXT' },
-  { table: 'steps', column: 'error_message', definition: 'TEXT' },
-  { table: 'context_items', column: 'metadata_json', definition: 'TEXT' },
-  { table: 'results', column: 'capture', definition: "TEXT NOT NULL DEFAULT 'unknown'" },
-  { table: 'results', column: 'stored', definition: "TEXT NOT NULL DEFAULT 'unknown'" },
-  { table: 'model_attempts', column: 'request_json', definition: 'TEXT' },
-  { table: 'model_attempts', column: 'observation_json', definition: 'TEXT' }
-]
-
-function addColumns(database: Sqlite): void {
-  for (const { table, column, definition } of ADDED_COLUMNS) {
-    const columns = database.prepare(`PRAGMA table_info(${table})`).all() as readonly { readonly name: string }[]
-    if (columns.some((entry) => entry.name === column)) continue
-    database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+function assertDatabaseFormat(database: Sqlite): boolean {
+  const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as readonly { readonly name: string }[]
+  const version = database.pragma('user_version', { simple: true })
+  if (tables.length === 0 && version === 0) return true
+  if (version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
+  const tableInfo = database.prepare('PRAGMA table_list').all() as readonly { readonly name: string; readonly strict: number }[]
+  for (const table of STATE_TABLES) {
+    if (!tableInfo.some((entry) => entry.name === table && entry.strict === 1)) {
+      fail('DATABASE_FORMAT_UNSUPPORTED', 503, `The database is missing the required STRICT table ${table}.`)
+    }
+    const columns = database.prepare(`PRAGMA table_info(${table})`).all() as readonly { readonly name: string; readonly type: string }[]
+    for (const column of PAYLOAD_COLUMNS[table] ?? []) {
+      if (!columns.some((entry) => entry.name === column && entry.type === 'BLOB')) {
+        fail('DATABASE_FORMAT_UNSUPPORTED', 503, `The database payload ${table}.${column} must use the zstd BLOB format.`)
+      }
+    }
   }
+  return false
 }
 
 export function openDatabase(root: string, file: string): Sqlite {
   const path = resolve(root, file)
   mkdirSync(dirname(path), { recursive: true })
+  let database: Sqlite | undefined
   try {
-    const database = new Database(path)
+    database = new Database(path)
+    const isNew = assertDatabaseFormat(database)
+    database.function('zstd_decode_text', { deterministic: true }, (value: unknown) => value === null ? null : decodeText(value))
+    database.function('zstd_encode_text', { deterministic: true }, (value: unknown) => {
+      if (value === null) return null
+      if (typeof value !== 'string') fail('DATABASE_CORRUPT', 503, 'A SQL payload encoder requires text.')
+      return encodeText(value)
+    })
     database.exec(schema)
-    addColumns(database)
+    if (isNew) database.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
+    const db = database
     // Preserve existing checklist assignments; Todo wins, then update_todo, then update_plan.
-    database.transaction(() => {
+    db.transaction(() => {
       for (const previous of ['update_todo', 'update_plan']) {
-        database.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'todo', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
-        database.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'todo', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
-        database.prepare('DELETE FROM capability_loads WHERE capability_id = ?').run(previous)
-        database.prepare('DELETE FROM capability_assignments WHERE capability_id = ?').run(previous)
+        db.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'todo', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
+        db.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'todo', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
+        db.prepare('DELETE FROM capability_loads WHERE capability_id = ?').run(previous)
+        db.prepare('DELETE FROM capability_assignments WHERE capability_id = ?').run(previous)
       }
     })()
-    database.transaction(() => {
+    db.transaction(() => {
       for (const previous of ['slash_command_run', 'slash_command_list']) {
-        database.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'slash_command', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
-        database.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'slash_command', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
+        db.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'slash_command', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
+        db.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'slash_command', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
       }
-      database.exec("DELETE FROM capability_loads WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run'); DELETE FROM capability_assignments WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run');")
+      db.exec("DELETE FROM capability_loads WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run'); DELETE FROM capability_assignments WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run');")
     })()
     database.prepare('INSERT OR IGNORE INTO instance(id, epoch, state_revision, created_at) VALUES (1, ?, 0, ?)')
       .run(id('instance'), now())
     return database
   } catch (error) {
+    database?.close()
+    if (error instanceof LensError) throw error
     fail('DATABASE_UNAVAILABLE', 503, 'The database could not be opened.', {
       reason: error instanceof Error ? error.message : String(error)
     })

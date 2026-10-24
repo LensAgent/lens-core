@@ -108,7 +108,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const scheduler = new Scheduler(config.current.config.concurrency)
   rollback.push(() => scheduler.close())
   const artifacts = new ArtifactStore(root, config.current.config.artifacts.directory, store, config.current.config.persistence?.contentStore?.mode ?? 'filesystem')
-  const modelAudit = new ModelAuditLog(resolve(root, 'audit', `${id('model-audit')}.jsonl`))
+  const modelAudit = new ModelAuditLog(resolve(root, 'audit', `${id('model-audit')}.active.zlog`))
+  rollback.push(() => modelAudit.close())
   const models = new AiModelGateway(config, target, artifacts, modelAudit)
   const reviewer = new AutoReviewer(models, config)
   if (config.current.config.executor.sharedFilesystem === true) {
@@ -252,6 +253,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         () => localExecutor?.close(),
         ...[...additionalExecutors.values()].map(client => () => client.close()),
         () => serverClosing,
+        () => modelAudit.close(),
         () => store.close(),
         () => observability.close()
       ], config.current.config.shutdown?.graceMs ?? 30_000).catch((error: unknown) => {
