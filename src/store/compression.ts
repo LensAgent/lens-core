@@ -1,4 +1,4 @@
-import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { constants, zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync } from 'node:zlib'
 import { fail, type Json } from '../core/domain.js'
 
 export const ZSTD_LEVEL = 19
@@ -11,6 +11,25 @@ export function compressBytes(data: Uint8Array): Buffer {
       [constants.ZSTD_c_compressionLevel]: ZSTD_LEVEL,
       [constants.ZSTD_c_checksumFlag]: 1
     }
+  })
+}
+
+/** Compression runs in the native thread pool, never in a foreground Store mutation. */
+export function compressBytesAsync(data: Uint8Array, maxInputLength = MAX_DATABASE_PAYLOAD_BYTES): Promise<Buffer> {
+  if (!Number.isSafeInteger(maxInputLength) || maxInputLength < 1 || data.byteLength > maxInputLength) return Promise.reject(new RangeError('The compression input exceeds its allowed size.'))
+  return new Promise((resolve, reject) => {
+    zstdCompress(data, { params: { [constants.ZSTD_c_compressionLevel]: ZSTD_LEVEL, [constants.ZSTD_c_checksumFlag]: 1 } },
+      (error, result) => { if (error !== null) reject(error); else resolve(result) })
+  })
+}
+
+export function decompressBytesAsync(data: Uint8Array, maxOutputLength: number): Promise<Buffer> {
+  if (!Number.isSafeInteger(maxOutputLength) || maxOutputLength < 1) return Promise.reject(new RangeError('The decompression limit must be a positive safe integer.'))
+  const frame = new ZstdFrameValidator()
+  frame.push(data)
+  frame.finish()
+  return new Promise((resolve, reject) => {
+    zstdDecompress(data, { maxOutputLength }, (error, result) => { if (error !== null) reject(error); else resolve(result) })
   })
 }
 
@@ -88,14 +107,14 @@ export class ZstdFrameValidator {
   }
 }
 
-export function encodeText(text: string): Buffer {
-  const bytes = Buffer.from(text, 'utf8')
-  if (bytes.length > MAX_DATABASE_PAYLOAD_BYTES) fail('STORAGE_PAYLOAD_TOO_LARGE', 413, 'A database payload exceeds the 256 MiB limit.')
-  return compressBytes(bytes)
+export function encodeText(text: string): string {
+  if (Buffer.byteLength(text, 'utf8') > MAX_DATABASE_PAYLOAD_BYTES) fail('STORAGE_PAYLOAD_TOO_LARGE', 413, 'A database payload exceeds the 256 MiB limit.')
+  return text
 }
 
 export function decodeText(value: unknown): string {
-  if (!(value instanceof Uint8Array)) fail('DATABASE_CORRUPT', 503, 'A database payload must be a zstd BLOB.')
+  if (typeof value === 'string') return encodeText(value)
+  if (!(value instanceof Uint8Array)) fail('DATABASE_CORRUPT', 503, 'A database payload must be hot TEXT or a cold zstd BLOB.')
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(decompressBytes(value, MAX_DATABASE_PAYLOAD_BYTES))
   } catch {
@@ -103,7 +122,7 @@ export function decodeText(value: unknown): string {
   }
 }
 
-export function encodeJson(value: Json): Buffer {
+export function encodeJson(value: Json): string {
   return encodeText(JSON.stringify(value))
 }
 

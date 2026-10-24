@@ -19,9 +19,12 @@ function assertDatabaseFormat(database: Sqlite): boolean {
       fail('DATABASE_FORMAT_UNSUPPORTED', 503, `The database is missing the required STRICT table ${table}.`)
     }
     const columns = database.prepare(`PRAGMA table_info(${table})`).all() as readonly { readonly name: string; readonly type: string }[]
+    if (table === 'ingress_requests' && !columns.some(entry => entry.name === 'scope_key' && entry.type === 'TEXT')) {
+      fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing ingress storage ownership.')
+    }
     for (const column of PAYLOAD_COLUMNS[table] ?? []) {
-      if (!columns.some((entry) => entry.name === column && entry.type === 'BLOB')) {
-        fail('DATABASE_FORMAT_UNSUPPORTED', 503, `The database payload ${table}.${column} must use the zstd BLOB format.`)
+      if (!columns.some((entry) => entry.name === column && entry.type === 'ANY')) {
+        fail('DATABASE_FORMAT_UNSUPPORTED', 503, `The database payload ${table}.${column} must use the hot TEXT / cold zstd ANY format.`)
       }
     }
   }

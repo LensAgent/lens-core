@@ -18,7 +18,9 @@ import { Store } from '../src/store/store.ts'
 
 test('checksummed zstd preserves bytes, UTF-8, BOM, empty text and JSON while rejecting damaged or unbounded input', () => {
   for (const value of ['', '\uFEFF中文\u0000\n🙂', 'repeated payload '.repeat(10000)]) {
-    const encoded = encodeText(value)
+    assert.equal(encodeText(value), value)
+    assert.equal(decodeText(value), value)
+    const encoded = compressBytes(Buffer.from(value))
     assert.equal(encoded.readUInt32LE(0), 0xfd2fb528)
     assert.equal(encoded[4] & 4, 4, 'each frame includes its checksum')
     assert.equal(decodeText(encoded), value)
@@ -41,7 +43,7 @@ test('checksummed zstd preserves bytes, UTF-8, BOM, empty text and JSON while re
   assert.throws(() => decompressBytes(compressBytes(bytes), 0), RangeError)
   assert.throws(() => decodeText(compressBytes(Buffer.from([0xff]))), { code: 'DATABASE_CORRUPT' })
   assert.throws(() => decodeText(gzipSync('legacy')), { code: 'DATABASE_CORRUPT' })
-  assert.throws(() => decodeText('legacy'), { code: 'DATABASE_CORRUPT' })
+  assert.throws(() => decodeText(42), { code: 'DATABASE_CORRUPT' })
   assert.throws(() => decodeJson(encodeText('not JSON')), { code: 'DATABASE_CORRUPT' })
   const value = { empty: [], nested: { null: null, boolean: true, number: 42, text: '中文' } }
   assert.deepEqual(decodeJson(encodeJson(value)), value)
@@ -62,7 +64,7 @@ test('old versions and inconsistent payload schemas are rejected before the data
 
   const malformedPath = join(root, 'malformed.db')
   const malformed = new Database(malformedPath)
-  malformed.exec(schema.replace('content BLOB NOT NULL', 'content TEXT NOT NULL'))
+  malformed.exec(schema.replace('content ANY NOT NULL', 'content TEXT NOT NULL'))
   malformed.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
   malformed.close()
   assert.throws(() => openDatabase(root, 'malformed.db'), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
@@ -71,11 +73,12 @@ test('old versions and inconsistent payload schemas are rejected before the data
   inspect.close()
 })
 
-test('all database payloads are BLOBs and logical export rebuild preserves observable state', async t => {
+test('all database payloads support hot TEXT, cold BLOB and logical export rebuild', async t => {
   const root = await mkdtemp(join(tmpdir(), 'lens-storage-'))
   const db = openDatabase(root, 'source.db')
   const events = new EventBus('storage', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
-  const store = new Store(db, events)
+  let clock = 0
+  const store = new Store(db, events, undefined, undefined, { intervalMs: 0, now: () => clock, idleMs: 100, batchRows: 1024 })
   t.after(async () => { await store.close(); await rm(root, { recursive: true, force: true }) })
   const project = store.createProject('storage', [root])
   const workspace = store.listWorkspaces(project.id)[0]
@@ -150,17 +153,25 @@ test('all database payloads are BLOBs and logical export rebuild preserves obser
   for (const [table, columns] of Object.entries(PAYLOAD_COLUMNS)) {
     const declared = db.prepare(`PRAGMA table_info(${table})`).all()
     for (const column of columns) {
-      assert.equal(declared.find(entry => entry.name === column).type, 'BLOB', `${table}.${column} declaration`)
+      assert.equal(declared.find(entry => entry.name === column).type, 'ANY', `${table}.${column} declaration`)
       const values = db.prepare(`SELECT typeof(${column}) AS type, ${column} AS value FROM ${table} WHERE ${column} IS NOT NULL`).all()
       assert.ok(values.length > 0, `${table}.${column} exercised through Store`)
       for (const value of values) {
-        assert.equal(value.type, 'blob', `${table}.${column} physical type`)
+        assert.equal(value.type, 'text', `${table}.${column} physical type`)
         assert.equal(typeof decodeText(value.value), 'string')
       }
     }
   }
-  assert.throws(() => db.prepare('UPDATE messages SET content = ? WHERE id = ?').run('uncompressed', queued.message.id), /BLOB/)
+  assert.throws(() => db.prepare('UPDATE messages SET content = ? WHERE id = ?').run(42, queued.message.id), /CHECK/)
   const state = store.exportState()
+  const beforeMaintenance = store.stateRevision()
+  clock = 101
+  for (let batch = 0; batch < 3; batch++) await store.maintainStorage()
+  assert.equal(store.stateRevision(), beforeMaintenance)
+  assert.deepEqual(store.exportState(), state)
+  for (const [table, columns] of Object.entries(PAYLOAD_COLUMNS)) {
+    for (const column of columns) assert.equal(db.prepare(`SELECT count(*) AS count FROM ${table} WHERE ${column} IS NOT NULL AND typeof(${column}) != 'blob'`).get().count, 0, `${table}.${column} cooled`)
+  }
   assert.equal(state.messages.find(row => row.id === queued.message.id).content, message)
   assert.ok(Object.values(state).flat().every(row => Object.values(row).every(value => value === null || typeof value === 'string' || typeof value === 'number')))
   const log = new EventLog(root, 'snapshot.zlog', false)
