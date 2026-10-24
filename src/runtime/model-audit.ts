@@ -1,8 +1,9 @@
 import { randomUUID, createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { rename } from 'node:fs/promises'
+import { beginStorageAccess } from '../store/file-activity.js'
 import { dirname } from 'node:path'
-import { appendCompressedLogSync, compactCompressedLog } from '../store/compressed-log.js'
+import { appendCompressedLogSync } from '../store/compressed-log.js'
 
 /** Core-reported transport evidence. Never implies a headquarters gateway receipt. */
 export class ModelAuditLog {
@@ -34,8 +35,14 @@ export class ModelAuditLog {
     }
   }
 
+  async #seal(): Promise<void> {
+    const finish = beginStorageAccess(this.path)
+    const finishSealed = beginStorageAccess(this.sealedPath)
+    try { await rename(this.path, this.sealedPath) } finally { finish(); finishSealed() }
+  }
+
   close(): Promise<void> {
-    this.#closing ??= this.#sequence === 0 || this.#failed ? Promise.resolve() : compactCompressedLog(this.path).then(() => rename(this.path, this.sealedPath))
+    this.#closing ??= this.#sequence === 0 || this.#failed ? Promise.resolve() : this.#seal()
     return this.#closing
   }
 }

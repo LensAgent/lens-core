@@ -1,9 +1,10 @@
+import { beginStorageAccess } from '../store/file-activity.js'
 import { mkdir, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 import { now } from '../core/codec.js'
 import type { Json } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
-import { appendCompressedLog, assertCompressedLogFile, compactCompressedLog } from '../store/compressed-log.js'
+import { appendCompressedLog, assertCompressedLogFile } from '../store/compressed-log.js'
 
 export interface RuntimeRecord {
   readonly sequence: number
@@ -116,6 +117,8 @@ export class Observability {
     const config = this.#logConfig
     if (config === undefined) return
     const path = resolve(this.#root, config.path)
+    const finishes = [beginStorageAccess(path)]
+    try {
     await mkdir(dirname(path), { recursive: true })
     await allowMissing(assertCompressedLogFile(path))
     if (!this.#retentionChecked) {
@@ -124,6 +127,7 @@ export class Observability {
     }
     const size = await stat(path).then((entry) => entry.size, (error: unknown) => { if (missing(error)) return 0; throw error })
     if (size >= config.maxFileBytes) {
+      for (let index = 1; index < config.maxFiles; index++) finishes.push(beginStorageAccess(`${path}.${index}`))
       if (config.maxFiles === 1) await allowMissing(unlink(path))
       else await allowMissing(unlink(`${path}.${config.maxFiles - 1}`))
       for (let index = config.maxFiles - 2; index >= 1; index -= 1) {
@@ -131,10 +135,10 @@ export class Observability {
       }
       if (config.maxFiles > 1) {
         await allowMissing(rename(path, `${path}.1`))
-        await compactCompressedLog(`${path}.1`)
       }
     }
     await appendCompressedLog(path, Buffer.from(`${JSON.stringify(record)}\n`))
+    } finally { for (const finish of finishes) finish() }
   }
 }
 

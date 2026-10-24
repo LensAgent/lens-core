@@ -1,5 +1,8 @@
 import { mkdir, readFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { resolve, dirname, basename } from 'node:path'
+import { FileStorageMaintenance, type CoolingTarget } from '../store/file-activity.js'
+import { compactCompressedLog } from '../store/compressed-log.js'
+import { rewriteStoredObject } from '../store/stored-object.js'
 import { id } from './codec.js'
 import { PairStore } from './access.js'
 import { ConfigRuntime } from '../config/runtime.js'
@@ -108,7 +111,15 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const scheduler = new Scheduler(config.current.config.concurrency)
   rollback.push(() => scheduler.close())
   const artifacts = new ArtifactStore(root, config.current.config.artifacts.directory, store, config.current.config.persistence?.contentStore?.mode ?? 'filesystem')
-  const modelAudit = new ModelAuditLog(resolve(root, 'audit', `${id('model-audit')}.active.zlog`))
+  const coolingTargets: CoolingTarget[] = [
+    { directory: artifacts.root, accepts: name => name.endsWith('.blob'), rewrite: (path, publish, warm, current) => rewriteStoredObject(path, 64 * 1024 * 1024, publish, warm, current) },
+    { directory: resolve(root, 'audit'), accepts: name => name.endsWith('.zlog'), rewrite: (path, publish, _warm, current) => compactCompressedLog(path, publish, current) }
+  ]
+  const logPaths = [eventLog?.path, config.current.config.observability?.logs?.enabled === true ? resolve(root, config.current.config.observability.logs.path) : undefined]
+  for (const path of logPaths) if (path !== undefined) coolingTargets.push({ directory: dirname(path), accepts: name => name === basename(path) || /^\d+$/u.test(name.slice(basename(path).length + 1)) && name.startsWith(`${basename(path)}.`), rewrite: (file, publish, _warm, current) => compactCompressedLog(file, publish, current) })
+  const fileMaintenance = new FileStorageMaintenance(coolingTargets)
+  rollback.push(() => fileMaintenance.close())
+  const modelAudit = new ModelAuditLog(resolve(root, 'audit', `${id('model-audit')}.p${process.pid}.active.zlog`))
   rollback.push(() => modelAudit.close())
   const models = new AiModelGateway(config, target, artifacts, modelAudit)
   const reviewer = new AutoReviewer(models, config)
@@ -253,6 +264,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         () => localExecutor?.close(),
         ...[...additionalExecutors.values()].map(client => () => client.close()),
         () => serverClosing,
+        () => fileMaintenance.close(),
         () => modelAudit.close(),
         () => store.close(),
         () => observability.close()

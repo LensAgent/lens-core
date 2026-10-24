@@ -37,7 +37,9 @@ test('missing tail bytes are distinct from a damaged complete frame or invalid l
   const partial = await readCompressedLines(path, 4096)
   assert.deepEqual(partial.lines, ['{"sequence":1}'])
   assert.equal(partial.incompleteTail, true)
-  const corrupt = Buffer.from(complete)
+  await writeFile(path, complete)
+  await compactCompressedLog(path)
+  const corrupt = await readFile(path)
   corrupt[corrupt.length - 1] ^= 1
   await writeFile(path, corrupt)
   await assert.rejects(readCompressedLog(path), { code: 'COMPRESSED_LOG_CORRUPT' })
@@ -50,7 +52,7 @@ test('missing tail bytes are distinct from a damaged complete frame or invalid l
   assert.equal(await readFile(path, 'utf8'), '{"old":"JSONL"}\n')
 })
 
-test('sealing reblocks exact logical bytes and never replaces an incomplete file', async t => {
+test('background cooling reblocks exact logical bytes and never replaces an incomplete file', async t => {
   const path = join(await fixture(t), 'audit.zlog')
   const records = Array.from({ length: 40 }, (_, sequence) => Buffer.from(`${JSON.stringify({ sequence, content: 'repeated evidence '.repeat(100) })}\n`))
   for (const record of records) await appendCompressedLog(path, record)
@@ -93,7 +95,7 @@ test('EventLog streaming startup and latest-state reads do not retain the full h
   assert.equal((await readLatestEventLog(log.path)).revision, 13)
 })
 
-test('runtime log rotation remains compressed and preserves complete records', async t => {
+test('runtime log rotation preserves native hot records', async t => {
   const root = await fixture(t)
   const observer = new Observability(root, { logs: { enabled: true, path: 'runtime.zlog', maxFileBytes: 300, maxFiles: 3, retentionDays: 14 } })
   for (let i = 0; i < 20; i++) observer.record('agent', 'run', 'success', i, { run_id: `run-${i}` })

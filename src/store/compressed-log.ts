@@ -2,9 +2,10 @@ import { closeSync, fstatSync, openSync, readSync, writeFileSync, fsyncSync } fr
 import { mkdir, open, rename, rm, type FileHandle } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
-import { compressBytes, decompressBytes } from './compression.js'
+import { compressBytesAsync, decompressBytes, decompressBytesAsync } from './compression.js'
+import { beginStorageAccess, registerStorageWriter, assertRewriteCurrent } from './file-activity.js'
 
-export const LOG_MAGIC = Buffer.from('LENSZLG1', 'ascii')
+export const LOG_MAGIC = Buffer.from('LENSZLG2', 'ascii')
 export const LOG_BLOCK_BYTES = 4 * 1024 * 1024
 const maximumCompressedBlock = LOG_BLOCK_BYTES + 65536
 
@@ -18,17 +19,19 @@ export function encodeLogBlocks(bytes: Uint8Array): Buffer {
   const blocks: Buffer[] = []
   for (let offset = 0; offset < bytes.length; offset += LOG_BLOCK_BYTES) {
     const raw = bytes.subarray(offset, offset + LOG_BLOCK_BYTES)
-    const compressed = compressBytes(raw)
-    const header = Buffer.alloc(8)
-    header.writeUInt32LE(compressed.length, 0)
+    const header = Buffer.alloc(12)
+    header.writeUInt32LE(raw.length, 0)
     header.writeUInt32LE(raw.length, 4)
-    blocks.push(header, compressed)
+    blocks.push(header, Buffer.from(raw))
   }
   return Buffer.concat(blocks)
 }
 
 /** Caller serializes appends. One logical record may span several independently bounded frames. */
 export async function appendCompressedLog(path: string, bytes: Uint8Array, sync = false): Promise<void> {
+  registerStorageWriter(path)
+  const finish = beginStorageAccess(path)
+  try {
   const encoded = encodeLogBlocks(bytes)
   await mkdir(dirname(path), { recursive: true })
   const file = await open(path, 'a+', 0o600)
@@ -39,10 +42,14 @@ export async function appendCompressedLog(path: string, bytes: Uint8Array, sync 
     await file.writeFile(encoded)
     if (sync) await file.sync()
   } finally { await file.close() }
+  } finally { finish() }
 }
 
 /** Synchronous audit acknowledgement preserves write + fsync before the caller proceeds. */
 export function appendCompressedLogSync(path: string, bytes: Uint8Array): void {
+  registerStorageWriter(path)
+  const finish = beginStorageAccess(path)
+  try {
   const encoded = encodeLogBlocks(bytes)
   const file = openSync(path, 'a+', 0o600)
   try {
@@ -54,6 +61,7 @@ export function appendCompressedLogSync(path: string, bytes: Uint8Array): void {
     writeFileSync(file, encoded)
     fsyncSync(file)
   } finally { closeSync(file) }
+  } finally { finish() }
 }
 
 export async function assertCompressedLogFile(path: string): Promise<void> {
@@ -63,7 +71,9 @@ export async function assertCompressedLogFile(path: string): Promise<void> {
   } finally { await file.close() }
 }
 
-export async function scanCompressedLog(path: string, consume: (bytes: Buffer) => void | Promise<void>, maximumBytes = Number.MAX_SAFE_INTEGER): Promise<{ rawBytes: number; incompleteTail: boolean }> {
+export async function scanCompressedLog(path: string, consume: (bytes: Buffer) => void | Promise<void>, maximumBytes = Number.MAX_SAFE_INTEGER, observe = true): Promise<{ rawBytes: number; incompleteTail: boolean }> {
+  const finish = observe ? beginStorageAccess(path) : () => {}
+  try {
   const file = await open(path, 'r')
   try {
     // Snapshot the physical end so concurrent appends cannot change this read's boundary.
@@ -75,21 +85,22 @@ export async function scanCompressedLog(path: string, consume: (bytes: Buffer) =
     let position = 8
     let rawBytes = 0
     while (position < size) {
-      if (size - position < 8) return { rawBytes, incompleteTail: true }
-      const header = await readAt(file, 8, position)
-      if (header.length < 8) return { rawBytes, incompleteTail: true }
+      if (size - position < 12) return { rawBytes, incompleteTail: true }
+      const header = await readAt(file, 12, position)
+      if (header.length < 12) return { rawBytes, incompleteTail: true }
       const compressedLength = header.readUInt32LE(0)
       const rawLength = header.readUInt32LE(4)
-      if (compressedLength === 0 || compressedLength > maximumCompressedBlock || rawLength === 0 || rawLength > LOG_BLOCK_BYTES) {
+      const encoding = header.readUInt32LE(8)
+      if (encoding > 1 || (encoding === 0 && compressedLength !== rawLength) || compressedLength === 0 || compressedLength > maximumCompressedBlock || rawLength === 0 || rawLength > LOG_BLOCK_BYTES) {
         throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Invalid compressed log block length.')
       }
-      position += 8
+      position += 12
       if (size - position < compressedLength) return { rawBytes, incompleteTail: true }
       if (rawBytes + rawLength > maximumBytes) throw new CompressedLogError('COMPRESSED_LOG_LIMIT', 'Compressed log exceeds the decoded byte limit.')
       const compressed = await readAt(file, compressedLength, position)
       if (compressed.length < compressedLength) return { rawBytes, incompleteTail: true }
       let decoded: Buffer
-      try { decoded = decompressBytes(compressed, rawLength) }
+      try { decoded = encoding === 0 ? compressed : observe ? decompressBytes(compressed, rawLength) : await decompressBytesAsync(compressed, rawLength) }
       catch { throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Compressed log frame failed integrity verification.') }
       if (decoded.length !== rawLength) throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Compressed log frame length does not match.')
       rawBytes += rawLength
@@ -98,6 +109,7 @@ export async function scanCompressedLog(path: string, consume: (bytes: Buffer) =
     }
     return { rawBytes, incompleteTail: false }
   } finally { await file.close() }
+  } finally { finish() }
 }
 
 export async function readCompressedLog(path: string, maximumBytes = Number.MAX_SAFE_INTEGER) {
@@ -119,8 +131,8 @@ export async function readCompressedLines(path: string, maximumBytes: number) {
   }
 }
 
-/** Only sealed files: bounded reblocking preserves the exact logical byte stream and filename. */
-export async function compactCompressedLog(path: string): Promise<void> {
+/** Active writers must supply a guarded publisher; direct use requires a sealed file. */
+export async function compactCompressedLog(path: string, publish?: (temporary: string) => boolean, current = () => true): Promise<void> {
   const temporary = `${path}.${randomUUID()}.tmp`
   let file: FileHandle | undefined
   try {
@@ -130,26 +142,37 @@ export async function compactCompressedLog(path: string): Promise<void> {
     let pendingBytes = 0
     const output = file
     const state = await scanCompressedLog(path, async bytes => {
+      assertRewriteCurrent(current)
       pending.push(bytes)
       pendingBytes += bytes.length
       if (pendingBytes >= LOG_BLOCK_BYTES) {
         const joined = Buffer.concat(pending, pendingBytes)
-        await output.writeFile(encodeLogBlocks(joined.subarray(0, LOG_BLOCK_BYTES)))
+        await output.writeFile(await encodeColdBlock(joined.subarray(0, LOG_BLOCK_BYTES)))
         const tail = joined.subarray(LOG_BLOCK_BYTES)
         pending = tail.length === 0 ? [] : [tail]
         pendingBytes = tail.length
       }
-    })
+    }, Number.MAX_SAFE_INTEGER, false)
     if (state.incompleteTail) throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'An incomplete log cannot be sealed.')
-    if (pendingBytes > 0) await output.writeFile(encodeLogBlocks(Buffer.concat(pending, pendingBytes)))
+    if (pendingBytes > 0) await output.writeFile(await encodeColdBlock(Buffer.concat(pending, pendingBytes)))
     await file.sync()
     await file.close()
     file = undefined
-    await rename(temporary, path)
+    if (publish === undefined) await rename(temporary, path)
+    else publish(temporary)
   } finally {
     await file?.close()
     await rm(temporary, { force: true })
   }
+}
+
+async function encodeColdBlock(raw: Buffer): Promise<Buffer> {
+  const compressed = await compressBytesAsync(raw)
+  const header = Buffer.alloc(12)
+  header.writeUInt32LE(compressed.length, 0)
+  header.writeUInt32LE(raw.length, 4)
+  header.writeUInt32LE(1, 8)
+  return Buffer.concat([header, compressed])
 }
 
 async function readAt(file: FileHandle, length: number, position: number): Promise<Buffer> {
