@@ -13,12 +13,13 @@ import { ExecutorCallError } from '../adapters/executor.js'
 import type { EventBus } from '../runtime/events.js'
 import type { RuntimeRecord } from '../runtime/observability.js'
 import type { AiModelGateway } from '../runtime/model.js'
+import { effectivePromptCache } from '../runtime/model.js'
 import type { ProjectRuntime } from '../runtime/projects.js'
 import type { ArtifactStore } from '../runtime/artifacts.js'
 import type { Observability } from '../runtime/observability.js'
 import type { ExecutorClient } from '../adapters/executor.js'
 import type { ExecutorRouter } from '../adapters/executor-router.js'
-import { modelReasoningEfforts, resolveReasoningEffort } from '../runtime/profile.js'
+import { modelReasoningEfforts, resolveReasoningEffort, resolveProfile } from '../runtime/profile.js'
 import { compactionThreshold } from '../runtime/compaction.js'
 import { tokenEstimateVersion } from '../runtime/tokenizer.js'
 import { componentIdentity } from '../core/identity.js'
@@ -936,6 +937,7 @@ function componentSummary(): Readonly<Record<string, Json>> {
     component: identity.component,
     software_version: identity.softwareVersion,
     protocols: { ...identity.protocols },
+    protocol_digests: { ...identity.protocolDigests },
     pid: process.pid
   }
 }
@@ -987,6 +989,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
   const models = Object.entries(config.providers).flatMap(([providerId, provider]) =>
     Object.entries(provider.models).map(([modelId, model]) => {
       const allowed = modelReasoningEfforts(config, `${providerId}/${modelId}`)
+      const cache = effectivePromptCache(config, provider, model, resolveProfile(config, model.harnessProfile))
       return {
         model_reference: `${providerId}/${modelId}`,
         allowed_reasoning_efforts: allowed,
@@ -999,6 +1002,8 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
         compaction_threshold_source: model.compactionThresholdTokens !== undefined ? 'model' : provider.compactionThresholdTokens !== undefined ? 'provider' : 'default',
         token_estimate_version: tokenEstimateVersion,
         input_limit_estimate: 'safe',
+        effective_cache_mode: cache.mode,
+        cache_disabled_reason: cache.disabledReason,
         usage_reliable: model.usageReliable ?? null,
         cache_supported: (model.promptCache ?? provider.promptCache)?.mode !== undefined ? (model.promptCache ?? provider.promptCache)?.mode !== 'off' : model.cacheSupported ?? null,
         prompt_cache: model.promptCache ?? provider.promptCache ?? null

@@ -181,8 +181,18 @@ export class AiModelGateway implements ModelGateway {
   }
 }
 
-// This representation is shared by attempt diagnostics and the SDK send path.
-// Local Context identities and annotations never enter the Provider fingerprint.
+/** Configuration diagnostics and request compilation describe the same cache policy. */
+export function effectivePromptCache(config: HarnessConfig, provider: HarnessConfig['providers'][string], model: HarnessConfig['providers'][string]['models'][string], profile: ResolvedProfile) {
+  const settings = model.promptCache ?? provider.promptCache
+  const enabled = config.providerPromptCache?.enabled ?? profile.value.cache.enabledByDefault
+  const mode = enabled ? settings?.mode ?? (model.cacheSupported === true ? 'implicit' : 'off') : 'off'
+  const disabledReason = mode !== 'off' ? null
+    : !enabled ? config.providerPromptCache?.enabled === false ? 'global_disabled' : 'profile_disabled'
+      : settings?.mode === 'off' ? 'route_disabled' : 'not_declared'
+  return { mode, disabledReason }
+}
+
+// Shared by attempt diagnostics and the SDK send path; local annotations never enter the fingerprint.
 export function compileModelRequest(request: ModelRequest, config: HarnessConfig, previous?: { readonly request?: Json; readonly preparation?: Json }) {
   assertContextBoundaries(request.messages)
   const { providerId, modelId } = splitReference(request.model)
@@ -207,8 +217,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
     }
   }
   const settings = model.promptCache ?? provider.promptCache
-  const enabled = config.providerPromptCache?.enabled ?? profile.value.cache.enabledByDefault
-  const mode = enabled ? settings?.mode ?? (model.cacheSupported === true ? 'implicit' : 'off') : 'off'
+  const { mode } = effectivePromptCache(config, provider, model, profile)
   if ((mode === 'anthropic' && provider.adapter !== '@ai-sdk/anthropic') || (mode === 'openai-explicit' && provider.adapter !== '@ai-sdk/openai')) {
     fail('CONFIG_INVALID', 400, `Cache mode ${mode} does not match ${provider.adapter}.`)
   }

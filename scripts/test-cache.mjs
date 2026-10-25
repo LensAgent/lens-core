@@ -4,7 +4,8 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { parse } from 'jsonc-parser'
-import { AiModelGateway, compileModelRequest } from '../src/runtime/model.ts'
+import { AiModelGateway, compileModelRequest, effectivePromptCache } from '../src/runtime/model.ts'
+import { resolveProfile } from '../src/runtime/profile.ts'
 import { compareCachePrefix } from '../src/runtime/cache.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
 import { Buffer } from 'node:buffer'
@@ -21,6 +22,22 @@ function config(adapter = '@ai-sdk/openai', mode = 'implicit') {
 function request(messages = [{ role: 'system', content: 'Stable instructions' }, { role: 'user', content: 'hello' }]) {
   return { model: 'openai/gpt-5', cacheIdentity: 'session:agent', reasoningEffort: null, messages, tools: [], signal: new AbortController().signal }
 }
+
+test('effective cache diagnostics use the exact request policy and identify why hints are disabled', () => {
+  for (const reason of ['global_disabled', 'profile_disabled', 'route_disabled', 'not_declared', null]) {
+    const value = config()
+    const provider = value.providers.openai
+    const model = provider.models['gpt-5']
+    if (reason === 'global_disabled') value.providerPromptCache.enabled = false
+    if (reason === 'profile_disabled') { delete value.providerPromptCache; delete model.harnessProfile }
+    if (reason === 'route_disabled') provider.promptCache = { mode: 'off' }
+    if (reason === 'not_declared') { delete provider.promptCache; delete model.promptCache; model.cacheSupported = false }
+    const policy = effectivePromptCache(value, provider, model, resolveProfile(value, model.harnessProfile))
+    assert.equal(policy.disabledReason, reason)
+    assert.equal(policy.mode, compileModelRequest(request(), value).cachePlan.mode)
+    assert.equal(policy.mode === 'off', reason !== null)
+  }
+})
 
 test('image bytes reach all three Provider protocols after a complete parallel tool group', async t => {
   t.mock.method(console, 'error', () => {})

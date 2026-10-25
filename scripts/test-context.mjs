@@ -1436,6 +1436,9 @@ test('attempt snapshots and latest-sent ordering survive reopen across compactio
   assert.equal(stats.reported_attempts, 2)
   assert.equal(stats.unknown_attempts, 3)
   assert.equal(stats.cache_write_tokens, null)
+  assert.equal(stats.latest_attempt_mode, compiled.cachePlan.mode)
+  assert.equal(stats.latest_attempt_status, compiled.cachePlan.status)
+  assert.equal(stats.latest_attempt_hints_applied, compiled.cachePlan.hintsApplied)
 })
 
 test('capability revocation cancels frozen retries rather than exposing the removed tool again', async t => {

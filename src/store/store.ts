@@ -1585,8 +1585,14 @@ export class Store {
       SUM(json_extract(zstd_decode_text(usage_json), '$.uncached_input_tokens')) AS uncached_input_tokens
       FROM model_attempts WHERE agent_id = ?`, agentId)
     const denominator = Number(row.reported_input_tokens ?? 0)
+    const latest = this.#database.prepare("SELECT preparation_json FROM model_attempts WHERE agent_id = ? AND state != 'PREPARED' ORDER BY rowid DESC LIMIT 1").get(agentId) as Row | undefined
+    const preparation = latest === undefined ? null : decodeJson(latest.preparation_json)
+    const plan = isJsonObject(preparation) && isJsonObject(preparation.cache_plan) ? preparation.cache_plan : null
     return { ...doc(row), unknown_attempts: Number(row.attempts) - Number(row.reported_attempts ?? 0),
-      reported_hit_ratio: denominator > 0 ? Number(row.cache_read_tokens) / denominator : null }
+      reported_hit_ratio: denominator > 0 ? Number(row.cache_read_tokens) / denominator : null,
+      latest_attempt_mode: typeof plan?.mode === 'string' ? plan.mode : null,
+      latest_attempt_status: typeof plan?.status === 'string' ? plan.status : null,
+      latest_attempt_hints_applied: typeof plan?.hintsApplied === 'boolean' ? plan.hintsApplied : null }
   }
 
   transitionAttempt(projectId: string, attemptId: string, from: string, to: string, outcome: string | null = null, usage: Json | null = null, errorCode: string | null = null, observation: Json | null = null): Document {
