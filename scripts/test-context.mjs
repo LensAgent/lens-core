@@ -16,6 +16,7 @@ import { promisify } from 'node:util'
 import process from 'node:process'
 import { EventLog } from '../src/store/event-log.ts'
 import { openDatabase } from '../src/store/database.ts'
+import { encodeJson } from '../src/store/compression.ts'
 import { Store } from '../src/store/store.ts'
 import { EventBus } from '../src/runtime/events.ts'
 import { ContextEngine } from '../src/runtime/context.ts'
@@ -730,21 +731,21 @@ test('configuration accepts Provider/Model thresholds and rejects impossible val
   assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
 })
 
-test('existing Full history is populated into Working when opening a pre-Working database', async t => {
+test('opening an incomplete database rejects its format without recreating tables or deleting Full history', async t => {
   const f = await fixture(t)
   f.turn('existing conversation')
-  const original = f.store.contextSource(f.project.id, f.agent.id).items
+  const original = f.db.prepare('SELECT * FROM context_items ORDER BY rowid').all()
   f.db.exec('DROP TABLE working_context_items; DROP TABLE working_contexts; DROP TABLE context_compactions;')
-  await f.reopen()
-  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id).items, original)
-  assert.deepEqual(f.store.workingContext(f.project.id, f.agent.id).items.map(i => i.id), original.map(i => i.id))
+  assert.throws(() => openDatabase('.', f.db.name), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
+  assert.deepEqual(f.db.prepare('SELECT * FROM context_items ORDER BY rowid').all(), original)
+  assert.equal(f.db.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name = 'working_contexts'").get().count, 0)
 })
 
 test('Snip at 60% only changes results older than the last 15; metadata and Full survive restart', async t => {
   const f = await fixture(t)
   f.turn('inspect', Array.from({ length: 17 }, (_, i) => `${i} START` + '中'.repeat(2000) + 'END'))
   const originals = f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.kind === 'result')
-  f.db.prepare('UPDATE context_items SET metadata_json = ? WHERE id = ?').run(JSON.stringify({ cache_prefix: true, providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }), originals[0].id)
+  f.db.prepare('UPDATE context_items SET metadata_json = ? WHERE id = ?').run(encodeJson({ cache_prefix: true, providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }), originals[0].id)
   assert.equal(f.prepare(100000).decisions.length, 0)
   const beforeRevision = f.store.getAgent(f.project.id, f.agent.id).context_revision
   const prepared = f.prepare(50000)

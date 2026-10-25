@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
+import { test } from 'node:test'
+import { mkdtemp, readFile, writeFile, readdir, rm, utimes, open } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import process from 'node:process'
+import { setTimeout as delay } from 'node:timers/promises'
+import { openDatabase } from '../src/store/database.ts'
+import { Store } from '../src/store/store.ts'
+import { EventLog, readEventLog, repairEventLog } from '../src/store/event-log.ts'
+import { EventBus } from '../src/runtime/events.ts'
+import { compressBytes } from '../src/store/compression.ts'
+import { Observability } from '../src/runtime/observability.ts'
+import { appendCompressedLog, readCompressedLines, compactCompressedLog } from '../src/store/compressed-log.ts'
+import { FileStorageMaintenance } from '../src/store/file-activity.ts'
+
+async function directory(t) {
+  const root = await mkdtemp(join(tmpdir(), 'lens-review-regression-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  return root
+}
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'lens-review-regression-'))
+  const db = openDatabase(root, 'state.db')
+  const log = new EventLog(root, 'events.zlog', false)
+  await log.load()
+  const events = new EventBus('review', { maxBufferedEvents: 100, maxBufferedBytes: 100000 }, () => 0)
+  const store = new Store(db, events, log, undefined, { intervalMs: 0 })
+  t.after(async () => { await store.close().catch(() => {}); await rm(root, { recursive: true, force: true }) })
+  const project = store.createProject('first', [root])
+  const task = store.createTask(project.id, 'task')
+  const session = store.createSession(project.id, task.id, 'session')
+  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: store.listWorkspaces(project.id)[0].id, name: 'a', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const queued = store.enqueueMessage(project.id, agent.id, 'original message')
+  return { root, db, log, events, store, project, ...queued }
+}
+
+test('a corrupt cold payload fails the mirror explicitly without misreporting a committed write or losing ChangeSet', async t => {
+  const f = await fixture(t)
+  await f.log.close()
+  const changes = []
+  t.mock.method(f.events, 'publish', change => { changes.push(change) })
+  f.db.prepare('UPDATE messages SET content = ? WHERE id = ?').run(Buffer.from([1, 2, 3]), f.message.id)
+  const created = f.store.createProject('still committed', [f.root])
+  assert.equal(f.store.getProject(created.id).name, 'still committed')
+  assert.equal(changes.at(-1).projectId, created.id)
+  await assert.rejects(f.log.close(), { code: 'DATABASE_CORRUPT' })
+  assert.equal(f.log.failed, true)
+  const later = f.store.createProject('mirror disabled', [f.root])
+  assert.equal(changes.at(-1).projectId, later.id)
+})
+
+test('queued snapshots preserve their commit revision while cold decoding runs asynchronously', async t => {
+  const f = await fixture(t)
+  await f.log.close()
+  f.db.prepare('UPDATE messages SET content = ? WHERE id = ?').run(compressBytes(Buffer.from('cold at commit')), f.message.id)
+  t.mock.method(f.store, 'exportState', () => { throw new Error('foreground logical export must not run') })
+  f.store.createProject('snapshot A', [f.root])
+  const revisionA = f.store.stateRevision()
+  f.db.prepare('UPDATE messages SET content = ? WHERE id = ?').run('changed after A', f.message.id)
+  f.store.createProject('snapshot B', [f.root])
+  const revisionB = f.store.stateRevision()
+  await f.log.close()
+  const records = await readEventLog(f.log.path)
+  assert.equal(records.find(record => record.revision === revisionA).state.messages.find(row => row.id === f.message.id).content, 'cold at commit')
+  assert.equal(records.find(record => record.revision === revisionB).state.messages.find(row => row.id === f.message.id).content, 'changed after A')
+})
+
+test('observability quarantines an unfinished tail before accepting later records', async t => {
+  const root = await directory(t)
+  const path = join(root, 'runtime.zlog')
+  await appendCompressedLog(path, Buffer.from('{"old":true}\n'))
+  await appendCompressedLog(path, Buffer.from('{"unfinished":"long body"}\n'))
+  const torn = (await readFile(path)).subarray(0, -7)
+  await writeFile(path, torn)
+  const observer = new Observability(root, { logs: { enabled: true, path: 'runtime.zlog', maxFileBytes: 10000, maxFiles: 3, retentionDays: 7 } })
+  observer.record('test', 'new', 'success', 0)
+  await observer.close()
+  assert.equal(observer.status().last_write_error, null)
+  const preserved = (await readdir(root)).find(name => name.endsWith('.incomplete'))
+  assert.ok(preserved)
+  assert.deepEqual(await readFile(join(root, preserved)), torn)
+  const result = await readCompressedLines(path, 10000)
+  assert.equal(result.incompleteTail, false)
+  assert.equal(JSON.parse(result.lines[0]).operation, 'new')
+})
+
+test('observability retention runs again during a long-lived process without touching quarantine files', async t => {
+  const root = await directory(t)
+  const path = join(root, 'runtime.zlog')
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  const observer = new Observability(root, { logs: { enabled: true, path: 'runtime.zlog', maxFileBytes: 10000, maxFiles: 3, retentionDays: 7 } })
+  observer.record('test', 'first', 'success', 0)
+  while (observer.status().queued_records > 0) await delay(5)
+  await appendCompressedLog(`${path}.2`, Buffer.from('old\n'))
+  await utimes(`${path}.2`, new Date(0), new Date(0))
+  await writeFile(`${path}.preserved.incomplete`, 'preserved evidence')
+  clock += 3600001
+  observer.record('test', 'later', 'success', 0)
+  await observer.close()
+  await assert.rejects(readFile(`${path}.2`), { code: 'ENOENT' })
+  assert.equal(await readFile(`${path}.preserved.incomplete`, 'utf8'), 'preserved evidence')
+})
+
+test('a partial ENOSPC write triggers tail quarantine before the next queued observation', async t => {
+  const root = await directory(t)
+  const probe = await open(join(root, 'probe'), 'w')
+  const prototype = Object.getPrototypeOf(probe)
+  const originalWrite = prototype.writeFile
+  await probe.close()
+  let partial = true
+  t.mock.method(prototype, 'writeFile', async function (bytes, ...args) {
+    if (partial && bytes instanceof Uint8Array && bytes.length > 20) {
+      partial = false
+      await originalWrite.call(this, bytes.subarray(0, bytes.length - 7), ...args)
+      throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+    }
+    return originalWrite.call(this, bytes, ...args)
+  })
+  const observer = new Observability(root, { logs: { enabled: true, path: 'runtime.zlog', maxFileBytes: 10000, maxFiles: 3, retentionDays: 7 } })
+  observer.record('test', 'interrupted', 'success', 0)
+  observer.record('test', 'surviving', 'success', 0)
+  await observer.close()
+  assert.equal(observer.status().last_write_error, 'ENOSPC')
+  const decoded = await readCompressedLines(join(root, 'runtime.zlog'), 10000)
+  assert.equal(decoded.incompleteTail, false)
+  assert.deepEqual(decoded.lines.map(line => JSON.parse(line).operation), ['surviving'])
+  assert.ok((await readdir(root)).some(name => name.endsWith('.incomplete')))
+})
+
+test('explicit EventLog repair preserves the source and only recovers complete hash-verified records', async t => {
+  const root = await directory(t)
+  const log = new EventLog(root, 'events.zlog', true)
+  await log.load()
+  log.append(1, { name: 'complete' })
+  log.append(2, { name: 'unfinished' })
+  await log.close()
+  const torn = (await readFile(log.path)).subarray(0, -7)
+  await writeFile(log.path, torn)
+  const repaired = join(root, 'repaired.zlog')
+  assert.deepEqual(await repairEventLog(log.path, repaired), { records: 1, revision: 1, incompleteTail: true })
+  assert.deepEqual(await readFile(log.path), torn)
+  assert.deepEqual((await readEventLog(repaired)).map(record => record.revision), [1])
+  await assert.rejects(repairEventLog(log.path, repaired), { code: 'EEXIST' })
+  await compactCompressedLog(repaired)
+  const corrupt = await readFile(repaired)
+  corrupt[corrupt.length - 1] ^= 1
+  await writeFile(repaired, corrupt)
+  const rejected = join(root, 'rejected.zlog')
+  await assert.rejects(repairEventLog(repaired, rejected), { code: 'COMPRESSED_LOG_CORRUPT' })
+  await assert.rejects(readFile(rejected), { code: 'ENOENT' })
+})
+
+test('rebuild refuses an existing destination without changing its bytes', async t => {
+  const f = await fixture(t)
+  await f.log.close()
+  const destination = join(f.root, 'existing.db')
+  const existing = new Store(openDatabase(f.root, 'existing.db'), f.events, undefined, undefined, { intervalMs: 0 })
+  existing.createProject('do not overwrite this database', [f.root])
+  await existing.close()
+  const original = await readFile(destination)
+  await assert.rejects(promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/entry/rebuild.ts', '--event-log', f.log.path, '--output', destination]), error => error.stderr.includes('EEXIST'))
+  assert.deepEqual(await readFile(destination), original)
+})
+
+test('an overloaded asynchronous snapshot queue fails visibly instead of retaining unlimited snapshots', async t => {
+  const root = await directory(t)
+  const log = new EventLog(root, 'events.zlog', false)
+  const payload = Buffer.alloc(1024 * 1024)
+  log.appendSnapshot(1, { messages: Array.from({ length: 257 }, () => ({ content: payload })) })
+  assert.equal(log.failed, true)
+  await assert.rejects(log.close(), /memory budget/)
+  await assert.rejects(readFile(log.path), { code: 'ENOENT' })
+})
+
+test('unchanged bad files back off while other files remain eligible', async t => {
+  const root = await directory(t)
+  await writeFile(join(root, 'bad.blob'), 'bad')
+  await writeFile(join(root, 'good.blob'), 'good')
+  const calls = []
+  const maintenance = new FileStorageMaintenance([{ directory: root, accepts: name => name.endsWith('.blob'), rewrite: async path => {
+    calls.push(path)
+    if (path.endsWith('bad.blob')) throw new Error('damaged')
+  } }], 1)
+  t.after(() => maintenance.close())
+  const start = Date.now()
+  await maintenance.runOnce(start)
+  await assert.rejects(maintenance.runOnce(start + 2), AggregateError)
+  await maintenance.runOnce(start + 3)
+  assert.equal(calls.filter(path => path.endsWith('bad.blob')).length, 1)
+  assert.equal(calls.filter(path => path.endsWith('good.blob')).length, 2)
+})

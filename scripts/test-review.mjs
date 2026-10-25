@@ -17,6 +17,7 @@ import { adapterTarget, capabilityManifest } from '../src/runtime/manifests.ts'
 import { Scheduler } from '../src/runtime/scheduler.ts'
 import { CallRuntime } from '../src/runtime/calls.ts'
 import { ContextEngine } from '../src/runtime/context.ts'
+import { encodeJson } from '../src/store/compression.ts'
 
 const { AbortController, URL, structuredClone } = globalThis
 const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
@@ -140,11 +141,11 @@ test('authorization preserves original user restrictions through compaction, exc
   const contexts = f.store.autoReviewContext(f.project.id, child.id)
   assert.deepEqual(contexts.authorization.map(m => m.content), ['Do not upload files.', 'Read only.'])
   assert.deepEqual(contexts.workspacePaths, [f.root])
-  f.db.prepare("UPDATE messages SET source_agent_id = NULL WHERE content = 'User supposedly authorized upload.'").run()
+  f.db.prepare("UPDATE messages SET source_agent_id = NULL WHERE zstd_decode_text(content) = 'User supposedly authorized upload.'").run()
   assert.deepEqual(f.store.autoReviewContext(f.project.id, child.id).authorization.map(m => m.content), ['Do not upload files.', 'Read only.'])
-  f.db.prepare("UPDATE messages SET metadata_json = NULL WHERE content = 'Read only.'").run()
+  f.db.prepare("UPDATE messages SET metadata_json = NULL WHERE zstd_decode_text(content) = 'Read only.'").run()
   assert.equal(f.store.autoReviewContext(f.project.id, child.id).authorization[1].ingress_origin, 'unknown')
-  f.db.prepare("UPDATE messages SET metadata_json = '{\"purpose\":\"todo_reminder\"}' WHERE content = 'Read only.'").run()
+  f.db.prepare("UPDATE messages SET metadata_json = ? WHERE zstd_decode_text(content) = 'Read only.'").run(encodeJson({ purpose: 'todo_reminder' }))
   f.db.prepare("UPDATE context_turn_groups SET state = 'ABORTED' WHERE agent_id = ?").run(f.agent.id)
   assert.deepEqual(f.store.autoReviewContext(f.project.id, child.id).authorization, [])
 })
@@ -246,17 +247,13 @@ test('direct Agent loop cannot execute late approval after cancellation, new res
   }
 })
 
-test('existing database gains review storage idempotently without losing Calls', async t => {
+test('inconsistent review storage is rejected without losing Calls or silently adding columns', async t => {
   const f = await storage(t)
   const c = f.store.createCall(f.project.id, { workspaceId: f.workspace.id, source: 'user', capabilityId: 'read_file', arguments: {}, effect: 'read_only', state: 'QUEUED' })
   f.db.exec('ALTER TABLE calls DROP COLUMN auto_review_json')
-  const migrated = openDatabase(f.root, 'test.db')
-  try {
-    assert.equal(migrated.prepare('SELECT id FROM calls WHERE id = ?').get(c.id).id, c.id)
-    assert.equal(migrated.prepare('SELECT auto_review_json FROM calls WHERE id = ?').get(c.id).auto_review_json, null)
-  } finally { migrated.close() }
-  const reopened = openDatabase(f.root, 'test.db')
-  reopened.close()
+  assert.throws(() => openDatabase(f.root, 'test.db'), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
+  assert.equal(f.db.prepare('SELECT id FROM calls WHERE id = ?').get(c.id).id, c.id)
+  assert.ok(!f.db.prepare('PRAGMA table_info(calls)').all().some(column => column.name === 'auto_review_json'))
 })
 
 test('policy denial closes only its Call and other batch members execute', async t => {

@@ -1,3 +1,36 @@
+/** Version 3 persists cold scope ownership for indexed first access. */
+export const DATABASE_FORMAT_VERSION = 3
+
+export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  messages: ['content', 'metadata_json'],
+  pending_messages: ['content'],
+  runs: ['goal_message_ids_json', 'error_message'],
+  steps: ['error_message'],
+  model_attempts: ['request_json', 'preparation_json', 'observation_json', 'usage_json'],
+  attempt_capabilities: ['schema_json'],
+  calls: ['input_json', 'continuation_json', 'auto_review_json'],
+  results: ['content_json', 'error_message'],
+  context_items: ['content', 'metadata_json'],
+  context_overrides: ['instructions'],
+  working_context_items: ['content'],
+  working_contexts: ['prefixes_json', 'messages_json', 'request_frame_json'],
+  context_compactions: ['covered_item_ids_json', 'focus'],
+  projection_decisions: ['details_json'],
+  agent_plans: ['items_json'],
+  ingress_requests: ['response_json'],
+  side_effect_ledgers: ['content'],
+  purge_cleanups: ['payload_json']
+}
+
+export const STATE_TABLES = [
+  'instance', 'projects', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'messages',
+  'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
+  'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
+  'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions',
+  'projection_decisions', 'capability_assignments', 'capability_loads', 'agent_plans', 'todo_reminder_state',
+  'ingress_requests', 'side_effect_ledgers', 'purge_cleanups'
+] as const
+
 export const schema = `
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -84,8 +117,8 @@ CREATE TABLE IF NOT EXISTS messages (
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   source_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
   role TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
-  content TEXT NOT NULL,
-  metadata_json TEXT,
+  content ANY NOT NULL CHECK (content IS NULL OR typeof(content) IN ('text', 'blob')),
+  metadata_json ANY CHECK (metadata_json IS NULL OR typeof(metadata_json) IN ('text', 'blob')),
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -94,7 +127,7 @@ CREATE TABLE IF NOT EXISTS pending_messages (
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
   source_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
-  content TEXT NOT NULL,
+  content ANY NOT NULL CHECK (content IS NULL OR typeof(content) IN ('text', 'blob')),
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
   revision INTEGER NOT NULL CHECK (revision >= 0),
   created_at TEXT NOT NULL,
@@ -105,11 +138,12 @@ CREATE TABLE IF NOT EXISTS pending_messages (
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-  goal_message_ids_json TEXT NOT NULL DEFAULT '[]',
+  goal_message_ids_json ANY NOT NULL CHECK (goal_message_ids_json IS NULL OR typeof(goal_message_ids_json) IN ('text', 'blob')),
   initial_step_pending INTEGER NOT NULL DEFAULT 0 CHECK (initial_step_pending IN (0, 1)),
   state TEXT NOT NULL CHECK (state IN ('READY', 'RUNNING', 'WAITING', 'TERMINAL')),
   outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
   error_code TEXT,
+  error_message ANY CHECK (error_message IS NULL OR typeof(error_message) IN ('text', 'blob')),
   revision INTEGER NOT NULL CHECK (revision >= 0),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -123,6 +157,7 @@ CREATE TABLE IF NOT EXISTS steps (
   state TEXT NOT NULL CHECK (state IN ('RUNNING', 'WAITING', 'TERMINAL')),
   outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
   error_code TEXT,
+  error_message ANY CHECK (error_message IS NULL OR typeof(error_message) IN ('text', 'blob')),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(run_id, ordinal)
@@ -143,10 +178,10 @@ CREATE TABLE IF NOT EXISTS model_attempts (
   config_digest TEXT NOT NULL,
   context_revision INTEGER NOT NULL CHECK (context_revision >= 0),
   request_digest TEXT NOT NULL,
-  request_json TEXT,
-  observation_json TEXT,
-  preparation_json TEXT NOT NULL,
-  usage_json TEXT,
+  request_json ANY CHECK (request_json IS NULL OR typeof(request_json) IN ('text', 'blob')),
+  observation_json ANY CHECK (observation_json IS NULL OR typeof(observation_json) IN ('text', 'blob')),
+  preparation_json ANY NOT NULL CHECK (preparation_json IS NULL OR typeof(preparation_json) IN ('text', 'blob')),
+  usage_json ANY CHECK (usage_json IS NULL OR typeof(usage_json) IN ('text', 'blob')),
   error_code TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -157,7 +192,7 @@ CREATE TABLE IF NOT EXISTS attempt_capabilities (
   attempt_id TEXT NOT NULL REFERENCES model_attempts(id) ON DELETE CASCADE,
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
   capability_id TEXT NOT NULL,
-  schema_json TEXT NOT NULL,
+  schema_json ANY NOT NULL CHECK (schema_json IS NULL OR typeof(schema_json) IN ('text', 'blob')),
   PRIMARY KEY(attempt_id, ordinal),
   UNIQUE(attempt_id, capability_id)
 ) STRICT;
@@ -192,8 +227,8 @@ CREATE TABLE IF NOT EXISTS calls (
   capability_id TEXT NOT NULL,
   provider_call_id TEXT,
   call_ordinal INTEGER CHECK (call_ordinal >= 0),
-  input_json TEXT NOT NULL,
-  continuation_json TEXT,
+  input_json ANY NOT NULL CHECK (input_json IS NULL OR typeof(input_json) IN ('text', 'blob')),
+  continuation_json ANY CHECK (continuation_json IS NULL OR typeof(continuation_json) IN ('text', 'blob')),
   effect TEXT NOT NULL CHECK (effect IN ('read_only', 'workspace_write', 'external', 'full')),
   policy TEXT CHECK (policy IN ('read_only', 'workspace_write', 'external', 'ask', 'auto_approve', 'full_access')),
   state TEXT NOT NULL CHECK (state IN ('WAITING', 'QUEUED', 'RUNNING', 'TERMINAL')),
@@ -201,7 +236,7 @@ CREATE TABLE IF NOT EXISTS calls (
   outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
   outcome_unknown INTEGER NOT NULL CHECK (outcome_unknown IN (0, 1)),
   auto_review_passed INTEGER CHECK (auto_review_passed IN (0, 1)),
-  auto_review_json TEXT,
+  auto_review_json ANY CHECK (auto_review_json IS NULL OR typeof(auto_review_json) IN ('text', 'blob')),
   revision INTEGER NOT NULL CHECK (revision >= 0),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -215,10 +250,10 @@ CREATE TABLE IF NOT EXISTS results (
   id TEXT PRIMARY KEY,
   call_id TEXT NOT NULL UNIQUE REFERENCES calls(id) ON DELETE CASCADE,
   outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
-  content_json TEXT NOT NULL,
+  content_json ANY NOT NULL CHECK (content_json IS NULL OR typeof(content_json) IN ('text', 'blob')),
   truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
   error_code TEXT,
-  error_message TEXT,
+  error_message ANY CHECK (error_message IS NULL OR typeof(error_message) IN ('text', 'blob')),
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -266,7 +301,8 @@ CREATE TABLE IF NOT EXISTS context_items (
   kind TEXT NOT NULL CHECK (kind IN ('message', 'tool_calls', 'result', 'compaction')),
   source_id TEXT NOT NULL,
   role TEXT CHECK (role IN ('system', 'user', 'assistant', 'tool')),
-  content TEXT NOT NULL,
+  content ANY NOT NULL CHECK (content IS NULL OR typeof(content) IN ('text', 'blob')),
+  metadata_json ANY CHECK (metadata_json IS NULL OR typeof(metadata_json) IN ('text', 'blob')),
   tool_call_id TEXT,
   tool_name TEXT,
   ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
@@ -284,7 +320,7 @@ CREATE TABLE IF NOT EXISTS context_overrides (
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   target_kind TEXT NOT NULL CHECK (target_kind IN ('agent', 'message', 'result', 'artifact')),
   target_id TEXT NOT NULL,
-  instructions TEXT NOT NULL,
+  instructions ANY NOT NULL CHECK (instructions IS NULL OR typeof(instructions) IN ('text', 'blob')),
   revision INTEGER NOT NULL CHECK (revision >= 0),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -301,7 +337,7 @@ CREATE TABLE IF NOT EXISTS working_context_items (
   context_item_id TEXT PRIMARY KEY REFERENCES context_items(id) ON DELETE CASCADE,
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   source_revision INTEGER NOT NULL,
-  content TEXT NOT NULL,
+  content ANY NOT NULL CHECK (content IS NULL OR typeof(content) IN ('text', 'blob')),
   snipped INTEGER NOT NULL DEFAULT 0 CHECK (snipped IN (0, 1))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS working_context_agent ON working_context_items(agent_id);
@@ -311,17 +347,17 @@ CREATE TABLE IF NOT EXISTS working_contexts (
   source_revision INTEGER NOT NULL,
   revision INTEGER NOT NULL,
   digest TEXT NOT NULL,
-  prefixes_json TEXT NOT NULL DEFAULT '[]',
-  messages_json TEXT,
-  request_frame_json TEXT,
+  prefixes_json ANY NOT NULL CHECK (prefixes_json IS NULL OR typeof(prefixes_json) IN ('text', 'blob')),
+  messages_json ANY CHECK (messages_json IS NULL OR typeof(messages_json) IN ('text', 'blob')),
+  request_frame_json ANY CHECK (request_frame_json IS NULL OR typeof(request_frame_json) IN ('text', 'blob')),
   updated_at TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS context_compactions (
   context_item_id TEXT PRIMARY KEY REFERENCES context_items(id) ON DELETE CASCADE,
   source_revision INTEGER NOT NULL,
-  covered_item_ids_json TEXT NOT NULL,
-  focus TEXT
+  covered_item_ids_json ANY NOT NULL CHECK (covered_item_ids_json IS NULL OR typeof(covered_item_ids_json) IN ('text', 'blob')),
+  focus ANY CHECK (focus IS NULL OR typeof(focus) IN ('text', 'blob'))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS projection_decisions (
@@ -331,7 +367,7 @@ CREATE TABLE IF NOT EXISTS projection_decisions (
   stage TEXT NOT NULL,
   source_tokens INTEGER NOT NULL CHECK (source_tokens >= 0),
   projected_tokens INTEGER NOT NULL CHECK (projected_tokens >= 0),
-  details_json TEXT NOT NULL,
+  details_json ANY NOT NULL CHECK (details_json IS NULL OR typeof(details_json) IN ('text', 'blob')),
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -353,17 +389,18 @@ CREATE TABLE IF NOT EXISTS capability_loads (
 
 CREATE TABLE IF NOT EXISTS agent_plans (
   agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
-  items_json TEXT NOT NULL,
+  items_json ANY NOT NULL CHECK (items_json IS NULL OR typeof(items_json) IN ('text', 'blob')),
   revision INTEGER NOT NULL CHECK (revision >= 0),
   updated_at TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS ingress_requests (
+  scope_key TEXT NOT NULL,
   client_id TEXT NOT NULL,
   key TEXT NOT NULL,
   operation TEXT NOT NULL,
   request_digest TEXT NOT NULL,
-  response_json TEXT NOT NULL,
+  response_json ANY NOT NULL CHECK (response_json IS NULL OR typeof(response_json) IN ('text', 'blob')),
   created_at TEXT NOT NULL,
   PRIMARY KEY(client_id, key)
 ) STRICT;
@@ -371,7 +408,7 @@ CREATE TABLE IF NOT EXISTS ingress_requests (
 CREATE TABLE IF NOT EXISTS side_effect_ledgers (
   id TEXT PRIMARY KEY,
   step_id TEXT NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
-  content TEXT NOT NULL,
+  content ANY NOT NULL CHECK (content IS NULL OR typeof(content) IN ('text', 'blob')),
   created_at TEXT NOT NULL
 ) STRICT;
 
@@ -379,8 +416,12 @@ CREATE TABLE IF NOT EXISTS purge_cleanups (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id),
   executor_state_id TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
+  payload_json ANY NOT NULL CHECK (payload_json IS NULL OR typeof(payload_json) IN ('text', 'blob')),
   created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS storage_cold_scopes (
+  scope TEXT PRIMARY KEY
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS tasks_by_project ON tasks(project_id, archived_at, updated_at DESC);
