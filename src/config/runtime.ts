@@ -258,15 +258,20 @@ function semanticIssues(config: HarnessConfig): Json[] {
       }
       const threshold = model.compactionThresholdTokens ?? provider.compactionThresholdTokens
       if (threshold !== undefined && threshold > model.contextWindowTokens) issue(`/providers/${providerId}/models/${modelId}/compactionThresholdTokens`, 'The effective Compaction threshold cannot exceed the model context window.')
-      if ((config.contextBudget?.outputReserveTokens ?? 4096) + (config.contextBudget?.safetyMarginTokens ?? 1024) >= model.contextWindowTokens) {
-        issue(`/providers/${providerId}/models/${modelId}/contextWindowTokens`, 'The context window must leave input space after the output reserve and safety margin.')
-      }
     }
   }
   for (const [roleName, role] of Object.entries(config.roles)) {
     const agentRole = roleName === 'agent' || roleName === 'subagent'
     const model = role.model === null ? undefined : configuredModel(config, role.model)
     if (model === undefined) issue(`/roles/${roleName}/model`, 'Role model is not configured.')
+    if (agentRole) {
+      for (const reference of [...(role.model === null ? [] : [role.model]), ...role.providerRouting.fallback]) {
+        const candidate = configuredModel(config, reference)
+        if (candidate !== undefined && (config.contextBudget?.outputReserveTokens ?? 4096) + (config.contextBudget?.safetyMarginTokens ?? 1024) >= candidate.contextWindowTokens) {
+          issue(`/roles/${roleName}/model`, `Model ${reference} must leave input space after the output reserve and safety margin.`)
+        }
+      }
+    }
     if (role.modelReasoningEffort === null) issue(`/roles/${roleName}/modelReasoningEffort`, 'Role reasoning effort is required.')
     else if (model !== undefined && role.model !== null) {
       if (!modelReasoningEfforts(config, role.model).includes(role.modelReasoningEffort)) issue(`/roles/${roleName}/modelReasoningEffort`, 'Select an effort from the Model or Provider reasoningEfforts.')

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createServer } from '../src/http/server.ts'
 import { LensError } from '../src/core/domain.ts'
+import { ExecutorCallError } from '../src/adapters/executor.ts'
 
 test('HTTP authentication precedes parsing and unknown protected routes fail closed', async t => {
   let authenticated = false
@@ -76,11 +77,12 @@ test('SSE pauses on socket backpressure, resumes on drain and bounds persistent 
 
 test('Workspace validation preserves shared-filesystem mismatch separately from outages', async t => {
   let failure = new LensError('SHARED_WORKSPACE_REQUIRED', 409, 'Core and Executor do not share this Workspace.')
+  let attempts = 0
   const app = createServer({
     config: { current: { config: { tls: { enabled: false } } } },
     pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
     store: { getProject: () => ({ id: 'project' }), getWorkspace: () => ({ executor_id: 'remote' }) },
-    executor: { validatePaths: async () => { throw failure } },
+    executor: { validatePaths: async () => { attempts++; throw failure } },
     runtime: () => ({}), defaultProjectId: 'project',
     observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
   })
@@ -100,4 +102,13 @@ test('Workspace validation preserves shared-filesystem mismatch separately from 
   const response = await app.inject({ method, url, payload })
   assert.equal(response.statusCode, 503)
   assert.equal(response.json().error.code, 'EXECUTOR_UNAVAILABLE')
+  for (const grpcCode of [3, 5, 7, 9, 8, 10, 13, 14]) {
+    failure = new ExecutorCallError('fixture executor error', grpcCode)
+    const before = attempts
+    const result = await app.inject({ method, url, payload })
+    const refused = [3, 5, 7, 9].includes(grpcCode)
+    assert.equal(result.statusCode, refused ? 422 : 503)
+    assert.equal(result.json().error.code, refused ? 'WORKSPACE_PATH_INVALID' : 'EXECUTOR_UNAVAILABLE')
+    assert.equal(attempts, before + 1, 'HTTP validation must not replay an Executor request')
+  }
 })

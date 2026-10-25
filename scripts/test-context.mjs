@@ -738,6 +738,13 @@ test('configuration rejects output reserves that leave no model input capacity',
   const result = new ConfigRuntime('.').validate(JSON.stringify(config))
   assert.equal(result.valid, false)
   assert.ok(JSON.stringify(result.errors).includes('leave input space'))
+  const auxiliary = structuredClone(baseline)
+  auxiliary.providers.openai.models.small = { contextWindowTokens: 4000 }
+  auxiliary.roles.compactor.model = 'openai/small'
+  auxiliary.roles.compactor.providerRouting.fallback = []
+  auxiliary.compaction = { summaryMaxTokens: 1000 }
+  const accepted = new ConfigRuntime('.').validate(JSON.stringify(auxiliary))
+  assert.equal(accepted.valid, true, JSON.stringify(accepted.errors))
 })
 
 test('safe input budget compacts before an expected estimate reaches the configured threshold', async t => {
@@ -1562,6 +1569,38 @@ test('larger-window fallback retains Snip first triggered by the native tool sch
   assert.ok(before.some(m => m.metadata?.snipped))
   assert.deepEqual(after, before)
   assert.ok(f.store.latestModelAttempt(f.project.id, f.agent.id).preparation.cache_plan.reasons.includes('model_switch'))
+})
+
+test('Snip publication survives new retry input followed by a larger-window fallback', async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.providerRouting = { retryMaxAttempts: 2, fallback: ['openai/wide'] }
+  f.config.providers.openai.models.wide = { contextWindowTokens: 500000 }
+  f.turn('history', Array.from({ length: 18 }, () => '中'.repeat(2000)))
+  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'heavy', 'read_only', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_loads VALUES (?, 'heavy', 'now')").run(f.agent.id)
+  f.registry.find = id => id === 'heavy' ? { id, description: 'x'.repeat(80000), inputSchema: { type: 'object' } } : undefined
+  const requests = []
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      f.store.enqueueMessage(f.project.id, f.agent.id, 'new retry instruction')
+      throw providerFailure('transient')
+    }
+    if (requests.length === 2) throw providerFailure('permanent primary rejection', 400)
+    yield { type: 'text', text: 'done' }
+    yield { type: 'end', reason: 'stop' }
+  }, reference => ({ profile: f.profile, contextWindowTokens: reference === 'openai/wide' ? 500000 : 80000 }))
+  t.after(() => runtime.close())
+  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'continue')
+  runtime.wake(f.project.id, f.agent.id)
+  await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+  assert.deepEqual(requests.map(request => request.model), ['openai/gpt-5', 'openai/gpt-5', 'openai/wide'])
+  for (const request of requests.slice(1)) {
+    assert.equal(request.messages.filter(message => message.content === 'new retry instruction').length, 1)
+    assert.deepEqual(request.messages.filter(message => message.role === 'tool'), requests[0].messages.filter(message => message.role === 'tool'))
+  }
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.filter(item => item.snipped).length, 3)
+  assert.equal(f.store.getRun(f.project.id, queued.run.id).outcome, 'success')
 })
 
 test('new input immediately after cancelling WAITING starts a new Run without replay', async t => {

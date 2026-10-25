@@ -376,7 +376,7 @@ export class AgentRuntime {
           decision.stage,
           decision.sourceTokens,
           decision.projectedTokens,
-            { context_digest: candidateContext.digest, token_estimate_version: candidateContext.estimate.version }
+          { context_digest: candidateContext.digest, token_estimate_version: candidateContext.estimate.version }
         )
       }
       const step = this.store.getStep(projectId, stepId)
