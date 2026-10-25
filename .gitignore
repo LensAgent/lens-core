@@ -23,6 +23,7 @@ config/pair.json
 *.db
 *.db-shm
 *.db-wal
+*.runtime-lock*
 
 # Test data and test output
 coverage/
