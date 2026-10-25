@@ -82,8 +82,9 @@ export class ContextEngine {
       const olderIds = new Set(results.slice(0, Math.max(0, results.length - 15)).map((item) => item.id))
       workItems = workItems.map((item) => {
         if (!olderIds.has(item.id) || item.snipped === true || item.tool_name === 'programmatic_tool_run') return item
-        const content = snipResult(string(item.content))
-        if (content === item.content && resultImages(item, projectId ?? (typeof source.agent.project_id === 'string' ? source.agent.project_id : undefined), this.store).length === 0) return item
+        const images = resultImages(item, projectId ?? (typeof source.agent.project_id === 'string' ? source.agent.project_id : undefined), this.store)
+        const content = snipResult(string(item.content), images.length)
+        if (content === item.content) return item
         edits.push({ id: string(item.id), content })
         // Everything except the payload is retained, including source identity and metadata.
         return { ...item, content, snipped: true }
@@ -155,14 +156,17 @@ function estimateMessages(messages: readonly ModelMessage[], requestFrame: Json 
   return estimateRequest({ messages, ...(requestFrame as Readonly<Record<string, Json>> | undefined) })
 }
 
-function snipResult(content: string): string {
+function snipResult(content: string, omittedImages: number): string {
   let envelope: Readonly<Record<string, Json>> | null
   try { envelope = object(JSON.parse(content) as Json) }
   catch { return estimateTokens(content).expected > 1500 ? snippedText(content) : content }
   if (envelope === null || envelope.content === undefined) return content
   const payload = typeof envelope.content === 'string' ? envelope.content : canonicalize(envelope.content)
-  if (estimateTokens(payload).expected <= 1500) return content
-  return canonicalize({ ...envelope, content: snippedText(payload), truncated: true, payload: { ...object(envelope.payload), capture: object(envelope.payload)?.capture ?? 'unknown', stored: object(envelope.payload)?.stored ?? 'unknown', view: 'preview' } })
+  const shorten = estimateTokens(payload).expected > 1500
+  if (!shorten && omittedImages === 0) return content
+  return canonicalize({ ...envelope, content: shorten ? snippedText(payload) : envelope.content,
+    ...(omittedImages === 0 ? {} : { omitted_images: omittedImages, image_notice: 'Image attachments are omitted from this Working Context preview. Original artifacts remain available through artifact readback.' }),
+    truncated: true, payload: { ...object(envelope.payload), capture: object(envelope.payload)?.capture ?? 'unknown', stored: object(envelope.payload)?.stored ?? 'unknown', view: 'preview' } })
 }
 
 function snippedText(payload: string): string {
