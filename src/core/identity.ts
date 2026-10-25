@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -18,12 +19,16 @@ export interface ComponentIdentity {
   readonly component: string
   readonly softwareVersion: string
   readonly protocols: Readonly<Record<string, number>>
+  readonly protocolDigests: Readonly<Record<string, string>>
 }
 
 // Anchored to this module's own URL rather than `cwd`, for the same reason as the bundled
 // `executor.proto` path: the process `cwd` is the component's app root, which is not the
 // directory the package was installed into.
 const manifestPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../package.json')
+// Capture the contract this process starts with, not a later replacement on disk.
+const protocolDigests = { 'core-executor-rpc': createHash('sha256')
+  .update(readFileSync(resolve(dirname(manifestPath), 'proto/executor.proto'), 'utf8').replace(/\r\n/gu, '\n')).digest('hex') }
 
 let cached: ComponentIdentity | undefined
 
@@ -45,7 +50,8 @@ function readManifest(): ComponentIdentity {
   return {
     component: string(lens.component, 'package.json "lens.component"'),
     softwareVersion: string(manifest.version, 'package.json "version"'),
-    protocols: protocols(lens.protocols)
+    protocols: protocols(lens.protocols),
+    protocolDigests
   }
 }
 
