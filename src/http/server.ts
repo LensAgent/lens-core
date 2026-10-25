@@ -693,18 +693,6 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     dependencies.runtime(projectId).agents.wake(projectId, target)
     return reply.status(202).send({ data: result })
   })
-  route('POST', '/api/v1/agents/:agent_id/subagent-broadcasts', (request, reply) => {
-    const projectId = project(request)
-    const parentId = param(request, 'agent_id')
-    const content = text(body(request).message, 'message')
-    const command = ingressCommand(request, 'subagent.broadcast', { parent_agent_id: parentId, content }, 'IDEMPOTENCY_KEY_INVALID')
-    const created = dependencies.store.broadcastSubagentMessage(projectId, parentId, content, command)
-    const parent = dependencies.store.getAgent(projectId, parentId)
-    for (const target of dependencies.store.listAgents(projectId, 'task_id', stringValue(parent.task_id))) {
-      if (target.parent_agent_id === parentId) dependencies.runtime(projectId).agents.wake(projectId, stringValue(target.id))
-    }
-    return reply.status(202).send({ data: created })
-  })
 
   route('GET', '/api/v1/snapshot', (request) => {
     const projectId = project(request)
@@ -1304,7 +1292,6 @@ function requestBody(method: string, path: string): Json | null {
     message: { type: 'string' }
   }, ['name', 'fork_context'])
   if (path.endsWith('/subagent-messages')) return objectSchema({ target_agent_id: stringSchema, message: stringSchema }, ['target_agent_id', 'message'])
-  if (path.endsWith('/subagent-broadcasts')) return objectSchema({ message: stringSchema }, ['message'])
   if (path.endsWith('/runtime/maintenance/run')) return objectSchema({ before: stringSchema })
   return objectSchema({})
 }
@@ -1360,8 +1347,7 @@ function idempotentRoute(method: string, path: string): boolean {
     || path === '/api/v1/agents/:agent_id/messages'
     || path === '/api/v1/calls'
     || path.endsWith('/subagents')
-    || path.endsWith('/subagent-messages')
-    || path.endsWith('/subagent-broadcasts'))
+    || path.endsWith('/subagent-messages'))
 }
 
 function responses(method: string, path: string): Json {
@@ -1377,7 +1363,7 @@ function responses(method: string, path: string): Json {
     }
   }
   const status = method === 'post' && (/\/projects$|\/workspaces$|\/tasks$|\/sessions$|\/agents$|\/subagents$|\/context-overrides$|\/context\/fork$|\/results\/:result_id\/include$/.test(path)) ? '201'
-    : method === 'post' && (path === '/health/shutdown' || path.endsWith('/messages') || path === '/api/v1/calls' || path.endsWith('/subagent-messages') || path.endsWith('/subagent-broadcasts')) ? '202'
+    : method === 'post' && (path === '/health/shutdown' || path.endsWith('/messages') || path === '/api/v1/calls' || path.endsWith('/subagent-messages')) ? '202'
       : '200'
   return { [status]: { description: 'Success', content: { 'application/json': { schema: { '$ref': '#/components/schemas/Success' } } } }, ...errors }
 }

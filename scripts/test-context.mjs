@@ -2045,6 +2045,25 @@ test('idle eviction removes the old runtime before asynchronous cleanup', async 
 })
 
 
+test('removed broadcast endpoint is absent from HTTP and OpenAPI without sending messages', async t => {
+  const f = await fixture(t)
+  const child = childAgent(f)
+  const revision = f.store.stateRevision()
+  const pending = f.store.listPending(f.project.id, child.id, { limit: 100 })
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  try {
+    const spec = (await app.inject({ url: '/api/v1/openapi.json' })).json()
+    assert.equal(spec.paths['/api/v1/agents/{agent_id}/subagent-broadcasts'], undefined)
+    const response = await app.inject({ method: 'POST', url: `/api/v1/agents/${f.agent.id}/subagent-broadcasts`,
+      headers: { 'idempotency-key': 'removed-broadcast' }, payload: { message: 'must not be delivered' } })
+    assert.equal(response.statusCode, 404)
+    assert.equal(f.store.stateRevision(), revision)
+    assert.deepEqual(f.store.listPending(f.project.id, child.id, { limit: 100 }), pending)
+  } finally { await app.close() }
+})
+
 test('projection reset HTTP and OpenAPI accept only implemented stages', async t => {
   const f = await fixture(t)
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },

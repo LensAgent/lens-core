@@ -1233,25 +1233,6 @@ export class Store {
     })
   }
 
-  broadcastSubagentMessage(projectId: string, parentAgentId: string, content: string, ingress: IngressCommand): Document {
-    const replay = this.#ingressReplay(ingress)
-    if (replay !== null) return replay
-    const parent = this.getAgent(projectId, parentAgentId)
-    const targets = this.listAgents(projectId, 'task_id', stringField(parent.task_id)).filter((entry) => entry.parent_agent_id === parentAgentId)
-    const messages = targets.map((target) => {
-      const targetId = stringField(target.id)
-      return { targetId, ids: messageIdsForWrite(this.#activeRunId(targetId)) }
-    })
-    return this.#write(projectId, refs(...messages.flatMap((entry) => messageRefs(entry.ids))), () => {
-      const timestamp = now()
-      const response: Document = {
-        messages: messages.map((entry) => this.#insertQueuedMessage(projectId, entry.targetId, content, parentAgentId, entry.ids, timestamp).message)
-      }
-      this.#recordIngress(projectId, ingress, response)
-      return response
-    })
-  }
-
   sendAgentMessages(projectId: string, sourceAgentId: string, agentIds: readonly string[], content: string): { readonly deliveries: readonly AgentDelivery[] } {
     if (agentIds.length === 0 || new Set(agentIds).size !== agentIds.length || content.length === 0) {
       fail('INVALID_INPUT', 400, 'A message requires non-empty content and distinct recipient Agent IDs.')
