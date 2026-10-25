@@ -17,7 +17,7 @@ import { decidePolicy, policyPrompt } from './policy.js'
 import { reviewFailure, type AutoReviewer } from './review.js'
 import { compareCachePrefix, record } from './cache.js'
 import { resolveReasoningEffort } from './profile.js'
-import { estimateTokens } from './tokenizer.js'
+import { estimateRequest, estimateTokens } from './tokenizer.js'
 import { derivePreparationDiagnostics } from './diagnostics.js'
 import { compactionRange, compactionThreshold } from './compaction.js'
 import type { EventBus } from './events.js'
@@ -215,10 +215,10 @@ export class AgentRuntime {
           const modelReference = string(agent.model)
           const resolved = this.gateway.resolve(modelReference, configSnapshot.config)
           let prepared = this.context.prepare(projectId, agentId, configSnapshot.config, resolved.contextWindowTokens, resolved.profile)
-          if (prepared.estimate.expected >= compactionThreshold(configSnapshot.config, modelReference, resolved.contextWindowTokens) || prepared.estimate.expected > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
+          if (prepared.estimate.expected >= compactionThreshold(configSnapshot.config, modelReference, resolved.contextWindowTokens) || prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
             await this.#compact(projectId, agentId, stepId, prepared, configSnapshot, signal)
             prepared = this.context.prepare(projectId, agentId, configSnapshot.config, resolved.contextWindowTokens, resolved.profile)
-            if (prepared.estimate.expected > inputLimit(configSnapshot, resolved.contextWindowTokens)) fail('CONTEXT_TOO_LARGE', 413, 'Context remains over the model input limit after Compaction.')
+            if (prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) fail('CONTEXT_TOO_LARGE', 413, 'Context remains over the model input limit after Compaction.')
           }
           const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending)
           // Later compaction failures must not requeue input already handled by this sample.
@@ -308,7 +308,7 @@ export class AgentRuntime {
       )
       preparedByModel.set(model, candidateContext)
       workingSource = candidateContext.source
-      if ((!reactiveCompacted && candidateContext.estimate.expected >= compactionThreshold(configSnapshot.config, model, resolved.contextWindowTokens)) || candidateContext.estimate.expected > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
+      if ((!reactiveCompacted && candidateContext.estimate.expected >= compactionThreshold(configSnapshot.config, model, resolved.contextWindowTokens)) || candidateContext.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
         lastError = new Error(`Context exceeds the input limit for ${model}.`)
         if (!reactiveCompacted) {
           await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
@@ -364,7 +364,7 @@ export class AgentRuntime {
           decision.stage,
           decision.sourceTokens,
           decision.projectedTokens,
-          { context_digest: candidateContext.digest }
+            { context_digest: candidateContext.digest, token_estimate_version: candidateContext.estimate.version }
         )
       }
       const step = this.store.getStep(projectId, stepId)
@@ -791,7 +791,7 @@ export class AgentRuntime {
           { role: 'user', content: source }
         ] as readonly ModelMessage[]
       } as const
-      if (estimateTokens(JSON.stringify({ messages: request.messages, tools: providerToolDefinitions(request.tools) })).expected + request.maxOutputTokens > resolved.contextWindowTokens) {
+      if (estimateRequest({ messages: request.messages, tools: providerToolDefinitions(request.tools) }).safe + request.maxOutputTokens + (configSnapshot.config.contextBudget?.safetyMarginTokens ?? 1024) > resolved.contextWindowTokens) {
         lastError = new Error('The complete Compaction source exceeds the Compactor context window.')
         retries.skip(model)
         continue

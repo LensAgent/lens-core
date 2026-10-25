@@ -197,10 +197,20 @@ test('mixed Unicode retains exact endpoints without splitting surrogate pairs', 
 
 test('byte size no longer triggers clipping below the token threshold', async t => {
   const f = await fixture(t)
-  const full = ' '.repeat(70000) + 'small'
+  const full = '\u3000'.repeat(24000) + 'small'
+  assert.ok(Buffer.byteLength(full) > 65536)
+  assert.ok(estimateTokens(full).expected < 12000)
   const { result } = await f.dispatch({ content: full })
   assert.equal(result.content, full)
   assert.equal(result.truncated, false)
+})
+
+test('large ASCII whitespace is clipped by its v2 token budget', async t => {
+  const f = await fixture(t)
+  const full = ' '.repeat(70000) + 'small'
+  assert.ok(estimateTokens(full).expected > 12000)
+  const { result } = await f.dispatch({ content: full })
+  assert.equal(result.truncated, true)
 })
 
 test('large JSON and attachments survive, Yield and Include use the same envelope', async t => {

@@ -1,34 +1,44 @@
 import { imageTokenEstimate } from './images.js'
 
+export const tokenEstimateVersion = 2
+
 export interface TokenEstimate {
   readonly expected: number
   readonly safe: number
   readonly estimated: true
-  readonly version: 1
+  readonly version: typeof tokenEstimateVersion
 }
 
 export function estimateTokens(value: string): TokenEstimate {
   let units = 0
   let asciiRun = 0
+  let whitespaceRun = 0
   const flush = (): void => {
     units += Math.ceil(asciiRun / 4)
     asciiRun = 0
   }
   for (const character of value) {
     const code = character.codePointAt(0) ?? 0
+    if (/\s/u.test(character)) {
+      flush()
+      whitespaceRun += 1
+      continue
+    }
+    units += Math.ceil(whitespaceRun / 4)
+    whitespaceRun = 0
     if (code <= 0x7f && /[a-zA-Z0-9_]/.test(character)) {
       asciiRun += 1
       continue
     }
     flush()
-    if (/\s/u.test(character)) continue
     if (code >= 0x4e00 && code <= 0x9fff) units += 1
     else if (code > 0xffff) units += 2
     else units += 1
   }
   flush()
+  units += Math.ceil(whitespaceRun / 4)
   const expected = Math.max(1, units)
-  return { expected, safe: Math.ceil(expected * 1.25) + 8, estimated: true, version: 1 }
+  return { expected, safe: Math.ceil(expected * 1.25) + 8, estimated: true, version: tokenEstimateVersion }
 }
 
 export function estimateRequest(value: unknown): TokenEstimate {

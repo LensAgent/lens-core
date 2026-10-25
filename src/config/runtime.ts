@@ -258,6 +258,9 @@ function semanticIssues(config: HarnessConfig): Json[] {
       }
       const threshold = model.compactionThresholdTokens ?? provider.compactionThresholdTokens
       if (threshold !== undefined && threshold > model.contextWindowTokens) issue(`/providers/${providerId}/models/${modelId}/compactionThresholdTokens`, 'The effective Compaction threshold cannot exceed the model context window.')
+      if ((config.contextBudget?.outputReserveTokens ?? 4096) + (config.contextBudget?.safetyMarginTokens ?? 1024) >= model.contextWindowTokens) {
+        issue(`/providers/${providerId}/models/${modelId}/contextWindowTokens`, 'The context window must leave input space after the output reserve and safety margin.')
+      }
     }
   }
   for (const [roleName, role] of Object.entries(config.roles)) {

@@ -732,6 +732,34 @@ test('configuration accepts Provider/Model thresholds and rejects impossible val
   assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
 })
 
+test('configuration rejects output reserves that leave no model input capacity', () => {
+  const config = structuredClone(baseline)
+  config.providers.openai.models['gpt-5'].contextWindowTokens = config.contextBudget.outputReserveTokens + config.contextBudget.safetyMarginTokens
+  const result = new ConfigRuntime('.').validate(JSON.stringify(config))
+  assert.equal(result.valid, false)
+  assert.ok(JSON.stringify(result.errors).includes('leave input space'))
+})
+
+test('safe input budget compacts before an expected estimate reaches the configured threshold', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  const before = f.prepare(14000).estimate
+  assert.ok(before.expected < compactionThreshold(f.config, 'openai/gpt-5', 14000))
+  assert.ok(before.safe > 13800)
+  const purposes = []
+  const runtime = f.runtime(async function* (request) {
+    purposes.push(request.auditContext.purpose)
+    yield { type: 'text', text: request.auditContext.purpose === 'compaction' ? 'durable checkpoint' : 'answer' }
+    yield { type: 'end', reason: 'stop' }
+  }, () => ({ profile: f.profile, contextWindowTokens: 14000 }))
+  t.after(() => runtime.close())
+  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'next')
+  runtime.wake(f.project.id, f.agent.id)
+  await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+  assert.deepEqual(purposes, ['compaction', 'agent'])
+  assert.equal(f.store.getRun(f.project.id, queued.run.id).outcome, 'success')
+})
+
 test('opening an incomplete database rejects its format without recreating tables or deleting Full history', async t => {
   const f = await fixture(t)
   f.turn('existing conversation')
