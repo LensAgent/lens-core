@@ -7,6 +7,7 @@ import { id } from './codec.js'
 import { PairStore } from './access.js'
 import { ConfigRuntime } from '../config/runtime.js'
 import { openDatabase } from '../store/database.js'
+import { acquireRuntimeLock } from './runtime-lock.js'
 import { Store } from '../store/store.js'
 import { EventLog } from '../store/event-log.js'
 import { EventBus } from '../runtime/events.js'
@@ -55,6 +56,9 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   assertManifestSet(coreManifests(config.current.config), target)
   const rollback: (() => void | Promise<void>)[] = []
   try {
+  const releaseRuntimeLock = acquireRuntimeLock(root, config.current.config.database.path)
+  let databaseClosed = true
+  rollback.push(() => { if (databaseClosed) releaseRuntimeLock() })
   const blockers = new Set<string>()
   const observability = new Observability(root, config.current.config.observability)
   rollback.push(() => observability.close())
@@ -73,7 +77,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   if (eventLog !== undefined) rollback.push(() => eventLog.close())
   await eventLog?.load()
   const database = openDatabase(root, config.current.config.database.path)
-  rollback.push(() => { if (database.open) database.close() })
+  databaseClosed = false
+  rollback.push(() => { if (database.open) database.close(); databaseClosed = !database.open })
   const store = new Store(database, events, eventLog, observability)
   const interrupted = store.recover()
   if (interrupted.length > 0) observability.record('store', 'recovery', 'success', 0, { interrupted: interrupted.length })
@@ -267,7 +272,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         () => fileMaintenance.close(),
         () => modelAudit.close(),
         () => store.close(),
-        () => observability.close()
+        () => observability.close(),
+        () => { if (!database.open) releaseRuntimeLock() }
       ], config.current.config.shutdown?.graceMs ?? 30_000).catch((error: unknown) => {
         server.server.closeAllConnections()
         throw error

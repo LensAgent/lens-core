@@ -49,6 +49,24 @@ test('startup TLS failure closes resources already created and keeps original er
   await assert.rejects(f.launch(), { code: 'ENOENT' })
   assert.equal(executorClosed, true)
   assert.throws(() => readInstance(), /not open|closed/i)
+  f.config.tls.enabled = false
+  await (await f.launch()).close()
+})
+
+test('another Core cannot recover the same database even with a different listen port', async t => {
+  const f = await fixture(t)
+  const runtime = await f.launch()
+  const originalPort = f.config.listen.port
+  f.config.listen.port = 1
+  let recoveries = 0
+  const recover = Store.prototype.recover
+  t.mock.method(Store.prototype, 'recover', function () { recoveries++; return recover.call(this) })
+  await assert.rejects(f.launch(), { code: 'CORE_ALREADY_RUNNING' })
+  assert.equal(recoveries, 0, 'the second runtime must fail before touching recovery state')
+  await runtime.close()
+  f.config.listen.port = originalPort
+  await (await f.launch()).close()
+  assert.equal(recoveries, 1)
 })
 
 for (const mode of ['reject', 'hang']) test(`shutdown ${mode} still closes later resources and rejects the shared close promise`, async t => {
