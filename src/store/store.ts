@@ -2888,10 +2888,29 @@ export class Store {
   }
 
   stepOutput(projectId: string, stepId: string): Document {
-    this.getStep(projectId, stepId)
+    const step = this.getStep(projectId, stepId)
+    const attempt = this.#database.prepare("SELECT id, state, outcome FROM model_attempts WHERE step_id = ? AND kind = 'agent' ORDER BY rowid DESC LIMIT 1").get(stepId) as Row | undefined
+    const messageRow = this.#database.prepare(`SELECT m.* FROM messages m JOIN runs r ON r.agent_id = m.agent_id
+      WHERE r.id = ? AND m.role = 'assistant' AND (
+        json_extract(zstd_decode_text(m.metadata_json), '$.source_step_id') = ? OR
+        EXISTS (SELECT 1 FROM context_items c WHERE c.turn_group_id = ? AND c.kind = 'message' AND c.source_id = m.id)
+      ) ORDER BY m.rowid DESC LIMIT 1`).get(step.run_id, stepId, step.turn_group_id) as Row | undefined
+    const message = messageRow === undefined ? null : doc(messageRow)
+    const response = message === null ? undefined : (message.metadata as { model_response?: ModelResponse } | null)?.model_response
+    const thinking = response?.content.filter(part => part.type === 'reasoning').map(part => part.text).join('') ?? ''
     const calls = this.#all('SELECT * FROM calls WHERE step_id = ? ORDER BY call_ordinal, id', stepId).map(doc)
     const results = this.#all('SELECT r.* FROM results r JOIN calls c ON c.id = r.call_id WHERE c.step_id = ? ORDER BY c.call_ordinal, c.id', stepId).map(doc)
-    return { calls, results }
+    return {
+      calls, results, step_id: stepId, attempt_id: attempt === undefined ? null : String(attempt.id),
+      attempt_state: attempt === undefined ? null : String(attempt.state),
+      attempt_outcome: (attempt?.outcome as string | null | undefined) ?? null,
+      assistant_message_id: message?.id ?? null, text: message?.content ?? '', thinking,
+      incomplete: message === null,
+      stream_closed: attempt === undefined ? step.state === 'TERMINAL' : attempt.state === 'TERMINAL',
+      // Streaming deltas and entity revisions are not persisted for these rows.
+      last_persisted_stream_sequence: null, attempt_revision: null, step_revision: null,
+      source: message === null ? 'none' : 'assistant_message'
+    }
   }
 
   storageStats(): Document {

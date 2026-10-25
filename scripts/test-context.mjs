@@ -1602,6 +1602,69 @@ test('configuration validation identifies legacy settings that do not enforce ru
   assert.ok(!runtime.validate(JSON.stringify(config)).warnings.some(w => w.path === '/capabilityInput'))
 })
 
+test('model options expose actual compaction thresholds and their configured source', async t => {
+  const f = await fixture(t)
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }), pairDigest: 'fixture' }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({ registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const provider = f.config.providers.openai
+  const model = provider.models['gpt-5']
+  for (const [source, value] of [['default', null], ['provider', 22000], ['model', 18000]]) {
+    if (source === 'provider') provider.compactionThresholdTokens = value
+    if (source === 'model') model.compactionThresholdTokens = value
+    const response = await app.inject({ url: '/api/v1/config/options' })
+    assert.equal(response.statusCode, 200, response.body)
+    const option = response.json().data.models.find(entry => entry.model_reference === 'openai/gpt-5')
+    assert.equal(option.automatic_compaction_threshold_tokens, value ?? compactionThreshold(f.config, 'openai/gpt-5', model.contextWindowTokens))
+    assert.equal(option.input_limit_tokens, model.contextWindowTokens - f.config.contextBudget.outputReserveTokens - f.config.contextBudget.safetyMarginTokens)
+    assert.equal(option.compaction_threshold_source, source)
+  }
+})
+
+test('Step output distinguishes live, unpublished success, committed response and failed attempts', async t => {
+  const f = await fixture(t)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'question')
+  const { step } = f.store.claimRun(f.project.id, f.agent.id)
+  const attempt = f.store.createAttempt(f.project.id, { agentId: f.agent.id, stepId: step.id, kind: 'agent', model: 'openai/gpt-5',
+    profileId: f.profile.id, profileDigest: f.profile.digest, profileVersion: 1, configDigest: 'fixture', contextRevision: 0,
+    request: {}, preparation: {}, capabilities: [] })
+  const output = () => f.store.stepOutput(f.project.id, step.id)
+  assert.equal(output().attempt_id, attempt.id)
+  assert.equal(output().stream_closed, false)
+  assert.equal(output().source, 'none')
+  f.store.transitionAttempt(f.project.id, attempt.id, 'PREPARED', 'RUNNING')
+  f.store.transitionAttempt(f.project.id, attempt.id, 'RUNNING', 'TERMINAL', 'success')
+  assert.equal(output().stream_closed, true)
+  assert.equal(output().incomplete, true, 'terminal success can precede the message commit')
+  f.store.appendModelResponse(f.project.id, f.agent.id, step.id, 'answer', [], { route: 'fixture', content: [
+    { type: 'reasoning', text: 'saved thinking' }, { type: 'text', text: 'answer' }
+  ] })
+  const committed = output()
+  assert.equal(committed.source, 'assistant_message')
+  assert.equal(committed.incomplete, false)
+  assert.equal(committed.text, 'answer')
+  assert.equal(committed.thinking, 'saved thinking')
+  assert.equal(f.store.getMessage(f.project.id, committed.assistant_message_id).content, 'answer')
+  assert.equal(committed.last_persisted_stream_sequence, null)
+  assert.equal(committed.attempt_revision, null)
+  assert.equal(committed.step_revision, null)
+  f.store.finishStep(f.project.id, step.id, 'success')
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'next')
+  const next = f.store.claimRun(f.project.id, f.agent.id)
+  const failed = f.store.createAttempt(f.project.id, { agentId: f.agent.id, stepId: next.step.id, kind: 'agent', model: 'openai/gpt-5',
+    profileId: f.profile.id, profileDigest: f.profile.digest, profileVersion: 1, configDigest: 'fixture', contextRevision: 0,
+    request: {}, preparation: {}, capabilities: [] })
+  f.store.transitionAttempt(f.project.id, failed.id, 'PREPARED', 'RUNNING')
+  f.store.transitionAttempt(f.project.id, failed.id, 'RUNNING', 'TERMINAL', 'failed')
+  const failedOutput = f.store.stepOutput(f.project.id, next.step.id)
+  assert.equal(failedOutput.attempt_outcome, 'failed')
+  assert.equal(failedOutput.source, 'none')
+  assert.equal(failedOutput.text, '', 'do not expose a previous Step response')
+  await f.reopen()
+  assert.deepEqual(f.store.stepOutput(f.project.id, step.id), committed)
+})
+
 test('HTTP pagination uses configured default and maximum page sizes', async t => {
   const f = await fixture(t)
   f.config.snapshot.pageSizeDefault = 2

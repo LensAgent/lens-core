@@ -19,6 +19,7 @@ import type { Observability } from '../runtime/observability.js'
 import type { ExecutorClient } from '../adapters/executor.js'
 import type { ExecutorRouter } from '../adapters/executor-router.js'
 import { modelReasoningEfforts, resolveReasoningEffort } from '../runtime/profile.js'
+import { compactionThreshold } from '../runtime/compaction.js'
 import { componentIdentity } from '../core/identity.js'
 import type { TaskAuditReader } from '../runtime/task-audit.js'
 
@@ -992,6 +993,9 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
         harness_profile_id: model.harnessProfile ?? '',
         harness_profile_version: model.harnessProfile === undefined ? 0 : profiles[model.harnessProfile]?.version ?? 0,
         context_window_tokens: model.contextWindowTokens,
+        automatic_compaction_threshold_tokens: compactionThreshold(config, `${providerId}/${modelId}`, model.contextWindowTokens),
+        input_limit_tokens: model.contextWindowTokens - (config.contextBudget?.outputReserveTokens ?? 4096) - (config.contextBudget?.safetyMarginTokens ?? 1024),
+        compaction_threshold_source: model.compactionThresholdTokens !== undefined ? 'model' : provider.compactionThresholdTokens !== undefined ? 'provider' : 'default',
         usage_reliable: model.usageReliable ?? null,
         cache_supported: (model.promptCache ?? provider.promptCache)?.mode !== undefined ? (model.promptCache ?? provider.promptCache)?.mode !== 'off' : model.cacheSupported ?? null,
         prompt_cache: model.promptCache ?? provider.promptCache ?? null
