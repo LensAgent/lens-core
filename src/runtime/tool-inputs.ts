@@ -86,11 +86,17 @@ export const kernelInputs = {
     { if: { properties: { forkContext: { const: 'none' } }, required: ['forkContext'] },
       then: { anyOf: [{ required: ['initialPrompt'] }, { required: ['message'] }] } }
   ] }),
-  subagent_message: ToolObject({
-    agent_id: identifier('Recipient Agent ID in the same Session, including a parent or sibling.'),
-    content: identifier('Message text to copy to the recipient.')
+  agents_send_messages: ToolObject({
+    agent_ids: Type.Array(Type.String({ pattern: '^agent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+      description: 'Recipient Agent ID in agent_<UUID> form, returned by list_agents or subagent_create.' }), {
+      minItems: 1, uniqueItems: true,
+      description: 'Explicit recipients of this one message. Same-Session recipients are woken; recipients in other Sessions or Projects must already be active.' }),
+    content: identifier('One message to copy to every recipient. Use separate tool calls for different messages.')
   }),
-  subagent_broadcast: ToolObject({ content: identifier('Message text to copy to every direct child Agent.') }),
+  list_agents: ToolObject({
+    session_id: Type.Optional(identifier('Session ID in the current Harness. Omit for the calling Agent\'s Session.'))
+  }),
+  list_sessions: ToolObject({}),
   subagent_wait: ToolObject({
     target_agent_id: identifier('Agent ID in the same Session whose next message or terminal state is awaited.'),
     after_message_id: Type.Optional(identifier('Message cursor returned by the previous wait; returns only newer messages.')),

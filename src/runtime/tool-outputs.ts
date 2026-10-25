@@ -63,8 +63,18 @@ export const kernelOutputs = {
     agent_id: Type.Optional(id), updated_at: Type.Optional(text) }),
   ask_user: ToolObject({ answer: JsonValue }),
   subagent_create: ToolObject({ agent: document, message: nullableDocument, pending: nullableDocument, run: document }),
-  subagent_message: ToolObject({ message: document, pending: document, run: document }),
-  subagent_broadcast: ToolObject({ messages: Type.Array(document) }),
+  agents_send_messages: ToolObject({ deliveries: Type.Array(ToolObject({
+    agent_id: id, session_id: id, project_id: id, message_id: id, run_id: id, wake_requested: Type.Boolean()
+  })) }),
+  list_agents: ToolObject({
+    session_id: id, project_id: id, task_id: id, root_agent_ids: Type.Array(id),
+    agents: Type.Array(ToolObject({ agent_id: id, name: text, parent_agent_id: nullableText,
+      state: StringEnum(['IDLE', 'RUNNING', 'WAITING', 'STOPPED']), depth: count }))
+  }),
+  list_sessions: ToolObject({ sessions: Type.Array(ToolObject({
+    session_id: id, title: text, project_id: id, project_name: text, task_id: id, task_title: text,
+    root_agent_id: nullableText, last_activity_at: text, archived: Type.Boolean()
+  })) }),
   subagent_wait: Type.Union([
     ToolObject({ status: Type.Literal('message'), target_agent_id: id, pending_message: nullableDocument,
       message: document, after_message_id: id }),

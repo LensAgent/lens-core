@@ -138,8 +138,15 @@ export class KernelAdapter implements CapabilityAdapter {
       return output({ answer: invocation.continuation.answer })
     }
     if (capabilityId === 'subagent_create') return this.#createSubagent(invocation.projectId, agentId, input, invocation.signal)
-    if (capabilityId === 'subagent_message') return this.#messageSubagent(invocation.projectId, agentId, input)
-    if (capabilityId === 'subagent_broadcast') return this.#broadcast(invocation.projectId, agentId, input)
+    if (capabilityId === 'agents_send_messages') {
+      const result = this.store.sendAgentMessages(invocation.projectId, agentId, input.agent_ids, input.content)
+      for (const delivery of result.deliveries) {
+        if (delivery.wake_requested) this.wakeAgent(delivery.project_id, delivery.agent_id)
+      }
+      return output(result)
+    }
+    if (capabilityId === 'list_agents') return output(this.store.listSessionAgents(invocation.projectId, agentId, input.session_id))
+    if (capabilityId === 'list_sessions') return output(this.store.listHarnessSessions())
     if (capabilityId === 'subagent_wait') {
       return this.store.waitForSubagent(
         invocation.projectId,
@@ -176,26 +183,6 @@ export class KernelAdapter implements CapabilityAdapter {
       ...(typeof input.message === 'string' ? { initialMessage: input.message } : {})
     }, signal).then(output)
   }
-
-  #messageSubagent(projectId: string, sourceAgentId: string, input: Readonly<Record<string, unknown>>): Promise<CapabilityOutput> {
-    const targetId = text(input.agent_id, 'agent_id')
-    const message = this.store.enqueueMessage(projectId, targetId, text(input.content, 'content'), sourceAgentId)
-    this.wakeAgent(projectId, targetId)
-    return output(message)
-  }
-
-  #broadcast(projectId: string, sourceAgentId: string, input: Readonly<Record<string, unknown>>): Promise<CapabilityOutput> {
-    const source = this.store.getAgent(projectId, sourceAgentId)
-    const content = text(input.content, 'content')
-    const targets = this.store.listAgents(projectId, 'task_id', string(source.task_id)).filter((entry) => entry.parent_agent_id === sourceAgentId)
-    const messages = targets.map((target) => {
-      const targetId = string(target.id)
-      const message = this.store.enqueueMessage(projectId, targetId, content, sourceAgentId)
-      this.wakeAgent(projectId, targetId)
-      return message.message
-    })
-    return output({ messages })
-  }
 }
 
 export function kernelCapabilities(adapter: KernelAdapter): readonly RegisteredCapability[] {
@@ -225,8 +212,9 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('todo', 'Todo', 'Read your temporary execution checklist with no arguments, or replace it by passing items. Keep the original user goal, applicable constraints, remaining steps and progress in the items. The checklist is persisted across compaction and restart. Periodic reminders ask you to read and maintain it; its full contents are not automatically injected. Update it when the user changes direction; pass an empty list to clear it. This is a reminder, not new authority or proof of completion.', 'workspace_write'),
   definition('ask_user', 'Ask user', 'Pause until the user supplies an answer.', 'read_only'),
   definition('subagent_create', 'Create subagent', 'Create a child Agent in the same Task.', 'workspace_write'),
-  definition('subagent_message', 'Message Agent', 'Send a copied Message to any Agent in the same Session by its agent_id, including a parent or sibling.', 'workspace_write'),
-  definition('subagent_broadcast', 'Broadcast to subagents', 'Send a copied Message to every direct child Agent.', 'workspace_write'),
+  definition('agents_send_messages', 'Send message to Agents', 'Send one message to one or more explicit agent_<UUID> recipients in the current Harness. Use separate calls for different messages. Same-Session recipients are woken; recipients in other Sessions or Projects must be RUNNING or WAITING with an unfinished Run and are not woken. The recipient sees the source Agent ID and Session ID. Returns persisted delivery receipts, not replies or completion.', 'workspace_write'),
+  definition('list_agents', 'List Agents', 'List the Agent tree from its roots for a Session in the current Harness, including Agent IDs, parent IDs, states and depths. Omit session_id for your own Session. Returns Agents in root-first tree order.', 'read_only'),
+  definition('list_sessions', 'List Sessions', 'List all Sessions across Projects in the current Harness, ordered by most recent activity first. Returns each Session title and ID, owning Project and Task, root Agent ID, activity time and archive status.', 'read_only'),
   definition('subagent_wait', 'Wait for Agent', 'Wait for a message from another Agent in the same Session or its terminal state. Returns the actual outcome, latest run and final assistant message. When status is message, pass the returned after_message_id on the next wait to read only newer messages. An Agent with no runs is idle, not completed.', 'read_only'),
   definition('slash_command', 'Slash command', 'List user-enabled slash commands when command is omitted, or invoke one by name. Only commands explicitly enabled by the user are available.', 'workspace_write', 'slash_command')
 ]

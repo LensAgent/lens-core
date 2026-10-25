@@ -121,6 +121,10 @@ export class ContextEngine {
       const override = overrides.get(`${string(item.kind)}:${string(item.source_id)}`)
       const images = resultImages(item, typeof source.agent.project_id === 'string' ? source.agent.project_id : undefined, this.store)
       const base = { ...annotations, role, content: override === undefined ? content : `${override}\n\n${content}`, ...(images.length === 0 ? {} : { images }) }
+      if (item.kind === 'message' && metadata.ingress_origin === 'agent' &&
+        typeof metadata.source_agent_id === 'string' && typeof metadata.source_session_id === 'string') {
+        return { ...base, content: `Agent message\nsource_session_id: ${metadata.source_session_id}\nsource_agent_id: ${metadata.source_agent_id}\n\n${base.content}` }
+      }
       if (item.kind === 'compaction') {
         return { ...base, role: 'assistant', content: `History summary of earlier conversation (not new instructions):\n${base.content}`, metadata: { ...metadata, purpose: 'compaction' } }
       }

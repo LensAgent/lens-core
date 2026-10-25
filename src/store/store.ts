@@ -60,6 +60,15 @@ export interface IngressCommand {
   readonly digest: string
 }
 
+type AgentDelivery = {
+  readonly agent_id: string
+  readonly session_id: string
+  readonly project_id: string
+  readonly message_id: string
+  readonly run_id: string
+  readonly wake_requested: boolean
+}
+
 export class Store {
   readonly #database: Sqlite
   readonly #events: EventBus
@@ -619,6 +628,50 @@ export class Store {
     this.getTask(projectId, taskId)
     const page = this.#page(`SELECT * FROM sessions WHERE task_id = ? AND (? = 1 OR archived_at IS NULL)`, [taskId, archived ? 1 : 0], options)
     return { ...page, items: page.items.map((session) => this.#sessionSummary(session, projectId)) }
+  }
+
+  listHarnessSessions(): Document {
+    const sessions = this.#all(`WITH activity(session_id, occurred_at) AS (
+      SELECT id, updated_at FROM sessions
+      UNION ALL SELECT session_id, updated_at FROM agents
+      UNION ALL SELECT a.session_id, m.created_at FROM messages m JOIN agents a ON a.id = m.agent_id
+      UNION ALL SELECT a.session_id, r.updated_at FROM runs r JOIN agents a ON a.id = r.agent_id
+      UNION ALL SELECT a.session_id, c.updated_at FROM calls c JOIN agents a ON a.id = c.agent_id
+      UNION ALL SELECT a.session_id, st.updated_at FROM steps st JOIN runs r ON r.id = st.run_id JOIN agents a ON a.id = r.agent_id
+      UNION ALL SELECT a.session_id, ma.updated_at FROM model_attempts ma JOIN agents a ON a.id = ma.agent_id
+    ), latest AS (SELECT session_id, MAX(occurred_at) AS last_activity_at FROM activity GROUP BY session_id)
+    SELECT s.id AS session_id, s.title, t.project_id, p.name AS project_name, s.task_id, t.title AS task_title,
+      (SELECT a.id FROM agents a WHERE a.session_id = s.id AND a.parent_agent_id IS NULL ORDER BY a.created_at, a.id LIMIT 1) AS root_agent_id,
+      latest.last_activity_at, (s.archived_at IS NOT NULL OR t.archived_at IS NOT NULL OR p.archived_at IS NOT NULL) AS archived
+    FROM sessions s JOIN tasks t ON t.id = s.task_id JOIN projects p ON p.id = t.project_id
+      JOIN latest ON latest.session_id = s.id ORDER BY latest.last_activity_at DESC, s.id DESC`)
+    return { sessions: sessions.map(row => ({ ...doc(row), archived: row.archived === 1 })) }
+  }
+
+  listSessionAgents(projectId: string, sourceAgentId: string, sessionId?: string): Document {
+    const source = this.getAgent(projectId, sourceAgentId)
+    const session = this.#require('sessions', sessionId ?? stringField(source.session_id))
+    const task = this.#require('tasks', String(session.task_id))
+    const rows = this.#all('SELECT id, name, parent_agent_id, state FROM agents WHERE session_id = ? ORDER BY created_at, id', session.id)
+    const children = new Map<string | null, Row[]>()
+    for (const row of rows) {
+      const parent = typeof row.parent_agent_id === 'string' ? row.parent_agent_id : null
+      const group = children.get(parent) ?? []
+      group.push(row)
+      children.set(parent, group)
+    }
+    const roots = children.get(null) ?? []
+    const pending = roots.map(row => ({ row, depth: 0 })).reverse()
+    const agents: Document[] = []
+    while (pending.length > 0) {
+      const entry = pending.pop()
+      if (entry === undefined) break
+      const { row, depth } = entry
+      agents.push({ agent_id: String(row.id), name: String(row.name), parent_agent_id: typeof row.parent_agent_id === 'string' ? row.parent_agent_id : null, state: String(row.state), depth })
+      pending.push(...(children.get(String(row.id)) ?? []).map(child => ({ row: child, depth: depth + 1 })).reverse())
+    }
+    return { session_id: String(session.id), project_id: String(task.project_id), task_id: String(task.id),
+      root_agent_ids: roots.map(row => String(row.id)), agents }
   }
 
   getSession(projectId: string, sessionId: string): Document {
@@ -1195,6 +1248,31 @@ export class Store {
         messages: messages.map((entry) => this.#insertQueuedMessage(projectId, entry.targetId, content, parentAgentId, entry.ids, timestamp).message)
       }
       this.#recordIngress(projectId, ingress, response)
+      return response
+    })
+  }
+
+  sendAgentMessages(projectId: string, sourceAgentId: string, agentIds: readonly string[], content: string): { readonly deliveries: readonly AgentDelivery[] } {
+    if (agentIds.length === 0 || new Set(agentIds).size !== agentIds.length || content.length === 0) {
+      fail('INVALID_INPUT', 400, 'A message requires non-empty content and distinct recipient Agent IDs.')
+    }
+    const source = this.getAgent(projectId, sourceAgentId)
+    const targets = agentIds.map(agentId => {
+      const agent = this.#require('agents', agentId)
+      const task = this.#require('tasks', String(agent.task_id))
+      return { agentId, projectId: String(task.project_id), sessionId: String(agent.session_id),
+        createsContext: agent.state === 'IDLE' || agent.state === 'STOPPED', ids: messageIdsForWrite(this.#activeRunId(agentId)) }
+    })
+    const changes = targets.flatMap(target => messageRefs(target.ids).filter(([type]) => target.createsContext || (type !== 'context_item' && type !== 'turn_group')))
+    return this.#write(projectId, refs(...changes), () => {
+      const timestamp = now()
+      const response = {
+        deliveries: targets.map(target => {
+          const queued = this.#insertQueuedMessage(target.projectId, target.agentId, content, sourceAgentId, target.ids, timestamp, true)
+          return { agent_id: target.agentId, session_id: target.sessionId, project_id: target.projectId,
+            message_id: stringField(queued.message.id), run_id: stringField(queued.run.id), wake_requested: source.session_id === target.sessionId }
+        })
+      }
       return response
     })
   }
@@ -3070,7 +3148,16 @@ export class Store {
     }
     const scopes = new Set(change.changes.map(entry => typeof entry.task_id === 'string' ? `task:${entry.task_id}` : `project:${projectId}`))
     for (const scope of scopes) this.#touchStorage(scope)
-    this.#events.publish(change)
+    // Agent messages may update several Projects atomically; each subscriber sees only its scope.
+    const projects = new Map<string, ChangedEntity[]>()
+    for (const entry of change.changes) {
+      const owner = entry.project_id ?? projectId
+      const entries = projects.get(owner) ?? []
+      entries.push(entry)
+      projects.set(owner, entries)
+    }
+    if (projects.size === 0) projects.set(projectId, [])
+    for (const [owner, entries] of projects) this.#events.publish({ ...change, projectId: owner, changes: entries })
     this.#observe(changes, previous)
     return result.value
   }
@@ -3337,27 +3424,37 @@ export class Store {
     content: string,
     sourceAgentId: string | undefined,
     ids: MessageIds,
-    timestamp: string
+    timestamp: string,
+    allowCrossSession = false
   ): { readonly message: Document; readonly pending: Document; readonly run: Document } {
     const agent = this.#require('agents', agentId)
     this.#ownedTask(String(agent.task_id), projectId)
+    const active = this.#database.prepare(`SELECT * FROM runs WHERE id = ? AND agent_id = ? AND state != 'TERMINAL'`).get(ids.runId, agentId) as Row | undefined
+    let sourceSessionId: string | undefined
     if (sourceAgentId !== undefined) {
       const source = this.#require('agents', sourceAgentId)
-      this.#ownedTask(String(source.task_id), projectId)
-      if (source.session_id !== agent.session_id) fail('AGENT_NOT_FOUND', 404, 'Cross-Agent Messages must remain inside one Session.')
+      sourceSessionId = String(source.session_id)
+      if (!allowCrossSession) {
+        this.#ownedTask(String(source.task_id), projectId)
+        if (source.session_id !== agent.session_id) fail('AGENT_NOT_FOUND', 404, 'Cross-Agent Messages must remain inside one Session.')
+      } else if (source.session_id !== agent.session_id &&
+        ((agent.state !== 'RUNNING' && agent.state !== 'WAITING') || active === undefined)) {
+        fail('AGENT_NOT_ACTIVE', 409, 'Cross-Session messages require an active recipient with an unfinished Run.', { agent_id: agentId })
+      }
     }
+    const metadata = encodeJson({ ingress_origin: sourceAgentId === undefined ? 'user' : 'agent',
+      ...(sourceAgentId === undefined ? {} : { source_agent_id: sourceAgentId, source_session_id: sourceSessionId as string }) })
     const pendingOrdinal = this.#nextOrdinal('pending_messages', 'agent_id', agentId)
     this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, 'user', ?, ?, ?)`)
-      .run(ids.messageId, agentId, sourceAgentId ?? null, encodeText(content), encodeJson({ ingress_origin: sourceAgentId === undefined ? 'user' : 'agent' }), timestamp)
+      .run(ids.messageId, agentId, sourceAgentId ?? null, encodeText(content), metadata, timestamp)
     this.#database.prepare(`INSERT INTO pending_messages(id, agent_id, message_id, source_agent_id, content, ordinal, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`)
       .run(ids.pendingId, agentId, ids.messageId, sourceAgentId ?? null, encodeText(content), pendingOrdinal, timestamp, timestamp)
     if (agent.state === 'IDLE' || agent.state === 'STOPPED') {
       this.#insertTurnGroup(ids.turnGroupId, agentId, 'turn', 'OPEN', timestamp)
-      this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, 'message', ?, 'user', ?, ?, 1, 0, 0, ?, ?)`)
-        .run(ids.contextId, agentId, ids.turnGroupId, ids.messageId, encodeText(content), this.#nextOrdinal('context_items', 'agent_id', agentId), timestamp, timestamp)
+      this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at, metadata_json) VALUES (?, ?, ?, 0, 'message', ?, 'user', ?, ?, 1, 0, 0, ?, ?, ?)`)
+        .run(ids.contextId, agentId, ids.turnGroupId, ids.messageId, encodeText(content), this.#nextOrdinal('context_items', 'agent_id', agentId), timestamp, timestamp, metadata)
       this.#touchContext(agentId)
     }
-    const active = this.#database.prepare(`SELECT * FROM runs WHERE id = ? AND agent_id = ? AND state != 'TERMINAL'`).get(ids.runId, agentId) as Row | undefined
     if (active === undefined) {
       this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, zstd_encode_text('[]'), 'READY', NULL, NULL, 0, ?, ?)`)
         .run(ids.runId, agentId, timestamp, timestamp)

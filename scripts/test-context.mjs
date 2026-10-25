@@ -203,7 +203,7 @@ function childAgent(f, parent = f.agent, forkContext = 'none') {
   }).agent
 }
 
-test('Agent messages reach parents, siblings and roots in the same Session only', async t => {
+test('Agent messages wake parents, siblings and roots while rejecting idle cross-Session recipients', async t => {
   const f = await fixture(t)
   const child = childAgent(f)
   const sibling = childAgent(f)
@@ -212,16 +212,17 @@ test('Agent messages reach parents, siblings and roots in the same Session only'
   const registry = new CapabilityRegistry(adapterTarget('node'))
   const adapter = new KernelAdapter(f.store, registry, {}, (_project, agent) => wakes.push(agent), async () => ({}), async () => ({}))
   for (const capability of kernelCapabilities(adapter)) registry.register(capability)
-  const send = target => registry.execute({ projectId: f.project.id, agentId: child.id, capabilityId: 'subagent_message', arguments: { agent_id: target, content: 'report' }, signal: new AbortController().signal })
+  const send = target => registry.execute({ projectId: f.project.id, agentId: child.id, capabilityId: 'agents_send_messages', arguments: { agent_ids: [target], content: 'report' }, signal: new AbortController().signal })
   for (const target of [f.agent, sibling, root]) {
     const result = await send(target.id)
-    assert.equal(result.content.message.source_agent_id, child.id)
-    assert.equal(result.content.message.agent_id, target.id)
+    const message = f.store.getMessage(f.project.id, result.content.deliveries[0].message_id)
+    assert.equal(message.source_agent_id, child.id)
+    assert.equal(message.agent_id, target.id)
   }
   assert.deepEqual(wakes, [f.agent.id, sibling.id, root.id])
   const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
   const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, workspaceId: f.agent.workspace_id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
-  await assert.rejects(send(other.id), { code: 'AGENT_NOT_FOUND' })
+  await assert.rejects(send(other.id), { code: 'AGENT_NOT_ACTIVE' })
   const ingress = { clientId: 'test', key: 'report', operation: 'subagent.message', digest: 'report' }
   const delivered = f.store.enqueueSubagentMessage(f.project.id, child.id, f.agent.id, 'http report', ingress)
   assert.equal(delivered.message.source_agent_id, child.id)
@@ -389,7 +390,8 @@ test('subagent_create returns the created Agent and Run through the registry wit
     }
     assert.equal(requests.length, 2)
     assert.ok(requests[0].messages.some(message => message.content === 'inherited assignment'))
-    assert.ok(requests[1].messages.some(message => message.content === 'explicit assignment'))
+    assert.ok(requests[1].messages.some(message => message.content ===
+      `Agent message\nsource_session_id: ${f.agent.session_id}\nsource_agent_id: ${f.agent.id}\n\nexplicit assignment`))
   } finally {
     await runtime.close()
   }

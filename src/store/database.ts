@@ -69,6 +69,23 @@ export function openDatabase(root: string, file: string): Sqlite {
       }
       db.exec("DELETE FROM capability_loads WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run'); DELETE FROM capability_assignments WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run');")
     })()
+    db.transaction(() => {
+      // Upgrade existing messaging Agents once, without restoring capabilities removed later.
+      for (const capabilityId of ['list_agents', 'list_sessions']) {
+        db.prepare(`INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at)
+          SELECT agent_id, ?, 'read_only', MIN(assigned_at) FROM capability_assignments
+          WHERE capability_id IN ('subagent_message', 'subagent_broadcast') GROUP BY agent_id`).run(capabilityId)
+        db.prepare(`INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at)
+          SELECT agent_id, ?, MIN(assigned_at) FROM capability_assignments
+          WHERE capability_id IN ('subagent_message', 'subagent_broadcast') GROUP BY agent_id`).run(capabilityId)
+      }
+      db.exec(`INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at)
+        SELECT agent_id, 'agents_send_messages', policy, assigned_at FROM capability_assignments WHERE capability_id = 'subagent_message';
+        INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at)
+        SELECT agent_id, 'agents_send_messages', loaded_at FROM capability_loads WHERE capability_id = 'subagent_message';
+        DELETE FROM capability_loads WHERE capability_id IN ('subagent_message', 'subagent_broadcast');
+        DELETE FROM capability_assignments WHERE capability_id IN ('subagent_message', 'subagent_broadcast');`)
+    })()
     database.prepare('INSERT OR IGNORE INTO instance(id, epoch, state_revision, created_at) VALUES (1, ?, 0, ?)')
       .run(id('instance'), now())
     return database
