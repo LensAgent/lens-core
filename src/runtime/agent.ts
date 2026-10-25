@@ -21,6 +21,7 @@ import { estimateTokens } from './tokenizer.js'
 import { derivePreparationDiagnostics } from './diagnostics.js'
 import { compactionRange, compactionThreshold } from './compaction.js'
 import type { EventBus } from './events.js'
+import { ModelRetryBudget } from './model-retry.js'
 
 interface ToolBlock {
   readonly ordinal: number
@@ -270,9 +271,10 @@ export class AgentRuntime {
     let workingSource = prepared.source
     const preparedByModel = new Map<string, PreparedContext>()
     const compiledByModel = new Map<string, ReturnType<typeof compileModelRequest>>()
+    const retries = new ModelRetryBudget()
     let lastError: unknown
     for (const model of candidates) {
-      signal.throwIfAborted()
+      if (!await retries.enter(model, signal)) continue
       const pending = this.store.consumePendingForStep(projectId, stepId)
       if (pending.length > 0) {
         consumedPending.push(...pending)
@@ -436,6 +438,7 @@ export class AgentRuntime {
            const next = this.context.prepare(projectId, string(agent.id), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile)
            return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, true)
         }
+        retries.failed(model, error)
       }
     }
     throw asError(lastError ?? new Error('All model routes failed.'))
@@ -757,9 +760,10 @@ export class AgentRuntime {
     const previousMainRequest = record(previousAgent?.request)
     const compactorTools = this.#nativeTools(this.#modelTools(projectId, agentId, false), configSnapshot.config)
     const compaction = configSnapshot.config.compaction
+    const retries = new ModelRetryBudget()
     let lastError: unknown
     for (const model of candidates) {
-      signal.throwIfAborted()
+      if (!await retries.enter(model, signal)) continue
       const resolved = this.gateway.resolve(model, configSnapshot.config)
       const assigned = new Set(this.store.listCapabilities(projectId, agentId).map((entry) => entry.capability_id))
       if (compactorTools.some((entry) => !assigned.has(entry.id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked during Compaction.')
@@ -789,6 +793,7 @@ export class AgentRuntime {
       } as const
       if (estimateTokens(JSON.stringify({ messages: request.messages, tools: providerToolDefinitions(request.tools) })).expected + request.maxOutputTokens > resolved.contextWindowTokens) {
         lastError = new Error('The complete Compaction source exceeds the Compactor context window.')
+        retries.skip(model)
         continue
       }
       const compiled = compileModelRequest(request, configSnapshot.config, previous ?? undefined)
@@ -820,7 +825,7 @@ export class AgentRuntime {
       try {
         for await (const event of this.gateway.stream({ ...request, auditContext: { projectId, taskId: string(this.store.getAgent(projectId, agentId).task_id), agentId, attemptId, purpose: 'compaction' } }, configSnapshot.config, compiled)) {
           observation.observe(event)
-          if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') throw new Error('The Compactor must not call tools.')
+          if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') fail('COMPACTION_RESPONSE_INVALID', 502, 'The Compactor must not call tools.')
           if (event.type === 'text') summary += event.text
           else if (event.type === 'usage') usage = { input_tokens: event.inputTokens, output_tokens: event.outputTokens,
               ...(event.cacheReadTokens === undefined ? {} : { cache_read_tokens: event.cacheReadTokens }),
@@ -829,7 +834,8 @@ export class AgentRuntime {
           else if (event.type === 'end') finishReason = event.reason
         }
         signal.throwIfAborted()
-        if (finishReason !== 'stop' || summary.trim().length === 0 || estimateTokens(summary).expected > request.maxOutputTokens) throw new Error('The Compactor did not return a complete, nonempty summary within its output budget.')
+        if (finishReason !== 'stop' || estimateTokens(summary).expected > request.maxOutputTokens) fail('COMPACTION_RESPONSE_INVALID', 502, 'The Compactor did not return a complete summary within its output budget.')
+        if (summary.trim().length === 0) fail('COMPACTION_EMPTY', 502, 'The Compactor returned an empty summary.')
         this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', 'success', usage, null, observation.finish())
         return summary
       } catch (error) {
@@ -837,6 +843,7 @@ export class AgentRuntime {
         const current = this.store.getAttempt(projectId, attemptId)
         if (current.state === 'RUNNING') this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', usage, 'COMPACTION_FAILED', observation.finish())
         if (signal.aborted) throw error
+        try { retries.failed(model, error) } catch { break }
       }
     }
     fail('COMPACTION_FAILED', 503, 'All Compactor routes failed.', { reason: lastError instanceof Error ? lastError.message : String(lastError) })

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { APICallError } from 'ai'
 import console from 'node:console'
 import { createServer } from 'node:http'
 import { createServer as createHarnessServer } from '../src/http/server.ts'
@@ -549,7 +550,7 @@ test('runtime admits pending input before a provider retry', async t => {
     requests.push(request)
     if (requests.length === 1) {
       f.store.enqueueMessage(f.project.id, f.agent.id, 'retry correction')
-      throw new Error('transient provider failure')
+      throw providerFailure('transient provider failure')
     }
     yield { type: 'text', text: 'done' }
     yield { type: 'end', reason: 'stop' }
@@ -1224,6 +1225,65 @@ test('Provider wire requests keep summary as assistant history before the retain
 })
 
 
+function providerFailure(message, statusCode = 503, responseHeaders) {
+  return new APICallError({ message, statusCode, responseHeaders, url: 'https://provider.invalid', requestBodyValues: {} })
+}
+
+test('permanent provider errors skip repeated primary requests while local failures stop all routes', async t => {
+  for (const local of [false, true]) {
+    const f = await fixture(t)
+    f.config.roles.agent.providerRouting = { retryMaxAttempts: 3, fallback: ['openai/fallback'] }
+    f.config.providers.openai.models.fallback = { ...f.config.providers.openai.models['gpt-5'] }
+    const requests = []
+    const runtime = f.runtime(async function* (request) {
+      requests.push(request.model)
+      if (request.model === 'openai/gpt-5') throw local ? new Error('audit unavailable') : providerFailure('bad request', 400)
+      yield { type: 'text', text: 'fallback answer' }
+      yield { type: 'end', reason: 'stop' }
+    })
+    t.after(() => runtime.close())
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'question')
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.deepEqual(requests, local ? ['openai/gpt-5'] : ['openai/gpt-5', 'openai/fallback'])
+  }
+})
+
+test('rate limiting is abortable and a partial model response is never retried', async t => {
+  for (const partial of [false, true]) {
+    const f = await fixture(t)
+    f.config.roles.agent.providerRouting.retryMaxAttempts = 3
+    let requests = 0
+    const runtime = f.runtime(async function* () {
+      requests++
+      if (partial) yield { type: 'text', text: 'partial' }
+      throw providerFailure('rate limited', 429, { 'retry-after': '30' })
+    })
+    t.after(() => runtime.close())
+    const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'question')
+    runtime.wake(f.project.id, f.agent.id)
+    await until(() => requests === 1)
+    if (!partial) await runtime.close()
+    else await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+    assert.equal(requests, 1)
+  }
+})
+
+test('Compactor retries an empty summary once but does not repeat a truncated response', async t => {
+  for (const truncated of [false, true]) {
+    const f = await fixture(t)
+    historyForCompact(f)
+    f.config.roles.compactor.providerRouting.retryMaxAttempts = 5
+    let requests = 0
+    await assert.rejects(compact(f, undefined, async function* () {
+      requests++
+      if (truncated) yield { type: 'text', text: 'cut off' }
+      yield { type: 'end', reason: truncated ? 'length' : 'stop' }
+    }), { code: 'COMPACTION_FAILED' })
+    assert.equal(requests, truncated ? 1 : 2)
+  }
+})
+
 test('same-model retries reuse the compiled object and persist cache usage and prefix diagnostics', async t => {
   const f = await fixture(t)
   f.config.roles.agent.providerRouting.retryMaxAttempts = 2
@@ -1233,7 +1293,7 @@ test('same-model retries reuse the compiled object and persist cache usage and p
     compiled.push(prepared)
     requests.push(request)
     yield { type: 'providerWarnings', warnings: [{ type: 'unsupported', feature: 'fixture' }] }
-    if (requests.length === 1) throw new Error('transient fixture failure')
+    if (requests.length === 1) throw providerFailure('transient fixture failure')
     yield { type: 'text', text: 'answer' }
     yield { type: 'usage', inputTokens: 100, outputTokens: 5, cacheReadTokens: 80, uncachedInputTokens: 20 }
     yield { type: 'end', reason: 'stop' }
@@ -1327,7 +1387,7 @@ test('capability revocation cancels frozen retries rather than exposing the remo
     attempts++
     f.db.prepare("DELETE FROM capability_loads WHERE agent_id = ? AND capability_id = 'todo'").run(f.agent.id)
     yield { type: 'providerWarnings', warnings: [] }
-    throw new Error('retry after revoke')
+    throw providerFailure('retry after revoke')
   })
   t.after(() => runtime.close())
   f.store.enqueueMessage(f.project.id, f.agent.id, 'continue')
@@ -1434,7 +1494,7 @@ test('larger-window fallback retains Snip first triggered by the native tool sch
   const requests = []
   const runtime = f.runtime(async function* (request) {
     requests.push(request)
-    if (requests.length === 1) throw new Error('switch to fallback')
+    if (requests.length === 1) throw providerFailure('switch to fallback')
     yield { type: 'text', text: 'done' }
     yield { type: 'end', reason: 'stop' }
   }, reference => ({ profile: f.profile, contextWindowTokens: reference === 'openai/wide' ? 500000 : 80000 }))
