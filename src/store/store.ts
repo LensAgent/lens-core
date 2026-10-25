@@ -1567,6 +1567,14 @@ export class Store {
     return row === undefined ? null : doc(row)
   }
 
+  /** Latest diagnostics and same-model baseline have different ordering/filter semantics. */
+  modelAttemptInputs(projectId: string, agentId: string, model: string): { readonly request: Json; readonly preparation: Json } {
+    this.getAgent(projectId, agentId)
+    const latest = this.#database.prepare("SELECT preparation_json FROM model_attempts WHERE agent_id = ? AND state != 'PREPARED' ORDER BY rowid DESC LIMIT 1").get(agentId) as Row | undefined
+    const baseline = this.#database.prepare("SELECT request_json FROM model_attempts WHERE agent_id = ? AND kind = 'agent' AND model = ? AND state != 'PREPARED' ORDER BY rowid DESC LIMIT 1").get(agentId, model) as Row | undefined
+    return { request: baseline === undefined ? null : decodeJson(baseline.request_json), preparation: latest === undefined ? null : decodeJson(latest.preparation_json) }
+  }
+
   cacheUsage(projectId: string, agentId: string): Document {
     this.getAgent(projectId, agentId)
     const row = this.#one(`SELECT COUNT(*) AS attempts,

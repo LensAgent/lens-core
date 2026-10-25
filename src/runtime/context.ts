@@ -24,6 +24,7 @@ export interface PreparedContext {
   readonly sourceRevision: number
   readonly digest: string
   readonly decisions: readonly ContextDecision[]
+  readonly edits: readonly { readonly id: string; readonly content: string }[]
 }
 
 export interface ContextSource {
@@ -54,7 +55,17 @@ export class ContextEngine {
   }
 
   prepareSource(source: ContextSource, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json, projectId?: string): PreparedContext {
-    const agentId = string(source.agent.id)
+    const prepared = this.previewSource(source, config, contextWindowTokens, profile, requestFrame, projectId)
+    if (projectId !== undefined) this.publish(projectId, prepared, requestFrame)
+    return prepared
+  }
+
+  publish(projectId: string, prepared: PreparedContext, requestFrame?: Json): void {
+    this.store.saveWorkingContext(projectId, string(prepared.source.agent.id), prepared.sourceRevision, prepared.edits, prepared.messages as unknown as Json,
+      prepared.messages.filter(message => message.contextItemId === undefined) as unknown as Json, requestFrame ?? null)
+  }
+
+  previewSource(source: ContextSource, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json, projectId?: string): PreparedContext {
     const sourceRevision = Number(source.agent.context_revision)
     const fullItems = activeContextItems(source.items)
     let workItems = activeContextItems(source.workingItems ?? source.items)
@@ -81,11 +92,7 @@ export class ContextEngine {
       estimate = estimateMessages(messages, requestFrame)
       if (edits.length > 0) decisions.push({ stage: 'snip', sourceTokens, projectedTokens: estimate.expected })
     }
-    if (projectId !== undefined) {
-      this.store.saveWorkingContext(projectId, agentId, sourceRevision, edits, messages as unknown as Json,
-        messages.filter((message) => message.contextItemId === undefined) as unknown as Json, requestFrame ?? null)
-    }
-    return { source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, sourceRevision, digest: digest(messages as unknown as Json), decisions }
+    return { source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, sourceRevision, digest: digest(messages as unknown as Json), decisions, edits }
   }
 
   #messages(source: ContextSource, items: readonly Document[], profile: ResolvedProfile): ModelMessage[] {

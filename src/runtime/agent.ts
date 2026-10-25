@@ -214,10 +214,10 @@ export class AgentRuntime {
           const configSnapshot = this.config.current
           const modelReference = string(agent.model)
           const resolved = this.gateway.resolve(modelReference, configSnapshot.config)
-          let prepared = this.context.prepare(projectId, agentId, configSnapshot.config, resolved.contextWindowTokens, resolved.profile)
+          let prepared = this.context.previewSource(this.context.capture(projectId, agentId), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
           if (prepared.estimate.expected >= compactionThreshold(configSnapshot.config, modelReference, resolved.contextWindowTokens) || prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
             await this.#compact(projectId, agentId, stepId, prepared, configSnapshot, signal)
-            prepared = this.context.prepare(projectId, agentId, configSnapshot.config, resolved.contextWindowTokens, resolved.profile)
+            prepared = this.context.previewSource(this.context.capture(projectId, agentId), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
             if (prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) fail('CONTEXT_TOO_LARGE', 413, 'Context remains over the model input limit after Compaction.')
           }
           const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending)
@@ -271,6 +271,9 @@ export class AgentRuntime {
     let workingSource = prepared.source
     const preparedByModel = new Map<string, PreparedContext>()
     const compiledByModel = new Map<string, ReturnType<typeof compileModelRequest>>()
+    const pendingEdits = new Map(prepared.edits.map(edit => [edit.id, edit]))
+    let projectionDecisions = [...prepared.decisions]
+    let published: PreparedContext | undefined
     const retries = new ModelRetryBudget()
     let lastError: unknown
     for (const model of candidates) {
@@ -281,6 +284,8 @@ export class AgentRuntime {
         workingSource = this.context.capture(projectId, string(agent.id))
         preparedByModel.clear()
         compiledByModel.clear()
+        pendingEdits.clear()
+        projectionDecisions = []
       }
       const currentlyLoaded = new Set(this.store.listCapabilities(projectId, string(agent.id)).filter((entry) => entry.loaded === true).map((entry) => entry.capability_id))
       if (prepared.source.capabilities.some((entry) => entry.loaded === true && !currentlyLoaded.has(entry.capability_id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked while preparing or retrying the request.')
@@ -298,15 +303,21 @@ export class AgentRuntime {
         },
 
       } as const
-      const candidateContext = preparedByModel.get(model) ?? this.context.prepareSource(
-        workingSource,
-        configSnapshot.config,
-        resolved.contextWindowTokens,
-        resolved.profile,
-        requestFrame as unknown as Json,
-        projectId
-      )
-      preparedByModel.set(model, candidateContext)
+      let candidateContext = preparedByModel.get(model)
+      if (candidateContext === undefined) {
+        const evaluated = this.context.previewSource(
+          workingSource,
+          configSnapshot.config,
+          resolved.contextWindowTokens,
+          resolved.profile,
+          requestFrame as unknown as Json,
+          projectId
+        )
+        for (const edit of evaluated.edits) pendingEdits.set(edit.id, edit)
+        projectionDecisions.push(...evaluated.decisions)
+        candidateContext = { ...evaluated, edits: [...pendingEdits.values()], decisions: [...projectionDecisions] }
+        preparedByModel.set(model, candidateContext)
+      }
       workingSource = candidateContext.source
       if ((!reactiveCompacted && candidateContext.estimate.expected >= compactionThreshold(configSnapshot.config, model, resolved.contextWindowTokens)) || candidateContext.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
         lastError = new Error(`Context exceeds the input limit for ${model}.`)
@@ -320,8 +331,10 @@ export class AgentRuntime {
       }
       const messages = candidateContext.messages
       assertContextBoundaries(messages, { unsettledItemIds: candidateContext.source.unsettledItemIds ?? [] })
-      this.store.saveWorkingContext(projectId, string(agent.id), candidateContext.sourceRevision, [], messages as unknown as Json,
-        messages.filter((message) => message.contextItemId === undefined) as unknown as Json, requestFrame as unknown as Json)
+      if (published !== candidateContext) {
+        this.context.publish(projectId, candidateContext, requestFrame as unknown as Json)
+        published = candidateContext
+      }
       const requestBase = {
         cacheIdentity: string(agent.id),
         model,
@@ -331,9 +344,8 @@ export class AgentRuntime {
         maxOutputTokens: maximumOutputTokens,
         signal
       } as const
-      const previous = this.store.latestModelAttempt(projectId, string(agent.id))
-      const baselineAttempt = this.store.latestModelAttempt(projectId, string(agent.id), 'agent', model)
-      const compiled = compiledByModel.get(model) ?? compileModelRequest(requestBase, configSnapshot.config, { request: baselineAttempt?.request ?? null, preparation: previous?.preparation ?? null })
+      const previous = this.store.modelAttemptInputs(projectId, string(agent.id), model)
+      const compiled = compiledByModel.get(model) ?? compileModelRequest(requestBase, configSnapshot.config, previous)
       compiledByModel.set(model, compiled)
       const attempt = this.store.createAttempt(projectId, {
         agentId: string(agent.id),
@@ -350,7 +362,7 @@ export class AgentRuntime {
           context_digest: candidateContext.digest,
           token_estimate: candidateContext.estimate as unknown as Json,
           projection_decisions: candidateContext.decisions as unknown as Json,
-          cache_plan: { ...compiled.cachePlan, ...compareCachePrefix(previous?.preparation, compiled.cachePlan) } as unknown as Json,
+          cache_plan: { ...compiled.cachePlan, ...compareCachePrefix(previous.preparation, compiled.cachePlan) } as unknown as Json,
           ...derivePreparationDiagnostics(candidateContext.source, configSnapshot.config)
         },
         capabilities: executableTools.map((entry) => ({ id: entry.id, schema: entry.inputSchema }))

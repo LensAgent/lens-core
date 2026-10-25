@@ -1317,6 +1317,9 @@ test('same-model retries reuse the compiled object and persist cache usage and p
   f.config.roles.agent.providerRouting.retryMaxAttempts = 2
   const compiled = []
   const requests = []
+  const publishedFrames = []
+  const saveWorking = f.store.saveWorkingContext.bind(f.store)
+  f.store.saveWorkingContext = (...args) => { publishedFrames.push(args[6]); return saveWorking(...args) }
   const runtime = f.runtime(async function* (request, _config, prepared) {
     compiled.push(prepared)
     requests.push(request)
@@ -1331,6 +1334,8 @@ test('same-model retries reuse the compiled object and persist cache usage and p
   runtime.wake(f.project.id, f.agent.id)
   for (let i = 0; i < 100 && f.store.getAgent(f.project.id, f.agent.id).state !== 'IDLE'; i++) await delay(10)
   assert.equal(requests.length, 2)
+  assert.equal(publishedFrames.length, 1, 'unchanged retries must not republish or compare the full Working payload')
+  assert.ok(publishedFrames[0]?.tools)
   assert.strictEqual(compiled[0], compiled[1])
   const attempts = f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items
   assert.equal(attempts[0].request_digest, attempts[1].request_digest)
@@ -1343,6 +1348,22 @@ test('same-model retries reuse the compiled object and persist cache usage and p
   assert.deepEqual(last.request.messages, compiled[0].messages)
   assert.equal(last.preparation.cache_plan.unchangedPrefixMessages, compiled[0].messages.length)
   assert.equal(last.preparation.cache_plan.providerVisibleFingerprint, compiled[0].cachePlan.providerVisibleFingerprint)
+})
+
+test('context preview retains pending Snip edits without publishing and checks revision at publication', async t => {
+  const f = await fixture(t)
+  f.turn('history', Array.from({ length: 18 }, () => '中'.repeat(2000)))
+  const source = f.context.capture(f.project.id, f.agent.id)
+  const before = f.store.workingContext(f.project.id, f.agent.id)
+  const revision = f.store.stateRevision()
+  const preview = f.context.previewSource(source, f.config, 40000, f.profile, { tools: [] }, f.project.id)
+  assert.equal(preview.edits.length, 3)
+  assert.equal(f.store.stateRevision(), revision)
+  assert.deepEqual(f.store.workingContext(f.project.id, f.agent.id), before)
+  f.context.publish(f.project.id, preview, { tools: [] })
+  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.filter(item => item.snipped).length, 3)
+  f.turn('concurrent new input')
+  assert.throws(() => f.context.publish(f.project.id, preview, { tools: [] }), { code: 'REVISION_CONFLICT' })
 })
 
 test('same-model compaction replays Working prefix and appends focus; tool events reject the candidate', async t => {
@@ -1378,7 +1399,7 @@ test('attempt snapshots and latest-sent ordering survive reopen across compactio
     const { cachePlan, ...snapshot } = compiled
     const attempt = f.store.createAttempt(f.project.id, { agentId: f.agent.id, stepId: null, kind, model: request.model,
       profileId: f.profile.id, profileVersion: 1, profileDigest: f.profile.digest, configDigest: 'test', contextRevision: f.prepare().sourceRevision,
-      request: snapshot, preparation: { cache_plan: cachePlan }, capabilities: [] })
+      request: snapshot, preparation: { cache_plan: cachePlan, kind }, capabilities: [] })
     if (sent) {
       f.store.transitionAttempt(f.project.id, attempt.id, 'PREPARED', 'RUNNING')
       f.store.transitionAttempt(f.project.id, attempt.id, 'RUNNING', 'TERMINAL', 'success', usage)
@@ -1395,6 +1416,10 @@ test('attempt snapshots and latest-sent ordering survive reopen across compactio
   assert.equal(f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0].id, unsent.id)
   await f.reopen()
   const saved = f.store.latestModelAttempt(f.project.id, f.agent.id, 'agent')
+  const inputs = f.store.modelAttemptInputs(f.project.id, f.agent.id, request.model)
+  assert.equal(inputs.preparation.kind, 'compaction')
+  assert.deepEqual(inputs.request, saved.request)
+  assert.equal(f.store.modelAttemptInputs(f.project.id, f.agent.id, 'different/model').request, null)
   const restored = compileModelRequest(request, f.config, saved)
   assert.equal(restored.cachePlan.baselineRestored, true)
   assert.deepEqual(restored.messages, compiled.messages)
