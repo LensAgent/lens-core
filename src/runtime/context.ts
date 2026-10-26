@@ -112,7 +112,7 @@ export class ContextEngine {
           ...annotations, role: 'assistant', content: response === undefined ? '' : responseText(response),
           toolCalls,
           ...(response === undefined ? {} : { response: { ...response, content: response.content.map(part => {
-            if (part.type !== 'tool-call') return part
+            if (part.type !== 'tool-call' || part.providerExecuted === true) return part
             const call = toolCalls.find(entry => entry.id === part.toolCallId)
             if (call === undefined) fail('MODEL_RESPONSE_INVALID', 409, 'Stored response does not match the Context tool batch.')
             return { ...part, input: call.arguments }

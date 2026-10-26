@@ -59,6 +59,10 @@ export function anthropicCachePositions(messages: readonly AiMessage[]): readonl
         } else if (part.type === 'tool-call' && part.providerExecuted !== true) {
           if (!assistantTools) count += 1
           assistantTools = true
+        } else if ((part.type === 'tool-call' && part.providerExecuted === true || part.type === 'tool-result' && message.role === 'assistant') &&
+          (part.toolName === 'web_search' || part.toolName === 'native_web_search')) {
+          count += 1
+          resultRun = false
         } else if (part.type === 'tool-result' && message.role === 'tool') {
           if (!resultRun) count += 1
           resultRun = true

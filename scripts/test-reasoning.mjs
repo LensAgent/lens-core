@@ -20,6 +20,7 @@ import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabil
 import { Scheduler } from '../src/runtime/scheduler.ts'
 import { CallRuntime } from '../src/runtime/calls.ts'
 import { compactionRange } from '../src/runtime/compaction.ts'
+import { webCapabilities } from '../src/adapters/web.ts'
 
 const { URL, AbortController, structuredClone } = globalThis
 const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
@@ -40,7 +41,7 @@ function anthropic(res, content, stop = 'end_turn') {
       send({ type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '' } })
       if (block.thinking) send({ type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: block.thinking } })
       send({ type: 'content_block_delta', index, delta: { type: 'signature_delta', signature: block.signature } })
-    } else if (block.type === 'tool_use') {
+    } else if (block.type === 'tool_use' || block.type === 'server_tool_use') {
       send({ type: 'content_block_start', index, content_block: { ...block, input: {} } })
       send({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } })
     } else if (block.type === 'text') {
@@ -84,20 +85,23 @@ function request(messages = [{ role: 'user', content: 'test' }]) {
   return { model: 'openai/gpt-5', messages, tools: [{ id: 'system_echo', description: 'echo', inputSchema: { type: 'object' } }], reasoningEffort: null, signal: new AbortController().signal }
 }
 
-async function fixture(t, c) {
+async function fixture(t, c, web = false) {
   const root = await mkdtemp(join(tmpdir(), 'lens-reasoning-'))
   const events = new EventBus('reasoning-test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
   let store = new Store(openDatabase(root, 'test.db'), events)
   const project = store.createProject('test', [root])
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
-  const createAgent = () => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'high', policyPreset: 'Read', capabilities: { system_echo: 'read_only' }, loadedCapabilities: ['system_echo'] })
+  const createAgent = () => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'high', policyPreset: 'Read', capabilities: { system_echo: 'read_only', ...(web ? { web_search: 'external' } : {}) }, loadedCapabilities: ['system_echo', ...(web ? ['web_search'] : [])] })
   const agent = createAgent()
   const registry = new CapabilityRegistry(adapterTarget('node'))
   let runtime
   function start(gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))) {
     const kernel = new KernelAdapter(store, registry, {}, () => {}, async () => ({}), async () => ({}))
-    if (registry.list().length === 0) for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+    if (registry.list().length === 0) {
+      for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+      if (web) for (const capability of webCapabilities(() => c)) registry.register(capability)
+    }
     const calls = new CallRuntime(store, registry, new Scheduler({ instanceMax: 2, perStepMax: 2, perAdapterMax: 2 }), { save: async () => [] }, events)
     runtime = new AgentRuntime(store, { current: { config: c, digest: 'test' } }, new ContextEngine(store, registry), gateway, registry, calls, {}, events)
     return runtime
@@ -269,4 +273,105 @@ test('empty reasoning-only responses persist, remain editable, and never receive
   const edited = f.prepare().messages.at(-1).response
   assert.deepEqual(edited.content[0], message.response.content[0])
   assert.deepEqual(edited.content[1], { type: 'text', text: 'edited display text' })
+})
+
+test('Anthropic native search and local calls coexist, replay encrypted results and survive restart', async t => {
+  const native = [
+    { type: 'server_tool_use', id: 'search-1', name: 'web_search', input: { query: 'fixture documentation' } },
+    { type: 'web_search_tool_result', tool_use_id: 'search-1', content: [{ type: 'web_search_result', url: 'https://example.com/docs', title: 'Fixture docs', page_age: null, encrypted_content: 'opaque-search-content' }] }
+  ]
+  const api = await endpoint(t, (res, count) => anthropic(res, count === 1
+    ? [...native, { type: 'tool_use', id: 'local-1', name: 'system_echo', input: { value: 'local' } }]
+    : [{ type: 'text', text: 'done' }], count === 1 ? 'tool_use' : 'end_turn'))
+  const c = config(api.baseURL)
+  c.web = { search: { mode: 'both' } }
+  c.providers.openai.models['gpt-5'].nativeWebSearch = true
+  const f = await fixture(t, c, true)
+  assert.equal((await run(f, f.start())).outcome, 'success')
+  assert.equal(api.requests.length, 2, 'provider search must not create an extra local call or auxiliary model request')
+  assert.ok(api.requests[0].tools.some(tool => tool.type === 'web_search_20250305' && tool.name === 'web_search'))
+  assert.ok(api.requests[0].tools.some(tool => tool.name === 'lens__web_search' && tool.input_schema))
+  const sent = api.requests[1].messages.find(message => message.role === 'assistant').content
+  assert.deepEqual(sent.slice(0, 2).map(part => { const value = { ...part }; delete value.cache_control; return value }), native)
+  assert.equal(sent[2].name, 'system_echo')
+  const prepared = f.prepare()
+  const batch = prepared.messages.find(message => message.toolCalls)
+  assert.deepEqual(batch.toolCalls.map(call => call.id), ['local-1'])
+  assert.equal(batch.response.content.filter(part => part.type === 'tool-call').length, 2)
+  await f.reopen()
+  assert.equal((await run(f, f.start(), 'continue')).outcome, 'success')
+  assert.equal(api.requests[2].messages.find(message => message.role === 'assistant').content[1].content[0].encrypted_content, 'opaque-search-content')
+  c.web.search.mode = 'none'
+  assert.equal((await run(f, f.start(), 'continue without search')).outcome, 'success')
+  assert.ok(!api.requests[3].tools.some(tool => tool.name === 'web_search' || tool.name === 'lens__web_search'))
+  assert.equal(api.requests[3].messages.find(message => message.role === 'assistant').content[1].content[0].encrypted_content, 'opaque-search-content')
+})
+
+test('OpenAI native search completes without local execution and retains clickable sources', async t => {
+  const api = await endpoint(t, (res, count) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const send = value => res.write(`data: ${JSON.stringify(value)}\n\n`)
+    if (count === 1) {
+      const item = { type: 'web_search_call', id: 'ws_fixture', status: 'in_progress' }
+      send({ type: 'response.output_item.added', output_index: 0, item })
+      send({ type: 'response.output_item.done', output_index: 0, item: { ...item, status: 'completed', action: { type: 'search', query: 'fixture', sources: [{ type: 'url', url: 'https://example.com/docs' }] } } })
+    }
+    send({ type: 'response.output_item.added', output_index: 1, item: { type: 'message', id: 'msg_web' } })
+    send({ type: 'response.output_text.delta', item_id: 'msg_web', output_index: 1, content_index: 0, delta: 'Read the docs.' })
+    send({ type: 'response.output_text.annotation.added', item_id: 'msg_web', output_index: 1, content_index: 0, annotation_index: 0,
+      annotation: { type: 'url_citation', url: 'https://example.com/docs', title: 'Fixture docs', start_index: 0, end_index: 13 } })
+    send({ type: 'response.output_item.done', output_index: 1, item: { type: 'message', id: 'msg_web' } })
+    send({ type: 'response.completed', response: { usage: { input_tokens: 10, output_tokens: 5 } } })
+    res.end()
+  })
+  const c = config(api.baseURL, '@ai-sdk/openai')
+  c.web = { search: { mode: 'native' } }
+  c.providers.openai.models['gpt-5'].nativeWebSearch = true
+  const f = await fixture(t, c, true)
+  assert.equal((await run(f, f.start())).outcome, 'success')
+  assert.equal(api.requests.length, 1)
+  assert.ok(api.requests[0].tools.some(tool => tool.type === 'web_search'))
+  assert.ok(!api.requests[0].tools.some(tool => tool.name === 'lens__web_search'))
+  const message = f.prepare().messages.at(-1)
+  assert.equal(message.toolCalls, undefined)
+  assert.equal(message.response.sources[0].url, 'https://example.com/docs')
+  assert.equal(message.response.content.find(part => part.type === 'tool-call').providerExecuted, true)
+  assert.equal((await run(f, f.start(), 'follow up')).outcome, 'success')
+  assert.equal(api.requests[1].store, false)
+  assert.ok(JSON.stringify(api.requests[1].input).includes('https://example.com/docs'))
+  assert.ok(!api.requests[1].input.some(item => item.type === 'function_call' && item.name === 'web_search'))
+})
+
+test('native search authorization is explicit and never inherited by compaction requests', () => {
+  const c = config('http://localhost', '@ai-sdk/openai')
+  c.web = { search: { mode: 'native' } }
+  c.providers.openai.models['gpt-5'].nativeWebSearch = true
+  const ordinary = compileModelRequest(request(), c)
+  assert.equal(ordinary.nativeWebSearch, false)
+  const enabled = compileModelRequest({ ...request(), nativeWebSearch: true }, c)
+  assert.equal(enabled.nativeWebSearch, true)
+  assert.notEqual(enabled.cachePlan.providerVisibleFingerprint, ordinary.cachePlan.providerVisibleFingerprint)
+  for (const purpose of ['compaction', 'auto-review']) {
+    assert.equal(compileModelRequest({ ...request(), nativeWebSearch: true, auditContext: { projectId: 'fixture', purpose } }, c).nativeWebSearch, false)
+  }
+  assert.equal(compileModelRequest({ ...request(), nativeWebSearch: true, toolChoice: 'none' }, c).nativeWebSearch, false)
+})
+
+test('native search errors remain provider results and unfinished native calls fail clearly', async t => {
+  const call = { type: 'server_tool_use', id: 'search-failure', name: 'web_search', input: { query: 'fixture' } }
+  const failed = { type: 'web_search_tool_result', tool_use_id: call.id, content: { type: 'web_search_tool_result_error', error_code: 'unavailable' } }
+  for (const complete of [true, false]) {
+    const api = await endpoint(t, res => anthropic(res, [call, ...(complete ? [failed] : []), { type: 'text', text: 'Search unavailable.' }]))
+    const c = config(api.baseURL)
+    c.web = { search: { mode: 'native' } }
+    c.providers.openai.models['gpt-5'].nativeWebSearch = true
+    const f = await fixture(t, c, true)
+    const outcome = await run(f, f.start())
+    assert.equal(api.requests.length, 1)
+    assert.equal(outcome.outcome, complete ? 'success' : 'failed')
+    if (complete) {
+      const response = f.prepare().messages.at(-1).response
+      assert.equal(response.content.find(part => part.type === 'tool-result').output.type, 'error-json')
+    } else assert.equal(outcome.error_code, 'MODEL_RESPONSE_INCOMPLETE')
+  }
 })

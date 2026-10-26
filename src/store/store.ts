@@ -11,6 +11,7 @@ import type { AutoReviewResult, ReviewContext } from '../contracts/review.js'
 import type { EventLog, StoredSnapshot } from './event-log.js'
 import { compressBytesAsync, decompressBytesAsync, decodeJson, decodeText, encodeJson, encodeText, MAX_DATABASE_PAYLOAD_BYTES } from './compression.js'
 import { PAYLOAD_COLUMNS, STATE_TABLES } from './schema.js'
+import { webActivity } from '../core/web-activity.js'
 
 type Row = Readonly<Record<string, unknown>>
 export type Document = Readonly<Record<string, Json>>
@@ -1200,9 +1201,11 @@ export class Store {
   #message(message: Document): Document {
     const role = stringField(message.role)
     const fromAgent = typeof message.source_agent_id === 'string'
+    const response = (message.metadata as { model_response?: ModelResponse } | null)?.model_response
     return {
       ...message,
       body_text: typeof message.content === 'string' ? message.content : '',
+      web: webActivity(response),
       origin: fromAgent ? 'agent' : role === 'assistant' ? 'llm' : role === 'system' ? 'system' : role === 'tool' ? 'agent' : 'user',
       origin_agent_id: typeof message.source_agent_id === 'string' ? message.source_agent_id : null,
       // No column carries structured model output yet; `null` says so rather than reusing metadata.
@@ -2979,6 +2982,7 @@ export class Store {
       attempt_state: attempt === undefined ? null : String(attempt.state),
       attempt_outcome: (attempt?.outcome as string | null | undefined) ?? null,
       assistant_message_id: message?.id ?? null, text: message?.content ?? '', thinking,
+      web: webActivity(response),
       incomplete: message === null,
       stream_closed: attempt === undefined ? step.state === 'TERMINAL' : attempt.state === 'TERMINAL',
       // Streaming deltas and entity revisions are not persisted for these rows.

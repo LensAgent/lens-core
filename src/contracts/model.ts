@@ -5,6 +5,7 @@ import type { AssistantModelMessage } from 'ai'
 export interface ModelResponse {
   readonly route: string
   readonly content: Exclude<AssistantModelMessage['content'], string>
+  readonly sources?: readonly { readonly id: string; readonly url: string; readonly title: string }[]
 }
 
 export interface ModelMessage {
@@ -56,6 +57,8 @@ export interface ModelRequest {
   readonly model: string
   readonly cacheIdentity?: string
   readonly toolChoice?: 'none'
+  /** Explicit permission for provider-side search on this Agent request only. */
+  readonly nativeWebSearch?: boolean
   readonly messages: readonly ModelMessage[]
   readonly tools: readonly ModelTool[]
   readonly reasoningEffort: string | null
@@ -68,7 +71,8 @@ export type ModelStreamEvent =
   | { readonly type: 'providerWarnings'; readonly warnings: Json }
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'thinking'; readonly text: string }
-  | { readonly type: 'toolStart'; readonly ordinal: number; readonly id: string; readonly name: string }
+  | { readonly type: 'toolStart'; readonly ordinal: number; readonly id: string; readonly name: string; readonly providerExecuted?: boolean }
+  | { readonly type: 'webSource'; readonly id: string; readonly url: string; readonly title: string }
   | {
       readonly type: 'tool'
       readonly ordinal: number
@@ -86,6 +90,7 @@ export type ModelStreamEvent =
       readonly name: string
       readonly output: Json
       readonly providerExecuted?: boolean
+      readonly failed?: boolean
     }
   | { readonly type: 'usage'; readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens?: number; readonly cacheWriteTokens?: number; readonly uncachedInputTokens?: number }
   | { readonly type: 'end'; readonly reason: string }

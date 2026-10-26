@@ -111,3 +111,15 @@ test('OpenAI explicit TTLs retain each selected boundary value without Anthropic
   assert.deepEqual(cacheMark(mark('12h'), 'anthropic'), { error: 'invalid_user_mark' })
   assert.equal(select(head, { mode: 'openai-explicit', ttl: '12h' }).ttls[1], '12h')
 })
+
+test('Anthropic native search blocks count like the installed SDK between local tool groups', async () => {
+  const messages = [...head, { role: 'assistant', content: [
+    toolCall('a'),
+    { type: 'tool-call', toolCallId: 's', toolName: 'web_search', input: { query: 'fixture' }, providerExecuted: true },
+    { type: 'tool-result', toolCallId: 's', toolName: 'web_search', output: { type: 'json', value: [
+      { type: 'web_search_result', url: 'https://example.com', title: 'Fixture', pageAge: null, encryptedContent: 'opaque' }
+    ] }, providerExecuted: true },
+    toolCall('b'), { type: 'text', text: 'done' }
+  ] }]
+  assert.deepEqual(anthropicCachePositions(messages), await sdkPositions(messages))
+})

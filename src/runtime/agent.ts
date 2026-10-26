@@ -9,6 +9,7 @@ import type { Document, IngressCommand, Store } from '../store/store.js'
 import type { CallRuntime } from './calls.js'
 import type { CapabilityRegistry } from './capabilities.js'
 import { claimsConflict, type ResourceClaim } from './capabilities.js'
+import { authorizeNativeSearch, resolveWebSearch } from './web-settings.js'
 import type { ContextEngine } from './context.js'
 import { type PreparedContext } from './context.js'
 import { compileModelRequest, providerToolDefinitions, type AiModelGateway } from './model.js'
@@ -290,6 +291,9 @@ export class AgentRuntime {
       const currentlyLoaded = new Set(this.store.listCapabilities(projectId, string(agent.id)).filter((entry) => entry.loaded === true).map((entry) => entry.capability_id))
       if (prepared.source.capabilities.some((entry) => entry.loaded === true && !currentlyLoaded.has(entry.capability_id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked while preparing or retrying the request.')
       const resolved = this.gateway.resolve(model, configSnapshot.config)
+      const web = resolveWebSearch(configSnapshot.config, model)
+      const searchPolicy = this.store.listCapabilities(projectId, string(agent.id)).find(entry => entry.capability_id === 'web_search')?.policy
+      const nativeWebSearch = authorizeNativeSearch(configSnapshot.config, model, searchPolicy)
       const tools = manifestTools
       const reasoningEffort = resolveReasoningEffort(configSnapshot.config, model, string(agent.model_reasoning_effort))
       const maximumOutputTokens = configSnapshot.config.contextBudget?.outputReserveTokens ?? 4096
@@ -299,7 +303,8 @@ export class AgentRuntime {
         max_output_tokens: maximumOutputTokens,
         provider_visible_options: {
           profile_id: resolved.profile.id,
-          profile_version: resolved.profile.value.version
+          profile_version: resolved.profile.value.version,
+          native_web_search: nativeWebSearch
         },
 
       } as const
@@ -342,6 +347,7 @@ export class AgentRuntime {
         tools,
         reasoningEffort,
         maxOutputTokens: maximumOutputTokens,
+        nativeWebSearch,
         signal
       } as const
       const previous = this.store.modelAttemptInputs(projectId, string(agent.id), model)
@@ -363,6 +369,7 @@ export class AgentRuntime {
           token_estimate: candidateContext.estimate as unknown as Json,
           projection_decisions: candidateContext.decisions as unknown as Json,
           cache_plan: { ...compiled.cachePlan, ...compareCachePrefix(previous.preparation, compiled.cachePlan) } as unknown as Json,
+          web_search: web,
           ...derivePreparationDiagnostics(candidateContext.source, configSnapshot.config)
         },
         capabilities: executableTools.map((entry) => ({ id: entry.id, schema: entry.inputSchema }))
@@ -417,13 +424,19 @@ export class AgentRuntime {
             stream('thinking', { text: event.text })
           } else if (event.type === 'toolStart') {
             contentStarted = true
-            this.store.recordToolOrdinal(projectId, attemptId, event.ordinal, event.id, false)
-            stream('tool', { provider_call_id: event.id, capability_id: event.name, phase: 'start', call_ordinal: event.ordinal })
+            if (event.providerExecuted !== true) this.store.recordToolOrdinal(projectId, attemptId, event.ordinal, event.id, false)
+            stream('tool', { provider_call_id: event.id, capability_id: event.name, phase: 'start', call_ordinal: event.ordinal, provider_executed: event.providerExecuted === true })
           } else if (event.type === 'tool') {
             contentStarted = true
-            this.store.recordToolOrdinal(projectId, attemptId, event.ordinal, event.id, true)
-            stream('tool', { provider_call_id: event.id, capability_id: event.name, phase: 'complete', call_ordinal: event.ordinal })
-            toolBlocks.push({ ordinal: event.ordinal, providerId: event.id, name: event.name, arguments: event.arguments })
+            if (event.providerExecuted !== true) {
+              this.store.recordToolOrdinal(projectId, attemptId, event.ordinal, event.id, true)
+              toolBlocks.push({ ordinal: event.ordinal, providerId: event.id, name: event.name, arguments: event.arguments })
+            }
+            stream('tool', { provider_call_id: event.id, capability_id: event.name, phase: 'complete', call_ordinal: event.ordinal, provider_executed: event.providerExecuted === true })
+          } else if (event.type === 'toolResult' && event.providerExecuted === true) {
+            stream('tool', { provider_call_id: event.id, capability_id: event.name, phase: event.failed === true ? 'failed' : 'result', call_ordinal: event.ordinal, provider_executed: true })
+          } else if (event.type === 'webSource') {
+            stream('tool', { phase: 'source', source_id: event.id, url: event.url, title: event.title, provider_executed: true })
           } else if (event.type === 'response') {
             response = event.response
           } else if (event.type === 'end') {
