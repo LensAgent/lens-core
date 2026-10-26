@@ -1,3 +1,6 @@
+import { skillOutput } from './tool-outputs.js'
+import { structuredOutput } from './tool-schema.js'
+import { skillInput } from './tool-inputs.js'
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -42,13 +45,14 @@ export function workspaceSkills(workspacePaths: readonly string[]): readonly Reg
         ].join('\n')
         const adapter: CapabilityAdapter = {
           id: `skill.${name}`,
-          execute: () => Promise.resolve<CapabilityOutput>({ content: { instructions: promptText, base_directory: dirname(canonical), files: skillFiles(dirname(canonical)) } })
+          execute: () => Promise.resolve<CapabilityOutput>(structuredOutput({ instructions: promptText, base_directory: dirname(canonical), files: skillFiles(dirname(canonical)) }))
         }
         const definition = {
           id,
           title,
           description: typeof values.description === 'string' ? values.description : `Load the ${title} instructions from this Workspace.`,
-          inputSchema: { type: 'object', additionalProperties: false },
+          inputSchema: skillInput,
+          outputSchema: skillOutput,
           effect: 'read_only' as const,
           adapterId: adapter.id,
           loadMode: 'deferred' as const,

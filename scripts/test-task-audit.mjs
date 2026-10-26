@@ -8,10 +8,12 @@ import { ModelAuditLog } from '../src/runtime/model-audit.ts'
 import { createServer } from '../src/http/server.ts'
 import { LensError } from '../src/core/domain.ts'
 import { ExecutorCallError } from '../src/adapters/executor.ts'
+import { LOG_MAGIC, encodeLogBlocks, readCompressedLog } from '../src/store/compressed-log.ts'
+import { Buffer } from 'node:buffer'
 
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'lens-task-audit-'))
-  const path = join(directory, 'segment.jsonl')
+  const path = join(directory, 'segment.active.zlog')
   const log = new ModelAuditLog(path)
   for (const [projectId, taskId] of [['p1', 't1'], ['p2', 't1'], ['p1', 't2'], ['p1', 't1']]) {
     log.append({ event_type: 'model_send_started', context: { projectId, taskId } })
@@ -34,23 +36,43 @@ test('task audit filters project/task, checks hash chains and pages without expo
   await assert.rejects(reader.query('p1', 't1', 1, 'invalid'), { code: 'AUDIT_CURSOR_INVALID' })
 })
 
+test('sealed audit reblocking preserves hash chains and existing pagination cursors', async () => {
+  const { reader, log, path } = await fixture()
+  const first = await reader.query('p1', 't1', 1)
+  assert.deepEqual((await readFile(path)).subarray(0, 8), LOG_MAGIC)
+  await log.close()
+  const next = await reader.query('p1', 't1', 1, first.next_cursor)
+  assert.equal(next.items[0].sequence, 4)
+  assert.throws(() => log.append({ event_type: 'late' }))
+})
+
+test('a truncated sealed audit segment is corruption rather than an incomplete active tail', async () => {
+  const { reader, log } = await fixture()
+  await log.close()
+  const complete = await readFile(log.sealedPath)
+  await writeFile(log.sealedPath, complete.subarray(0, complete.length - 1))
+  await assert.rejects(reader.query('p1', 't1', 10), { code: 'AUDIT_INTEGRITY_ERROR' })
+  await writeFile(log.sealedPath, '')
+  await assert.rejects(reader.query('p1', 't1', 10), { code: 'AUDIT_INTEGRITY_ERROR' })
+})
+
 test('task audit fails closed on modified records even outside requested scope', async () => {
   const { reader, path } = await fixture()
-  const lines = (await readFile(path, 'utf8')).trim().split('\n')
+  const lines = (await readCompressedLog(path)).bytes.toString('utf8').trim().split('\n')
   const event = JSON.parse(lines[1]); event.event_type = 'tampered'
   lines[1] = JSON.stringify(event)
-  await writeFile(path, `${lines.join('\n')}\n`)
+  await writeFile(path, Buffer.concat([LOG_MAGIC, encodeLogBlocks(Buffer.from(`${lines.join('\n')}\n`))]))
   await assert.rejects(reader.query('p1', 't1', 10), { code: 'AUDIT_INTEGRITY_ERROR' })
 })
 
 test('task audit reports an incomplete last record, rejects malformed committed records and stale cursors', async () => {
   const { reader, path } = await fixture()
   const first = await reader.query('p1', 't1', 1)
-  await appendFile(path, '{"partial":')
+  await appendFile(path, encodeLogBlocks(Buffer.from('{"partial":')))
   const result = await reader.query('p1', 't1', 10)
   assert.equal(result.items.length, 2)
   assert.equal(result.coverage.incomplete_tail, true)
-  await appendFile(path, '\n')
+  await appendFile(path, encodeLogBlocks(Buffer.from('\n')))
   await assert.rejects(reader.query('p1', 't1', 10), { code: 'AUDIT_INTEGRITY_ERROR' })
   await writeFile(path, '')
   await assert.rejects(reader.query('p1', 't1', 1, first.next_cursor), { code: 'AUDIT_CURSOR_STALE' })

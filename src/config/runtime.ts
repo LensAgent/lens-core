@@ -252,7 +252,8 @@ function semanticIssues(config: HarnessConfig): Json[] {
       if (cache !== undefined) {
         const path = `/providers/${providerId}/models/${modelId}/promptCache`
         if ((cache.mode === 'anthropic' && provider.adapter !== '@ai-sdk/anthropic') || (cache.mode === 'openai-explicit' && provider.adapter !== '@ai-sdk/openai')) issue(path, 'Cache mode must match the Provider adapter.')
-        if (cache.ttl !== undefined && !((cache.mode === 'anthropic' && cache.ttl !== '30m') || (cache.mode === 'openai-explicit' && cache.ttl === '30m'))) issue(path, 'Cache TTL must match an explicit cache mode.')
+        if (cache.ttl !== undefined && !((cache.mode === 'anthropic' && (cache.ttl === '5m' || cache.ttl === '1h')) ||
+          (cache.mode === 'openai-explicit' && (cache.ttl === '30m' || cache.ttl === '12h')))) issue(path, 'Cache TTL must match an explicit cache mode.')
         if (cache.retention !== undefined && (provider.adapter !== '@ai-sdk/openai' || cache.mode !== 'implicit')) issue(path, 'Cache retention applies only to OpenAI implicit caching.')
       }
       const threshold = model.compactionThresholdTokens ?? provider.compactionThresholdTokens

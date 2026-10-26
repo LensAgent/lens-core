@@ -26,11 +26,11 @@
   // },
   "artifacts": { "directory": "artifacts" },
   "persistence": {
-    "eventLog": { "enabled": false, "path": "data/lens.events.jsonl", "fsync": false },
+    "eventLog": { "enabled": false, "path": "data/lens.events.zlog", "fsync": false },
     "contentStore": { "mode": "filesystem" }
   },
   "observability": {
-    "logs": { "enabled": true, "path": "runtime/lens.jsonl", "maxFileBytes": 10485760, "maxFiles": 5, "retentionDays": 14 },
+    "logs": { "enabled": true, "path": "runtime/lens.zlog", "maxFileBytes": 10485760, "maxFiles": 5, "retentionDays": 14 },
     "traces": { "capacity": 2048 }
   },
   "mcpServers": {},

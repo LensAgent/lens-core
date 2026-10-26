@@ -7,6 +7,7 @@ import { McpElicitationError } from '../adapters/mcp.js'
 import type { EventBus } from './events.js'
 import { storeOutput } from './results.js'
 import { digest } from '../core/codec.js'
+import { schemaFailureContent } from './tool-schema-errors.js'
 
 export class CallRuntime {
   readonly #running = new Map<string, Promise<void>>()
@@ -164,8 +165,8 @@ export class CallRuntime {
         this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
       } else if (current.state === 'QUEUED') {
         this.store.failQueuedCall(projectId, callId, errorCode(error), error instanceof Error ? error.message : String(error),
-          current.capability_id === 'programmatic_tool_run' || current.source === 'program'
-            ? { error_code: errorCode(error), error_message: error instanceof Error ? error.message : String(error) } : {})
+          schemaFailureContent(error) ?? (current.capability_id === 'programmatic_tool_run' || current.source === 'program'
+            ? { error_code: errorCode(error), error_message: error instanceof Error ? error.message : String(error) } : {}))
       } else if (current.state === 'RUNNING' && (error instanceof McpElicitationError || error instanceof UserInputRequiredError)) {
         current = this.store.waitCall(projectId, callId, error.prompt)
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: current.agent_id ?? null })
@@ -174,7 +175,7 @@ export class CallRuntime {
           projectId,
           callId,
           'failed',
-          current.capability_id === 'programmatic_tool_run' ? { error_code: errorCode(error), error_message: error instanceof Error ? error.message : String(error) } : {},
+          schemaFailureContent(error) ?? (current.capability_id === 'programmatic_tool_run' ? { error_code: errorCode(error), error_message: error instanceof Error ? error.message : String(error) } : {}),
           errorCode(error),
           error instanceof Error ? error.message : String(error)
         )

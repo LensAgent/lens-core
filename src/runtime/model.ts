@@ -11,11 +11,13 @@ import { fail, type ModelGateway, type ModelMessage, type ModelRequest, type Mod
 import { resolveSecret, type ConfigRuntime } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
 import { resolveProfile, resolveReasoningEffort, type ResolvedProfile } from './profile.js'
-import { record, selectCacheBreakpoints } from './cache.js'
+import { anthropicCachePositions, record, selectCacheBreakpoints } from './cache.js'
 import { estimateTokens } from './tokenizer.js'
 import type { Json } from '../core/domain.js'
 import type { ArtifactStore } from './artifacts.js'
 import { imageMessages, imageReference, imageTokenEstimate, materializeImages } from './images.js'
+import { providerToolName } from './provider-tool-names.js'
+import { anthropicMessages } from './provider-messages.js'
 import { assertProviderManifest, providerManifest, type AdapterTarget } from './manifests.js'
 
 export interface ResolvedModel {
@@ -24,6 +26,14 @@ export interface ResolvedModel {
   readonly profile: ResolvedProfile
   readonly usageReliable: boolean
   readonly cacheSupported: boolean
+}
+
+type CompiledTool = ModelTool & { readonly providerOptions?: NonNullable<AiMessage['providerOptions']> }
+
+/** The SDK sends input definitions to Providers; output contracts remain local SDK metadata. */
+export function providerToolDefinitions(definitions: readonly CompiledTool[]): readonly Omit<CompiledTool, 'outputSchema'>[] {
+  return definitions.map(({ id, description, inputSchema, providerOptions }) => ({ id, description, inputSchema,
+    ...(providerOptions === undefined ? {} : { providerOptions }) }))
 }
 
 export class AiModelGateway implements ModelGateway {
@@ -60,6 +70,17 @@ export class AiModelGateway implements ModelGateway {
           tool_call_id: message.toolCallId ?? null, images: message.images ?? [] })) })
     }
     const resolved = createModel(providerId, modelConfig.wireModel ?? modelId, providerConfig, compiled.bodyOptions, report)
+    const names = new Map<string, string>()
+    const rememberName = (name: string): void => { names.set(providerToolName(name), name) }
+    request.tools.forEach((definition) => rememberName(definition.id))
+    for (const message of request.messages) {
+      if (message.toolName !== undefined) rememberName(message.toolName)
+      message.toolCalls?.forEach((call) => rememberName(call.name))
+      message.response?.content.forEach((part) => {
+        if (part.type === 'tool-call' || part.type === 'tool-result') rememberName(part.toolName)
+      })
+    }
+    const internalName = (name: string): string => names.get(name) ?? name
     const ordinals = new Map<string, number>()
     const result = streamText({
       model: resolved.model,
@@ -91,7 +112,7 @@ export class AiModelGateway implements ModelGateway {
       else if (part.type === 'tool-input-start') {
         const toolOrdinal = ordinal++
         ordinals.set(part.id, toolOrdinal)
-        yield { type: 'toolStart', ordinal: toolOrdinal, id: part.id, name: part.toolName }
+        yield { type: 'toolStart', ordinal: toolOrdinal, id: part.id, name: internalName(part.toolName) }
       } else if (part.type === 'tool-call') {
         const toolOrdinal = ordinals.get(part.toolCallId) ?? ordinal++
         ordinals.set(part.toolCallId, toolOrdinal)
@@ -99,7 +120,7 @@ export class AiModelGateway implements ModelGateway {
           type: 'tool',
           ordinal: toolOrdinal,
           id: part.toolCallId,
-          name: part.toolName,
+          name: internalName(part.toolName),
           // Not `jsonValue`: a Provider hands back a raw JSON string when the model calls a tool that was
           // not in the request's manifest, and storing that string poisons the Context permanently.
           arguments: toolArguments(part.input),
@@ -112,7 +133,7 @@ export class AiModelGateway implements ModelGateway {
           type: 'toolResult',
           ordinal: toolOrdinal,
           id: part.toolCallId,
-          name: part.toolName,
+          name: internalName(part.toolName),
           output: jsonValue(part.output),
           ...(part.providerExecuted === true ? { providerExecuted: true } : {})
         }
@@ -146,6 +167,7 @@ export class AiModelGateway implements ModelGateway {
     if (openBlocks.size > 0) fail('MODEL_RESPONSE_INCOMPLETE', 502, 'Model response contains unfinished content blocks.')
     const responses = await result.responseMessages
     const content = responses.flatMap(message => message.role === 'assistant' && Array.isArray(message.content) ? message.content : [])
+      .map(part => part.type === 'tool-call' || part.type === 'tool-result' ? { ...part, toolName: internalName(part.toolName) } : part)
     // JSON serialization removes SDK optional undefined fields without interpreting opaque metadata.
     const response = JSON.parse(JSON.stringify({ route: responseRoute(providerId, providerConfig, modelId), content })) as ModelResponse
     assertReasoningState(response, providerConfig.adapter, resolveProfile(config, modelConfig.harnessProfile))
@@ -190,13 +212,21 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   if ((mode === 'anthropic' && provider.adapter !== '@ai-sdk/anthropic') || (mode === 'openai-explicit' && provider.adapter !== '@ai-sdk/openai')) {
     fail('CONFIG_INVALID', 400, `Cache mode ${mode} does not match ${provider.adapter}.`)
   }
-  if ((mode === 'anthropic' && settings?.ttl === '30m') || (mode === 'openai-explicit' && settings?.ttl !== undefined && settings.ttl !== '30m')) {
+  if (settings?.ttl !== undefined && ((mode === 'anthropic' && settings.ttl !== '5m' && settings.ttl !== '1h') ||
+    (mode === 'openai-explicit' && settings.ttl !== '30m' && settings.ttl !== '12h'))) {
     fail('CONFIG_INVALID', 400, `Cache TTL does not match ${mode}.`)
   }
   const routeDigest = digest({ providerId, model: model.wireModel ?? modelId, adapter: provider.adapter, options: provider.options as unknown as Json })
-  const rawTools = request.tools.map(({ id, description, inputSchema }) => ({ id, description, inputSchema })).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-  const systems = request.messages.filter((message) => message.role === 'system')
-  const logical = [...systems, ...imageMessages(request.messages.filter((message) => message.role !== 'system'))]
+  const rawTools = request.tools.map(({ id, description, inputSchema, outputSchema }) => {
+    const name = providerToolName(id)
+    return { id: name, description: name === id ? description : `${description}\nCapability ID: ${id}`, inputSchema,
+      ...(outputSchema === undefined ? {} : { outputSchema }) }
+  }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  const logical = imageMessages(provider.adapter === '@ai-sdk/anthropic'
+    ? anthropicMessages(request.messages) : request.messages)
+  const firstHistory = logical.findIndex((message) => message.role !== 'system')
+  const headerLength = firstHistory < 0 ? logical.length : firstHistory
+  const systems = logical.slice(0, headerLength)
   const baselineSource = { systems: systems.map(({ role, content }) => ({ role, content })), tools: rawTools }
   const sourceDigest = digest(baselineSource as unknown as Json)
   const prior = record(previous?.request)
@@ -205,9 +235,9 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   // Restore the actual finalized header, not a newly rendered variant, on restart/retry.
   const baseline = reuseBaseline ? savedBaseline as unknown as { sourceDigest: string; messages: AiMessage[]; tools: ModelTool[] }
     : { sourceDigest, messages: JSON.parse(canonicalize(baselineSource.systems)) as AiMessage[], tools: JSON.parse(canonicalize(rawTools)) as ModelTool[] }
-  const definitions: (ModelTool & { providerOptions?: NonNullable<AiMessage['providerOptions']> })[] = [...baseline.tools]
+  const definitions: CompiledTool[] = [...baseline.tools]
   const messages = JSON.parse(canonicalize([
-    ...baseline.messages, ...logical.filter((message) => message.role !== 'system').map(message => aiMessage(message, route))
+    ...baseline.messages, ...logical.slice(headerLength).map(message => aiMessage(message, route))
   ])) as AiMessage[]
   if (mode === 'openai-explicit') {
     for (const [index, message] of messages.entries()) {
@@ -232,21 +262,32 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   }
   const minimum = settings?.minimumEligiblePrefixTokens ?? config.providerPromptCache?.minimumEligiblePrefixTokens ?? profile.value.cache.minimumEligiblePrefixTokens
   const maximum = Math.min(4, settings?.maximumBreakpoints ?? config.providerPromptCache?.maximumBreakpoints ?? profile.value.cache.maximumBreakpoints)
-  const toolsTokens = estimateTokens(canonicalize(definitions)).expected
+  const visibleDefinitions = providerToolDefinitions(definitions)
+  const toolsTokens = estimateTokens(canonicalize(visibleDefinitions)).expected
   let cumulative = toolsTokens
   let blocks = definitions.length
-  let prefix = digest({ routeDigest, tools: definitions as unknown as Json, providerOptions, bodyOptions })
+  const cachePositions = mode === 'anthropic' ? anthropicCachePositions(messages) : undefined
+  let prefix = digest({ routeDigest, tools: visibleDefinitions as unknown as Json, providerOptions, bodyOptions })
   const entries = messages.map((message, ordinal) => {
     cumulative += estimateTokens(canonicalize(message)).expected
     if (message.role === 'user' && Array.isArray(message.content)) cumulative += message.content.filter(part => part.type === 'image').length * imageTokenEstimate
     prefix = digest([prefix, digest(message as unknown as Json)])
-    blocks += typeof message.content === 'string' ? 1 : message.content.length
+    blocks = cachePositions === undefined ? blocks + (typeof message.content === 'string' ? 1 : message.content.length)
+      : definitions.length + (cachePositions[ordinal] as number)
     return { ordinal, prefixTokens: cumulative, prefixDigest: prefix, eligible: cumulative >= minimum, blocks }
   })
   const { breakpoints, candidates, ttls } = selectCacheBreakpoints(logical, entries, {
-    mode, maximum, minimum, positions: settings?.positions ?? ['tool', 'system', 'message'], toolsTokens, hasTools: definitions.length > 0, ttl: settings?.ttl === '1h' ? '1h' : '5m',
-    supported: messages.map((message) => typeof message.content === 'string' ? message.content.length > 0
-      : mode === 'anthropic' ? message.content.length > 0 && !['reasoning', 'reasoning-file'].includes(message.content.at(-1)?.type ?? '') : message.role === 'tool'),
+    mode, maximum, minimum, positions: settings?.positions ?? ['tool', 'system', 'message'], toolsTokens, hasTools: definitions.length > 0,
+    ttl: mode === 'openai-explicit' ? settings?.ttl === '12h' ? '12h' : '30m' : settings?.ttl === '1h' ? '1h' : '5m',
+    supported: messages.map((message) => {
+      // Responses only writes input blocks; assistant output hints are discarded by the SDK.
+      if (mode === 'openai-explicit' && message.role === 'assistant') return false
+      if (typeof message.content === 'string') return message.content.length > 0
+      const last = message.content.at(-1)
+      if (last === undefined || last.type === 'reasoning' || last.type === 'reasoning-file') return false
+      if (last.type === 'text' && last.text.length === 0) return false
+      return mode === 'anthropic' || message.role === 'user' || message.role === 'tool'
+    }),
     ...(record(previous?.preparation)?.cache_plan === undefined ? {} : { previous: record(previous?.preparation)?.cache_plan })
   })
   for (const ordinal of breakpoints) {
@@ -258,7 +299,8 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
       continue
     }
     const message = messages[ordinal] as AiMessage
-    const hint = mode === 'anthropic' ? { anthropic: { cacheControl: { type: 'ephemeral', ttl: ttl ?? settings?.ttl ?? '5m' } } } : { openai: { promptCacheBreakpoint: { mode: 'explicit' } } }
+    const hint = mode === 'anthropic' ? { anthropic: { cacheControl: { type: 'ephemeral', ttl: ttl ?? settings?.ttl ?? '5m' } } }
+      : { openai: { promptCacheBreakpoint: { mode: 'explicit', ...(ttl === '12h' ? { ttl } : {}) } } }
     if (mode === 'openai-explicit' && message.role === 'tool') {
       messages[ordinal] = { ...message, content: message.content.map((part, index) => {
         if (index !== message.content.length - 1 || part.type !== 'tool-result' || part.output.type !== 'content') return part
@@ -276,14 +318,14 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   // This Anthropic SDK removes schemas for `none`. Keep the cacheable schema prefix;
   // the Compactor consumer rejects every tool event and never executes one.
   const toolChoice = request.toolChoice === 'none' && provider.adapter !== '@ai-sdk/anthropic' ? 'none' as const : 'auto' as const
-  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: definitions as unknown as Json, providerOptions, bodyOptions, toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
+  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: providerToolDefinitions(definitions) as unknown as Json, providerOptions, bodyOptions, toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
   return {
     version: 1, model: request.model, wireModel: model.wireModel ?? modelId, adapter: provider.adapter, routeDigest,
     baseline, messages, tools: definitions, providerOptions, bodyOptions, toolChoice, reasoningEffort,
     maxOutputTokens: request.maxOutputTokens ?? null,
     cachePlan: { status: mode === 'off' ? 'disabled' : 'planned', mode, fingerprintVersion: 2, providerVisibleFingerprint: fingerprint,
       hintsApplied: breakpoints.length > 0, breakpoints, candidates, ttls, entries, cacheIdentity: request.cacheIdentity ?? null,
-      model: request.model, routeDigest, systemDigest: digest(baseline.messages as unknown as Json), toolsDigest: digest(baseline.tools as unknown as Json), toolsTokens,
+      model: request.model, routeDigest, systemDigest: digest(baseline.messages as unknown as Json), toolsDigest: digest(providerToolDefinitions(baseline.tools) as unknown as Json), toolsTokens,
       requestOptionsDigest: digest({ providerOptions, bodyOptions }), baselineRestored: reuseBaseline,
       historyIds: logical.map((message) => message.contextItemId ?? ''), historyKinds: logical.map((message) => typeof message.metadata?.purpose === 'string' ? message.metadata.purpose : message.role),
       snippedIds: logical.filter((message) => message.metadata?.snipped === true).map((message) => message.contextItemId ?? '') }
@@ -351,7 +393,7 @@ function compatibleUsage(usage: Record<string, unknown> | null | undefined) {
     outputTokens: { total: output, text: output === undefined || reasoning === undefined ? undefined : Math.max(0, output - reasoning), reasoning } }
 }
 
-function tools(definitions: readonly (ModelTool & { providerOptions?: NonNullable<AiMessage['providerOptions']> })[]): ToolSet {
+function tools(definitions: readonly CompiledTool[]): ToolSet {
   return Object.fromEntries(definitions.map((definition) => [definition.id, tool({
     description: definition.description,
     ...(definition.providerOptions === undefined ? {} : { providerOptions: definition.providerOptions }),
@@ -361,7 +403,8 @@ function tools(definitions: readonly (ModelTool & { providerOptions?: NonNullabl
 }
 
 function aiMessage(message: ModelMessage, route: string): AiMessage {
-  if (message.role === 'assistant' && message.response?.route === route) return { role: 'assistant', content: message.response.content }
+  if (message.role === 'assistant' && message.response?.route === route) return { role: 'assistant', content: message.response.content
+    .map(part => part.type === 'tool-call' || part.type === 'tool-result' ? { ...part, toolName: providerToolName(part.toolName) } : part) }
   if (message.role === 'user' && message.images?.length) {
     return { role: 'user', content: [
       { type: 'text', text: message.content },
@@ -376,7 +419,7 @@ function aiMessage(message: ModelMessage, route: string): AiMessage {
         ...message.toolCalls.map((call) => ({
           type: 'tool-call' as const,
           toolCallId: call.id,
-          toolName: call.name,
+          toolName: providerToolName(call.name),
           input: call.arguments
         }))
       ]
@@ -388,7 +431,7 @@ function aiMessage(message: ModelMessage, route: string): AiMessage {
       content: [{
         type: 'tool-result',
         toolCallId: message.toolCallId ?? 'unknown',
-        toolName: message.toolName ?? 'unknown',
+        toolName: providerToolName(message.toolName ?? 'unknown'),
         output: toolOutput(message.content)
       }]
     }

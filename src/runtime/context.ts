@@ -40,6 +40,11 @@ export class ContextEngine {
   constructor(readonly store: Store, readonly registry: CapabilityRegistry) {}
 
   capture(projectId: string, agentId: string): ContextSource {
+    this.store.syncSkillInstructions(projectId, agentId, this.store.listCapabilities(projectId, agentId).flatMap((entry) => {
+      const definition = entry.loaded === true ? this.registry.find(string(entry.capability_id)) : undefined
+      return definition?.kind === 'skill' && definition.promptText !== undefined
+        ? [{ capabilityId: definition.id, instructions: definition.promptText }] : []
+    }))
     this.store.syncTodoReminder(projectId, agentId)
     return this.store.contextSource(projectId, agentId)
   }
@@ -119,11 +124,6 @@ export class ContextEngine {
     })
     const agentOverride = overrides.get(`agent:${string(source.agent.id)}`)
     if (agentOverride !== undefined) messages = [{ role: 'system', content: agentOverride }, ...messages]
-    const skillPrompts = source.capabilities.filter((entry) => entry.loaded === true).flatMap((entry) => {
-      const definition = this.registry.find(string(entry.capability_id))
-      return definition?.kind === 'skill' && definition.promptText !== undefined ? [definition.promptText] : []
-    })
-    if (skillPrompts.length > 0) messages = [{ role: 'system', content: skillPrompts.join('\n\n') }, ...messages]
     return [{ role: 'system', content: profile.value.systemPrompt.content }, ...messages]
   }
 }

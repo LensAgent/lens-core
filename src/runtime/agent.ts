@@ -1,3 +1,4 @@
+import { schemaFailureContent } from './tool-schema-errors.js'
 import { performance } from 'node:perf_hooks'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { runLocalProgram } from './ptc.js'
@@ -10,7 +11,7 @@ import type { CapabilityRegistry } from './capabilities.js'
 import { claimsConflict, type ResourceClaim } from './capabilities.js'
 import type { ContextEngine } from './context.js'
 import { type PreparedContext } from './context.js'
-import { compileModelRequest, type AiModelGateway } from './model.js'
+import { compileModelRequest, providerToolDefinitions, type AiModelGateway } from './model.js'
 import { isImageMediaType } from './images.js'
 import { decidePolicy, policyPrompt } from './policy.js'
 import { reviewFailure, type AutoReviewer } from './review.js'
@@ -265,7 +266,7 @@ export class AgentRuntime {
       ...role.providerRouting.fallback
     ]
     const executableTools = this.#modelTools(projectId, string(agent.id))
-    const manifestTools = this.#nativeTools(executableTools, configSnapshot.config)
+    const manifestTools = this.#nativeTools(this.#modelTools(projectId, string(agent.id), false), configSnapshot.config)
     let workingSource = prepared.source
     const preparedByModel = new Map<string, PreparedContext>()
     const compiledByModel = new Map<string, ReturnType<typeof compileModelRequest>>()
@@ -286,7 +287,7 @@ export class AgentRuntime {
       const reasoningEffort = resolveReasoningEffort(configSnapshot.config, model, string(agent.model_reasoning_effort))
       const maximumOutputTokens = configSnapshot.config.contextBudget?.outputReserveTokens ?? 4096
       const requestFrame = {
-        tools: tools as unknown as Json,
+        tools: providerToolDefinitions(tools) as unknown as Json,
         reasoning_effort: reasoningEffort,
         max_output_tokens: maximumOutputTokens,
         provider_visible_options: {
@@ -441,17 +442,24 @@ export class AgentRuntime {
   }
 
   #nativeTools(tools: readonly ModelTool[], config: ConfigSnapshot['config']): readonly ModelTool[] {
+    // Disclosure follows assignments, not loading. Discovery only extends the
+    // next attempt's executable set and must not rewrite the native tool prefix.
+    if (!tools.some((entry) => entry.id === 'programmatic_tool_run')) return tools
     const native = config.localPtc?.nativeCapabilities
-    if (native === undefined || !tools.some((entry) => entry.id === 'programmatic_tool_run')) return tools
-    return tools.filter((entry) => entry.id === 'programmatic_tool_run' || native.includes(entry.id))
+    return tools.filter((entry) => entry.id === 'programmatic_tool_run' ||
+      (native === undefined ? this.registry.get(entry.id).loadMode === 'eager' : native.includes(entry.id)))
   }
 
-  #modelTools(projectId: string, agentId: string): readonly ModelTool[] {
+  #modelTools(projectId: string, agentId: string, loadedOnly = true): readonly ModelTool[] {
     return this.store.listCapabilities(projectId, agentId)
-      .filter((entry) => entry.loaded === true)
+      .filter((entry) => !loadedOnly || entry.loaded === true)
       .flatMap((entry) => {
-        const definition = this.registry.find(string(entry.capability_id))
-        if (definition === undefined) return []
+        const capabilityId = string(entry.capability_id)
+        const definition = this.registry.find(capabilityId)
+        if (definition === undefined) {
+          if (capabilityId.startsWith('skill:')) return []
+          fail('CAPABILITY_MANIFEST_CHANGED', 409, `Assigned capability ${capabilityId} is no longer registered.`)
+        }
         return definition.kind === 'skill' ? null : {
           id: definition.id,
           description: definition.description,
@@ -501,7 +509,7 @@ export class AgentRuntime {
         })
         const callId = string(call.id)
         const errorCode = code(error)
-        this.store.failQueuedCall(projectId, callId, errorCode, asError(error).message, { error_code: errorCode })
+        this.store.failQueuedCall(projectId, callId, errorCode, asError(error).message, schemaFailureContent(error) ?? { error_code: errorCode })
         callIds.push(callId)
         partitionId = null
         partitionClaims = []
@@ -659,6 +667,8 @@ export class AgentRuntime {
     const partition = this.store.createPartition(projectId, state.stepId, 'serial')
     let definition: ReturnType<CapabilityRegistry['get']> | null = null
     let errorCode: string | null = null
+    let errorMessage: string | null = null
+    let failureContent: Readonly<Record<string, Json>> | undefined
     let effect: EffectScope = 'full'
     let policy: Policy | undefined
     let decision: ReturnType<typeof decidePolicy> | undefined
@@ -673,6 +683,8 @@ export class AgentRuntime {
       decision = decidePolicy(policy, effect)
     } catch (error) {
       errorCode = code(error)
+      errorMessage = asError(error).message
+      failureContent = schemaFailureContent(error)
     }
     const call = this.store.createCall(projectId, {
       workspaceId: string(state.agent.workspace_id),
@@ -694,7 +706,7 @@ export class AgentRuntime {
     const callId = string(call.id)
     state.providerCalls.set(input.providerCallId, callId)
     if (definition === null || errorCode !== null) {
-      this.store.failQueuedCall(projectId, callId, errorCode ?? 'CAPABILITY_NOT_FOUND', null, { error_code: errorCode ?? 'CAPABILITY_NOT_FOUND' })
+      this.store.failQueuedCall(projectId, callId, errorCode ?? 'CAPABILITY_NOT_FOUND', errorMessage, failureContent ?? { error_code: errorCode ?? 'CAPABILITY_NOT_FOUND' })
     } else {
       if (decision?.state === 'WAITING' && !decision.autoReview) {
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: state.agent.id ?? null })
@@ -743,14 +755,14 @@ export class AgentRuntime {
     const source = JSON.stringify({ messages: sourceMessages, ...(focus === undefined ? {} : { retention_focus: focus }) })
     const previousAgent = this.store.latestModelAttempt(projectId, agentId, 'agent')
     const previousMainRequest = record(previousAgent?.request)
-    const compactorTools = this.#nativeTools(this.#modelTools(projectId, agentId), configSnapshot.config)
+    const compactorTools = this.#nativeTools(this.#modelTools(projectId, agentId, false), configSnapshot.config)
     const compaction = configSnapshot.config.compaction
     let lastError: unknown
     for (const model of candidates) {
       signal.throwIfAborted()
       const resolved = this.gateway.resolve(model, configSnapshot.config)
-      const loaded = new Set(this.store.listCapabilities(projectId, agentId).filter((entry) => entry.loaded === true).map((entry) => entry.capability_id))
-      if (compactorTools.some((entry) => !loaded.has(entry.id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked during Compaction.')
+      const assigned = new Set(this.store.listCapabilities(projectId, agentId).map((entry) => entry.capability_id))
+      if (compactorTools.some((entry) => !assigned.has(entry.id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked during Compaction.')
       const main = this.gateway.resolve(string(prepared.source.agent.model), configSnapshot.config)
       const effort = resolveReasoningEffort(configSnapshot.config, model, role.modelReasoningEffort)
       const mainEffort = previousMainRequest?.reasoningEffort ?? resolveReasoningEffort(configSnapshot.config, string(prepared.source.agent.model), string(prepared.source.agent.model_reasoning_effort))
@@ -775,7 +787,7 @@ export class AgentRuntime {
           { role: 'user', content: source }
         ] as readonly ModelMessage[]
       } as const
-      if (estimateTokens(JSON.stringify({ messages: request.messages, tools: request.tools })).expected + request.maxOutputTokens > resolved.contextWindowTokens) {
+      if (estimateTokens(JSON.stringify({ messages: request.messages, tools: providerToolDefinitions(request.tools) })).expected + request.maxOutputTokens > resolved.contextWindowTokens) {
         lastError = new Error('The complete Compaction source exceeds the Compactor context window.')
         continue
       }

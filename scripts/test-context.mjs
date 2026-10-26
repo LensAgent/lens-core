@@ -16,6 +16,7 @@ import { promisify } from 'node:util'
 import process from 'node:process'
 import { EventLog } from '../src/store/event-log.ts'
 import { openDatabase } from '../src/store/database.ts'
+import { encodeJson } from '../src/store/compression.ts'
 import { Store } from '../src/store/store.ts'
 import { EventBus } from '../src/runtime/events.ts'
 import { ContextEngine } from '../src/runtime/context.ts'
@@ -37,7 +38,12 @@ test('Todo supports read/update/clear and persists without injecting its content
   const ids = kernelCapabilities(adapter).map(entry => entry.definition.id)
   assert.ok(ids.includes('todo'))
   assert.ok(!ids.includes('update_plan') && !ids.includes('update_todo'))
-  const invoke = args => new KernelAdapter(f.store, {}, {}, () => {}, async () => ({}), async () => ({})).execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'todo', arguments: args, signal: new AbortController().signal })
+  const invoke = args => {
+    const registry = new CapabilityRegistry(adapterTarget('node'))
+    const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+    registry.register(kernelCapabilities(kernel).find(entry => entry.definition.id === 'todo'))
+    return registry.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'todo', arguments: args, signal: new AbortController().signal })
+  }
   assert.deepEqual((await invoke({})).content.items, [])
   historyForCompact(f)
   const before = f.prepare()
@@ -63,6 +69,10 @@ test('Todo supports read/update/clear and persists without injecting its content
 function enableTodo(f) {
   f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'todo', 'workspace_write', 'now')").run(f.agent.id)
   f.db.prepare("INSERT INTO capability_loads VALUES (?, 'todo', 'now')").run(f.agent.id)
+  const adapter = new KernelAdapter(f.store, f.registry, {}, () => {}, async () => ({}), async () => ({}))
+  const definition = kernelCapabilities(adapter).find(entry => entry.definition.id === 'todo').definition
+  const previousFind = f.registry.find
+  f.registry.find = id => id === 'todo' ? definition : previousFind(id)
 }
 
 test('Todo reminder is a user message every 30000 new tokens, survives compact/restart, and never replays on retries', async t => {
@@ -198,8 +208,10 @@ test('Agent messages reach parents, siblings and roots in the same Session only'
   const sibling = childAgent(f)
   const root = f.createAgent()
   const wakes = []
-  const adapter = new KernelAdapter(f.store, {}, {}, (_project, agent) => wakes.push(agent), async () => ({}), async () => ({}))
-  const send = target => adapter.execute({ projectId: f.project.id, agentId: child.id, capabilityId: 'subagent_message', arguments: { agent_id: target, content: 'report' }, signal: new AbortController().signal })
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const adapter = new KernelAdapter(f.store, registry, {}, (_project, agent) => wakes.push(agent), async () => ({}), async () => ({}))
+  for (const capability of kernelCapabilities(adapter)) registry.register(capability)
+  const send = target => registry.execute({ projectId: f.project.id, agentId: child.id, capabilityId: 'subagent_message', arguments: { agent_id: target, content: 'report' }, signal: new AbortController().signal })
   for (const target of [f.agent, sibling, root]) {
     const result = await send(target.id)
     assert.equal(result.content.message.source_agent_id, child.id)
@@ -208,7 +220,7 @@ test('Agent messages reach parents, siblings and roots in the same Session only'
   assert.deepEqual(wakes, [f.agent.id, sibling.id, root.id])
   const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
   const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, workspaceId: f.agent.workspace_id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
-  assert.throws(() => send(other.id), { code: 'AGENT_NOT_FOUND' })
+  await assert.rejects(send(other.id), { code: 'AGENT_NOT_FOUND' })
   const ingress = { clientId: 'test', key: 'report', operation: 'subagent.message', digest: 'report' }
   const delivered = f.store.enqueueSubagentMessage(f.project.id, child.id, f.agent.id, 'http report', ingress)
   assert.equal(delivered.message.source_agent_id, child.id)
@@ -329,6 +341,56 @@ test('Agent wait leaves the only tool slot available for the target Agent', asyn
     globalThis.clearTimeout(timer)
     await calls.close()
     scheduler.close()
+  }
+})
+
+test('subagent_create returns the created Agent and Run through the registry with and without an initial message', async t => {
+  const f = await fixture(t)
+  f.config.roles.subagent.capabilities = []
+  f.turn('inherited assignment')
+  const requests = []
+  const runtime = f.runtime(async function* (request) {
+    requests.push(request)
+    yield { type: 'text', text: 'child answer' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const kernel = new KernelAdapter(f.store, registry, { current: { config: f.config } }, () => {},
+    runtime.createSubagent.bind(runtime), async () => ({}))
+  for (const capability of kernelCapabilities(kernel)) registry.register(capability)
+  try {
+    for (const args of [
+      { name: 'inherited child', forkContext: 'full' },
+      { name: 'assigned child', forkContext: 'none', message: 'explicit assignment' }
+    ]) {
+      const before = f.store.listAgents(f.project.id, 'task_id', f.agent.task_id).length
+      const { content: created } = await registry.execute({ projectId: f.project.id, agentId: f.agent.id,
+        capabilityId: 'subagent_create', arguments: args, signal: new AbortController().signal })
+      assert.equal(created.agent.name, args.name)
+      assert.equal(created.agent.parent_agent_id, f.agent.id)
+      assert.equal(created.agent.session_id, f.agent.session_id)
+      assert.equal(created.agent.task_id, f.agent.task_id)
+      assert.equal(created.run.agent_id, created.agent.id)
+      assert.equal(f.store.listAgents(f.project.id, 'task_id', f.agent.task_id).length, before + 1)
+      if (args.message === undefined) {
+        assert.equal(created.message, null)
+        assert.equal(created.pending, null)
+      } else {
+        assert.equal(created.message.content, args.message)
+        assert.equal(created.message.agent_id, created.agent.id)
+        assert.equal(created.pending.message_id, created.message.id)
+      }
+      const finished = await f.store.waitForSubagent(f.project.id, f.agent.id, created.agent.id, 1000, new AbortController().signal)
+      assert.equal(finished.status, 'completed')
+      assert.equal(finished.run.id, created.run.id)
+      assert.equal(finished.run.outcome, 'success')
+      assert.equal(finished.message.content, 'child answer')
+    }
+    assert.equal(requests.length, 2)
+    assert.ok(requests[0].messages.some(message => message.content === 'inherited assignment'))
+    assert.ok(requests[1].messages.some(message => message.content === 'explicit assignment'))
+  } finally {
+    await runtime.close()
   }
 })
 
@@ -669,21 +731,21 @@ test('configuration accepts Provider/Model thresholds and rejects impossible val
   assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
 })
 
-test('existing Full history is populated into Working when opening a pre-Working database', async t => {
+test('opening an incomplete database rejects its format without recreating tables or deleting Full history', async t => {
   const f = await fixture(t)
   f.turn('existing conversation')
-  const original = f.store.contextSource(f.project.id, f.agent.id).items
+  const original = f.db.prepare('SELECT * FROM context_items ORDER BY rowid').all()
   f.db.exec('DROP TABLE working_context_items; DROP TABLE working_contexts; DROP TABLE context_compactions;')
-  await f.reopen()
-  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id).items, original)
-  assert.deepEqual(f.store.workingContext(f.project.id, f.agent.id).items.map(i => i.id), original.map(i => i.id))
+  assert.throws(() => openDatabase('.', f.db.name), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
+  assert.deepEqual(f.db.prepare('SELECT * FROM context_items ORDER BY rowid').all(), original)
+  assert.equal(f.db.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name = 'working_contexts'").get().count, 0)
 })
 
 test('Snip at 60% only changes results older than the last 15; metadata and Full survive restart', async t => {
   const f = await fixture(t)
   f.turn('inspect', Array.from({ length: 17 }, (_, i) => `${i} START` + '中'.repeat(2000) + 'END'))
   const originals = f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.kind === 'result')
-  f.db.prepare('UPDATE context_items SET metadata_json = ? WHERE id = ?').run(JSON.stringify({ cache_prefix: true, providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }), originals[0].id)
+  f.db.prepare('UPDATE context_items SET metadata_json = ? WHERE id = ?').run(encodeJson({ cache_prefix: true, providerOptions: { anthropic: { cacheControl: { type: 'ephemeral' } } } }), originals[0].id)
   assert.equal(f.prepare(100000).decisions.length, 0)
   const beforeRevision = f.store.getAgent(f.project.id, f.agent.id).context_revision
   const prepared = f.prepare(50000)
@@ -825,11 +887,13 @@ test('enabled slash command forwards focus to the Compactor rather than acceptin
   historyForCompact(f)
   let requestedFocus
   f.config.slashCommands = { llmVisible: ['compact'] }
-  const adapter = new KernelAdapter(f.store, {}, { current: { config: f.config } }, () => {}, async () => ({}), async (projectId, agentId, focus, signal) => {
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const adapter = new KernelAdapter(f.store, registry, { current: { config: f.config } }, () => {}, async () => ({}), async (projectId, agentId, focus, signal) => {
     requestedFocus = focus
     return f.runtime(async function* () { yield { type: 'text', text: 'model generated' }; yield { type: 'end', reason: 'stop' } }).compactFromTool(projectId, agentId, focus, signal)
   })
-  const result = await adapter.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: { command: 'compact', focus: 'keep errors' }, signal: new AbortController().signal })
+  for (const capability of kernelCapabilities(adapter)) registry.register(capability)
+  const result = await registry.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: { command: 'compact', focus: 'keep errors' }, signal: new AbortController().signal })
   assert.equal(requestedFocus, 'keep errors')
   assert.equal(result.content.content, 'model generated')
 })
@@ -990,18 +1054,23 @@ test('compact cutoff counts Working tokens rather than Full tokens', () => {
 test('slash commands are hidden and blocked unless enabled, with no compact tool alias', async t => {
   const f = await fixture(t)
   let invoked = false
-  const adapter = new KernelAdapter(f.store, {}, { current: { config: f.config } }, () => {}, async () => ({}), async () => { invoked = true; return {} })
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const adapter = new KernelAdapter(f.store, registry, { current: { config: f.config } }, () => {}, async () => ({}), async () => {
+    invoked = true
+    return { id: 'compaction', agent_id: f.agent.id, kind: 'compaction', content: 'summary' }
+  })
+  for (const capability of kernelCapabilities(adapter)) registry.register(capability)
   const ids = kernelCapabilities(adapter).map(c => c.definition.id)
   assert.ok(!ids.includes('compact') && !ids.includes('slash_command_list') && !ids.includes('slash_command_run'))
   assert.equal(kernelCapabilities(adapter).find(c => c.definition.id === 'slash_command').definition.kind, 'slash_command')
   const invocation = { projectId: f.project.id, agentId: f.agent.id, capabilityId: 'slash_command', arguments: {}, signal: new AbortController().signal }
-  assert.deepEqual((await adapter.execute(invocation)).content.commands, [])
-  assert.throws(() => adapter.execute({ ...invocation, arguments: { command: '/compact' } }), { code: 'SLASH_COMMAND_NOT_AVAILABLE' })
-  assert.throws(() => adapter.execute({ ...invocation, capabilityId: 'compact' }), { code: 'CAPABILITY_NOT_FOUND' })
+  assert.deepEqual((await registry.execute(invocation)).content.commands, [])
+  await assert.rejects(registry.execute({ ...invocation, arguments: { command: '/compact' } }), { code: 'SLASH_COMMAND_NOT_AVAILABLE' })
+  await assert.rejects(registry.execute({ ...invocation, capabilityId: 'compact' }), { code: 'CAPABILITY_NOT_FOUND' })
   assert.equal(invoked, false)
   f.config.slashCommands = { llmVisible: ['compact'] }
-  assert.equal((await adapter.execute(invocation)).content.commands[0].name, '/compact')
-  await adapter.execute({ ...invocation, arguments: { command: '/compact' } })
+  assert.equal((await registry.execute(invocation)).content.commands[0].name, '/compact')
+  await registry.execute({ ...invocation, arguments: { command: '/compact' } })
   assert.equal(invoked, true)
 })
 

@@ -12,7 +12,7 @@ const PromptCache = Type.Object({
   minimumEligiblePrefixTokens: Type.Optional(PositiveInteger),
   maximumBreakpoints: Type.Optional(Type.Integer({ minimum: 0, maximum: 4 })),
   positions: Type.Optional(Type.Array(Type.Union([Type.Literal('system'), Type.Literal('message'), Type.Literal('tool')]), { uniqueItems: true })),
-  ttl: Type.Optional(Type.Union([Type.Literal('5m'), Type.Literal('1h'), Type.Literal('30m')])),
+  ttl: Type.Optional(Type.Union([Type.Literal('5m'), Type.Literal('1h'), Type.Literal('30m'), Type.Literal('12h')])),
   retention: Type.Optional(Type.Union([Type.Literal('in_memory'), Type.Literal('24h')]))
 }, { additionalProperties: false })
 const Routing = Type.Object({
