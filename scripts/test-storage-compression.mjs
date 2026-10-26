@@ -95,7 +95,7 @@ test('all database payloads support hot TEXT, cold BLOB and logical export rebui
   const task = store.createTask(project.id, 'storage')
   const session = store.createSession(project.id, task.id, 'storage')
   const createAgent = (name, targetTask = task, targetSession = session) => store.createAgent(project.id, {
-    taskId: targetTask.id, sessionId: targetSession.id, workspaceId: workspace.id,
+    taskId: targetTask.id, sessionId: targetSession.id,
     name, model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read',
     capabilities: { 'skill:storage': 'read_only' }, loadedCapabilities: ['skill:storage']
   })

@@ -34,7 +34,7 @@ async function fixture(t) {
   const project = store.createProject('first', [root])
   const task = store.createTask(project.id, 'task')
   const session = store.createSession(project.id, task.id, 'session')
-  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: store.listWorkspaces(project.id)[0].id, name: 'a', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'a', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   const queued = store.enqueueMessage(project.id, agent.id, 'original message')
   return { root, db, log, events, store, project, ...queued }
 }
@@ -194,4 +194,37 @@ test('unchanged bad files back off while other files remain eligible', async t =
   await maintenance.runOnce(start + 3)
   assert.equal(calls.filter(path => path.endsWith('bad.blob')).length, 1)
   assert.equal(calls.filter(path => path.endsWith('good.blob')).length, 2)
+})
+
+
+test('version 3 Agent Workspace bindings migrate while Calls and legacy rebuild snapshots retain history', async t => {
+  const f = await fixture(t)
+  const agent = f.store.getAgent(f.project.id, f.message.agent_id)
+  const workspace = f.store.defaultWorkspace(f.project.id)
+  const call = f.store.createCall(f.project.id, { workspaceId: workspace.id, agentId: agent.id,
+    source: 'user', capabilityId: 'echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
+  const legacy = f.store.exportState()
+  for (const row of legacy.agents) row.workspace_id = workspace.id
+  const log = new EventLog(f.root, 'legacy.zlog', false)
+  await log.load()
+  log.append(f.store.stateRevision(), legacy)
+  await log.close()
+  f.db.exec('ALTER TABLE agents ADD COLUMN workspace_id TEXT REFERENCES workspaces(id) ON DELETE RESTRICT')
+  f.db.prepare('UPDATE agents SET workspace_id = ?').run(workspace.id)
+  f.db.pragma('user_version = 3')
+  await f.store.close()
+  const upgraded = new Store(openDatabase(f.root, 'state.db'), f.events, undefined, undefined, { intervalMs: 0 })
+  try {
+    assert.equal(Object.hasOwn(upgraded.getAgent(f.project.id, agent.id), 'workspace_id'), false)
+    assert.equal(upgraded.getCall(f.project.id, call.id).workspace_id, workspace.id)
+    assert.equal(upgraded.contextSource(f.project.id, agent.id).items.length, legacy.context_items.length)
+  } finally { await upgraded.close() }
+  const output = join(f.root, 'legacy-restored.db')
+  await promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/entry/rebuild.ts', '--event-log', log.path, '--output', output])
+  const restored = new Store(openDatabase(f.root, 'legacy-restored.db'), f.events, undefined, undefined, { intervalMs: 0 })
+  try {
+    assert.equal(Object.hasOwn(restored.getAgent(f.project.id, agent.id), 'workspace_id'), false)
+    assert.equal(restored.getCall(f.project.id, call.id).workspace_id, workspace.id)
+    assert.equal(restored.contextSource(f.project.id, agent.id).items.length, legacy.context_items.length)
+  } finally { await restored.close() }
 })

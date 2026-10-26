@@ -29,6 +29,7 @@ export interface PreparedContext {
 
 export interface ContextSource {
   readonly agent: Document
+  readonly workspaces?: readonly Document[]
   readonly items: readonly Document[]
   readonly todo?: Document | null
   readonly unsettledItemIds?: readonly string[]
@@ -136,7 +137,11 @@ export class ContextEngine {
     })
     const agentOverride = overrides.get(`agent:${string(source.agent.id)}`)
     if (agentOverride !== undefined) messages = [{ role: 'system', content: agentOverride }, ...messages]
-    return [{ role: 'system', content: profile.value.systemPrompt.content }, ...messages]
+    const workspaceHints: ModelMessage[] = source.workspaces === undefined ? [] : [{
+      role: 'system',
+      content: `Project workspaces are inherited by every Agent in this Project. The default Workspace supplies the working directory and execution endpoint; other Workspaces are available as read-only sources. Capability policies and filesystem permissions still apply.\n${JSON.stringify(source.workspaces.map(workspace => ({ name: workspace.name, is_default: workspace.is_default, executor_id: workspace.executor_id, paths: workspace.paths })))}`
+    }]
+    return [{ role: 'system', content: profile.value.systemPrompt.content }, ...workspaceHints, ...messages]
   }
 }
 

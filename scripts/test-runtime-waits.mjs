@@ -101,7 +101,7 @@ async function fixture(t) {
   const task = store.createTask(project.id, 'waits')
   const session = store.createSession(project.id, task.id, 'waits')
   const createAgent = () => store.createAgent(project.id, {
-    taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'waits',
+    taskId: task.id, sessionId: session.id, name: 'waits',
     model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: []
   })
   const source = createAgent()

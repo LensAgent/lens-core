@@ -19,11 +19,10 @@ async function fixture(t, options = {}) {
   const settings = { idleMs: 100, intervalMs: 0, batchRows: 1024, now: () => clock, ...options }
   let store = new Store(db, events, undefined, undefined, settings)
   const project = store.createProject('temperature', [root])
-  const workspace = store.listWorkspaces(project.id)[0]
   function create(name) {
     const task = store.createTask(project.id, name)
     const session = store.createSession(project.id, task.id, name)
-    const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name, model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+    const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name, model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
     const queued = store.enqueueMessage(project.id, agent.id, `\uFEFF${name} 中文\u0000🙂`, undefined, { clientId: 'test', key: name, operation: 'message', digest: name })
     return { task, session, agent, ...queued }
   }

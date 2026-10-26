@@ -30,11 +30,11 @@ test('Skill instructions append in load order and preserve snapshots across refr
   const project = store.createProject('skills', [root])
   const task = store.createTask(project.id, 'skills')
   const session = store.createSession(project.id, task.id, 'skills')
-  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: store.listWorkspaces(project.id)[0].id,
+  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id,
     name: 'reader', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: { skill: 'read_only', 'skill:declared-name': 'read_only' }, loadedCapabilities: ['skill'] })
   const kernel = new KernelAdapter(store, registry, {}, () => {}, async () => {}, async () => {})
   for (const capability of kernelCapabilities(kernel)) registry.register(capability)
-  const invocation = { callId: 'skill-call', capabilityId: 'skill', projectId: project.id, agentId: agent.id, workspaceId: agent.workspace_id,
+  const invocation = { callId: 'skill-call', capabilityId: 'skill', projectId: project.id, agentId: agent.id, workspaceId: store.defaultWorkspace(project.id).id,
     workspacePaths: [root], arguments: {}, signal: AbortSignal.timeout(5000) }
   const listed = (await registry.execute(invocation)).content.skills
   assert.equal(listed.length, 1)
@@ -58,7 +58,8 @@ test('Skill instructions append in load order and preserve snapshots across refr
   const messages = context.prepare(project.id, agent.id, {}, 100000, profile).messages
   assert.ok(messages.some(message => message.content.includes('Use the helper')))
   assert.equal(messages[0].content, profile.value.systemPrompt.content)
-  assert.equal(messages[1].content, 'Agent-specific instructions')
+  assert.ok(messages[1].content.startsWith('Project workspaces'))
+  assert.equal(messages[2].content, 'Agent-specific instructions')
   assert.equal(messages.at(-2).content, 'Existing assistant response')
   assert.ok(messages.at(-1).content.includes('Use the helper'))
   assert.equal(messages.at(-1).metadata.purpose, 'skill')
@@ -133,7 +134,7 @@ test('Skills wait for all tool results and retain load order through search, ini
   const task = store.createTask(project.id, 'skill batch')
   const session = store.createSession(project.id, task.id, 'skill batch')
   const capabilities = { skill: 'read_only', capability_search: 'read_only', 'skill:a-first-id': 'read_only', 'skill:z-first-load': 'read_only' }
-  const create = loadedCapabilities => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: store.listWorkspaces(project.id)[0].id,
+  const create = loadedCapabilities => store.createAgent(project.id, { taskId: task.id, sessionId: session.id,
     name: 'reader', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities, loadedCapabilities })
   const agent = create(['skill', 'capability_search'])
   const kernel = new KernelAdapter(store, registry, {}, () => {}, async () => {}, async () => {})
@@ -147,13 +148,13 @@ test('Skills wait for all tool results and retain load order through search, ini
   const requests = [{ id: 'skill-load', name: 'skill', arguments: { name: 'z-first-load' } },
     { id: 'skill-search', name: 'capability_search', arguments: { query: 'a-first-id' } }]
   store.appendToolCalls(project.id, agent.id, run.step.id, requests)
-  const calls = requests.map((request, ordinal) => store.createCall(project.id, { workspaceId: agent.workspace_id, agentId: agent.id,
+  const calls = requests.map((request, ordinal) => store.createCall(project.id, { workspaceId: store.defaultWorkspace(project.id).id, agentId: agent.id,
     stepId: run.step.id, source: 'llm', capabilityId: request.name, providerCallId: request.id, callOrdinal: ordinal,
     arguments: request.arguments, effect: 'read_only', state: 'QUEUED' }))
   for (const [index, call] of calls.entries()) {
     store.startCall(project.id, call.id)
     const output = await registry.execute({ callId: call.id, capabilityId: call.capability_id, projectId: project.id, agentId: agent.id,
-      workspaceId: agent.workspace_id, workspacePaths: [root], arguments: requests[index].arguments, signal: AbortSignal.timeout(5000) })
+      workspaceId: store.defaultWorkspace(project.id).id, workspacePaths: [root], arguments: requests[index].arguments, signal: AbortSignal.timeout(5000) })
     assert.equal(JSON.stringify(output.content).includes('Follow the '), false)
     store.completeCall(project.id, call.id, 'success', output.content)
     store.yieldResults(project.id, agent.id, [call.id])

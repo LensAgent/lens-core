@@ -39,7 +39,7 @@ async function fixture(t) {
     return { project, workspace, task, session }
   }
   const createAgent = (scope, name, parent) => store.createAgent(scope.project.id, {
-    taskId: scope.task.id, sessionId: scope.session.id, workspaceId: scope.workspace.id, name,
+    taskId: scope.task.id, sessionId: scope.session.id, name,
     ...(parent === undefined ? {} : { parentAgentId: parent.id }),
     model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: []
   })

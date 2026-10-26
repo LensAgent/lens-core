@@ -381,13 +381,11 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const input = body(request)
     const title = text(input.title, 'title', 256)
     const defaults = agentDefaults(dependencies, projectId, 'agent', input)
-    const workspaceId = optionalText(input.workspace_id, 'workspace_id') ?? defaultWorkspaceId(dependencies.store, projectId)
     const initialPrompt = optionalText(input.initial_prompt, 'initial_prompt')
     const initialMessage = optionalText(input.initial_message, 'initial_message')
     const payload = {
       task_id: taskId,
       title,
-      workspace_id: workspaceId,
       model: defaults.model,
       model_reasoning_effort: defaults.modelReasoningEffort,
       policy_preset: defaults.policyPreset,
@@ -399,7 +397,6 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const created = dependencies.store.createSessionWithAgent(projectId, {
       taskId,
       title,
-      workspaceId,
       agentName: optionalText(input.agent_name, 'agent_name', 256) ?? title,
       ...defaults,
       ...(initialPrompt === undefined ? {} : { initialPrompt }),
@@ -740,7 +737,6 @@ function createAgent(dependencies: Dependencies, projectId: string, taskId: stri
   return dependencies.store.createAgent(projectId, {
     taskId,
     sessionId,
-    workspaceId: optionalText(input.workspace_id, 'workspace_id') ?? defaultWorkspaceId(dependencies.store, projectId),
     ...(typeof input.parent_agent_id === 'string' ? { parentAgentId: input.parent_agent_id } : {}),
     name: text(input.name, 'name', 256),
     ...defaults
@@ -780,13 +776,6 @@ function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 
     })),
     loadedCapabilities: capabilityIds.filter((capabilityId) => registry.get(capabilityId).loadMode === 'eager')
   }
-}
-
-function defaultWorkspaceId(store: Store, projectId: string): string {
-  const workspaces = store.listWorkspaces(projectId)
-  const workspace = workspaces.find((entry) => entry.is_default === true) ?? workspaces[0]
-  if (workspace === undefined) fail('WORKSPACE_NOT_FOUND', 404, 'The Project has no Workspace.')
-  return stringValue(workspace.id)
 }
 
 function refreshCapabilities(dependencies: Dependencies, projectId: string, agentId: string): readonly Readonly<Record<string, Json>>[] {
@@ -1239,7 +1228,6 @@ function requestBody(method: string, path: string): Json | null {
   if (path === '/api/v1/tasks/:task_id') return objectSchema({ title: stringSchema, expected_revision: revisionSchema }, ['title', 'expected_revision'])
   if (path === '/api/v1/tasks/:task_id/sessions') return objectSchema({
     title: stringSchema,
-    workspace_id: stringSchema,
     agent_name: stringSchema,
     model_reference: stringSchema,
     model_reasoning_effort: stringSchema,
@@ -1299,7 +1287,6 @@ function requestBody(method: string, path: string): Json | null {
 function agentBody(): Json {
   return objectSchema({
     name: stringSchema,
-    workspace_id: stringSchema,
     model_reference: stringSchema,
     model_reasoning_effort: stringSchema,
     policy_preset: stringSchema,

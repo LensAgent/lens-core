@@ -89,10 +89,9 @@ async function fixture(t, c) {
   const events = new EventBus('reasoning-test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
   let store = new Store(openDatabase(root, 'test.db'), events)
   const project = store.createProject('test', [root])
-  const workspace = store.listWorkspaces(project.id)[0]
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
-  const createAgent = () => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'high', policyPreset: 'Read', capabilities: { system_echo: 'read_only' }, loadedCapabilities: ['system_echo'] })
+  const createAgent = () => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'high', policyPreset: 'Read', capabilities: { system_echo: 'read_only' }, loadedCapabilities: ['system_echo'] })
   const agent = createAgent()
   const registry = new CapabilityRegistry(adapterTarget('node'))
   let runtime

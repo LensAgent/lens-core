@@ -116,7 +116,7 @@ test('Todo reminder waits for the whole tool batch to complete', async t => {
   for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
   f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'pending', name: 'todo', arguments: {} }])
   assert.ok(!f.prepare().messages.some(m => m.metadata?.purpose === 'todo_reminder'))
-  const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id, stepId: run.step.id, source: 'llm', capabilityId: 'todo', providerCallId: 'pending', callOrdinal: 0, arguments: {}, effect: 'workspace_write', state: 'QUEUED' })
+  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: run.step.id, source: 'llm', capabilityId: 'todo', providerCallId: 'pending', callOrdinal: 0, arguments: {}, effect: 'workspace_write', state: 'QUEUED' })
   f.store.startCall(f.project.id, call.id)
   f.store.completeCall(f.project.id, call.id, 'success', { items: [] })
   f.store.yieldResults(f.project.id, f.agent.id, [call.id])
@@ -221,7 +221,7 @@ test('Agent messages wake parents, siblings and roots while rejecting idle cross
   }
   assert.deepEqual(wakes, [f.agent.id, sibling.id, root.id])
   const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
-  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, workspaceId: f.agent.workspace_id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   await assert.rejects(send(other.id), { code: 'AGENT_NOT_ACTIVE' })
   const ingress = { clientId: 'test', key: 'report', operation: 'subagent.message', digest: 'report' }
   const delivered = f.store.enqueueSubagentMessage(f.project.id, child.id, f.agent.id, 'http report', ingress)
@@ -274,7 +274,7 @@ test('Agent wait respects cancellation, timeout and Session boundaries', async t
   await assert.rejects(waiting, /stop waiting/)
   await assert.rejects(f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1, new AbortController().signal), { code: 'CALL_TIMEOUT' })
   const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
-  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, workspaceId: f.agent.workspace_id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   await assert.rejects(f.store.waitForSubagent(f.project.id, f.agent.id, other.id, 1, new AbortController().signal), { code: 'SUBAGENT_TARGET_INVALID' })
 })
 
@@ -328,9 +328,9 @@ test('Agent wait leaves the only tool slot available for the target Agent', asyn
   const controller = new AbortController()
   const timer = globalThis.setTimeout(() => controller.abort(new Error('wait blocked child tools')), 2000)
   try {
-    const waitCall = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id, source: 'user', capabilityId: 'subagent_wait', arguments: { target_agent_id: child.id, timeout_ms: 1500 }, effect: 'read_only', state: 'QUEUED' })
+    const waitCall = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, source: 'user', capabilityId: 'subagent_wait', arguments: { target_agent_id: child.id, timeout_ms: 1500 }, effect: 'read_only', state: 'QUEUED' })
     calls.dispatch(f.project.id, waitCall.id, controller.signal)
-    const echo = f.store.createCall(f.project.id, { workspaceId: child.workspace_id, agentId: child.id, stepId: childRun.step.id, source: 'llm', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
+    const echo = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: child.id, stepId: childRun.step.id, source: 'llm', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
     calls.dispatch(f.project.id, echo.id, controller.signal)
     await calls.waitAll(f.project.id, [echo.id], controller.signal)
     f.store.appendAssistantMessage(f.project.id, child.id, childRun.step.id, 'child finished using tools')
@@ -428,7 +428,7 @@ test('pending messages stay outside active Context until the complete tool batch
   const claimed = f.store.claimRun(f.project.id, f.agent.id)
   f.store.consumePendingForStep(f.project.id, claimed.step.id)
   f.store.appendToolCalls(f.project.id, f.agent.id, claimed.step.id, [{ id: 'read', name: 'read_file', arguments: {} }])
-  const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id,
+  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id,
     stepId: claimed.step.id, source: 'llm', capabilityId: 'read_file', providerCallId: 'read', callOrdinal: 0,
     arguments: {}, effect: 'read_only', state: 'QUEUED' })
   f.store.startCall(f.project.id, call.id)
@@ -659,7 +659,7 @@ async function fixture(t) {
   const workspace = store.listWorkspaces(project.id)[0]
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
-  const createAgent = () => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const createAgent = () => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   const agent = createAgent()
   const config = structuredClone(baseline)
   config.roles.compactor.providerRouting.retryMaxAttempts = 1
@@ -1887,7 +1887,7 @@ test('HTTP idempotent Calls keep their DTO, recheck trust, and bind Session/Suba
     ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(async () => { await app.close(); await agents.close() })
   const post = (url, key, payload) => app.inject({ method: 'POST', url, headers: { 'idempotency-key': key }, payload })
-  const input = { capability_id: 'echo', workspace_id: f.agent.workspace_id, arguments: { value: 1 } }
+  const input = { capability_id: 'echo', workspace_id: f.store.defaultWorkspace(f.project.id).id, arguments: { value: 1 } }
   const first = await post('/api/v1/calls', 'call', input)
   assert.equal(first.statusCode, 202, first.body)
   const replay = await post('/api/v1/calls', 'call', input)
@@ -2124,4 +2124,55 @@ test('unavailable Workspace retains the complete Skill catalog without failing n
     assert.ok(notices.some(notice => notice.code === 'snapshot_required'))
     assert.ok(runtime.registry.list().find(entry => entry.id === 'skill:fixture').promptText.includes('updated instructions'))
   } finally { await runtimes.close() }
+})
+
+
+test('Agents, subagents and forks inherit current Project Workspaces without a binding', async t => {
+  const f = await fixture(t)
+  const original = f.store.defaultWorkspace(f.project.id)
+  const second = f.store.createWorkspace(f.project.id, 'second', [join(original.paths[0], 'second')], true)
+  assert.equal(f.store.defaultWorkspace(f.project.id).id, second.id)
+  f.turn('a completed turn')
+  const source = f.store.contextSource(f.project.id, f.agent.id)
+  const child = childAgent(f)
+  const fork = f.store.createContextFork(f.project.id, f.agent.id, {
+    throughTurnGroupId: source.items.find(item => !item.locked).turn_group_id,
+    expectedContextRevision: f.store.getAgent(f.project.id, f.agent.id).context_revision,
+    name: 'fork', model: 'openai/gpt-5', modelReasoningEffort: 'none'
+  })
+  for (const agent of [f.agent, child, fork]) {
+    assert.equal(Object.hasOwn(agent, 'workspace_id'), false)
+    assert.deepEqual(f.store.contextSource(f.project.id, agent.id).workspaces.map(w => w.id), [second.id, original.id])
+  }
+  const hints = f.prepare().messages.find(message => message.content.startsWith('Project workspaces'))
+  assert.deepEqual(JSON.parse(hints.content.slice(hints.content.indexOf('\n') + 1))[0].paths, second.paths)
+  assert.deepEqual(f.store.taskDetail(f.project.id, f.agent.task_id).task.workspace_ids, [second.id, original.id])
+  f.store.deleteWorkspace(f.project.id, original.id, original.revision)
+  assert.equal(f.store.listWorkspaces(f.project.id).length, 1, 'Agents do not pin a former default')
+  await f.reopen()
+  assert.equal(Object.hasOwn(f.store.getAgent(f.project.id, f.agent.id), 'workspace_id'), false)
+  assert.equal(f.store.defaultWorkspace(f.project.id).id, second.id)
+})
+
+test('Agent and Session HTTP contracts reject Workspace bindings and create without them', async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.capabilities = []
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    models: { resolve: () => ({}) },
+    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({ registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  for (const [url, payload] of [
+    [`/api/v1/tasks/${f.agent.task_id}/agents`, { name: 'root' }],
+    [`/api/v1/sessions/${f.agent.session_id}/agents`, { name: 'root' }],
+    [`/api/v1/tasks/${f.agent.task_id}/sessions`, { title: 'new session' }]
+  ]) {
+    const invalid = await app.inject({ method: 'POST', url, payload: { ...payload, workspace_id: f.store.defaultWorkspace(f.project.id).id } })
+    assert.equal(invalid.statusCode, 400, invalid.body)
+    const created = await app.inject({ method: 'POST', url, payload, headers: { 'idempotency-key': 'workspace-inheritance' } })
+    assert.equal(created.statusCode, 201, created.body)
+    const agent = created.json().data.agent ?? created.json().data
+    assert.equal(Object.hasOwn(agent, 'workspace_id'), false)
+    assert.equal(agent.project_id, f.project.id)
+  }
 })

@@ -1,5 +1,5 @@
-/** Version 3 persists cold scope ownership for indexed first access. */
-export const DATABASE_FORMAT_VERSION = 3
+/** Version 4 removes per-Agent Workspace bindings. */
+export const DATABASE_FORMAT_VERSION = 4
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -99,7 +99,6 @@ CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
   parent_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
   name TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('IDLE', 'RUNNING', 'WAITING', 'STOPPED')),

@@ -83,7 +83,6 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const events = new EventBus('test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
   const store = new Store(db, events)
   const project = store.createProject('test', [root])
-  const workspace = store.listWorkspaces(project.id)[0]
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
   const config = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
@@ -125,7 +124,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   registry.register({ definition: slow, manifest: capabilityManifest(slow), claims: () => [], adapter: { id: 'test', execute: async invocation => { await delay(10000, undefined, { signal: invocation.signal }); return { content: 'late' } } } })
   const assignment = { ask_user: 'read_only', slow: 'read_only', programmatic_tool_run: 'full_access', system_echo: 'read_only', large: 'read_only', ...policies }
   if (options.nativeOnly) delete assignment.programmatic_tool_run
-  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: assignment, loadedCapabilities: Object.keys(assignment).filter(id => !options.initiallyUnloaded?.includes(id)) })
+  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: assignment, loadedCapabilities: Object.keys(assignment).filter(id => !options.initiallyUnloaded?.includes(id)) })
   if (options.onStart) {
     const start = store.startCall.bind(store)
     t.mock.method(store, 'startCall', (...args) => {
@@ -134,6 +133,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
     })
   }
   t.after(async () => { await agents.close(); await calls.close(); scheduler.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
+  options.beforeRun?.({ store, project, agent })
   store.enqueueMessage(project.id, agent.id, 'run local program')
   agents.wake(project.id, agent.id)
   for (let i = 0; i < 500 && store.getAgent(project.id, agent.id).state !== 'IDLE'; i++) {
@@ -425,4 +425,17 @@ test('fixed native disclosure does not authorize unloaded tools or expand when t
   assert.equal(calls.length, 2)
   assert.equal(f.store.getCall(f.project.id, calls[0].id).result.error_code, 'CAPABILITY_NOT_LOADED')
   assert.equal(calls[1].outcome, 'success')
+})
+
+
+test('LLM and nested PTC Calls resolve the Project default after Agent creation', async t => {
+  let inherited
+  const f = await fixture(t, 'return await tools.system_echo({value:7});', {}, 3000, {
+    beforeRun: ({ store, project }) => {
+      inherited = store.createWorkspace(project.id, 'new default', [tmpdir()], true)
+    }
+  })
+  assert.ok(f.rows.some(call => call.source === 'llm'))
+  assert.ok(f.rows.some(call => call.source === 'program'))
+  assert.ok(f.rows.every(call => call.workspace_id === inherited.id && call.outcome === 'success'))
 })

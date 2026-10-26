@@ -20,7 +20,7 @@ async function fixture(t) {
   const task = store.createTask(project.id, 'task')
   const session = store.createSession(project.id, task.id, 'session')
   const workspace = store.listWorkspaces(project.id)[0]
-  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   let artifacts = new ArtifactStore(root, 'artifacts', store, 'content_addressed')
   const output = { name: 'body', mediaType: 'text/plain', bytes: Buffer.from('shared content') }
   const [artifactId] = await artifacts.save(project.id, [output])

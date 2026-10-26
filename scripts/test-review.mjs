@@ -122,7 +122,7 @@ async function storage(t) {
   const workspace = store.listWorkspaces(project.id)[0]
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
-  const createAgent = extra => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [], ...extra })
+  const createAgent = extra => store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [], ...extra })
   const agent = createAgent({})
   t.after(async () => { await store.close(); await rm(root, { recursive: true, force: true }) })
   return { root, db, store, events, project, workspace, agent, createAgent }

@@ -27,7 +27,7 @@ async function fixture(t) {
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
   const agent = store.createAgent(project.id, {
-    taskId: task.id, sessionId: session.id, workspaceId: workspace.id,
+    taskId: task.id, sessionId: session.id,
     name: 'test', model: 'fixture/model', modelReasoningEffort: 'none', policyPreset: 'Ask',
     capabilities: { fixture_tool: 'ask', programmatic_tool_run: 'full_access' },
     loadedCapabilities: ['fixture_tool', 'programmatic_tool_run']

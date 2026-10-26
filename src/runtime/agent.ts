@@ -490,7 +490,7 @@ export class AgentRuntime {
     const callIds: string[] = []
     let partitionId: string | null = null
     let partitionClaims: ResourceClaim[] = []
-    const workspaceId = string(agent.workspace_id)
+    const workspaceId = string(this.store.defaultWorkspace(projectId).id)
     const workspacePaths = strings(this.store.getWorkspace(projectId, workspaceId).paths)
     for (const block of sample.tools) {
       let assignment: Document
@@ -692,7 +692,7 @@ export class AgentRuntime {
       const assignment = this.store.getCapabilityAssignment(projectId, string(state.agent.id), input.capabilityId)
       policy = policyValue(assignment.policy)
       if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, `Capability ${input.capabilityId} is not loaded.`)
-      const programWorkspaceId = string(state.agent.workspace_id)
+      const programWorkspaceId = string(this.store.defaultWorkspace(projectId).id)
       this.registry.claims(input.capabilityId, { projectId, workspaceId: programWorkspaceId, workspacePaths: strings(this.store.getWorkspace(projectId, programWorkspaceId).paths), arguments: input.arguments })
       effect = this.registry.effect(input.capabilityId, input.arguments)
       decision = decidePolicy(policy, effect)
@@ -702,7 +702,7 @@ export class AgentRuntime {
       failureContent = schemaFailureContent(error)
     }
     const call = this.store.createCall(projectId, {
-      workspaceId: string(state.agent.workspace_id),
+      workspaceId: string(this.store.defaultWorkspace(projectId).id),
       agentId: string(state.agent.id),
       stepId: state.stepId,
       attemptId: state.attemptId,

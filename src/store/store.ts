@@ -35,7 +35,6 @@ interface PageOptions {
 interface AgentCreate {
   readonly taskId: string
   readonly sessionId: string
-  readonly workspaceId: string
   readonly parentAgentId?: string
   readonly name: string
   readonly model: string
@@ -435,7 +434,7 @@ export class Store {
    * Workspace first.
    *
    * The bound Workspace leads because the first path is the primary one that relative paths resolve
-   * against, so an Agent's own folder stays the default target while the rest of the Project becomes
+   * against, so relative paths keep the Call's execution root while the rest of the Project becomes
    * readable. Paths are deduplicated: the same folder may appear in more than one Workspace, and a
    * repeated root would make the Executor walk it twice.
    */
@@ -454,6 +453,12 @@ export class Store {
       }
     }
     return paths
+  }
+
+  defaultWorkspace(projectId: string): Document {
+    this.getProject(projectId)
+    const row = this.#one('SELECT * FROM workspaces WHERE project_id = ? AND is_default = 1', projectId)
+    return this.#workspace(row)
   }
 
   getWorkspace(projectId: string, workspaceId: string): Document {
@@ -503,16 +508,8 @@ export class Store {
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
       if (Number(current.is_default) === 1) fail('DEFAULT_WORKSPACE_REQUIRED', 409, 'The default Workspace cannot be deleted.')
-      // Agents and Calls reference a Workspace with ON DELETE RESTRICT, so history holds it in
-      // place. 07 documents that as `WORKSPACE_NOT_DELETABLE`; left to escape, the foreign key
-      // surfaced as INTERNAL_ERROR 500 and told the caller nothing about what still refers to it.
-      const agents = this.#count('SELECT COUNT(*) AS count FROM agents WHERE workspace_id = ?', workspaceId)
       const calls = this.#count('SELECT COUNT(*) AS count FROM calls WHERE workspace_id = ?', workspaceId)
-      if (agents > 0 || calls > 0) {
-        fail('WORKSPACE_NOT_DELETABLE', 409, agents > 0
-          ? `The Workspace is still bound to ${agents} Agent${agents === 1 ? '' : 's'}.`
-          : `The Workspace is referenced by ${calls} Call${calls === 1 ? '' : 's'} in history.`)
-      }
+      if (calls > 0) fail('WORKSPACE_NOT_DELETABLE', 409, `The Workspace is referenced by ${calls} Call${calls === 1 ? '' : 's'} in history.`)
       this.#database.prepare('DELETE FROM workspaces WHERE id = ?').run(workspaceId)
     })
   }
@@ -838,7 +835,6 @@ export class Store {
   createSessionWithAgent(projectId: string, input: {
     readonly taskId: string
     readonly title: string
-    readonly workspaceId: string
     readonly agentName: string
     readonly model: string
     readonly modelReasoningEffort: string
@@ -875,7 +871,6 @@ export class Store {
       this.#insertAgent(projectId, agentId, {
         taskId: input.taskId,
         sessionId,
-        workspaceId: input.workspaceId,
         name: input.agentName,
         model: input.model,
         modelReasoningEffort: input.modelReasoningEffort,
@@ -1120,7 +1115,6 @@ export class Store {
       this.#insertAgent(projectId, agentId, {
         taskId: stringField(parent.task_id),
         sessionId: stringField(parent.session_id),
-        workspaceId: stringField(parent.workspace_id),
         parentAgentId,
         name: input.name,
         model: input.model,
@@ -1961,7 +1955,7 @@ export class Store {
       FROM context_items ci JOIN context_turn_groups g ON g.id = ci.turn_group_id
       WHERE ci.agent_id = ? AND ci.visible = 1 AND g.state != 'ABORTED'
       ORDER BY ci.ordinal DESC LIMIT 12`, agentId).map(doc).reverse()
-    return { authorization, workspacePaths: this.projectWorkspacePaths(projectId, stringField(agent.workspace_id)), evidence }
+    return { authorization, workspacePaths: this.projectWorkspacePaths(projectId, stringField(this.defaultWorkspace(projectId).id)), evidence }
   }
 
   consumePendingForStep(projectId: string, stepId: string): readonly Document[] {
@@ -2298,11 +2292,12 @@ export class Store {
     return this.#page('SELECT * FROM context_items WHERE agent_id = ?', [agentId], options, order)
   }
 
-  contextSource(projectId: string, agentId: string, completedOnly = false): { readonly agent: Document; readonly items: readonly Document[]; readonly workingItems: readonly Document[]; readonly unsettledItemIds: readonly string[]; readonly todo: Document | null; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
+  contextSource(projectId: string, agentId: string, completedOnly = false): { readonly workspaces: readonly Document[]; readonly agent: Document; readonly items: readonly Document[]; readonly workingItems: readonly Document[]; readonly unsettledItemIds: readonly string[]; readonly todo: Document | null; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
     const items = this.#all(`SELECT * FROM context_items WHERE agent_id = ? AND visible = 1 ${completedOnly ? "AND turn_group_id IN (SELECT id FROM context_turn_groups WHERE state = 'COMPLETE')" : ''} ORDER BY ordinal, id`, agentId).map(doc)
     const ids = new Set(items.map((item) => item.id))
     return {
       agent: this.getAgent(projectId, agentId),
+      workspaces: this.listWorkspaces(projectId),
       items,
       todo: this.getTodo(projectId, agentId),
       unsettledItemIds: this.#unsettledContextItems(agentId),
@@ -2655,7 +2650,6 @@ export class Store {
       this.#insertAgent(projectId, targetAgentId, {
         taskId,
         sessionId,
-        workspaceId: stringField(source.workspace_id),
         ...(parentAgentId === undefined ? {} : { parentAgentId }),
         name: input.name,
         model: input.model,
@@ -2831,14 +2825,14 @@ export class Store {
     for (const batch of this.#all("SELECT * FROM context_items WHERE kind = 'tool_calls' AND visible = 1 AND locked = 0")) {
       const metadata = jsonRecord(decodeJson(batch.metadata_json))
       if (typeof metadata?.source_step_id !== 'string') continue
-      const step = this.#database.prepare('SELECT s.*, a.workspace_id, t.project_id FROM steps s JOIN runs r ON r.id = s.run_id JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE s.id = ? AND r.agent_id = ? AND s.turn_group_id = ?').get(metadata.source_step_id, batch.agent_id, batch.turn_group_id) as Row | undefined
+      const step = this.#database.prepare('SELECT s.*, t.project_id FROM steps s JOIN runs r ON r.id = s.run_id JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE s.id = ? AND r.agent_id = ? AND s.turn_group_id = ?').get(metadata.source_step_id, batch.agent_id, batch.turn_group_id) as Row | undefined
       if (step === undefined) continue
       for (const [ordinal, tool] of contextToolCalls(decodeText(batch.content)).entries()) {
         if (this.#count('SELECT COUNT(*) AS count FROM calls WHERE step_id = ? AND provider_call_id = ? AND parent_call_id IS NULL', step.id, tool.id) > 0) continue
         const callId = id('call')
         this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, source, capability_id, provider_call_id, call_ordinal, input_json, effect, state, outcome_unknown, revision, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, 'llm', ?, ?, ?, zstd_encode_text('{}'), 'full', 'QUEUED', 0, 0, ?, ?)`)
-          .run(callId, step.project_id, step.workspace_id, batch.agent_id, step.id, tool.name, tool.id, ordinal, timestamp, timestamp)
+          .run(callId, step.project_id, this.defaultWorkspace(String(step.project_id)).id, batch.agent_id, step.id, tool.name, tool.id, ordinal, timestamp, timestamp)
         changes.push(...this.#interruptCall(this.#require('calls', callId), 'PROCESS_INTERRUPTED', 'Execution was interrupted before a Call was recorded; no automatic retry will occur.', timestamp))
       }
     }
@@ -3222,7 +3216,6 @@ export class Store {
     owned(task, 'project_id', projectId)
     const session = this.#require('sessions', input.sessionId)
     if (String(session.task_id) !== input.taskId) fail('SESSION_NOT_FOUND', 404, 'The Session does not belong to the Task.')
-    this.getWorkspace(projectId, input.workspaceId)
     let parentCapabilities: ReadonlySet<string> | null = null
     if (input.parentAgentId !== undefined) {
       const parent = this.#require('agents', input.parentAgentId)
@@ -3231,8 +3224,8 @@ export class Store {
       }
       parentCapabilities = new Set(this.#all('SELECT capability_id FROM capability_assignments WHERE agent_id = ?', input.parentAgentId).map((row) => String(row.capability_id)))
     }
-    this.#database.prepare(`INSERT INTO agents(id, task_id, session_id, workspace_id, parent_agent_id, name, state, model, model_reasoning_effort, policy_preset, context_revision, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'IDLE', ?, ?, ?, 0, 0, ?, ?)`)
-      .run(agentId, input.taskId, input.sessionId, input.workspaceId, input.parentAgentId ?? null, input.name, input.model, input.modelReasoningEffort, input.policyPreset, timestamp, timestamp)
+    this.#database.prepare(`INSERT INTO agents(id, task_id, session_id, parent_agent_id, name, state, model, model_reasoning_effort, policy_preset, context_revision, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'IDLE', ?, ?, ?, 0, 0, ?, ?)`)
+      .run(agentId, input.taskId, input.sessionId, input.parentAgentId ?? null, input.name, input.model, input.modelReasoningEffort, input.policyPreset, timestamp, timestamp)
     const assign = this.#database.prepare('INSERT INTO capability_assignments(agent_id, capability_id, policy, assigned_at) VALUES (?, ?, ?, ?)')
     const load = this.#database.prepare('INSERT INTO capability_loads(agent_id, capability_id, loaded_at) VALUES (?, ?, ?)')
     for (const [capabilityId, policy] of Object.entries(input.capabilities)) {
@@ -3573,17 +3566,12 @@ export class Store {
     return row
   }
 
-  /**
-   * The Workspaces a Task touches, keyed by Task. A Task has no Workspace of its own -- the
-   * binding is `agents.workspace_id` -- and a Task may hold several Root Agents, so the answer is
-   * a set rather than one value. Resolved in a single statement for the whole page: doing it per
-   * Task is the N+1 that the sidebar previously paid for a Workspace grouping key.
-   */
+  /** Project Workspaces inherited by each Task, resolved in one query for the page. */
   #taskWorkspaceIds(taskIds: readonly string[]): ReadonlyMap<string, string[]> {
     const result = new Map<string, string[]>()
     if (taskIds.length === 0) return result
     const rows = this.#all(
-      `SELECT DISTINCT task_id, workspace_id FROM agents WHERE task_id IN (${taskIds.map(() => '?').join(', ')}) ORDER BY workspace_id`,
+      `SELECT t.id AS task_id, w.id AS workspace_id FROM tasks t JOIN workspaces w ON w.project_id = t.project_id WHERE t.id IN (${taskIds.map(() => '?').join(', ')}) ORDER BY w.is_default DESC, w.created_at, w.id`,
       ...taskIds
     )
     for (const row of rows) {

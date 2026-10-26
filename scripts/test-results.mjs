@@ -116,7 +116,7 @@ async function fixture(t) {
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
   const agent = store.createAgent(project.id, {
-    taskId: task.id, sessionId: session.id, workspaceId: workspace.id,
+    taskId: task.id, sessionId: session.id,
     name: 'test', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read',
     capabilities: {}, loadedCapabilities: []
   })
@@ -381,7 +381,7 @@ test('history visibility and Artifact grants are enforced for reads and searches
   }
   f.db.prepare('UPDATE context_items SET visible = 1 WHERE id = ?').run(item.id)
   const agent = f.store.getAgent(f.project.id, f.agent.id)
-  const other = f.store.createAgent(f.project.id, { taskId: agent.task_id, sessionId: agent.session_id, workspaceId: agent.workspace_id,
+  const other = f.store.createAgent(f.project.id, { taskId: agent.task_id, sessionId: agent.session_id,
     name: 'other', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   await assert.rejects(async () => reader(f, other.id).call('artifact_read', { artifact_id: envelope.artifacts[0] }), { code: 'ARTIFACT_NOT_ACCESSIBLE' })
   assert.equal((await reader(f, other.id).call('history_read', { context_item_id: item.id })).agent_id, f.agent.id)
@@ -398,17 +398,17 @@ test('history crosses sessions, tasks and subagents with stable paging and proje
   const session = f.store.createSession(f.project.id, source.task_id, 'another session')
   const task = f.store.createTask(f.project.id, 'another task')
   const secondSession = f.store.createSession(f.project.id, task.id, 'task session')
-  const actor = (projectId, taskId, sessionId, workspaceId, parentAgentId = null) => f.store.createAgent(projectId, {
-    taskId, sessionId, workspaceId, ...(parentAgentId === null ? {} : { parentAgentId }), name: 'history actor', model: 'test/model', modelReasoningEffort: 'none',
+  const actor = (projectId, taskId, sessionId, parentAgentId = null) => f.store.createAgent(projectId, {
+    taskId, sessionId, ...(parentAgentId === null ? {} : { parentAgentId }), name: 'history actor', model: 'test/model', modelReasoningEffort: 'none',
     policyPreset: 'Read', capabilities: {}, loadedCapabilities: []
   })
-  const sibling = actor(f.project.id, source.task_id, session.id, source.workspace_id)
-  const other = actor(f.project.id, task.id, secondSession.id, source.workspace_id)
-  const child = actor(f.project.id, task.id, secondSession.id, source.workspace_id, other.id)
+  const sibling = actor(f.project.id, source.task_id, session.id)
+  const other = actor(f.project.id, task.id, secondSession.id)
+  const child = actor(f.project.id, task.id, secondSession.id, other.id)
   const foreignProject = f.store.createProject('foreign project', [f.root])
   const foreignTask = f.store.createTask(foreignProject.id, 'foreign task')
   const foreignSession = f.store.createSession(foreignProject.id, foreignTask.id, 'foreign session')
-  const foreign = actor(foreignProject.id, foreignTask.id, foreignSession.id, f.store.listWorkspaces(foreignProject.id)[0].id)
+  const foreign = actor(foreignProject.id, foreignTask.id, foreignSession.id)
   const addHistory = (projectId, agent) => {
     f.store.enqueueMessage(projectId, agent.id, 'needle ' + agent.id)
     const claimed = f.store.claimRun(projectId, agent.id)
@@ -589,7 +589,7 @@ test('Call arguments stay unchanged through approval and two MCP input rounds', 
   const f = await fixture(t)
   const { McpAdapter, McpElicitationError } = await import('../src/adapters/mcp.ts')
   const args = { arguments: { answer: 'business' }, answer: 'data', prompt: { request_state: 'data' } }
-  const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, agentId: f.agent.id,
+  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id,
     source: 'user', capabilityId: 'mcp:test/tool', arguments: args, effect: 'read_only', state: 'WAITING', waitReason: 'user_input',
     prompt: { kind: 'policy_approval', question: 'approve?', options: ['approve', 'reject'] } })
   f.store.decideCall(f.project.id, call.id, 'approve', call.revision)
@@ -622,7 +622,7 @@ test('Call arguments stay unchanged through approval and two MCP input rounds', 
 test('missing Call payload columns are rejected without rewriting stored arguments', async t => {
   const f = await fixture(t)
   const old = { arguments: { path: 'original' }, prompt: { kind: 'question' } }
-  const call = f.store.createCall(f.project.id, { workspaceId: f.agent.workspace_id, source: 'user', capabilityId: 'test', arguments: old, effect: 'read_only', state: 'WAITING', waitReason: 'user_input' })
+  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, source: 'user', capabilityId: 'test', arguments: old, effect: 'read_only', state: 'WAITING', waitReason: 'user_input' })
   f.db.exec('ALTER TABLE calls DROP COLUMN continuation_json')
   assert.throws(() => openDatabase(f.root, 'test.db'), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
   const unchanged = f.db.prepare('SELECT input_json, state FROM calls WHERE id = ?').get(call.id)

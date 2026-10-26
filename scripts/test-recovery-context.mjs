@@ -19,7 +19,7 @@ async function fixture(t) {
   const workspace = store.listWorkspaces(project.id)[0]
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
-  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   store.enqueueMessage(project.id, agent.id, 'test recovery')
   const run = store.claimRun(project.id, agent.id)
   for (const pending of run.pending) store.consumePending(project.id, pending.id)
@@ -146,7 +146,7 @@ test('PTC recovery projects only the root and exposes interruption, leaving chil
         kind: 'agent', model: 'openai/gpt-5', profileId: profile.id, profileVersion: profile.value.version,
         profileDigest: profile.digest, configDigest: 'test', contextRevision: f.store.getAgent(f.project.id, f.agent.id).context_revision,
         request: {}, preparation: {}, capabilities: ['programmatic_tool_run', 'system_echo'].map(id => ({ id, schema: { type: 'object' } })) })
-      const common = { workspaceId: f.agent.workspace_id, agentId: f.agent.id, stepId: f.run.step.id,
+      const common = { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: f.run.step.id,
         attemptId: attempt.id, arguments: {}, effect: 'read_only', state: 'QUEUED' }
       root = f.store.createCall(f.project.id, { ...common, source: 'llm', capabilityId: 'programmatic_tool_run', providerCallId: 'ptc', callOrdinal: 0 })
       child = f.store.createCall(f.project.id, { ...common, source: 'program', parentCallId: root.id, capabilityId: 'system_echo', providerCallId: 'ptc:0' })
@@ -232,7 +232,7 @@ test('cancel and Run termination close tool protocol without replay, preserving 
 test('restart terminates direct queued and waiting Calls instead of scheduling them', async t => {
   const f = await fixture(t)
   const ids = ['QUEUED', 'WAITING'].map(state => f.store.createCall(f.project.id, {
-    workspaceId: f.agent.workspace_id, source: 'user', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state,
+    workspaceId: f.store.defaultWorkspace(f.project.id).id, source: 'user', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state,
     ...(state === 'WAITING' ? { waitReason: 'user_input' } : {})
   }).id)
   await f.reopen()

@@ -37,7 +37,7 @@ test('Store records Call and Run lifecycle and derives waiting without hiding ac
   const workspace = store.listWorkspaces(project.id)[0]
   const task = store.createTask(project.id, 'test')
   const session = store.createSession(project.id, task.id, 'test')
-  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, workspaceId: workspace.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   store.enqueueMessage(project.id, agent.id, 'private prompt fixture')
   const run = store.claimRun(project.id, agent.id)
   store.consumePendingForStep(project.id, run.step.id)
