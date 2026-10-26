@@ -32,7 +32,7 @@ export class ExecutorRouter implements CapabilityAdapter {
     const input = invocation.arguments as Readonly<Record<string, Json>>
     const targetId = typeof input.source_workspace_id === 'string' ? input.source_workspace_id : invocation.workspaceId
     const workspace = this.store.getWorkspace(invocation.projectId, targetId)
-    if (targetId !== invocation.workspaceId && !['read_file', 'view_image', 'glob', 'grep'].includes(invocation.capabilityId)) {
+    if (targetId !== invocation.workspaceId && !['read_pdf', 'read_file', 'view_image', 'glob', 'grep'].includes(invocation.capabilityId)) {
       fail('WORKSPACE_WRITE_DENIED', 403, 'Cross-Workspace operations are read-only.')
     }
     const paths = Array.isArray(workspace.paths) ? workspace.paths.filter((value): value is string => typeof value === 'string') : []
@@ -43,12 +43,12 @@ export class ExecutorRouter implements CapabilityAdapter {
 
   capabilities(): readonly RegisteredCapability[] {
     const discovery = {
-      id: 'list_workspaces', title: 'List Project Workspaces', description: 'List Project Workspace IDs, execution endpoints and paths. Use source_workspace_id on read_file/glob/grep to retrieve source material from another Workspace. Write reports in the active local Workspace. Listing does not guarantee access or complete search coverage.',
+      id: 'list_workspaces', title: 'List Project Workspaces', description: 'List Project Workspace IDs, execution endpoints and paths. Use source_workspace_id on read_file/read_pdf/view_image/glob/grep to retrieve source material from another Workspace. Write reports in the active local Workspace. Listing does not guarantee access or complete search coverage.',
       adapterId: 'executor', effect: 'read_only' as const, loadMode: 'eager' as const, outputLimitBytes: 65536, defaultAssignment: 'all_new_agents' as const,
       inputSchema: { type: 'object', properties: {}, additionalProperties: false }
     }
     return [{ definition: discovery, adapter: this, manifest: capabilityManifest(discovery), claims: () => [] }, ...executorCapabilities(this.remote).map(capability => {
-      const readable = ['read_file', 'view_image', 'glob', 'grep'].includes(capability.definition.id)
+      const readable = ['read_pdf', 'read_file', 'view_image', 'glob', 'grep'].includes(capability.definition.id)
       const schema = capability.definition.inputSchema
       const definition = readable ? { ...capability.definition,
         description: `${capability.definition.description} Defaults to the active Workspace. To read a different Workspace in this Project, set source_workspace_id from list_workspaces; never infer the machine from a path.`,
