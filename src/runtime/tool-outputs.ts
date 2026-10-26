@@ -83,7 +83,9 @@ const fileChange = ToolObject({ path: id, changed: Type.Boolean(), units_applied
 
 export const executorOutputs = {
   read_pdf: ToolObject({ file_hash: text, page_count: count,
-    pages: Type.Array(ToolObject({ page: Type.Integer({ minimum: 1 }), text, warnings: Type.Array(text) })),
+    pages: Type.Array(ToolObject({ page: Type.Integer({ minimum: 1 }), text, warnings: Type.Array(text),
+      tables: Type.Array(ToolObject({ rows: Type.Array(ToolObject({ cells: Type.Array(text) })),
+        x: Type.Number(), y: Type.Number(), width: Type.Number(), height: Type.Number(), warnings: Type.Array(text) })) })),
     truncated: Type.Boolean(), next_page: count, evidence: Type.Optional(Type.Union([evidence, Type.Null()])) }),
   read_file: ToolObject({ content: text, truncated: Type.Boolean(), offset: count, next_offset: count,
     eof: Type.Boolean(), size_bytes: count, kind: StringEnum(['file', 'directory']), total_entries: count,

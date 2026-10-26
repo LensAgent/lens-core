@@ -106,6 +106,7 @@ export const kernelInputs = {
 export const executorInputs = {
   read_pdf: ToolObject({
     path: workspacePath,
+    extract_tables: Type.Optional(Type.Boolean({ description: 'Infer regular tables from text coordinates. No OCR, merged cells or cross-page joining. Verify heuristic rows against the PDF; absence is inconclusive. Omit for false. Table JSON shares max_chars budget with page text.' })),
     start_page: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: 'One-based first page. Omit for 1.' })),
     end_page: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: 'Inclusive last page. Omit for start_page + 9, capped at 2000. At most 20 pages per request.' })),
     max_chars: Type.Optional(Type.Integer({ minimum: 100, maximum: 200000, description: 'Maximum returned UTF-16 code units. Omit for 60000.' }))
