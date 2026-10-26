@@ -10,6 +10,8 @@ import { ArtifactStore } from '../src/runtime/artifacts.ts'
 import { applyPurge, commitPurge } from '../src/runtime/cleanup.ts'
 import { createServer } from '../src/http/server.ts'
 import { LensError } from '../src/core/domain.ts'
+import { ExecutorRouter } from '../src/adapters/executor-router.ts'
+import { digest } from '../src/core/codec.ts'
 const { Buffer } = globalThis
 
 async function fixture(t) {
@@ -147,4 +149,88 @@ test('remote purge retains the identified target and local validation never prob
   await commitPurge(executor, stateId => f.store.deleteTask(f.project.id, f.task.id, f.task.revision, stateId))
   assert.equal(healthCalls, 1)
   assert.equal(f.store.pendingPurges(f.project.id)[0].executor_state_id, 'state-one')
+})
+
+test('scoped purge survives restart without checking unrelated offline Executors and rejects replacement state', async t => {
+  const f = await fixture(t)
+  let state = 'remote-original'
+  const deleted = []
+  const remote = { health: async () => ({ state_id: state }), deleteCallHistory: async (workspace, calls) => { deleted.push({ workspace, calls }) } }
+  const local = { health: () => assert.fail('unrelated local endpoint') }
+  const makeRouter = () => new ExecutorRouter(f.store, remote, local)
+  const purged = await commitPurge(makeRouter(), identity => f.store.deleteTask(f.project.id, f.task.id, f.task.revision, identity))
+  assert.equal(typeof purged.cleanup_id, 'string')
+  assert.match(f.store.pendingPurges(f.project.id)[0].executor_state_id, /^workspace-v1:/)
+  await f.reopen()
+  state = 'replacement'
+  await assert.rejects(applyPurge(f.project.id, f.store, f.artifacts, makeRouter()), error => error.code === 'PURGE_INCOMPLETE' && error.details.cause === 'EXECUTOR_STATE_CHANGED')
+  assert.equal(deleted.length, 0)
+  state = 'remote-original'
+  await applyPurge(f.project.id, f.store, f.artifacts, makeRouter())
+  assert.deepEqual(deleted, [{ workspace: f.call.workspace_id, calls: [f.call.id] }])
+  assert.equal(f.store.pendingPurges(f.project.id).length, 0)
+})
+
+test('legacy multi-Executor cleanup retains the original all-endpoint identity rule', async t => {
+  const f = await fixture(t)
+  f.store.deleteTask(f.project.id, f.task.id, f.task.revision, digest({ remote: 'remote-original', local: 'local-original' }))
+  let localState = 'local-replaced'
+  let deleted = 0
+  const router = new ExecutorRouter(f.store, {
+    health: async () => ({ state_id: 'remote-original' }),
+    deleteCallHistory: async () => { deleted++ }
+  }, { health: async () => ({ state_id: localState }) })
+  await assert.rejects(applyPurge(f.project.id, f.store, f.artifacts, router), error => error.code === 'PURGE_INCOMPLETE' && error.details.cause === 'EXECUTOR_STATE_CHANGED')
+  assert.equal(deleted, 0)
+  localState = 'local-original'
+  await applyPurge(f.project.id, f.store, f.artifacts, router)
+  assert.equal(deleted, 1)
+  assert.equal(f.store.pendingPurges(f.project.id).length, 0)
+})
+
+test('purge rechecks the Workspace scope after awaiting identity and rolls back a changed scope', async t => {
+  const f = await fixture(t)
+  const before = f.store.exportState()
+  const executor = {
+    forWorkspaces: async workspaceIds => ({ stateId: 'workspace-v1:checked', workspaceBindings: Object.fromEntries(workspaceIds.map(id => [id, 'local'])) }),
+    health: () => assert.fail('global probe')
+  }
+  await assert.rejects(commitPurge(executor, identity => f.store.deleteTask(f.project.id, f.task.id, f.task.revision, identity)), { code: 'EXECUTOR_STATE_CHANGED' })
+  assert.deepEqual(f.store.exportState(), before)
+})
+
+function archivedTaskWithCall(f) {
+  const task = f.store.createTask(f.project.id, 'another task')
+  const session = f.store.createSession(f.project.id, task.id, 'session')
+  const agent = f.store.createAgent(f.project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const call = f.store.createCall(f.project.id, { agentId: agent.id, workspaceId: f.call.workspace_id, capabilityId: 'read_file', source: 'user', arguments: {}, effect: 'read_only', state: 'QUEUED' })
+  f.store.startCall(f.project.id, call.id)
+  f.store.completeCall(f.project.id, call.id, 'success', {}, null, null, [])
+  return { task: f.store.archiveTask(f.project.id, task.id, task.revision, true), call }
+}
+
+test('HTTP deletion applies only its own cleanup and does not inspect an unrelated old intent', async t => {
+  const f = await fixture(t)
+  f.store.deleteTask(f.project.id, f.task.id, f.task.revision, 'old-unavailable-state')
+  const next = archivedTaskWithCall(f)
+  const deleted = []
+  const router = new ExecutorRouter(f.store, { health: async () => ({ state_id: 'remote-state' }), deleteCallHistory: async (_, calls) => { deleted.push(...calls) } }, { health: () => assert.fail('unrelated legacy cleanup') })
+  const app = httpFixture(f, router)
+  t.after(() => app.close())
+  const response = await app.inject({ method: 'DELETE', url: `/api/v1/tasks/${next.task.id}?expected_revision=${next.task.revision}` })
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(deleted, [next.call.id])
+  assert.equal(f.store.pendingPurges(f.project.id).length, 1)
+})
+
+test('maintenance completes independent cleanup after a failed intent and reports the remaining failure', async t => {
+  const f = await fixture(t)
+  f.store.deleteTask(f.project.id, f.task.id, f.task.revision, 'legacy-state')
+  const next = archivedTaskWithCall(f)
+  const deleted = []
+  const router = new ExecutorRouter(f.store, { health: async () => ({ state_id: 'remote-state' }), deleteCallHistory: async (_, calls) => { deleted.push(...calls) } }, { health: async () => { throw new LensError('EXECUTOR_UNAVAILABLE', 503, 'offline') } })
+  await commitPurge(router, identity => f.store.deleteTask(f.project.id, next.task.id, next.task.revision, identity))
+  await assert.rejects(applyPurge(f.project.id, f.store, f.artifacts, router), error => error.code === 'PURGE_INCOMPLETE' && error.details.failures.length === 1 && error.details.cause === 'EXECUTOR_UNAVAILABLE')
+  assert.deepEqual(deleted, [next.call.id])
+  assert.equal(f.store.pendingPurges(f.project.id).length, 1)
 })

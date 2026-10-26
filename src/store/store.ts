@@ -15,6 +15,13 @@ import { PAYLOAD_COLUMNS, STATE_TABLES } from './schema.js'
 type Row = Readonly<Record<string, unknown>>
 export type Document = Readonly<Record<string, Json>>
 
+/** A checked cleanup target, scoped to the Workspace bindings observed before network I/O. */
+export interface ScopedCleanupIdentity {
+  readonly stateId: string
+  readonly workspaceBindings: Readonly<Record<string, string>>
+}
+export type CleanupIdentity = string | ScopedCleanupIdentity
+
 export interface StorageMaintenanceOptions {
   readonly idleMs?: number
   /** Set to zero to drive maintenance explicitly, for deterministic tests. */
@@ -611,7 +618,7 @@ export class Store {
     })
   }
 
-  deleteTask(projectId: string, taskId: string, expectedRevision: number, executorStateId: string): Document {
+  deleteTask(projectId: string, taskId: string, expectedRevision: number, executorStateId: CleanupIdentity): Document {
     return this.#write(projectId, refs(['task', taskId]), () => {
       const current = this.#require('tasks', taskId)
       owned(current, 'project_id', projectId)
@@ -3002,7 +3009,7 @@ export class Store {
     ]))
   }
 
-  purgeArchived(projectId: string, before: string, executorStateId: string): Document {
+  purgeArchived(projectId: string, before: string, executorStateId: CleanupIdentity): Document {
     return this.#write(projectId, refs(['maintenance', projectId]), () => {
       const tasks = this.#all('SELECT id FROM tasks WHERE project_id = ? AND archived_at IS NOT NULL AND archived_at < ?', projectId, before).map((row) => String(row.id))
       return { purged_tasks: tasks.length, ...this.#purgeTaskRows(projectId, tasks, executorStateId) }
@@ -3340,7 +3347,7 @@ export class Store {
   // Returns what the caller still has to clean up outside the transaction: Artifact files on disk,
   // and the Calls whose file history the Executor is still holding. Neither can happen in here --
   // Store transactions do no file or network I/O.
-  #purgeTaskRows(projectId: string, taskIds: readonly string[], executorStateId: string): { readonly orphaned_artifact_paths: readonly string[]; readonly purged_calls: readonly Json[] } {
+  #purgeTaskRows(projectId: string, taskIds: readonly string[], executorIdentity: CleanupIdentity): { readonly orphaned_artifact_paths: readonly string[]; readonly purged_calls: readonly Json[]; readonly cleanup_id: string | null } {
     for (const taskId of taskIds) {
       const references = this.#count(`SELECT COUNT(*) AS count FROM context_items ci JOIN agents target ON target.id = ci.agent_id WHERE ci.kind = 'result' AND target.task_id != ? AND ci.source_id IN (SELECT r.id FROM results r JOIN calls c ON c.id = r.call_id WHERE c.agent_id IN (SELECT id FROM agents WHERE task_id = ?))`, taskId, taskId)
       if (references > 0) fail('TASK_REFERENCED', 409, 'The archived Task has cross-Task Result references.')
@@ -3348,7 +3355,13 @@ export class Store {
     const placeholders = taskIds.map(() => '?').join(',') || "''"
     const purgedCalls = this.#all(`SELECT id, workspace_id FROM calls WHERE agent_id IN (SELECT id FROM agents WHERE task_id IN (${placeholders}))`, ...taskIds)
       .map((row) => ({ call_id: String(row.id), workspace_id: String(row.workspace_id) }))
-    if (purgedCalls.length > 0 && !executorStateId) fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is required before purge.')
+    const workspaceIds = [...new Set(purgedCalls.map(call => call.workspace_id))]
+    const executorStateId = typeof executorIdentity === 'string' ? executorIdentity : executorIdentity.stateId
+    if (purgedCalls.length > 0 && !executorStateId) fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is required before purge.', { workspace_ids: workspaceIds })
+    if (typeof executorIdentity !== 'string' && (Object.keys(executorIdentity.workspaceBindings).length !== workspaceIds.length
+      || workspaceIds.some(workspaceId => this.getWorkspace(projectId, workspaceId).executor_id !== executorIdentity.workspaceBindings[workspaceId]))) {
+      fail('EXECUTOR_STATE_CHANGED', 409, 'The cleanup Workspace bindings changed before purge; no Task was purged.')
+    }
     const candidateArtifacts = this.#all(`
       SELECT DISTINCT a.id, a.relative_path FROM artifacts a WHERE a.id IN (
         SELECT ra.artifact_id FROM result_artifacts ra JOIN results r ON r.id = ra.result_id JOIN calls c ON c.id = r.call_id JOIN agents owner ON owner.id = c.agent_id WHERE owner.task_id IN (${placeholders})
@@ -3368,11 +3381,12 @@ export class Store {
       if (this.#count('SELECT COUNT(*) AS count FROM artifacts WHERE relative_path = ?', relativePath) === 0) orphanedPaths.add(relativePath)
     }
     const payload = { orphaned_artifact_paths: [...orphanedPaths], purged_calls: purgedCalls }
-    if (orphanedPaths.size > 0 || purgedCalls.length > 0) {
+    const cleanupId = orphanedPaths.size > 0 || purgedCalls.length > 0 ? id('purge') : null
+    if (cleanupId !== null) {
       this.#database.prepare('INSERT INTO purge_cleanups(id, project_id, executor_state_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(id('purge'), projectId, executorStateId, encodeJson(payload), now())
+        .run(cleanupId, projectId, executorStateId, encodeJson(payload), now())
     }
-    return payload
+    return { ...payload, cleanup_id: cleanupId }
   }
 
   #insertContextMessage(

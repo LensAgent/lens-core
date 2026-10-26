@@ -109,6 +109,23 @@ test('Pair file recovery clears the startup blocker through the existing watcher
   assert.equal(status, 200)
 })
 
+for (const unavailable of ['remote', 'local']) test(`an unavailable ${unavailable} Executor does not block Core readiness or unrelated API access`, async t => {
+  const f = await fixture(t)
+  f.config.localExecutor = { address: '127.0.0.1:55052', identityPath: 'config/local-identity.json' }
+  const probes = []
+  t.mock.method(ExecutorClient.prototype, 'health', async function () {
+    const endpoint = this.endpoint.address === f.config.localExecutor.address ? 'local' : 'remote'
+    probes.push(endpoint)
+    if (endpoint === unavailable) throw new Error('endpoint offline')
+    return { state_id: endpoint }
+  })
+  const runtime = await f.launch()
+  assert.deepEqual(probes.sort(), ['local', 'remote'])
+  assert.equal((await fetch(`${runtime.url}/health/ready`)).status, 200)
+  // An unpaired request still reaches ingress authorization instead of a global 503.
+  assert.notEqual((await fetch(`${runtime.url}/api/v1/executors`)).status, 503)
+})
+
 test('CLI exits nonzero when runtime shutdown fails', async t => {
   const f = await fixture(t)
   await mkdir(join(f.root, 'config'))

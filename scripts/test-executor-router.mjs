@@ -85,3 +85,48 @@ test('named Executors route exactly and missing IDs fail closed', async () => {
   assert.deepEqual(calls[0].workspacePaths, ['D:/Shared'])
   assert.throws(() => named.endpoint('removed-server'), { code: 'EXECUTOR_NOT_CONFIGURED' })
 })
+
+test('cleanup checks only its Workspace endpoints once and starts independent probes together', async () => {
+  const bindings = { r1: 'remote', r2: 'remote', l: 'local' }
+  const store = { workspaceOwner: () => ({ projectId: 'p' }), getWorkspace: (_, id) => ({ executor_id: bindings[id] }) }
+  const started = []
+  const release = []
+  const endpoint = id => ({ health: () => {
+    started.push(id)
+    return new Promise(resolve => release.push(() => resolve({ state_id: id })))
+  } })
+  const router = new ExecutorRouter(store, endpoint('remote'), endpoint('local'), new Map([['unrelated', { health: () => assert.fail('unrelated endpoint') }]]))
+  const checking = router.forWorkspaces(['r1', 'r2', 'l', 'r1'])
+  assert.deepEqual(started.sort(), ['local', 'remote'])
+  release.forEach(resolve => resolve())
+  const checked = await checking
+  assert.match(checked.stateId, /^workspace-v1:/)
+  assert.deepEqual(checked.workspaceBindings, { l: 'local', r1: 'remote', r2: 'remote' })
+})
+
+test('cleanup rejects rebinding both during identity lookup and before deleting history', async () => {
+  let binding = 'remote'
+  const store = { workspaceOwner: () => ({ projectId: 'p' }), getWorkspace: () => ({ executor_id: binding }) }
+  let rebindDuringHealth = true
+  const remote = { health: async () => {
+    if (rebindDuringHealth) binding = 'local'
+    return { state_id: 'remote-state' }
+  }, deleteCallHistory: () => assert.fail('rebound history must not be deleted') }
+  const router = new ExecutorRouter(store, remote, { health: async () => ({ state_id: 'local-state' }), deleteCallHistory: () => assert.fail('replacement endpoint') })
+  await assert.rejects(router.forWorkspaces(['workspace']), { code: 'EXECUTOR_STATE_CHANGED' })
+  binding = 'remote'
+  rebindDuringHealth = false
+  const checked = await router.forWorkspaces(['workspace'])
+  binding = 'local'
+  await assert.rejects(checked.deleteCallHistory('workspace', ['call']), { code: 'EXECUTOR_STATE_CHANGED' })
+})
+
+test('an endpoint failure stays local to its Workspace and the next call can recover', async () => {
+  const { router, invocation } = fixture()
+  let online = false
+  router.local.execute = async () => { if (!online) throw new Error('local offline'); return { content: { recovered: true } } }
+  await assert.rejects(router.execute(invocation), /local offline/)
+  assert.deepEqual((await router.execute({ ...invocation, workspaceId: 'r' })).content, { endpoint: 'remote' })
+  online = true
+  assert.deepEqual((await router.execute(invocation)).content, { recovered: true })
+})

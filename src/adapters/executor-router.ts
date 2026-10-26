@@ -7,6 +7,7 @@ import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { routedExecutorInputs, workspaceInputs } from '../runtime/tool-inputs.js'
 import { workspaceOutputs } from '../runtime/tool-outputs.js'
 import { structuredOutput } from '../runtime/tool-schema.js'
+import { SCOPED_CLEANUP_PREFIX, type ScopedCleanupExecutor } from '../runtime/cleanup.js'
 
 export type ExecutorId = string
 
@@ -63,20 +64,47 @@ export class ExecutorRouter implements CapabilityAdapter {
   }
 
   async health(): Promise<Json> {
-    const remote = await this.remote.health()
-    if (!this.local && this.additional.size === 0) return remote
-    const state = (value: Json): string => {
-      if (typeof value !== 'object' || value === null || !('state_id' in value) || typeof value.state_id !== 'string') fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is unavailable.')
-      return value.state_id
+    if (!this.local && this.additional.size === 0) return this.remote.health()
+    const endpoints = new Map([['remote', this.remote], ...this.additional])
+    if (this.local) endpoints.set('local', this.local)
+    const states = await Promise.all([...endpoints].map(async ([id, client]) => [id, stateId(await client.health())] as const))
+    return { state_id: digest(Object.fromEntries(states)) }
+  }
+
+  async forWorkspaces(workspaceIds: readonly string[]): Promise<ScopedCleanupExecutor> {
+    const workspaceBindings = Object.fromEntries([...new Set(workspaceIds)].sort().map(workspaceId => {
+      const workspace = this.store.workspaceOwner(workspaceId)
+      const executorId = this.store.getWorkspace(workspace.projectId, workspaceId).executor_id
+      if (typeof executorId !== 'string') fail('EXECUTOR_NOT_CONFIGURED', 409, 'Workspace Executor binding is invalid.')
+      return [workspaceId, executorId]
+    }))
+    const endpoints = new Map(Object.values(workspaceBindings).map(id => [id, this.endpoint(id)]))
+    const states = Object.fromEntries(await Promise.all([...endpoints].map(async ([id, client]) => [id, stateId(await client.health())] as const)))
+    const assertBinding = (workspaceId: string): ExecutorClient => {
+      const expected = workspaceBindings[workspaceId]
+      const workspace = this.store.workspaceOwner(workspaceId)
+      if (expected === undefined || this.store.getWorkspace(workspace.projectId, workspaceId).executor_id !== expected) {
+        fail('EXECUTOR_STATE_CHANGED', 409, 'The cleanup Workspace Executor binding changed.')
+      }
+      return endpoints.get(expected) as ExecutorClient
     }
-    const states: Record<string, Json> = { remote: state(remote) }
-    if (this.local) states.local = state(await this.local.health())
-    for (const [id, client] of this.additional) states[id] = state(await client.health())
-    return { state_id: digest(states) }
+    for (const workspaceId of Object.keys(workspaceBindings)) assertBinding(workspaceId)
+    return {
+      stateId: `${SCOPED_CLEANUP_PREFIX}${digest({ workspaceBindings, states })}`,
+      workspaceBindings,
+      // Keep the client that supplied the checked state identity. Never route a pending
+      // deletion to a new binding after an intervening asynchronous filesystem operation.
+      deleteCallHistory: async (workspaceId, callIds, signal) => assertBinding(workspaceId).deleteCallHistory(workspaceId, callIds, signal)
+    }
   }
 
   async deleteCallHistory(workspaceId: string, callIds: readonly string[]): Promise<Json> {
     const workspace = this.store.workspaceOwner(workspaceId)
     return this.workspace(workspace.projectId, workspaceId).deleteCallHistory(workspaceId, callIds)
   }
+}
+
+function stateId(value: Json): string {
+  if (typeof value !== 'object' || value === null || !('state_id' in value) || typeof value.state_id !== 'string' || value.state_id.length === 0) fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is unavailable.')
+  return value.state_id
 }

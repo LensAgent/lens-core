@@ -106,13 +106,17 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     additionalExecutors.set(id, client)
   }
   const executorRouter = new ExecutorRouter(store, executor, localExecutor, additionalExecutors)
-  try {
-    await executor.health()
-    await localExecutor?.health()
-  } catch (error) {
-    blockers.add('executor')
-    observability.record('executor', 'health', 'failed', 0, { error_code: errorCode(error) })
-  }
+  // Executor availability belongs to the Workspace operation that needs it. A failed
+  // startup probe must not latch Core into health-only mode after the endpoint recovers.
+  const executorEndpoints = new Map([['remote', executor], ...additionalExecutors])
+  if (localExecutor) executorEndpoints.set('local', localExecutor)
+  await Promise.all([...executorEndpoints].map(async ([executorId, client]) => {
+    const started = performance.now()
+    await client.health().then(
+      () => observability.record('executor', 'health', 'success', performance.now() - started, { executor_id: executorId }),
+      (error: unknown) => observability.record('executor', 'health', 'failed', performance.now() - started, { executor_id: executorId, error_code: errorCode(error) })
+    )
+  }))
   const scheduler = new Scheduler(config.current.config.concurrency)
   rollback.push(() => scheduler.close())
   const artifacts = new ArtifactStore(root, config.current.config.artifacts.directory, store, config.current.config.persistence?.contentStore?.mode ?? 'filesystem')
