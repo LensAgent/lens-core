@@ -132,3 +132,35 @@ test('Configured web policies admit both web tools while restricted network poli
     assert.throws(() => decidePolicy('workspace_write', effect), { code: 'POLICY_DENIED' })
   }
 })
+
+test('HTTP 200 login, challenge and script-shell pages report unusable content explicitly', async t => {
+  const cases = [
+    ['<html><head><title>Sign in</title></head><body><form><input type="password"></form></body></html>', 'requires_auth'],
+    ['<html><head><title>Just a moment...</title></head><body><div class="cf-chl-container">Check</div></body></html>', 'blocked'],
+    ['<html><head><title>Application</title></head><body><div id="root"></div><script src="app.js"></script></body></html>', 'requires_render'],
+    ['<html><body></body></html>', 'empty']
+  ]
+  const root = await server(t, (req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(cases[Number(req.url.slice(1))][0]) })
+  for (const [index, [, status]] of cases.entries()) {
+    const result = await invoke(`${root}/${index}`)
+    assert.equal(result.outcome, 'failed')
+    assert.equal(result.content.status, status)
+    assert.equal(result.errorCode, `WEB_FETCH_${status.toUpperCase()}`)
+  }
+})
+
+test('main content is extracted and complete long text stays in a readable artifact', async t => {
+  const text = '正文'.repeat(9000)
+  const root = await server(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end(`<html><nav>unrelated navigation</nav><main><h1>Guide</h1><p>${text}</p></main><footer>unrelated footer</footer></html>`)
+  })
+  const result = await invoke(root)
+  assert.equal(result.content.status, 'ok')
+  assert.equal(result.content.content_complete, false)
+  assert.ok(result.content.content.length <= 12000)
+  assert.ok(!result.content.content.includes('unrelated'))
+  assert.equal(result.artifacts[0].name, 'page-content')
+  assert.ok(result.artifacts[0].bytes.toString('utf8').includes(text))
+  assert.ok(result.content.continuation.includes('artifact_read'))
+})

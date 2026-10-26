@@ -106,8 +106,11 @@ export const executorOutputs = {
 } as const satisfies Record<keyof typeof executorInputs, TSchema>
 
 export const webOutputs = {
-  web_search: ToolObject({ query: text, provider: Type.Literal('exa'), content: text }),
-  web_fetch: ToolObject({ url: id, format: StringEnum(['text', 'markdown', 'html']), media_type: text, content: text })
+  web_search: ToolObject({ query: text, mode: Type.Literal('standalone'), content_kind: Type.Literal('search_summary'),
+    source_format: Type.Literal('embedded_text'), retrieved_at: text, content: text }),
+  web_fetch: ToolObject({ url: id, format: StringEnum(['text', 'markdown', 'html']), media_type: text, content: text,
+    status: StringEnum(['ok', 'requires_auth', 'blocked', 'requires_render', 'empty', 'unsupported_content']),
+    retrieved_at: text, content_complete: Type.Boolean(), continuation: Type.Optional(text) })
 } as const satisfies Record<keyof typeof webInputs, TSchema>
 
 export const lspOutput = ToolObject({ method: id, response: JsonValue, notifications: Type.Array(JsonValue), restarted: Type.Boolean() })

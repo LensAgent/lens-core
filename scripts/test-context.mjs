@@ -665,7 +665,7 @@ async function fixture(t) {
   config.roles.compactor.providerRouting.retryMaxAttempts = 1
   config.compaction = { summaryMaxTokens: 1000 }
   config.contextBudget = { outputReserveTokens: 100, safetyMarginTokens: 100 }
-  const registry = { find: () => undefined, list: () => [] }
+  const registry = { find: () => undefined, list: () => [], available: () => true }
   const profile = resolveProfile(config)
   let context = new ContextEngine(store, registry)
   const prepare = (window = 100000) => context.prepare(project.id, agent.id, config, window, profile)
