@@ -2,7 +2,7 @@ import { closeSync, fstatSync, openSync, readSync, writeFileSync, fsyncSync } fr
 import { mkdir, open, rename, rm, type FileHandle } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
-import { compressBytesAsync, decompressBytes, decompressBytesAsync } from './compression.js'
+import { compressBytesAsync, decompressBytesAsync } from './compression.js'
 import { beginStorageAccess, registerStorageWriter, assertRewriteCurrent } from './file-activity.js'
 
 export const LOG_MAGIC = Buffer.from('LENSZLG2', 'ascii')
@@ -100,7 +100,7 @@ export async function scanCompressedLog(path: string, consume: (bytes: Buffer) =
       const compressed = await readAt(file, compressedLength, position)
       if (compressed.length < compressedLength) return { rawBytes, incompleteTail: true }
       let decoded: Buffer
-      try { decoded = encoding === 0 ? compressed : observe ? decompressBytes(compressed, rawLength) : await decompressBytesAsync(compressed, rawLength) }
+      try { decoded = encoding === 0 ? compressed : await decompressBytesAsync(compressed, rawLength) }
       catch { throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Compressed log frame failed integrity verification.') }
       if (decoded.length !== rawLength) throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Compressed log frame length does not match.')
       rawBytes += rawLength
@@ -129,6 +129,33 @@ export async function readCompressedLines(path: string, maximumBytes: number) {
     rawBytes: decoded.rawBytes,
     incompleteTail: decoded.incompleteTail || end !== decoded.bytes.length
   }
+}
+
+/** Keep only one bounded record in memory while validating an arbitrarily long log. */
+export async function scanCompressedLines(path: string, consume: (line: string, bytes: number) => void, maximumLineBytes: number): Promise<{ rawBytes: number; incompleteTail: boolean }> {
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+  let pending: Buffer[] = []
+  let pendingBytes = 0
+  const state = await scanCompressedLog(path, chunk => {
+    let offset = 0
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf(10, offset)
+      const part = chunk.subarray(offset, newline === -1 ? chunk.length : newline)
+      pendingBytes += part.length
+      if (pendingBytes > maximumLineBytes) throw new CompressedLogError('COMPRESSED_LOG_LIMIT', 'A log record exceeds the decoded byte limit.')
+      pending.push(part)
+      if (newline === -1) break
+      const bytes = pending.length === 1 ? part : Buffer.concat(pending, pendingBytes)
+      let line: string
+      try { line = decoder.decode(bytes) }
+      catch { throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Compressed log contains invalid UTF-8.') }
+      consume(line.endsWith('\r') ? line.slice(0, -1) : line, pendingBytes)
+      pending = []
+      pendingBytes = 0
+      offset = newline + 1
+    }
+  })
+  return { rawBytes: state.rawBytes, incompleteTail: state.incompleteTail || pendingBytes > 0 }
 }
 
 /** Active writers must supply a guarded publisher; direct use requires a sealed file. */
