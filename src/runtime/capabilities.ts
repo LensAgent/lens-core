@@ -25,6 +25,7 @@ export interface RegisteredCapability {
   readonly definition: CapabilityDefinition
   readonly adapter: CapabilityAdapter
   readonly manifest: AdapterManifest
+  available?(): boolean
   effect?(argumentsValue: Json): EffectScope
   claims(context: ClaimContext): readonly ResourceClaim[]
 }
@@ -57,7 +58,11 @@ export class CapabilityRegistry {
   }
 
   list(): readonly CapabilityDefinition[] {
-    return [...this.#entries.values()].map((entry) => entry.definition).sort((left, right) => left.id.localeCompare(right.id))
+    return [...this.#entries.values()].filter(entry => entry.available?.() !== false).map((entry) => entry.definition).sort((left, right) => left.id.localeCompare(right.id))
+  }
+
+  available(capabilityId: string): boolean {
+    return this.#entries.get(capabilityId)?.available?.() !== false
   }
 
   /**
@@ -71,6 +76,7 @@ export class CapabilityRegistry {
    */
   catalog(): readonly Readonly<Record<string, Json>>[] {
     return [...this.#entries.values()]
+      .filter(entry => entry.available?.() !== false)
       .map((entry) => ({
         capability_id: entry.definition.id,
         kind: entry.definition.kind ?? 'tool',
@@ -172,6 +178,7 @@ export class CapabilityRegistry {
 
   #validated(capabilityId: string, argumentsValue: Json): Entry {
     const entry = this.#entry(capabilityId)
+    if (entry.available?.() === false) fail('CAPABILITY_DISABLED', 403, `Capability ${capabilityId} is disabled by the current configuration.`)
     if (!entry.validate(argumentsValue)) {
       failToolSchema(capabilityId, 'input', entry.validate.errors ?? [])
     }

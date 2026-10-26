@@ -24,6 +24,7 @@ import { compactionThreshold } from '../runtime/compaction.js'
 import { tokenEstimateVersion } from '../runtime/tokenizer.js'
 import { componentIdentity } from '../core/identity.js'
 import type { TaskAuditReader } from '../runtime/task-audit.js'
+import { resolveWebSearch } from '../runtime/web-settings.js'
 
 interface Dependencies {
   readonly taskAudit?: TaskAuditReader
@@ -969,6 +970,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
       const cache = effectivePromptCache(config, provider, model, resolveProfile(config, model.harnessProfile))
       return {
         model_reference: `${providerId}/${modelId}`,
+        web_search: resolveWebSearch(config, `${providerId}/${modelId}`),
         allowed_reasoning_efforts: allowed,
         default_reasoning_effort: allowed[0] ?? '',
         harness_profile_id: model.harnessProfile ?? '',

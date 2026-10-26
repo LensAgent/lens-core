@@ -166,11 +166,7 @@ export const executorInputs = {
 export const webInputs = {
   web_search: ToolObject({
     query: Type.String({ minLength: 1, maxLength: 4096, description: 'Public web search query, up to 4096 characters.' }),
-    num_results: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: 'Requested result count. Omit for 8.' })),
-    livecrawl: Type.Optional(StringEnum(['fallback', 'preferred'], { description: 'Whether live crawling is a fallback or preferred. Omit for fallback.' })),
-    type: Type.Optional(StringEnum(['auto', 'fast', 'deep'], { description: 'Search depth. Omit for auto.' })),
-    context_max_characters: Type.Optional(Type.Integer({ minimum: 1, maximum: 1048576,
-      description: 'Requested search context length in characters. Omit for 10000.' }))
+    num_results: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: 'Requested result count. Omit for 8.' }))
   }),
   web_fetch: ToolObject({
     url: identifier('Absolute HTTP(S) URL without embedded credentials.'),

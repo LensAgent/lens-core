@@ -8,6 +8,7 @@ import { parse, type ParseError } from 'jsonc-parser'
 import { fail, type Json } from '../core/domain.js'
 import { ConfigSchema, type HarnessConfig } from './schema.js'
 import { modelReasoningEfforts } from '../runtime/profile.js'
+import { resolveWebSearch } from '../runtime/web-settings.js'
 
 export interface ConfigSnapshot {
   readonly config: HarnessConfig
@@ -245,6 +246,7 @@ function semanticIssues(config: HarnessConfig): Json[] {
     if (!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(providerId)) issue(`/providers/${providerId}`, 'Provider ID is invalid.')
     if (provider.adapter === '@ai-sdk/openai-compatible' && provider.options.baseURL === undefined) issue(`/providers/${providerId}/options/baseURL`, 'OpenAI-compatible providers require baseURL.')
     for (const [modelId, model] of Object.entries(provider.models)) {
+      if (model.nativeWebSearch === true && provider.adapter === '@ai-sdk/openai-compatible') issue(`/providers/${providerId}/models/${modelId}/nativeWebSearch`, 'This adapter does not implement provider-native search.')
       if (modelReasoningEfforts(config, `${providerId}/${modelId}`).length === 0) issue(`/providers/${providerId}/models/${modelId}/reasoningEfforts`, 'Declare reasoningEfforts on the Model or its Provider.')
       if (modelId.length === 0 || modelId.includes('\n')) issue(`/providers/${providerId}/models/${modelId}`, 'Model ID is invalid.')
       if (model.harnessProfile !== undefined && !profiles.has(model.harnessProfile)) issue(`/providers/${providerId}/models/${modelId}/harnessProfile`, 'Model Harness Profile does not exist.')
@@ -377,6 +379,13 @@ function appliedHot(current: HarnessConfig, candidate: HarnessConfig): readonly 
 
 function unsupportedSettings(config: HarnessConfig): Json[] {
   const warnings: Json[] = []
+  for (const [providerId, provider] of Object.entries(config.providers)) {
+    for (const modelId of Object.keys(provider.models)) {
+      const web = resolveWebSearch(config, `${providerId}/${modelId}`)
+      if (web.unavailable_reason !== null) warnings.push({ path: `/providers/${providerId}/models/${modelId}`, code: 'WEB_NATIVE_UNAVAILABLE',
+        message: `Search mode ${web.mode} is not fully available for this model; native search support has not been declared.` })
+    }
+  }
   const warn = (path: string): void => { warnings.push({ path, code: 'CONFIG_NOT_IMPLEMENTED', message: 'This setting is accepted for existing files but does not control runtime behavior.' }) }
   if (config.capabilityInput !== undefined) warn('/capabilityInput')
   if (config.contextProjection !== undefined) warn('/contextProjection')

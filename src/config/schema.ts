@@ -164,12 +164,25 @@ export const ConfigSchema = Type.Object({
       harnessProfile: Type.Optional(Type.String({ minLength: 1 })),
       usageReliable: Type.Optional(Type.Boolean()),
       cacheSupported: Type.Optional(Type.Boolean()),
+      nativeWebSearch: Type.Optional(Type.Boolean()),
       promptCache: Type.Optional(PromptCache),
       // Legacy Provider flag; local PTC works without it.
       programmaticToolCallingSupported: Type.Optional(Type.Boolean())
     }, { additionalProperties: false }))
   }, { additionalProperties: false })),
   modelHarnessProfiles: Type.Optional(Type.Record(Type.String({ minLength: 1 }), ModelHarnessProfileSchema)),
+  web: Type.Optional(Type.Object({
+    search: Type.Optional(Type.Object({
+      mode: Type.Union([Type.Literal('none'), Type.Literal('native'), Type.Literal('standalone'), Type.Literal('both')]),
+      standalone: Type.Optional(Type.Object({
+        backend: Type.Literal('exa'),
+        livecrawl: Type.Optional(Type.Union([Type.Literal('fallback'), Type.Literal('preferred')])),
+        type: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('fast'), Type.Literal('deep')])),
+        contextMaxCharacters: Type.Optional(Type.Integer({ minimum: 1, maximum: 1048576 }))
+      }, { additionalProperties: false }))
+    }, { additionalProperties: false })),
+    fetch: Type.Optional(Type.Object({ enabled: Type.Boolean() }, { additionalProperties: false }))
+  }, { additionalProperties: false })),
   roles: Type.Object({ agent: Role, subagent: Role, compactor: Role, 'auto-review': Role }, { additionalProperties: false }),
   tokenizer: Type.Object({ mode: Type.Literal('universal_tel'), version: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
   policyPresets: Type.Record(Type.String({ minLength: 1 }), Type.Object({

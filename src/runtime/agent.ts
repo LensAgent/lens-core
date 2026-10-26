@@ -468,6 +468,7 @@ export class AgentRuntime {
   #modelTools(projectId: string, agentId: string, loadedOnly = true): readonly ModelTool[] {
     return this.store.listCapabilities(projectId, agentId)
       .filter((entry) => !loadedOnly || entry.loaded === true)
+      .filter((entry) => this.registry.available(string(entry.capability_id)))
       .flatMap((entry) => {
         const capabilityId = string(entry.capability_id)
         const definition = this.registry.find(capabilityId)

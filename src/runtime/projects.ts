@@ -97,7 +97,7 @@ export class ProjectRuntimes {
   #build(projectId: string): ProjectRuntime {
     const registry = new CapabilityRegistry(this.target)
     for (const capability of this.sharedCapabilities) registry.register(capability)
-    for (const capability of webCapabilities()) registry.register(capability)
+    for (const capability of webCapabilities(() => this.config.current.config)) registry.register(capability)
     const context = new ContextEngine(this.store, registry)
     const calls = new CallRuntime(this.store, registry, this.scheduler, this.artifacts, this.events)
     const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshSkills())
