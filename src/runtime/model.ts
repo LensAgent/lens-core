@@ -62,12 +62,21 @@ export class AiModelGateway implements ModelGateway {
     if (providerConfig === undefined || modelConfig === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
     assertProviderManifest(providerManifest(config, providerId), request.model, this.target)
     const requestId = randomUUID()
-    const report = this.audit === undefined ? undefined : (event: Readonly<Record<string, unknown>>): void => {
-      this.audit?.append({ ...event, model_request_id: requestId, context: request.auditContext ?? null,
-        provider_id: providerId, model_id: modelConfig.wireModel ?? modelId,
-        input_manifest: request.messages.map(message => ({ role: message.role, context_item_id: message.contextItemId ?? null,
-          content_sha256: sha256(message.content), content_bytes: Buffer.byteLength(message.content),
-          tool_call_id: message.toolCallId ?? null, images: message.images ?? [] })) })
+    const audit = this.audit
+    const inputManifest = audit === undefined ? undefined : request.messages.map(message => ({
+      role: message.role, context_item_id: message.contextItemId ?? null,
+      content_sha256: sha256(message.content), content_bytes: Buffer.byteLength(message.content),
+      tool_call_id: message.toolCallId ?? null, images: message.images ?? []
+    }))
+    const auditState = { failed: false }
+    const report = audit === undefined ? undefined : async (event: Readonly<Record<string, unknown>>): Promise<void> => {
+      try {
+        await audit.append({ ...event, model_request_id: requestId, context: request.auditContext ?? null,
+          provider_id: providerId, model_id: modelConfig.wireModel ?? modelId, input_manifest: inputManifest })
+      } catch (error) {
+        auditState.failed = true
+        throw error
+      }
     }
     const resolved = createModel(providerId, modelConfig.wireModel ?? modelId, providerConfig, compiled.bodyOptions, report)
     const names = new Map<string, string>()
@@ -94,6 +103,7 @@ export class AiModelGateway implements ModelGateway {
       abortSignal: request.signal
     })
     let streamCompleted = false
+    let streamFailed = false
     try {
     let ordinal = 0
     let finishReason: string | undefined
@@ -171,12 +181,19 @@ export class AiModelGateway implements ModelGateway {
     // JSON serialization removes SDK optional undefined fields without interpreting opaque metadata.
     const response = JSON.parse(JSON.stringify({ route: responseRoute(providerId, providerConfig, modelId), content })) as ModelResponse
     assertReasoningState(response, providerConfig.adapter, resolveProfile(config, modelConfig.harnessProfile))
-    report?.({ event_type: 'model_stream_completed', outcome: 'validated_response', finish_reason: finishReason })
+    await report?.({ event_type: 'model_stream_completed', outcome: 'validated_response', finish_reason: finishReason })
     streamCompleted = true
     yield { type: 'response', response }
     yield { type: 'end', reason: finishReason }
+    } catch (error) {
+      streamFailed = true
+      if (!auditState.failed) {
+        try { await report?.({ event_type: 'model_stream_incomplete', outcome: 'unknown', cancelled: request.signal.aborted }) }
+        catch (auditError) { throw new AggregateError([error, auditError], 'Model stream failed and audit persistence failed.', { cause: error }) }
+      }
+      throw error
     } finally {
-      if (!streamCompleted) report?.({ event_type: 'model_stream_incomplete', outcome: 'unknown', cancelled: request.signal.aborted })
+      if (!streamCompleted && !streamFailed && !auditState.failed) await report?.({ event_type: 'model_stream_incomplete', outcome: 'unknown', cancelled: request.signal.aborted })
     }
   }
 }
@@ -352,7 +369,7 @@ interface ProviderModel {
   readonly model: LanguageModel
 }
 
-function createModel(providerId: string, modelId: string, config: ConfigRuntime['current']['config']['providers'][string], bodyOptions: Readonly<Record<string, Json>>, report?: (event: Readonly<Record<string, unknown>>) => void): ProviderModel {
+function createModel(providerId: string, modelId: string, config: ConfigRuntime['current']['config']['providers'][string], bodyOptions: Readonly<Record<string, Json>>, report?: (event: Readonly<Record<string, unknown>>) => Promise<void>): ProviderModel {
   const apiKey = resolveSecret(config.options.apiKey)
   // Effort is user-owned. SDK enums must not reject or transform it before the
   // endpoint sees it. Preserve other SDK-generated fields, headers and cancellation.
@@ -367,15 +384,22 @@ function createModel(providerId: string, modelId: string, config: ConfigRuntime[
     const transportId = randomUUID()
     const base = { transport_id: transportId, destination_origin: destination.origin,
       destination_path_sha256: sha256(destination.pathname), body_sha256: sha256(serialized), body_bytes: Buffer.byteLength(serialized) }
-    report?.({ ...base, event_type: 'model_send_started' })
+    await report?.({ ...base, event_type: 'model_send_started' })
     let response: Response
     try { response = await fetch(url, { ...init, body: serialized, redirect: 'error' }) }
     catch (error) {
-      report?.({ ...base, event_type: 'model_send_failed', outcome: 'unknown' })
+      try { await report?.({ ...base, event_type: 'model_send_failed', outcome: 'unknown' }) }
+      catch (auditError) { throw new AggregateError([error, auditError], 'Model transport failed and audit persistence failed.', { cause: error }) }
       throw error
     }
-    report?.({ ...base, event_type: 'model_response_headers', status: response.status,
-      outcome: 'headers_received_stream_not_confirmed' })
+    try {
+      await report?.({ ...base, event_type: 'model_response_headers', status: response.status,
+        outcome: 'headers_received_stream_not_confirmed' })
+    } catch (auditError) {
+      try { await response.body?.cancel(auditError) }
+      catch (cancelError) { throw new AggregateError([auditError, cancelError], 'Model audit persistence failed and the response could not be cancelled.', { cause: auditError }) }
+      throw auditError
+    }
     return response
   }) satisfies typeof fetch }
   if (config.adapter === '@ai-sdk/openai') {

@@ -3,11 +3,12 @@ import { mkdirSync } from 'node:fs'
 import { rename } from 'node:fs/promises'
 import { beginStorageAccess } from '../store/file-activity.js'
 import { dirname } from 'node:path'
-import { appendCompressedLogSync } from '../store/compressed-log.js'
+import { appendCompressedLog } from '../store/compressed-log.js'
 
 /** Core-reported transport evidence. Never implies a headquarters gateway receipt. */
 export class ModelAuditLog {
-  #failed = false
+  #failure: Error | undefined
+  #tail: Promise<void> = Promise.resolve()
   #sequence = 0
   #previous: string | null = null
   #closing: Promise<void> | undefined
@@ -20,19 +21,24 @@ export class ModelAuditLog {
     mkdirSync(dirname(path), { recursive: true })
   }
 
-  append(event: Readonly<Record<string, unknown>>): void {
-    if (this.#failed || this.#closing !== undefined) throw new Error('Model audit storage is unavailable.')
-    try {
+  /** Callers await durable acknowledgement before proceeding to the next model event. */
+  append(event: Readonly<Record<string, unknown>>): Promise<void> {
+    if (this.#failure !== undefined) return Promise.reject(this.#failure)
+    if (this.#closing !== undefined) return Promise.reject(new Error('Model audit storage is closed.'))
+    const operation = this.#tail.then(async () => {
+      if (this.#failure !== undefined) throw this.#failure
       const record = { ...event, schema_version: 1, source: 'core_reported', segment_id: this.segmentId,
         sequence: this.#sequence + 1, recorded_at: new Date().toISOString(), previous_hash: this.#previous }
       const hash = sha256(JSON.stringify(record))
-      appendCompressedLogSync(this.path, Buffer.from(`${JSON.stringify({ ...record, hash })}\n`))
+      await appendCompressedLog(this.path, Buffer.from(`${JSON.stringify({ ...record, hash })}\n`), true)
       this.#previous = hash
       this.#sequence += 1
-    } catch (error) {
-      this.#failed = true
-      throw error
-    }
+    }).catch((error: unknown) => {
+      this.#failure = error instanceof Error ? error : new Error('Model audit storage failed.', { cause: error })
+      throw this.#failure
+    })
+    this.#tail = operation.catch(() => {})
+    return operation
   }
 
   async #seal(): Promise<void> {
@@ -42,7 +48,10 @@ export class ModelAuditLog {
   }
 
   close(): Promise<void> {
-    this.#closing ??= this.#sequence === 0 || this.#failed ? Promise.resolve() : this.#seal()
+    this.#closing ??= this.#tail.then(async () => {
+      if (this.#failure !== undefined) throw this.#failure
+      if (this.#sequence > 0) await this.#seal()
+    })
     return this.#closing
   }
 }

@@ -16,7 +16,7 @@ async function fixture() {
   const path = join(directory, 'segment.active.zlog')
   const log = new ModelAuditLog(path)
   for (const [projectId, taskId] of [['p1', 't1'], ['p2', 't1'], ['p1', 't2'], ['p1', 't1']]) {
-    log.append({ event_type: 'model_send_started', context: { projectId, taskId } })
+    await log.append({ event_type: 'model_send_started', context: { projectId, taskId } })
   }
   return { directory, path, log, reader: new TaskAuditReader(directory) }
 }
@@ -43,7 +43,7 @@ test('sealed audit reblocking preserves hash chains and existing pagination curs
   await log.close()
   const next = await reader.query('p1', 't1', 1, first.next_cursor)
   assert.equal(next.items[0].sequence, 4)
-  assert.throws(() => log.append({ event_type: 'late' }))
+  await assert.rejects(log.append({ event_type: 'late' }))
 })
 
 test('a truncated sealed audit segment is corruption rather than an incomplete active tail', async () => {
