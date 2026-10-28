@@ -21,6 +21,7 @@ import { Scheduler } from '../src/runtime/scheduler.ts'
 import { CallRuntime } from '../src/runtime/calls.ts'
 import { compactionRange } from '../src/runtime/compaction.ts'
 import { webCapabilities } from '../src/adapters/web.ts'
+import { authorityAllows } from '../src/contracts/authorization.ts'
 
 const { URL, AbortController, structuredClone } = globalThis
 const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
@@ -96,14 +97,14 @@ async function fixture(t, c, web = false) {
   const agent = createAgent()
   const registry = new CapabilityRegistry(adapterTarget('node'))
   let runtime
-  function start(gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))) {
+  function start(gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node')), authorize) {
     const kernel = new KernelAdapter(store, registry, {}, () => {}, async () => ({}), async () => ({}))
     if (registry.list().length === 0) {
       for (const capability of kernelCapabilities(kernel)) registry.register(capability)
       if (web) for (const capability of webCapabilities(() => c)) registry.register(capability)
     }
     const calls = new CallRuntime(store, registry, new Scheduler({ instanceMax: 2, perStepMax: 2, perAdapterMax: 2 }), { save: async () => [] }, events)
-    runtime = new AgentRuntime(store, { current: { config: c, digest: 'test' } }, new ContextEngine(store, registry), gateway, registry, calls, {}, events)
+    runtime = new AgentRuntime(store, { current: { config: c, digest: 'test' } }, new ContextEngine(store, registry), gateway, registry, calls, {}, events, undefined, authorize)
     return runtime
   }
   t.after(async () => { await runtime?.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
@@ -114,8 +115,9 @@ async function fixture(t, c, web = false) {
   }
 }
 
-async function run(f, runtime, text = 'test') {
-  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, text)
+async function run(f, runtime, text = 'test', authorization) {
+  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, text, undefined,
+    authorization === undefined ? undefined : { clientId: authorization.clientId, key: text, operation: 'message', digest: text, authorization })
   runtime.wake(f.project.id, f.agent.id)
   for (let i = 0; i < 400; i++) {
     const state = f.store.getRun(f.project.id, queued.run.id)
@@ -378,4 +380,56 @@ test('native search errors remain provider results and unfinished native calls f
       assert.equal(response.content.find(part => part.type === 'tool-result').output.type, 'error-json')
     } else assert.equal(outcome.error_code, 'MODEL_RESPONSE_INCOMPLETE')
   }
+})
+
+test('a Run without originating authority is rejected before invoking its model', async t => {
+  const api = await endpoint(t, res => anthropic(res, [{ type: 'text', text: 'unexpected' }]))
+  const f = await fixture(t, config(api.baseURL))
+  const result = await run(f, f.start(undefined, value => value))
+  assert.equal(result.outcome, 'failed')
+  assert.equal(result.error_code, 'AUTHORITY_REQUIRED')
+  assert.equal(api.requests.length, 0)
+})
+
+test('provider-native search requires the originating principal network permission', async t => {
+  const api = await endpoint(t, res => anthropic(res, [{ type: 'text', text: 'unexpected' }]))
+  const c = config(api.baseURL)
+  c.web = { search: { mode: 'native' } }
+  c.providers.openai.models['gpt-5'].nativeWebSearch = true
+  const f = await fixture(t, c, true)
+  const authorization = { clientId: 'client-a', authEpoch: 1, policyRevision: 1, permissions: ['run.start', 'project.read'], projectIds: [f.project.id] }
+  const runtime = f.start(undefined, (value, permission, projectId) => {
+    if (!authorityAllows(value, permission, projectId)) throw Object.assign(new Error('permission denied'), { code: 'PERMISSION_DENIED' })
+    return value
+  })
+  const result = await run(f, runtime, 'search', authorization)
+  assert.equal(result.outcome, 'failed')
+  assert.equal(result.error_code, 'PERMISSION_DENIED')
+  assert.equal(api.requests.length, 0)
+})
+
+test('model output after authority revocation cannot be published as a successful response', async t => {
+  const c = config('http://127.0.0.1:1')
+  const f = await fixture(t, c)
+  let revoked = false, requests = 0
+  const gateway = {
+    resolve: () => ({ profile: resolveProfile(c), contextWindowTokens: 100000 }),
+    async *stream() {
+      requests++
+      revoked = true
+      yield { type: 'text', text: 'must not publish' }
+      yield { type: 'end', reason: 'stop' }
+    }
+  }
+  const runtime = f.start(gateway, authority => {
+    if (revoked) throw Object.assign(new Error('revoked'), { code: 'AUTHORIZATION_REVOKED' })
+    return authority
+  })
+  const authorization = { clientId: 'client-a', authEpoch: 1, policyRevision: 1,
+    permissions: ['run.start', 'project.read'], projectIds: [f.project.id] }
+  const result = await run(f, runtime, 'start', authorization)
+  assert.equal(result.outcome, 'failed')
+  assert.equal(result.error_code, 'AUTHORIZATION_REVOKED')
+  assert.equal(requests, 1)
+  assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(item => item.content.includes('must not publish')))
 })

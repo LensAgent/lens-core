@@ -1,3 +1,5 @@
+import type { RunAuthority } from './authorization.js'
+
 export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json }
 
 export type RunState = 'READY' | 'RUNNING' | 'WAITING' | 'TERMINAL'
@@ -15,6 +17,7 @@ export interface TrustedIngress {
   readonly clientId: string
   readonly transport: 'http' | 'https'
   readonly correlationId: string
+  readonly authorization?: RunAuthority
 }
 
 export interface EntityRef {

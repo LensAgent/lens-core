@@ -113,6 +113,17 @@ test('configured retry recovers malformed response; valid denial does not retry'
   assert.equal(denied.requests.length, 1)
 })
 
+test('review revalidates authority before retrying a provider', async () => {
+  let revoked = false
+  const f = fixture(async function* () { revoked = true; yield* output({}) })
+  f.config.roles['auto-review'].providerRouting.retryMaxAttempts = 2
+  const result = await f.reviewer.review('task', call, signal(), context, undefined, () => {
+    if (revoked) throw new Error('revoked')
+  })
+  assert.equal(result.status, 'failed')
+  assert.equal(f.requests.length, 1)
+})
+
 async function storage(t) {
   const root = await mkdtemp(join(tmpdir(), 'lens-review-'))
   const db = openDatabase(root, 'test.db')

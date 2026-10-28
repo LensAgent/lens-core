@@ -34,7 +34,7 @@ export function reviewFailure(error_code: string, rationale: string): AutoReview
 export class AutoReviewer {
   constructor(readonly gateway: AiModelGateway, readonly config: ConfigRuntime) {}
 
-  async review(goal: string, call: Document, signal: AbortSignal, context: ReviewContext, auditContext?: ModelRequest['auditContext']): Promise<AutoReviewResult> {
+  async review(goal: string, call: Document, signal: AbortSignal, context: ReviewContext, auditContext?: ModelRequest['auditContext'], authorize?: () => void): Promise<AutoReviewResult> {
     signal.throwIfAborted()
     const snapshot = this.config.current
     const role = snapshot.config.roles['auto-review']
@@ -75,8 +75,10 @@ export class AutoReviewer {
           const consume = async (): Promise<AutoReviewResult> => {
             let response = ''
             let finished = false
+            authorize?.()
             for await (const event of this.gateway.stream({ model, ...(auditContext === undefined ? {} : { auditContext }), reasoningEffort: resolveReasoningEffort(snapshot.config, model, role.modelReasoningEffort), maxOutputTokens: 1024, signal: controller.signal, tools: [], toolChoice: 'none', messages }, snapshot.config)) {
               controller.signal.throwIfAborted()
+              authorize?.()
               if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') throw new Error('Reviewer attempted tool use.')
               if (event.type === 'text') response += event.text
               if (Buffer.byteLength(response) > 16384) throw new Error('Review output exceeds limit.')

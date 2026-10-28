@@ -23,6 +23,7 @@ import { derivePreparationDiagnostics } from './diagnostics.js'
 import { compactionRange, compactionThreshold } from './compaction.js'
 import type { EventBus } from './events.js'
 import { ModelRetryBudget } from './model-retry.js'
+import type { AccessPermission, AuthorityValidator, RunAuthority } from '../contracts/authorization.js'
 
 interface ToolBlock {
   readonly ordinal: number
@@ -47,6 +48,7 @@ interface PtcState {
   readonly maxToolCalls: number
   readonly providerCalls: Map<string, string>
   readonly rootCallIds: Set<string>
+  authorization?: RunAuthority
   nestedCount: number
 }
 
@@ -60,6 +62,7 @@ export interface SubagentCreateInput {
   readonly initialMessage?: string
   readonly compactFocus?: string
   readonly ingress?: IngressCommand
+  readonly authorization?: RunAuthority
 }
 
 export class AgentRuntime {
@@ -77,7 +80,8 @@ export class AgentRuntime {
     readonly calls: CallRuntime,
     readonly reviewer: AutoReviewer,
     readonly events: EventBus,
-    readonly refreshCapabilities: () => void = () => {}
+    readonly refreshCapabilities: () => void = () => {},
+    readonly authorize?: AuthorityValidator
   ) {}
 
   wake(projectId: string, agentId: string): void {
@@ -120,26 +124,30 @@ export class AgentRuntime {
     await Promise.allSettled(this.#running.values())
   }
 
-  async compact(projectId: string, agentId: string, expectedContextRevision: number, focus: string | undefined, signal: AbortSignal): Promise<Document> {
+  async compact(projectId: string, agentId: string, expectedContextRevision: number, focus: string | undefined, signal: AbortSignal, authorization?: RunAuthority): Promise<Document> {
+    this.#authorizeModel(projectId, null, authorization)
     const agent = this.store.getAgent(projectId, agentId)
     if (agent.context_revision !== expectedContextRevision) fail('REVISION_CONFLICT', 409, 'The Context changed before Compaction.')
     if (agent.state !== 'IDLE') fail('AGENT_BUSY', 409, 'The Agent must be idle before manual Compaction.')
     const snapshot = this.config.current
     const selected = this.gateway.resolve(string(agent.model), snapshot.config)
     const prepared = this.context.prepare(projectId, agentId, snapshot.config, selected.contextWindowTokens, selected.profile)
-    return this.#compact(projectId, agentId, null, prepared, snapshot, signal, focus)
+    return this.#compact(projectId, agentId, null, prepared, snapshot, signal, focus, authorization)
   }
 
-  async compactFromTool(projectId: string, agentId: string, focus: string | undefined, signal: AbortSignal): Promise<Document> {
+  async compactFromTool(projectId: string, agentId: string, focus: string | undefined, signal: AbortSignal, authorization?: RunAuthority): Promise<Document> {
+    this.#authorizeModel(projectId, null, authorization)
     const agent = this.store.getAgent(projectId, agentId)
     const snapshot = this.config.current
     const selected = this.gateway.resolve(string(agent.model), snapshot.config)
     const prepared = this.context.prepare(projectId, agentId, snapshot.config, selected.contextWindowTokens, selected.profile)
-    return this.#compact(projectId, agentId, null, prepared, snapshot, signal, focus)
+    return this.#compact(projectId, agentId, null, prepared, snapshot, signal, focus, authorization)
   }
 
   async createSubagent(projectId: string, input: SubagentCreateInput, signal: AbortSignal): Promise<Document> {
     const parent = this.store.getAgent(projectId, input.parentAgentId)
+    let authorization = this.store.inheritAgentAuthority(projectId, input.parentAgentId, input.authorization ?? input.ingress?.authorization)
+    authorization = this.#authorizeModel(projectId, null, authorization)
     const snapshot = this.config.current
     const role = snapshot.config.roles.subagent
     const model = input.model ?? role.model
@@ -165,13 +173,14 @@ export class AgentRuntime {
         compactCoveredItemIds = range.ids
         const covered = new Set(range.ids)
         compactRetainedItemIds = prepared.fullMessages.flatMap((message) => message.contextItemId !== undefined && !covered.has(message.contextItemId) ? [message.contextItemId] : [])
-        compactSummary = await this.#summarize(projectId, input.parentAgentId, null, prepared, range.messages, snapshot, signal, input.compactFocus)
+        compactSummary = await this.#summarize(projectId, input.parentAgentId, null, prepared, range.messages, snapshot, signal, input.compactFocus, authorization)
       } catch (error) {
         if (code(error) !== 'COMPACTION_NOT_NEEDED') throw error
         forkContext = 'full'
       }
     }
     signal.throwIfAborted()
+    authorization = this.#authorizeModel(projectId, null, this.store.inheritAgentAuthority(projectId, input.parentAgentId, authorization))
     const created = this.store.createSubagent(projectId, input.parentAgentId, {
       name: input.name,
       model,
@@ -190,6 +199,7 @@ export class AgentRuntime {
       ...(compactSummary === undefined ? {} : { compactSummary }),
       ...(input.initialPrompt === undefined ? {} : { initialPrompt: input.initialPrompt }),
       ...(input.initialMessage === undefined ? {} : { initialMessage: input.initialMessage }),
+      ...(authorization === undefined ? {} : { authorization }),
       ...(input.ingress === undefined ? {} : { ingress: input.ingress })
     })
     const agent = created.agent
@@ -209,6 +219,7 @@ export class AgentRuntime {
       try {
         for (let stepCount = 0; stepCount < 64; stepCount += 1) {
           signal.throwIfAborted()
+          this.#authorizeModel(projectId, stepId)
           this.refreshCapabilities()
           consumedPending.push(...this.store.consumePendingForStep(projectId, stepId))
           const agent = this.store.getAgent(projectId, agentId)
@@ -222,6 +233,8 @@ export class AgentRuntime {
             if (prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) fail('CONTEXT_TOO_LARGE', 413, 'Context remains over the model input limit after Compaction.')
           }
           const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending)
+          signal.throwIfAborted()
+          this.#authorizeModel(projectId, stepId)
           // Later compaction failures must not requeue input already handled by this sample.
           consumedPending.length = 0
           const toolCalls = sample.tools.map(entry => ({ id: entry.providerId, name: entry.name, arguments: entry.arguments }))
@@ -279,6 +292,7 @@ export class AgentRuntime {
     let lastError: unknown
     for (const model of candidates) {
       if (!await retries.enter(model, signal)) continue
+      this.#authorizeModel(projectId, stepId)
       const pending = this.store.consumePendingForStep(projectId, stepId)
       if (pending.length > 0) {
         consumedPending.push(...pending)
@@ -294,6 +308,7 @@ export class AgentRuntime {
       const web = resolveWebSearch(configSnapshot.config, model)
       const searchPolicy = this.store.listCapabilities(projectId, string(agent.id)).find(entry => entry.capability_id === 'web_search')?.policy
       const nativeWebSearch = authorizeNativeSearch(configSnapshot.config, model, searchPolicy)
+      if (nativeWebSearch) this.#authorizeModel(projectId, stepId, undefined, 'network.use')
       const tools = manifestTools
       const reasoningEffort = resolveReasoningEffort(configSnapshot.config, model, string(agent.model_reasoning_effort))
       const maximumOutputTokens = configSnapshot.config.contextBudget?.outputReserveTokens ?? 4096
@@ -413,7 +428,12 @@ export class AgentRuntime {
       let contentStarted = false
       const observation = attemptObservation()
       try {
+        this.#authorizeModel(projectId, stepId)
+        if (nativeWebSearch) this.#authorizeModel(projectId, stepId, undefined, 'network.use')
         for await (const event of this.gateway.stream(request, configSnapshot.config, compiled)) {
+          signal.throwIfAborted()
+          this.#authorizeModel(projectId, stepId)
+          if (nativeWebSearch) this.#authorizeModel(projectId, stepId, undefined, 'network.use')
           observation.observe(event)
           if (event.type === 'text') {
             contentStarted = true
@@ -580,6 +600,8 @@ export class AgentRuntime {
 
   async #reviewCall(projectId: string, call: Document, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted()
+    const authorize = (): void => { this.#authorizeModel(projectId, string(call.step_id)) }
+    authorize()
     const callId = string(call.id)
     const agentId = string(call.agent_id)
     const context = this.store.autoReviewContext(projectId, agentId)
@@ -591,11 +613,12 @@ export class AgentRuntime {
     const evidence = [...context.evidence, { capability_description: definition.description, input_schema: jsonValue(definition.inputSchema) }]
     let review = await this.reviewer.review(goal, call, signal, { ...context, evidence }, {
       projectId, taskId: string(this.store.getAgent(projectId, agentId).task_id), agentId, callId, purpose: 'auto-review'
-    }).catch(() => {
+    }, authorize).catch(() => {
       signal.throwIfAborted()
       return reviewFailure('AUTO_REVIEW_FAILED', 'Auto review could not complete; user approval is required.')
     })
     signal.throwIfAborted()
+    authorize()
     const current = this.store.getCall(projectId, callId)
     if (current.state !== 'WAITING' || current.wait_reason !== 'policy_review' || current.revision !== call.revision) return
     const latest = this.store.autoReviewContext(projectId, agentId)
@@ -647,6 +670,7 @@ export class AgentRuntime {
       attemptId: string(root.attempt_id), stepId: string(root.step_id),
       agent: this.store.getAgent(invocation.projectId, invocation.agentId), capabilityIds,
       maxToolCalls: limits?.maxToolCalls ?? 32,
+      ...(invocation.authorization === undefined ? {} : { authorization: invocation.authorization }),
       providerCalls: new Map([[invocation.callId, invocation.callId]]), rootCallIds: new Set([invocation.callId]), nestedCount: 0
     }
     const imageArtifacts = new Set<string>()
@@ -689,6 +713,8 @@ export class AgentRuntime {
     if (parentCallId === undefined || !state.rootCallIds.has(parentCallId) || this.store.getCall(projectId, parentCallId).state !== 'RUNNING') {
       return { error_code: 'CALL_STATE_CONFLICT' }
     }
+    const authorization = this.#authorizeModel(projectId, null, state.authorization)
+    if (authorization !== undefined) state.authorization = authorization
     const existing = state.providerCalls.get(input.providerCallId)
     if (existing !== undefined) return this.#ptcResult(projectId, existing, signal)
     if (state.nestedCount >= state.maxToolCalls) return { error_code: 'CALL_ARGUMENTS_INVALID', reason: 'PTC tool call limit exceeded.' }
@@ -722,6 +748,7 @@ export class AgentRuntime {
       attemptId: state.attemptId,
       partitionId: string(partition.id),
       parentCallId,
+      ...(authorization === undefined ? {} : { authorization }),
       source: 'program',
       capabilityId: input.capabilityId,
       providerCallId: input.providerCallId,
@@ -763,17 +790,18 @@ export class AgentRuntime {
     }
   }
 
-  async #compact(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string): Promise<Document> {
+  async #compact(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority): Promise<Document> {
     const range = compactionRange(prepared)
-    const summary = await this.#summarize(projectId, agentId, stepId, prepared, range.messages, configSnapshot, signal, focus)
+    const summary = await this.#summarize(projectId, agentId, stepId, prepared, range.messages, configSnapshot, signal, focus, authorization)
     signal.throwIfAborted()
+    this.#authorizeModel(projectId, stepId, authorization)
     const result = this.store.compactContext(projectId, agentId, summary, range.ids, prepared.sourceRevision, focus, Number(prepared.source.agent.revision))
     const selected = this.gateway.resolve(string(prepared.source.agent.model), configSnapshot.config)
     this.context.prepare(projectId, agentId, configSnapshot.config, selected.contextWindowTokens, selected.profile)
     return result
   }
 
-  async #summarize(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, sourceMessages: readonly ModelMessage[], configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string): Promise<string> {
+  async #summarize(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, sourceMessages: readonly ModelMessage[], configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority): Promise<string> {
     const role = configSnapshot.config.roles.compactor
     if (role.model === null) fail('CONFIG_INVALID', 503, 'The compactor role requires a model.')
     const primary = role.model
@@ -849,7 +877,9 @@ export class AgentRuntime {
       let finishReason: string | undefined
       const observation = attemptObservation()
       try {
+        this.#authorizeModel(projectId, stepId, authorization)
         for await (const event of this.gateway.stream({ ...request, auditContext: { projectId, taskId: string(this.store.getAgent(projectId, agentId).task_id), agentId, attemptId, purpose: 'compaction' } }, configSnapshot.config, compiled)) {
+          this.#authorizeModel(projectId, stepId, authorization)
           observation.observe(event)
           if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') fail('COMPACTION_RESPONSE_INVALID', 502, 'The Compactor must not call tools.')
           if (event.type === 'text') summary += event.text
@@ -875,6 +905,13 @@ export class AgentRuntime {
     fail('COMPACTION_FAILED', 503, 'All Compactor routes failed.', { reason: lastError instanceof Error ? lastError.message : String(lastError) })
   }
 
+  #authorizeModel(projectId: string, stepId: string | null, authorization?: RunAuthority, permission: AccessPermission = 'run.start'): RunAuthority | undefined {
+    const authority = stepId === null ? authorization : this.store.stepAuthority(projectId, stepId)
+    if (this.authorize === undefined) return authority
+    if (authority === undefined) fail('AUTHORITY_REQUIRED', 403, 'This Run has no originating authorization. Submit new input from an authenticated client.')
+    return this.authorize(authority, permission, projectId)
+  }
+
   #terminateCurrent(projectId: string, agentId: string, error: unknown): void {
     const runs = this.store.listRuns(projectId, agentId, { limit: 1 }).items
     const run = runs[0]
@@ -882,6 +919,7 @@ export class AgentRuntime {
     const steps = this.store.listSteps(projectId, string(run.id), { limit: 1 }).items
     const step = steps[0]
     if (step !== undefined && step.state !== 'TERMINAL') this.store.finishStep(projectId, string(step.id), 'failed', code(error))
+    else if (run.state === 'READY') this.store.rejectReadyRun(projectId, string(run.id), code(error), reason(error) ?? code(error))
   }
 }
 

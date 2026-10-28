@@ -8,6 +8,8 @@ import type { EventBus } from './events.js'
 import { storeOutput } from './results.js'
 import { digest } from '../core/codec.js'
 import { schemaFailureContent } from './tool-schema-errors.js'
+import type { AccessPermission, AuthorityValidator, RunAuthority } from '../contracts/authorization.js'
+import { ExecutorClient } from '../adapters/executor.js'
 
 export class CallRuntime {
   readonly #running = new Map<string, Promise<void>>()
@@ -20,7 +22,8 @@ export class CallRuntime {
     readonly registry: CapabilityRegistry,
     readonly scheduler: Scheduler,
     readonly artifacts: ArtifactStore,
-    readonly events: EventBus
+    readonly events: EventBus,
+    readonly authorize?: AuthorityValidator
   ) {}
 
   dispatch(projectId: string, callId: string, parentSignal?: AbortSignal): void {
@@ -79,6 +82,7 @@ export class CallRuntime {
     try {
       let call = this.store.getCall(projectId, callId)
       if (call.state !== 'QUEUED') return
+      this.#authorizeCall(projectId, call)
       if (typeof call.parent_call_id === 'string') {
         const parentId = call.parent_call_id
         unsubscribeParent = this.events.onProjectChange(projectId, () => {
@@ -114,6 +118,7 @@ export class CallRuntime {
           call = this.store.startCall(projectId, callId, (current) => {
             signal.throwIfAborted()
             this.#validateCall(projectId, current)
+            this.#authorizeCall(projectId, current)
           })
         }
         try {
@@ -129,8 +134,12 @@ export class CallRuntime {
           if (!signal.aborted && error instanceof LensError && error.code === 'CALL_BLOCKED') continue
           throw error
         }
-        const output = await this.registry.execute({
+        const authorization = this.#authorizeCall(projectId, call)
+        const runId = typeof call.step_id === 'string' ? string(this.store.getStep(projectId, call.step_id).run_id) : undefined
+        const execute = () => this.registry.execute({
           callId,
+          ...(runId === undefined ? {} : { runId }),
+          ...(authorization === undefined ? {} : { authorization }),
           ...(typeof call.agent_id === 'string' ? { taskId: string(this.store.getAgent(projectId, call.agent_id).task_id) } : {}),
           projectId,
           agentId: optionalString(call.agent_id) ?? null,
@@ -142,6 +151,7 @@ export class CallRuntime {
           ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
           signal: executionSignal
         }, validationArguments)
+        const output = await (authorization === undefined ? execute() : ExecutorClient.withAuthority(authorization, execute))
         if (signal.aborted) {
           this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
           return
@@ -208,6 +218,23 @@ export class CallRuntime {
     if (this.registry.effect(capabilityId, jsonValue(call.input)) !== call.effect) {
       fail('CAPABILITY_MANIFEST_CHANGED', 409, 'The Capability effect changed after the Call was authorized.')
     }
+  }
+
+  #authorizeCall(projectId: string, call: Document): RunAuthority | undefined {
+    let authority = this.store.callAuthority(projectId, string(call.id))
+    if (this.authorize === undefined) return authority
+    if (authority === undefined) fail('AUTHORITY_REQUIRED', 403, 'This Call has no originating authorization. Submit it again from an authenticated client.')
+    const capability = this.registry.get(string(call.capability_id))
+    const permissions: AccessPermission[] = []
+    if (typeof call.step_id === 'string') permissions.push('run.start')
+    if (call.policy === 'full_access') permissions.push('host.full_access')
+    if (capability.id === 'terminal_command_run' || capability.id === 'lsp_request') permissions.push('process.execute')
+    else if (capability.adapterId === 'executor' || capability.adapterId === 'revert') permissions.push(call.effect === 'read_only' ? 'file.read' : 'file.write')
+    else if (capability.adapterId === 'web' || capability.adapterId.startsWith('mcp:')) permissions.push('network.use')
+    else if (capability.id === 'programmatic_tool_run') permissions.push('run.start')
+    else permissions.push(call.effect === 'read_only' ? 'project.read' : call.effect === 'external' ? 'network.use' : call.effect === 'full' ? 'host.full_access' : 'project.write')
+    for (const permission of permissions) authority = this.authorize(authority, permission, projectId)
+    return authority
   }
 }
 

@@ -12,6 +12,7 @@ import type { EventLog, StoredSnapshot } from './event-log.js'
 import { compressBytesAsync, decompressBytesAsync, decodeJson, decodeText, encodeJson, encodeText, MAX_DATABASE_PAYLOAD_BYTES } from './compression.js'
 import { PAYLOAD_COLUMNS, STATE_TABLES } from './schema.js'
 import { webActivity } from '../core/web-activity.js'
+import { ACCESS_PERMISSIONS, authorityAllows, intersectProjects, type RunAuthority } from '../contracts/authorization.js'
 
 type Row = Readonly<Record<string, unknown>>
 export type Document = Readonly<Record<string, Json>>
@@ -65,6 +66,7 @@ export interface IngressCommand {
   readonly key: string
   readonly operation: string
   readonly digest: string
+  readonly authorization?: RunAuthority
 }
 
 type AgentDelivery = {
@@ -635,7 +637,7 @@ export class Store {
     return { ...page, items: page.items.map((session) => this.#sessionSummary(session, projectId)) }
   }
 
-  listHarnessSessions(): Document {
+  listHarnessSessions(authorization?: RunAuthority): Document {
     const sessions = this.#all(`WITH activity(session_id, occurred_at) AS (
       SELECT id, updated_at FROM sessions
       UNION ALL SELECT session_id, updated_at FROM agents
@@ -650,13 +652,15 @@ export class Store {
       latest.last_activity_at, (s.archived_at IS NOT NULL OR t.archived_at IS NOT NULL OR p.archived_at IS NOT NULL) AS archived
     FROM sessions s JOIN tasks t ON t.id = s.task_id JOIN projects p ON p.id = t.project_id
       JOIN latest ON latest.session_id = s.id ORDER BY latest.last_activity_at DESC, s.id DESC`)
-    return { sessions: sessions.map(row => ({ ...doc(row), archived: row.archived === 1 })) }
+    return { sessions: sessions.filter(row => authorization === undefined || authorityAllows(authorization, 'project.read', String(row.project_id)))
+      .map(row => ({ ...doc(row), archived: row.archived === 1 })) }
   }
 
-  listSessionAgents(projectId: string, sourceAgentId: string, sessionId?: string): Document {
+  listSessionAgents(projectId: string, sourceAgentId: string, sessionId?: string, authorization?: RunAuthority): Document {
     const source = this.getAgent(projectId, sourceAgentId)
     const session = this.#require('sessions', sessionId ?? stringField(source.session_id))
     const task = this.#require('tasks', String(session.task_id))
+    if (authorization !== undefined && !authorityAllows(authorization, 'project.read', String(task.project_id))) fail('PERMISSION_DENIED', 403, 'The Session is outside the caller authorization.')
     const rows = this.#all('SELECT id, name, parent_agent_id, state FROM agents WHERE session_id = ? ORDER BY created_at, id', session.id)
     const children = new Map<string | null, Row[]>()
     for (const row of rows) {
@@ -891,7 +895,7 @@ export class Store {
       }
       const queued = messageIds === null || input.initialMessage === undefined
         ? null
-        : this.#insertQueuedMessage(projectId, agentId, input.initialMessage, undefined, messageIds, timestamp)
+        : this.#insertQueuedMessage(projectId, agentId, input.initialMessage, undefined, messageIds, timestamp, false, input.ingress.authorization)
       const response: Document = {
         session: this.getSession(projectId, sessionId),
         agent: this.getAgent(projectId, agentId),
@@ -1101,6 +1105,7 @@ export class Store {
     readonly initialPrompt?: string
     readonly initialMessage?: string
     readonly ingress?: IngressCommand
+    readonly authorization?: RunAuthority
   }): Document {
     const replay = input.ingress === undefined ? null : this.#ingressReplay(input.ingress)
     if (replay !== null) return replay
@@ -1109,6 +1114,7 @@ export class Store {
     }
     if (input.forkContext === 'compact' && input.compactSummary === undefined) fail('COMPACTION_FAILED', 502, 'Compact Subagent creation requires a summary.')
     const parent = this.getAgent(projectId, parentAgentId)
+    const authorization = this.inheritAgentAuthority(projectId, parentAgentId, input.authorization ?? input.ingress?.authorization)
     const agentId = id('agent')
     const queuedIds = input.initialMessage === undefined ? null : messageIdsForWrite()
     const initialRunId = queuedIds === null ? id('run') : null
@@ -1148,11 +1154,11 @@ export class Store {
       if (input.initialPrompt !== undefined) this.#insertStandaloneContextMessage(agentId, 'system', input.initialPrompt, 'message', timestamp)
       const queued = queuedIds === null || input.initialMessage === undefined
         ? null
-        : this.#insertQueuedMessage(projectId, agentId, input.initialMessage, parentAgentId, queuedIds, timestamp)
+        : this.#insertQueuedMessage(projectId, agentId, input.initialMessage, parentAgentId, queuedIds, timestamp, false, authorization)
       let run = queued?.run
       if (run === undefined) {
-        this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, initial_step_pending, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, zstd_encode_text('[]'), 1, 'READY', NULL, NULL, 0, ?, ?)`)
-          .run(initialRunId, agentId, timestamp, timestamp)
+        this.#database.prepare(`INSERT INTO runs(id, agent_id, authorization_json, goal_message_ids_json, initial_step_pending, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, ?, zstd_encode_text('[]'), 1, 'READY', NULL, NULL, 0, ?, ?)`)
+          .run(initialRunId, agentId, encodeJson(authorityJson(authorization)), timestamp, timestamp)
         run = doc(this.#require('runs', String(initialRunId)))
       } else {
         this.#database.prepare('UPDATE runs SET initial_step_pending = 1, revision = revision + 1, updated_at = ? WHERE id = ?')
@@ -1219,7 +1225,8 @@ export class Store {
     const ids = messageIdsForWrite(this.#activeRunId(agentId))
     const timestamp = now()
     return this.#write(projectId, refs(...messageRefs(ids)), () => {
-      const response = this.#insertQueuedMessage(projectId, agentId, content, sourceAgentId, ids, timestamp)
+      const authorization = sourceAgentId === undefined ? ingress?.authorization : this.inheritAgentAuthority(projectId, sourceAgentId, ingress?.authorization)
+      const response = this.#insertQueuedMessage(projectId, agentId, content, sourceAgentId, ids, timestamp, false, authorization)
       if (ingress !== undefined) this.#recordIngress(projectId, ingress, response)
       return response
     })
@@ -1231,20 +1238,23 @@ export class Store {
     const ids = messageIdsForWrite(this.#activeRunId(targetAgentId))
     return this.#write(projectId, refs(...messageRefs(ids)), () => {
       this.#ownedAgent(parentAgentId, projectId)
-      const response = this.#insertQueuedMessage(projectId, targetAgentId, content, parentAgentId, ids, now())
+      const response = this.#insertQueuedMessage(projectId, targetAgentId, content, parentAgentId, ids, now(), false,
+        this.inheritAgentAuthority(projectId, parentAgentId, ingress.authorization))
       this.#recordIngress(projectId, ingress, response)
       return response
     })
   }
 
-  sendAgentMessages(projectId: string, sourceAgentId: string, agentIds: readonly string[], content: string): { readonly deliveries: readonly AgentDelivery[] } {
+  sendAgentMessages(projectId: string, sourceAgentId: string, agentIds: readonly string[], content: string, authorization?: RunAuthority): { readonly deliveries: readonly AgentDelivery[] } {
     if (agentIds.length === 0 || new Set(agentIds).size !== agentIds.length || content.length === 0) {
       fail('INVALID_INPUT', 400, 'A message requires non-empty content and distinct recipient Agent IDs.')
     }
     const source = this.getAgent(projectId, sourceAgentId)
+    authorization = this.inheritAgentAuthority(projectId, sourceAgentId, authorization)
     const targets = agentIds.map(agentId => {
       const agent = this.#require('agents', agentId)
       const task = this.#require('tasks', String(agent.task_id))
+      if (authorization !== undefined && !authorityAllows(authorization, 'run.start', String(task.project_id))) fail('PERMISSION_DENIED', 403, 'The recipient Project is outside the caller authorization.')
       return { agentId, projectId: String(task.project_id), sessionId: String(agent.session_id),
         createsContext: agent.state === 'IDLE' || agent.state === 'STOPPED', ids: messageIdsForWrite(this.#activeRunId(agentId)) }
     })
@@ -1253,7 +1263,7 @@ export class Store {
       const timestamp = now()
       const response = {
         deliveries: targets.map(target => {
-          const queued = this.#insertQueuedMessage(target.projectId, target.agentId, content, sourceAgentId, target.ids, timestamp, true)
+          const queued = this.#insertQueuedMessage(target.projectId, target.agentId, content, sourceAgentId, target.ids, timestamp, true, authorization)
           return { agent_id: target.agentId, session_id: target.sessionId, project_id: target.projectId,
             message_id: stringField(queued.message.id), run_id: stringField(queued.run.id), wake_requested: source.session_id === target.sessionId }
         })
@@ -1486,6 +1496,53 @@ export class Store {
     return this.#runSummary(doc(row))
   }
 
+  runAuthority(projectId: string, runId: string): RunAuthority | undefined {
+    const row = this.#require('runs', runId)
+    this.#ownedAgent(String(row.agent_id), projectId)
+    return storedAuthority(decodeJson(row.authorization_json))
+  }
+
+  stepAuthority(projectId: string, stepId: string): RunAuthority | undefined {
+    return this.runAuthority(projectId, stringField(this.getStep(projectId, stepId).run_id))
+  }
+
+  activeRunAuthority(projectId: string, agentId: string): RunAuthority | undefined {
+    this.getAgent(projectId, agentId)
+    const runId = this.#activeRunId(agentId)
+    return runId === undefined ? undefined : this.runAuthority(projectId, runId)
+  }
+
+  inheritAgentAuthority(projectId: string, agentId: string, authorization?: RunAuthority): RunAuthority | undefined {
+    return inheritAuthority(this.activeRunAuthority(projectId, agentId), authorization)
+  }
+
+  rejectReadyRun(projectId: string, runId: string, errorCode: string, message: string): void {
+    const run = this.getRun(projectId, runId)
+    if (run.state !== 'READY') return
+    this.#write(projectId, refs(['run', runId], ['agent', stringField(run.agent_id)]), () => {
+      const timestamp = now()
+      this.#database.prepare("UPDATE runs SET state = 'TERMINAL', outcome = 'failed', error_code = ?, error_message = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'READY'")
+        .run(errorCode, encodeText(message), timestamp, runId)
+      this.#database.prepare("UPDATE agents SET state = 'IDLE', revision = revision + 1, updated_at = ? WHERE id = ?").run(timestamp, run.agent_id)
+    })
+  }
+
+  callAuthority(projectId: string, callId: string): RunAuthority | undefined {
+    return storedAuthority(this.getCall(projectId, callId).authorization)
+  }
+
+  /** Active work to stop when a paired principal is revoked or its scope changes. */
+  authorityTargets(clientId: string): { readonly agents: readonly { projectId: string; agentId: string }[]; readonly calls: readonly { projectId: string; callId: string }[] } {
+    const agents = this.#all(`SELECT r.authorization_json, a.id AS agent_id, t.project_id FROM runs r
+      JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE r.state != 'TERMINAL'`)
+      .filter(row => storedAuthority(decodeJson(row.authorization_json))?.clientId === clientId)
+      .map(row => ({ projectId: String(row.project_id), agentId: String(row.agent_id) }))
+    const calls = this.#all("SELECT id, project_id, authorization_json FROM calls WHERE step_id IS NULL AND state != 'TERMINAL'")
+      .filter(row => storedAuthority(decodeJson(row.authorization_json))?.clientId === clientId)
+      .map(row => ({ projectId: String(row.project_id), callId: String(row.id) }))
+    return { agents, calls }
+  }
+
   getRunGoal(projectId: string, runId: string): Document {
     const run = this.#require('runs', runId)
     this.#ownedAgent(String(run.agent_id), projectId)
@@ -1498,18 +1555,21 @@ export class Store {
     return context === undefined ? { content: '' } : doc(context)
   }
 
-  retryAgent(projectId: string, agentId: string): Document {
+  retryAgent(projectId: string, agentId: string, authorization?: RunAuthority): Document {
     const previous = this.#database.prepare(`SELECT * FROM runs WHERE agent_id = ? AND state = 'TERMINAL' ORDER BY created_at DESC, id DESC LIMIT 1`).get(agentId) as Row | undefined
     if (previous === undefined) fail('RUN_NOT_FOUND', 404, 'The Agent has no terminal Run to retry.')
     this.getAgent(projectId, agentId)
     if (previous.outcome !== 'failed' || previous.error_code !== 'COMPACTION_FAILED') fail('RUN_NOT_RETRYABLE', 409, 'Only the latest Compaction failure can be retried.')
     if (this.#activeRunId(agentId) !== undefined) fail('AGENT_BUSY', 409, 'The Agent already has an active Run.')
+    const previousAuthority = storedAuthority(decodeJson(previous.authorization_json))
+    assertSameAuthority(previousAuthority, authorization)
+    this.#assertPendingAuthority(this.#all('SELECT * FROM pending_messages WHERE agent_id = ?', agentId), previousAuthority)
     const runId = id('run')
     const timestamp = now()
     return this.#write(projectId, refs(['run', runId]), () => {
       const initialStepPending = this.#count('SELECT COUNT(*) AS count FROM pending_messages WHERE agent_id = ?', agentId) === 0 ? 1 : 0
-      this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, initial_step_pending, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'READY', NULL, NULL, 0, ?, ?)`)
-        .run(runId, agentId, decodeText(previous.goal_message_ids_json), initialStepPending, timestamp, timestamp)
+      this.#database.prepare(`INSERT INTO runs(id, agent_id, authorization_json, goal_message_ids_json, initial_step_pending, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'READY', NULL, NULL, 0, ?, ?)`)
+        .run(runId, agentId, previous.authorization_json === null ? null : decodeText(previous.authorization_json), decodeText(previous.goal_message_ids_json), initialStepPending, timestamp, timestamp)
       return this.getRun(projectId, runId)
     })
   }
@@ -1524,6 +1584,7 @@ export class Store {
     const runId = String(ready.id)
     const stepId = id('step')
     const pending = this.#all('SELECT * FROM pending_messages WHERE agent_id = ? ORDER BY ordinal, id', agentId)
+    this.#assertPendingAuthority(pending, storedAuthority(decodeJson(ready.authorization_json)))
     const changes = [...refs(['run', runId], ['step', stepId], ['agent', agentId])]
     return this.#write(projectId, changes, () => {
       const timestamp = now()
@@ -1713,6 +1774,7 @@ export class Store {
     readonly waitReason?: string
     readonly autoReviewPassed?: boolean
     readonly ingress?: IngressCommand
+    readonly authorization?: RunAuthority
   }): Document {
     const replay = input.ingress === undefined ? null : this.#ingressReplay(input.ingress)
     if (replay !== null) return replay
@@ -1723,8 +1785,12 @@ export class Store {
       if (input.agentId !== undefined) this.getAgent(projectId, input.agentId)
       if (input.stepId !== undefined) this.getStep(projectId, input.stepId)
       if (input.attemptId !== undefined) this.getAttempt(projectId, input.attemptId)
+      const inherited = input.parentCallId !== undefined ? this.callAuthority(projectId, input.parentCallId)
+        : input.stepId !== undefined ? this.stepAuthority(projectId, input.stepId) : undefined
+      const authorization = inheritAuthority(inherited, input.authorization ?? input.ingress?.authorization)
       this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, attempt_id, partition_id, parent_call_id, source, capability_id, provider_call_id, call_ordinal, input_json, continuation_json, effect, policy, state, wait_reason, outcome, outcome_unknown, auto_review_passed, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0, ?, ?)`)
         .run(callId, projectId, input.workspaceId, input.agentId ?? null, input.stepId ?? null, input.attemptId ?? null, input.partitionId ?? null, input.parentCallId ?? null, input.source, input.capabilityId, input.providerCallId ?? null, input.callOrdinal ?? null, encodeJson(input.arguments), encodeJson(input.prompt === undefined ? {} : { prompt: input.prompt }), input.effect, input.policy ?? null, input.state, input.waitReason ?? null, input.autoReviewPassed === undefined ? null : input.autoReviewPassed ? 1 : 0, timestamp, timestamp)
+      this.#database.prepare('UPDATE calls SET authorization_json = ? WHERE id = ?').run(encodeJson(authorityJson(authorization)), callId)
       const call = this.getCall(projectId, callId)
       if (input.ingress !== undefined) this.#recordIngress(projectId, input.ingress, call)
       return call
@@ -1974,6 +2040,7 @@ export class Store {
     const agentId = stringField(run.agent_id)
     const pending = this.#all('SELECT * FROM pending_messages WHERE agent_id = ? ORDER BY ordinal, id', agentId)
     if (pending.length === 0) return []
+    this.#assertPendingAuthority(pending, this.runAuthority(projectId, stringField(run.id)))
     const changes = [...refs(['agent', agentId], ['run', stringField(run.id)], ...pending.map(entry => ['pending_message', String(entry.id)] as const))]
     return this.#write(projectId, changes, () => {
       if (step.state === 'TERMINAL' || run.state === 'TERMINAL') fail('RUN_STATE_CONFLICT', 409, 'The Run no longer accepts pending input.')
@@ -2759,8 +2826,8 @@ export class Store {
         // Only input not consumed by this Run can schedule a fresh Run; old Calls stay terminal.
         if (freshInput) {
           const nextRunId = id('run')
-          this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, zstd_encode_text('[]'), 'READY', NULL, NULL, 0, ?, ?)`)
-            .run(nextRunId, agentId, timestamp, timestamp)
+          this.#database.prepare(`INSERT INTO runs(id, agent_id, authorization_json, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, ?, zstd_encode_text('[]'), 'READY', NULL, NULL, 0, ?, ?)`)
+            .run(nextRunId, agentId, run.authorization_json === null ? null : decodeText(run.authorization_json), timestamp, timestamp)
           changes.push({ type: 'run', id: nextRunId })
         }
       }
@@ -3417,11 +3484,14 @@ export class Store {
     sourceAgentId: string | undefined,
     ids: MessageIds,
     timestamp: string,
-    allowCrossSession = false
+    allowCrossSession = false,
+    authorization?: RunAuthority
   ): { readonly message: Document; readonly pending: Document; readonly run: Document } {
     const agent = this.#require('agents', agentId)
     this.#ownedTask(String(agent.task_id), projectId)
     const active = this.#database.prepare(`SELECT * FROM runs WHERE id = ? AND agent_id = ? AND state != 'TERMINAL'`).get(ids.runId, agentId) as Row | undefined
+    if (active !== undefined) assertSameAuthority(storedAuthority(decodeJson(active.authorization_json)), authorization)
+    this.#assertPendingAuthority(this.#all('SELECT message_id FROM pending_messages WHERE agent_id = ?', agentId), authorization)
     let sourceSessionId: string | undefined
     if (sourceAgentId !== undefined) {
       const source = this.#require('agents', sourceAgentId)
@@ -3434,7 +3504,7 @@ export class Store {
         fail('AGENT_NOT_ACTIVE', 409, 'Cross-Session messages require an active recipient with an unfinished Run.', { agent_id: agentId })
       }
     }
-    const metadata = encodeJson({ ingress_origin: sourceAgentId === undefined ? 'user' : 'agent',
+    const metadata = encodeJson({ ingress_origin: sourceAgentId === undefined ? 'user' : 'agent', authorization: authorityJson(authorization),
       ...(sourceAgentId === undefined ? {} : { source_agent_id: sourceAgentId, source_session_id: sourceSessionId as string }) })
     const pendingOrdinal = this.#nextOrdinal('pending_messages', 'agent_id', agentId)
     this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, 'user', ?, ?, ?)`)
@@ -3448,8 +3518,8 @@ export class Store {
       this.#touchContext(agentId)
     }
     if (active === undefined) {
-      this.#database.prepare(`INSERT INTO runs(id, agent_id, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, zstd_encode_text('[]'), 'READY', NULL, NULL, 0, ?, ?)`)
-        .run(ids.runId, agentId, timestamp, timestamp)
+      this.#database.prepare(`INSERT INTO runs(id, agent_id, authorization_json, goal_message_ids_json, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, ?, zstd_encode_text('[]'), 'READY', NULL, NULL, 0, ?, ?)`)
+        .run(ids.runId, agentId, encodeJson(authorityJson(authorization)), timestamp, timestamp)
     }
     return {
       message: this.getMessage(projectId, ids.messageId),
@@ -3461,6 +3531,13 @@ export class Store {
   #activeRunId(agentId: string): string | undefined {
     const row = this.#database.prepare(`SELECT id FROM runs WHERE agent_id = ? AND state != 'TERMINAL'`).get(agentId) as Row | undefined
     return row === undefined ? undefined : String(row.id)
+  }
+
+  #assertPendingAuthority(pending: readonly Row[], authorization: RunAuthority | undefined): void {
+    for (const entry of pending) {
+      const metadata = decodeJson(this.#require('messages', String(entry.message_id)).metadata_json)
+      assertSameAuthority(isJsonObject(metadata) ? storedAuthority(metadata.authorization) : undefined, authorization)
+    }
   }
 
   #workspace(row: Row): Document {
@@ -3879,6 +3956,45 @@ function documentField(value: Json | undefined): Document {
 
 function isJsonObject(value: Json | undefined): value is Document {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function authorityJson(authority: RunAuthority | undefined): Json {
+  return authority === undefined ? null : {
+    clientId: authority.clientId, authEpoch: authority.authEpoch, policyRevision: authority.policyRevision,
+    permissions: authority.permissions, projectIds: authority.projectIds
+  }
+}
+
+function storedAuthority(value: Json | undefined): RunAuthority | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!isJsonObject(value) || typeof value.clientId !== 'string' || value.clientId.length === 0
+    || typeof value.authEpoch !== 'number' || !Number.isSafeInteger(value.authEpoch) || value.authEpoch < 0
+    || typeof value.policyRevision !== 'number' || !Number.isSafeInteger(value.policyRevision) || value.policyRevision < 0
+    || !Array.isArray(value.permissions) || value.permissions.some(permission => typeof permission !== 'string' || !(ACCESS_PERMISSIONS as readonly string[]).includes(permission))
+    || !Array.isArray(value.projectIds) || value.projectIds.some(project => typeof project !== 'string' || project.length === 0)) {
+    fail('DATABASE_CORRUPT', 503, 'A stored execution authority is invalid.')
+  }
+  return value as unknown as RunAuthority
+}
+
+function assertSameAuthority(left: RunAuthority | undefined, right: RunAuthority | undefined): void {
+  const normalized = (value: RunAuthority | undefined): Json => value === undefined ? null : {
+    clientId: value.clientId, authEpoch: value.authEpoch,
+    permissions: [...value.permissions].sort(), projectIds: [...value.projectIds].sort()
+  }
+  if (digest(normalized(left)) !== digest(normalized(right))) {
+    fail('RUN_AUTHORITY_CONFLICT', 409, 'Pending input and an active Run must have the same originating authority. Finish or cancel that work and clear incompatible pending input first.')
+  }
+}
+
+function inheritAuthority(parent: RunAuthority | undefined, authorization: RunAuthority | undefined): RunAuthority | undefined {
+  if (parent === undefined) return authorization
+  if (authorization === undefined) return parent
+  if (parent.clientId !== authorization.clientId || parent.authEpoch !== authorization.authEpoch) {
+    fail('RUN_AUTHORITY_CONFLICT', 409, 'Derived work must retain its originating principal.')
+  }
+  return { ...authorization, permissions: parent.permissions.filter(permission => authorization.permissions.includes(permission)),
+    projectIds: intersectProjects(parent.projectIds, authorization.projectIds) }
 }
 
 function rawJson(table: string, row: Row): Json {

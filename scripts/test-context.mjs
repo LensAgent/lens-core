@@ -1,3 +1,4 @@
+import { fixturePair } from './helpers/access.mjs'
 import assert from 'node:assert/strict'
 import { APICallError } from 'ai'
 import console from 'node:console'
@@ -684,9 +685,9 @@ async function fixture(t) {
     store.appendAssistantMessage(project.id, agent.id, run.step.id, 'done')
     store.finishStep(project.id, run.step.id, 'success')
   }
-  function runtime(stream, resolve = () => ({ profile, contextWindowTokens: 100000 })) {
+  function runtime(stream, resolve = () => ({ profile, contextWindowTokens: 100000 }), authorize) {
     const gateway = { resolve, stream }
-    return new AgentRuntime(store, { current: { config, digest: 'test' } }, context, gateway, registry, {}, {}, events)
+    return new AgentRuntime(store, { current: { config, digest: 'test' } }, context, gateway, registry, {}, {}, events, undefined, authorize)
   }
   const f = {
     get store() { return store }, get db() { return db }, get context() { return context },
@@ -710,6 +711,33 @@ function historyForCompact(f) {
   f.turn('OLD_FACT ' + '古'.repeat(6000))
   f.turn('TAIL_TO_KEEP ' + '新'.repeat(6000))
 }
+
+test('compact Subagent fixes its authority ceiling after an in-flight permission reduction', async t => {
+  const f = await fixture(t)
+  historyForCompact(f)
+  f.config.roles.subagent.capabilities = []
+  const original = { clientId: 'client-a', authEpoch: 1, policyRevision: 1,
+    permissions: ['run.start', 'project.read', 'file.write'], projectIds: [f.project.id] }
+  const narrowed = original.permissions.filter(permission => permission !== 'file.write')
+  let permissions = original.permissions
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'parent goal', undefined,
+    { clientId: original.clientId, key: 'parent', operation: 'message', digest: 'parent', authorization: original })
+  const runtime = f.runtime(async function* () {
+    await Promise.resolve()
+    permissions = narrowed
+    yield { type: 'text', text: 'durable summary' }
+    yield { type: 'end', reason: 'stop' }
+  }, undefined, (authority, permission) => {
+    const effective = { ...authority, permissions: authority.permissions.filter(value => permissions.includes(value)) }
+    assert.ok(effective.permissions.includes(permission))
+    return effective
+  })
+  t.mock.method(runtime, 'wake', () => {})
+  const child = await runtime.createSubagent(f.project.id, { parentAgentId: f.agent.id, name: 'child',
+    forkContext: 'compact', authorization: original }, new AbortController().signal)
+  permissions = original.permissions
+  assert.deepEqual(f.store.runAuthority(f.project.id, child.run.id), { ...original, permissions: narrowed })
+})
 
 test('threshold formula and Provider/Model override precedence', () => {
   const config = structuredClone(baseline)
@@ -1500,7 +1528,7 @@ test('cache usage HTTP endpoint preserves unknown values and enforces project ow
   const f = await fixture(t)
   const app = createHarnessServer({
     store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] })
   })
   t.after(() => app.close())
@@ -1646,7 +1674,7 @@ test('preview is read-only on success and revision conflict, including pending T
   f.turn('中'.repeat(31000), Array.from({ length: 17 }, () => '中'.repeat(2000)))
   const app = createHarnessServer({
     store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    pair: fixturePair(), observability: { record() {} },
     models: { resolve: () => ({ contextWindowTokens: 50000, profile: f.profile }) },
     defaultProjectId: f.project.id, runtime: () => ({ context: f.context }), ready: () => ({ mode: 'full', blockers: [] })
   })
@@ -1716,7 +1744,7 @@ test('change events use Result IDs, retain deleted scope, and expose readable ro
   f.store.createPartition(f.project.id, run.step.id, 'parallel')
   const app = createHarnessServer({
     store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] })
   })
   t.after(() => app.close())
@@ -1762,7 +1790,7 @@ test('configuration validation identifies legacy settings that do not enforce ru
 test('model options expose actual compaction thresholds and their configured source', async t => {
   const f = await fixture(t)
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }), pairDigest: 'fixture' }, observability: { record() {} },
+    pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({ registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
   const provider = f.config.providers.openai
@@ -1828,7 +1856,7 @@ test('HTTP pagination uses configured default and maximum page sizes', async t =
   f.config.snapshot.pageSizeMax = 3
   for (let i = 0; i < 5; i++) f.store.createProject(`project-${i}`, [])
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
   for (const [query, expected] of [['', 2], ['?limit=100', 3], ['?limit=1', 1]]) {
@@ -1881,7 +1909,7 @@ test('HTTP idempotent Calls keep their DTO, recheck trust, and bind Session/Suba
   const agents = f.runtime(async function* () { yield { type: 'text', text: 'done' }; yield { type: 'end', reason: 'stop' } })
   let trusted = true, dispatches = 0
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: trusted }) }, observability: { record() {} },
+    pair: fixturePair({ strongTrust: () => trusted }), observability: { record() {} },
     models: { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }) },
     defaultProjectId: f.project.id, runtime: () => ({ agents, registry: { list: () => [], effect: () => 'read_only' }, calls: { dispatch() { dispatches++ } } }),
     ready: () => ({ mode: 'full', blockers: [] }) })
@@ -1915,7 +1943,7 @@ test('Run projection preserves boolean initial-step state and OpenAPI accepts ac
   f.db.prepare('UPDATE runs SET initial_step_pending = 1 WHERE id = ?').run(queued.run.id)
   assert.equal(f.store.runDetail(f.project.id, queued.run.id).run.initial_step_pending, true)
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
   const schemas = (await app.inject({ url: '/api/v1/openapi.json' })).json().components.schemas
@@ -1938,7 +1966,7 @@ test('different Project Skills preserve ready/SSE/Snapshot global digest compati
   const other = f.store.createProject('other', [otherRoot])
   const config = { current: { config: f.config, digest: 'config', metadataRevision: 0 } }
   const runtimes = new ProjectRuntimes(f.store, config, new Scheduler(f.config.concurrency), {}, {}, {}, [], adapterTarget('node'), f.events, f.project.id, () => true)
-  const pair = { pairDigest: 'pair', metadataRevision: 0, authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }
+  const pair = fixturePair({ pairDigest: 'pair' })
   const app = createHarnessServer({ store: f.store, config, pair, events: f.events, observability: { record() {} },
     defaultProjectId: f.project.id, runtime: id => runtimes.get(id), ready: () => ({ mode: 'full', blockers: [] }) })
   const controller = new AbortController()
@@ -2051,7 +2079,7 @@ test('removed broadcast endpoint is absent from HTTP and OpenAPI without sending
   const revision = f.store.stateRevision()
   const pending = f.store.listPending(f.project.id, child.id, { limit: 100 })
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
   try {
     const spec = (await app.inject({ url: '/api/v1/openapi.json' })).json()
@@ -2067,7 +2095,7 @@ test('removed broadcast endpoint is absent from HTTP and OpenAPI without sending
 test('projection reset HTTP and OpenAPI accept only implemented stages', async t => {
   const f = await fixture(t)
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
   try {
     const path = '/api/v1/agents/{agent_id}/context/projection/reset'
@@ -2159,7 +2187,7 @@ test('Agent and Session HTTP contracts reject Workspace bindings and create with
   f.config.roles.agent.capabilities = []
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
     models: { resolve: () => ({}) },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, observability: { record() {} },
+    pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({ registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
   for (const [url, payload] of [

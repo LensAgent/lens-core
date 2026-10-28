@@ -1,3 +1,4 @@
+import { fixturePair } from './helpers/access.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -63,8 +64,9 @@ test('local probe creation failures are shared-workspace errors before any remot
 
 test('HTTP classifies actual shared probes separately from Executor transport failures', async t => {
   const root = await mkdtemp(join(tmpdir(), 'lens-probe-http-'))
-  const config = { current: { config: { tls: { enabled: false }, executor: { address: '127.0.0.1:1', sharedFilesystem: true } } } }
+  const config = { current: { config: { tls: { enabled: false }, listen: { host: '127.0.0.1' }, executor: { address: '127.0.0.1:1', sharedFilesystem: true } } } }
   const executor = await ExecutorClient.create(root, config)
+  const initialEntries = await readdir(root)
   let mode = 'missing', reads = 0
   // Stub only RPC: validation, shared-path tracking and local probe I/O remain real.
   t.mock.method(executor, 'call', async (method, input) => {
@@ -75,7 +77,7 @@ test('HTTP classifies actual shared probes separately from Executor transport fa
     return { content: mode === 'mismatch' ? 'different filesystem' : await readFile(input.path, 'utf8') }
   })
   const app = createServer({ config, executor,
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+    pair: fixturePair(),
     store: { getProject: () => ({ id: 'project' }), createProject: () => ({ id: 'created' }) },
     runtime: () => ({}), defaultProjectId: 'project', observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
   })
@@ -88,7 +90,7 @@ test('HTTP classifies actual shared probes separately from Executor transport fa
       assert.equal(response.json().error?.code, code)
       assert.equal(executor.sharedWorkspace(path), mode === 'success')
       if (mode === 'missing') assert.equal(reads, 0)
-      assert.deepEqual(await readdir(root), [])
+      assert.deepEqual(await readdir(root), initialEntries)
     }
   } finally { await app.close(); executor.close(); await rm(root, { recursive: true, force: true }) }
 })

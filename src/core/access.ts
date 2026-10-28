@@ -1,13 +1,13 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { watch, type FSWatcher } from 'node:fs'
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { realpathSync, watch, type FSWatcher } from 'node:fs'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
+import { ACCESS_PERMISSIONS, authorityAllows, intersectProjects, type AccessPermission, type RunAuthority } from '../contracts/authorization.js'
 import { digest, now } from './codec.js'
 import { fail, type TrustedIngress } from './domain.js'
-import { qualifiesForAutoApproval } from './access-policy.js'
+import { withPairFileLock, writePairFile } from './pair-file.js'
 
-type Headers = Readonly<Record<string, string | string[] | undefined>>
-
+export type AccessHeaders = Readonly<Record<string, string | string[] | undefined>>
 interface Identity {
   readonly clientId: string
   readonly kind: 'native' | 'browser'
@@ -15,341 +15,357 @@ interface Identity {
   readonly hardwareId: string | null
   readonly browserFingerprint: string | null
 }
-
 interface PairRecord {
   readonly client_id: string
   readonly client_kind: 'native' | 'browser'
   readonly mac: string | null
   readonly hardware_id: string | null
   readonly browser_fingerprint: string | null
+  readonly state: 'pending' | 'active' | 'revoked'
   readonly isVerified: boolean
   readonly strongTrust: boolean
   readonly credentialHash: string | null
+  readonly request_id: string | null
+  readonly request_expires_at: string | null
+  readonly auto_approve: boolean
+  readonly auth_epoch: number
+  readonly policy_revision: number
+  readonly permissions: readonly AccessPermission[]
+  readonly project_ids: readonly string[]
   readonly label: string | null
   readonly first_seen_at: string
   readonly last_seen_at: string
 }
+interface PairDocument { readonly schema_version: 2; readonly revision: number; readonly clients: readonly PairRecord[] }
+interface Candidate { readonly identity: Identity; readonly requestId: string; readonly hash: string; readonly expiresAt: number; readonly local: boolean; readonly previousHash: string | null; readonly authEpoch: number }
+export interface PairStatus {
+  readonly client_id: string
+  readonly status: 'unpaired' | 'confirm_required' | 'pending' | 'active' | 'revoked' | 'recovery_required'
+  readonly request_id: string | null
+  readonly expires_at: string | null
+  readonly auth_epoch: number
+  readonly policy_revision: number
+  readonly permissions: readonly AccessPermission[]
+  readonly project_ids: readonly string[]
+}
+const CANDIDATE_LIFETIME = 10 * 60_000
+const OPERATOR_PERMISSIONS: readonly AccessPermission[] = ['project.read', 'project.write', 'run.start', 'run.cancel', 'file.read', 'file.write', 'process.execute', 'network.use']
 
 export class PairStore {
   readonly path: string
+  readonly cookieName: string
   #records = new Map<string, PairRecord>()
+  #scopeVersions = new Map<string, number>()
+  #candidates = new Map<string, Candidate>()
   #digest = digest([])
   #metadataRevision = 0
+  #available = false
   #watcher: FSWatcher | undefined
+  #poll: ReturnType<typeof setInterval> | undefined
   #writeTail: Promise<void> = Promise.resolve()
 
   constructor(root: string, path: string, readonly onRevoked: (clientId: string) => void) {
     this.path = resolve(root, path)
+    this.cookieName = `lens-pair-${tokenHash(this.path).slice(0, 16)}`
   }
-
-  get metadataRevision(): number {
-    return this.#metadataRevision
-  }
-
-  get pairDigest(): string {
-    return this.#digest
-  }
+  get metadataRevision(): number { return this.#metadataRevision }
+  get pairDigest(): string { return this.#digest }
+  policyRevision(clientId: string): number { return this.#scopeVersions.get(clientId) ?? 0 }
 
   async load(): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true })
-    try {
-      await stat(this.path)
-    } catch {
-      await writeFile(this.path, '{\n  "clients": []\n}\n', { encoding: 'utf8', flag: 'wx' }).catch(() => undefined)
+    try { await stat(this.path) } catch (error) {
+      if (code(error) !== 'ENOENT') throw error
+      await writeFile(this.path, serialize({ schema_version: 2, revision: 0, clients: [] }), { encoding: 'utf8', flag: 'wx', mode: 0o600 }).catch((failure: unknown) => {
+        if (code(failure) !== 'EEXIST') throw failure
+      })
     }
     await this.reload()
   }
-
   start(onError?: (error: Error) => void, onReload?: () => void): void {
-    this.#watcher = watch(dirname(this.path), (_event, filename) => {
-      if (filename !== null && filename !== basename(this.path)) return
+    const reload = (): void => {
       this.#writeTail = this.#writeTail.then(async () => { await this.reload(); onReload?.() }).catch((error: unknown) => {
-        this.#metadataRevision += 1
         onError?.(error instanceof Error ? error : new Error(String(error)))
       })
+    }
+    this.#watcher = watch(realpathSync(dirname(this.path)), (_event, filename) => {
+      if (filename === null || filename === basename(this.path)) reload()
     })
+    this.#poll = setInterval(reload, 1000)
+    this.#poll.unref()
   }
-
   close(): void {
     this.#watcher?.close()
+    if (this.#poll !== undefined) clearInterval(this.#poll)
     this.#watcher = undefined
+    this.#poll = undefined
+    this.#candidates.clear()
   }
-
-  identify(headers: Headers): Identity {
-    const kind = header(headers, 'x-lens-client-kind')
-    if (kind === 'native') {
-      const mac = normalizeMac(header(headers, 'x-lens-client-mac'))
-      const hardwareId = identityText(header(headers, 'x-lens-hardware-id'))
-      return identity('native', mac, hardwareId, null)
-    }
-    if (kind === 'browser') {
-      return identity('browser', null, null, identityText(header(headers, 'x-lens-browser-fingerprint')))
-    }
+  identify(headers: AccessHeaders): Identity {
+    const kind = requiredHeader(headers, 'x-lens-client-kind')
+    if (kind === 'native') return identity('native', normalizeMac(requiredHeader(headers, 'x-lens-client-mac')), identityText(requiredHeader(headers, 'x-lens-hardware-id')), null)
+    if (kind === 'browser') return identity('browser', null, null, identityText(requiredHeader(headers, 'x-lens-browser-fingerprint')))
     fail('CLIENT_ID_INVALID', 400, 'X-Lens-Client-Kind must be native or browser.')
   }
-
-  /**
-   * Decides whether a caller may proceed.
-   *
-   * A component running on this machine is admitted without anyone pairing it by hand. Judged on three things,
-   * each doing work: the connection arrives on loopback, the caller identifies itself as native, and nothing
-   * relayed the request. What the pair file can defend is the reasoning -- a local process running as this user
-   * could read the same files and run the same tools directly, so refusing it protects nothing, while a caller
-   * from another machine and a browser still require a person.
-   *
-   * A browser is excluded however local it is, because a page can reach 127.0.0.1 and a fingerprint is whatever
-   * the other end claims. Relayed requests are excluded because Facet proxies browser traffic from loopback, so
-   * without that condition Facet would lend its locality to every caller behind it.
-   *
-   * `strongTrust` is deliberately not granted this way. Raw configuration holds Provider credentials, and
-   * reaching it still requires a credential somebody issued on purpose, so the exemption buys ordinary API
-   * access and nothing more.
-   *
-   * `peerAddress` must be the raw socket address. A forwarded header is supplied by the caller, so locality
-   * derived from one would be locality anyone could claim.
-   */
-  async authorize(
-    headers: Headers,
-    transport: 'http' | 'https',
-    correlationId: string,
-    registerUnknown = true,
-    peerAddress?: string
-  ): Promise<TrustedIngress> {
-    await this.reload()
+  /** Ordinary authentication uses a complete memory snapshot, never locality or a disk read. */
+  authorize(headers: AccessHeaders, transport: 'http' | 'https', correlationId: string): Promise<TrustedIngress> {
+    return Promise.resolve().then(() => {
+    this.#requireAvailable()
     const client = this.identify(headers)
-    // Evaluated per request, never stored. A record admitted locally must not let the same client in later from
-    // a browser, or through a proxy, without a credential.
-    const local = qualifiesForAutoApproval(client.kind, peerAddress, headers)
-    let record = this.#records.get(client.clientId)
-    if (record === undefined && local && registerUnknown) {
-      await this.#appendUnknown(client, true)
-      record = this.#records.get(client.clientId)
-    }
-    if (record?.isVerified !== true) {
-      if (record === undefined && registerUnknown) await this.#appendUnknown(client, false)
-      fail('CLIENT_UNVERIFIED', 403, 'The client has not been verified.', { client_id: client.clientId })
-    }
-    const authorization = headers.authorization
-    const token = typeof authorization === 'string' && authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
-    const credentialValid = record.credentialHash !== null
-      && /^[A-Za-z0-9_-]{43}$/.test(token)
-      && timingSafeEqual(Buffer.from(record.credentialHash, 'hex'), Buffer.from(tokenHash(token), 'hex'))
-    if (!credentialValid && !local) {
-      fail('CLIENT_CREDENTIAL_INVALID', 401, 'A valid Pair credential is required.')
-    }
-    return {
-      source: 'user',
-      clientId: client.clientId,
-      transport,
-      correlationId,
-      // Strong trust follows the credential, not the network. A client granted it keeps it only while presenting
-      // the credential it was granted with.
-      strongTrust: record.strongTrust && credentialValid
-    }
+    const record = this.#records.get(client.clientId)
+    if (record?.state === 'revoked') fail('CLIENT_REVOKED', 403, 'This client was revoked. Restore it through local pairing management.')
+    if (record?.state !== 'active' || !record.isVerified) fail('CLIENT_UNVERIFIED', 403, 'Complete pairing before using Lens.', { client_id: client.clientId })
+    if (!this.#matches(record, headers)) fail('CLIENT_CREDENTIAL_INVALID', 401, 'The paired credential is missing or invalid. Use local recovery if it was lost.')
+    const authorization = authority(record)
+    return { source: 'user', clientId: client.clientId, transport, correlationId, strongTrust: authorization.permissions.includes('config.write'), authorization }
+    })
   }
-
-  async requireStrong(headers: Headers): Promise<void> {
-    // Called inside the write queue too; never enqueue registration behind that same write.
-    const ingress = await this.authorize(headers, 'http', 'configuration', false)
-    if (!ingress.strongTrust) fail('STRONG_TRUST_REQUIRED', 403, 'This operation requires a strongly trusted client.')
+  validateAuthority(initial: RunAuthority, permission: AccessPermission, projectId?: string): RunAuthority {
+    this.#requireAvailable()
+    const current = this.#records.get(initial.clientId)
+    if (current?.state !== 'active' || !current.isVerified || current.credentialHash === null || current.auth_epoch !== initial.authEpoch) fail('AUTHORIZATION_REVOKED', 403, 'The originating client no longer has an active authorization.')
+    const effective: RunAuthority = {
+      clientId: initial.clientId, authEpoch: initial.authEpoch, policyRevision: current.policy_revision,
+      permissions: initial.permissions.filter(value => current.permissions.includes(value)), projectIds: intersectProjects(initial.projectIds, current.project_ids)
+    }
+    if (!authorityAllows(effective, permission, projectId)) fail('PERMISSION_DENIED', 403, 'The client is not allowed to perform this operation.', { permission })
+    return effective
   }
-
+  async requireStrong(headers: AccessHeaders, permission: AccessPermission = 'config.write'): Promise<void> {
+    // Management commits explicitly refresh at their commit boundary.
+    await this.reload()
+    const ingress = await this.authorize(headers, 'http', 'configuration')
+    if (ingress.authorization === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted authorization is missing.')
+    this.validateAuthority(ingress.authorization, permission)
+  }
+  startPair(headers: AccessHeaders, local: boolean): { readonly status: PairStatus; readonly credential: string | null } {
+    this.#requireAvailable()
+    const client = this.identify(headers)
+    const existingStatus = this.status(headers)
+    if (existingStatus.status === 'active' || existingStatus.status === 'pending' || existingStatus.status === 'confirm_required') return { status: existingStatus, credential: null }
+    if (existingStatus.status === 'revoked') fail('CLIENT_REVOKED', 403, 'This client must be restored through local pairing management.')
+    if (existingStatus.status === 'recovery_required') fail('PAIR_RECOVERY_REQUIRED', 409, 'This identity is already paired. Restore it locally before creating a replacement credential.')
+    const timestamp = Date.now()
+    for (const [hash, candidate] of this.#candidates) if (candidate.expiresAt <= timestamp) this.#candidates.delete(hash)
+    if (this.#candidates.size >= 1024) fail('PAIR_CAPACITY', 429, 'Too many pairing requests. Retry after pending requests expire.')
+    if ([...this.#candidates.values()].filter(candidate => candidate.identity.clientId === client.clientId).length >= 4) fail('PAIR_RATE_LIMITED', 429, 'A pairing request for this client is already in progress.')
+    const credential = randomBytes(32).toString('base64url')
+    const candidate: Candidate = { identity: client, requestId: randomUUID(), hash: tokenHash(credential), expiresAt: timestamp + CANDIDATE_LIFETIME, local, previousHash: this.#records.get(client.clientId)?.credentialHash ?? null, authEpoch: this.#records.get(client.clientId)?.auth_epoch ?? 1 }
+    this.#candidates.set(candidate.hash, candidate)
+    return { status: statusOf(client.clientId, 'confirm_required', undefined, candidate), credential }
+  }
+  confirmPair(headers: AccessHeaders, requestId: string, defaultProjectId: string): Promise<PairStatus> {
+    const client = this.identify(headers)
+    const hash = tokenHash(this.credential(headers))
+    const candidate = this.#candidates.get(hash)
+    return this.#write(document => {
+      const current = document.clients.find(row => row.client_id === client.clientId)
+      if (current?.request_id === requestId && current.credentialHash === hash) {
+        if (current.state === 'revoked') fail('CLIENT_REVOKED', 403, 'The pairing request was revoked.')
+        return { document, result: statusOf(client.clientId, current.state, current) }
+      }
+      if (candidate === undefined || candidate.identity.clientId !== client.clientId || candidate.requestId !== requestId || candidate.expiresAt <= Date.now()) fail('PAIR_REQUEST_EXPIRED', 409, 'The pairing request expired. Start pairing again.')
+      if (candidate.authEpoch !== (current?.auth_epoch ?? 1)) fail('PAIR_REQUEST_EXPIRED', 409, 'The pairing identity changed. Start a new pairing request.')
+      if (current?.state === 'revoked') fail('CLIENT_REVOKED', 403, 'The client was revoked.')
+      const replacesExpired = current?.state === 'pending' && current.request_expires_at !== null && Date.parse(current.request_expires_at) <= Date.now() && current.credentialHash === candidate.previousHash
+      if (current?.state === 'active' || current?.credentialHash !== null && current?.credentialHash !== undefined && !replacesExpired) fail('PAIR_RECOVERY_REQUIRED', 409, 'This identity already has a paired credential.')
+      const firstLocal = candidate.local && document.clients.length === 0
+      const permissions = current?.permissions ?? (firstLocal ? [...ACCESS_PERMISSIONS] : candidate.local ? OPERATOR_PERMISSIONS : ['project.read'] as const)
+      const projects = current?.project_ids ?? (firstLocal ? ['*'] : [defaultProjectId])
+      const timestamp = now()
+      const next: PairRecord = {
+        client_id: client.clientId, client_kind: client.kind, mac: client.mac, hardware_id: client.hardwareId, browser_fingerprint: client.browserFingerprint,
+        state: 'pending', isVerified: false, strongTrust: false, credentialHash: hash,
+        request_id: requestId, request_expires_at: new Date(candidate.expiresAt).toISOString(), auto_approve: candidate.local,
+        auth_epoch: current?.auth_epoch ?? 1, policy_revision: current?.policy_revision ?? 1,
+        permissions, project_ids: projects, label: current?.label ?? null, first_seen_at: current?.first_seen_at ?? timestamp, last_seen_at: timestamp
+      }
+      const clients = [...document.clients.filter(row => row.client_id !== client.clientId), next]
+      return { document: { ...document, revision: document.revision + 1, clients }, result: statusOf(client.clientId, 'pending', next) }
+    }).then(result => { this.#candidates.delete(hash); return result })
+  }
+  status(headers: AccessHeaders): PairStatus {
+    this.#requireAvailable()
+    const client = this.identify(headers)
+    const current = this.#records.get(client.clientId)
+    if (current?.state === 'revoked') return statusOf(client.clientId, 'revoked', current)
+    if (current !== undefined && this.#matches(current, headers)) {
+      if (current.state === 'pending' && current.request_expires_at !== null && Date.parse(current.request_expires_at) <= Date.now()) return statusOf(client.clientId, 'unpaired')
+      return statusOf(client.clientId, current.state, current)
+    }
+    const candidate = this.#candidates.get(tokenHash(this.credential(headers)))
+    if (candidate?.identity.clientId === client.clientId && candidate.expiresAt > Date.now()) return statusOf(client.clientId, 'confirm_required', current, candidate)
+    if (current?.state === 'active' || current?.credentialHash !== null && current?.credentialHash !== undefined) return statusOf(client.clientId, 'recovery_required')
+    return statusOf(client.clientId, 'unpaired')
+  }
+  credential(headers: AccessHeaders): string {
+    const authorization = valueHeader(headers, 'authorization')
+    if (authorization?.startsWith('Bearer ')) return authorization.slice(7)
+    for (const part of (valueHeader(headers, 'cookie') ?? '').split(';')) {
+      const at = part.indexOf('=')
+      if (at > 0 && part.slice(0, at).trim() === this.cookieName) return part.slice(at + 1).trim()
+    }
+    return ''
+  }
+  cookie(credential: string, secure: boolean): string {
+    return `${this.cookieName}=${credential}; Path=/api/v1; Max-Age=${credential.length === 0 ? 0 : 31_536_000}; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`
+  }
   async document(): Promise<{ content: string; file_digest: string }> {
     const content = await readFile(this.path, 'utf8')
     return { content, file_digest: tokenHash(content) }
   }
-
-  replace(source: string, expectedDigest: string, headers: Headers): Promise<void> {
-    const operation = this.#writeTail.then(async () => {
-      const check = async (): Promise<void> => {
-        await this.requireStrong(headers)
-        const current = await this.document()
-        if (current.file_digest !== expectedDigest) fail('CONFIG_CONFLICT', 409, 'The pair file changed.')
-      }
-      await check()
-      parsePair(source)
-      await this.#save(source, check)
+  replace(source: string, expectedDigest: string, headers: AccessHeaders): Promise<void> {
+    return this.#write(async current => {
+      await this.requireStrong(headers, 'pair.manage')
+      if ((await this.document()).file_digest !== expectedDigest) fail('CONFIG_CONFLICT', 409, 'The pair file changed.')
+      const proposed = parsePair(source)
+      const clients = proposed.clients.map(row => {
+        const previous = current.clients.find(entry => entry.client_id === row.client_id)
+        if (previous === undefined) return row
+        const identityChanged = row.state !== 'active' && previous.state === 'active' || row.credentialHash !== previous.credentialHash
+        const changed = identityChanged || digest(row.permissions) !== digest(previous.permissions) || digest(row.project_ids) !== digest(previous.project_ids)
+        return { ...row, auth_epoch: Math.max(row.auth_epoch, previous.auth_epoch + Number(identityChanged)), policy_revision: Math.max(row.policy_revision, previous.policy_revision + Number(changed)) }
+      })
+      for (const previous of current.clients) if (!clients.some(row => row.client_id === previous.client_id)) clients.push({ ...previous, state: 'revoked', isVerified: false, auto_approve: false, auth_epoch: previous.auth_epoch + 1, policy_revision: previous.policy_revision + 1 })
+      return { document: { schema_version: 2, revision: current.revision + 1, clients }, result: undefined, beforeCommit: () => this.requireStrong(headers, 'pair.manage') }
     })
-    this.#writeTail = operation.catch(() => undefined)
-    return operation
   }
-
-  /** Local administration only: the credential is returned once, never stored in plaintext. */
+  /** Explicit local recovery command; routine pairing does not expose plaintext through Launcher. */
   issueCredential(clientId: string, strongTrust: boolean): Promise<string> {
-    const operation = this.#writeTail.then(async () => {
-      const records = await readPairFile(this.path)
-      const index = records.findIndex(record => record.client_id === clientId)
-      const current = records[index]
+    return this.#write(document => {
+      const current = document.clients.find(record => record.client_id === clientId)
       if (current === undefined) fail('CLIENT_NOT_FOUND', 404, 'Connect the client first to register its identity.')
       const token = randomBytes(32).toString('base64url')
-      records[index] = { ...current, isVerified: true, strongTrust, credentialHash: tokenHash(token) }
-      await this.#save(`${JSON.stringify({ clients: records }, null, 2)}\n`)
-      return token
+      const next: PairRecord = { ...current, state: 'active', isVerified: true, strongTrust, credentialHash: tokenHash(token), permissions: strongTrust ? [...ACCESS_PERMISSIONS] : ['project.read'], auth_epoch: current.auth_epoch + 1, policy_revision: current.policy_revision + 1, auto_approve: false }
+      return { document: { ...document, revision: document.revision + 1, clients: document.clients.map(record => record.client_id === clientId ? next : record) }, result: token }
     })
-    this.#writeTail = operation.then(() => undefined, () => undefined)
-    return operation
   }
-
-  async #save(source: string, beforeCommit?: () => Promise<void>): Promise<void> {
-    const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
-    try {
-      await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
-      await beforeCommit?.()
-      await rename(temporary, this.path)
-      await this.reload()
-    } finally { await rm(temporary, { force: true }) }
-  }
-
   async reload(): Promise<void> {
-    let next: PairRecord[]
-    try { next = await readPairFile(this.path) } catch (error) {
-      for (const clientId of this.#records.keys()) this.onRevoked(clientId)
-      this.#records.clear()
+    let document: PairDocument
+    try { document = parsePair(await readFile(this.path, 'utf8')) } catch (error) {
+      const previous = this.#records
+      this.#records = new Map()
+      this.#available = false
       this.#digest = ''
+      this.#metadataRevision += 1
+      for (const [clientId, row] of previous) {
+        this.#scopeVersions.set(clientId, Math.max(row.policy_revision, this.#scopeVersions.get(clientId) ?? 0) + 1)
+        this.onRevoked(clientId)
+      }
       throw error
     }
-    const nextDigest = tokenHash(JSON.stringify(next))
+    const nextDigest = tokenHash(JSON.stringify(document))
+    this.#available = true
     if (nextDigest === this.#digest) return
     const previous = this.#records
-    this.#records = new Map(next.map((entry) => [entry.client_id, entry]))
+    this.#records = new Map(document.clients.map(row => {
+      const old = previous.get(row.client_id)
+      const changed = old !== undefined && (old.state !== row.state || old.credentialHash !== row.credentialHash || old.auth_epoch !== row.auth_epoch || digest(old.permissions) !== digest(row.permissions) || digest(old.project_ids) !== digest(row.project_ids))
+      const version = Math.max(row.policy_revision, (this.#scopeVersions.get(row.client_id) ?? 0) + Number(changed))
+      this.#scopeVersions.set(row.client_id, version)
+      return [row.client_id, { ...row, policy_revision: version }]
+    }))
     this.#digest = nextDigest
     this.#metadataRevision += 1
-    for (const [clientId, record] of previous) {
+    for (const [clientId, row] of previous) {
       const current = this.#records.get(clientId)
-      if (record.isVerified && (current?.isVerified !== true || current.credentialHash !== record.credentialHash || current.strongTrust !== record.strongTrust)) this.onRevoked(clientId)
+      if (current === undefined) this.#scopeVersions.set(clientId, Math.max(row.policy_revision, this.#scopeVersions.get(clientId) ?? 0) + 1)
+      if (row.state === 'active' && (current?.state !== 'active' || current.credentialHash !== row.credentialHash || JSON.stringify(authority(current)) !== JSON.stringify(authority(row)))) this.onRevoked(clientId)
     }
   }
-
-  #appendUnknown(identityValue: Identity, verified: boolean): Promise<void> {
-    const write = this.#writeTail.then(async () => {
-      const records = await readPairFile(this.path)
-      if (records.some((entry) => entry.client_id === identityValue.clientId)) {
-        await this.reload()
-        return
-      }
-      if (records.length >= 4096) fail('PAIR_FILE_CAPACITY', 503, 'The pair file reached its client limit.')
-      const timestamp = now()
-      records.push({
-        client_id: identityValue.clientId,
-        client_kind: identityValue.kind,
-        mac: identityValue.mac,
-        hardware_id: identityValue.hardwareId,
-        browser_fingerprint: identityValue.browserFingerprint,
-        isVerified: verified,
-        // Never strongly trusted and never given a credential by this path: an automatic approval grants
-        // ordinary API access, and anything more stays a deliberate act.
-        strongTrust: false,
-        credentialHash: null,
-        label: verified ? 'Approved automatically: local native client' : null,
-        first_seen_at: timestamp,
-        last_seen_at: timestamp
+  #matches(record: PairRecord, headers: AccessHeaders): boolean {
+    const credential = this.credential(headers)
+    return record.credentialHash !== null && /^[A-Za-z0-9_-]{43}$/.test(credential)
+      && timingSafeEqual(Buffer.from(record.credentialHash, 'hex'), Buffer.from(tokenHash(credential), 'hex'))
+  }
+  #requireAvailable(): void { if (!this.#available) fail('AUTHORIZATION_UNAVAILABLE', 503, 'The pairing authorization state is unavailable.') }
+  #write<T>(operation: (document: PairDocument) => { readonly document: PairDocument; readonly result: T; readonly beforeCommit?: () => Promise<void> } | Promise<{ readonly document: PairDocument; readonly result: T; readonly beforeCommit?: () => Promise<void> }>): Promise<T> {
+    const write = this.#writeTail.then(() => withPairFileLock(this.path, async () => {
+      const source = await readFile(this.path, 'utf8')
+      const current = parsePair(source)
+      const next = await operation(current)
+      if (next.document !== current) await writePairFile(this.path, serialize(next.document), async () => {
+        await next.beforeCommit?.()
+        if (await readFile(this.path, 'utf8') !== source) fail('CONFIG_CONFLICT', 409, 'The pairing file changed during the update.')
       })
-      const source = `${JSON.stringify({ clients: records }, null, 2)}\n`
-      if (Buffer.byteLength(source) > 1_048_576) fail('PAIR_FILE_CAPACITY', 503, 'The pair file reached its size limit.')
-      const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
-      await rename(temporary, this.path)
       await this.reload()
-    })
-    this.#writeTail = write.catch(() => undefined)
+      return next.result
+    }))
+    this.#writeTail = write.then(() => undefined, () => undefined)
     return write
   }
 }
-
-async function readPairFile(path: string): Promise<PairRecord[]> {
-  let source: string
-  try { source = await readFile(path, 'utf8') } catch { fail('PAIR_FILE_INVALID', 503, 'The pair file could not be loaded.') }
-  return parsePair(source)
+function authority(record: PairRecord): RunAuthority {
+  return { clientId: record.client_id, authEpoch: record.auth_epoch, policyRevision: record.policy_revision, permissions: record.permissions, projectIds: record.project_ids }
 }
-
-function parsePair(source: string): PairRecord[] {
+function statusOf(clientId: string, status: PairStatus['status'], record?: PairRecord, candidate?: Candidate): PairStatus {
+  return { client_id: clientId, status, request_id: candidate?.requestId ?? record?.request_id ?? null, expires_at: candidate === undefined ? record?.request_expires_at ?? null : new Date(candidate.expiresAt).toISOString(), auth_epoch: record?.auth_epoch ?? 0, policy_revision: record?.policy_revision ?? 0, permissions: status === 'active' ? record?.permissions ?? [] : [], project_ids: status === 'active' ? record?.project_ids ?? [] : [] }
+}
+function parsePair(source: string): PairDocument {
   if (Buffer.byteLength(source) > 1_048_576) fail('PAIR_FILE_CAPACITY', 503, 'The pair file reached its size limit.')
-  let document: unknown
-  try { document = JSON.parse(source) } catch { fail('PAIR_FILE_INVALID', 400, 'The pair file is not valid JSON.') }
-  if (typeof document !== 'object' || document === null || Array.isArray(document)) fail('PAIR_FILE_INVALID', 400, 'The pair file is invalid.')
-  const clients = (document as Readonly<Record<string, unknown>>).clients
-  if (!Array.isArray(clients) || clients.length > 4096) fail('PAIR_FILE_INVALID', 400, 'The pair file is invalid.')
-  const records = clients.map(pairRecord)
-  if (new Set(records.map(record => record.client_id)).size !== records.length) fail('PAIR_FILE_INVALID', 400, 'Duplicate client identities.')
-  return records
+  let value: unknown
+  try { value = JSON.parse(source) } catch { fail('PAIR_FILE_INVALID', 503, 'The pair file is not valid JSON.') }
+  if (!isRecord(value) || !Array.isArray(value.clients) || value.clients.length > 4096) fail('PAIR_FILE_INVALID', 503, 'The pair file is invalid.')
+  if (value.schema_version !== undefined && value.schema_version !== 2) fail('PAIR_FILE_INVALID', 503, 'The pair file version is unsupported.')
+  const clients = value.clients.map(pairRecord)
+  if (new Set(clients.map(record => record.client_id)).size !== clients.length) fail('PAIR_FILE_INVALID', 503, 'Duplicate client identities.')
+  return { schema_version: 2, revision: natural(value.revision ?? 0), clients }
 }
-
-function tokenHash(value: string): string { return createHash('sha256').update(value).digest('hex') }
-
 function pairRecord(value: unknown): PairRecord {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) fail('PAIR_FILE_INVALID', 503, 'A pair record is invalid.')
-  const row = value as Readonly<Record<string, unknown>>
-  if (row.strongTrust !== undefined && typeof row.strongTrust !== 'boolean') fail('PAIR_FILE_INVALID', 400, 'strongTrust must be a boolean.')
-  if (row.credentialHash !== undefined && row.credentialHash !== null && (typeof row.credentialHash !== 'string' || !/^[a-f0-9]{64}$/.test(row.credentialHash))) fail('PAIR_FILE_INVALID', 400, 'Invalid credential digest.')
+  if (!isRecord(value)) fail('PAIR_FILE_INVALID', 503, 'A pair record is invalid.')
+  const row = value
   const kind = row.client_kind
   if (kind !== 'native' && kind !== 'browser') fail('PAIR_FILE_INVALID', 503, 'A pair client kind is invalid.')
-  const label = row.label === null ? null : string(row.label, 'label', 256)
+  if (row.strongTrust !== undefined && typeof row.strongTrust !== 'boolean') fail('PAIR_FILE_INVALID', 503, 'strongTrust must be a boolean.')
+  if (row.credentialHash !== undefined && row.credentialHash !== null && (typeof row.credentialHash !== 'string' || !/^[a-f0-9]{64}$/.test(row.credentialHash))) fail('PAIR_FILE_INVALID', 503, 'Invalid credential digest.')
+  const state = row.state ?? (row.isVerified === true ? 'active' : row.credentialHash ? 'revoked' : 'pending')
+  if (state !== 'pending' && state !== 'active' && state !== 'revoked') fail('PAIR_FILE_INVALID', 503, 'Invalid pair state.')
+  if (row.state !== undefined && (state === 'active') !== (row.isVerified === true)) fail('PAIR_FILE_INVALID', 503, 'Pair state and approval flag disagree.')
+  const permissions = row.permissions ?? (row.strongTrust === true ? [...ACCESS_PERMISSIONS] : ['project.read'])
+  if (!Array.isArray(permissions) || permissions.some(permission => !ACCESS_PERMISSIONS.includes(permission as AccessPermission)) || new Set(permissions).size !== permissions.length) fail('PAIR_FILE_INVALID', 503, 'Invalid permission set.')
+  const projects = row.project_ids ?? ['*']
+  if (!Array.isArray(projects) || projects.some(project => typeof project !== 'string' || project.length === 0) || new Set(projects).size !== projects.length) fail('PAIR_FILE_INVALID', 503, 'Invalid project scope.')
+  const expiry = nullableString(row.request_expires_at)
+  if (expiry !== null && !Number.isFinite(Date.parse(expiry))) fail('PAIR_FILE_INVALID', 503, 'Invalid pairing expiry.')
   return {
-    client_id: string(row.client_id, 'client_id'),
-    client_kind: kind,
-    mac: nullableString(row.mac),
-    hardware_id: nullableString(row.hardware_id),
-    browser_fingerprint: nullableString(row.browser_fingerprint),
-    isVerified: row.isVerified === true,
-    strongTrust: row.strongTrust === true,
-    credentialHash: typeof row.credentialHash === 'string' ? row.credentialHash : null,
-    label,
-    first_seen_at: string(row.first_seen_at, 'first_seen_at'),
-    last_seen_at: string(row.last_seen_at, 'last_seen_at')
+    client_id: string(row.client_id, 'client_id'), client_kind: kind, mac: nullableString(row.mac), hardware_id: nullableString(row.hardware_id), browser_fingerprint: nullableString(row.browser_fingerprint),
+    state, isVerified: state === 'active', strongTrust: row.strongTrust === true, credentialHash: typeof row.credentialHash === 'string' ? row.credentialHash : null,
+    request_id: nullableString(row.request_id), request_expires_at: expiry, auto_approve: row.auto_approve === true,
+    auth_epoch: natural(row.auth_epoch ?? 1), policy_revision: natural(row.policy_revision ?? 1), permissions: permissions as AccessPermission[], project_ids: projects as string[],
+    label: nullableString(row.label), first_seen_at: string(row.first_seen_at, 'first_seen_at'), last_seen_at: string(row.last_seen_at, 'last_seen_at')
   }
 }
-
-function identity(kind: Identity['kind'], mac: string | null, hardwareId: string | null, fingerprint: string | null): Identity {
-  const payload = kind === 'native'
-    ? `lens-client-id-v1\nkind=native\nmac=${mac ?? ''}\nhardware_id_b64=${base64(hardwareId ?? '')}`
-    : `lens-client-id-v1\nkind=browser\nbrowser_fingerprint_b64=${base64(fingerprint ?? '')}`
-  return {
-    clientId: `sha256:${createHash('sha256').update(payload).digest('hex')}`,
-    kind,
-    mac,
-    hardwareId,
-    browserFingerprint: fingerprint
-  }
-}
-
-function header(headers: Headers, name: string): string {
-  const raw = headers[name]
-  const value = Array.isArray(raw) ? raw[0] : raw
-  if (typeof value !== 'string' || value.length === 0) fail('CLIENT_ID_INVALID', 400, `${name} is required.`)
+function serialize(document: PairDocument): string { return `${JSON.stringify(document, null, 2)}\n` }
+function tokenHash(value: string): string { return createHash('sha256').update(value).digest('hex') }
+function natural(value: unknown): number { if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) fail('PAIR_FILE_INVALID', 503, 'Invalid authorization revision.'); return value }
+function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value) }
+function code(error: unknown): unknown { return isRecord(error) ? error.code : undefined }
+function nullableString(value: unknown): string | null { return value === null || value === undefined ? null : string(value, 'pair field') }
+function string(value: unknown, field: string, maximum = 4096): string {
+  if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value) > maximum) fail('PAIR_FILE_INVALID', 503, `${field} is invalid.`)
   return value
 }
-
+function valueHeader(headers: AccessHeaders, name: string): string | undefined {
+  const raw = headers[name]
+  return typeof raw === 'string' ? raw : undefined
+}
+function requiredHeader(headers: AccessHeaders, name: string): string {
+  const value = valueHeader(headers, name)
+  if (value === undefined || value.length === 0) fail('CLIENT_ID_INVALID', 400, `${name} is required.`)
+  return value
+}
 function normalizeMac(value: string): string {
   const compact = value.trim().toLowerCase().replaceAll('-', '').replaceAll(':', '')
   if (!/^[0-9a-f]{12}$/.test(compact)) fail('CLIENT_ID_INVALID', 400, 'The client MAC address is invalid.')
   return compact.match(/.{2}/g)?.join(':') ?? ''
 }
-
 function identityText(value: string): string {
   const trimmed = value.replace(/^[ \t]+|[ \t]+$/g, '')
-  if (trimmed.length === 0 || Buffer.byteLength(trimmed) > 1024 || hasControl(trimmed)) {
-    fail('CLIENT_ID_INVALID', 400, 'The client identity is invalid.')
-  }
+  if (trimmed.length === 0 || Buffer.byteLength(trimmed) > 1024) fail('CLIENT_ID_INVALID', 400, 'The client identity is invalid.')
+  for (let index = 0; index < trimmed.length; index++) if (trimmed.charCodeAt(index) <= 31 || trimmed.charCodeAt(index) === 127) fail('CLIENT_ID_INVALID', 400, 'The client identity is invalid.')
   return trimmed
 }
-
-function hasControl(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index)
-    if (code <= 31 || code === 127) return true
-  }
-  return false
-}
-
-function base64(value: string): string {
-  return Buffer.from(value).toString('base64url')
-}
-
-function nullableString(value: unknown): string | null {
-  return value === null ? null : string(value, 'pair field')
-}
-
-function string(value: unknown, field: string, maximum = 4096): string {
-  if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value) > maximum) fail('PAIR_FILE_INVALID', 503, `${field} is invalid.`)
-  return value
+function identity(kind: Identity['kind'], mac: string | null, hardwareId: string | null, fingerprint: string | null): Identity {
+  const payload = kind === 'native' ? `lens-client-id-v1\nkind=native\nmac=${mac ?? ''}\nhardware_id_b64=${Buffer.from(hardwareId ?? '').toString('base64url')}` : `lens-client-id-v1\nkind=browser\nbrowser_fingerprint_b64=${Buffer.from(fingerprint ?? '').toString('base64url')}`
+  return { clientId: `sha256:${tokenHash(payload)}`, kind, mac, hardwareId, browserFingerprint: fingerprint }
 }

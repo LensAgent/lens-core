@@ -10,6 +10,7 @@ import type { Document, Store } from '../store/store.js'
 import type { RegisteredCapability, CapabilityRegistry } from './capabilities.js'
 import { capabilityManifest } from './manifests.js'
 import { sleepMilliseconds, systemTime } from './time.js'
+import type { RunAuthority } from '../contracts/authorization.js'
 
 export class KernelAdapter implements CapabilityAdapter {
   readonly id = 'kernel'
@@ -28,8 +29,9 @@ export class KernelAdapter implements CapabilityAdapter {
       readonly initialPrompt?: string
       readonly initialMessage?: string
       readonly compactFocus?: string
+      readonly authorization?: RunAuthority
     }, signal: AbortSignal) => Promise<Document>,
-    readonly compactAgent: (projectId: string, agentId: string, focus: string | undefined, signal: AbortSignal) => Promise<Document>,
+    readonly compactAgent: (projectId: string, agentId: string, focus: string | undefined, signal: AbortSignal, authorization?: RunAuthority) => Promise<Document>,
     readonly runProgram?: (invocation: CapabilityInvocation) => Promise<CapabilityOutput>,
     readonly artifacts?: ArtifactStore
   ) {}
@@ -137,16 +139,16 @@ export class KernelAdapter implements CapabilityAdapter {
       })
       return output({ answer: invocation.continuation.answer })
     }
-    if (capabilityId === 'subagent_create') return this.#createSubagent(invocation.projectId, agentId, input, invocation.signal)
+    if (capabilityId === 'subagent_create') return this.#createSubagent(invocation.projectId, agentId, input, invocation.signal, invocation.authorization)
     if (capabilityId === 'agents_send_messages') {
-      const result = this.store.sendAgentMessages(invocation.projectId, agentId, input.agent_ids, input.content)
+      const result = this.store.sendAgentMessages(invocation.projectId, agentId, input.agent_ids, input.content, invocation.authorization)
       for (const delivery of result.deliveries) {
         if (delivery.wake_requested) this.wakeAgent(delivery.project_id, delivery.agent_id)
       }
       return output(result)
     }
-    if (capabilityId === 'list_agents') return output(this.store.listSessionAgents(invocation.projectId, agentId, input.session_id))
-    if (capabilityId === 'list_sessions') return output(this.store.listHarnessSessions())
+    if (capabilityId === 'list_agents') return output(this.store.listSessionAgents(invocation.projectId, agentId, input.session_id, invocation.authorization))
+    if (capabilityId === 'list_sessions') return output(this.store.listHarnessSessions(invocation.authorization))
     if (capabilityId === 'subagent_wait') {
       return this.store.waitForSubagent(
         invocation.projectId,
@@ -164,18 +166,19 @@ export class KernelAdapter implements CapabilityAdapter {
       }
       const command = text(input.command, 'command').replace(/^\/+/, '')
       if (command !== 'compact' || !available.includes(command)) fail('SLASH_COMMAND_NOT_AVAILABLE', 403, 'This slash command is not enabled for the LLM.')
-      return this.compactAgent(invocation.projectId, agentId, typeof input.focus === 'string' ? input.focus : undefined, invocation.signal).then(output)
+      return this.compactAgent(invocation.projectId, agentId, typeof input.focus === 'string' ? input.focus : undefined, invocation.signal, invocation.authorization).then(output)
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Kernel Capability does not exist.')
   }
 
-  #createSubagent(projectId: string, parentAgentId: string, input: Readonly<Record<string, unknown>>, signal: AbortSignal): Promise<CapabilityOutput> {
+  #createSubagent(projectId: string, parentAgentId: string, input: Readonly<Record<string, unknown>>, signal: AbortSignal, authorization?: RunAuthority): Promise<CapabilityOutput> {
     const forkContext = input.forkContext
     if (forkContext !== 'full' && forkContext !== 'compact' && forkContext !== 'none') fail('INVALID_INPUT', 400, 'forkContext is required.')
     return this.createSubagent(projectId, {
       parentAgentId,
       name: text(input.name, 'name'),
       forkContext,
+      ...(authorization === undefined ? {} : { authorization }),
       ...(typeof input.model === 'string' ? { model: input.model } : {}),
       ...(typeof input.modelReasoningEffort === 'string' ? { modelReasoningEffort: input.modelReasoningEffort } : {}),
       ...(typeof input.initialPrompt === 'string' ? { initialPrompt: input.initialPrompt } : {}),

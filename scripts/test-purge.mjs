@@ -1,3 +1,4 @@
+import { fixturePair } from './helpers/access.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -76,15 +77,41 @@ test('missing cleanup identity rolls back logical deletion and its event', async
   assert.deepEqual(f.store.exportState(), before)
 })
 
-function httpFixture(f, executor) {
+function httpFixture(f, executor, pair = fixturePair()) {
   return createServer({
     store: f.store, artifacts: f.artifacts, executor,
-    config: { current: { config: { tls: { enabled: false } } } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+    config: { current: { config: { tls: { enabled: false }, listen: { host: '127.0.0.1' } } } },
+    pair,
     defaultProjectId: f.project.id, runtime: () => ({}),
     observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
   })
 }
+
+for (const mode of ['delete', 'maintenance']) test(`HTTP ${mode} rechecks authorization after waiting for Executor identity`, async t => {
+  const f = await fixture(t)
+  const before = f.store.exportState()
+  let authenticated = true
+  const app = httpFixture(f, { health: async () => { authenticated = false; return { state_id: 'state-one' } } }, fixturePair({ authenticated: () => authenticated }))
+  try {
+    const response = await app.inject(mode === 'delete'
+      ? { method: 'DELETE', url: `/api/v1/tasks/${f.task.id}?expected_revision=${f.task.revision}` }
+      : { method: 'POST', url: '/api/v1/runtime/maintenance/run', payload: { before: '2999-01-01T00:00:00.000Z' } })
+    assert.equal(response.statusCode, 403, response.body)
+    assert.equal(response.json().error.code, 'AUTHORIZATION_REVOKED')
+    assert.deepEqual(f.store.exportState(), before)
+  } finally { await app.close() }
+})
+
+test('runtime management permission does not grant maintenance access to another project', async t => {
+  const f = await fixture(t)
+  const before = f.store.exportState()
+  const app = httpFixture(f, { health: () => assert.fail('out-of-scope maintenance reached Executor') }, fixturePair({ permissions: ['runtime.manage'], projectIds: ['another-project'] }))
+  try {
+    const response = await app.inject({ method: 'POST', url: '/api/v1/runtime/maintenance/run', headers: { 'x-lens-project-id': f.project.id }, payload: {} })
+    assert.equal(response.statusCode, 403, response.body)
+    assert.deepEqual(f.store.exportState(), before)
+  } finally { await app.close() }
+})
 
 function emptyTask(f) {
   const task = f.store.createTask(f.project.id, 'empty')

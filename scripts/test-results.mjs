@@ -28,6 +28,24 @@ import { resultImages, materializeImages, imageReference } from '../src/runtime/
 const omission = '\n\n[... result truncated; full content is stored in artifacts ...]\n\n'
 const { AbortSignal, AbortController } = globalThis
 
+function executorFixture(call, worker = {}) {
+  const adapter = new ExecutorClient({}, { current: { config: { worker } } }, { address: '127.0.0.1:1' })
+  adapter.call = call
+  return adapter
+}
+
+function executorInvocation(input) {
+  const projectId = input.projectId ?? 'fixture-project'
+  return {
+    callId: 'fixture-call', projectId, workspaceId: 'fixture-workspace', agentId: null,
+    authorization: {
+      clientId: 'fixture-results', authEpoch: 1, policyRevision: 1,
+      permissions: ['file.read', 'process.execute'], projectIds: [projectId]
+    },
+    ...input
+  }
+}
+
 test('image Results survive storage, Yield, Include and reject corrupt bytes and cross-project references', async t => {
   const f = await fixture(t)
   const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII=', 'base64')
@@ -83,11 +101,12 @@ test('PTC image attachments persist without clipping raw results; parent referen
 test('Executor and MCP images share the Result pipeline and older images can be snipped', async t => {
   const f = await fixture(t)
   const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII='
-  const image = await ExecutorClient.prototype.execute.call({ config: { current: { config: { worker: {} } } }, call: async (method, request) => {
+  const executor = executorFixture(async (method, request) => {
     assert.equal(method, 'viewImage')
     assert.deepEqual(request, { workspace_paths: [f.root], full_access: false, path: 'pixel.png' })
     return { data, media_type: 'image/png' }
-  } }, { capabilityId: 'view_image', arguments: { path: 'pixel.png' }, workspacePaths: [f.root], signal: AbortSignal.timeout(1000) })
+  })
+  const image = await executor.execute(executorInvocation({ projectId: f.project.id, capabilityId: 'view_image', arguments: { path: 'pixel.png' }, workspacePaths: [f.root], signal: AbortSignal.timeout(1000) }))
   const first = await f.dispatch(image)
   f.yieldResult(first.call)
   const mcp = new McpAdapter('test', { call: async () => ({ content: [{ type: 'text', text: 'screenshot' }, { type: 'image', mimeType: 'image/png', data }] }) })
@@ -511,10 +530,8 @@ test('Result capture completeness is independent of preview omission and legacy 
 
 
 test('Executor capture flags are lifted without interpreting a partial output as failed execution', async () => {
-  const invoke = async (capabilityId, response) => ExecutorClient.prototype.execute.call({
-    config: { current: { config: { worker: { timeoutMs: 1000, outputLimitBytes: 1000 } } } },
-    call: async () => response
-  }, { capabilityId, arguments: { command: 'test', path: 'file' }, workspacePaths: [], signal: AbortSignal.timeout(1000) })
+  const invoke = async (capabilityId, response) => executorFixture(async () => response, { timeoutMs: 1000, outputLimitBytes: 1000 })
+    .execute(executorInvocation({ capabilityId, arguments: { command: 'test', path: 'file' }, workspacePaths: [], signal: AbortSignal.timeout(1000) }))
   assert.equal((await invoke('read_file', { content: 'head', truncated: true })).capture, 'partial')
   const result = await invoke('terminal_command_run', { exit_code: 0, stdout: 'head', stdout_truncated: true, stderr_truncated: false })
   assert.equal(result.capture, 'partial')
@@ -526,19 +543,15 @@ test('Executor capture flags are lifted without interpreting a partial output as
 test('Executor file reads forward range controls and retain continuation metadata', async () => {
   const requests = []
   const registry = new CapabilityRegistry(adapterTarget('node'))
-  const adapter = {
-    id: 'executor', execute: ExecutorClient.prototype.execute,
-    config: { current: { config: { worker: {} } } },
-    call: async (method, request) => {
-      requests.push({ method, request })
-      return { content: 'page', offset: 123, next_offset: 127, size_bytes: 200, truncated: true, eof: false, kind: 'file', total_entries: 0 }
-    }
-  }
+  const adapter = executorFixture(async (method, request) => {
+    requests.push({ method, request })
+    return { content: 'page', offset: 123, next_offset: 127, size_bytes: 200, truncated: true, eof: false, kind: 'file', total_entries: 0 }
+  })
   registry.register(executorCapabilities(adapter).find(capability => capability.definition.id === 'read_file'))
-  const read = args => registry.execute({
+  const read = args => registry.execute(executorInvocation({
     capabilityId: 'read_file', arguments: { path: 'source.ts', ...args },
     workspacePaths: ['/workspace'], signal: AbortSignal.timeout(1000)
-  })
+  }))
   const first = await read({ start_line: 50, max_lines: 20, max_bytes: 4096 })
   assert.deepEqual(requests[0], { method: 'readFile', request: {
     workspace_paths: ['/workspace'], full_access: false, path: 'source.ts',

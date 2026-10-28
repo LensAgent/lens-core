@@ -1,3 +1,4 @@
+import { fixturePair } from './helpers/access.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { mkdtemp, readFile, writeFile, appendFile } from 'node:fs/promises'
@@ -78,12 +79,12 @@ test('task audit reports an incomplete last record, rejects malformed committed 
   await assert.rejects(reader.query('p1', 't1', 1, first.next_cursor), { code: 'AUDIT_CURSOR_STALE' })
 })
 
-test('task audit HTTP requires strong trust, checks task ownership and disables caching', async t => {
+test('task audit HTTP requires runtime permission, checks task ownership and disables caching', async t => {
   const { reader } = await fixture()
   let strongTrust = false
   const app = createServer({
-    config: { current: { config: { tls: { enabled: false }, snapshot: { pageSizeDefault: 10, pageSizeMax: 100 } } } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust }) },
+    config: { current: { config: { tls: { enabled: false }, listen: { host: '127.0.0.1' }, snapshot: { pageSizeDefault: 10, pageSizeMax: 100 } } } },
+    pair: fixturePair({ strongTrust: () => strongTrust }),
     store: { getProject: () => ({}), getTask(projectId, taskId) {
       if (projectId !== 'p1' || taskId !== 't1') throw new LensError('TASK_NOT_FOUND', 404, 'Task not found.')
       return { id: taskId }
@@ -93,7 +94,9 @@ test('task audit HTTP requires strong trust, checks task ownership and disables 
   })
   t.after(() => app.close())
   const url = '/api/v1/tasks/t1/audit?limit=1'
-  assert.equal((await app.inject({ url })).statusCode, 403)
+  const denied = await app.inject({ url })
+  assert.equal(denied.statusCode, 403)
+  assert.equal(denied.json().error.code, 'PERMISSION_DENIED')
   strongTrust = true
   const response = await app.inject({ url })
   assert.equal(response.statusCode, 200, response.body)
@@ -107,8 +110,8 @@ test('remote task audit preserves source coverage and distinguishes unavailable,
   let failure
   let received
   const app = createServer({
-    config: { current: { config: { tls: { enabled: false }, snapshot: { pageSizeDefault: 10, pageSizeMax: 100 } } } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+    config: { current: { config: { tls: { enabled: false }, listen: { host: '127.0.0.1' }, snapshot: { pageSizeDefault: 10, pageSizeMax: 100 } } } },
+    pair: fixturePair(),
     store: { getProject: () => ({}), getTask: () => ({}) },
     executor: { async taskAudit(...args) {
       received = args

@@ -96,7 +96,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
       assert.fail('PTC must bypass Artifact storage')
     }
   }
-  const calls = new CallRuntime(store, registry, scheduler, artifacts, events)
+  const calls = new CallRuntime(store, registry, scheduler, artifacts, events, options.authorize)
   const context = new ContextEngine(store, registry)
   const requests = []
   const profile = resolveProfile(config)
@@ -115,7 +115,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
       yield { type: 'end', reason: 'stop' }
     }
   }
-  const agents = new AgentRuntime(store, runtimeConfig, context, gateway, registry, calls, options.reviewer ?? {}, events)
+  const agents = new AgentRuntime(store, runtimeConfig, context, gateway, registry, calls, options.reviewer ?? {}, events, undefined, options.authorize)
   const kernel = new KernelAdapter(store, registry, runtimeConfig, () => {}, async () => ({}), async () => ({}), invocation => agents.executeProgram(invocation))
   for (const capability of kernelCapabilities(kernel)) registry.register(capability)
   const definition = { id: 'large', title: 'Large', description: 'Large data', adapterId: 'test', effect: 'read_only', loadMode: options.deferred ? 'deferred' : 'eager', outputLimitBytes: 1, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
@@ -134,7 +134,8 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   }
   t.after(async () => { await agents.close(); await calls.close(); scheduler.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
   options.beforeRun?.({ store, project, agent })
-  store.enqueueMessage(project.id, agent.id, 'run local program')
+  store.enqueueMessage(project.id, agent.id, 'run local program', undefined, options.authorization === undefined ? undefined
+    : { clientId: options.authorization.clientId, key: 'program', operation: 'message', digest: 'program', authorization: options.authorization })
   agents.wake(project.id, agent.id)
   for (let i = 0; i < 500 && store.getAgent(project.id, agent.id).state !== 'IDLE'; i++) {
     await options.tick?.({ db, store, project, agent, calls })
@@ -159,6 +160,27 @@ test('actual Agent loop runs local PTC at concurrency one and yields only root s
   const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content)
   assert.deepEqual(result.content.value, [20000, 7])
   assert.equal(f.requests[1].messages.filter(m => m.role === 'tool').length, 1)
+})
+
+test('PTC child Calls retain the narrowed parent invocation ceiling after a regrant', async t => {
+  const original = { clientId: 'client-a', authEpoch: 1, policyRevision: 1,
+    permissions: ['run.start', 'project.read', 'host.full_access', 'file.write'], projectIds: ['*'] }
+  const narrowed = original.permissions.filter(permission => permission !== 'file.write')
+  let permissions = original.permissions
+  const f = await fixture(t, 'return await tools.system_echo({value:7});', {}, 3000, {
+    authorization: original,
+    authorize(authority, permission) {
+      const effective = { ...authority, permissions: authority.permissions.filter(value => permissions.includes(value)) }
+      if (!effective.permissions.includes(permission)) throw Object.assign(new Error('denied'), { code: 'PERMISSION_DENIED' })
+      return effective
+    },
+    onRequest({ requests }) { if (requests.length === 1) permissions = narrowed },
+    onStart(call) { if (call.source === 'program') permissions = original.permissions }
+  })
+  const child = f.rows.find(call => call.source === 'program')
+  assert.ok(child)
+  assert.equal(child.outcome, 'success')
+  assert.deepEqual(f.store.callAuthority(f.project.id, child.id).permissions, narrowed)
 })
 
 test('PTC nested parallel calls finish while the parent runs and later top-level calls wait', async t => {

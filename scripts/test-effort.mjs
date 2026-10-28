@@ -1,3 +1,4 @@
+import { fixturePair } from './helpers/access.mjs'
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { test } from 'node:test'
@@ -115,9 +116,9 @@ test('HTTP catalog and Agent edits use the effective Model list', async t => {
   const agent = { id: 'agent', model: reference, model_reasoning_effort: custom, name: 'test', policy_preset: 'Read' }
   let updated
   const app = createHarnessServer({
-    store: { getProject: () => ({ id: 'project' }), getAgent: () => agent, updateAgent: (_project, _agent, _revision, input) => { updated = input; return input } },
+    store: { getProject: () => ({ id: 'project' }), getAgent: () => agent, activeRunAuthority: () => undefined, updateAgent: (_project, _agent, _revision, input) => { updated = input; return input } },
     config: { current: { config: c, digest: 'test', metadataRevision: 1 } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }), metadataRevision: 1 },
+    pair: fixturePair({ metadataRevision: 1 }),
     models: new AiModelGateway({ current: { config: c } }, adapterTarget('node')),
     observability: { record() {} }, defaultProjectId: 'project', runtime: () => ({ registry: { list: () => [] } }),
     ready: () => ({ mode: 'full', blockers: [] })

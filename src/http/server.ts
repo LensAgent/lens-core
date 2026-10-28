@@ -1,15 +1,18 @@
 import { dirname, resolve } from 'node:path'
 import { once } from 'node:events'
+import { status as GrpcStatus } from '@grpc/grpc-js'
 import { ConfigFiles } from '../config/files.js'
 import { applyPurge, commitPurge } from '../runtime/cleanup.js'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type HTTPMethods, type RouteHandlerMethod } from 'fastify'
 import { digest, expectedRevision, integer, jsonValue, optionalText, record, text } from '../core/codec.js'
 import { LensError, fail, type Json, type RuntimeEvent, type TrustedIngress } from '../core/domain.js'
 import type { PairStore } from '../core/access.js'
-import { loopbackAddress } from '../core/access-policy.js'
+import { assertRequestOrigin, localPairingRequest, loopbackAddress } from '../core/access-policy.js'
+import { authorityAllows, type RunAuthority } from '../contracts/authorization.js'
+import { globalAccessRoute, routePermissions } from './access.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { Document, IngressCommand, Store } from '../store/store.js'
-import { ExecutorCallError } from '../adapters/executor.js'
+import { ExecutorCallError, ExecutorClient } from '../adapters/executor.js'
 import type { EventBus } from '../runtime/events.js'
 import type { RuntimeRecord } from '../runtime/observability.js'
 import type { AiModelGateway } from '../runtime/model.js'
@@ -17,7 +20,6 @@ import { effectivePromptCache } from '../runtime/model.js'
 import type { ProjectRuntime } from '../runtime/projects.js'
 import type { ArtifactStore } from '../runtime/artifacts.js'
 import type { Observability } from '../runtime/observability.js'
-import type { ExecutorClient } from '../adapters/executor.js'
 import type { ExecutorRouter } from '../adapters/executor-router.js'
 import { modelReasoningEfforts, resolveReasoningEffort, resolveProfile } from '../runtime/profile.js'
 import { compactionThreshold } from '../runtime/compaction.js'
@@ -44,6 +46,7 @@ interface Dependencies {
   readonly refreshProject: (projectId: string) => void
   readonly ready: () => { readonly mode: 'health_only' | 'full'; readonly blockers: readonly string[] }
   readonly requestShutdown: () => void
+  readonly authorizationStatus?: () => Json
 }
 
 interface RequestContext {
@@ -78,41 +81,27 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
 
   app.addHook('onRequest', async (request, reply) => {
     starts.set(request, performance.now())
+    if (request.url.split('?')[0] === '/health/shutdown' && !assertRequestOrigin(request.headers, request.socket.remoteAddress, dependencies.config.current.config.tls.enabled, dependencies.config.current.config.listen.host)) fail('REQUEST_ORIGIN_FORBIDDEN', 403, 'The request origin is not allowed.')
     if (!request.url.startsWith('/api/v1/')) return
     if (!dependencies.config.current.config.tls.enabled && !loopbackAddress(request.socket.remoteAddress)) {
       fail('HTTPS_REQUIRED', 403, 'Remote clients must use HTTPS.')
     }
+    if (!assertRequestOrigin(request.headers, request.socket.remoteAddress, dependencies.config.current.config.tls.enabled, dependencies.config.current.config.listen.host)) fail('REQUEST_ORIGIN_FORBIDDEN', 403, 'The request origin is not allowed.')
+    if (request.url.split('?')[0]?.startsWith('/api/v1/pair/')) { reply.header('Cache-Control', 'no-store'); return }
     const readiness = dependencies.ready()
     if (readiness.mode !== 'full') fail('RUNTIME_NOT_READY', 503, 'Lens Core is not ready.', { blockers: readiness.blockers })
     const ingress = await dependencies.pair.authorize(
       request.headers,
       dependencies.config.current.config.tls.enabled ? 'https' : 'http',
-      request.id,
-      true,
-      // The raw socket address, never `request.ip`: the latter honours forwarded headers, and a caller-supplied
-      // header must not be able to make a remote caller look local enough to admit itself.
-      request.socket.remoteAddress
+      request.id
     )
-    const path = request.url.split('?')[0] ?? ''
-    const sensitive = path === '/api/v1/config' || path === '/api/v1/config/validate' || path.startsWith('/api/v1/config/files') || /^\/api\/v1\/tasks\/[^/]+\/audit$/.test(path)
-    if (sensitive || !['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
-      if (!ingress.strongTrust) fail('STRONG_TRUST_REQUIRED', 403, 'This operation requires a strongly trusted client.')
-    }
-    if (sensitive) reply.header('Cache-Control', 'no-store')
-    const projectId = resolveProjectId(request, dependencies.defaultProjectId)
-    // Name the Project that was not found. An anonymous 404 here is indistinguishable from a
-    // missing Route, and the id is supplied by the caller in a header, so echoing it back is
-    // the fastest way to see a stale or malformed scope.
-    try {
-      dependencies.store.getProject(projectId)
-    } catch (error) {
-      if (error instanceof LensError && error.code === 'PROJECT_NOT_FOUND') {
-        fail('PROJECT_NOT_FOUND', 404, `Project ${projectId} does not exist.`, { project_id: projectId })
-      }
-      throw error
-    }
-    dependencies.runtime(projectId)
-    rejectReservedFields(request.body)
+    const authority = ingress.authorization
+    const defaultProject = authority !== undefined && !authority.projectIds.includes('*') && !authority.projectIds.includes(dependencies.defaultProjectId)
+      ? authority.projectIds[0] ?? dependencies.defaultProjectId : dependencies.defaultProjectId
+    const projectId = resolveProjectId(request, defaultProject)
+    const matchedPath = request.routeOptions.url ?? request.url.split('?')[0] ?? ''
+    const targetProject = matchedPath.includes(':project_id') ? param(request, 'project_id') : projectId
+    if (authority !== undefined) for (const permission of routePermissions(request.method, matchedPath)) dependencies.pair.validateAuthority(authority, permission, globalAccessRoute(matchedPath) ? undefined : targetProject)
     contexts.set(request, { ingress, projectId })
   })
 
@@ -149,7 +138,41 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const normalizedMethod = method.toLowerCase()
     specs.push({ method: normalizedMethod, path })
     const bodySchema = requestBody(normalizedMethod, path)
-    app.route({ method, url: path, handler, ...(bodySchema === null ? {} : { schema: { body: bodySchema } }) })
+    app.route({ method, url: path,
+      preHandler: async (request, reply) => {
+        if (!path.startsWith('/api/v1/') || path.startsWith('/api/v1/pair/')) return
+        const context = contexts.get(request)
+        if (context?.ingress.authorization === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted client authorization is missing.')
+        const targetProject = path.includes(':project_id') ? param(request, 'project_id') : context.projectId
+        const global = globalAccessRoute(path)
+        for (const permission of routePermissions(request.method, path)) dependencies.pair.validateAuthority(context.ingress.authorization, permission, global ? undefined : targetProject)
+        if (!global) { dependencies.store.getProject(targetProject); dependencies.runtime(targetProject) }
+        if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && !path.endsWith('/cancel')) {
+          let agentId: string | undefined
+          if (path.includes(':agent_id')) agentId = param(request, 'agent_id')
+          else if (path.includes(':pending_message_id')) agentId = stringValue(dependencies.store.getPending(targetProject, param(request, 'pending_message_id')).agent_id)
+          else if (path.includes(':context_item_id')) agentId = stringValue(dependencies.store.getContextItem(targetProject, param(request, 'context_item_id')).agent_id)
+          else if (path.includes(':context_override_id')) agentId = stringValue(dependencies.store.getOverride(targetProject, param(request, 'context_override_id')).agent_id)
+          else if (path === '/api/v1/context-overrides' || path.endsWith('/include')) agentId = text(body(request).agent_id, 'agent_id')
+          if (agentId !== undefined) {
+            const active = dependencies.store.activeRunAuthority(targetProject, agentId)
+            if (active !== undefined && !sameRunAuthority(active, context.ingress.authorization)) fail('RUN_AUTHORITY_CONFLICT', 409, 'The active run has a different authorization source or scope.')
+          }
+          if (path.includes(':call_id') && (path.endsWith('/approve') || path.endsWith('/answer'))) {
+            const callAuthority = dependencies.store.callAuthority(targetProject, param(request, 'call_id'))
+            if (callAuthority !== undefined && !sameRunAuthority(callAuthority, context.ingress.authorization)) fail('RUN_AUTHORITY_CONFLICT', 409, 'This call has a different authorization source or scope.')
+          }
+        }
+        if (path.startsWith('/api/v1/config') || path.endsWith('/audit')) reply.header('Cache-Control', 'no-store')
+        contexts.set(request, { ...context, projectId: targetProject })
+        rejectReservedFields(request.body)
+      },
+      handler: function(request, reply) {
+        const authority = contexts.get(request)?.ingress.authorization
+        if (authority !== undefined) for (const permission of routePermissions(request.method, path)) dependencies.pair.validateAuthority(authority, permission, globalAccessRoute(path) ? undefined : contexts.get(request)?.projectId)
+        return authority === undefined ? handler.call(this, request, reply) : ExecutorClient.withAuthority(authority, () => handler.call(this, request, reply))
+      },
+      ...(bodySchema === null ? {} : { schema: { body: bodySchema } }) })
   }
   const page = (request: FastifyRequest): ReturnType<typeof pageOptions> => pageOptions(request, dependencies.config.current.config.snapshot)
   const project = (request: FastifyRequest): string => {
@@ -165,9 +188,28 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       clientId: context.ingress.clientId,
       key,
       operation,
+      ...(context.ingress.authorization === undefined ? {} : { authorization: context.ingress.authorization }),
       digest: digest({ version: 'wire-request-v1', client_id: context.ingress.clientId, project_id: context.projectId, operation, payload })
     }
   }
+
+  const requestAuthority = (request: FastifyRequest): RunAuthority => {
+    const authority = contexts.get(request)?.ingress.authorization
+    if (authority === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted client authorization is missing.')
+    return authority
+  }
+  route('POST', '/api/v1/pair/start', (request, reply) => {
+    const started = dependencies.pair.startPair(request.headers, localPairingRequest(request.socket.remoteAddress, request.headers))
+    if (started.credential !== null) reply.header('Set-Cookie', dependencies.pair.cookie(started.credential, dependencies.config.current.config.tls.enabled))
+    return { data: started.status }
+  })
+  route('POST', '/api/v1/pair/confirm', async request => ({ data: await dependencies.pair.confirmPair(request.headers, text(body(request).request_id, 'request_id', 128), dependencies.defaultProjectId) }))
+  route('GET', '/api/v1/pair/status', (request, reply) => {
+    const status = dependencies.pair.status(request.headers)
+    if (status.status === 'active' && typeof request.headers.authorization === 'string') reply.header('Set-Cookie', dependencies.pair.cookie(dependencies.pair.credential(request.headers), dependencies.config.current.config.tls.enabled))
+    return { data: status }
+  })
+  route('POST', '/api/v1/pair/logout', (_request, reply) => { reply.header('Set-Cookie', dependencies.pair.cookie('', dependencies.config.current.config.tls.enabled)); return { data: { forgotten: true } } })
 
   route('GET', '/health/live', () => ({ data: { status: 'live', instance_epoch: dependencies.events.instanceEpoch, ...componentSummary() } }))
   route('GET', '/health/ready', (_request, reply) => {
@@ -213,7 +255,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     return reply.status(202).send({ data: { status: 'stopping', ...componentSummary() } })
   })
 
-  route('GET', '/api/v1/openapi.json', () => openapi(specs))
+  route('GET', '/api/v1/openapi.json', () => openapi(specs, dependencies.pair.cookieName))
   route('GET', '/api/v1/config', () => ({ data: dependencies.config.document(), meta: configMeta(dependencies) }))
   route('POST', '/api/v1/config/validate', (request) => {
     const source = text(body(request).content, 'content', 4 * 1024 * 1024)
@@ -224,7 +266,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     await dependencies.config.replace(text(input.content, 'content', 4 * 1024 * 1024), text(input.expected_file_digest, 'expected_file_digest'), () => dependencies.pair.requireStrong(request.headers))
     return { data: dependencies.config.document(), meta: configMeta(dependencies) }
   })
-  route('GET', '/api/v1/access', (request) => ({ data: { client_id: contexts.get(request)?.ingress.clientId ?? null, strong_trust: contexts.get(request)?.ingress.strongTrust === true } }))
+  route('GET', '/api/v1/access', (request) => {
+    const authority = requestAuthority(request)
+    return { data: { client_id: authority.clientId, strong_trust: contexts.get(request)?.ingress.strongTrust === true, permissions: authority.permissions, project_ids: authority.projectIds, auth_epoch: authority.authEpoch, policy_revision: authority.policyRevision } }
+  })
   route('GET', '/api/v1/config/files', async () => ({ data: [{ id: 'lens', format: 'jsonc' }, { id: 'pair', format: 'json' }, ...(await files().list()).map(id => ({ id, format: id.endsWith('jsonc') ? 'jsonc' : 'json' }))] }))
   route('GET', '/api/v1/config/files/:file_id', async (request) => {
     const fileId = param(request, 'file_id')
@@ -268,7 +313,11 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       throw error
     }
   }
-  route('GET', '/api/v1/projects', (request) => ({ data: dependencies.store.listProjects(page(request), archiveMode(request)) }))
+  route('GET', '/api/v1/projects', (request) => {
+    const listed = dependencies.store.listProjects(page(request), archiveMode(request))
+    const authority = requestAuthority(request)
+    return { data: { ...listed, items: listed.items.filter(item => authorityAllows(authority, 'project.read', stringValue(item.id))) } }
+  })
   const endpoint = (value: unknown): ExecutorClient => {
     const selected = executorId(value)
     if (dependencies.executorRouter) return dependencies.executorRouter.endpoint(selected)
@@ -299,6 +348,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const workspacePaths = paths(input.workspace_paths ?? input.paths)
     const selected = executorId(input.executor_id)
     const validation = await validateWorkspacePaths({ executor: endpoint(selected) }, workspacePaths, input.create_if_missing === true)
+    dependencies.pair.validateAuthority(requestAuthority(request), 'project.create')
     return reply.status(201).send({ data: dependencies.store.createProject(text(input.name, 'name', 256), validatedWorkspacePaths(validation), selected) })
   })
   route('GET', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.projectDetail(param(request, 'project_id')) }))
@@ -312,6 +362,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const workspacePaths = paths(input.paths)
     const selected = executorId(input.executor_id)
     const validation = await validateWorkspacePaths({ executor: endpoint(selected) }, workspacePaths, input.create_if_missing === true)
+    dependencies.pair.validateAuthority(requestAuthority(request), 'project.write', projectId)
     const workspace = dependencies.store.createWorkspace(projectId, text(input.name, 'name', 256), validatedWorkspacePaths(validation), input.is_default === true, selected)
     dependencies.refreshProject(projectId)
     return reply.status(201).send({ data: workspace })
@@ -324,6 +375,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const existing = dependencies.store.getWorkspace(projectId, param(request, 'workspace_id'))
     if (input.executor_id !== undefined && input.executor_id !== existing.executor_id) fail('WORKSPACE_EXECUTOR_IMMUTABLE', 409, 'Create another Workspace to change execution endpoint.')
     const validation = await validateWorkspacePaths({ executor: endpoint(existing.executor_id) }, workspacePaths, input.create_if_missing === true)
+    dependencies.pair.validateAuthority(requestAuthority(request), 'project.write', projectId)
     const workspace = dependencies.store.updateWorkspace(projectId, param(request, 'workspace_id'), expectedRevision(input.expected_revision), text(input.name, 'name', 256), validatedWorkspacePaths(validation), input.is_default === true)
     dependencies.refreshProject(projectId)
     return { data: workspace }
@@ -351,12 +403,12 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       try { return { data: await endpoint(query(request).executor_id).taskAudit(projectId, taskId, options.limit, options.cursor) } }
       catch (error) {
         if (error instanceof ExecutorCallError) {
-          if (error.grpcCode === 3) fail('AUDIT_CURSOR_INVALID', 400, 'Executor rejected the audit query or cursor.')
-          if (error.grpcCode === 9) fail('AUDIT_CURSOR_STALE', 409, 'Executor audit cursor is stale.')
+          if (error.grpcCode === GrpcStatus.INVALID_ARGUMENT) fail('AUDIT_CURSOR_INVALID', 400, 'Executor rejected the audit query or cursor.')
+          if (error.grpcCode === GrpcStatus.FAILED_PRECONDITION) fail('AUDIT_CURSOR_STALE', 409, 'Executor audit cursor is stale.')
           if ([7, 16].includes(error.grpcCode)) fail('EXECUTOR_AUDIT_FORBIDDEN', 403, 'Executor refused the audit query.')
-          if (error.grpcCode === 15) fail('AUDIT_INTEGRITY_ERROR', 503, 'Executor audit integrity check failed.')
-          if (error.grpcCode === 8) fail('AUDIT_QUERY_LIMIT', 503, 'Executor audit query exceeded its scan or response limits.')
-          if (error.grpcCode === 12) fail('EXECUTOR_AUDIT_UNSUPPORTED', 503, 'Executor does not support audit queries; deploy a matching protocol version.')
+          if (error.grpcCode === GrpcStatus.DATA_LOSS) fail('AUDIT_INTEGRITY_ERROR', 503, 'Executor audit integrity check failed.')
+          if (error.grpcCode === GrpcStatus.RESOURCE_EXHAUSTED) fail('AUDIT_QUERY_LIMIT', 503, 'Executor audit query exceeded its scan or response limits.')
+          if (error.grpcCode === GrpcStatus.UNIMPLEMENTED) fail('EXECUTOR_AUDIT_UNSUPPORTED', 503, 'Executor does not support audit queries; deploy a matching protocol version.')
         }
         if (error instanceof LensError) throw error
         fail('EXECUTOR_AUDIT_UNAVAILABLE', 503, 'Executor audit storage or transport is unavailable.')
@@ -369,7 +421,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('POST', '/api/v1/tasks/:task_id/archive', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), true) }))
   route('POST', '/api/v1/tasks/:task_id/restore', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), false) }))
   route('DELETE', '/api/v1/tasks/:task_id', async (request) => {
-    const purged = await commitPurge(dependencies.executorRouter ?? dependencies.executor, stateId => dependencies.store.deleteTask(project(request), param(request, 'task_id'), queryRevision(request), stateId))
+    const purged = await commitPurge(dependencies.executorRouter ?? dependencies.executor, stateId => {
+      dependencies.pair.validateAuthority(requestAuthority(request), 'project.write', project(request))
+      return dependencies.store.deleteTask(project(request), param(request, 'task_id'), queryRevision(request), stateId)
+    })
     if (typeof purged.cleanup_id === 'string') {
       await applyPurge(project(request), dependencies.store, dependencies.artifacts, dependencies.executorRouter ?? dependencies.executor, purged.cleanup_id)
     }
@@ -452,7 +507,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('POST', '/api/v1/agents/:agent_id/retry', (request, reply) => {
     const agentId = param(request, 'agent_id')
-    const run = dependencies.store.retryAgent(project(request), agentId)
+    const run = dependencies.store.retryAgent(project(request), agentId, requestAuthority(request))
     dependencies.runtime(project(request)).agents.wake(project(request), agentId)
     return reply.status(202).send({ data: run })
   })
@@ -522,7 +577,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     param(request, 'agent_id'),
     expectedRevision(body(request).expected_context_revision),
     optionalText(body(request).focus, 'focus'),
-    clientSignal(request, reply)
+    clientSignal(request, reply),
+    requestAuthority(request)
   ) }))
   route('POST', '/api/v1/agents/:agent_id/context/fork', (request, reply) => {
     const projectId = project(request)
@@ -568,6 +624,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       arguments: argumentsValue,
       effect,
       state: 'QUEUED',
+      authorization: requestAuthority(request),
       ingress: command
     })
     dependencies.runtime(project(request)).calls.dispatch(project(request), stringValue(call.id))
@@ -707,7 +764,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     }
   })
   route('GET', '/api/v1/events', async (request, reply) => streamEvents(dependencies, contexts.get(request), reply))
-  route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats(), observability: dependencies.observability.status() } }))
+  route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats(), observability: dependencies.observability.status(), authorization: dependencies.authorizationStatus?.() ?? null } }))
   // The three diagnostic windows are documented as RuntimeRecordWindow<T>, not bare arrays.
   // They are bounded in-process buffers with no replay, so `next_sequence` is the highest
   // sequence returned and `has_more` reports whether the window filled the requested limit.
@@ -718,7 +775,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/runtime/operations', (request) => ({ data: { calls: dependencies.store.listCalls(project(request), { limit: dependencies.config.current.config.snapshot.pageSizeMax }, { state: 'RUNNING' }) } }))
   route('POST', '/api/v1/runtime/maintenance/run', async (request) => {
     const before = optionalText(body(request).before, 'before') ?? new Date().toISOString()
-    const purged = await commitPurge(dependencies.executorRouter ?? dependencies.executor, stateId => dependencies.store.purgeArchived(project(request), before, stateId))
+    const purged = await commitPurge(dependencies.executorRouter ?? dependencies.executor, stateId => {
+      dependencies.pair.validateAuthority(requestAuthority(request), 'runtime.manage', project(request))
+      return dependencies.store.purgeArchived(project(request), before, stateId)
+    })
     const files = await applyPurge(project(request), dependencies.store, dependencies.artifacts, dependencies.executorRouter ?? dependencies.executor)
     // purged_calls is an instruction for applyPurge, not part of the Route response.
     return { data: { purged_tasks: purged.purged_tasks, orphaned_artifact_paths: purged.orphaned_artifact_paths, files } }
@@ -1150,7 +1210,13 @@ function metadataRevision(dependencies: Dependencies): number {
   return dependencies.config.current.metadataRevision + dependencies.pair.metadataRevision
 }
 
-function openapi(specs: readonly { readonly method: string; readonly path: string }[]): Json {
+function sameRunAuthority(left: RunAuthority, right: RunAuthority): boolean {
+  return left.clientId === right.clientId && left.authEpoch === right.authEpoch
+    && JSON.stringify([...left.permissions].sort()) === JSON.stringify([...right.permissions].sort())
+    && JSON.stringify([...left.projectIds].sort()) === JSON.stringify([...right.projectIds].sort())
+}
+
+function openapi(specs: readonly { readonly method: string; readonly path: string }[], cookieName: string): Json {
   const paths: Record<string, Json> = {}
   for (const spec of specs) {
     const path = spec.path.replace(/:([a-zA-Z0-9_]+)/g, '{$1}')
@@ -1163,7 +1229,7 @@ function openapi(specs: readonly { readonly method: string; readonly path: strin
       [spec.method]: {
         operationId: operationId(spec.method, spec.path),
         parameters: parameters(spec.method, spec.path),
-        ...(spec.path.startsWith('/api/v1/') ? { security: [{ PairBearer: [] }] } : {}),
+        ...(spec.path.startsWith('/api/v1/') && !spec.path.startsWith('/api/v1/pair/') ? { security: [{ PairCookie: [] }, { PairBearer: [] }] } : {}),
         ...(body === null ? {} : { requestBody: { required: true, content: { 'application/json': { schema: body } } } }),
         responses: responses(spec.method, spec.path)
       }
@@ -1175,6 +1241,7 @@ function openapi(specs: readonly { readonly method: string; readonly path: strin
     paths,
     components: {
       securitySchemes: {
+        PairCookie: { type: 'apiKey', in: 'cookie', name: cookieName, description: 'HttpOnly paired browser credential. Identity headers remain required.' },
         PairBearer: {
           type: 'http',
           scheme: 'bearer',
@@ -1213,6 +1280,7 @@ const stringArraySchema = { type: 'array', minItems: 1, items: stringSchema } as
 const booleanSchema = { type: 'boolean' } as const
 
 function requestBody(method: string, path: string): Json | null {
+  if (method === 'post' && path === '/api/v1/pair/confirm') return objectSchema({ request_id: stringSchema }, ['request_id'])
   if (method === 'get' || method === 'delete') return null
   // Takes no body, and gets no body schema either, so a bodyless `POST` from a process manager is
   // not rejected before it reaches the handler.

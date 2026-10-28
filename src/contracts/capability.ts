@@ -1,4 +1,5 @@
 import type { EffectScope, Json } from './domain.js'
+import type { RunAuthority } from './authorization.js'
 
 export interface CapabilityDefinition {
   readonly id: string
@@ -19,6 +20,8 @@ export interface CapabilityDefinition {
 
 export interface CapabilityInvocation {
   readonly callId: string
+  readonly runId?: string
+  readonly authorization?: RunAuthority
   readonly taskId?: string
   readonly projectId: string
   readonly agentId: string | null

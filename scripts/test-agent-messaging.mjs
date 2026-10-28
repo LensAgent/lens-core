@@ -18,6 +18,10 @@ import { resolveProfile } from '../src/runtime/profile.ts'
 const { AbortController, URL, structuredClone } = globalThis
 const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
 
+const authority = (projectIds, clientId = 'client-a') => ({ clientId, authEpoch: 1, policyRevision: 1,
+  permissions: ['project.read', 'project.write', 'run.start'], projectIds })
+const ingress = (authorization, key) => ({ clientId: authorization.clientId, key, operation: 'message', digest: key, authorization })
+
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'lens-agent-messages-'))
   let db = openDatabase(directory, 'test.db')
@@ -300,4 +304,73 @@ test('list_sessions covers the Harness and sorts by actual message, Run and Call
     assert.equal(listed.archived, scope === f.scope)
   }
   assert.equal(sessions[0].last_activity_at, '2020-01-04T00:00:00.000Z')
+})
+
+test('active Runs and recovered pending input never adopt another client authority', async t => {
+  const f = await fixture(t)
+  const first = authority([f.scope.project.id])
+  const queued = f.store.enqueueMessage(f.scope.project.id, f.source.id, 'first', undefined, ingress(first, 'first'))
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, queued.run.id), first)
+  const revision = f.store.stateRevision()
+  assert.throws(() => f.store.enqueueMessage(f.scope.project.id, f.source.id, 'other', undefined,
+    ingress(authority([f.scope.project.id], 'client-b'), 'second')), { code: 'RUN_AUTHORITY_CONFLICT' })
+  assert.equal(f.store.stateRevision(), revision)
+  assert.throws(() => f.store.enqueueMessage(f.scope.project.id, f.source.id, 'broader', undefined,
+    ingress(authority(['*']), 'broader')), { code: 'RUN_AUTHORITY_CONFLICT' })
+  await f.reopen()
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, queued.run.id), first)
+  f.store.recover()
+  assert.throws(() => f.store.enqueueMessage(f.scope.project.id, f.source.id, 'after restart', undefined,
+    ingress(authority([f.scope.project.id], 'client-b'), 'after')), { code: 'RUN_AUTHORITY_CONFLICT' })
+  const retried = f.store.enqueueMessage(f.scope.project.id, f.source.id, 'same owner', undefined, ingress(first, 'same'))
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, retried.run.id), first)
+})
+
+test('compaction retries require the original caller and retain the original authority ceiling', async t => {
+  const f = await fixture(t)
+  const original = authority([f.scope.project.id])
+  f.store.enqueueMessage(f.scope.project.id, f.source.id, 'original', undefined, ingress(original, 'retry-original'))
+  const claimed = f.store.claimRun(f.scope.project.id, f.source.id)
+  f.store.finishStep(f.scope.project.id, claimed.step.id, 'failed', 'COMPACTION_FAILED')
+  const revision = f.store.stateRevision()
+  for (const candidate of [undefined, authority([f.scope.project.id], 'client-b'), authority(['*'])]) {
+    assert.throws(() => f.store.retryAgent(f.scope.project.id, f.source.id, candidate), { code: 'RUN_AUTHORITY_CONFLICT' })
+    assert.equal(f.store.stateRevision(), revision)
+  }
+  const retry = f.store.retryAgent(f.scope.project.id, f.source.id, { ...original, policyRevision: 2 })
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, retry.id), original)
+  assert.ok(f.store.claimRun(f.scope.project.id, f.source.id))
+})
+
+test('authorized Agent discovery and delivery are confined to granted projects', async t => {
+  const f = await fixture(t)
+  const otherScope = f.createScope('other')
+  const other = f.createAgent(otherScope, 'other')
+  f.start(other, otherScope)
+  const allowed = authority([f.scope.project.id])
+  assert.deepEqual(f.store.listHarnessSessions(allowed).sessions.map(row => row.project_id), [f.scope.project.id])
+  assert.throws(() => f.store.listSessionAgents(f.scope.project.id, f.source.id, otherScope.session.id, allowed), { code: 'PERMISSION_DENIED' })
+  assert.throws(() => f.store.sendAgentMessages(f.scope.project.id, f.source.id, [other.id], 'outside', allowed), { code: 'PERMISSION_DENIED' })
+  const sibling = f.createAgent(f.scope, 'sibling')
+  const result = f.store.sendAgentMessages(f.scope.project.id, f.source.id, [sibling.id], 'inside', allowed)
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, result.deliveries[0].run_id), allowed)
+  assert.deepEqual(f.store.authorityTargets(allowed.clientId).agents, [{ projectId: f.scope.project.id, agentId: sibling.id }])
+})
+
+test('derived Agents and messages cannot exceed the source Run authority', async t => {
+  const f = await fixture(t)
+  const original = authority([f.scope.project.id])
+  f.store.enqueueMessage(f.scope.project.id, f.source.id, 'source', undefined, ingress(original, 'source'))
+  const input = { name: 'child', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read',
+    capabilities: {}, loadedCapabilities: [], forkContext: 'none', initialMessage: 'child task' }
+  const broader = { ...authority(['*']), permissions: [...original.permissions, 'file.write'] }
+  const child = f.store.createSubagent(f.scope.project.id, f.source.id, { ...input, authorization: broader })
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, child.run.id), original)
+  const before = f.store.stateRevision()
+  assert.throws(() => f.store.sendAgentMessages(f.scope.project.id, f.source.id, [child.agent.id], 'spoof',
+    authority([f.scope.project.id], 'client-b')), { code: 'RUN_AUTHORITY_CONFLICT' })
+  assert.equal(f.store.stateRevision(), before)
+  const otherScope = f.createScope('outside')
+  const outside = f.createAgent(otherScope, 'outside')
+  assert.throws(() => f.store.sendAgentMessages(f.scope.project.id, f.source.id, [outside.id], 'outside', broader), { code: 'PERMISSION_DENIED' })
 })

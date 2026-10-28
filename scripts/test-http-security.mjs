@@ -1,3 +1,4 @@
+import { fixturePair } from './helpers/access.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createServer } from '../src/http/server.ts'
@@ -7,8 +8,8 @@ import { ExecutorCallError } from '../src/adapters/executor.ts'
 test('HTTP authentication precedes parsing and unknown protected routes fail closed', async t => {
   let authenticated = false
   const app = createServer({
-    config: { current: { config: { tls: { enabled: false } } } },
-    pair: { authorize: async () => { if (!authenticated) throw new LensError('PAIR_REQUIRED', 403, 'Authentication required.'); return { clientId: 'fixture', strongTrust: true } } },
+    config: { current: { config: { tls: { enabled: false }, listen: { host: '127.0.0.1' } } } },
+    pair: fixturePair({ authenticated: () => authenticated }),
     store: { getProject: () => ({ id: 'project' }) },
     runtime: () => ({}), defaultProjectId: 'project',
     observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
@@ -46,7 +47,7 @@ test('SSE pauses on socket backpressure, resumes on drain and bounds persistent 
     }
     const app = createServer({
       config: { revision: 0, current: { digest: 'test', config: { tls: { enabled: false }, listen: { host: '127.0.0.1' }, sse: { heartbeatIntervalMs: 150 } } } },
-      pair: { pairDigest: 'test', authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+      pair: fixturePair({ pairDigest: 'test' }),
       store: { getProject: () => ({ id: 'project' }), stateRevision: () => 0 }, events,
       runtime: () => ({ contractDigest: () => 'test', capabilitiesDigest: () => 'project-test', metadataRevision: 0 }), defaultProjectId: 'project',
       observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
@@ -79,8 +80,8 @@ test('Workspace validation preserves shared-filesystem mismatch separately from 
   let failure = new LensError('SHARED_WORKSPACE_REQUIRED', 409, 'Core and Executor do not share this Workspace.')
   let attempts = 0
   const app = createServer({
-    config: { current: { config: { tls: { enabled: false } } } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+    config: { current: { config: { tls: { enabled: false }, listen: { host: '127.0.0.1' } } } },
+    pair: fixturePair(),
     store: { getProject: () => ({ id: 'project' }), getWorkspace: () => ({ executor_id: 'remote' }) },
     executor: { validatePaths: async () => { attempts++; throw failure } },
     runtime: () => ({}), defaultProjectId: 'project',

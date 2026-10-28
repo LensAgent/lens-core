@@ -20,6 +20,8 @@ async function fixture(t) {
   await pair.load()
   const headers = { 'x-lens-client-kind': 'browser', 'x-lens-browser-fingerprint': 'synthetic-client' }
   await assert.rejects(pair.authorize(headers, 'http', 'test'), { code: 'CLIENT_UNVERIFIED' })
+  const candidate = pair.startPair(headers, true)
+  await pair.confirmPair({ ...headers, authorization: `Bearer ${candidate.credential}` }, candidate.status.request_id, 'project')
   const clientId = pair.identify(headers).clientId
   const credential = await pair.issueCredential(clientId, true)
   headers.authorization = `Bearer ${credential}`
@@ -35,16 +37,18 @@ test('Pair requires credential possession and applies downgrade, rotation and re
   assert.ok(!old.content.includes(f.credential))
   const document = JSON.parse(old.content)
   document.clients[0].strongTrust = false
+  document.clients[0].permissions = ['project.read']
   await f.pair.replace(JSON.stringify(document), old.file_digest, f.headers)
   assert.equal((await f.pair.authorize(f.headers, 'http', 'test')).strongTrust, false)
-  await assert.rejects(f.pair.requireStrong(f.headers), { code: 'STRONG_TRUST_REQUIRED' })
-  await assert.rejects(f.pair.replace(old.content, (await f.pair.document()).file_digest, f.headers), { code: 'STRONG_TRUST_REQUIRED' })
+  await assert.rejects(f.pair.requireStrong(f.headers), { code: 'PERMISSION_DENIED' })
+  await assert.rejects(f.pair.replace(old.content, (await f.pair.document()).file_digest, f.headers), { code: 'PERMISSION_DENIED' })
   assert.ok(f.revoked.includes(f.clientId))
   await f.pair.issueCredential(f.clientId, true)
   await assert.rejects(f.pair.authorize(f.headers, 'http', 'test'), { code: 'CLIENT_CREDENTIAL_INVALID' })
   // Invalid on-disk trust configuration must not retain a previously cached grant.
   await writeFile(f.pair.path, '{')
-  await assert.rejects(f.pair.authorize(f.headers, 'http', 'test'), { code: 'PAIR_FILE_INVALID' })
+  await assert.rejects(f.pair.reload(), { code: 'PAIR_FILE_INVALID' })
+  await assert.rejects(f.pair.authorize(f.headers, 'http', 'test'), { code: 'AUTHORIZATION_UNAVAILABLE' })
 })
 
 test('Pair restores existing credentials after the identical valid file is restored', async t => {
@@ -122,7 +126,7 @@ test('complete configuration routes require strong trust and protect execution b
   for (const [method, url] of [['GET', '/api/v1/config'], ['GET', '/api/v1/config/files/pair'], ['PUT', '/api/v1/config'], ['POST', '/api/v1/calls'], ['POST', '/api/v1/agents/any/messages']]) {
     const response = await app.inject({ method, url, headers })
     assert.equal(response.statusCode, 403, `${method} ${url}`)
-    assert.equal(response.json().error.code, 'STRONG_TRUST_REQUIRED')
+    assert.equal(response.json().error.code, 'PERMISSION_DENIED')
   }
 })
 
@@ -141,27 +145,27 @@ for (const change of ['downgrade', 'revoke', 'remove', 'edit']) test(`Pair stagi
   const f = await fixture(t)
   const original = await f.pair.document()
   const admin = JSON.parse(original.content)
-  if (change === 'downgrade') admin.clients[0].strongTrust = false
-  if (change === 'revoke') admin.clients[0].isVerified = false
+  if (change === 'downgrade') { admin.clients[0].strongTrust = false; admin.clients[0].permissions = ['project.read'] }
+  if (change === 'revoke') { admin.clients[0].isVerified = false; admin.clients[0].state = 'revoked'; admin.clients[0].auth_epoch++ }
   if (change === 'remove') admin.clients = []
   if (change === 'edit') admin.clients[0].label = 'administrator change'
   const adminSource = JSON.stringify(admin)
   const requireStrong = f.pair.requireStrong.bind(f.pair)
   let checks = 0
-  t.mock.method(f.pair, 'requireStrong', async headers => {
+  t.mock.method(f.pair, 'requireStrong', async (headers, permission) => {
     if (++checks === 2) {
       const { readdir } = await import('node:fs/promises')
-      assert.ok((await readdir(f.root)).some(name => name.endsWith('.tmp')), 'recheck follows staging')
+      assert.ok((await readdir(`${f.pair.path}.staging`)).some(name => name.endsWith('.tmp')), 'recheck follows staging')
       await writeFile(f.pair.path, adminSource)
     }
-    return requireStrong(headers)
+    return requireStrong(headers, permission)
   })
-  const expected = change === 'edit' ? 'CONFIG_CONFLICT' : change === 'downgrade' ? 'STRONG_TRUST_REQUIRED' : 'CLIENT_UNVERIFIED'
+  const expected = change === 'edit' ? 'CONFIG_CONFLICT' : change === 'downgrade' ? 'PERMISSION_DENIED' : change === 'revoke' ? 'CLIENT_REVOKED' : 'CLIENT_UNVERIFIED'
   await assert.rejects(f.pair.replace(original.content, original.file_digest, f.headers), { code: expected })
   assert.equal(checks, 2)
   assert.equal(await readFile(f.pair.path, 'utf8'), adminSource)
   const { readdir } = await import('node:fs/promises')
-  assert.ok((await readdir(f.root)).every(name => !name.endsWith('.tmp')))
+  assert.ok((await readdir(`${f.pair.path}.staging`)).every(name => !name.endsWith('.tmp')))
 })
 
 for (const unreadable of ['deleted', 'directory']) test(`unreadable configuration (${unreadable}) omits cached content and recovers`, async t => {
@@ -219,12 +223,12 @@ test('OpenAPI declares Pair bearer auth and 401 only on protected operations', a
     assert.equal(spec.security, undefined)
     for (const [path, methods] of Object.entries(spec.paths)) {
       for (const operation of Object.values(methods)) {
-        if (path.startsWith('/api/v1/')) {
-          assert.deepEqual(operation.security, [{ PairBearer: [] }], path)
+        if (path.startsWith('/api/v1/') && !path.startsWith('/api/v1/pair/')) {
+          assert.deepEqual(operation.security, [{ PairCookie: [] }, { PairBearer: [] }], path)
           assert.equal(operation.responses['401'].content['application/json'].schema.$ref, '#/components/schemas/Error')
         } else {
           assert.equal(operation.security, undefined, path)
-          assert.equal(operation.responses['401'], undefined, path)
+          if (!path.startsWith('/api/v1/')) assert.equal(operation.responses['401'], undefined, path)
         }
       }
     }
@@ -244,11 +248,16 @@ test('main configuration staging preserves an intervening administrator edit', a
   const external = f.source + '\n// administrator edit'
   let checks = 0
   await assert.rejects(f.config.replace(f.source + '\n// submitted edit', f.config.current.fileDigest, async () => {
-    if (++checks === 2) await writeFile(f.config.path, external)
+    if (++checks === 2) {
+      assert.ok((await readdir(`${f.config.path}.staging`)).some(name => name.endsWith('.tmp')))
+      await writeFile(f.config.path, external)
+    }
   }), { code: 'CONFIG_CONFLICT' })
   assert.equal(await readFile(f.config.path, 'utf8'), external)
   assert.ok(!(await readdir(f.root)).some(name => name.endsWith('.tmp')))
+  assert.deepEqual(await readdir(`${f.config.path}.staging`), [])
   await f.config.load()
   await f.config.replace(f.source, f.config.current.fileDigest)
   assert.equal(await readFile(f.config.path, 'utf8'), f.source)
+  assert.deepEqual(await readdir(`${f.config.path}.staging`), [])
 })

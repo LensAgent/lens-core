@@ -1,3 +1,4 @@
+import { fixturePair } from './helpers/access.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { getEventListeners } from 'node:events'
@@ -14,10 +15,11 @@ import { Scheduler } from '../src/runtime/scheduler.ts'
 import { CallRuntime } from '../src/runtime/calls.ts'
 import { policyPrompt } from '../src/runtime/policy.ts'
 import { createServer } from '../src/http/server.ts'
+import { authorityAllows } from '../src/contracts/authorization.ts'
 
 const { AbortController, AbortSignal } = globalThis
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'lens-admission-'))
   const db = openDatabase(root, 'test.db')
   const events = new EventBus('test', { maxBufferedEvents: 100, maxBufferedBytes: 1000000 }, () => 0)
@@ -32,7 +34,8 @@ async function fixture(t) {
     capabilities: { fixture_tool: 'ask', programmatic_tool_run: 'full_access' },
     loadedCapabilities: ['fixture_tool', 'programmatic_tool_run']
   })
-  store.enqueueMessage(project.id, agent.id, 'Execute the tools in order.')
+  store.enqueueMessage(project.id, agent.id, 'Execute the tools in order.', undefined,
+    options.authorization === undefined ? undefined : { clientId: options.authorization.clientId, key: 'start', operation: 'message', digest: 'start', authorization: options.authorization })
   const { step } = store.claimRun(project.id, agent.id)
   const schema = { type: 'object', additionalProperties: false, properties: { label: { type: 'string' } } }
   const attempt = store.createAttempt(project.id, {
@@ -47,6 +50,7 @@ async function fixture(t) {
   store.transitionAttempt(project.id, attempt.id, 'RUNNING', 'TERMINAL', 'success')
   const registry = new CapabilityRegistry(adapterTarget('node'))
   const executions = []
+  const invocations = []
   const definition = {
     id: 'fixture_tool', title: 'Fixture', description: 'Record the invocation.', adapterId: 'fixture',
     effect: 'read_only', loadMode: 'eager', outputLimitBytes: 1000, inputSchema: schema
@@ -54,16 +58,17 @@ async function fixture(t) {
   registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [],
     adapter: { id: 'fixture', execute: async invocation => {
       executions.push(invocation.arguments.label)
+      invocations.push(invocation)
       return { content: invocation.arguments }
     } }
   })
   const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
   const calls = new CallRuntime(store, registry, scheduler, {
     async save(_, artifacts) { assert.deepEqual(artifacts, []); return [] }
-  }, events)
+  }, events, options.authorize)
   const app = createServer({
-    config: { current: { config: { tls: { enabled: false } } } },
-    pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) },
+    config: { current: { config: { tls: { enabled: false }, listen: { host: '127.0.0.1' } } } },
+    pair: fixturePair(),
     store, events, runtime: () => ({ calls }), defaultProjectId: project.id,
     observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] })
   })
@@ -84,7 +89,7 @@ async function fixture(t) {
     arguments: { label }, effect: 'read_only', policy: 'ask', state: 'QUEUED', ...options
   })
   return { root, db, store, events, project, workspace, agent, step, attempt, schema, registry,
-    scheduler, calls, app, executions, partition, call,
+    scheduler, calls, app, executions, invocations, partition, call,
     expectCloseFailure(error) { expectedCloseFailure = error } }
 }
 
@@ -338,4 +343,47 @@ test('closing a blocked runtime prevents later dispatch and execution', async t 
   await delay(20)
   assert.deepEqual(f.executions, [])
   assert.equal(f.store.getCall(f.project.id, second.id).outcome, 'cancelled')
+})
+
+test('revocation while waiting for a scheduler slot prevents adapter execution', async t => {
+  const authorization = { clientId: 'client-a', authEpoch: 1, policyRevision: 1, permissions: ['run.start', 'project.read'], projectIds: ['*'] }
+  let revoked = false
+  const f = await fixture(t, { authorization, authorize(value, permission, projectId) {
+    if (revoked || !authorityAllows(value, permission, projectId)) throw Object.assign(new Error('revoked'), { code: 'PERMISSION_DENIED' })
+    return value
+  } })
+  await f.scheduler.acquire('holder', 'fixture', f.step.id, [], () => {})
+  let entered
+  const waiting = new Promise(resolve => { entered = resolve })
+  const acquire = f.scheduler.acquire.bind(f.scheduler)
+  t.mock.method(f.scheduler, 'acquire', (...args) => { if (args[0] !== 'holder') entered(); return acquire(...args) })
+  const call = f.call(f.partition().id, 'revoked')
+  f.calls.dispatch(f.project.id, call.id)
+  await waiting
+  revoked = true
+  f.scheduler.release('holder')
+  await f.calls.waitAll(f.project.id, [call.id], AbortSignal.timeout(1000))
+  assert.deepEqual(f.executions, [])
+  assert.equal(f.store.getCall(f.project.id, call.id).result.error_code, 'PERMISSION_DENIED')
+})
+
+test('runtime rejects a direct Call without authority and forwards inherited authority on an authorized Call', async t => {
+  const authorization = { clientId: 'client-a', authEpoch: 1, policyRevision: 1, permissions: ['run.start', 'project.read'], projectIds: ['*'] }
+  const f = await fixture(t, { authorization, authorize(value, permission, projectId) {
+    assert.ok(authorityAllows(value, permission, projectId))
+    return value
+  } })
+  const direct = f.store.createCall(f.project.id, { workspaceId: f.workspace.id, source: 'user', capabilityId: 'fixture_tool', arguments: { label: 'unowned' }, effect: 'read_only', state: 'QUEUED' })
+  f.calls.dispatch(f.project.id, direct.id)
+  await f.calls.waitAll(f.project.id, [direct.id], AbortSignal.timeout(1000))
+  assert.equal(f.store.getCall(f.project.id, direct.id).result.error_code, 'AUTHORITY_REQUIRED')
+  const parent = f.call(f.partition().id, 'parent')
+  const child = f.call(f.partition().id, 'child', { source: 'program', parentCallId: parent.id })
+  assert.deepEqual(f.store.callAuthority(f.project.id, child.id), authorization)
+  assert.throws(() => f.call(f.partition().id, 'spoofed', { source: 'program', parentCallId: parent.id, authorization: { ...authorization, clientId: 'other' } }), { code: 'RUN_AUTHORITY_CONFLICT' })
+  f.calls.dispatch(f.project.id, parent.id)
+  await f.calls.waitAll(f.project.id, [parent.id], AbortSignal.timeout(1000))
+  assert.deepEqual(f.executions, ['parent'])
+  assert.deepEqual(f.invocations[0].authorization, authorization)
+  assert.equal(f.invocations[0].runId, f.step.run_id)
 })

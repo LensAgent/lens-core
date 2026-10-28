@@ -1,3 +1,4 @@
+import { fixturePair } from './helpers/access.mjs'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -61,7 +62,7 @@ test('Store records Call and Run lifecycle and derives waiting without hiding ac
 
 test('unmatched URLs share one metric operation instead of generating unbounded route names', async t => {
   const observer = new Observability('.', {})
-  const app = createServer({ config: { current: { config: { tls: { enabled: false } } } }, pair: { authorize: async () => ({ clientId: 'fixture', strongTrust: true }) }, store: { getProject: () => ({ id: 'project' }) }, runtime: () => ({}), defaultProjectId: 'project', observability: observer, ready: () => ({ mode: 'full', blockers: [] }) })
+  const app = createServer({ config: { current: { config: { tls: { enabled: false }, listen: { host: '127.0.0.1' } } } }, pair: fixturePair(), store: { getProject: () => ({ id: 'project' }) }, runtime: () => ({}), defaultProjectId: 'project', observability: observer, ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
   for (let i = 0; i < 100; i++) await app.inject({ url: `/missing-${i}` })
   assert.ok(observer.status().metric_series <= 2)

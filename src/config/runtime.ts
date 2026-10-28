@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
-import { readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv'
 import { canonicalize } from 'json-canonicalize'
 import { parse, type ParseError } from 'jsonc-parser'
@@ -140,7 +140,9 @@ export class ConfigRuntime {
       const currentSource = await readFile(this.path, 'utf8')
       if (expectedFileDigest !== hash(currentSource)) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
       this.parse(source)
-      const temporary = `${this.path}.${process.pid}.${randomUUID()}.tmp`
+      const staging = `${this.path}.staging`
+      await mkdir(staging, { recursive: true, mode: 0o700 })
+      const temporary = join(staging, `${process.pid}.${randomUUID()}.tmp`)
       try {
         await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
         await authorize()

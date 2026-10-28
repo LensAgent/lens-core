@@ -12,7 +12,7 @@ function assertDatabaseFormat(database: Sqlite): boolean {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as readonly { readonly name: string }[]
   const version = database.pragma('user_version', { simple: true })
   if (tables.length === 0 && version === 0) return true
-  if (version !== 3 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
+  if (version !== 3 && version !== 4 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
   if (database.pragma('auto_vacuum', { simple: true }) !== 2) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database does not support incremental storage reclamation. Use a new data directory and preserve the old database.')
   const tableInfo = database.prepare('PRAGMA table_list').all() as readonly { readonly name: string; readonly strict: number }[]
   if (!tableInfo.some(entry => entry.name === 'storage_cold_scopes' && entry.strict === 1)) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing cold scope ownership.')
@@ -27,6 +27,7 @@ function assertDatabaseFormat(database: Sqlite): boolean {
       fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing ingress storage ownership.')
     }
     for (const column of PAYLOAD_COLUMNS[table] ?? []) {
+      if ((version === 3 || version === 4) && column === 'authorization_json') continue
       if (!columns.some((entry) => entry.name === column && entry.type === 'ANY')) {
         fail('DATABASE_FORMAT_UNSUPPORTED', 503, `The database payload ${table}.${column} must use the hot TEXT / cold zstd ANY format.`)
       }
@@ -55,6 +56,11 @@ export function openDatabase(root: string, file: string): Sqlite {
     db.transaction(() => {
       if (!isNew && db.pragma('user_version', { simple: true }) === 3) {
         db.exec('ALTER TABLE agents DROP COLUMN workspace_id')
+      }
+      if (!isNew && Number(db.pragma('user_version', { simple: true })) < 5) {
+        for (const table of ['runs', 'calls']) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN authorization_json ANY CHECK (authorization_json IS NULL OR typeof(authorization_json) IN ('text', 'blob'))`)
+        }
       }
       db.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
     })()

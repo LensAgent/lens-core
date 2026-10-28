@@ -64,7 +64,12 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   rollback.push(() => observability.close())
   const events = new EventBus(id('instance'), config.current.config.sse, () => config.current.metadataRevision + pair.metadataRevision)
   rollback.push(() => events.close())
-  const pair = new PairStore(root, config.current.config.pairPath ?? 'config/pair.json', (clientId) => events.revoke(clientId))
+  const revokeHooks = new Set<(clientId: string) => void>()
+  const revocations = new Map<string, Readonly<Record<string, { readonly state: string; readonly epoch: number }>>>()
+  const pair = new PairStore(root, config.current.config.pairPath ?? 'config/pair.json', (clientId) => {
+    events.revoke(clientId)
+    for (const revoke of revokeHooks) revoke(clientId)
+  })
   rollback.push(() => pair.close(), () => config.close())
   try {
     await pair.load()
@@ -110,6 +115,17 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   // startup probe must not latch Core into health-only mode after the endpoint recovers.
   const executorEndpoints = new Map([['remote', executor], ...additionalExecutors])
   if (localExecutor) executorEndpoints.set('local', localExecutor)
+  for (const client of executorEndpoints.values()) client.setAuthorityValidator(pair.validateAuthority.bind(pair))
+  revokeHooks.add(clientId => {
+    const epoch = pair.policyRevision(clientId)
+    const state = Object.fromEntries([...executorEndpoints.keys()].map(endpointId => [endpointId, { state: 'pending', epoch }]))
+    revocations.set(clientId, state)
+    for (const [endpointId, client] of executorEndpoints) void client.revokeScope(clientId, epoch).then(() => {
+      if (revocations.get(clientId) === state) state[endpointId] = { state: 'acknowledged', epoch }
+    }, () => {
+      if (revocations.get(clientId) === state) state[endpointId] = { state: 'unconfirmed', epoch }
+    })
+  })
   await Promise.all([...executorEndpoints].map(async ([executorId, client]) => {
     const started = performance.now()
     await client.health().then(
@@ -192,7 +208,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       cursor = page.nextCursor ?? undefined
     } while (cursor !== undefined)
   }
-  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorRouter.endpoint(executorId ?? 'remote').sharedWorkspace(path))
+  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorRouter.endpoint(executorId ?? 'remote').sharedWorkspace(path), { authorize: pair.validateAuthority.bind(pair) })
+  revokeHooks.add(clientId => runtimes.revokeClient(clientId))
   rollback.push(() => runtimes.close())
   runtimes.get(defaultProjectId)
   runtimes.startIdleEviction()
@@ -218,6 +235,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     executorRouter,
     ...(localExecutor ? { localExecutor } : {}),
     defaultProjectId,
+    authorizationStatus: () => ({ applied_revision: pair.metadataRevision, revocations: Object.fromEntries(revocations) }),
     ready: () => {
       const current = [...blockers, ...(eventLog?.failed === true ? ['event_log'] : [])]
       return { mode: current.length === 0 ? 'full' : 'health_only', blockers: current }

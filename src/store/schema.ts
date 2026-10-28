@@ -1,14 +1,14 @@
-/** Version 4 removes per-Agent Workspace bindings. */
-export const DATABASE_FORMAT_VERSION = 4
+/** Version 5 persists the authority that started a Run or Call. */
+export const DATABASE_FORMAT_VERSION = 5
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
   pending_messages: ['content'],
-  runs: ['goal_message_ids_json', 'error_message'],
+  runs: ['goal_message_ids_json', 'error_message', 'authorization_json'],
   steps: ['error_message'],
   model_attempts: ['request_json', 'preparation_json', 'observation_json', 'usage_json'],
   attempt_capabilities: ['schema_json'],
-  calls: ['input_json', 'continuation_json', 'auto_review_json'],
+  calls: ['input_json', 'continuation_json', 'auto_review_json', 'authorization_json'],
   results: ['content_json', 'error_message'],
   context_items: ['content', 'metadata_json'],
   context_overrides: ['instructions'],
@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS pending_messages (
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  authorization_json ANY CHECK (authorization_json IS NULL OR typeof(authorization_json) IN ('text', 'blob')),
   goal_message_ids_json ANY NOT NULL CHECK (goal_message_ids_json IS NULL OR typeof(goal_message_ids_json) IN ('text', 'blob')),
   initial_step_pending INTEGER NOT NULL DEFAULT 0 CHECK (initial_step_pending IN (0, 1)),
   state TEXT NOT NULL CHECK (state IN ('READY', 'RUNNING', 'WAITING', 'TERMINAL')),
@@ -216,6 +217,7 @@ CREATE TABLE IF NOT EXISTS call_partitions (
 CREATE TABLE IF NOT EXISTS calls (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  authorization_json ANY CHECK (authorization_json IS NULL OR typeof(authorization_json) IN ('text', 'blob')),
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
   agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
   step_id TEXT REFERENCES steps(id) ON DELETE CASCADE,

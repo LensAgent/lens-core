@@ -2,8 +2,9 @@ import { executorOutputs } from '../runtime/tool-outputs.js'
 import { structuredOutput } from '../runtime/tool-schema.js'
 import { executorInputs } from '../runtime/tool-inputs.js'
 import type { ToolInvocation } from '../runtime/tool-schema.js'
-import { randomBytes } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
@@ -13,6 +14,7 @@ import type { ConfigRuntime } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
 import type { RegisteredCapability, ResourceClaim } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
+import { authorityAllows, type AccessPermission, type AuthorityValidator, type RunAuthority } from '../contracts/authorization.js'
 
 /**
  * Carries the Executor's gRPC status alongside the message. Without it every failure looked the
@@ -20,7 +22,7 @@ import { capabilityManifest } from '../runtime/manifests.js'
  * being unavailable -- a 503 marked retryable for a request that can never succeed.
  */
 export class ExecutorCallError extends Error {
-  constructor(message: string, readonly grpcCode: number) {
+  constructor(message: string, readonly grpcCode: grpc.status) {
     super(message)
     this.name = 'ExecutorCallError'
   }
@@ -53,15 +55,37 @@ const maxMessageBytes = 16 * 1024 * 1024
 // Rejected in Core with a usable message rather than letting the transport fail with
 // RESOURCE_EXHAUSTED. Below maxMessageBytes so the rest of the request always fits.
 const contentLimitBytes = 8 * 1024 * 1024
+const coreBootId = randomUUID()
+const executorAuthority = new AsyncLocalStorage<{ readonly authority?: RunAuthority; readonly invocation?: CapabilityInvocation; readonly service?: boolean }>()
+const rpcPermissions: Readonly<Record<string, AccessPermission>> = {
+  readFile: 'file.read', viewImage: 'file.read', glob: 'file.read', grep: 'file.read', browseProject: 'file.read',
+  editFile: 'file.write', patchFile: 'file.write', revertCall: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute',
+  queryTaskAudit: 'project.read', deleteCallHistory: 'runtime.manage', listAllowedParent: 'project.write', validateWorkspacePaths: 'project.write', openInFileManager: 'project.read', chooseWorkspaceFolder: 'project.write'
+}
+interface GrantLease { readonly id: string; readonly scope: string; readonly epoch: number; readonly authority?: RunAuthority; readonly permission: AccessPermission; readonly projectId: string; expiresAt: number }
 
 export class ExecutorClient implements CapabilityAdapter {
   readonly id = 'executor'
   readonly #client: DynamicClient
   readonly #metadata = new grpc.Metadata()
   readonly #sharedPaths = new Set<string>()
+  #credentialPath = ''
+  #pairRequest: string | undefined
+  #paired = false
+  #connect: Promise<void> | undefined
+  #executorBootId = ''
+  #protectedPaths: readonly string[] = []
+  #protectedDirectories: readonly string[] = []
+  #validator: AuthorityValidator | undefined
+  readonly #leases = new Map<string, GrantLease>()
+  readonly #scopes = new Map<string, number>()
+
+  static withAuthority<T>(authority: RunAuthority, operation: () => T): T { return executorAuthority.run({ authority }, operation) }
+  setAuthorityValidator(validator: AuthorityValidator): void { this.#validator = validator }
 
   private constructor(client: DynamicClient, readonly config: ConfigRuntime, readonly endpoint: HarnessConfig['executor'], identity?: ExecutorIdentity) {
     this.#client = client
+    this.#metadata.set('x-lens-core-boot-id', coreBootId)
     if (identity !== undefined) {
       this.#metadata.set('x-lens-client-kind', 'native')
       this.#metadata.set('x-lens-client-mac', identity.mac)
@@ -76,23 +100,34 @@ export class ExecutorClient implements CapabilityAdapter {
       lens: { executor: { v1: { Executor: grpc.ServiceClientConstructor } } }
     }
     const credentials = await channelCredentials(root, config)
-    const clientIdentity = config.identityPath === undefined ? undefined : await loadIdentity(resolve(root, config.identityPath))
+    if (config.tls?.enabled !== true && !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/u.test(config.address)) throw new Error('Core Executor service credentials require TLS outside loopback.')
+    const identityPath = resolve(root, config.identityPath ?? `config/executor-${createHash('sha256').update(config.address).digest('hex').slice(0, 16)}.identity.json`)
+    const clientIdentity = await loadIdentity(identityPath)
     const options = { 'grpc.max_receive_message_length': maxMessageBytes, 'grpc.max_send_message_length': maxMessageBytes }
     const adapter = new ExecutorClient(new loaded.lens.executor.v1.Executor(config.address, credentials, options) as DynamicClient, runtime, config, clientIdentity)
-    if (config.credentialPath !== undefined) {
-      if (config.tls?.enabled !== true && !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/u.test(config.address)) {
-        adapter.close()
-        throw new Error('Core Executor service credentials require TLS outside loopback.')
-      }
-      const token = (await readFile(resolve(root, config.credentialPath), 'utf8')).trim()
-      if (!/^[A-Za-z0-9_-]{43}$/u.test(token)) throw new Error('Invalid Core Executor service credential.')
-      adapter.#metadata.set('x-lens-core-credential', token)
+    adapter.#credentialPath = config.credentialPath === undefined ? `${identityPath}.credential` : resolve(root, config.credentialPath)
+    if (config.sharedFilesystem === true) {
+      const pairPath = resolve(root, runtime.current.config.pairPath ?? 'config/pair.json')
+      adapter.#protectedPaths = [...new Set([runtime.path, pairPath, identityPath, adapter.#credentialPath,
+        ...[runtime.current.config.tls.keyFile, runtime.current.config.tls.certFile, config.tls?.keyFile, config.tls?.certFile, config.tls?.caFile]
+          .filter((path): path is string => typeof path === 'string').map(path => resolve(root, path))])]
+      adapter.#protectedDirectories = [`${pairPath}.lock`, `${pairPath}.lock.reaper`, `${pairPath}.staging`, `${runtime.path}.staging`, `${adapter.#credentialPath}.staging`]
     }
+    await adapter.#loadCredential()
     return adapter
   }
 
   close(): void {
+    this.#leases.clear()
     this.#client.close()
+  }
+
+  async revokeScope(clientId: string, epoch: number): Promise<Json> {
+    for (const [key, lease] of this.#leases) if (lease.scope === clientId) this.#leases.delete(key)
+    await this.#ensurePair()
+    const response = await this.#rawCall('revokeScope', { scope_id: clientId, scope_epoch: epoch }, 5000)
+    this.#scopes.set(clientId, epoch)
+    return response
   }
 
   health(signal?: AbortSignal): Promise<Json> {
@@ -126,7 +161,8 @@ export class ExecutorClient implements CapabilityAdapter {
   }
 
   async validatePaths(paths: readonly string[], signal?: AbortSignal, createIfMissing = false): Promise<Json> {
-    const response = await this.call('validateWorkspacePaths', { workspace_paths: paths, create_if_missing: createIfMissing }, 30000, signal)
+    const operation = (): Promise<Json> => this.call('validateWorkspacePaths', { workspace_paths: paths, create_if_missing: createIfMissing }, 30000, signal)
+    const response = await (executorAuthority.getStore() ? operation() : executorAuthority.run({ service: true }, operation))
     const resolved = object(response).resolved_paths
     if (Array.isArray(resolved)) await this.verifySharedPaths(resolved.filter((path): path is string => typeof path === 'string'), signal)
     return response
@@ -139,7 +175,7 @@ export class ExecutorClient implements CapabilityAdapter {
     for (const root of paths) {
       this.#sharedPaths.delete(root)
       await verifySharedWorkspace(root, async (path, expected) => {
-        const response = object(await this.call('readFile', { workspace_paths: [root], path, full_access: false, max_bytes: 1024, max_lines: 2 }, 5000, signal))
+        const response = object(await executorAuthority.run({ service: true }, () => this.call('readFile', { workspace_paths: [root], path, full_access: false, max_bytes: 1024, max_lines: 2 }, 5000, signal)))
         return response.content === expected
       })
       this.#sharedPaths.add(root)
@@ -150,7 +186,7 @@ export class ExecutorClient implements CapabilityAdapter {
   // state does not outlive the Call it belongs to. Called after the purge transaction commits --
   // never from inside a Store transaction.
   deleteCallHistory(workspaceId: string, callIds: readonly string[], signal?: AbortSignal): Promise<Json> {
-    return this.call('deleteCallHistory', { workspace_id: workspaceId, call_ids: callIds }, 120000, signal)
+    return executorAuthority.run({ service: true }, () => this.call('deleteCallHistory', { workspace_id: workspaceId, call_ids: callIds }, 120000, signal))
   }
 
   // What revert_call would do to these Calls right now, without doing it. The answer can be
@@ -161,6 +197,11 @@ export class ExecutorClient implements CapabilityAdapter {
   }
 
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
+    if (invocation.authorization === undefined) fail('AUTHORIZATION_REQUIRED', 403, 'Executor calls require a run authority.')
+    return executorAuthority.run({ authority: invocation.authorization, invocation }, () => this.#execute(invocation))
+  }
+
+  async #execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const { capabilityId, arguments: input } = invocation as ToolInvocation<typeof executorInputs>
     const audit = new grpc.Metadata()
     audit.set('x-lens-call-id', invocation.callId)
@@ -228,7 +269,141 @@ export class ExecutorClient implements CapabilityAdapter {
     }
   }
 
-  call(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal, audit?: grpc.Metadata): Promise<Json> {
+  async call(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal, audit?: grpc.Metadata, authorizationRetry = false): Promise<Json> {
+    signal?.throwIfAborted()
+    await this.#ensurePair(signal)
+    signal?.throwIfAborted()
+    if (method === 'health') return this.#rawCall(method, request, timeoutMs, signal, audit)
+    const permission = rpcPermissions[method]
+    if (!permission) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Unknown Executor action.')
+    const context = executorAuthority.getStore()
+    if (!context?.authority && context?.service !== true) fail('AUTHORIZATION_REQUIRED', 403, 'Executor operations require an authenticated authority.')
+    const invocation = context.invocation
+    const projectId = invocation?.projectId ?? (typeof request.project_id === 'string' ? request.project_id : metadataValue(audit, 'x-lens-project-id'))
+    const current = context.authority === undefined ? undefined : this.#checkAuthority(context.authority, permission, projectId)
+    const scope = current?.clientId ?? `core-service:${coreBootId}`, epoch = current?.policyRevision ?? 0
+    const fullAccess = request.full_access === true
+    if (fullAccess && current && !authorityAllows(current, 'host.full_access', projectId || undefined)) fail('PERMISSION_DENIED', 403, 'Host-wide access is not authorized.')
+    const grantRequest = { scope_id: scope, scope_epoch: epoch, run_id: invocation?.runId ?? `direct:${scope}`, project_id: projectId,
+      task_id: invocation?.taskId ?? (typeof request.task_id === 'string' ? request.task_id : metadataValue(audit, 'x-lens-task-id')),
+      agent_id: invocation?.agentId ?? metadataValue(audit, 'x-lens-agent-id'), workspace_id: invocation?.workspaceId ?? (typeof request.workspace_id === 'string' ? request.workspace_id : metadataValue(audit, 'x-lens-workspace-id')),
+      workspace_paths: invocation?.workspacePaths ?? (Array.isArray(request.workspace_paths) ? request.workspace_paths : []),
+      allowed_actions: [method.charAt(0).toUpperCase() + method.slice(1)], full_access: fullAccess, core_boot_id: coreBootId,
+      protected_paths: this.#protectedPaths, protected_directories: this.#protectedDirectories }
+    const key = JSON.stringify(grantRequest)
+    let lease = this.#leases.get(key)
+    if (!lease || lease.expiresAt <= Date.now() + 5000) {
+      for (const [cachedKey, cached] of this.#leases) if (cached.expiresAt <= Date.now()) this.#leases.delete(cachedKey)
+      if (this.#scopes.get(scope) !== epoch) {
+        await this.#rawCall('revokeScope', { scope_id: scope, scope_epoch: epoch }, 5000, signal)
+        this.#scopes.set(scope, epoch)
+      }
+      let installed: Readonly<Record<string, unknown>>
+      try { installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, expires_at_ms: Date.now() + 25000 }, 5000, signal)) }
+      catch (error) {
+        if (!(error instanceof ExecutorCallError) || !/EXECUTOR_BOOT_CHANGED|SCOPE_NOT_SYNCHRONIZED/u.test(error.message)) throw error
+        this.#scopes.clear(); this.#leases.clear()
+        const identity = object(await this.#rawCall('identity', {}, 5000, signal))
+        this.#executorBootId = string(identity.executor_boot_id)
+        if (current) this.#checkAuthority(current, permission, projectId)
+        await this.#rawCall('revokeScope', { scope_id: scope, scope_epoch: epoch }, 5000, signal)
+        this.#scopes.set(scope, epoch)
+        installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, expires_at_ms: Date.now() + 25000 }, 5000, signal))
+      }
+      lease = { id: string(installed.grant_id), scope, epoch, ...(current === undefined ? {} : { authority: current }), permission, projectId, expiresAt: Number(installed.expires_at_ms) }
+      this.#leases.set(key, lease)
+    }
+    const metadata = audit?.clone() ?? new grpc.Metadata()
+    metadata.set('x-lens-grant-id', lease.id)
+    const controller = new AbortController(), combined = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
+    let renewing = false
+    const activeLease = lease
+    const timer = setInterval(() => {
+      if (renewing) return
+      renewing = true
+      void (async () => {
+        if (activeLease.authority && this.#checkAuthority(activeLease.authority, permission, projectId).policyRevision !== epoch) fail('AUTHORIZATION_CHANGED', 403, 'Execution authority changed.')
+        const renewed = object(await this.#rawCall('renewGrant', { grant_id: activeLease.id, scope_epoch: epoch, expires_at_ms: Date.now() + 25000 }, 5000, combined))
+        activeLease.expiresAt = Number(renewed.expires_at_ms)
+      })().catch((error: unknown) => controller.abort(error)).finally(() => { renewing = false })
+    }, 10000)
+    timer.unref()
+    try {
+      const response = await this.#rawCall(method, request, timeoutMs, combined, metadata)
+      if (current) this.#checkAuthority(current, permission, projectId)
+      return response
+    } catch (error) {
+      if (error instanceof ExecutorCallError && ['GRANT_INVALID', 'GRANT_EXPIRED', 'SCOPE_NOT_SYNCHRONIZED'].some(code => error.message === `EXECUTOR_PRE_DISPATCH:${code}`)) {
+        this.#executorBootId = ''; this.#paired = false; this.#scopes.clear(); this.#leases.clear()
+        // Only the Executor's explicit admission-stage marker proves the handler never ran.
+        // The same grant errors can occur after a command has already produced side effects.
+        if (!authorizationRetry) {
+          clearInterval(timer); controller.abort()
+          return await this.call(method, request, timeoutMs, signal, audit, true)
+        }
+      }
+      throw error
+    } finally { clearInterval(timer); controller.abort() }
+  }
+
+  #checkAuthority(authority: RunAuthority, permission: AccessPermission, projectId: string): RunAuthority {
+    if (!this.#validator) fail('AUTHORIZATION_UNAVAILABLE', 503, 'Executor authority validation is not configured.')
+    return this.#validator(authority, permission, projectId || undefined)
+  }
+
+  async #loadCredential(): Promise<void> {
+    let source: string
+    try { source = (await readFile(this.#credentialPath, 'utf8')).trim() }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
+    const value: unknown = source.startsWith('{') ? JSON.parse(source) : { credential: source }
+    if (!value || typeof value !== 'object' || !('credential' in value) || typeof value.credential !== 'string' || !/^[A-Za-z0-9_-]{43}$/u.test(value.credential)) throw new Error('Invalid Core Executor credential file.')
+    this.#metadata.set('x-lens-core-credential', value.credential)
+    if ('request_id' in value && typeof value.request_id === 'string') this.#pairRequest = value.request_id
+  }
+
+  async #ensurePair(signal?: AbortSignal): Promise<void> {
+    if (this.#paired) return
+    if (this.#connect) return this.#connect
+    const operation = (async () => {
+      const identity = object(await this.#rawCall('identity', {}, 5000, signal))
+      this.#executorBootId = string(identity.executor_boot_id)
+      let status = object(await this.#rawCall('pairStatus', {}, 5000, signal))
+      if (status.status === 'active') { this.#paired = true; return }
+      if (status.status === 'reset') {
+        this.#pairRequest = undefined
+        this.#metadata.remove('x-lens-core-credential')
+        status = { ...status, status: 'unknown' }
+      }
+      if (status.status === 'revoked') fail('EXECUTOR_PAIR_REVOKED', 403, 'Executor pairing was revoked. Recover it in local pairing management.')
+      if (status.status === 'recovery_required') fail('EXECUTOR_PAIR_RECOVERY_REQUIRED', 403, 'Executor pairing requires local credential recovery.')
+      if (status.status === 'unknown') {
+        // A lost confirmation response is safe: an existing pending record is checked before starting again.
+        if (this.#pairRequest) {
+          try { status = object(await this.#rawCall('pairConfirm', { request_id: this.#pairRequest }, 5000, signal)) }
+          catch (error) { if (!(error instanceof ExecutorCallError) || error.grpcCode !== grpc.status.UNAUTHENTICATED) throw error; this.#pairRequest = undefined }
+        }
+        if (status.status === 'unknown' && !this.#pairRequest) {
+          const started = object(await this.#rawCall('pairStart', {}, 5000, signal))
+          const credential = string(started.credential), requestId = string(started.request_id)
+          if (!/^[A-Za-z0-9_-]{43}$/u.test(credential)) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Executor returned an invalid pairing credential.')
+          await mkdir(dirname(this.#credentialPath), { recursive: true })
+          const staging = `${this.#credentialPath}.staging`
+          await mkdir(staging, { recursive: true, mode: 0o700 })
+          const temporary = join(staging, `${randomUUID()}.tmp`)
+          try { await writeFile(temporary, JSON.stringify({ request_id: requestId, credential }), { mode: 0o600 }); await rename(temporary, this.#credentialPath) }
+          finally { await rm(temporary, { force: true }) }
+          this.#metadata.set('x-lens-core-credential', credential); this.#pairRequest = requestId
+          status = object(await this.#rawCall('pairConfirm', { request_id: requestId }, 5000, signal))
+        }
+      }
+      if (status.status === 'active') { this.#paired = true; return }
+      fail('EXECUTOR_PAIR_PENDING', 503, 'Executor pairing is awaiting Launcher approval.')
+    })()
+    this.#connect = operation
+    try { await operation } finally { if (this.#connect === operation) this.#connect = undefined }
+  }
+
+  #rawCall(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal, audit?: grpc.Metadata): Promise<Json> {
     const metadata = this.#metadata.clone()
     if (audit !== undefined) metadata.merge(audit)
     const invoke = this.#client[method]
@@ -241,7 +416,10 @@ export class ExecutorClient implements CapabilityAdapter {
       try {
         call = invoke.call(this.#client, request, metadata, { deadline: Date.now() + timeoutMs }, (error, response) => {
           signal?.removeEventListener('abort', abort)
-          if (error !== null) reject(new ExecutorCallError(error.details || error.message, error.code))
+          if (error !== null) {
+            if (error.code === grpc.status.UNAUTHENTICATED) { this.#paired = false; this.#leases.clear(); this.#scopes.clear() }
+            reject(new ExecutorCallError(error.details || error.message, error.code))
+          }
           else resolveResult(jsonValue(response))
         })
         if (signal?.aborted === true) call.cancel()
@@ -394,6 +572,11 @@ function text(value: unknown): string {
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function metadataValue(metadata: grpc.Metadata | undefined, name: string): string {
+  const value = metadata?.get(name)[0]
+  return typeof value === 'string' ? value : ''
 }
 
 

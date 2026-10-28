@@ -16,6 +16,7 @@ import { workspaceSkills } from './skills.js'
 import { webCapabilities } from '../adapters/web.js'
 import { coreManifests, manifestSetDigest, type AdapterTarget } from './manifests.js'
 import type { EventBus } from './events.js'
+import type { AuthorityValidator } from '../contracts/authorization.js'
 
 export interface ProjectRuntime {
   readonly projectId: string
@@ -44,7 +45,8 @@ export class ProjectRuntimes {
     readonly target: AdapterTarget,
     readonly events: EventBus,
     readonly pinnedProjectId: string,
-    readonly sharedWorkspace: (path: string, executorId?: string) => boolean = () => false
+    readonly sharedWorkspace: (path: string, executorId?: string) => boolean = () => false,
+    readonly options: { readonly authorize?: AuthorityValidator } = {}
   ) {}
 
   get(projectId: string): ProjectRuntime {
@@ -62,6 +64,20 @@ export class ProjectRuntimes {
 
   refresh(projectId: string): void {
     this.#runtimes.get(projectId)?.runtime.refreshSkills()
+  }
+
+  revokeClient(clientId: string): void {
+    const targets = this.store.authorityTargets(clientId)
+    for (const { projectId, agentId } of targets.agents) {
+      const runtime = this.#runtimes.get(projectId)?.runtime
+      if (runtime !== undefined) runtime.agents.cancel(projectId, agentId)
+      else this.store.cancelAgent(projectId, agentId)
+    }
+    for (const { projectId, callId } of targets.calls) {
+      const runtime = this.#runtimes.get(projectId)?.runtime
+      if (runtime !== undefined) runtime.calls.cancel(projectId, callId)
+      else this.store.decideCall(projectId, callId, 'cancel')
+    }
   }
 
   startIdleEviction(maxIdleMs = 30 * 60 * 1000): void {
@@ -99,15 +115,15 @@ export class ProjectRuntimes {
     for (const capability of this.sharedCapabilities) registry.register(capability)
     for (const capability of webCapabilities(() => this.config.current.config)) registry.register(capability)
     const context = new ContextEngine(this.store, registry)
-    const calls = new CallRuntime(this.store, registry, this.scheduler, this.artifacts, this.events)
-    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshSkills())
+    const calls = new CallRuntime(this.store, registry, this.scheduler, this.artifacts, this.events, this.options.authorize)
+    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshSkills(), this.options.authorize)
     const kernel = new KernelAdapter(
       this.store,
       registry,
       this.config,
       (targetProjectId, agentId) => this.get(targetProjectId).agents.wake(targetProjectId, agentId),
       (targetProjectId, input, signal) => this.get(targetProjectId).agents.createSubagent(targetProjectId, input, signal),
-      (targetProjectId, agentId, focus, signal) => this.get(targetProjectId).agents.compactFromTool(targetProjectId, agentId, focus, signal),
+      (targetProjectId, agentId, focus, signal, authorization) => this.get(targetProjectId).agents.compactFromTool(targetProjectId, agentId, focus, signal, authorization),
       (invocation) => agents.executeProgram(invocation),
       this.artifacts
     )
