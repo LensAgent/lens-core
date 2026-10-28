@@ -100,7 +100,9 @@ execute → 在异步排队或敏感提交后再次检查
 
 ## Executor 认证与 Grant
 
-Core 到 Executor 的 RPC 协议升级到 11，两仓的 `proto/executor.proto` 必须字节一致。新增 `PairStart`、`PairConfirm`、`PairStatus`、`InstallGrant`、`RenewGrant`、`RevokeScope`。业务请求继续使用现有消息结构，metadata 携带身份凭据及 Grant 引用。
+Core 到 Executor 的 RPC 协议为 13，两仓的 `proto/executor.proto` 必须字节一致。授权实现新增 `PairStart`、`PairConfirm`、`PairStatus`、`InstallGrant`、`RenewGrant`、`RevokeScope`。业务请求继续使用现有消息结构，metadata 携带身份凭据及 Grant 引用。
+
+合并 OPC 的 PDF 文本与表格提取能力后，`ReadPdf` 同样要求 `file.read` 和绑定目标工作区的 Grant，并保留控制文件保护与撤销检查。远程已发布的协议 12 不含 Pair/Grant，因此合并后的合同升为 13，不能与原协议 11 或 12 混用。
 
 Core 自动保存服务凭据后再确认配对。远程配对需要明确批准；旧的自动跳过客户端认证开关不能绕过新版验证。
 
@@ -133,7 +135,7 @@ Executor 重启更换启动标识、清空 Grant，并要求重新同步作用�
 | 运行来源 | 普通用户不能混入管理员 Run；子调用和跨 Agent 消息不扩大权限；重启 pending 不换主体 |
 | Executor | 错凭据、错 Core、错启动标识、换 roots、过期或撤销 Grant 都拒绝；目录策略保持有效 |
 | 生命周期 | 排队期间撤销阻止开始；运行中命令取消；旧续租不能复活权限；取消结果不冒充副作用回滚 |
-| 合同与发布 | HTTP 协议 7，RPC 协议 11；两份 proto 一致；四仓类型检查及受影响测试通过 |
+| 合同与发布 | HTTP 协议 7，RPC 协议 13；两份 proto 一致；四仓类型检查及受影响测试通过 |
 
 旧持有证明有效的客户端可迁移为 Cookie 连接。旧 `strongTrust` 在迁移时展开为明确权限，不把未来新增权限自动授予旧角色。无凭据的旧已批准记录不能凭指纹获得新秘密。配置写入、权限恢复和版本升级均保留明确失败信息。
 
@@ -141,8 +143,8 @@ Executor 重启更换启动标识、清空 Grant，并要求重新同步作用�
 
 ## 实施状态
 
-- 四仓实施分支为 `codex/lens-authorization-v2`。HTTP 合同为 7，Executor RPC 为 11，存储格式为 5；两份 proto 字节一致。
-- Core 最终全量回归 482/482 通过；Executor 最终全量回归 72 通过、0 失败、1 项 Linux 专用检查在 Windows 跳过。
+- 四仓授权实施分支为 `codex/lens-authorization-v2`，已合并到 `competition/opc`。HTTP 合同为 7，结合 OPC PDF 功能后的 Executor RPC 为 13，存储格式为 5；两份 proto 字节一致。
+- 授权实现完成时 Core 全量回归 482/482 通过；与 OPC PDF 能力兼容合并后 Core 全量回归 484/484 通过。Executor 合并后全量回归 75 通过、0 失败、1 项 Linux 专用检查在 Windows 跳过。
 - Facet 配对、代理来源检查及权限界面已完成定向回归；最终 Core 合同 11/11、撤销诊断整页渲染 2/2 通过。Launcher 全量回归曾以 154/154 通过，最后配对锁和暂存目录修复的回归为 13/13。
 - 四仓类型检查通过，已有 lint 检查通过。Core、Executor、Launcher 构建及 Facet WebUI/Host 构建通过；每次成功构建后均完成脱敏 BetterLeaks 工作树扫描，退出码为 0。
 - 真实 Core→Executor 进程联调验证自动登记与批准、文件范围、28 秒命令续租、Executor 重启恢复和撤销取消。通过代理诱发处理器执行后租约到期，确认真实副作用只发生一次；准入前拒绝则允许一次安全重试。

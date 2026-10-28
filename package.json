@@ -1,6 +1,6 @@
 {
   "name": "@lensagent/core",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Lens Harness kernel and HTTP server.",
   "license": "MIT",
   "repository": {
@@ -27,7 +27,7 @@
     "component": "lens-core",
     "protocols": {
       "facet-core-api": 7,
-      "core-executor-rpc": 11
+      "core-executor-rpc": 13
     }
   },
   "files": [

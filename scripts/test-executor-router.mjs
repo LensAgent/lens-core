@@ -46,6 +46,19 @@ test('cross-Workspace reads enforce Project ownership and never permit writes or
   assert.equal(calls.length, 0)
 })
 
+test('PDF reads use the selected source Workspace without widening authorization', async () => {
+  const { router, calls, invocation } = fixture()
+  const authorization = { clientId: 'pdf-reader', authEpoch: 1, policyRevision: 1, permissions: ['file.read'], projectIds: ['p'] }
+  await router.execute({ ...invocation, authorization, capabilityId: 'read_pdf', arguments: { path: 'report.pdf', extract_tables: true, source_workspace_id: 'r' } })
+  assert.equal(calls[0].id, 'remote')
+  assert.equal(calls[0].workspaceId, 'r')
+  assert.equal(calls[0].fullAccess, false)
+  assert.deepEqual(calls[0].authorization, authorization)
+  assert.deepEqual(calls[0].arguments, { path: 'report.pdf', extract_tables: true, source_workspace_id: 'r' })
+  await assert.rejects(router.execute({ ...invocation, authorization, capabilityId: 'read_pdf', arguments: { path: 'report.pdf', source_workspace_id: 'foreign' } }), /not in Project/)
+  assert.equal(calls.length, 1)
+})
+
 test('local endpoint fails closed and cleanup identity is stable across health requests', async () => {
   const { router } = fixture()
   assert.deepEqual(await router.health(), await router.health())

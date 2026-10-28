@@ -110,6 +110,13 @@ export const kernelInputs = {
 } as const
 
 export const executorInputs = {
+  read_pdf: ToolObject({
+    path: workspacePath,
+    extract_tables: Type.Optional(Type.Boolean({ description: 'Infer regular tables from text coordinates. No OCR, merged cells or cross-page joining. Verify heuristic rows against the PDF; absence is inconclusive. Omit for false. Table JSON shares max_chars budget with page text.' })),
+    start_page: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: 'One-based first page. Omit for 1.' })),
+    end_page: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: 'Inclusive last page. Omit for start_page + 9, capped at 2000. At most 20 pages per request.' })),
+    max_chars: Type.Optional(Type.Integer({ minimum: 100, maximum: 200000, description: 'Maximum returned UTF-16 code units. Omit for 60000.' }))
+  }),
   read_file: ToolObject({
     path: workspacePath,
     start_line: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
@@ -205,6 +212,7 @@ function sourceWorkspaceInput<P extends TProperties>(schema: TObject<P>) {
 }
 
 export const routedExecutorInputs = {
+  read_pdf: sourceWorkspaceInput(executorInputs.read_pdf),
   read_file: sourceWorkspaceInput(executorInputs.read_file),
   view_image: sourceWorkspaceInput(executorInputs.view_image),
   glob: sourceWorkspaceInput(executorInputs.glob),
