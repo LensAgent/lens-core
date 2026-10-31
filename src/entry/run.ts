@@ -1,10 +1,62 @@
-import { launch, type LensRuntime } from '../launch.js'
+import { parseArgs } from 'node:util'
+import { LensError } from '../core/domain.js'
+import type { LensRuntime } from '../launch.js'
 
-export async function run(runtime: 'node' | 'bun'): Promise<void> {
+const help = `Usage:
+  lens-core [--config <file>]
+  lens-core init [--config <file>]
+  lens-core --help
+
+Start Core using the current directory as its installation root.
+--config selects a file relative to that root, or an absolute file.
+The default is config/lens.jsonc.
+
+init creates a configuration from the bundled template without replacing an
+existing file. Configure your Provider and model before starting a conversation.
+Initialization does not test connections or start any components.
+`
+
+export async function run(runtime: 'node' | 'bun', args: readonly string[] = process.argv.slice(2)): Promise<void> {
   ignoreStdoutErrors()
-  const server = await launch({ runtime })
-  announce(`lens-core listening at ${server.url}\n`)
-  listenForShutdown(server)
+  try {
+    const { values, positionals } = parseArgs({
+      args: args[0] === '--' ? args.slice(1) : [...args],
+      allowPositionals: true,
+      options: { config: { type: 'string' }, help: { type: 'boolean', short: 'h' } }
+    })
+    const command = positionals[0]
+    if (positionals.length > 1 || command !== undefined && command !== 'init') {
+      throw new Error('Unknown command or extra argument. Run "lens-core --help" for usage.')
+    }
+    if (values.config !== undefined && values.config.trim().length === 0) {
+      throw new Error('--config requires a non-empty file path.')
+    }
+    if (values.help === true) {
+      announce(help)
+      return
+    }
+    if (command === 'init') {
+      const { initializeConfig } = await import('./init.js')
+      const result = await initializeConfig(process.cwd(), values.config)
+      announce(`${result.status}: ${result.path}\n`)
+      announce(result.status === 'created'
+        ? 'Configuration initialized. Review the Provider and model settings; connections have not been tested.\n'
+        : 'Existing configuration preserved. Its contents have not been validated or changed.\n')
+      return
+    }
+    const { launch } = await import('../launch.js')
+    const server = await launch({ runtime, ...(values.config === undefined ? {} : { configPath: values.config }) })
+    announce(`lens-core listening at ${server.url}\n`)
+    listenForShutdown(server)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    process.stderr.write(`${error instanceof LensError ? `${error.code}: ` : ''}${message}\n`)
+    if (error instanceof LensError) {
+      if (Array.isArray(error.details.issues)) process.stderr.write(`${JSON.stringify(error.details.issues)}\n`)
+      if (error.code === 'CONFIG_INVALID' && typeof error.details.reason === 'string') process.stderr.write(`${error.details.reason}\n`)
+    }
+    process.exitCode = 1
+  }
 }
 
 function listenForShutdown(server: LensRuntime): void {

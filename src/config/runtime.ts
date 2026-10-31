@@ -67,6 +67,9 @@ export class ConfigRuntime {
       source = await readFile(this.path, 'utf8')
     } catch (error) {
       this.#source = null
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+        fail('CONFIG_INVALID', 503, 'The configuration file was not found. Run "lens-core init" from the installation directory, or "lens-core init --config <file>" for a custom path.', { reason: message(error) })
+      }
       fail('CONFIG_INVALID', 503, 'The configuration file could not be read.', { reason: message(error) })
     }
     this.#source = source
