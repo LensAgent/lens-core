@@ -1,0 +1,83 @@
+name: Paired component contracts
+
+on:
+  workflow_call:
+    inputs:
+      facet_revision:
+        description: Full Facet commit SHA; empty uses the pinned supported revision
+        type: string
+        required: false
+        default: ''
+      executor_revision:
+        description: Full Executor commit SHA; empty uses the pinned supported revision
+        type: string
+        required: false
+        default: ''
+  workflow_dispatch:
+    inputs:
+      facet_revision:
+        description: Full Facet commit SHA; empty uses the pinned supported revision
+        type: string
+        required: false
+        default: ''
+      executor_revision:
+        description: Full Executor commit SHA; empty uses the pinned supported revision
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      FACET_REVISION: ${{ inputs.facet_revision || '82863d97c12f301faa863cbb651e49ad03f10837' }}
+      EXECUTOR_REVISION: ${{ inputs.executor_revision || 'a87283e683e6dd34bc27229b5de67f4fefd22e68' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: core
+      - name: Validate paired revisions
+        run: >-
+          node -e "for (const name of ['FACET_REVISION', 'EXECUTOR_REVISION']) {
+          if (!/^[0-9a-f]{40}$/i.test(process.env[name] ?? '')) {
+          console.error(name + ' must be a full commit SHA'); process.exit(1); } }"
+      - uses: actions/checkout@v4
+        with:
+          repository: LensAgent/lens-facet
+          ref: ${{ env.FACET_REVISION }}
+          path: facet
+      - uses: actions/checkout@v4
+        with:
+          repository: LensAgent/lens-remote-executor
+          ref: ${{ env.EXECUTOR_REVISION }}
+          path: executor
+      - name: Record source revisions
+        run: |
+          git -C core rev-parse HEAD
+          git -C facet rev-parse HEAD
+          git -C executor rev-parse HEAD
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.16.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: |
+            core/pnpm-lock.yaml
+            facet/pnpm-lock.yaml
+      - name: Install Core dependencies
+        working-directory: core
+        run: pnpm install --frozen-lockfile
+      - name: Install Facet dependencies
+        working-directory: facet
+        run: pnpm install --frozen-lockfile
+      - name: Verify Executor protocol and descriptor
+        run: node core/scripts/check-executor-contract.mjs executor
+      - name: Verify real Core HTTP and SSE contracts
+        working-directory: facet
+        run: pnpm test:contract ../core

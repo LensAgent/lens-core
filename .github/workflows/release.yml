@@ -7,6 +7,16 @@ on:
         description: Publish the validated tarball to npm
         type: boolean
         default: false
+      facet_revision:
+        description: Full Facet candidate SHA; empty uses the supported pin
+        type: string
+        required: false
+        default: ''
+      executor_revision:
+        description: Full Executor candidate SHA; empty uses the supported pin
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 
@@ -15,8 +25,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  contract:
+    uses: ./.github/workflows/contract.yml
+    with:
+      facet_revision: ${{ inputs.facet_revision }}
+      executor_revision: ${{ inputs.executor_revision }}
+
   publish:
     name: Publish @lensagent/core
+    needs: contract
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
