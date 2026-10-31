@@ -749,6 +749,24 @@ test('threshold formula and Provider/Model override precedence', () => {
   assert.equal(compactionThreshold(config, 'openai/gpt-5', 400000), 320000)
 })
 
+test('configuration requires safe positive integer model context windows', () => {
+  const runtime = new ConfigRuntime('.')
+  const modelPath = '/providers/openai/models/context-boundary'
+  for (const value of [undefined, '', ' ', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const config = structuredClone(baseline)
+    config.providers.openai.models['context-boundary'] = { contextWindowTokens: value }
+    const result = runtime.validate(JSON.stringify(config))
+    assert.equal(result.valid, false, `must reject contextWindowTokens=${String(value)}`)
+    assert.ok(result.errors.some(error => typeof error.path === 'string' && error.path.startsWith(modelPath)))
+  }
+  for (const value of [1, 400000, Number.MAX_SAFE_INTEGER]) {
+    const config = structuredClone(baseline)
+    config.providers.openai.models['context-boundary'] = { contextWindowTokens: value }
+    const result = runtime.validate(JSON.stringify(config))
+    assert.equal(result.valid, true, JSON.stringify(result.errors))
+  }
+})
+
 test('configuration accepts Provider/Model thresholds and rejects impossible values', () => {
   const runtime = new ConfigRuntime('.')
   const config = structuredClone(baseline)

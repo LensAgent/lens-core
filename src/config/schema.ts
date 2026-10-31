@@ -158,7 +158,7 @@ export const ConfigSchema = Type.Object({
     promptCache: Type.Optional(PromptCache),
     models: Type.Record(Type.String({ minLength: 1 }), Type.Object({
       reasoningEfforts: Type.Optional(ReasoningEfforts),
-      contextWindowTokens: PositiveInteger,
+      contextWindowTokens: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
       compactionThresholdTokens: Type.Optional(PositiveInteger),
       wireModel: Type.Optional(Type.String({ minLength: 1 })),
       harnessProfile: Type.Optional(Type.String({ minLength: 1 })),
