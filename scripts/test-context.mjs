@@ -707,6 +707,36 @@ function compact(f, focus, stream = async function* () { yield { type: 'text', t
   return f.runtime(stream).compact(f.project.id, f.agent.id, f.store.getAgent(f.project.id, f.agent.id).context_revision, focus, new AbortController().signal)
 }
 
+test('Context overrides use real targets, revisions and prepend semantics', async t => {
+  const f = await fixture(t)
+  f.turn('Original message')
+  const target = f.store.contextSource(f.project.id, f.agent.id).items.find(item => item.kind === 'message' && item.content === 'Original message')
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
+    pair: fixturePair(), models: { resolve() {} }, observability: { record() {} }, defaultProjectId: f.project.id,
+    runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const payload = { agent_id: f.agent.id, target_kind: 'message', target_id: target.source_id,
+    instructions: 'First instruction', expected_context_revision: revision }
+  const create = body => app.inject({ method: 'POST', url: '/api/v1/context-overrides', payload: body })
+  assert.equal((await create({ ...payload, expected_context_revision: revision + 1 })).statusCode, 409)
+  assert.equal((await create({ ...payload, target_id: 'missing-target' })).json().error.code, 'CONTEXT_OVERRIDE_TARGET_INVALID')
+  const created = await create(payload)
+  assert.equal(created.statusCode, 201, created.body)
+  const override = created.json().data
+  assert.ok(f.prepare().messages.some(item => item.content === 'First instruction\n\nOriginal message'))
+  const currentRevision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  assert.equal((await create({ ...payload, expected_context_revision: currentRevision })).json().error.code, 'CONTEXT_OVERRIDE_EXISTS')
+  const url = `/api/v1/context-overrides/${override.id}`
+  const update = await app.inject({ method: 'PUT', url, payload: { instructions: 'Updated instruction', expected_revision: override.revision } })
+  assert.equal(update.statusCode, 200, update.body)
+  assert.equal(update.json().data.id, override.id)
+  assert.ok(f.prepare().messages.some(item => item.content === 'Updated instruction\n\nOriginal message'))
+  assert.equal((await app.inject({ method: 'PUT', url, payload: { instructions: 'stale', expected_revision: override.revision } })).statusCode, 409)
+  assert.equal((await app.inject({ method: 'DELETE', url: `${url}?expected_revision=${update.json().data.revision}` })).statusCode, 200)
+  assert.ok(f.prepare().messages.some(item => item.content === 'Original message'))
+})
+
 function historyForCompact(f) {
   f.turn('OLD_FACT ' + '古'.repeat(6000))
   f.turn('TAIL_TO_KEEP ' + '新'.repeat(6000))

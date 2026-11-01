@@ -704,7 +704,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('PATCH', '/api/v1/context/:context_item_id', (request) => ({ data: dependencies.store.updateContextItem(project(request), param(request, 'context_item_id'), expectedRevision(body(request).expected_revision), text(body(request).body_text, 'body_text')) }))
   route('GET', '/api/v1/agents/:agent_id/context/override-targets', (request) => ({ data: dependencies.store.contextSource(project(request), param(request, 'agent_id')).items }))
   route('GET', '/api/v1/agents/:agent_id/context-overrides', (request) => ({ data: dependencies.store.listOverrides(project(request), param(request, 'agent_id'), page(request)) }))
-  route('POST', '/api/v1/context-overrides', (request, reply) => reply.status(201).send({ data: dependencies.store.createOverride(project(request), text(body(request).agent_id, 'agent_id'), text(body(request).target_kind, 'target_kind'), text(body(request).target_id, 'target_id'), text(body(request).instructions, 'instructions')) }))
+  route('POST', '/api/v1/context-overrides', (request, reply) => reply.status(201).send({ data: dependencies.store.createOverride(project(request), text(body(request).agent_id, 'agent_id'), text(body(request).target_kind, 'target_kind'), text(body(request).target_id, 'target_id'), text(body(request).instructions, 'instructions'), body(request).expected_context_revision === undefined ? undefined : expectedRevision(body(request).expected_context_revision)) }))
   route('GET', '/api/v1/context-overrides/:context_override_id', (request) => ({ data: dependencies.store.getOverride(project(request), param(request, 'context_override_id')) }))
   route('PUT', '/api/v1/context-overrides/:context_override_id', (request) => ({ data: dependencies.store.updateOverride(project(request), param(request, 'context_override_id'), expectedRevision(body(request).expected_revision), text(body(request).instructions, 'instructions')) }))
   route('DELETE', '/api/v1/context-overrides/:context_override_id', (request) => {
@@ -1267,6 +1267,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     community_model_catalog_supported: true,
     turn_effects_supported: true,
     directory_snapshot_paging_supported: true,
+    context_override_cas_supported: true,
     initial_prompt_defaults_supported: true,
     initial_prompt_default_version: dependencies.config.current.config.userPrompts?.initial?.content
       ? dependencies.config.current.config.userPrompts.initial.version : null,
@@ -1546,7 +1547,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path.endsWith('/pending-messages/reorder')) return objectSchema({ ids: stringArraySchema }, ['ids'])
   if (path.endsWith('/capabilities/load') || path.endsWith('/capabilities/unload')) return objectSchema({ capability_id: stringSchema }, ['capability_id'])
   if (path === '/api/v1/context/:context_item_id') return objectSchema({ body_text: stringSchema, expected_revision: revisionSchema }, ['body_text', 'expected_revision'])
-  if (path === '/api/v1/context-overrides') return objectSchema({ agent_id: stringSchema, target_kind: { enum: ['agent', 'message', 'result', 'artifact'] }, target_id: stringSchema, instructions: stringSchema }, ['agent_id', 'target_kind', 'target_id', 'instructions'])
+  if (path === '/api/v1/context-overrides') return objectSchema({ agent_id: stringSchema, target_kind: { enum: ['agent', 'message', 'result', 'artifact'] }, target_id: stringSchema, instructions: stringSchema, expected_context_revision: revisionSchema }, ['agent_id', 'target_kind', 'target_id', 'instructions'])
   if (path === '/api/v1/context-overrides/:context_override_id') return objectSchema({ instructions: stringSchema, expected_revision: revisionSchema }, ['instructions', 'expected_revision'])
   if (path.endsWith('/context/visibility')) return objectSchema({ turn_group_ids: stringArraySchema, visible: { type: 'boolean' }, expected_context_revision: revisionSchema }, ['turn_group_ids', 'visible', 'expected_context_revision'])
   if (path.endsWith('/context/reorder')) return objectSchema({ ordered_turn_group_ids: stringArraySchema, expected_context_revision: revisionSchema }, ['ordered_turn_group_ids', 'expected_context_revision'])

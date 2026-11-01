@@ -2963,11 +2963,20 @@ export class Store {
     return doc(row)
   }
 
-  createOverride(projectId: string, agentId: string, targetKind: string, targetId: string, instructions: string): Document {
+  createOverride(projectId: string, agentId: string, targetKind: string, targetId: string, instructions: string, expectedContextRevision?: number): Document {
     const overrideId = id('override')
     const timestamp = now()
     return this.#write(projectId, refs(['context_override', overrideId], ['agent', agentId]), () => {
-      this.getAgent(projectId, agentId)
+      const agent = this.getAgent(projectId, agentId)
+      if (expectedContextRevision !== undefined) {
+        if (agent.context_revision !== expectedContextRevision) fail('REVISION_CONFLICT', 409, 'The Context changed before the override was created.')
+        const available = targetKind === 'agent' && targetId === agentId || (targetKind === 'message' || targetKind === 'result')
+          && activeContextItems(this.contextSource(projectId, agentId).items).some(item => item.kind === targetKind && item.source_id === targetId)
+        if (!available) fail('CONTEXT_OVERRIDE_TARGET_INVALID', 409, 'The selected target is not active in this Agent Context.')
+      }
+      if (this.#database.prepare('SELECT 1 FROM context_overrides WHERE agent_id = ? AND target_kind = ? AND target_id = ?').get(agentId, targetKind, targetId) !== undefined) {
+        fail('CONTEXT_OVERRIDE_EXISTS', 409, 'An override already exists for this target; edit it instead.')
+      }
       this.#database.prepare(`INSERT INTO context_overrides(id, agent_id, target_kind, target_id, instructions, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)`)
         .run(overrideId, agentId, targetKind, targetId, encodeText(instructions), timestamp, timestamp)
       this.#touchContext(agentId)
