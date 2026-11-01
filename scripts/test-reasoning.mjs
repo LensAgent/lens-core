@@ -240,6 +240,51 @@ test('OpenAI encrypted reasoning with multiple summaries reaches the next wire r
   assert.deepEqual(api.requests[2].input.find(item => item.type === 'reasoning'), reasoning)
 })
 
+test('Google tool calls retain thought signatures through Agent continuation and restart', async t => {
+  const api = await endpoint(t, (res, count) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const parts = count === 1
+      ? [{ text: 'thinking', thought: true }, { functionCall: { name: 'system_echo', args: { value: 'echo' } }, thoughtSignature: 'opaque-google-signature' }]
+      : [{ text: 'done' }]
+    res.write(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, cachedContentTokenCount: 2, totalTokenCount: 15 } })}\n\n`)
+    res.end()
+  })
+  const c = config(api.baseURL, '@ai-sdk/google')
+  c.providers.openai.models['gpt-5'].wireModel = 'gemini-3-flash'
+  c.modelHarnessProfiles = { strict: structuredClone(resolveProfile(c).value) }
+  c.modelHarnessProfiles.strict.semantics.reasoningStateRoundTrip = 'required'
+  c.providers.openai.models['gpt-5'].harnessProfile = 'strict'
+  assert.equal(new ConfigRuntime('.').validate(JSON.stringify(c)).valid, true)
+  const unsupported = structuredClone(c)
+  unsupported.providers.openai.models['gpt-5'].nativeWebSearch = true
+  assert.equal(new ConfigRuntime('.').validate(JSON.stringify(unsupported)).valid, false)
+  delete unsupported.providers.openai.models['gpt-5'].nativeWebSearch
+  unsupported.providers.openai.models['gpt-5'].reasoningEfforts = ['unsupported']
+  assert.equal(new ConfigRuntime('.').validate(JSON.stringify(unsupported)).valid, false)
+  const f = await fixture(t, c)
+  assert.equal((await run(f, f.start())).outcome, 'success')
+  assert.equal(api.requests.length, 2)
+  assert.equal(api.requests[0].generationConfig.thinkingConfig.thinkingLevel, 'high')
+  const call = api.requests[1].contents.find(message => message.role === 'model').parts.find(part => part.functionCall)
+  assert.equal(call.thoughtSignature, 'opaque-google-signature')
+  const original = f.prepare().messages.find(message => message.toolCalls)
+  assert.equal(original.response.content.find(part => part.type === 'tool-call').providerOptions.google.thoughtSignature, 'opaque-google-signature')
+  const unsigned = structuredClone(original)
+  delete unsigned.response.content.find(part => part.type === 'tool-call').providerOptions.google.thoughtSignature
+  const tail = { role: 'tool', toolCallId: unsigned.toolCalls[0].id, toolName: 'system_echo', content: '{}' }
+  assert.throws(() => compileModelRequest(request([unsigned, tail]), c), { code: 'MODEL_REASONING_STATE_MISSING' })
+  const other = structuredClone(c)
+  other.providers.openai.models['gpt-5'].wireModel = 'different-model'
+  assert.throws(() => compileModelRequest(request([original, tail]), other), { code: 'MODEL_REASONING_STATE_INCOMPATIBLE' })
+  await f.reopen()
+  assert.equal((await run(f, f.start(), 'continue after restart')).outcome, 'success')
+  assert.equal(api.requests[2].contents.find(message => message.role === 'model').parts.find(part => part.functionCall).thoughtSignature, 'opaque-google-signature')
+  const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+  const usage = (await Array.fromAsync(gateway.stream(request()))).find(event => event.type === 'usage')
+  assert.equal(usage.cacheReadTokens, 2)
+})
+
 test('OpenAI document citations do not disappear from an otherwise successful answer', async t => {
   const api = await endpoint(t, res => {
     res.writeHead(200, { 'content-type': 'text/event-stream' })

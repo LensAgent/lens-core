@@ -7,7 +7,7 @@ import { canonicalize } from 'json-canonicalize'
 import { parse, type ParseError } from 'jsonc-parser'
 import { fail, type Json } from '../core/domain.js'
 import { ConfigSchema, type HarnessConfig } from './schema.js'
-import { modelReasoningEfforts } from '../runtime/profile.js'
+import { googleReasoningLevels, isGoogleReasoningLevel, modelReasoningEfforts } from '../runtime/profile.js'
 import { resolveWebSearch } from '../runtime/web-settings.js'
 
 export interface ConfigSnapshot {
@@ -250,8 +250,14 @@ function semanticIssues(config: HarnessConfig): Json[] {
   for (const [providerId, provider] of Object.entries(config.providers)) {
     if (!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(providerId)) issue(`/providers/${providerId}`, 'Provider ID is invalid.')
     if (provider.adapter === '@ai-sdk/openai-compatible' && provider.options.baseURL === undefined) issue(`/providers/${providerId}/options/baseURL`, 'OpenAI-compatible providers require baseURL.')
+    if (provider.adapter === '@ai-sdk/google' && provider.reasoningEfforts?.some(value => !isGoogleReasoningLevel(value))) {
+      issue(`/providers/${providerId}/reasoningEfforts`, `Google reasoning levels must be one of: ${googleReasoningLevels.join(', ')}.`)
+    }
     for (const [modelId, model] of Object.entries(provider.models)) {
-      if (model.nativeWebSearch === true && provider.adapter === '@ai-sdk/openai-compatible') issue(`/providers/${providerId}/models/${modelId}/nativeWebSearch`, 'This adapter does not implement provider-native search.')
+      if (model.nativeWebSearch === true && provider.adapter !== '@ai-sdk/openai' && provider.adapter !== '@ai-sdk/anthropic') issue(`/providers/${providerId}/models/${modelId}/nativeWebSearch`, 'This adapter does not implement provider-native search.')
+      if (provider.adapter === '@ai-sdk/google' && model.reasoningEfforts?.some(value => !isGoogleReasoningLevel(value))) {
+        issue(`/providers/${providerId}/models/${modelId}/reasoningEfforts`, `Google reasoning levels must be one of: ${googleReasoningLevels.join(', ')}.`)
+      }
       if (modelReasoningEfforts(config, `${providerId}/${modelId}`).length === 0) issue(`/providers/${providerId}/models/${modelId}/reasoningEfforts`, 'Declare reasoningEfforts on the Model or its Provider.')
       if (modelId.length === 0 || modelId.includes('\n')) issue(`/providers/${providerId}/models/${modelId}`, 'Model ID is invalid.')
       if (model.catalogMetadata !== undefined && model.catalogMetadata.modelId !== modelId) issue(`/providers/${providerId}/models/${modelId}/catalogMetadata/modelId`, 'Catalog metadata must use the exact Model ID.')

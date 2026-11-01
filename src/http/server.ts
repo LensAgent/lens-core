@@ -1265,6 +1265,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     user_prompts_supported: true,
     provider_model_catalog_supported: true,
     community_model_catalog_supported: true,
+    google_model_adapter_supported: true,
     turn_effects_supported: true,
     directory_snapshot_paging_supported: true,
     context_override_cas_supported: true,

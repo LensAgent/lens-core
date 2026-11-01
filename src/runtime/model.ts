@@ -2,6 +2,7 @@ import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { randomUUID } from 'node:crypto'
 import { type ModelAuditLog, sha256 } from './model-audit.js'
 import { createAnthropic, anthropic } from '@ai-sdk/anthropic'
+import { createGoogle } from '@ai-sdk/google'
 import { createOpenAI, openai } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { jsonSchema, streamText, tool, type LanguageModel, type ModelMessage as AiMessage, type ToolSet } from 'ai'
@@ -10,7 +11,7 @@ import { digest, jsonValue, toolArguments } from '../core/codec.js'
 import { fail, type ModelGateway, type ModelMessage, type ModelRequest, type ModelResponse, type ModelStreamEvent, type ModelTool } from '../core/domain.js'
 import { resolveSecret, type ConfigRuntime } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
-import { resolveProfile, resolveReasoningEffort, type ResolvedProfile } from './profile.js'
+import { googleReasoningLevels, isGoogleReasoningLevel, resolveProfile, resolveReasoningEffort, type GoogleReasoningLevel, type ResolvedProfile } from './profile.js'
 import { anthropicCachePositions, record, selectCacheBreakpoints } from './cache.js'
 import { estimateTokens } from './tokenizer.js'
 import type { Json } from '../core/domain.js'
@@ -105,6 +106,7 @@ export class AiModelGateway implements ModelGateway {
       tools: { ...tools(compiled.tools), ...searchTool },
       providerOptions: compiled.providerOptions as NonNullable<AiMessage['providerOptions']>,
       toolChoice: compiled.toolChoice,
+      ...(compiled.googleReasoning === null ? {} : { reasoning: compiled.googleReasoning }),
       maxRetries: 0,
       ...(compiled.maxOutputTokens === null ? {} : { maxOutputTokens: compiled.maxOutputTokens }),
       abortSignal: request.signal
@@ -173,7 +175,7 @@ export class AiModelGateway implements ModelGateway {
       } else if (part.type === 'source') {
         fail('MODEL_RESPONSE_UNSUPPORTED', 502, 'The Provider returned a document citation that cannot be displayed.',
           { part_type: 'source', source_type: part.sourceType })
-      } else if (part.type === 'finish-step' && providerConfig.adapter !== '@ai-sdk/openai-compatible') {
+      } else if (part.type === 'finish-step' && (providerConfig.adapter === '@ai-sdk/openai' || providerConfig.adapter === '@ai-sdk/anthropic')) {
         const raw = record(part.usage.raw as Json | undefined)
         const details = record(raw?.input_tokens_details)
         const read = providerConfig.adapter === '@ai-sdk/openai' ? details?.cached_tokens : raw?.cache_read_input_tokens
@@ -258,7 +260,8 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   if (nativeWebSearch && request.tools.some(definition => definition.id === nativeSearchTool)) fail('CAPABILITY_DUPLICATE', 409, 'The native search tool name is reserved.')
   const nativeTools = nativeWebSearch ? [{ name: nativeSearchTool, type: provider.adapter === '@ai-sdk/openai' ? 'openai.web_search' : 'anthropic.web_search_20250305' }] : []
   const reasoningEffort = request.reasoningEffort === null ? null : resolveReasoningEffort(config, request.model, request.reasoningEffort)
-  const bodyOptions = reasoningBody(provider.adapter, reasoningEffort)
+  const googleReasoning = provider.adapter === '@ai-sdk/google' ? resolveGoogleReasoning(reasoningEffort) : null
+  const bodyOptions = provider.adapter === '@ai-sdk/google' ? {} : reasoningBody(provider.adapter, reasoningEffort)
   if (profile.value.semantics.reasoningStateRoundTrip === 'required' && provider.adapter === '@ai-sdk/openai-compatible') {
     fail('MODEL_REASONING_UNSUPPORTED', 400, 'This adapter cannot guarantee required reasoning state round trips.')
   }
@@ -268,7 +271,8 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
       if (profile.value.semantics.reasoningStateRoundTrip === 'required' && message.toolCalls?.length) fail('MODEL_REASONING_STATE_MISSING', 409, 'Historical tool calls have no complete Provider response state.')
       continue
     }
-    if (message.response.content.some(part => part.type === 'reasoning' || part.type === 'reasoning-file')) {
+    if (message.response.content.some(part => part.type === 'reasoning' || part.type === 'reasoning-file') || hasGoogleSignature(message.response)
+      || (provider.adapter === '@ai-sdk/google' && profile.value.semantics.reasoningStateRoundTrip === 'required' && message.response.content.some(part => part.type === 'tool-call'))) {
       if (message.response.route !== route) fail('MODEL_REASONING_STATE_INCOMPATIBLE', 409, 'Reasoning state cannot be replayed on a different Provider or model route.')
       assertReasoningState(message.response, provider.adapter, profile)
     }
@@ -385,18 +389,23 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   // This Anthropic SDK removes schemas for `none`. Keep the cacheable schema prefix;
   // the Compactor consumer rejects every tool event and never executes one.
   const toolChoice = request.toolChoice === 'none' && provider.adapter !== '@ai-sdk/anthropic' ? 'none' as const : 'auto' as const
-  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: providerToolDefinitions(definitions) as unknown as Json, nativeTools, providerOptions, bodyOptions, toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
+  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: providerToolDefinitions(definitions) as unknown as Json, nativeTools, providerOptions, bodyOptions, ...(googleReasoning === null ? {} : { googleReasoning }), toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
   return {
     version: 1, model: request.model, wireModel: model.wireModel ?? modelId, adapter: provider.adapter, routeDigest,
-    baseline, messages, tools: definitions, nativeWebSearch, nativeTools, providerOptions, bodyOptions, toolChoice, reasoningEffort,
+    baseline, messages, tools: definitions, nativeWebSearch, nativeTools, providerOptions, bodyOptions, toolChoice, reasoningEffort, googleReasoning,
     maxOutputTokens: request.maxOutputTokens ?? null,
     cachePlan: { status: mode === 'off' ? 'disabled' : 'planned', mode, fingerprintVersion: 2, providerVisibleFingerprint: fingerprint,
       hintsApplied: breakpoints.length > 0, breakpoints, candidates, ttls, entries, cacheIdentity: request.cacheIdentity ?? null,
       model: request.model, routeDigest, systemDigest: digest(baseline.messages as unknown as Json), toolsDigest: digest({ tools: providerToolDefinitions(baseline.tools) as unknown as Json, nativeTools }), toolsTokens,
-      requestOptionsDigest: digest({ providerOptions, bodyOptions }), baselineRestored: reuseBaseline,
+      requestOptionsDigest: digest({ providerOptions, bodyOptions, ...(googleReasoning === null ? {} : { googleReasoning }) }), baselineRestored: reuseBaseline,
       historyIds: logical.map((message) => message.contextItemId ?? ''), historyKinds: logical.map((message) => typeof message.metadata?.purpose === 'string' ? message.metadata.purpose : message.role),
       snippedIds: logical.filter((message) => message.metadata?.snipped === true).map((message) => message.contextItemId ?? '') }
   }
+}
+
+function resolveGoogleReasoning(effort: string | null): GoogleReasoningLevel | null {
+  if (effort === null || isGoogleReasoningLevel(effort)) return effort
+  fail('MODEL_EFFORT_UNSUPPORTED', 400, `The Google adapter supports these reasoning levels: ${googleReasoningLevels.join(', ')}.`)
 }
 
 function reasoningBody(adapter: HarnessConfig['providers'][string]['adapter'], effort: string | null): Record<string, Json> {
@@ -449,6 +458,9 @@ function createModel(providerId: string, modelId: string, config: ConfigRuntime[
   }
   if (config.adapter === '@ai-sdk/anthropic') {
     return { model: createAnthropic({ ...transport, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })(modelId) }
+  }
+  if (config.adapter === '@ai-sdk/google') {
+    return { model: createGoogle({ ...transport, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.baseURL === undefined ? {} : { baseURL: config.options.baseURL }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }) })(modelId) }
   }
   if (config.options.baseURL === undefined) fail('CONFIG_INVALID', 503, `Provider ${providerId} requires options.baseURL.`)
   return { model: createOpenAICompatible({ ...transport, name: providerId, baseURL: config.options.baseURL, ...(apiKey === undefined ? {} : { apiKey }), ...(config.options.headers === undefined ? {} : { headers: config.options.headers }), convertUsage: compatibleUsage })(modelId) }
@@ -535,6 +547,16 @@ function responseRoute(providerId: string, provider: HarnessConfig['providers'][
   return digest({ providerId, adapter: provider.adapter, baseURL: provider.options.baseURL ?? null, model: provider.models[modelId]?.wireModel ?? modelId })
 }
 
+function hasGoogleSignature(response: ModelResponse, toolCallsOnly = false): boolean {
+  return response.content.some(part => {
+    if (toolCallsOnly && part.type !== 'tool-call') return false
+    const options = 'providerOptions' in part ? part.providerOptions : undefined
+    const google = options?.google
+    const signature = google?.thoughtSignature
+    return typeof signature === 'string' && signature.length > 0
+  })
+}
+
 function assertReasoningState(response: ModelResponse, adapter: string, profile: ResolvedProfile): void {
   // OpenAI may split one reasoning item into multiple summaries; only the final
   // summary carries its ciphertext, and the SDK rejoins them by itemId on replay.
@@ -543,12 +565,22 @@ function assertReasoningState(response: ModelResponse, adapter: string, profile:
     const metadata = part.providerOptions?.openai
     return typeof metadata?.reasoningEncryptedContent === 'string' && typeof metadata.itemId === 'string' ? [metadata.itemId] : []
   }))
+  const googleSignature = adapter === '@ai-sdk/google' && hasGoogleSignature(response)
+  if (googleSignature && (profile.value.semantics.reasoningStateRoundTrip === 'forbidden' || profile.value.semantics.thinkingContinuation === 'forbidden')) {
+    fail('MODEL_REASONING_STATE_FORBIDDEN', 409, 'The Model Profile forbids replaying reasoning state.')
+  }
+  if (adapter === '@ai-sdk/google' && profile.value.semantics.reasoningStateRoundTrip === 'required'
+    && ((response.content.some(part => part.type === 'tool-call') && !hasGoogleSignature(response, true))
+      || (response.content.some(part => part.type === 'reasoning' || part.type === 'reasoning-file') && !googleSignature))) {
+    fail('MODEL_REASONING_STATE_MISSING', 502, 'The Provider returned no replayable Google thought signature.')
+  }
   for (const part of response.content) {
     if (part.type !== 'reasoning' && part.type !== 'reasoning-file') continue
     if (profile.value.semantics.reasoningStateRoundTrip === 'forbidden' || profile.value.semantics.thinkingContinuation === 'forbidden') {
       fail('MODEL_REASONING_STATE_FORBIDDEN', 409, 'The Model Profile forbids replaying reasoning state.')
     }
     const metadata = part.providerOptions
+    if (adapter === '@ai-sdk/google' && (googleSignature || profile.value.semantics.reasoningStateRoundTrip === 'optional')) continue
     if (adapter === '@ai-sdk/openai-compatible' && profile.value.semantics.reasoningStateRoundTrip === 'optional') continue
     if (adapter === '@ai-sdk/anthropic' && (typeof metadata?.anthropic?.signature === 'string' || typeof metadata?.anthropic?.redactedData === 'string')) continue
     if (adapter === '@ai-sdk/openai' && (typeof metadata?.openai?.reasoningEncryptedContent === 'string' || (typeof metadata?.openai?.itemId === 'string' && encryptedItems.has(metadata.openai.itemId)))) continue

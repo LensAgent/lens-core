@@ -160,6 +160,7 @@ export const ConfigSchema = Type.Object({
     adapter: Type.Union([
       Type.Literal('@ai-sdk/openai'),
       Type.Literal('@ai-sdk/anthropic'),
+      Type.Literal('@ai-sdk/google'),
       Type.Literal('@ai-sdk/openai-compatible')
     ]),
     options: Type.Object({

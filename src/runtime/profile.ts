@@ -2,6 +2,13 @@ import { digest } from '../core/codec.js'
 import { fail, type Json } from '../core/domain.js'
 import type { HarnessConfig, ModelHarnessProfile } from '../config/schema.js'
 
+export const googleReasoningLevels = ['provider-default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const
+export type GoogleReasoningLevel = typeof googleReasoningLevels[number]
+
+export function isGoogleReasoningLevel(value: string): value is GoogleReasoningLevel {
+  return (googleReasoningLevels as readonly string[]).includes(value)
+}
+
 const genericProfile: ModelHarnessProfile = {
   version: 1,
   systemPrompt: {
