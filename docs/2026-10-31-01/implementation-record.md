@@ -11,7 +11,7 @@
 | Executor | a87283e683e6dd34bc27229b5de67f4fefd22e68 | 0.1.3 | RPC 13 |
 | Launcher | ee0ffe658777e8332136c6541f7565b22a830fcd | 0.2.0-dev | 原生界面与 Node 管理引擎 |
 
-Core 实现分支从规划提交 4e207d3 创建，其软件源码仍是上表基线。三仓在各自独立 worktree 的 codex/lens-first-use 分支实施；Executor 本轮先作只读配套。主工作区不切换分支。
+Core 实现分支从规划提交 4e207d3 创建，其软件源码仍是上表基线。四仓在各自独立 worktree 的 codex/lens-first-use 分支实施；主工作区不切换分支。
 
 Core/Executor 换行规范化后的 proto SHA-256 一致：
 f34827e6c0dbc507512b5b8440d8f5455f673824fb9fda9014279bad6feaaf96。
@@ -88,6 +88,10 @@ C4：Core eb9e10e9576d3130e7049f2277e997607df1e1de、Facet 215f65385abfdad1f7e69
 C5a：Facet 0be8be302c896de0d3ab49d38216ab944c1c8260、Launcher f76a963915349251ff4e874bc515fd8260cd188a。Calls 界面对已加载的文件操作按 Workspace 分组，分别调用现有只读预览并确认执行；不提供强制覆盖。执行通过当前用户的直接 Call 和现有权限链，显示 Call 状态及 Executor 历史 COMMITTED/ABORTED/UNKNOWN，响应丢失时同一选择复用幂等键。跨 Workspace 不作为原子操作；预览不覆盖终端等外部副作用。文件内容差异及配套 RPC 尚属 C5b。
 
 验证：Facet 全量测试 285 通过、12 跳过，typecheck、修改文件 ESLint、12/12 配套 HTTP 契约和构建后 BetterLeaks 通过；浏览器使用隔离的模拟授权和模拟回退结果核对选择、预览、确认和状态。Launcher 夹具用先前固定的 Core bafae3a、Facet 01bc900、Executor a87283e 本地包与真实 HTTP/gRPC 进程，验证多文件、外部修改后拒绝执行、无历史/缺记录、跨 Workspace 拒绝、回退自身和预览后撤权；Executor 同一源码版本的现有故障注入测试 6/6 覆盖第二文件失败及写入前撤权。真实组件结果不代表最新 Facet 界面已装包验收，也未覆盖远程 TLS 或真实 Provider。
+
+C5b 前置修复：Executor d086cfdd47f1e491d191b785908df9c2a017e517、Facet aa2a393423e04f992adce1b8d0b083cf4bc07275、Launcher db0cc8d6aa4f1a567456c66ce1c7c3724fc0b46c。历史预览、回退和 PREPARED 重放在读取当前文件之前重新校验规范路径；文件被改为指向工作区外或工作区内其他目标的符号链接时，分别报告 outside_workspace 或 path_changed，force 不能绕过。该修复不宣称消除校验与文件访问之间的全部操作系统级竞态。
+
+验证：Executor 历史及授权测试 32 通过、1 项按平台跳过，typecheck、修改文件 ESLint、构建及构建后 BetterLeaks 通过；Facet 冲突界面测试 12/12，Facet 和 Launcher 工作树扫描通过。真实组件夹具使用上述 Executor 源码构建的本地包（SHA-256 df83b615ba38d4e05677220a3a983a6f474aa47f3313196c9301294ee20709ff），搭配前述 Core bafae3a 和 Facet 01bc900 包，验证两类重定向被拒绝且目标内容不变。正文差异 RPC 和新 Facet 的真实打包验收仍未完成。
 
 ## 尚未验收的边界
 
