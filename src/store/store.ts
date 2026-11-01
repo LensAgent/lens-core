@@ -13,6 +13,7 @@ import { compressBytesAsync, decompressBytesAsync, decodeJson, decodeText, encod
 import { PAYLOAD_COLUMNS, STATE_TABLES } from './schema.js'
 import { webActivity } from '../core/web-activity.js'
 import { ACCESS_PERMISSIONS, authorityAllows, intersectProjects, type RunAuthority } from '../contracts/authorization.js'
+import { projectResult } from './projections/result.js'
 
 type Row = Readonly<Record<string, unknown>>
 export type Document = Readonly<Record<string, Json>>
@@ -2308,23 +2309,7 @@ export class Store {
    * Call reports its code on `CallSummary.error_code`.
    */
   resultDocument(projectId: string, resultId: string): Document {
-    const result = this.getResult(projectId, resultId)
-    const content = result.content ?? null
-    const artifacts: readonly Json[] = Array.isArray(result.artifacts) ? (result.artifacts as readonly Json[]) : []
-    return {
-      id: result.id ?? null,
-      result_id: result.id ?? null,
-      call_id: result.call_id ?? null,
-      outcome: result.outcome ?? null,
-      text: typeof content === 'string' ? content : null,
-      structured: typeof content === 'object' ? content : null,
-      artifact_ids: artifacts
-        .map((artifact) => jsonRecord(artifact)?.id)
-        .filter((value): value is string => typeof value === 'string'),
-      truncated: result.truncated === true,
-      payload: { capture: result.capture ?? 'unknown', stored: result.stored ?? 'unknown', view: result.truncated === true ? 'preview' : 'full' },
-      created_at: result.created_at ?? null
-    }
+    return projectResult(this.getResult(projectId, resultId))
   }
 
   includeResult(projectId: string, resultId: string, agentId: string, expectedContextRevision: number): Document {
