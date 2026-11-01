@@ -91,7 +91,11 @@ C5a：Facet 0be8be302c896de0d3ab49d38216ab944c1c8260、Launcher f76a963915349251
 
 C5b 前置修复：Executor d086cfdd47f1e491d191b785908df9c2a017e517、Facet aa2a393423e04f992adce1b8d0b083cf4bc07275、Launcher db0cc8d6aa4f1a567456c66ce1c7c3724fc0b46c。历史预览、回退和 PREPARED 重放在读取当前文件之前重新校验规范路径；文件被改为指向工作区外或工作区内其他目标的符号链接时，分别报告 outside_workspace 或 path_changed，force 不能绕过。该修复不宣称消除校验与文件访问之间的全部操作系统级竞态。
 
-验证：Executor 历史及授权测试 32 通过、1 项按平台跳过，typecheck、修改文件 ESLint、构建及构建后 BetterLeaks 通过；Facet 冲突界面测试 12/12，Facet 和 Launcher 工作树扫描通过。真实组件夹具使用上述 Executor 源码构建的本地包（SHA-256 df83b615ba38d4e05677220a3a983a6f474aa47f3313196c9301294ee20709ff），搭配前述 Core bafae3a 和 Facet 01bc900 包，验证两类重定向被拒绝且目标内容不变。正文差异 RPC 和新 Facet 的真实打包验收仍未完成。
+验证：Executor 历史及授权测试 32 通过、1 项按平台跳过，typecheck、修改文件 ESLint、构建及构建后 BetterLeaks 通过；Facet 冲突界面测试 12/12，Facet 和 Launcher 工作树扫描通过。真实组件夹具使用上述 Executor 源码构建的本地包（SHA-256 df83b615ba38d4e05677220a3a983a6f474aa47f3313196c9301294ee20709ff），搭配前述 Core bafae3a 和 Facet 01bc900 包，验证两类重定向被拒绝且目标内容不变。当时正文差异 RPC 和新 Facet 的真实打包验收尚未完成，后续结果如下。
+
+C5b：Core 634bea8f8e714d2280a93cbb33b8008b6031f5e8、Executor 20c854eb7ea7aab07cf7ceac00a587e294b276a3、Facet 3cb7d2eee90aaa4861c61819e4c8197f16770394、Launcher 46c4e5d303d9400331378f1ebd6a91823f1bd45d。文件列表按需读取选中文件的当前值与回退目标，展示行级差异、Git blob 标识、文件不存在/空文件、二进制及截断状态；两侧 UTF-8 文本总量不超过 256 KiB。仅接受本次模拟实际包含的路径，沿用 file.read、工作区和控制文件边界；预览不持有锁，提交仍重新模拟。Core/Executor RPC 配套升级为 14，两份 proto 换行规范化后的 SHA-256 为 7ccc4211a5f1ebf1bb55b9bdb32b9fccad6ebb053008c7d60ddba93334a238e3；配套检查拒绝与 RPC 13 混用。
+
+验证：Executor 历史与授权测试 34 通过、1 项按平台跳过；Facet 完整测试 292 通过、12 跳过，最终界面定向测试 19/19；Core OpenAPI 定向测试与 Facet/Core 真实 HTTP 合同 12/12 通过。各改动仓库的类型/定向规范检查、构建后 BetterLeaks 和 Launcher 工作树扫描通过。Windows 本地候选包 Core SHA-256 7b455cedc142ebeb7168c1666218a4733171da5a6a991805a8ba60194077d19a、Executor 3b507c84eb3bc5d93d35d1bca45041c21a6dc610887af80fca01a0363c716300、Facet 86fece9faa48ffa27765ab83eba7bc18e866a904125a8cd18f52e96c775e4cc2；真实 HTTP/gRPC 进程验证正文、空/缺失、二进制、截断、无关路径、撤权和既有回退。浏览器桌面与窄屏使用隔离模拟授权和合成数据验证显示，并非真实 Provider 验收。未覆盖远程 TLS、其他平台或发布。
 
 ## 尚未验收的边界
 
