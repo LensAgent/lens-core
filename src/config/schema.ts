@@ -135,6 +135,7 @@ export const ConfigSchema = Type.Object({
     }, { additionalProperties: false }),
     Type.Object({
       transport: Type.Literal('stdio'),
+      protocol: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('legacy'), Type.Literal('2026-07-28')])),
       command: Type.String({ minLength: 1 }),
       args: Type.Optional(Type.Array(Type.String())),
       env: Type.Optional(Type.Record(Type.String(), Secret)),

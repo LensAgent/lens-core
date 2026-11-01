@@ -125,8 +125,9 @@ class StdioMcpClient implements McpConnection {
 
   constructor(readonly id: string, readonly config: StdioMcpConfig, root: string) {
     const timeout = config.timeoutMs ?? 30000
+    const mode = config.protocol === '2026-07-28' ? { pin: '2026-07-28' as const } : config.protocol ?? 'auto'
     this.#client = new Client({ name: 'Lens', version: componentIdentity().softwareVersion }, {
-      versionNegotiation: { mode: 'auto', probe: { timeoutMs: Math.min(timeout, 2000) } },
+      versionNegotiation: { mode, probe: { timeoutMs: Math.min(timeout, 2000) } },
       inputRequired: { autoFulfill: false }, listMaxPages: 64
     })
     this.#transport = new StdioClientTransport({ command: config.command, args: [...(config.args ?? [])], cwd: root,
