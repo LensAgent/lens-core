@@ -81,6 +81,10 @@ C6a：Core 3c3ea08ac826e3c39f8c1c6557b8cf3e8cd3f453、Facet 12027a77ef426fc0e746
 
 验证：Facet 完整测试 263 通过、12 跳过，typecheck 与修改文件 ESLint 通过；Core 实际 HTTP 定向测试和配套 HTTP 契约 12/12 通过。Facet WebUI 构建后 BetterLeaks 扫描当前工作树及新增文件，退出 0。浏览器使用隔离测试数据库、模拟授权和合成数据，核对详情展开、文件结果、滚动、深色主题入口与 Calls 跳转；未调用真实 Provider，也未发布新候选包。
 
+C4：Core eb9e10e9576d3130e7049f2277e997607df1e1de、Facet 215f65385abfdad1f7e69262812750e26826248c。Context 读取明确返回项目内真实消息项 ID、组状态及组内锁定状态；仅在完整且无锁的组显示 Fork，确认时重新读取 revision 和消息边界。根 Agent Fork 导航到新 Session，子 Agent Fork 导航到同一 Session 的新 Agent；冲突不自动重试，提交响应丢失时提示先检查已有结果。新 Agent 共享项目工作区，不创建 Git 分支。
+
+验证：Core Context 完整测试 95/95，Facet 完整测试 271 通过、12 跳过；随后新增的响应未知与显式重试路径在 Facet 定向测试 11/11 中通过。两仓 typecheck、修改文件 ESLint、12/12 真实 HTTP 契约和构建后 BetterLeaks 通过。Core HTTP 测试覆盖分页、完整/未完成/锁定组、旧 revision、根与子 Fork、原 Context 和工作区不变；Facet 测试覆盖重复提交、切换项目/Session、冲突与重试。浏览器使用隔离数据实际创建根 Fork 并检查导航，另以校验失败确认原会话和未发送草稿保留；没有调用真实 Provider 或发布新包。
+
 ## 尚未验收的边界
 
 - Core 工作流默认 Facet 82863d97 仍为可远程检出的旧支持基线，其合同没有新增阈值断言；新 Facet 提交可获取后，须用显式完整 SHA 验证候选，再推进支持固定值。不能把当前默认 Core CI 声称为新增 12 项覆盖。
