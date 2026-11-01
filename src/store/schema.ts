@@ -1,5 +1,5 @@
-/** Version 6 persists project-level disabled Skills. */
-export const DATABASE_FORMAT_VERSION = 6
+/** Version 7 persists the project Subagent depth limit. */
+export const DATABASE_FORMAT_VERSION = 7
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS instance (
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
+  max_subagent_depth INTEGER NOT NULL DEFAULT 4 CHECK (max_subagent_depth >= 0),
   archived_at TEXT,
   revision INTEGER NOT NULL CHECK (revision >= 0),
   created_at TEXT NOT NULL,

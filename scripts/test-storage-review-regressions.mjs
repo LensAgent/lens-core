@@ -205,12 +205,14 @@ test('version 3 Agent Workspace bindings migrate while Calls and legacy rebuild 
     source: 'user', capabilityId: 'echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
   const legacy = f.store.exportState()
   for (const row of legacy.agents) row.workspace_id = workspace.id
+  for (const row of legacy.projects) delete row.max_subagent_depth
   for (const table of ['runs', 'calls']) for (const row of legacy[table]) delete row.authorization_json
   const log = new EventLog(f.root, 'legacy.zlog', false)
   await log.load()
   log.append(f.store.stateRevision(), legacy)
   await log.close()
   f.db.exec('ALTER TABLE agents ADD COLUMN workspace_id TEXT REFERENCES workspaces(id) ON DELETE RESTRICT')
+  f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')
   f.db.exec('ALTER TABLE runs DROP COLUMN authorization_json; ALTER TABLE calls DROP COLUMN authorization_json')
   f.db.prepare('UPDATE agents SET workspace_id = ?').run(workspace.id)
   f.db.pragma('user_version = 3')
@@ -247,11 +249,13 @@ test('version 5 databases and snapshots migrate with empty Project Skill setting
   const f = await fixture(t)
   const legacy = f.store.exportState()
   delete legacy.project_disabled_skills
+  for (const row of legacy.projects) delete row.max_subagent_depth
   const log = new EventLog(f.root, 'version5.zlog', false)
   await log.load()
   log.append(f.store.stateRevision(), legacy)
   await log.close()
   f.db.exec('DROP TABLE project_disabled_skills')
+  f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')
   f.db.pragma('user_version = 5')
   await f.store.close()
   const upgraded = new Store(openDatabase(f.root, 'state.db'), f.events, undefined, undefined, { intervalMs: 0 })
@@ -280,6 +284,7 @@ test('version 4 preserves history while leaving legacy execution authority unass
   const call = f.store.createCall(f.project.id, { workspaceId: workspace.id, source: 'user',
     capabilityId: 'echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
   f.db.exec('ALTER TABLE runs DROP COLUMN authorization_json; ALTER TABLE calls DROP COLUMN authorization_json')
+  f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')
   f.db.pragma('user_version = 4')
   await f.store.close()
   const upgraded = new Store(openDatabase(f.root, 'state.db'), f.events, undefined, undefined, { intervalMs: 0 })

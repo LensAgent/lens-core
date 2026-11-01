@@ -148,6 +148,9 @@ export class AgentRuntime {
     const parent = this.store.getAgent(projectId, input.parentAgentId)
     let authorization = this.store.inheritAgentAuthority(projectId, input.parentAgentId, input.authorization ?? input.ingress?.authorization)
     authorization = this.#authorizeModel(projectId, null, authorization)
+    if (input.ingress === undefined || this.store.ingressReplay(input.ingress) === null) {
+      this.store.assertSubagentDepth(projectId, input.parentAgentId)
+    }
     const snapshot = this.config.current
     const role = snapshot.config.roles.subagent
     const model = input.model ?? role.model

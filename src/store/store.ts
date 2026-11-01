@@ -418,13 +418,33 @@ export class Store {
     })
   }
 
-  updateProject(projectId: string, expectedRevision: number, name: string): Document {
+  updateProject(projectId: string, expectedRevision: number, name: string, maxSubagentDepth?: number): Document {
+    if (maxSubagentDepth !== undefined && (!Number.isSafeInteger(maxSubagentDepth) || maxSubagentDepth < 0)) {
+      fail('INVALID_INPUT', 400, 'max_subagent_depth must be a non-negative integer.')
+    }
     return this.#write(projectId, refs(['project', projectId]), () => {
       this.#expect(this.#require('projects', projectId), expectedRevision)
-      this.#database.prepare('UPDATE projects SET name = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-        .run(name, now(), projectId)
+      this.#database.prepare('UPDATE projects SET name = ?, max_subagent_depth = COALESCE(?, max_subagent_depth), revision = revision + 1, updated_at = ? WHERE id = ?')
+        .run(name, maxSubagentDepth ?? null, now(), projectId)
       return this.getProject(projectId)
     })
+  }
+
+  assertSubagentDepth(projectId: string, parentAgentId: string): void {
+    let parent = this.getAgent(projectId, parentAgentId)
+    const visited = new Set([parentAgentId])
+    let parentDepth = 0
+    while (typeof parent.parent_agent_id === 'string') {
+      if (visited.has(parent.parent_agent_id)) fail('DATABASE_CORRUPT', 503, 'The Agent parent chain contains a cycle.')
+      visited.add(parent.parent_agent_id)
+      parent = this.getAgent(projectId, parent.parent_agent_id)
+      parentDepth += 1
+    }
+    const maxDepth = Number(this.#require('projects', projectId).max_subagent_depth)
+    const requestedDepth = parentDepth + 1
+    if (requestedDepth > maxDepth) fail('SUBAGENT_DEPTH_EXCEEDED', 409,
+      `Parent depth ${parentDepth}; requested Subagent depth ${requestedDepth} exceeds this Project's maximum of ${maxDepth}.`,
+      { parent_depth: parentDepth, requested_depth: requestedDepth, max_depth: maxDepth })
   }
 
   disabledSkills(projectId: string): readonly string[] {
@@ -3346,6 +3366,7 @@ export class Store {
       if (String(parent.task_id) !== input.taskId || String(parent.session_id) !== input.sessionId) {
         fail('AGENT_NOT_FOUND', 404, 'The parent Agent does not belong to the Session.')
       }
+      this.assertSubagentDepth(projectId, input.parentAgentId)
       parentCapabilities = new Set(this.#all('SELECT capability_id FROM capability_assignments WHERE agent_id = ?', input.parentAgentId).map((row) => String(row.capability_id)))
     }
     this.#database.prepare(`INSERT INTO agents(id, task_id, session_id, parent_agent_id, name, state, model, model_reasoning_effort, policy_preset, context_revision, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'IDLE', ?, ?, ?, 0, 0, ?, ?)`)

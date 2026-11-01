@@ -12,7 +12,7 @@ function assertDatabaseFormat(database: Sqlite): boolean {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as readonly { readonly name: string }[]
   const version = database.pragma('user_version', { simple: true })
   if (tables.length === 0 && version === 0) return true
-  if (version !== 3 && version !== 4 && version !== 5 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
+  if (version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
   if (database.pragma('auto_vacuum', { simple: true }) !== 2) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database does not support incremental storage reclamation. Use a new data directory and preserve the old database.')
   const tableInfo = database.prepare('PRAGMA table_list').all() as readonly { readonly name: string; readonly strict: number }[]
   if (!tableInfo.some(entry => entry.name === 'storage_cold_scopes' && entry.strict === 1)) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing cold scope ownership.')
@@ -24,6 +24,9 @@ function assertDatabaseFormat(database: Sqlite): boolean {
       fail('DATABASE_FORMAT_UNSUPPORTED', 503, `The database is missing the required STRICT table ${table}.`)
     }
     const columns = database.prepare(`PRAGMA table_info(${table})`).all() as readonly { readonly name: string; readonly type: string }[]
+    if (table === 'projects' && version >= 7 && !columns.some(entry => entry.name === 'max_subagent_depth' && entry.type === 'INTEGER')) {
+      fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing the Project Subagent depth limit.')
+    }
     if (table === 'ingress_requests' && !columns.some(entry => entry.name === 'scope_key' && entry.type === 'TEXT')) {
       fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing ingress storage ownership.')
     }
@@ -62,6 +65,9 @@ export function openDatabase(root: string, file: string): Sqlite {
         for (const table of ['runs', 'calls']) {
           db.exec(`ALTER TABLE ${table} ADD COLUMN authorization_json ANY CHECK (authorization_json IS NULL OR typeof(authorization_json) IN ('text', 'blob'))`)
         }
+      }
+      if (!isNew && Number(db.pragma('user_version', { simple: true })) < 7) {
+        db.exec('ALTER TABLE projects ADD COLUMN max_subagent_depth INTEGER NOT NULL DEFAULT 4 CHECK (max_subagent_depth >= 0)')
       }
       db.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
     })()
