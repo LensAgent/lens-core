@@ -157,7 +157,8 @@ export const executorInputs = {
       description: 'Maximum bytes scanned per file. Omit for 1048576 bytes. Larger files make the result incomplete.' }))
   }),
   terminal_command_run: ToolObject({
-    command: identifier('Executable name or path, invoked directly without a shell.'),
+    command: identifier('Executable name or path in direct mode. With shell_id, this is the complete script passed as one Shell argument.'),
+    shell_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: 'A Shell preset discovered on the Workspace Executor. Omit to run the executable directly.' })),
     args: Type.Optional(Type.Array(Type.String({ description: 'One literal command-line argument; an empty argument is valid.' }),
       { description: 'Arguments passed to the executable in order. Omit for no arguments.' })),
     cwd: Type.Optional(Type.String({ minLength: 1, description: 'Working directory, absolute or relative to the first Workspace root. Omit for that root.' })),
@@ -167,7 +168,7 @@ export const executorInputs = {
       description: 'Execution timeout in milliseconds. Omit to use worker.timeoutMs from the active configuration.' })),
     output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647,
       description: 'Captured output limit in bytes. Omit to use worker.outputLimitBytes from the active configuration.' }))
-  })
+  }, { allOf: [{ if: { required: ['shell_id'] }, then: { properties: { args: { type: 'array', maxItems: 0 } } } }] })
 } as const
 
 export const webInputs = {

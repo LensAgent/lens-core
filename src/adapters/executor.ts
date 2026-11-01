@@ -59,7 +59,7 @@ const coreBootId = randomUUID()
 const executorAuthority = new AsyncLocalStorage<{ readonly authority?: RunAuthority; readonly invocation?: CapabilityInvocation; readonly service?: boolean }>()
 const rpcPermissions: Readonly<Record<string, AccessPermission>> = {
   readPdf: 'file.read', readFile: 'file.read', viewImage: 'file.read', glob: 'file.read', grep: 'file.read', browseProject: 'file.read',
-  editFile: 'file.write', patchFile: 'file.write', revertCall: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute',
+  editFile: 'file.write', patchFile: 'file.write', revertCall: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listShells: 'process.execute',
   queryTaskAudit: 'project.read', deleteCallHistory: 'runtime.manage', listAllowedParent: 'project.write', validateWorkspacePaths: 'project.write', openInFileManager: 'project.read', chooseWorkspaceFolder: 'project.write'
 }
 interface GrantLease { readonly id: string; readonly scope: string; readonly epoch: number; readonly authority?: RunAuthority; readonly permission: AccessPermission; readonly projectId: string; expiresAt: number }
@@ -160,6 +160,23 @@ export class ExecutorClient implements CapabilityAdapter {
     return this.call('openInFileManager', { workspace_paths: workspacePaths, path, full_access: false }, 30000, signal)
   }
 
+  async listShells(projectId: string, workspaceId: string, workspacePaths: readonly string[], signal?: AbortSignal): Promise<Json> {
+    const value = await this.call('listShells', { project_id: projectId, workspace_id: workspaceId, workspace_paths: workspacePaths }, 30000, signal)
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Shell catalog.')
+    const response = value as Readonly<Record<string, unknown>>
+    if (!Array.isArray(response.shells) || response.shells.length > 32 || typeof response.truncated !== 'boolean') fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Shell catalog.')
+    const shells = (response.shells as readonly unknown[]).map(item => {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Shell preset.')
+      const entry = item as Readonly<Record<string, unknown>>
+      if (typeof entry.id !== 'string' || !/^(powershell|windows-powershell|bash|sh):[0-9a-f]{20}$/u.test(entry.id)
+        || typeof entry.kind !== 'string' || !['powershell', 'windows-powershell', 'bash', 'sh'].includes(entry.kind)
+        || !entry.id.startsWith(`${entry.kind}:`) || typeof entry.executable !== 'string' || entry.executable.length === 0
+        || entry.executable.length > 4096 || entry.executable.includes('\0')) fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Shell preset.')
+      return { id: entry.id, kind: entry.kind, executable: entry.executable }
+    })
+    return { shells, truncated: response.truncated }
+  }
+
   async validatePaths(paths: readonly string[], signal?: AbortSignal, createIfMissing = false): Promise<Json> {
     const operation = (): Promise<Json> => this.call('validateWorkspacePaths', { workspace_paths: paths, create_if_missing: createIfMissing }, 30000, signal)
     const response = await (executorAuthority.getStore() ? operation() : executorAuthority.run({ service: true }, operation))
@@ -258,7 +275,7 @@ export class ExecutorClient implements CapabilityAdapter {
     }, 30000, invocation.signal))
     if (invocation.capabilityId === 'terminal_command_run') {
       const timeout = input.timeout_ms ?? worker.timeoutMs
-      return processResult(await call('runCommand', { ...common, command: string(input.command), args: input.args ?? [], cwd: input.cwd ?? '.', env: input.env ?? {}, timeout_ms: timeout, output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
+      return processResult(await call('runCommand', { ...common, command: string(input.command), args: input.args ?? [], shell_id: input.shell_id ?? '', cwd: input.cwd ?? '.', env: input.env ?? {}, timeout_ms: timeout, output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
   }
@@ -475,7 +492,7 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write'),
   definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only'),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only'),
-  definition('terminal_command_run', 'Run command', 'Run a command without a shell inside the Workspace.', 'full')
+  definition('terminal_command_run', 'Run command', 'Run an executable directly, or pass one complete script to an explicitly selected Shell preset on the Workspace Executor. Shell mode does not accept separate args. Workspace, execution authorization, timeout and output limits still apply.', 'full')
 ]
 
 function claims(capabilityId: string): readonly ResourceClaim[] {

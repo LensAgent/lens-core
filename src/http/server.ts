@@ -401,6 +401,15 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     return reply.status(201).send({ data: workspace })
   })
   route('GET', '/api/v1/projects/:project_id/workspaces/:workspace_id', (request) => ({ data: dependencies.store.getWorkspace(param(request, 'project_id'), param(request, 'workspace_id')) }))
+  route('GET', '/api/v1/projects/:project_id/workspaces/:workspace_id/shells', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const projectId = param(request, 'project_id')
+    const workspaceId = param(request, 'workspace_id')
+    const workspace = dependencies.store.getWorkspace(projectId, workspaceId)
+    const workspacePaths = Array.isArray(workspace.paths) ? workspace.paths.filter((entry): entry is string => typeof entry === 'string') : []
+    const executor = dependencies.executorRouter?.workspace(projectId, workspaceId) ?? dependencies.executor
+    return { data: await projectExecutorOperation(() => executor.listShells(projectId, workspaceId, workspacePaths, clientSignal(request, reply))) }
+  })
   route('PATCH', '/api/v1/projects/:project_id/workspaces/:workspace_id', async (request) => {
     const projectId = param(request, 'project_id')
     const input = body(request)
@@ -1120,6 +1129,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     catalog_revision: String(metadataRevision(dependencies)),
     user_prompts_supported: true,
     idle_compaction_supported: true,
+    shell_discovery_supported: true,
     models,
     model_profiles: Object.entries(profiles).map(([id, profile]) => ({
       id,
@@ -1488,6 +1498,12 @@ function responses(method: string, path: string): Json {
   const errors = errorResponses(path.startsWith('/api/v1/'))
   if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
   if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
+  if (path === '/api/v1/projects/:project_id/workspaces/:workspace_id/shells') {
+    const shell = objectSchema({ id: stringSchema, kind: { type: 'string', enum: ['powershell', 'windows-powershell', 'bash', 'sh'] }, executable: stringSchema }, ['id', 'kind', 'executable'])
+    const data = objectSchema({ shells: { type: 'array', items: shell, maxItems: 32 }, truncated: booleanSchema }, ['shells', 'truncated'])
+    const schema = objectSchema({ data, correlation_id: stringSchema }, ['data', 'correlation_id'])
+    return { '200': { description: 'Shell presets available on the selected Workspace Executor', content: { 'application/json': { schema } } }, ...errors }
+  }
   if (path === '/api/v1/agents/:agent_id/context/idle-compaction') {
     const nullableString = { anyOf: [stringSchema, { type: 'null' }] }
     const data = objectSchema({ agent_id: stringSchema, enabled: booleanSchema, global_enabled: booleanSchema,
