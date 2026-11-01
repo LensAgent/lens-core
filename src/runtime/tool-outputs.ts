@@ -50,7 +50,9 @@ export const kernelOutputs = {
     effective_from: Type.Literal('next_eligible_model_attempt') }),
   skill: Type.Union([
     ToolObject({ skills: Type.Array(ToolObject({ name: id, title: text, description: text, loaded: Type.Boolean() })) }),
-    ToolObject({ base_directory: id, files: Type.Array(text), file_list_truncated: Type.Boolean(), name: id, loaded: Type.Literal(true), file_list_sampled: Type.Literal(true),
+    ToolObject({ base_directory: id, files: Type.Array(text, { description: 'Sample of relative resource paths, not a complete recursive listing.' }),
+      file_list_truncated: Type.Boolean({ description: 'Whether the sample omits resources. Use authorized read_file directory pages to browse further.' }),
+      name: id, loaded: Type.Literal(true), file_list_sampled: Type.Literal(true),
       effective_from: Type.Literal('next_eligible_model_attempt') })
   ]),
   get_system_time: ToolObject({ unix_ms: count,
