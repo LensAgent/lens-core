@@ -19,7 +19,7 @@ import { reviewFailure, type AutoReviewer } from './review.js'
 import { compareCachePrefix, record } from './cache.js'
 import { resolveReasoningEffort } from './profile.js'
 import { estimateRequest, estimateTokens } from './tokenizer.js'
-import { derivePreparationDiagnostics } from './diagnostics.js'
+import { deriveCompactionPromptSources, derivePreparationDiagnostics, derivePromptSources } from './diagnostics.js'
 import { compactionRange, compactionThreshold } from './compaction.js'
 import type { EventBus } from './events.js'
 import { ModelRetryBudget } from './model-retry.js'
@@ -386,6 +386,7 @@ export class AgentRuntime {
           context_digest: candidateContext.digest,
           token_estimate: candidateContext.estimate as unknown as Json,
           projection_decisions: candidateContext.decisions as unknown as Json,
+          prompt_sources: derivePromptSources(candidateContext, resolved.profile, compiled.cachePlan.historyIds, compiled.messages.map(message => message.role)),
           cache_plan: { ...compiled.cachePlan, ...compareCachePrefix(previous.preparation, compiled.cachePlan) } as unknown as Json,
           web_search: web,
           ...derivePreparationDiagnostics(candidateContext.source, configSnapshot.config)
@@ -869,6 +870,8 @@ export class AgentRuntime {
           context_digest: prepared.digest,
           token_estimate: prepared.estimate as unknown as Json,
           projection_decisions: prepared.decisions as unknown as Json,
+          prompt_sources: deriveCompactionPromptSources(prepared, resolved.profile, request.messages, compiled.cachePlan.historyIds,
+            compiled.messages.map(message => message.role), reusePrefix),
           cache_plan: { ...compiled.cachePlan, ...compareCachePrefix(previous?.preparation, compiled.cachePlan), compactor_prefix_reused: reusePrefix } as unknown as Json
         },
         capabilities: []

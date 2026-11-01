@@ -1,14 +1,71 @@
 import { digest } from '../core/codec.js'
-import type { Json } from '../core/domain.js'
+import type { Json, ModelMessage } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
 import type { Document } from '../store/store.js'
-import type { ContextSource } from './context.js'
+import type { ContextSource, PreparedContext } from './context.js'
+import type { ResolvedProfile } from './profile.js'
 
 type UnitKind = 'UserIntent' | 'TaskConstraint' | 'Observation' | 'ToolInvocation' | 'ToolReceipt' | 'Failure' | 'Checkpoint'
 
 export interface PreparationDiagnostics {
   readonly agentIr: Json
   readonly executive: Json
+}
+
+export function derivePromptSources(prepared: PreparedContext, profile: ResolvedProfile,
+  historyIds: readonly string[], roles: readonly string[]): { readonly version: number; readonly entries: Record<string, Json>[] } {
+  const entries: Record<string, Json>[] = []
+  const add = (category: string, layer: string, content: string, ordinal: number, extra: Readonly<Record<string, Json>> = {}): void => {
+    entries.push({ category, layer, content_digest: digest(content), included_in_request: true,
+      request_ordinal: ordinal, request_role: roles[ordinal] ?? null, ...extra })
+  }
+  const header = prepared.messages[0]
+  if (header !== undefined) add('profile', profile.id === 'generic-v1' ? 'built_in_profile' : 'model_harness_profile', header.content, 0,
+    { profile_id: profile.id, source_version: profile.value.systemPrompt.sourceVersion })
+  let prefix = 1
+  if (prepared.source.workspaces !== undefined) {
+    const workspace = prepared.messages[prefix]
+    if (workspace !== undefined) add('workspace', 'project', workspace.content, prefix)
+    prefix += 1
+  }
+  const agentOverride = prepared.source.overrides.find(entry => entry.target_kind === 'agent' && entry.target_id === prepared.source.agent.id)
+  if (agentOverride !== undefined && typeof agentOverride.instructions === 'string') {
+    add('override', 'agent', agentOverride.instructions, prefix, { target_kind: 'agent' })
+  }
+  const items = new Map((prepared.source.workingItems ?? prepared.source.items).map(item => [item.id, item]))
+  for (const message of prepared.messages) {
+    if (message.contextItemId === undefined) continue
+    const ordinal = historyIds.indexOf(message.contextItemId)
+    if (ordinal < 0) continue
+    const item = items.get(message.contextItemId)
+    const metadata = message.metadata
+    if (metadata?.purpose === 'skill') {
+      add('skill', 'agent_context', message.content, ordinal, {
+        context_item_id: message.contextItemId,
+        capability_id: typeof metadata.capability_id === 'string' ? metadata.capability_id : null
+      })
+    } else if (message.role === 'system') {
+      add('context_instruction', 'agent_context', message.content, ordinal, { context_item_id: message.contextItemId })
+    }
+    const override = item === undefined ? undefined : prepared.source.overrides.find(entry => entry.target_kind === item.kind && entry.target_id === item.source_id)
+    if (override !== undefined && typeof override.instructions === 'string') {
+      add('override', 'context_item', override.instructions, ordinal, { context_item_id: message.contextItemId, target_kind: string(override.target_kind) })
+    }
+  }
+  return { version: 1, entries }
+}
+
+export function deriveCompactionPromptSources(prepared: PreparedContext, profile: ResolvedProfile,
+  messages: readonly ModelMessage[], historyIds: readonly string[], roles: readonly string[], reusePrefix: boolean): Json {
+  const entries = reusePrefix
+    ? derivePromptSources({ ...prepared, messages: messages.slice(0, -1) }, profile, historyIds, roles).entries
+    : [{ category: 'profile', layer: profile.id === 'generic-v1' ? 'built_in_profile' : 'model_harness_profile',
+      content_digest: digest(messages[0]?.content ?? ''), included_in_request: true, request_ordinal: 0,
+      request_role: roles[0] ?? null, profile_id: profile.id, source_version: profile.value.systemPrompt.sourceVersion }]
+  const ordinal = reusePrefix ? historyIds.length - 1 : 1
+  entries.push({ category: 'compaction_instruction', layer: 'built_in', content_digest: digest(messages[reusePrefix ? messages.length - 1 : 1]?.content ?? ''),
+    included_in_request: true, request_ordinal: ordinal, request_role: roles[ordinal] ?? null })
+  return { version: 1, entries }
 }
 
 export function derivePreparationDiagnostics(source: ContextSource, config: HarnessConfig): PreparationDiagnostics {
