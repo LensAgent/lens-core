@@ -1,6 +1,7 @@
 import eslint from '@eslint/js'
 import { defineConfig } from 'eslint/config'
 import tseslint from 'typescript-eslint'
+import importPlugin from 'eslint-plugin-import'
 
 export default defineConfig(
   { ignores: ['**/dist/**', '**/data/**'] },
@@ -19,6 +20,24 @@ export default defineConfig(
       '@typescript-eslint/no-misused-promises': ['error', { checksVoidReturn: false }],
       '@typescript-eslint/restrict-template-expressions': ['error', { allowNumber: true }]
     }
+  },
+  {
+    files: ['src/**/*.ts', 'scripts/.cycle-fixture-*/**/*.ts'],
+    plugins: { import: importPlugin },
+    settings: {
+      'import/extensions': ['.js', '.mjs', '.ts'],
+      'import/parsers': { '@typescript-eslint/parser': ['.ts'] },
+      'import/resolver': { typescript: { project: './tsconfig.json' } }
+    },
+    rules: {
+      'import/no-unresolved': 'error',
+      'import/no-cycle': ['error', { ignoreExternal: true }]
+    }
+  },
+  {
+    files: ['scripts/.cycle-fixture-*/**/*.ts'],
+    extends: [tseslint.configs.disableTypeChecked],
+    languageOptions: { parserOptions: { projectService: false } }
   },
   {
     files: ['src/http/server.ts'],

@@ -50,7 +50,7 @@
     "storage:repair": "tsx src/entry/repair-storage.ts",
     "pair:approve": "tsx src/entry/pair.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "eslint .",
+    "lint": "eslint . && node scripts/check-import-cycles.mjs",
     "test": "node scripts/run-tests.mjs",
     "betterleaks": "node scripts/betterleaks.mjs"
   },
@@ -79,7 +79,10 @@
     "@types/better-sqlite3": "7.6.13",
     "@types/node": "24.10.1",
     "@types/turndown": "5.0.6",
+    "@typescript-eslint/parser": "8.53.1",
     "eslint": "9.39.2",
+    "eslint-import-resolver-typescript": "4.4.5",
+    "eslint-plugin-import": "2.32.0",
     "tsx": "4.21.0",
     "typescript": "5.9.3",
     "typescript-eslint": "8.53.1"
