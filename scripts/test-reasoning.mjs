@@ -240,6 +240,35 @@ test('OpenAI encrypted reasoning with multiple summaries reaches the next wire r
   assert.deepEqual(api.requests[2].input.find(item => item.type === 'reasoning'), reasoning)
 })
 
+test('OpenAI document citations do not disappear from an otherwise successful answer', async t => {
+  const api = await endpoint(t, res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const send = value => res.write(`data: ${JSON.stringify(value)}\n\n`)
+    send({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'msg_fixture' } })
+    send({ type: 'response.output_text.delta', item_id: 'msg_fixture', output_index: 0, content_index: 0, delta: 'Answer with a file citation.' })
+    send({ type: 'response.output_text.annotation.added', annotation: { type: 'file_citation', file_id: 'file_fixture', filename: 'source.txt', index: 0 } })
+    send({ type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'msg_fixture' } })
+    send({ type: 'response.completed', response: { usage: { input_tokens: 10, output_tokens: 5 } } })
+    res.end()
+  })
+  const c = config(api.baseURL, '@ai-sdk/openai')
+  const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+  await assert.rejects(async () => Array.fromAsync(gateway.stream(request())), { code: 'MODEL_RESPONSE_UNSUPPORTED' })
+})
+
+test('unsupported provider custom stream parts fail with their type', async t => {
+  const api = await endpoint(t, res => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    const send = value => res.write(`data: ${JSON.stringify(value)}\n\n`)
+    send({ type: 'response.output_item.done', output_index: 0, item: { type: 'compaction', id: 'compact_fixture', encrypted_content: 'opaque' } })
+    send({ type: 'response.completed', response: { usage: { input_tokens: 10, output_tokens: 5 } } })
+    res.end()
+  })
+  const c = config(api.baseURL, '@ai-sdk/openai')
+  const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
+  await assert.rejects(async () => Array.fromAsync(gateway.stream(request())), { code: 'MODEL_RESPONSE_UNSUPPORTED', details: { part_type: 'custom' } })
+})
+
 test('full Subagent Fork converts an unfinished response to evidence without replaying its tool calls', async t => {
   const api = await endpoint(t, res => anthropic(res, blocks, 'tool_use'))
   const c = config(api.baseURL)

@@ -150,7 +150,8 @@ export class AiModelGateway implements ModelGateway {
           ...(part.providerExecuted === true ? { providerExecuted: true } : {}),
         }
       } else if (part.type === 'tool-result') {
-        if (part.providerExecuted === true) pendingNative.delete(part.toolCallId)
+        if (part.providerExecuted !== true) fail('MODEL_RESPONSE_UNSUPPORTED', 502, 'The Provider returned a tool result without a supported execution origin.', { part_type: 'tool-result' })
+        pendingNative.delete(part.toolCallId)
         const toolOrdinal = ordinals.get(part.toolCallId) ?? ordinal++
         ordinals.set(part.toolCallId, toolOrdinal)
         yield {
@@ -159,7 +160,7 @@ export class AiModelGateway implements ModelGateway {
           id: part.toolCallId,
           name: internalName(part.toolName),
           output: jsonValue(part.output),
-          ...(part.providerExecuted === true ? { providerExecuted: true } : {})
+          providerExecuted: true
         }
       } else if (part.type === 'tool-error' && part.providerExecuted === true) {
         pendingNative.delete(part.toolCallId)
@@ -169,6 +170,9 @@ export class AiModelGateway implements ModelGateway {
         const source = { id: part.id, url: part.url, title: part.title ?? part.url }
         sources.push(source)
         yield { type: 'webSource', ...source }
+      } else if (part.type === 'source') {
+        fail('MODEL_RESPONSE_UNSUPPORTED', 502, 'The Provider returned a document citation that cannot be displayed.',
+          { part_type: 'source', source_type: part.sourceType })
       } else if (part.type === 'finish-step' && providerConfig.adapter !== '@ai-sdk/openai-compatible') {
         const raw = record(part.usage.raw as Json | undefined)
         const details = record(raw?.input_tokens_details)
@@ -192,6 +196,13 @@ export class AiModelGateway implements ModelGateway {
         throw part.error
       } else if (part.type === 'abort') {
         throw new Error(part.reason ?? 'Model request aborted.')
+      } else if (part.type === 'start' || part.type === 'start-step' || part.type === 'finish-step'
+        || part.type === 'text-start' || part.type === 'text-end' || part.type === 'reasoning-start' || part.type === 'reasoning-end'
+        || part.type === 'reasoning-file' || part.type === 'tool-input-delta' || part.type === 'tool-input-end') {
+        // These lifecycle or delta events are represented by the completed response or tracked above.
+      } else {
+        const partType = typeof part.type === 'string' && /^[a-z-]{1,64}$/u.test(part.type) ? part.type : 'unknown'
+        fail('MODEL_RESPONSE_UNSUPPORTED', 502, 'The Provider returned an unsupported stream part.', { part_type: partType })
       }
     }
     request.signal.throwIfAborted()
