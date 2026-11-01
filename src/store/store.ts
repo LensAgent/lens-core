@@ -1084,6 +1084,8 @@ export class Store {
     readonly capabilities: Readonly<Record<string, string>>
     readonly loadedCapabilities: readonly string[]
     readonly initialPrompt?: string
+    readonly initialPromptSource?: 'config' | 'request'
+    readonly initialPromptVersion?: number
     readonly initialMessage?: string
     readonly ingress: IngressCommand
   }): Document {
@@ -1121,7 +1123,9 @@ export class Store {
         loadedCapabilities: input.loadedCapabilities
       }, timestamp)
       if (promptIds !== null && input.initialPrompt !== undefined) {
-        this.#insertContextMessage(agentId, 'system', input.initialPrompt, promptIds, timestamp, 'included', { purpose: 'initial_prompt' })
+        this.#insertContextMessage(agentId, 'system', input.initialPrompt, promptIds, timestamp, 'included', {
+          purpose: 'initial_prompt', prompt_source: input.initialPromptSource ?? 'request', prompt_version: input.initialPromptVersion ?? null
+        })
       }
       const queued = messageIds === null || input.initialMessage === undefined
         ? null

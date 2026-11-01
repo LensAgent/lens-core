@@ -512,7 +512,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const input = body(request)
     const title = text(input.title, 'title', 256)
     const defaults = agentDefaults(dependencies, projectId, 'agent', input)
-    const initialPrompt = optionalText(input.initial_prompt, 'initial_prompt')
+    const requestedPrompt = input.initial_prompt === '' ? '' : optionalText(input.initial_prompt, 'initial_prompt')
+    const configuredPrompt = dependencies.config.current.config.userPrompts?.initial
+    const selectedPrompt = requestedPrompt ?? configuredPrompt?.content
+    const initialPrompt = selectedPrompt === '' ? undefined : selectedPrompt
     const initialMessage = optionalText(input.initial_message, 'initial_message')
     const payload = {
       task_id: taskId,
@@ -520,7 +523,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       model: defaults.model,
       model_reasoning_effort: defaults.modelReasoningEffort,
       policy_preset: defaults.policyPreset,
-      initial_prompt: initialPrompt ?? null,
+      initial_prompt: requestedPrompt ?? null,
       initial_message: initialMessage ?? null,
       agent_name: optionalText(input.agent_name, 'agent_name', 256) ?? title
     }
@@ -531,6 +534,9 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       agentName: optionalText(input.agent_name, 'agent_name', 256) ?? title,
       ...defaults,
       ...(initialPrompt === undefined ? {} : { initialPrompt }),
+      ...(initialPrompt === undefined ? {} : requestedPrompt === undefined && configuredPrompt !== undefined
+        ? { initialPromptSource: 'config' as const, initialPromptVersion: configuredPrompt.version }
+        : { initialPromptSource: 'request' as const }),
       ...(initialMessage === undefined ? {} : { initialMessage }),
       ingress: command
     })
@@ -1190,6 +1196,9 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     config_digest: dependencies.config.current.digest,
     catalog_revision: String(metadataRevision(dependencies)),
     user_prompts_supported: true,
+    initial_prompt_defaults_supported: true,
+    initial_prompt_default_version: dependencies.config.current.config.userPrompts?.initial?.content
+      ? dependencies.config.current.config.userPrompts.initial.version : null,
     idle_compaction_supported: true,
     shell_discovery_supported: true,
     side_questions_supported: true,

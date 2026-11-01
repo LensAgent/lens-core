@@ -208,6 +208,7 @@ export const ConfigSchema = Type.Object({
   contextBudget: Type.Optional(Type.Object({ outputReserveTokens: PositiveInteger, safetyMarginTokens: PositiveInteger }, { additionalProperties: false })),
   userPrompts: Type.Optional(Type.Object({
     system: Type.Optional(Type.Object({ version: PositiveInteger, content: Type.String({ maxLength: 32768 }) }, { additionalProperties: false })),
+    initial: Type.Optional(Type.Object({ version: PositiveInteger, content: Type.String({ maxLength: 32768 }) }, { additionalProperties: false })),
     compaction: Type.Optional(Type.Object({ version: PositiveInteger, content: Type.String({ maxLength: 32768 }) }, { additionalProperties: false }))
   }, { additionalProperties: false })),
   localPtc: Type.Optional(Type.Object({ timeoutMs: PositiveInteger, maxToolCalls: PositiveInteger, nativeCapabilities: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true })) }, { additionalProperties: false })),

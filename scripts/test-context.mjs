@@ -2031,6 +2031,37 @@ test('Skill edits invalidate only the project capability digest and reach the ne
   } finally { await runtimes.close() }
 })
 
+test('new Sessions snapshot default or explicit initial instructions and replay the original choice', async t => {
+  const f = await fixture(t)
+  f.config.roles.agent.capabilities = []
+  f.config.userPrompts = { initial: { version: 1, content: 'Configured initial instruction' } }
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: fixturePair(), observability: { record() {} }, models: { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }) },
+    defaultProjectId: f.project.id, runtime: () => ({ registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const url = `/api/v1/tasks/${f.agent.task_id}/sessions`
+  const post = (key, payload) => app.inject({ method: 'POST', url, headers: { 'idempotency-key': key }, payload })
+  const create = async (key, payload) => {
+    const response = await post(key, payload)
+    assert.equal(response.statusCode, 201, response.body)
+    return response.json().data
+  }
+  const messages = agent => f.store.contextSource(f.project.id, agent.id).items.filter(item => item.metadata?.purpose === 'initial_prompt')
+  const first = await create('initial-default', { title: 'default' })
+  assert.equal(messages(first.agent)[0].content, 'Configured initial instruction')
+  assert.equal(messages(first.agent)[0].metadata.prompt_version, 1)
+  assert.equal(messages(first.agent)[0].metadata.prompt_source, 'config')
+  f.config.userPrompts.initial = { version: 2, content: 'Updated initial instruction' }
+  const replay = await create('initial-default', { title: 'default' })
+  assert.equal(replay.agent.id, first.agent.id)
+  assert.equal(messages(replay.agent)[0].content, 'Configured initial instruction')
+  const custom = await create('initial-custom', { title: 'custom', initial_prompt: 'Explicit instruction' })
+  assert.equal(messages(custom.agent)[0].content, 'Explicit instruction')
+  assert.equal(messages(custom.agent)[0].metadata.prompt_source, 'request')
+  const disabled = await create('initial-empty', { title: 'empty', initial_prompt: '' })
+  assert.equal(messages(disabled.agent).length, 0)
+})
+
 test('HTTP idempotent Calls keep their DTO, recheck trust, and bind Session/Subagent parameters', async t => {
   const f = await fixture(t)
   f.config.roles.agent.capabilities = []

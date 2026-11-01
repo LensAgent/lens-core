@@ -50,7 +50,8 @@ export function derivePromptSources(prepared: PreparedContext, profile: Resolved
         capability_id: typeof metadata.capability_id === 'string' ? metadata.capability_id : null
       })
     } else if (metadata?.purpose === 'initial_prompt') {
-      add('initial_prompt', 'agent_context', message.content, ordinal, { context_item_id: message.contextItemId })
+      add('initial_prompt', metadata.prompt_source === 'config' ? 'user_config' : 'agent_context', message.content, ordinal,
+        { context_item_id: message.contextItemId, source_version: metadata.prompt_version ?? null })
     } else if (message.role === 'system') {
       add('context_instruction', 'agent_context', message.content, ordinal, { context_item_id: message.contextItemId })
     }
