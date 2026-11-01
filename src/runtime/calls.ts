@@ -78,6 +78,7 @@ export class CallRuntime {
 
   async #execute(projectId: string, callId: string, signal: AbortSignal): Promise<void> {
     let acquired = false
+    let worktreeDispatched = false
     let unsubscribeParent: (() => void) | undefined
     try {
       let call = this.store.getCall(projectId, callId)
@@ -134,6 +135,11 @@ export class CallRuntime {
           if (!signal.aborted && error instanceof LensError && error.code === 'CALL_BLOCKED') continue
           throw error
         }
+        if (capabilityId === 'git_worktree_create') {
+          await this.store.flushEventLog()
+          executionSignal.throwIfAborted()
+          if (this.store.getCall(projectId, callId).state !== 'RUNNING') return
+        }
         const authorization = this.#authorizeCall(projectId, call)
         const runId = typeof call.step_id === 'string' ? string(this.store.getStep(projectId, call.step_id).run_id) : undefined
         const execute = () => this.registry.execute({
@@ -151,6 +157,7 @@ export class CallRuntime {
           ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
           signal: executionSignal
         }, validationArguments)
+        worktreeDispatched = capabilityId === 'git_worktree_create'
         const output = await (authorization === undefined ? execute() : ExecutorClient.withAuthority(authorization, execute))
         if (signal.aborted) {
           this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
@@ -180,6 +187,8 @@ export class CallRuntime {
       } else if (current.state === 'RUNNING' && (error instanceof McpElicitationError || error instanceof UserInputRequiredError)) {
         current = this.store.waitCall(projectId, callId, error.prompt)
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: current.agent_id ?? null })
+      } else if (current.state === 'RUNNING' && worktreeDispatched) {
+        this.store.interruptCall(projectId, callId, 'WORKTREE_OUTCOME_UNKNOWN', 'Worktree creation could not be confirmed. Inspect the destination and branch before retrying.')
       } else if (current.state === 'RUNNING') {
         this.store.completeCall(
           projectId,
@@ -228,7 +237,8 @@ export class CallRuntime {
     const permissions: AccessPermission[] = []
     if (typeof call.step_id === 'string') permissions.push('run.start')
     if (call.policy === 'full_access') permissions.push('host.full_access')
-    if (capability.id === 'terminal_command_run' || capability.id === 'lsp_request') permissions.push('process.execute')
+    if (capability.id === 'git_worktree_create') permissions.push('process.execute', 'file.write')
+    else if (capability.id === 'terminal_command_run' || capability.id === 'lsp_request') permissions.push('process.execute')
     else if (capability.adapterId === 'executor' || capability.adapterId === 'revert') permissions.push(call.effect === 'read_only' ? 'file.read' : 'file.write')
     else if (capability.adapterId === 'web' || capability.adapterId.startsWith('mcp:')) permissions.push('network.use')
     else if (capability.id === 'programmatic_tool_run') permissions.push('run.start')

@@ -36,6 +36,17 @@ export class ExecutorRouter implements CapabilityAdapter {
     const input = invocation.arguments as Readonly<Record<string, Json>>
     const targetId = typeof input.source_workspace_id === 'string' ? input.source_workspace_id : invocation.workspaceId
     const workspace = this.store.getWorkspace(invocation.projectId, targetId)
+    if (invocation.capabilityId === 'git_worktree_create') {
+      const destinationId = input.target_workspace_id
+      if (typeof destinationId !== 'string' || !Number.isSafeInteger(input.source_root_index) || !Number.isSafeInteger(input.target_root_index)) fail('INVALID_INPUT', 400, 'Worktree Workspace roots are invalid.')
+      const destination = this.store.getWorkspace(invocation.projectId, destinationId)
+      if (destination.executor_id !== workspace.executor_id) fail('WORKTREE_EXECUTOR_MISMATCH', 409, 'Source and destination Workspaces must use the same Executor.')
+      const sourcePaths = Array.isArray(workspace.paths) ? workspace.paths.filter((value): value is string => typeof value === 'string') : []
+      const targetPaths = Array.isArray(destination.paths) ? destination.paths.filter((value): value is string => typeof value === 'string') : []
+      const source = sourcePaths[Number(input.source_root_index)], target = targetPaths[Number(input.target_root_index)]
+      if (typeof source !== 'string' || typeof target !== 'string') fail('INVALID_INPUT', 400, 'Worktree Workspace roots are invalid.')
+      return this.workspace(invocation.projectId, targetId).execute({ ...invocation, workspaceId: targetId, workspacePaths: [source, target], fullAccess: false })
+    }
     if (targetId !== invocation.workspaceId && !['read_pdf', 'read_file', 'view_image', 'glob', 'grep'].includes(invocation.capabilityId)) {
       fail('WORKSPACE_WRITE_DENIED', 403, 'Cross-Workspace operations are read-only.')
     }

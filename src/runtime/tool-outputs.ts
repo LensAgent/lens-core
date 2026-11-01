@@ -110,7 +110,8 @@ export const executorOutputs = {
   grep: ToolObject({ matches: Type.Array(ToolObject({ path: text, line: Type.Integer({ minimum: 1 }), text })),
     count, truncated: Type.Boolean(), gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
   terminal_command_run: ToolObject({ exit_code: Type.Integer(), signal: text, stdout: text, stderr: text,
-    duration_ms: count, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean() })
+    duration_ms: count, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean() }),
+  git_worktree_create: ToolObject({ path: id, branch: id, commit: Type.String({ pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' }) })
 } as const satisfies Record<keyof typeof executorInputs, TSchema>
 
 export const webOutputs = {

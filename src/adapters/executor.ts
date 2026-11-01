@@ -59,7 +59,7 @@ const coreBootId = randomUUID()
 const executorAuthority = new AsyncLocalStorage<{ readonly authority?: RunAuthority; readonly invocation?: CapabilityInvocation; readonly service?: boolean }>()
 const rpcPermissions: Readonly<Record<string, AccessPermission>> = {
   readPdf: 'file.read', readFile: 'file.read', viewImage: 'file.read', glob: 'file.read', grep: 'file.read', browseProject: 'file.read',
-  editFile: 'file.write', patchFile: 'file.write', revertCall: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listShells: 'process.execute',
+  editFile: 'file.write', patchFile: 'file.write', revertCall: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listShells: 'process.execute', createWorktree: 'process.execute',
   queryTaskAudit: 'project.read', deleteCallHistory: 'runtime.manage', listAllowedParent: 'project.write', validateWorkspacePaths: 'project.write', openInFileManager: 'project.read', chooseWorkspaceFolder: 'project.write'
 }
 interface GrantLease { readonly id: string; readonly scope: string; readonly epoch: number; readonly authority?: RunAuthority; readonly permission: AccessPermission; readonly projectId: string; expiresAt: number }
@@ -274,6 +274,9 @@ export class ExecutorClient implements CapabilityAdapter {
       max_results: input.max_results ?? 1000,
       max_bytes_per_file: input.max_bytes_per_file ?? 1048576
     }, 30000, invocation.signal))
+    if (capabilityId === 'git_worktree_create') {
+      return structuredOutput(await call('createWorktree', { workspace_paths: invocation.workspacePaths, target_name: string(input.target_name), branch: string(input.branch) }, 125000, invocation.signal), { capture: 'complete' })
+    }
     if (invocation.capabilityId === 'terminal_command_run') {
       const timeout = input.timeout_ms ?? worker.timeoutMs
       return processResult(await call('runCommand', { ...common, command: string(input.command), args: input.args ?? [], shell_id: input.shell_id ?? '', cwd: input.cwd ?? '.', env: input.env ?? {}, timeout_ms: timeout, output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
@@ -304,7 +307,11 @@ export class ExecutorClient implements CapabilityAdapter {
     if (!context?.authority && context?.service !== true) fail('AUTHORIZATION_REQUIRED', 403, 'Executor operations require an authenticated authority.')
     const invocation = context.invocation
     const projectId = invocation?.projectId ?? (typeof request.project_id === 'string' ? request.project_id : metadataValue(audit, 'x-lens-project-id'))
-    const current = context.authority === undefined ? undefined : this.#checkAuthority(context.authority, permission, projectId)
+    const checkAuthority = (authority: RunAuthority): RunAuthority => {
+      const checked = this.#checkAuthority(authority, permission, projectId)
+      return method === 'createWorktree' ? this.#checkAuthority(checked, 'file.write', projectId) : checked
+    }
+    const current = context.authority === undefined ? undefined : checkAuthority(context.authority)
     const scope = current?.clientId ?? `core-service:${coreBootId}`, epoch = current?.policyRevision ?? 0
     const fullAccess = request.full_access === true
     if (fullAccess && current && !authorityAllows(current, 'host.full_access', projectId || undefined)) fail('PERMISSION_DENIED', 403, 'Host-wide access is not authorized.')
@@ -329,7 +336,7 @@ export class ExecutorClient implements CapabilityAdapter {
         this.#scopes.clear(); this.#leases.clear()
         const identity = object(await this.#rawCall('identity', {}, 5000, signal))
         this.#executorBootId = string(identity.executor_boot_id)
-        if (current) this.#checkAuthority(current, permission, projectId)
+        if (current) checkAuthority(current)
         await this.#rawCall('revokeScope', { scope_id: scope, scope_epoch: epoch }, 5000, signal)
         this.#scopes.set(scope, epoch)
         installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, expires_at_ms: Date.now() + 25000 }, 5000, signal))
@@ -346,7 +353,7 @@ export class ExecutorClient implements CapabilityAdapter {
       if (renewing) return
       renewing = true
       void (async () => {
-        if (activeLease.authority && this.#checkAuthority(activeLease.authority, permission, projectId).policyRevision !== epoch) fail('AUTHORIZATION_CHANGED', 403, 'Execution authority changed.')
+        if (activeLease.authority && checkAuthority(activeLease.authority).policyRevision !== epoch) fail('AUTHORIZATION_CHANGED', 403, 'Execution authority changed.')
         const renewed = object(await this.#rawCall('renewGrant', { grant_id: activeLease.id, scope_epoch: epoch, expires_at_ms: Date.now() + 25000 }, 5000, combined))
         activeLease.expiresAt = Number(renewed.expires_at_ms)
       })().catch((error: unknown) => controller.abort(error)).finally(() => { renewing = false })
@@ -354,7 +361,7 @@ export class ExecutorClient implements CapabilityAdapter {
     timer.unref()
     try {
       const response = await this.#rawCall(method, request, timeoutMs, combined, metadata)
-      if (current) this.#checkAuthority(current, permission, projectId)
+      if (current) checkAuthority(current)
       return response
     } catch (error) {
       if (error instanceof ExecutorCallError && ['GRANT_INVALID', 'GRANT_EXPIRED', 'SCOPE_NOT_SYNCHRONIZED'].some(code => error.message === `EXECUTOR_PRE_DISPATCH:${code}`)) {
@@ -466,7 +473,7 @@ export function executorCapabilities(adapter: ExecutorClient): readonly Register
 
 const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, patch_file: 262144, grep: 2097152 }
 const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultAssignment']>> = {
-  read_pdf: 'all_new_agents', read_file: 'all_new_agents', view_image: 'all_new_agents', edit_file: 'all_new_agents', patch_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
+  read_pdf: 'all_new_agents', read_file: 'all_new_agents', view_image: 'all_new_agents', edit_file: 'all_new_agents', patch_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents', git_worktree_create: 'none'
 }
 
 /**
@@ -493,13 +500,14 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write'),
   definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read.', 'read_only'),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only'),
-  definition('terminal_command_run', 'Run command', 'Run an executable directly, or pass one complete script to an explicitly selected Shell preset on the Workspace Executor. Shell mode does not accept separate args. Workspace, execution authorization, timeout and output limits still apply.', 'full')
+  definition('terminal_command_run', 'Run command', 'Run an executable directly, or pass one complete script to an explicitly selected Shell preset on the Workspace Executor. Shell mode does not accept separate args. Workspace, execution authorization, timeout and output limits still apply.', 'full'),
+  definition('git_worktree_create', 'Create Git Worktree', 'Create a new branch and Git Worktree in an authorized destination Workspace on the same Executor. The destination directory and branch must not exist. A failed or interrupted Call may have changed Git state; inspect it before retrying.', 'full')
 ]
 
 function claims(capabilityId: string): readonly ResourceClaim[] {
   // Core cannot canonicalize a remote filesystem. Cover all aliases and command
   // side effects in this scheduler's execution domain; concurrent reads remain safe.
-  return [{ resource: '*', mode: ['edit_file', 'patch_file', 'terminal_command_run'].includes(capabilityId) ? 'write' : 'read' }]
+  return [{ resource: '*', mode: ['edit_file', 'patch_file', 'terminal_command_run', 'git_worktree_create'].includes(capabilityId) ? 'write' : 'read' }]
 }
 
 export async function verifySharedWorkspace(root: string, read: (path: string, expected: string) => Promise<boolean>): Promise<void> {

@@ -925,7 +925,7 @@ export class Store {
 
   async flushEventLog(): Promise<void> {
     try { await this.#eventLog?.flush() }
-    catch { fail('EVENT_LOG_UNAVAILABLE', 503, 'Idle Compaction is paused because its Event Log snapshot could not be written.') }
+    catch { fail('EVENT_LOG_UNAVAILABLE', 503, 'The Event Log snapshot could not be written.') }
   }
 
   assertIdleCompactionClaim(projectId: string, agentId: string, revision: number, contextRevision: number, agentRevision: number): void {

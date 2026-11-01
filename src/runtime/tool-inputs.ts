@@ -168,7 +168,14 @@ export const executorInputs = {
       description: 'Execution timeout in milliseconds. Omit to use worker.timeoutMs from the active configuration.' })),
     output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647,
       description: 'Captured output limit in bytes. Omit to use worker.outputLimitBytes from the active configuration.' }))
-  }, { allOf: [{ if: { required: ['shell_id'] }, then: { properties: { args: { type: 'array', maxItems: 0 } } } }] })
+  }, { allOf: [{ if: { required: ['shell_id'] }, then: { properties: { args: { type: 'array', maxItems: 0 } } } }] }),
+  git_worktree_create: ToolObject({
+    target_workspace_id: identifier('Destination Workspace on the same Executor.'),
+    source_root_index: Type.Integer({ minimum: 0, description: 'Zero-based source Workspace root index.' }),
+    target_root_index: Type.Integer({ minimum: 0, description: 'Zero-based destination Workspace root index.' }),
+    target_name: Type.String({ minLength: 1, maxLength: 255, description: 'Name of a new directory directly under the destination root.' }),
+    branch: Type.String({ minLength: 1, maxLength: 255, description: 'Name of a new Git branch created at the source HEAD.' })
+  })
 } as const
 
 export const webInputs = {
