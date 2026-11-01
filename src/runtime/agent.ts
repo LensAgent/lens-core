@@ -23,6 +23,7 @@ import { deriveCompactionPromptSources, derivePreparationDiagnostics, deriveProm
 import { compactionRange, compactionThreshold } from './compaction.js'
 import type { EventBus } from './events.js'
 import { ModelRetryBudget } from './model-retry.js'
+import { buildRequestFrame } from './request-frame.js'
 import type { AccessPermission, AuthorityValidator, RunAuthority } from '../contracts/authorization.js'
 
 interface ToolBlock {
@@ -315,17 +316,14 @@ export class AgentRuntime {
       const tools = manifestTools
       const reasoningEffort = resolveReasoningEffort(configSnapshot.config, model, string(agent.model_reasoning_effort))
       const maximumOutputTokens = configSnapshot.config.contextBudget?.outputReserveTokens ?? 4096
-      const requestFrame = {
+      const requestFrame = buildRequestFrame({
         tools: providerToolDefinitions(tools) as unknown as Json,
-        reasoning_effort: reasoningEffort,
-        max_output_tokens: maximumOutputTokens,
-        provider_visible_options: {
-          profile_id: resolved.profile.id,
-          profile_version: resolved.profile.value.version,
-          native_web_search: nativeWebSearch
-        },
-
-      } as const
+        reasoningEffort,
+        maxOutputTokens: maximumOutputTokens,
+        profileId: resolved.profile.id,
+        profileVersion: resolved.profile.value.version,
+        nativeWebSearch
+      })
       let candidateContext = preparedByModel.get(model)
       if (candidateContext === undefined) {
         const evaluated = this.context.previewSource(
@@ -333,7 +331,7 @@ export class AgentRuntime {
           configSnapshot.config,
           resolved.contextWindowTokens,
           resolved.profile,
-          requestFrame as unknown as Json,
+          requestFrame,
           projectId
         )
         for (const edit of evaluated.edits) pendingEdits.set(edit.id, edit)
@@ -355,7 +353,7 @@ export class AgentRuntime {
       const messages = candidateContext.messages
       assertContextBoundaries(messages, { unsettledItemIds: candidateContext.source.unsettledItemIds ?? [] })
       if (published !== candidateContext) {
-        this.context.publish(projectId, candidateContext, requestFrame as unknown as Json)
+        this.context.publish(projectId, candidateContext, requestFrame)
         published = candidateContext
       }
       const requestBase = {
