@@ -85,6 +85,7 @@ export class ProjectRuntimes {
   }
 
   revokeClient(clientId: string): void {
+    for (const entry of this.#runtimes.values()) entry.runtime.agents.revokeCompactions(clientId)
     const targets = this.store.authorityTargets(clientId)
     for (const { projectId, agentId } of targets.agents) {
       const runtime = this.#runtimes.get(projectId)?.runtime
@@ -119,7 +120,7 @@ export class ProjectRuntimes {
     const timestamp = Date.now()
     for (const [projectId, entry] of this.#runtimes) {
       if (this.#closed || projectId === this.pinnedProjectId || timestamp - entry.lastAccessedAt < maxIdleMs) continue
-      if (this.store.hasActiveRuntimeObjects(projectId)) {
+      if (entry.runtime.agents.hasActiveCompactions() || this.store.hasActiveRuntimeObjects(projectId)) {
         entry.lastAccessedAt = timestamp
         continue
       }
