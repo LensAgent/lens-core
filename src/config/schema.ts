@@ -125,12 +125,23 @@ export const ConfigSchema = Type.Object({
     }, { additionalProperties: false })),
     traces: Type.Optional(Type.Object({ capacity: PositiveInteger }, { additionalProperties: false }))
   }, { additionalProperties: false })),
-  mcpServers: Type.Optional(Type.Record(Type.String({ pattern: '^[a-z0-9][a-z0-9._-]{0,63}$' }), Type.Object({
-    endpoint: Type.String({ minLength: 1 }),
-    headers: Type.Optional(Type.Record(Type.String(), Secret)),
-    timeoutMs: Type.Optional(PositiveInteger),
-    outputLimitBytes: Type.Optional(PositiveInteger)
-  }, { additionalProperties: false }))),
+  mcpServers: Type.Optional(Type.Record(Type.String({ pattern: '^[a-z0-9][a-z0-9._-]{0,63}$' }), Type.Union([
+    Type.Object({
+      transport: Type.Optional(Type.Literal('http')),
+      endpoint: Type.String({ minLength: 1 }),
+      headers: Type.Optional(Type.Record(Type.String(), Secret)),
+      timeoutMs: Type.Optional(PositiveInteger),
+      outputLimitBytes: Type.Optional(PositiveInteger)
+    }, { additionalProperties: false }),
+    Type.Object({
+      transport: Type.Literal('stdio'),
+      command: Type.String({ minLength: 1 }),
+      args: Type.Optional(Type.Array(Type.String())),
+      env: Type.Optional(Type.Record(Type.String(), Secret)),
+      timeoutMs: Type.Optional(PositiveInteger),
+      outputLimitBytes: Type.Optional(PositiveInteger)
+    }, { additionalProperties: false })
+  ]))),
   lspServers: Type.Optional(Type.Record(Type.String({ pattern: '^[a-z0-9][a-z0-9._-]{0,63}$' }), Type.Object({
     command: Type.String({ minLength: 1 }),
     args: Type.Optional(Type.Array(Type.String())),

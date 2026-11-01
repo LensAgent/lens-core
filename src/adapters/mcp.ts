@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { fail, type ArtifactOutput, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
+import { Client } from '@modelcontextprotocol/client'
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { fail, LensError, type ArtifactOutput, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
 import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
@@ -15,6 +17,14 @@ interface McpTool {
   readonly outputSchema?: Readonly<Record<string, Json>>
 }
 
+type McpConfig = NonNullable<HarnessConfig['mcpServers']>[string]
+type HttpMcpConfig = Extract<McpConfig, { readonly endpoint: string }>
+type StdioMcpConfig = Extract<McpConfig, { readonly transport: 'stdio' }>
+interface McpConnection {
+  discover(signal?: AbortSignal): Promise<readonly McpTool[]>
+  call(name: string, argumentsValue: Json, answer: Json | undefined, requestState: string | undefined, signal: AbortSignal): Promise<Json>
+}
+
 export class McpElicitationError extends Error {
   constructor(readonly prompt: Json) {
     super('MCP server requires user input.')
@@ -25,7 +35,7 @@ export class McpElicitationError extends Error {
 export class McpClient {
   readonly headers: Readonly<Record<string, string>>
 
-  constructor(readonly id: string, readonly config: NonNullable<HarnessConfig['mcpServers']>[string]) {
+  constructor(readonly id: string, readonly config: HttpMcpConfig) {
     this.headers = resolveHeaders(id, config.headers ?? {})
   }
 
@@ -48,22 +58,12 @@ export class McpClient {
   }
 
   async call(name: string, argumentsValue: Json, answer: Json | undefined, requestState: string | undefined, signal: AbortSignal): Promise<Json> {
-    const result = object(await this.request('tools/call', {
+    return callResult(await this.request('tools/call', {
       name,
       arguments: argumentsValue,
       ...(answer === undefined ? {} : { inputResponses: answer }),
       ...(requestState === undefined ? {} : { requestState })
     }, signal))
-    if (result.resultType === 'input_required') {
-      const inputRequests = result.inputRequests === undefined ? {} : object(result.inputRequests)
-      const state = result.requestState === undefined ? undefined : string(result.requestState)
-      throw new McpElicitationError({
-        kind: 'mcp_input_required',
-        input_requests: jsonValue(inputRequests),
-        ...(state === undefined ? {} : { request_state: state })
-      })
-    }
-    return jsonValue(result)
   }
 
   async request(method: string, params: Json, signal?: AbortSignal): Promise<Json> {
@@ -119,10 +119,84 @@ export class McpClient {
   }
 }
 
+class StdioMcpClient implements McpConnection {
+  readonly #client: Client
+  readonly #transport: StdioClientTransport
+
+  constructor(readonly id: string, readonly config: StdioMcpConfig, root: string) {
+    const timeout = config.timeoutMs ?? 30000
+    this.#client = new Client({ name: 'Lens', version: componentIdentity().softwareVersion }, {
+      versionNegotiation: { mode: 'auto', probe: { timeoutMs: Math.min(timeout, 2000) } },
+      inputRequired: { autoFulfill: false }, listMaxPages: 64
+    })
+    this.#transport = new StdioClientTransport({ command: config.command, args: [...(config.args ?? [])], cwd: root,
+      env: resolveEnvironment(id, config.env ?? {}), stderr: 'ignore', maxBufferSize: config.outputLimitBytes ?? 1048576 })
+  }
+
+  async connect(): Promise<void> {
+    const timeout = this.config.timeoutMs ?? 30000
+    try { await this.#client.connect(this.#transport, { timeout, signal: AbortSignal.timeout(timeout) }) }
+    catch { fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} could not start or initialize.`) }
+  }
+
+  async discover(signal?: AbortSignal): Promise<readonly McpTool[]> {
+    const timeout = this.config.timeoutMs ?? 30000
+    const deadline = AbortSignal.timeout(timeout)
+    try {
+      const result = await this.#client.listTools(undefined, { timeout, signal: signal === undefined ? deadline : AbortSignal.any([signal, deadline]) })
+      return result.tools.map(tool).sort((left, right) => left.name.localeCompare(right.name))
+    } catch (error) {
+      if (signal?.aborted === true) throw signal.reason
+      if (deadline.aborted) fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} discovery timed out.`)
+      fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} discovery failed.`)
+    }
+  }
+
+  async call(name: string, argumentsValue: Json, answer: Json | undefined, requestState: string | undefined, signal: AbortSignal): Promise<Json> {
+    try {
+      const result: unknown = await this.#client.callTool({ name, arguments: object(argumentsValue),
+        ...(answer === undefined ? {} : { inputResponses: answer }), ...(requestState === undefined ? {} : { requestState }) },
+      { signal, timeout: this.config.timeoutMs ?? 30000, allowInputRequired: true })
+      return callResult(result)
+    } catch (error) {
+      if (error instanceof McpElicitationError || error instanceof LensError) throw error
+      if (signal.aborted) throw signal.reason
+      fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} request failed.`)
+    }
+  }
+
+  async close(): Promise<void> { await this.#client.close() }
+}
+
+export class McpPool {
+  readonly #clients = new Set<StdioMcpClient>()
+  constructor(readonly root: string) {}
+
+  async capabilities(serverId: string, config: McpConfig): Promise<readonly RegisteredCapability[]> {
+    if (config.transport !== 'stdio') return mcpCapabilities(serverId, config, new McpClient(serverId, config))
+    const client = new StdioMcpClient(serverId, config, this.root)
+    try {
+      await client.connect()
+      const result = await mcpCapabilities(serverId, config, client)
+      this.#clients.add(client)
+      return result
+    } catch (error) {
+      await client.close()
+      throw error
+    }
+  }
+
+  async close(): Promise<void> {
+    const clients = [...this.#clients]
+    this.#clients.clear()
+    await Promise.all(clients.map(client => client.close()))
+  }
+}
+
 export class McpAdapter implements CapabilityAdapter {
   readonly id: string
 
-  constructor(readonly serverId: string, readonly client: McpClient) {
+  constructor(readonly serverId: string, readonly client: McpConnection) {
     this.id = `mcp:${serverId}`
   }
 
@@ -136,8 +210,7 @@ export class McpAdapter implements CapabilityAdapter {
   }
 }
 
-export async function mcpCapabilities(serverId: string, config: NonNullable<HarnessConfig['mcpServers']>[string]): Promise<readonly RegisteredCapability[]> {
-  const client = new McpClient(serverId, config)
+async function mcpCapabilities(serverId: string, config: McpConfig, client: McpConnection): Promise<readonly RegisteredCapability[]> {
   const adapter = new McpAdapter(serverId, client)
   const definitions = new Map<string, CapabilityDefinition>()
   for (const entry of await client.discover()) {
@@ -162,6 +235,17 @@ export async function mcpCapabilities(serverId: string, config: NonNullable<Harn
     manifest: capabilityManifest(definition),
     claims: () => [{ resource: `mcp:${serverId}`, mode: 'write' }]
   }))
+}
+
+function callResult(value: unknown): Json {
+  const result = object(value)
+  if (result.resultType === 'input_required') {
+    const inputRequests = result.inputRequests === undefined ? {} : object(result.inputRequests)
+    const state = result.requestState === undefined ? undefined : string(result.requestState)
+    throw new McpElicitationError({ kind: 'mcp_input_required', input_requests: jsonValue(inputRequests),
+      ...(state === undefined ? {} : { request_state: state }) })
+  }
+  return jsonValue(result)
 }
 
 function tool(value: unknown): McpTool {
@@ -213,7 +297,7 @@ function binaryArtifact(value: Readonly<Record<string, unknown>>, name: string):
   }
 }
 
-function resolveHeaders(serverId: string, headers: NonNullable<NonNullable<HarnessConfig['mcpServers']>[string]['headers']>): Readonly<Record<string, string>> {
+function resolveHeaders(serverId: string, headers: NonNullable<HttpMcpConfig['headers']>): Readonly<Record<string, string>> {
   const result: Record<string, string> = {}
   for (const [name, reference] of Object.entries(headers)) {
     if (typeof reference === 'string') result[name] = reference
@@ -224,6 +308,10 @@ function resolveHeaders(serverId: string, headers: NonNullable<NonNullable<Harne
     }
   }
   return result
+}
+
+function resolveEnvironment(serverId: string, environment: NonNullable<StdioMcpConfig['env']>): Record<string, string> {
+  return { ...resolveHeaders(serverId, environment) }
 }
 
 async function boundedEnvelope(response: Response, limit: number, id: string): Promise<Record<string, unknown> | undefined> {

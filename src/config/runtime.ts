@@ -297,6 +297,14 @@ function semanticIssues(config: HarnessConfig): Json[] {
     }
   }
   for (const [serverId, server] of Object.entries(config.mcpServers ?? {})) {
+    if (server.transport === 'stdio') {
+      if (hasControl(server.command) || server.args?.some(hasControl) === true) issue(`/mcpServers/${serverId}`, 'MCP command and arguments must not contain control characters.')
+      for (const [name, value] of Object.entries(server.env ?? {})) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) issue(`/mcpServers/${serverId}/env`, 'MCP environment variable name is invalid.')
+        if (typeof value === 'string' && value.includes('\0')) issue(`/mcpServers/${serverId}/env/${name}`, 'MCP environment value must not contain NUL.')
+      }
+      continue
+    }
     let endpoint: URL | null = null
     try { endpoint = new URL(server.endpoint) } catch { issue(`/mcpServers/${serverId}/endpoint`, 'MCP endpoint must be an absolute URL.') }
     if (endpoint !== null && (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username.length > 0 || endpoint.password.length > 0)) issue(`/mcpServers/${serverId}/endpoint`, 'MCP endpoint must be HTTP(S) without URL credentials.')

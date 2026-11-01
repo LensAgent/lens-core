@@ -22,7 +22,7 @@ import { Observability } from '../runtime/observability.js'
 import { adapterTarget, assertManifestSet, coreManifests } from '../runtime/manifests.js'
 import { ExecutorClient } from '../adapters/executor.js'
 import { ExecutorRouter } from '../adapters/executor-router.js'
-import { mcpCapabilities } from '../adapters/mcp.js'
+import { McpPool } from '../adapters/mcp.js'
 import { LspPool, lspCapabilities } from '../adapters/lsp.js'
 import { revertCapabilities } from '../adapters/revert.js'
 import { applyPurge, commitPurge } from '../runtime/cleanup.js'
@@ -175,10 +175,12 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   // blocker codes at PAIR_FILE_INVALID, MIGRATION_FAILED, RECOVERY_INCOMPLETE and STORE_UNAVAILABLE,
   // so `mcp:<id>` was never a documented reason to be unready.
   const degradedMcpServers: string[] = []
+  const mcp = new McpPool(root)
+  rollback.push(() => mcp.close())
   const mcpDiscovery: Record<string, { state: 'succeeded' | 'failed'; tool_count: number | null; error_code?: string }> = {}
   for (const [serverId, serverConfig] of Object.entries(config.current.config.mcpServers ?? {})) {
     try {
-      const discovered = await mcpCapabilities(serverId, serverConfig)
+      const discovered = await mcp.capabilities(serverId, serverConfig)
       sharedCapabilities.push(...discovered)
       mcpDiscovery[serverId] = { state: 'succeeded', tool_count: discovered.length }
     } catch (error) {
@@ -292,6 +294,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         () => scheduler.close(),
         () => events.close(),
         () => lsp.close(),
+        () => mcp.close(),
         () => executor.close(),
         () => localExecutor?.close(),
         ...[...additionalExecutors.values()].map(client => () => client.close()),
