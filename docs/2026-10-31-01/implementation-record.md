@@ -133,6 +133,8 @@ D1 实现待验收：Core 7050091。Artifact 列表、元数据和字节读取�
 
 D4 实现待验收：Core 78f1290。ResultDocument 的字段投影迁入不持有 Store 的纯函数，Store 仍调用一次 getResult 执行现有读取与项目校验；事务和上下文写入未迁移。当前完成 typecheck、修改文件 ESLint、差异检查及提交前 BetterLeaks；Result 各内容类型、旧数据、项目隔离与读取副作用待集中验证。
 
+D5 实现待验收：Core 61b7593。Agent 请求的工具定义、推理档位、输出预算和 Provider 可见选项交给纯函数构造；模型解析、请求编译、缓存、重试和授权仍在原位置。当前完成 typecheck、修改文件 ESLint、差异检查及提交前 BetterLeaks；同模型重试、新输入失效、压缩、取消和撤权行为待集中验证。
+
 B3b 实现待验收：Launcher 3dc379d。原生设置页按组件查询安装所用 scoped registry 及 npm 报告的来源，并可打开来源配置文件；只将脱敏地址、来源和文件路径传回界面，不记录配置正文。查询复用安装的 cwd、隔离 prefix 和项目配置，目录不存在时不为查询创建组件目录；临时目录无法清理时在界面报告路径。
 
 当前完成 Launcher TypeScript typecheck、Rust cargo check、格式及差异检查，并在沙箱内 Git 子进程 EPERM 后于授权环境运行 BetterLeaks，退出 0。用户级与组件级优先级、环境覆盖、相对配置、路径含空格、脱敏、异常清理、文件打开及原生界面行为待集中验证；尚未构建或发布该版本。
