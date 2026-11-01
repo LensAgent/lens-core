@@ -140,7 +140,7 @@ export class ProjectRuntimes {
       })
       let skills: readonly RegisteredCapability[]
       try {
-        const scan = scanWorkspaceSkills(paths, skillSnapshots)
+        const scan = scanWorkspaceSkills(paths, skillSnapshots, this.config.current.config.skills)
         skills = scan.capabilities
         skillSnapshots = scan.snapshots
         discovery = { available: true, sources: scan.sources, issues: scan.issues }

@@ -830,9 +830,14 @@ function projectSkills(dependencies: Dependencies, projectId: string): Readonly<
   if (typeof project.revision !== 'number') fail('DATABASE_CORRUPT', 503, 'The Project revision is invalid.')
   const runtime = dependencies.runtime(projectId)
   const discovery = runtime.skillDiscovery()
+  const snapshots = dependencies.store.skillSnapshotDigests(projectId)
   const skills = runtime.registry.discoveredSkills().map(definition => {
     const source = discovery.sources[definition.id]
+    const currentDigest = definition.promptText === undefined ? null : digest(definition.promptText)
+    const outdated = new Set(snapshots.flatMap(snapshot => snapshot.capability_id === definition.id && typeof snapshot.content_digest === 'string'
+      && currentDigest !== null && snapshot.content_digest !== currentDigest && typeof snapshot.agent_id === 'string' ? [snapshot.agent_id] : []))
     return { capability_id: definition.id, name: definition.title, description: definition.description,
+      outdated_agents: outdated.size,
       ...(source === undefined ? {} : { source: { workspace_index: source.workspace_index, path: source.path } }) }
   })
   const issues = discovery.issues.map(issue => ({ code: issue.code,
@@ -1455,7 +1460,7 @@ function responses(method: string, path: string): Json {
   if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
   if (path === '/api/v1/projects/:project_id/skills') {
     const source = objectSchema({ workspace_index: { type: 'integer', minimum: 1 }, path: stringSchema }, ['workspace_index', 'path'])
-    const item = objectSchema({ capability_id: stringSchema, name: stringSchema, description: { type: 'string' }, source }, ['capability_id', 'name', 'description'])
+    const item = objectSchema({ capability_id: stringSchema, name: stringSchema, description: { type: 'string' }, source, outdated_agents: revisionSchema }, ['capability_id', 'name', 'description'])
     const issue = objectSchema({ code: stringSchema, source, retained: booleanSchema, reason: stringSchema, capability_id: stringSchema, selected_source: source }, ['code', 'source'])
     const data = objectSchema({ project_revision: revisionSchema, disabled_skill_ids: { type: 'array', items: stringSchema },
       skills: { type: 'array', items: item }, discovery_available: booleanSchema, issues: { type: 'array', items: issue } }, ['project_revision', 'disabled_skill_ids', 'skills'])

@@ -196,6 +196,10 @@ export const ConfigSchema = Type.Object({
   contextBudget: Type.Optional(Type.Object({ outputReserveTokens: PositiveInteger, safetyMarginTokens: PositiveInteger }, { additionalProperties: false })),
   localPtc: Type.Optional(Type.Object({ timeoutMs: PositiveInteger, maxToolCalls: PositiveInteger, nativeCapabilities: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true })) }, { additionalProperties: false })),
   slashCommands: Type.Optional(Type.Object({ llmVisible: Type.Array(Type.Literal('compact'), { uniqueItems: true }) }, { additionalProperties: false })),
+  skills: Type.Optional(Type.Object({
+    extraRoots: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true })),
+    exclude: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true }))
+  }, { additionalProperties: false })),
   capabilityInput: Type.Optional(Type.Object({ catalogMaxTokens: PositiveInteger, searchResultMaxTokens: PositiveInteger }, { additionalProperties: false })),
   contextProjection: Type.Optional(Type.Object({
     toolResultMaxTokens: Type.Optional(PositiveInteger),

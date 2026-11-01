@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, normalize, resolve, win32 } from 'node:path'
 import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv'
 import { canonicalize } from 'json-canonicalize'
 import { parse, type ParseError } from 'jsonc-parser'
@@ -317,6 +317,13 @@ function semanticIssues(config: HarnessConfig): Json[] {
   if (projection?.contextCollapse !== undefined && projection.contextCollapse.projectedTokens > projection.contextCollapse.triggerTokens) issue('/contextProjection/contextCollapse', 'Projected tokens exceed the trigger.')
   const logPath = config.observability?.logs?.path
   if (logPath !== undefined && (isAbsolute(logPath) || normalize(logPath).split(/[\\/]/u).includes('..'))) issue('/observability/logs/path', 'Log path must stay inside the project root.')
+  for (const field of ['extraRoots', 'exclude'] as const) {
+    for (const [index, path] of (config.skills?.[field] ?? []).entries()) {
+      if (isAbsolute(path) || win32.isAbsolute(path) || /^[A-Za-z]:/u.test(path) || path.split(/[\\/]/u).includes('..') || hasControl(path)) {
+        issue(`/skills/${field}/${index}`, 'Skill paths must be relative to a Workspace and must not contain parent traversal.')
+      }
+    }
+  }
   const verification = config.executive.verification.map((entry) => entry.id)
   if (new Set(verification).size !== verification.length) issue('/executive/verification', 'Verification IDs must be unique.')
   return result

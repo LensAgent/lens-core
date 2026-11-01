@@ -2,7 +2,7 @@ import { skillOutput } from './tool-outputs.js'
 import { structuredOutput } from './tool-schema.js'
 import { skillInput } from './tool-inputs.js'
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
-import { dirname, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import { parse } from 'yaml'
 import type { CapabilityAdapter, CapabilityOutput } from '../core/domain.js'
@@ -31,24 +31,36 @@ export function workspaceSkills(workspacePaths: readonly string[]): readonly Reg
   return scanWorkspaceSkills(workspacePaths).capabilities
 }
 
-export function scanWorkspaceSkills(workspacePaths: readonly string[], previous: ReadonlyMap<string, RegisteredCapability> = new Map()): SkillScan {
+export function scanWorkspaceSkills(workspacePaths: readonly string[], previous: ReadonlyMap<string, RegisteredCapability> = new Map(),
+  options: { readonly extraRoots?: readonly string[]; readonly exclude?: readonly string[] } = {}): SkillScan {
   const selected = new Map<string, RegisteredCapability>()
   const snapshots = new Map<string, RegisteredCapability>()
   const sources: Record<string, SkillSource> = {}
   const issues: SkillIssue[] = []
   for (const [index, workspacePath] of workspacePaths.entries()) {
     const workspace = realpathSync(resolve(workspacePath))
-    for (const rootName of roots) {
+    const exclusions = (options.exclude ?? []).flatMap(entry => {
+      const path = resolve(workspace, entry)
+      try {
+        const canonical = realpathSync(path)
+        return inside(workspace, canonical) ? [path, canonical] : [path]
+      } catch (error) { if (missing(error)) return [path]; throw error }
+    })
+    const excluded = (path: string): boolean => exclusions.some(entry => inside(entry, path))
+    for (const rootName of new Set([...roots, ...(options.extraRoots ?? [])])) {
       const root = resolve(workspace, rootName)
-      if (!directory(root)) continue
+      if (!inside(workspace, root) || excluded(root) || !directory(root)) continue
+      const canonicalRoot = realpathSync(root)
+      if (!inside(workspace, canonicalRoot) || excluded(canonicalRoot)) continue
       for (const entry of readdirSync(root, { withFileTypes: true }).filter((item) => item.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
         const source = resolve(root, entry.name, 'SKILL.md')
+        if (excluded(source)) continue
         let sourceInfo: SkillSource = { workspace_index: index + 1, path: relative(workspace, source).replaceAll(sep, '/') }
         let capability: RegisteredCapability | undefined
         try {
           if (!file(source)) continue
           const canonical = realpathSync(source)
-          if (!inside(workspace, canonical)) continue
+          if (!inside(workspace, canonical) || excluded(canonical)) continue
           sourceInfo = { workspace_index: index + 1, path: relative(workspace, canonical).replaceAll(sep, '/') }
           const content = readFileSync(canonical, 'utf8').trim()
           const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(content)
@@ -145,5 +157,5 @@ function missing(error: unknown): boolean {
 
 function inside(root: string, candidate: string): boolean {
   const relation = relative(root, candidate)
-  return relation === '' || relation !== '..' && !relation.startsWith(`..${sep}`)
+  return relation === '' || !isAbsolute(relation) && relation !== '..' && !relation.startsWith(`..${sep}`)
 }

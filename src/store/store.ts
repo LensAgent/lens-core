@@ -1451,6 +1451,16 @@ export class Store {
     `, agentId).map(doc)
   }
 
+  skillSnapshotDigests(projectId: string): readonly Document[] {
+    this.getProject(projectId)
+    return this.#all(`SELECT DISTINCT a.id AS agent_id, l.capability_id,
+      json_extract(zstd_decode_text(c.metadata_json), '$.content_digest') AS content_digest
+      FROM context_items c JOIN agents a ON a.id = c.agent_id JOIN tasks t ON t.id = a.task_id
+      JOIN capability_loads l ON l.agent_id = a.id AND l.capability_id = json_extract(zstd_decode_text(c.metadata_json), '$.capability_id')
+      WHERE t.project_id = ? AND json_extract(zstd_decode_text(c.metadata_json), '$.purpose') = 'skill'
+      AND json_extract(zstd_decode_text(c.metadata_json), '$.active') IS NOT 0`, projectId).map(doc)
+  }
+
   getCapabilityAssignment(projectId: string, agentId: string, capabilityId: string): Document {
     this.getAgent(projectId, agentId)
     const row = this.#database.prepare(`
