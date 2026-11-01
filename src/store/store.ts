@@ -3004,6 +3004,26 @@ export class Store {
     return this.#page('SELECT * FROM context_turn_groups WHERE agent_id = ?', [agentId], options, 'ordinal ASC, id ASC')
   }
 
+  turnSideEffects(projectId: string, agentId: string, turnGroupId: string, options: PageOptions): Document {
+    const agent = this.getAgent(projectId, agentId)
+    const group = this.#require('context_turn_groups', turnGroupId)
+    owned(group, 'agent_id', agentId)
+    const steps = this.#count('SELECT COUNT(*) AS count FROM steps WHERE turn_group_id = ?', turnGroupId)
+    const batches = this.#count("SELECT COUNT(*) AS count FROM context_items WHERE turn_group_id = ? AND kind = 'tool_calls'", turnGroupId)
+    const calls = this.#page(`SELECT c.id AS call_id, c.workspace_id, c.capability_id, c.effect, c.state, c.outcome,
+      c.outcome_unknown, c.parent_call_id, c.revision, s.ordinal AS step_ordinal
+      FROM calls c JOIN steps s ON s.id = c.step_id
+      WHERE c.project_id = ? AND c.agent_id = ? AND s.turn_group_id = ? AND c.effect != 'read_only'`,
+    [projectId, agentId, turnGroupId], options, 's.ordinal DESC, c.created_at DESC, c.id DESC')
+    return {
+      turn_group_id: turnGroupId, group_state: String(group.state), group_kind: String(group.kind),
+      context_revision: agent.context_revision ?? null, active_run: this.#activeRunId(agentId) !== undefined,
+      inventory: steps === 0 && batches > 0 ? 'unlinked_context' : 'recorded_calls',
+      items: calls.items.map(call => ({ ...call, classification: turnEffectClassification(call) })),
+      next_cursor: calls.nextCursor, collection_revision: calls.collectionRevision
+    }
+  }
+
   listProjectionDecisions(projectId: string, agentId: string, options: PageOptions): Page<Document> {
     this.getAgent(projectId, agentId)
     return this.#page('SELECT * FROM projection_decisions WHERE agent_id = ?', [agentId], options, 'created_at DESC, id DESC')
@@ -4165,6 +4185,15 @@ export class Store {
     const items = rows.slice(0, options.limit).map(doc)
     return { items, nextCursor: rows.length > options.limit ? encodeCursor(offset + options.limit, revision, scope) : null, collectionRevision: revision }
   }
+}
+
+function turnEffectClassification(call: Document): string {
+  if (call.state !== 'TERMINAL') return 'pending'
+  if (call.outcome_unknown === true || call.outcome !== 'success') return 'unknown'
+  if (call.capability_id === 'programmatic_tool_run') return 'coordinator'
+  if (call.effect === 'workspace_write' && typeof call.capability_id === 'string'
+    && ['edit_file', 'patch_file', 'revert_call'].includes(call.capability_id)) return 'file_candidate'
+  return 'other_effect'
 }
 
 /**

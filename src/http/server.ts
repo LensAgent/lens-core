@@ -764,6 +764,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     }) })
   })
   route('GET', '/api/v1/agents/:agent_id/context/turn-groups', (request) => ({ data: dependencies.store.listTurnGroups(project(request), param(request, 'agent_id'), page(request)) }))
+  route('GET', '/api/v1/agents/:agent_id/context/turn-groups/:turn_group_id/effects', (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    return { data: dependencies.store.turnSideEffects(project(request), param(request, 'agent_id'), param(request, 'turn_group_id'), page(request)) }
+  })
   route('GET', '/api/v1/agents/:agent_id/context/projection/decisions', (request) => ({ data: dependencies.store.listProjectionDecisions(project(request), param(request, 'agent_id'), page(request)) }))
   route('GET', '/api/v1/agents/:agent_id/context/working', (request) => ({ data: dependencies.store.workingContext(project(request), param(request, 'agent_id')) }))
   route('GET', '/api/v1/context/:context_item_id/sources', (request) => ({ data: dependencies.store.compactionSources(project(request), param(request, 'context_item_id')) }))
@@ -1261,6 +1265,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     user_prompts_supported: true,
     provider_model_catalog_supported: true,
     community_model_catalog_supported: true,
+    turn_effects_supported: true,
     initial_prompt_defaults_supported: true,
     initial_prompt_default_version: dependencies.config.current.config.userPrompts?.initial?.content
       ? dependencies.config.current.config.userPrompts.initial.version : null,
@@ -1615,7 +1620,7 @@ function parameters(method: string, path: string): Json {
       { name: 'X-Lens-Project-Id', in: 'header', required: false, schema: stringSchema }
     )
   }
-  if (method === 'get' && (/\/audit$|\/tasks$|\/sessions$|\/runs$|\/steps$|\/calls$|\/artifacts$|\/context$|\/timeline$|\/model-attempts$|\/partitions$|\/turn-groups$|\/decisions$|\/logs$|\/traces$|\/agent-ops$/.test(path))) {
+  if (method === 'get' && (/\/audit$|\/tasks$|\/sessions$|\/runs$|\/steps$|\/calls$|\/artifacts$|\/context$|\/timeline$|\/model-attempts$|\/partitions$|\/turn-groups$|\/effects$|\/decisions$|\/logs$|\/traces$|\/agent-ops$/.test(path))) {
     result.push(
       { name: 'cursor', in: 'query', required: false, schema: stringSchema },
       { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 500 } }
@@ -1638,6 +1643,20 @@ function idempotentRoute(method: string, path: string): boolean {
 
 function responses(method: string, path: string): Json {
   const errors = errorResponses(path.startsWith('/api/v1/'))
+  if (path === '/api/v1/agents/:agent_id/context/turn-groups/:turn_group_id/effects') {
+    const nullableText = { anyOf: [stringSchema, { type: 'null' }] }
+    const item = objectSchema({ call_id: stringSchema, workspace_id: stringSchema, capability_id: stringSchema,
+      effect: stringSchema, state: stringSchema, outcome: nullableText, outcome_unknown: booleanSchema,
+      parent_call_id: nullableText, revision: revisionSchema, step_ordinal: revisionSchema,
+      classification: { type: 'string', enum: ['pending', 'unknown', 'coordinator', 'file_candidate', 'other_effect'] } },
+    ['call_id', 'workspace_id', 'capability_id', 'effect', 'state', 'outcome', 'outcome_unknown', 'parent_call_id', 'revision', 'step_ordinal', 'classification'])
+    const data = objectSchema({ turn_group_id: stringSchema, group_state: stringSchema, group_kind: stringSchema,
+      context_revision: revisionSchema, active_run: booleanSchema, inventory: { type: 'string', enum: ['recorded_calls', 'unlinked_context'] },
+      items: { type: 'array', items: item }, next_cursor: nullableText, collection_revision: revisionSchema },
+    ['turn_group_id', 'group_state', 'group_kind', 'context_revision', 'active_run', 'inventory', 'items', 'next_cursor', 'collection_revision'])
+    const schema = objectSchema({ data, correlation_id: stringSchema }, ['data', 'correlation_id'])
+    return { '200': { description: 'Recorded turn effects; file candidates require a separate history preview', content: { 'application/json': { schema } } }, ...errors }
+  }
   if (path === '/api/v1/agents/:agent_id/side-questions') {
     const nullableText = { anyOf: [{ type: 'string' }, { type: 'null' }] }
     const sideQuestion = objectSchema({ agent_id: stringSchema, session_id: stringSchema, run_id: stringSchema,
