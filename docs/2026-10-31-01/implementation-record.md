@@ -71,6 +71,12 @@ Facet 包内 17 个文件与包输出逐字节一致，其中 7 个 UI 资源也
 - 真实 Core/Executor 网络分区时，Core 显示撤权 pending 后 unconfirmed，正在运行的调用为 outcome_unknown，排队调用终止且没有副作用，新请求被拒；约 25 秒后 Executor 实际租约终止命令。恢复后新凭据可执行且旧操作未重放。此链路没有调用模型。
 - 原生设备页显示真实筛选快照和文件 revision，明确标示组件应用状态未知；实际窗口检查了设备选择与撤销二次确认，变更结果由实际 IPC/组件测试覆盖。
 
+## 后续批次
+
+C1：Core 8f2588b69026ada01ee17cc2526e647d3b15606b、Facet b0188d173ccd90e70dbab6034c37baf3e16065ed。工具设置展示 Core 返回的 load_mode，移除无效的本地切换及旧偏好；Agent 仍使用现有 Load/Unload，读取状态失败时不误报未加载。旧 compaction 尾部字段被保留并由 Core 返回 CONFIG_NOT_IMPLEMENTED，说明当前固定阈值；UI 显示警告代码和来源路径。
+
+验证：Facet 定向 33/33；Core 配置校验定向测试通过；双方 typecheck、针对修改文件的 ESLint 和 12/12 真实 HTTP 契约通过；Core、Facet WebUI、Facet host 分别构建后立即执行 BetterLeaks，均退出 0。C1 与待完成的 C6a 属于同一后续用户可见发布批次；本轮没有发布。
+
 ## 尚未验收的边界
 
 - Core 工作流默认 Facet 82863d97 仍为可远程检出的旧支持基线，其合同没有新增阈值断言；新 Facet 提交可获取后，须用显式完整 SHA 验证候选，再推进支持固定值。不能把当前默认 Core CI 声称为新增 12 项覆盖。
