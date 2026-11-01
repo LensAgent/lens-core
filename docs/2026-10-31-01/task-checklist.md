@@ -46,7 +46,7 @@
 | F3 | 原生 Gemini 适配 | A3/B4；实际 Gemini 场景 | 待执行 | 未领用；未运行验收 |
 | F4 | Prompt cache warming | E3 证明净收益，否则不启用 | 待执行 | 未领用；未运行验收 |
 | F5 | Skill 发现补强与项目规则 | C2；额外根/远端分次 | 部分完成 | Core 5d5f103/63e7c5b/2d294a3、Facet 1bbac87/3d2109d 实现本地发现、配置及样本截断状态，待集中验收；远端、附件完整浏览及项目规则待执行 |
-| F6 | MCP stdio、发现状态与目录更新 | A3；状态→stdio→目录刷新 | 待执行 | 未领用；未运行验收 |
+| F6 | MCP stdio、发现状态与目录更新 | A3；状态→stdio→目录刷新 | 部分完成 | Core 4317d20、Facet 4e9cbb2 实现状态显示与接口对齐，待集中验收；stdio、动态目录刷新待执行 |
 | F7 | gitignore guard、Shell 与 Bun | 明确 Git/Shell/运行时场景 | 待执行 | 未领用；未运行验收 |
 | F8 | /btw 独立侧问 | C4；稳定上下文与侧问模式 | 待执行 | 未领用；未运行验收 |
 | F9 | Git worktree 与整轮 Undo | C5；Worktree 与 Undo 分别交付 | 待执行 | 未领用；未运行验收 |
@@ -76,7 +76,7 @@
 
 ## 执行游标
 
-- 当前：A0/A1/A2-code/B1/B2/B3a/B4/B5a/B6 本地首轮及 C1/C2/C6a/C4/C5a/C5b 已完成本地验证；C3/C6b 及 F5 首个子项实现待集中验收，A4 的解析器校准待集中执行，继续不依赖 A4 的功能；A2-ext 与远程候选门禁仍未完成，尚未发布。
+- 当前：A0/A1/A2-code/B1/B2/B3a/B4/B5a/B6 本地首轮及 C1/C2/C6a/C4/C5a/C5b 已完成本地验证；C3/C6b 和 F5/F6 部分实现待集中验收，A4 的解析器校准待集中执行，继续不依赖 A4 的功能；A2-ext 与远程候选门禁仍未完成，尚未发布。
 - 首轮：A1 → A3 → A0/A2-code → B1 → B2 → B3a → B4 → B5a → B6；A4 在结构提取前完成，A2-ext 在发布前汇合。
 - 用户可见后续：C1 → C6a → C4 → C5a → C5b → C2 → C3。
 - Core 热点：C2 → C3 → D1 → D4 → D5 → E1a → E2，不能同时写 schema/Store/server。
