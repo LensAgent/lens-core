@@ -97,6 +97,10 @@ C5b：Core 634bea8f8e714d2280a93cbb33b8008b6031f5e8、Executor 20c854eb7ea7aab07
 
 验证：Executor 历史与授权测试 34 通过、1 项按平台跳过；Facet 完整测试 292 通过、12 跳过，最终界面定向测试 19/19；Core OpenAPI 定向测试与 Facet/Core 真实 HTTP 合同 12/12 通过。各改动仓库的类型/定向规范检查、构建后 BetterLeaks 和 Launcher 工作树扫描通过。Windows 本地候选包 Core SHA-256 7b455cedc142ebeb7168c1666218a4733171da5a6a991805a8ba60194077d19a、Executor 3b507c84eb3bc5d93d35d1bca45041c21a6dc610887af80fca01a0363c716300、Facet 86fece9faa48ffa27765ab83eba7bc18e866a904125a8cd18f52e96c775e4cc2；真实 HTTP/gRPC 进程验证正文、空/缺失、二进制、截断、无关路径、撤权和既有回退。浏览器桌面与窄屏使用隔离模拟授权和合成数据验证显示，并非真实 Provider 验收。未覆盖远程 TLS、其他平台或发布。
 
+C2：Core 8457e5b3937d547c6721e478f369f0c91ddc24ae、Facet 38ad0413d7cc5f7508903f5cb85e98c1c40282ab、Launcher 5d5fb7d504782662195718442c3aaefdd11d49d7。项目级 Skill 禁用状态随项目持久化，以项目 revision 防止并发覆盖；已禁用项从可用目录和 Agent 分配中移除，既有活动指令停用，历史记录保留。重新启用不自动加载或分配，已消失的 Skill 仍可在设置中重新启用。调用时再次检查禁用状态，覆盖已排队请求；权限、项目隔离与项目删除沿用现有边界。数据库格式升至 6，支持既有格式 3 至 5 升级及旧 EventLog 快照恢复；格式 6 数据库不能由旧版格式 5 Core 打开，回退前须保留可用备份，本次未验证回退。
+
+验证：Core Skill、存储、PTC 和 Context 定向测试 139/139，新增旧快照与当前快照恢复、其他项目隔离测试通过；Facet 完整测试 298 通过、13 跳过，最终界面定向测试 10/10；配套真实 HTTP 合同 13/13、类型与修改文件规范检查通过。Core、Facet WebUI 和 host 构建后 BetterLeaks 退出 0；Launcher 工作树扫描通过。Windows 本地配套包执行真实 HTTP/gRPC 进程、重启、同包重装及权限撤销验证；从 Core 1af4dd2、Facet 82863d9、Executor a87283e 的配套旧包升级后，原项目数据、文件历史与 Artifact 可读取，数据库从格式 5 升至 6，Skill 设置生效。该升级结果只覆盖上述配套版本，夹具先初始化 Core 并显式启用共享文件系统；没有覆盖任意版本、远端 TLS 或真实 Provider。桌面和窄屏界面使用隔离模拟授权及合成数据验收。新版 Facet 针对旧 Core 显示功能不支持；新增第 13 项合同测试仍需在远程候选可获取后完成 CI 固定值汇合。
+
 ## 尚未验收的边界
 
 - Core 工作流默认 Facet 82863d97 仍为可远程检出的旧支持基线，其合同没有新增阈值断言；新 Facet 提交可获取后，须用显式完整 SHA 验证候选，再推进支持固定值。不能把当前默认 Core CI 声称为新增 12 项覆盖。

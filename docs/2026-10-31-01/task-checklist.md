@@ -27,7 +27,7 @@
 | B5 | 恢复原生管理所需的入口 | B1/B2/B4；a 本地，b 远端 | 部分完成 | B5a：9847461/b9e6e64，本地设备管理及真实配对验证通过；B5b 待执行 |
 | B6 | 真实配套安装与权限验收 | B1/B2/B3a/B4/B5a/A0 | 已验证完成 | 本地 Windows 候选组合：1744c6b/733178a/e29f11e；远端、真实 Provider 和其他平台另验 |
 | C1 | 处理不会生效的设置 | B6；与 C6a 同批独立提交 | 已验证完成 | Core 8f2588b、Facet b0188d1；旧偏好不覆盖真实模式，旧压缩字段保留并提示 |
-| C2 | 项目级持久 Skill 禁用 | C5b；共享迁移入口 | 待执行 | 未领用；未运行验收 |
+| C2 | 项目级持久 Skill 禁用 | C5b；共享迁移入口 | 已验证完成 | Core 8457e5b、Facet 38ad041、Launcher 5d5fb7d；数据库格式 6，重启及旧版配套升级通过 |
 | C3 | 最大 Subagent 深度 | C2；同一 Store/schema 串行 | 待执行 | 未领用；未运行验收 |
 | C4 | 消息旁的上下文 Fork | C6a；必要时先 D2/D3 | 已验证完成 | Core eb9e10e、Facet 215f653；根/子 Agent、冲突、锁定、分页和切换验证通过 |
 | C5 | 文件回退预览和执行 | C4；a 既有接口→b 配套 RPC | 已验证完成 | C5a：Facet 0be8be3、Launcher f76a963；C5b：Core 634bea8、Executor 20c854e、Facet 3cb7d2e、Launcher 46c4e5d |
@@ -76,7 +76,7 @@
 
 ## 执行游标
 
-- 当前：A0/A1/A2-code/B1/B2/B3a/B4/B5a/B6 本地首轮及 C1/C6a/C4/C5a/C5b 已完成本地验证；下一项 C2，A2-ext 与远程候选门禁仍未完成，尚未发布。
+- 当前：A0/A1/A2-code/B1/B2/B3a/B4/B5a/B6 本地首轮及 C1/C2/C6a/C4/C5a/C5b 已完成本地验证；下一项 C3，A2-ext 与远程候选门禁仍未完成，尚未发布。
 - 首轮：A1 → A3 → A0/A2-code → B1 → B2 → B3a → B4 → B5a → B6；A4 在结构提取前完成，A2-ext 在发布前汇合。
 - 用户可见后续：C1 → C6a → C4 → C5a → C5b → C2 → C3。
 - Core 热点：C2 → C3 → D1 → D4 → D5 → E1a → E2，不能同时写 schema/Store/server。
