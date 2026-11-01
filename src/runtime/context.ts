@@ -43,7 +43,7 @@ export class ContextEngine {
 
   capture(projectId: string, agentId: string): ContextSource {
     this.store.syncSkillInstructions(projectId, agentId, this.store.listCapabilities(projectId, agentId).flatMap((entry) => {
-      const definition = entry.loaded === true ? this.registry.find(string(entry.capability_id)) : undefined
+      const definition = entry.loaded === true && this.registry.available(string(entry.capability_id)) ? this.registry.find(string(entry.capability_id)) : undefined
       return definition?.kind === 'skill' && definition.promptText !== undefined
         ? [{ capabilityId: definition.id, instructions: definition.promptText }] : []
     }))

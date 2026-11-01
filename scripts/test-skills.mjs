@@ -16,6 +16,62 @@ import { EventBus } from '../src/runtime/events.ts'
 
 const { AbortSignal } = globalThis
 
+test('Project Skill disabling persists, removes active instructions and blocks loading and execution', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lens-disabled-skill-')))
+  let db = openDatabase(root, 'test.db')
+  let store = new Store(db, new EventBus('test', { maxBufferedEvents: 20, maxBufferedBytes: 100000 }, () => 0))
+  t.after(async () => { await store?.close(); await rm(root, { recursive: true, force: true }) })
+  const folder = join(root, 'skills', 'fixture')
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, 'SKILL.md'), '# Fixture\nSensitive fixture instructions.\n')
+  const project = store.createProject('project one', [root])
+  const other = store.createProject('project two', [root])
+  const task = store.createTask(project.id, 'task')
+  const session = store.createSession(project.id, task.id, 'session')
+  const input = { taskId: task.id, sessionId: session.id, name: 'agent', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read',
+    capabilities: { skill: 'read_only', 'skill:fixture': 'read_only' }, loadedCapabilities: ['skill', 'skill:fixture'] }
+  const agent = store.createAgent(project.id, input)
+  const registry = new CapabilityRegistry(adapterTarget('node'), id => store.isSkillDisabled(project.id, id))
+  for (const skill of workspaceSkills([root])) registry.register(skill)
+  for (const capability of kernelCapabilities(new KernelAdapter(store, registry, {}, () => {}, async () => {}, async () => {}))) registry.register(capability)
+  const context = new ContextEngine(store, registry)
+  const prepare = () => context.prepare(project.id, agent.id, {}, 100000, resolveProfile({})).messages
+  assert.ok(prepare().some(message => message.content.includes('Sensitive fixture instructions.')))
+  const oldContextRevision = store.getAgent(project.id, agent.id).context_revision
+  const change = store.replaceDisabledSkills(project.id, project.revision, ['skill:fixture', 'skill:missing'])
+  assert.equal(change.project_revision, project.revision + 1)
+  assert.deepEqual(store.disabledSkills(project.id), ['skill:fixture', 'skill:missing'])
+  assert.deepEqual(store.disabledSkills(other.id), [])
+  assert.ok(store.getAgent(project.id, agent.id).context_revision > oldContextRevision)
+  assert.equal(prepare().some(message => message.content.includes('Sensitive fixture instructions.')), false)
+  assert.ok(store.exportState().context_items.some(item => item.agent_id === agent.id && String(item.content).includes('Sensitive fixture instructions.')))
+  assert.equal(store.listCapabilities(project.id, agent.id).some(item => item.capability_id === 'skill:fixture'), false)
+  assert.equal(registry.list().some(entry => entry.id === 'skill:fixture'), false)
+  assert.ok(registry.discoveredSkills().some(entry => entry.id === 'skill:fixture'))
+  const otherRegistry = new CapabilityRegistry(adapterTarget('node'), id => store.isSkillDisabled(other.id, id))
+  for (const skill of workspaceSkills([root])) otherRegistry.register(skill)
+  assert.equal(otherRegistry.get('skill:fixture').id, 'skill:fixture')
+  assert.throws(() => registry.get('skill:fixture'), { code: 'SKILL_DISABLED' })
+  assert.throws(() => store.setCapabilityLoaded(project.id, agent.id, 'skill:fixture', true), { code: 'SKILL_DISABLED' })
+  assert.throws(() => store.replaceCapabilities(project.id, agent.id, input.capabilities, []), { code: 'SKILL_DISABLED' })
+  assert.throws(() => store.createAgent(project.id, input), { code: 'SKILL_DISABLED' })
+  assert.throws(() => store.replaceDisabledSkills(project.id, project.revision, []), { code: 'REVISION_CONFLICT' })
+  const invocation = { callId: 'fixture', capabilityId: 'skill', projectId: project.id, agentId: agent.id,
+    workspaceId: store.defaultWorkspace(project.id).id, workspacePaths: [root], arguments: { name: 'fixture' }, signal: AbortSignal.timeout(5000) }
+  await assert.rejects(registry.execute(invocation), { code: 'SKILL_DISABLED' })
+  await store.close()
+  db = openDatabase(root, 'test.db')
+  store = new Store(db, new EventBus('reopen', { maxBufferedEvents: 20, maxBufferedBytes: 100000 }, () => 0))
+  assert.deepEqual(store.disabledSkills(project.id), ['skill:fixture', 'skill:missing'])
+  assert.throws(() => registry.get('skill:fixture'), { code: 'SKILL_DISABLED' })
+  store.replaceDisabledSkills(project.id, change.project_revision, [])
+  assert.ok(registry.list().some(entry => entry.id === 'skill:fixture'))
+  assert.equal(store.listCapabilities(project.id, agent.id).some(item => item.capability_id === 'skill:fixture'), false)
+  store.replaceDisabledSkills(other.id, other.revision, ['skill:fixture'])
+  db.prepare('DELETE FROM projects WHERE id = ?').run(other.id)
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM project_disabled_skills WHERE project_id = ?').get(other.id).count, 0)
+})
+
 test('Skill instructions append in load order and preserve snapshots across refresh and restart', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'lens-skills-')))
   let store

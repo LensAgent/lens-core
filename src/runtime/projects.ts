@@ -111,7 +111,7 @@ export class ProjectRuntimes {
   }
 
   #build(projectId: string): ProjectRuntime {
-    const registry = new CapabilityRegistry(this.target)
+    const registry = new CapabilityRegistry(this.target, capabilityId => this.store.isSkillDisabled(projectId, capabilityId))
     for (const capability of this.sharedCapabilities) registry.register(capability)
     for (const capability of webCapabilities(() => this.config.current.config)) registry.register(capability)
     const context = new ContextEngine(this.store, registry)

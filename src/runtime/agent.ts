@@ -160,7 +160,7 @@ export class AgentRuntime {
     const capabilityIds = [...new Set([
       ...this.registry.list().filter((definition) => definition.defaultAssignment === 'all_new_agents').map((definition) => definition.id),
       ...role.capabilities
-    ])]
+    ])].filter(capabilityId => !this.store.isSkillDisabled(projectId, capabilityId))
     let compactSummary: string | undefined
     let compactCoveredItemIds: readonly string[] | undefined
     let compactRetainedItemIds: readonly string[] | undefined

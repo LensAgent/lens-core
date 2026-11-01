@@ -353,6 +353,26 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('GET', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.projectDetail(param(request, 'project_id')) }))
   route('PATCH', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.updateProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), text(body(request).name, 'name', 256)) }))
+  route('GET', '/api/v1/projects/:project_id/skills', (request) => {
+    const projectId = param(request, 'project_id')
+    const runtime = dependencies.runtime(projectId)
+    runtime.refreshSkills()
+    return { data: projectSkills(dependencies, projectId) }
+  })
+  route('PUT', '/api/v1/projects/:project_id/skills', (request) => {
+    const projectId = param(request, 'project_id')
+    const value = body(request).disabled_skill_ids
+    if (!Array.isArray(value)) fail('INVALID_INPUT', 400, 'disabled_skill_ids must be an array.')
+    const ids = value.map(entry => text(entry, 'disabled_skill_ids'))
+    const runtime = dependencies.runtime(projectId)
+    const previous = runtime.capabilitiesDigest()
+    dependencies.store.replaceDisabledSkills(projectId, expectedRevision(body(request).expected_project_revision), ids)
+    runtime.refreshSkills()
+    const current = runtime.capabilitiesDigest()
+    if (current !== previous) dependencies.events.emit(projectId, dependencies.store.stateRevision(), 'runtime.notice',
+      { code: 'snapshot_required', component: 'capabilities', project_capabilities_digest: current })
+    return { data: projectSkills(dependencies, projectId) }
+  })
   route('POST', '/api/v1/projects/:project_id/archive', (request) => ({ data: dependencies.store.archiveProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), true) }))
   route('POST', '/api/v1/projects/:project_id/restore', (request) => ({ data: dependencies.store.archiveProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), false) }))
   route('GET', '/api/v1/projects/:project_id/workspaces', (request) => ({ data: wholePage(dependencies.store.listWorkspaces(param(request, 'project_id')), dependencies) }))
@@ -805,6 +825,15 @@ function createAgent(dependencies: Dependencies, projectId: string, taskId: stri
   })
 }
 
+function projectSkills(dependencies: Dependencies, projectId: string): Readonly<Record<string, Json>> {
+  const project = dependencies.store.getProject(projectId)
+  if (typeof project.revision !== 'number') fail('DATABASE_CORRUPT', 503, 'The Project revision is invalid.')
+  const skills = dependencies.runtime(projectId).registry.discoveredSkills().map(definition => ({
+    capability_id: definition.id, name: definition.title, description: definition.description
+  }))
+  return { project_revision: project.revision, disabled_skill_ids: dependencies.store.disabledSkills(projectId), skills }
+}
+
 function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 'agent' | 'subagent', input: Readonly<Record<string, unknown>>): {
   readonly model: string
   readonly modelReasoningEffort: string
@@ -827,7 +856,7 @@ function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 
   const capabilityIds = [...new Set([
     ...registry.list().filter((definition) => definition.defaultAssignment === 'all_new_agents').map((definition) => definition.id),
     ...role.capabilities
-  ])]
+  ])].filter(capabilityId => !dependencies.store.isSkillDisabled(projectId, capabilityId))
   return {
     model,
     modelReasoningEffort,
@@ -850,7 +879,7 @@ function refreshCapabilities(dependencies: Dependencies, projectId: string, agen
   const capabilityIds = [...new Set([
     ...registry.list().filter((definition) => definition.defaultAssignment === 'all_new_agents').map((definition) => definition.id),
     ...role.capabilities
-  ])]
+  ])].filter(capabilityId => !dependencies.store.isSkillDisabled(projectId, capabilityId))
   const capabilities = Object.fromEntries(capabilityIds.map((capabilityId) => {
     const definition = registry.get(capabilityId)
     const existing = current.find((entry) => entry.capability_id === capabilityId)
@@ -1290,6 +1319,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path === '/api/v1/config' || path === '/api/v1/config/files/:file_id') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
   if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema, executor_id: stringSchema, create_if_missing: booleanSchema }, ['name', 'workspace_paths'])
   if (path === '/api/v1/projects/:project_id') return objectSchema({ name: stringSchema, expected_revision: revisionSchema }, ['name', 'expected_revision'])
+  if (path === '/api/v1/projects/:project_id/skills') return objectSchema({ disabled_skill_ids: { type: 'array', uniqueItems: true, items: stringSchema }, expected_project_revision: revisionSchema }, ['disabled_skill_ids', 'expected_project_revision'])
   if (path === '/api/v1/projects/browse/open') return objectSchema({ workspace_paths: stringArraySchema, path: stringSchema, executor_id: stringSchema }, ['workspace_paths', 'path'])
   if (path === '/api/v1/projects/choose-folder') return objectSchema({ initial_path: stringSchema, executor_id: stringSchema })
   if (path === '/api/v1/calls/revert-preview') return objectSchema({ call_ids: stringArraySchema, preview_path: { type: 'string', minLength: 1, maxLength: 4096 } }, ['call_ids'])
@@ -1412,6 +1442,13 @@ function responses(method: string, path: string): Json {
   const errors = errorResponses(path.startsWith('/api/v1/'))
   if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
   if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
+  if (path === '/api/v1/projects/:project_id/skills') {
+    const item = objectSchema({ capability_id: stringSchema, name: stringSchema, description: { type: 'string' } }, ['capability_id', 'name', 'description'])
+    const data = objectSchema({ project_revision: revisionSchema, disabled_skill_ids: { type: 'array', items: stringSchema },
+      skills: { type: 'array', items: item } }, ['project_revision', 'disabled_skill_ids', 'skills'])
+    const schema = objectSchema({ data, correlation_id: stringSchema, meta: { type: 'object', additionalProperties: true } }, ['data', 'correlation_id'])
+    return { '200': { description: 'Project Skill availability and disabled identifiers', content: { 'application/json': { schema } } }, ...errors }
+  }
   if (path === '/api/v1/calls/revert-preview') {
     const text = { type: 'string' } as const
     const preview = objectSchema({ path: stringSchema, current_hash: text, target_hash: text, current_text: text, target_text: text,

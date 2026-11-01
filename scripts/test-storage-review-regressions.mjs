@@ -232,6 +232,46 @@ test('version 3 Agent Workspace bindings migrate while Calls and legacy rebuild 
   } finally { await restored.close() }
 })
 
+test('event-log rebuild preserves Project Skill settings', async t => {
+  const f = await fixture(t)
+  f.store.replaceDisabledSkills(f.project.id, f.project.revision, ['skill:fixture'])
+  await f.log.close()
+  const output = join(f.root, 'skills-restored.db')
+  await promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/entry/rebuild.ts', '--event-log', f.log.path, '--output', output])
+  const restored = new Store(openDatabase(f.root, output), f.events, undefined, undefined, { intervalMs: 0 })
+  try { assert.deepEqual(restored.disabledSkills(f.project.id), ['skill:fixture']) }
+  finally { await restored.close() }
+})
+
+test('version 5 databases and snapshots migrate with empty Project Skill settings', async t => {
+  const f = await fixture(t)
+  const legacy = f.store.exportState()
+  delete legacy.project_disabled_skills
+  const log = new EventLog(f.root, 'version5.zlog', false)
+  await log.load()
+  log.append(f.store.stateRevision(), legacy)
+  await log.close()
+  f.db.exec('DROP TABLE project_disabled_skills')
+  f.db.pragma('user_version = 5')
+  await f.store.close()
+  const upgraded = new Store(openDatabase(f.root, 'state.db'), f.events, undefined, undefined, { intervalMs: 0 })
+  try {
+    assert.deepEqual(upgraded.disabledSkills(f.project.id), [])
+    const project = upgraded.getProject(f.project.id)
+    upgraded.replaceDisabledSkills(f.project.id, project.revision, ['skill:fixture'])
+  } finally { await upgraded.close() }
+  const reopened = new Store(openDatabase(f.root, 'state.db'), f.events, undefined, undefined, { intervalMs: 0 })
+  try { assert.deepEqual(reopened.disabledSkills(f.project.id), ['skill:fixture']) }
+  finally { await reopened.close() }
+  const output = join(f.root, 'version5-restored.db')
+  await promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/entry/rebuild.ts', '--event-log', log.path, '--output', output])
+  const restored = new Store(openDatabase(f.root, output), f.events, undefined, undefined, { intervalMs: 0 })
+  try {
+    assert.deepEqual(restored.disabledSkills(f.project.id), [])
+    assert.equal(restored.getProject(f.project.id).name, 'first')
+  } finally { await restored.close() }
+})
+
 test('version 4 preserves history while leaving legacy execution authority unassigned', async t => {
   const f = await fixture(t)
   const agentId = f.message.agent_id

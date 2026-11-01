@@ -1,5 +1,5 @@
-/** Version 5 persists the authority that started a Run or Call. */
-export const DATABASE_FORMAT_VERSION = 5
+/** Version 6 persists project-level disabled Skills. */
+export const DATABASE_FORMAT_VERSION = 6
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -23,7 +23,7 @@ export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
 }
 
 export const STATE_TABLES = [
-  'instance', 'projects', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'messages',
+  'instance', 'projects', 'project_disabled_skills', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'messages',
   'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
   'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
   'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions',
@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS projects (
   revision INTEGER NOT NULL CHECK (revision >= 0),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS project_disabled_skills (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  capability_id TEXT NOT NULL,
+  PRIMARY KEY(project_id, capability_id)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS workspaces (

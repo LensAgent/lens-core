@@ -12,13 +12,14 @@ function assertDatabaseFormat(database: Sqlite): boolean {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as readonly { readonly name: string }[]
   const version = database.pragma('user_version', { simple: true })
   if (tables.length === 0 && version === 0) return true
-  if (version !== 3 && version !== 4 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
+  if (version !== 3 && version !== 4 && version !== 5 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
   if (database.pragma('auto_vacuum', { simple: true }) !== 2) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database does not support incremental storage reclamation. Use a new data directory and preserve the old database.')
   const tableInfo = database.prepare('PRAGMA table_list').all() as readonly { readonly name: string; readonly strict: number }[]
   if (!tableInfo.some(entry => entry.name === 'storage_cold_scopes' && entry.strict === 1)) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing cold scope ownership.')
   const coldScopeColumns = database.prepare('PRAGMA table_info(storage_cold_scopes)').all() as readonly { readonly name: string; readonly type: string; readonly pk: number }[]
   if (!coldScopeColumns.some(column => column.name === 'scope' && column.type === 'TEXT' && column.pk === 1)) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database cold scope index is invalid.')
   for (const table of STATE_TABLES) {
+    if (table === 'project_disabled_skills' && version < 6 && !tableInfo.some(entry => entry.name === table)) continue
     if (!tableInfo.some((entry) => entry.name === table && entry.strict === 1)) {
       fail('DATABASE_FORMAT_UNSUPPORTED', 503, `The database is missing the required STRICT table ${table}.`)
     }

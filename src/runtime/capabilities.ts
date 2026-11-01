@@ -39,7 +39,7 @@ export class CapabilityRegistry {
   readonly #entries = new Map<string, Entry>()
   readonly #ajv = new Ajv({ allErrors: true, strict: false })
 
-  constructor(readonly target: AdapterTarget) {}
+  constructor(readonly target: AdapterTarget, readonly disabledSkill: (capabilityId: string) => boolean = () => false) {}
 
   register(capability: RegisteredCapability): void {
     if (this.#entries.has(capability.definition.id)) fail('CAPABILITY_DUPLICATE', 503, `Capability ${capability.definition.id} is already registered.`)
@@ -58,11 +58,17 @@ export class CapabilityRegistry {
   }
 
   list(): readonly CapabilityDefinition[] {
-    return [...this.#entries.values()].filter(entry => entry.available?.() !== false).map((entry) => entry.definition).sort((left, right) => left.id.localeCompare(right.id))
+    return [...this.#entries.values()].filter(entry => !this.disabledSkill(entry.definition.id) && entry.available?.() !== false)
+      .map((entry) => entry.definition).sort((left, right) => left.id.localeCompare(right.id))
+  }
+
+  discoveredSkills(): readonly CapabilityDefinition[] {
+    return [...this.#entries.values()].filter(entry => entry.definition.kind === 'skill').map(entry => entry.definition)
+      .sort((left, right) => left.id.localeCompare(right.id))
   }
 
   available(capabilityId: string): boolean {
-    return this.#entries.get(capabilityId)?.available?.() !== false
+    return !this.disabledSkill(capabilityId) && this.#entries.get(capabilityId)?.available?.() !== false
   }
 
   /**
@@ -76,7 +82,7 @@ export class CapabilityRegistry {
    */
   catalog(): readonly Readonly<Record<string, Json>>[] {
     return [...this.#entries.values()]
-      .filter(entry => entry.available?.() !== false)
+      .filter(entry => !this.disabledSkill(entry.definition.id) && entry.available?.() !== false)
       .map((entry) => ({
         capability_id: entry.definition.id,
         kind: entry.definition.kind ?? 'tool',
@@ -186,6 +192,7 @@ export class CapabilityRegistry {
   }
 
   #entry(capabilityId: string): Entry {
+    if (this.disabledSkill(capabilityId)) fail('SKILL_DISABLED', 403, `Skill ${capabilityId} is disabled for this Project.`)
     const entry = this.#entries.get(capabilityId)
     if (entry === undefined) fail('CAPABILITY_NOT_FOUND', 404, `Capability ${capabilityId} is not registered.`)
     return entry

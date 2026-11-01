@@ -13,7 +13,9 @@ const latest = await readLatestEventLog(resolve(eventLog))
 const state = latest?.state
 if (typeof state !== 'object' || state === null || Array.isArray(state)) throw new Error('Event Log has no rebuildable state.')
 const stateRecord = state as Readonly<Record<string, Json>>
-if (Object.keys(stateRecord).length !== STATE_TABLES.length || STATE_TABLES.some((table) => !Object.hasOwn(stateRecord, table))) {
+const legacyTables = STATE_TABLES.filter(table => table !== 'project_disabled_skills')
+const legacy = Object.keys(stateRecord).length === legacyTables.length && legacyTables.every(table => Object.hasOwn(stateRecord, table))
+if (!legacy && (Object.keys(stateRecord).length !== STATE_TABLES.length || STATE_TABLES.some((table) => !Object.hasOwn(stateRecord, table)))) {
   throw new Error('Event Log contains an unsupported database snapshot.')
 }
 // Exclusive reservation prevents an existing database (including an empty file) from being replaced.
@@ -26,7 +28,7 @@ database.pragma('foreign_keys = OFF')
 const restore = database.transaction(() => {
   for (const table of [...tables].reverse()) database.prepare(`DELETE FROM ${table}`).run()
   for (const table of tables) {
-    const rows = stateRecord[table]
+    const rows = legacy && table === 'project_disabled_skills' ? [] : stateRecord[table]
     if (!Array.isArray(rows)) throw new Error(`Event Log table ${table} is invalid.`)
     const allowedColumns = new Set((database.prepare(`PRAGMA table_info(${table})`).all() as readonly { readonly name: string }[]).map((entry) => entry.name))
     if (table === 'context_items') allowedColumns.add('rowid')

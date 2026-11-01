@@ -76,6 +76,7 @@ export class KernelAdapter implements CapabilityAdapter {
       if (input.name === undefined) return output({ skills: available.map(entry => ({ name: entry.id.slice(6), title: entry.title,
         description: entry.description, loaded: assigned.get(entry.id)?.loaded === true })) })
       const name = text(input.name, 'name')
+      this.store.assertSkillEnabled(invocation.projectId, `skill:${name}`)
       const selected = available.find(entry => entry.id === `skill:${name}`)
       if (selected === undefined) fail('SKILL_NOT_AVAILABLE', 404, 'The Skill is not available to this Agent; list skills first.')
       return this.registry.execute({ ...invocation, capabilityId: selected.id, arguments: {} }).then(result => {

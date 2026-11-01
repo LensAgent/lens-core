@@ -88,7 +88,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const config = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
   config.localPtc = { timeoutMs, maxToolCalls: 8, ...(options.nativeCapabilities === undefined ? {} : { nativeCapabilities: options.nativeCapabilities }) }
   const runtimeConfig = { current: { config, digest: 'test' } }
-  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const registry = new CapabilityRegistry(adapterTarget('node'), id => store.isSkillDisabled(project.id, id))
   const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
   const artifacts = options.image ? new ArtifactStore(root, 'artifacts', store, 'filesystem') : {
     async save(_, attachments) {
@@ -133,7 +133,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
     })
   }
   t.after(async () => { await agents.close(); await calls.close(); scheduler.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
-  options.beforeRun?.({ store, project, agent })
+  options.beforeRun?.({ store, project, agent, registry })
   store.enqueueMessage(project.id, agent.id, 'run local program', undefined, options.authorization === undefined ? undefined
     : { clientId: options.authorization.clientId, key: 'program', operation: 'message', digest: 'program', authorization: options.authorization })
   agents.wake(project.id, agent.id)
@@ -379,6 +379,27 @@ test('PTC-only exposure hides schemas but keeps frozen nested capability access 
   assert.equal(f.rows.find(c => c.source === 'program').outcome, 'success')
 })
 
+
+test('a Skill disabled after the PTC attempt freezes cannot be loaded by its nested Call', async t => {
+  let executions = 0
+  const f = await fixture(t, 'return await tools.skill({name:"fixture"});', { skill: 'read_only', 'skill:fixture': 'read_only' }, 3000, {
+    nativeCapabilities: [],
+    beforeRun({ registry }) {
+      const definition = { id: 'skill:fixture', title: 'Fixture', description: 'Fixture skill', adapterId: 'fixture', kind: 'skill',
+        effect: 'read_only', loadMode: 'deferred', outputLimitBytes: 1024, inputSchema: { type: 'object', properties: {} } }
+      registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: {
+        id: 'fixture', execute: async () => { executions++; return { content: {} } }
+      } })
+    },
+    onRequest({ store, project, requests }) {
+      if (requests.length === 1) store.replaceDisabledSkills(project.id, store.getProject(project.id).revision, ['skill:fixture'])
+    }
+  })
+  const child = f.rows.find(call => call.source === 'program' && call.capability_id === 'skill')
+  assert.equal(child?.outcome, 'failed')
+  assert.equal(f.store.getCall(f.project.id, child.id).result.error_code, 'SKILL_DISABLED')
+  assert.equal(executions, 0)
+})
 
 test('loading a PTC capability affects the next frozen execution set without changing native schemas', async t => {
   const f = await fixture(t, 'return await tools.system_echo({value:17});', {}, 3000, {

@@ -427,6 +427,43 @@ export class Store {
     })
   }
 
+  disabledSkills(projectId: string): readonly string[] {
+    this.getProject(projectId)
+    return this.#all('SELECT capability_id FROM project_disabled_skills WHERE project_id = ? ORDER BY capability_id', projectId)
+      .map(row => String(row.capability_id))
+  }
+
+  isSkillDisabled(projectId: string, capabilityId: string): boolean {
+    return capabilityId.startsWith('skill:') && this.#database.prepare('SELECT 1 FROM project_disabled_skills WHERE project_id = ? AND capability_id = ?')
+      .get(projectId, capabilityId) !== undefined
+  }
+
+  assertSkillEnabled(projectId: string, capabilityId: string): void {
+    if (this.isSkillDisabled(projectId, capabilityId)) fail('SKILL_DISABLED', 403, `Skill ${capabilityId} is disabled for this Project.`)
+  }
+
+  replaceDisabledSkills(projectId: string, expectedRevision: number, capabilityIds: readonly string[]): Document {
+    if (new Set(capabilityIds).size !== capabilityIds.length || capabilityIds.some(id => !/^skill:[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(id))) {
+      fail('INVALID_INPUT', 400, 'disabled_skill_ids must contain distinct Skill capability IDs.')
+    }
+    this.getProject(projectId)
+    const agents = this.#all('SELECT a.id FROM agents a JOIN tasks t ON t.id = a.task_id WHERE t.project_id = ?', projectId)
+      .map(row => String(row.id))
+    return this.#write(projectId, refs(['project', projectId], ...agents.map(agentId => ['agent', agentId] as const)), () => {
+      this.#expect(this.#require('projects', projectId), expectedRevision)
+      this.#database.prepare('DELETE FROM project_disabled_skills WHERE project_id = ?').run(projectId)
+      const insert = this.#database.prepare('INSERT INTO project_disabled_skills(project_id, capability_id) VALUES (?, ?)')
+      const unassign = this.#database.prepare('DELETE FROM capability_assignments WHERE agent_id = ? AND capability_id = ?')
+      for (const capabilityId of capabilityIds) insert.run(projectId, capabilityId)
+      for (const agentId of agents) {
+        this.#deactivateSkillInstructions(agentId, capabilityIds)
+        for (const capabilityId of capabilityIds) unassign.run(agentId, capabilityId)
+      }
+      this.#database.prepare('UPDATE projects SET revision = revision + 1, updated_at = ? WHERE id = ?').run(now(), projectId)
+      return { project_revision: Number(this.#require('projects', projectId).revision), disabled_skill_ids: this.disabledSkills(projectId) }
+    })
+  }
+
   archiveProject(projectId: string, expectedRevision: number, archived: boolean): Document {
     return this.#write(projectId, refs(['project', projectId]), () => {
       this.#expect(this.#require('projects', projectId), expectedRevision)
@@ -1410,6 +1447,7 @@ export class Store {
     return this.#write(projectId, refs(['agent', agentId]), () => {
       const agent = this.#require('agents', agentId)
       this.#ownedTask(String(agent.task_id), projectId)
+      for (const capabilityId of Object.keys(capabilities)) this.assertSkillEnabled(projectId, capabilityId)
       if (String(agent.state) !== 'IDLE') fail('AGENT_BUSY', 409, 'Capability assignment can only change while the Agent is idle.')
       const parentCapabilities = agent.parent_agent_id === null
         ? null
@@ -1439,6 +1477,7 @@ export class Store {
     return this.#write(projectId, refs(['agent', agentId]), () => {
       const agent = this.#require('agents', agentId)
       this.#ownedTask(String(agent.task_id), projectId)
+      if (loaded) this.assertSkillEnabled(projectId, capabilityId)
       if (String(agent.state) !== 'IDLE') fail('AGENT_BUSY', 409, 'Capabilities can only load while the Agent is idle.')
       const assignment = this.#database.prepare('SELECT 1 FROM capability_assignments WHERE agent_id = ? AND capability_id = ?').get(agentId, capabilityId)
       if (assignment === undefined) fail('CAPABILITY_NOT_ASSIGNED', 409, 'The Capability is not assigned to the Agent.')
@@ -1457,6 +1496,7 @@ export class Store {
       const timestamp = now()
       const load = this.#database.prepare('INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) VALUES (?, ?, ?)')
       for (const capabilityId of Object.keys(capabilities)) {
+        this.assertSkillEnabled(projectId, capabilityId)
         if (this.#database.prepare('SELECT 1 FROM capability_assignments WHERE agent_id = ? AND capability_id = ?').get(agentId, capabilityId) === undefined) {
           fail('CAPABILITY_NOT_ASSIGNED', 403, 'The Capability is not assigned to the Agent.')
         }
@@ -3297,6 +3337,7 @@ export class Store {
   #insertAgent(projectId: string, agentId: string, input: AgentCreate, timestamp: string): Document {
     const task = this.#require('tasks', input.taskId)
     owned(task, 'project_id', projectId)
+    for (const capabilityId of Object.keys(input.capabilities)) this.assertSkillEnabled(projectId, capabilityId)
     const session = this.#require('sessions', input.sessionId)
     if (String(session.task_id) !== input.taskId) fail('SESSION_NOT_FOUND', 404, 'The Session does not belong to the Task.')
     let parentCapabilities: ReadonlySet<string> | null = null

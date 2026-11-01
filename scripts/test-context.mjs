@@ -2307,6 +2307,60 @@ test('unavailable Workspace retains the complete Skill catalog without failing n
 })
 
 
+test('Project Skill HTTP settings enforce revision and project permissions during refresh failure', async t => {
+  const f = await fixture(t)
+  const { mkdir, writeFile, rename } = await import('node:fs/promises')
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  const root = f.store.listWorkspaces(f.project.id)[0].paths[0]
+  const workspace = join(root, 'skill-workspace'), offline = join(root, 'offline-workspace')
+  await mkdir(join(workspace, 'skills', 'fixture'), { recursive: true })
+  await writeFile(join(workspace, 'skills', 'fixture', 'SKILL.md'), '# Fixture\nfixture instructions')
+  f.store.createWorkspace(f.project.id, 'skills', [workspace], false)
+  const other = f.store.createProject('other skills', [root])
+  const config = { current: { config: f.config, digest: 'test' } }
+  const models = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }) }
+  const runtimes = new ProjectRuntimes(f.store, config, new Scheduler(f.config.concurrency), {}, models, {}, [], adapterTarget('node'), f.events, f.project.id, () => true)
+  const dependencies = { store: f.store, config, events: f.events, models, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: id => runtimes.get(id), ready: () => ({ mode: 'full', blockers: [] }) }
+  const app = createHarnessServer({ ...dependencies, pair: fixturePair() })
+  const reader = createHarnessServer({ ...dependencies, pair: fixturePair({ permissions: ['project.read'], projectIds: [f.project.id] }) })
+  try {
+    const url = `/api/v1/projects/${f.project.id}/skills`
+    const initial = await app.inject({ url })
+    assert.equal(initial.statusCode, 200, initial.body)
+    const first = initial.json().data
+    assert.deepEqual(first.disabled_skill_ids, [])
+    assert.ok(first.skills.some(skill => skill.capability_id === 'skill:fixture'))
+    f.store.replaceCapabilities(f.project.id, f.agent.id, { skill: 'read_only', 'skill:fixture': 'read_only' }, ['skill:fixture'])
+    runtimes.get(f.project.id).context.prepare(f.project.id, f.agent.id, f.config, 100000, f.profile)
+    f.turn('History survives disabling')
+    const denied = await reader.inject({ method: 'PUT', url, payload: { disabled_skill_ids: ['skill:fixture'], expected_project_revision: first.project_revision } })
+    assert.equal(denied.statusCode, 403)
+    assert.equal((await reader.inject({ url: `/api/v1/projects/${other.id}/skills` })).statusCode, 403)
+    await rename(workspace, offline)
+    const updated = await app.inject({ method: 'PUT', url, payload: { disabled_skill_ids: ['skill:fixture', 'skill:missing'], expected_project_revision: first.project_revision } })
+    assert.equal(updated.statusCode, 200, updated.body)
+    assert.deepEqual(updated.json().data.disabled_skill_ids, ['skill:fixture', 'skill:missing'])
+    assert.equal(runtimes.get(f.project.id).registry.list().some(skill => skill.id === 'skill:fixture'), false)
+    assert.deepEqual(f.store.disabledSkills(other.id), [])
+    f.config.roles.agent.capabilities = ['skill:fixture']
+    const created = await app.inject({ method: 'POST', url: `/api/v1/tasks/${f.agent.task_id}/agents`, payload: { name: 'new agent' } })
+    assert.equal(created.statusCode, 201, created.body)
+    assert.equal(f.store.listCapabilities(f.project.id, created.json().data.agent_id).some(item => item.capability_id === 'skill:fixture'), false)
+    const source = f.store.contextSource(f.project.id, f.agent.id)
+    const fork = f.store.createContextFork(f.project.id, f.agent.id, {
+      throughTurnGroupId: source.items.find(item => item.role === 'user').turn_group_id,
+      expectedContextRevision: f.store.getAgent(f.project.id, f.agent.id).context_revision,
+      name: 'fork', model: 'openai/gpt-5', modelReasoningEffort: 'none'
+    })
+    assert.equal(f.store.listCapabilities(f.project.id, fork.id).some(item => item.capability_id === 'skill:fixture'), false)
+    assert.equal(f.store.contextSource(f.project.id, fork.id).items.some(item => String(item.content).includes('fixture instructions')), false)
+    const conflict = await app.inject({ method: 'PUT', url, payload: { disabled_skill_ids: [], expected_project_revision: first.project_revision } })
+    assert.equal(conflict.statusCode, 409)
+    assert.deepEqual((await app.inject({ url })).json().data.disabled_skill_ids, ['skill:fixture', 'skill:missing'])
+  } finally { await app.close(); await reader.close(); await runtimes.close() }
+})
+
 test('Agents, subagents and forks inherit current Project Workspaces without a binding', async t => {
   const f = await fixture(t)
   const original = f.store.defaultWorkspace(f.project.id)
