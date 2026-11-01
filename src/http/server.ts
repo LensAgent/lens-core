@@ -1266,6 +1266,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     provider_model_catalog_supported: true,
     community_model_catalog_supported: true,
     turn_effects_supported: true,
+    directory_snapshot_paging_supported: true,
     initial_prompt_defaults_supported: true,
     initial_prompt_default_version: dependencies.config.current.config.userPrompts?.initial?.content
       ? dependencies.config.current.config.userPrompts.initial.version : null,

@@ -545,6 +545,8 @@ test('Executor file reads forward range controls and retain continuation metadat
   const registry = new CapabilityRegistry(adapterTarget('node'))
   const adapter = executorFixture(async (method, request) => {
     requests.push({ method, request })
+    if (request.directory_nul_delimited) return { content: 'x\0', offset: 127, next_offset: 129, size_bytes: 129,
+      truncated: false, eof: true, kind: 'directory', total_entries: 1, directory_digest: 'a'.repeat(64) }
     return { content: 'page', offset: 123, next_offset: 127, size_bytes: 200, truncated: true, eof: false, kind: 'file', total_entries: 0 }
   })
   registry.register(executorCapabilities(adapter).find(capability => capability.definition.id === 'read_file'))
@@ -565,6 +567,11 @@ test('Executor file reads forward range controls and retain continuation metadat
   assert.equal(requests[1].request.start_line, 1)
   assert.equal(requests[1].request.max_bytes, 65536)
   assert.equal(requests[1].request.max_lines, 2000)
+  const directory = await read({ offset: 127, directory_nul_delimited: true, directory_digest: 'a'.repeat(64) })
+  assert.equal(requests[2].request.directory_nul_delimited, true)
+  assert.equal(requests[2].request.directory_digest, 'a'.repeat(64))
+  assert.equal(directory.content.content, 'x\0')
+  assert.equal(directory.content.directory_digest, 'a'.repeat(64))
 })
 
 test('history pagination honors compressed overrides and legacy Result formats are rejected', async t => {

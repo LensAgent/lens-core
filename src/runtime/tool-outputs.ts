@@ -101,7 +101,7 @@ export const executorOutputs = {
     truncated: Type.Boolean(), next_page: count, evidence: Type.Optional(Type.Union([evidence, Type.Null()])) }),
   read_file: ToolObject({ content: text, truncated: Type.Boolean(), offset: count, next_offset: count,
     eof: Type.Boolean(), size_bytes: count, kind: StringEnum(['file', 'directory']), total_entries: count,
-    evidence: Type.Optional(Type.Union([evidence, Type.Null()])) }),
+    evidence: Type.Optional(Type.Union([evidence, Type.Null()])), directory_digest: Type.Optional(text) }),
   view_image: ToolObject({ path: id, media_type: id, size_bytes: count, evidence: Type.Optional(evidence) }),
   edit_file: fileChange,
   patch_file: fileChange,

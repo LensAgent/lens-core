@@ -125,7 +125,9 @@ export const executorInputs = {
       description: 'Maximum lines or directory entries to return. Omit for 2000.' })),
     max_bytes: Type.Optional(Type.Integer({ minimum: 4, maximum: 262144,
       description: 'Maximum UTF-8 bytes to return. Omit for 65536 bytes.' })),
-    offset
+    offset,
+    directory_nul_delimited: Type.Optional(Type.Boolean({ description: 'For a directory, separate names with NUL bytes so names can contain newlines. Continuation requires directory_digest.' })),
+    directory_digest: Type.Optional(Type.String({ pattern: '^[0-9a-f]{64}$', description: 'Digest returned by a previous NUL-delimited directory page.' }))
   }, { not: { properties: { start_line: { minimum: 2 }, offset: { minimum: 1 } }, required: ['start_line', 'offset'] } }),
   view_image: ToolObject({ path: workspacePath }),
   edit_file: ToolObject({

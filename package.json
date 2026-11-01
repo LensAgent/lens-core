@@ -27,7 +27,7 @@
     "component": "lens-core",
     "protocols": {
       "facet-core-api": 7,
-      "core-executor-rpc": 18
+      "core-executor-rpc": 19
     }
   },
   "files": [
