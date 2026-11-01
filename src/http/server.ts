@@ -378,6 +378,26 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.projectDetail(param(request, 'project_id')) }))
   route('GET', '/api/v1/projects/:project_id/worktrees', (request) => ({ data: dependencies.store.listGitWorktrees(param(request, 'project_id'), page(request)) }))
   route('GET', '/api/v1/projects/:project_id/worktrees/:call_id', (request) => ({ data: dependencies.store.getGitWorktree(param(request, 'project_id'), param(request, 'call_id')) }))
+  route('GET', '/api/v1/projects/:project_id/worktrees/:call_id/status', async (request, reply) => {
+    const projectId = param(request, 'project_id'), callId = param(request, 'call_id')
+    const binding = (): { readonly workspaceId: string; readonly roots: readonly string[]; readonly executorId: string; readonly path: string } => {
+      const worktree = dependencies.store.getGitWorktree(projectId, callId)
+      const workspaceId = stringValue(worktree.source_workspace_id)
+      const source = dependencies.store.getWorkspace(projectId, workspaceId)
+      const destination = dependencies.store.getWorkspace(projectId, stringValue(worktree.target_workspace_id))
+      const sourceRoot = stringValue(worktree.source_root), targetRoot = stringValue(worktree.target_root), executorId = stringValue(worktree.executor_id)
+      if (worktree.state !== 'created' || source.executor_id !== executorId || destination.executor_id !== executorId
+        || !Array.isArray(source.paths) || !source.paths.includes(sourceRoot)
+        || !Array.isArray(destination.paths) || !destination.paths.includes(targetRoot)) {
+        fail('WORKTREE_BINDING_CHANGED', 409, 'The registered Workspace roots or Executor have changed.')
+      }
+      return { workspaceId, roots: [sourceRoot, targetRoot], executorId, path: stringValue(worktree.path) }
+    }
+    const selected = binding()
+    const status = await projectExecutorOperation(() => endpoint(selected.executorId).getWorktreeStatus(projectId, selected.workspaceId, selected.roots, selected.path, clientSignal(request, reply)))
+    binding()
+    return { data: status }
+  })
   route('PATCH', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.updateProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), text(body(request).name, 'name', 256), body(request).max_subagent_depth === undefined ? undefined : integer(body(request).max_subagent_depth, 'max_subagent_depth')) }))
   route('GET', '/api/v1/projects/:project_id/skills', (request) => {
     const projectId = param(request, 'project_id')

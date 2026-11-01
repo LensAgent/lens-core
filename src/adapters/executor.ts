@@ -59,7 +59,7 @@ const coreBootId = randomUUID()
 const executorAuthority = new AsyncLocalStorage<{ readonly authority?: RunAuthority; readonly invocation?: CapabilityInvocation; readonly service?: boolean }>()
 const rpcPermissions: Readonly<Record<string, AccessPermission>> = {
   readPdf: 'file.read', readFile: 'file.read', viewImage: 'file.read', glob: 'file.read', grep: 'file.read', browseProject: 'file.read',
-  editFile: 'file.write', patchFile: 'file.write', revertCall: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listShells: 'process.execute', createWorktree: 'process.execute',
+  editFile: 'file.write', patchFile: 'file.write', revertCall: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listShells: 'process.execute', createWorktree: 'process.execute', getWorktreeStatus: 'process.execute',
   queryTaskAudit: 'project.read', deleteCallHistory: 'runtime.manage', listAllowedParent: 'project.write', validateWorkspacePaths: 'project.write', openInFileManager: 'project.read', chooseWorkspaceFolder: 'project.write'
 }
 interface GrantLease { readonly id: string; readonly scope: string; readonly epoch: number; readonly authority?: RunAuthority; readonly permission: AccessPermission; readonly projectId: string; expiresAt: number }
@@ -175,6 +175,18 @@ export class ExecutorClient implements CapabilityAdapter {
       return { id: entry.id, kind: entry.kind, executable: entry.executable }
     })
     return { shells, truncated: response.truncated }
+  }
+
+  async getWorktreeStatus(projectId: string, workspaceId: string, workspacePaths: readonly string[], path: string, signal?: AbortSignal): Promise<Json> {
+    const response = object(await this.call('getWorktreeStatus', { project_id: projectId, workspace_id: workspaceId, workspace_paths: workspacePaths, path }, 65000, signal))
+    if (response.path !== path || typeof response.branch !== 'string' || typeof response.commit !== 'string'
+      || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(response.commit) || typeof response.detached !== 'boolean'
+      || typeof response.locked !== 'boolean' || typeof response.has_changes !== 'boolean'
+      || (!response.detached && response.branch.length === 0)) {
+      fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Worktree status.')
+    }
+    return { path: response.path, branch: response.branch, commit: response.commit,
+      detached: response.detached, locked: response.locked, has_changes: response.has_changes }
   }
 
   async validatePaths(paths: readonly string[], signal?: AbortSignal, createIfMissing = false): Promise<Json> {
@@ -309,7 +321,8 @@ export class ExecutorClient implements CapabilityAdapter {
     const projectId = invocation?.projectId ?? (typeof request.project_id === 'string' ? request.project_id : metadataValue(audit, 'x-lens-project-id'))
     const checkAuthority = (authority: RunAuthority): RunAuthority => {
       const checked = this.#checkAuthority(authority, permission, projectId)
-      return method === 'createWorktree' ? this.#checkAuthority(checked, 'file.write', projectId) : checked
+      if (method === 'createWorktree') return this.#checkAuthority(checked, 'file.write', projectId)
+      return method === 'getWorktreeStatus' ? this.#checkAuthority(checked, 'file.read', projectId) : checked
     }
     const current = context.authority === undefined ? undefined : checkAuthority(context.authority)
     const scope = current?.clientId ?? `core-service:${coreBootId}`, epoch = current?.policyRevision ?? 0

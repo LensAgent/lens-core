@@ -6,6 +6,7 @@ export function routePermissions(method: string, path: string): readonly AccessP
   if (path === '/api/v1/access' || path === '/api/v1/openapi.json') return []
   if (path === '/api/v1/config/options') return ['project.read']
   if (path.endsWith('/workspaces/:workspace_id/shells')) return ['project.read', 'process.execute']
+  if (path.endsWith('/worktrees/:call_id/status')) return ['project.read', 'file.read', 'process.execute']
   if (path.startsWith('/api/v1/config/files')) return read ? ['config.read', 'credential.reveal', 'pair.manage'] : ['config.write', 'pair.manage']
   if (path.startsWith('/api/v1/config')) return read ? ['config.read', 'credential.reveal'] : ['config.write']
   if (path.startsWith('/api/v1/runtime/') && path !== '/api/v1/runtime/operations') return ['runtime.manage']
