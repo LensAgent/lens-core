@@ -422,6 +422,28 @@ export class Store {
     return doc(this.#require('projects', projectId))
   }
 
+  getProviderModelCatalog(providerId: string): Document | null {
+    const row = this.#database.prepare('SELECT * FROM provider_model_catalogs WHERE provider_id = ?').get(providerId) as Row | undefined
+    return row === undefined ? null : doc(row)
+  }
+
+  saveProviderModelCatalog(projectId: string, providerId: string, adapter: string, configDigest: string,
+    modelIds: readonly string[], expectedRevision: number | null): Document {
+    return this.#write(projectId, [], () => {
+      const current = this.getProviderModelCatalog(providerId)
+      if ((current === null ? null : current.revision) !== expectedRevision) {
+        fail('MODEL_CATALOG_REFRESH_CONFLICT', 409, 'The Provider model catalog changed during refresh.')
+      }
+      const revision = expectedRevision === null ? 0 : expectedRevision + 1
+      this.#database.prepare(`INSERT INTO provider_model_catalogs(provider_id, config_digest, adapter, content_digest, model_ids_json, revision, fetched_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider_id) DO UPDATE SET config_digest = excluded.config_digest,
+          adapter = excluded.adapter, content_digest = excluded.content_digest, model_ids_json = excluded.model_ids_json,
+          revision = excluded.revision, fetched_at = excluded.fetched_at`)
+        .run(providerId, configDigest, adapter, digest({ provider_id: providerId, model_ids: modelIds }), JSON.stringify(modelIds), revision, now())
+      return this.getProviderModelCatalog(providerId) as Document
+    })
+  }
+
   listGitWorktrees(projectId: string, options: PageOptions): Page<Document> {
     this.getProject(projectId)
     return this.#page('SELECT * FROM git_worktrees WHERE project_id = ?', [projectId], options, 'created_at DESC, call_id DESC')
