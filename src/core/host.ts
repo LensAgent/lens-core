@@ -175,11 +175,15 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   // blocker codes at PAIR_FILE_INVALID, MIGRATION_FAILED, RECOVERY_INCOMPLETE and STORE_UNAVAILABLE,
   // so `mcp:<id>` was never a documented reason to be unready.
   const degradedMcpServers: string[] = []
+  const mcpDiscovery: Record<string, { state: 'succeeded' | 'failed'; tool_count: number | null; error_code?: string }> = {}
   for (const [serverId, serverConfig] of Object.entries(config.current.config.mcpServers ?? {})) {
     try {
-      sharedCapabilities.push(...await mcpCapabilities(serverId, serverConfig))
+      const discovered = await mcpCapabilities(serverId, serverConfig)
+      sharedCapabilities.push(...discovered)
+      mcpDiscovery[serverId] = { state: 'succeeded', tool_count: discovered.length }
     } catch (error) {
       degradedMcpServers.push(serverId)
+      mcpDiscovery[serverId] = { state: 'failed', tool_count: null, error_code: errorCode(error) }
       observability.record('mcp', 'discover', 'failed', 0, { server_id: serverId, error_code: errorCode(error) })
     }
   }
@@ -236,6 +240,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     ...(localExecutor ? { localExecutor } : {}),
     defaultProjectId,
     authorizationStatus: () => ({ applied_revision: pair.metadataRevision, revocations: Object.fromEntries(revocations) }),
+    mcpDiscovery,
     ready: () => {
       const current = [...blockers, ...(eventLog?.failed === true ? ['event_log'] : [])]
       return { mode: current.length === 0 ? 'full' : 'health_only', blockers: current }

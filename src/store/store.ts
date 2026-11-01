@@ -1451,6 +1451,14 @@ export class Store {
     `, agentId).map(doc)
   }
 
+  activeAttemptCapabilities(projectId: string, agentId: string): { readonly attemptId: string; readonly capabilityIds: readonly string[] } | null {
+    this.getAgent(projectId, agentId)
+    const attempt = this.#database.prepare("SELECT id FROM model_attempts WHERE agent_id = ? AND kind = 'agent' AND state IN ('PREPARED', 'RUNNING') ORDER BY rowid DESC LIMIT 1").get(agentId) as Row | undefined
+    if (attempt === undefined) return null
+    const attemptId = String(attempt.id)
+    return { attemptId, capabilityIds: this.#all('SELECT capability_id FROM attempt_capabilities WHERE attempt_id = ? ORDER BY ordinal', attemptId).map(row => String(row.capability_id)) }
+  }
+
   skillSnapshotDigests(projectId: string): readonly Document[] {
     this.getProject(projectId)
     return this.#all(`SELECT DISTINCT a.id AS agent_id, l.capability_id,

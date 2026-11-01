@@ -47,6 +47,7 @@ interface Dependencies {
   readonly ready: () => { readonly mode: 'health_only' | 'full'; readonly blockers: readonly string[] }
   readonly requestShutdown: () => void
   readonly authorizationStatus?: () => Json
+  readonly mcpDiscovery?: Readonly<Record<string, { readonly state: 'succeeded' | 'failed'; readonly tool_count: number | null; readonly error_code?: string }>>
 }
 
 interface RequestContext {
@@ -256,7 +257,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
 
   route('GET', '/api/v1/openapi.json', () => openapi(specs, dependencies.pair.cookieName))
-  route('GET', '/api/v1/config', () => ({ data: dependencies.config.document(), meta: configMeta(dependencies) }))
+  route('GET', '/api/v1/config', () => ({ data: { ...dependencies.config.document(), ...(dependencies.mcpDiscovery === undefined ? {} : { mcp_discovery: dependencies.mcpDiscovery }) }, meta: configMeta(dependencies) }))
   route('POST', '/api/v1/config/validate', (request) => {
     const source = text(body(request).content, 'content', 4 * 1024 * 1024)
     return { data: dependencies.config.validate(source) as unknown as Json }
@@ -264,7 +265,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('PUT', '/api/v1/config', async (request) => {
     const input = body(request)
     await dependencies.config.replace(text(input.content, 'content', 4 * 1024 * 1024), text(input.expected_file_digest, 'expected_file_digest'), () => dependencies.pair.requireStrong(request.headers))
-    return { data: dependencies.config.document(), meta: configMeta(dependencies) }
+    return { data: { ...dependencies.config.document(), ...(dependencies.mcpDiscovery === undefined ? {} : { mcp_discovery: dependencies.mcpDiscovery }) }, meta: configMeta(dependencies) }
   })
   route('GET', '/api/v1/access', (request) => {
     const authority = requestAuthority(request)
@@ -541,7 +542,18 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('POST', '/api/v1/agents/:agent_id/pending-messages/reorder', (request) => ({ data: dependencies.store.reorderPending(project(request), param(request, 'agent_id'), strings(body(request).ids, 'ids')) }))
 
-  route('GET', '/api/v1/agents/:agent_id/capabilities', (request) => ({ data: dependencies.store.listCapabilities(project(request), param(request, 'agent_id')) }))
+  route('GET', '/api/v1/agents/:agent_id/capabilities', (request) => {
+    const projectId = project(request), agentId = param(request, 'agent_id')
+    const registry = dependencies.runtime(projectId).registry
+    const attempt = dependencies.store.activeAttemptCapabilities(projectId, agentId)
+    return { data: dependencies.store.listCapabilities(projectId, agentId).map(assignment => {
+      const capabilityId = stringValue(assignment.capability_id)
+      const definition = registry.find(capabilityId)
+      return { ...assignment, discovered: definition !== undefined, available: definition !== undefined && registry.available(capabilityId),
+        load_mode: definition?.loadMode ?? null, in_current_attempt: attempt === null ? null : attempt.capabilityIds.includes(capabilityId),
+        current_attempt_id: attempt?.attemptId ?? null }
+    }) }
+  })
   route('POST', '/api/v1/agents/:agent_id/capabilities/refresh', (request) => ({ data: refreshCapabilities(dependencies, project(request), param(request, 'agent_id')) }))
   route('POST', '/api/v1/agents/:agent_id/capabilities/load', (request) => ({ data: dependencies.store.setCapabilityLoaded(project(request), param(request, 'agent_id'), text(body(request).capability_id, 'capability_id'), true) }))
   route('POST', '/api/v1/agents/:agent_id/capabilities/unload', (request) => ({ data: dependencies.store.setCapabilityLoaded(project(request), param(request, 'agent_id'), text(body(request).capability_id, 'capability_id'), false) }))
