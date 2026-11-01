@@ -144,7 +144,7 @@ export const executorInputs = {
   patch_file: ToolObject({ path: workspacePath, patch: identifier('Contextual update hunks beginning with @@. Preserve whitespace; at most 128 hunks and 8 MiB of UTF-8 bytes.') }),
   glob: ToolObject({
     pattern: identifier('Wildcard pattern selecting files under the search directory.'),
-    path: searchPath, include_hidden: includeHidden, max_results: maxResults
+    path: searchPath, include_hidden: includeHidden, include_ignored: Type.Optional(Type.Boolean({ description: 'Include files excluded by Workspace .gitignore rules. Hidden files still require include_hidden. Omit for false.' })), max_results: maxResults
   }),
   grep: ToolObject({
     pattern: identifier('Search expression; interpreted as literal text only when literal is true.'),
@@ -152,7 +152,7 @@ export const executorInputs = {
     glob: Type.Optional(identifier('Wildcard filter for searched files. Omit to search all eligible files.')),
     literal: Type.Optional(Type.Boolean({ description: 'Interpret pattern as literal text. Omit for false (regular expression).' })),
     case_sensitive: Type.Optional(Type.Boolean({ description: 'Match case exactly. Omit for true.' })),
-    include_hidden: includeHidden, max_results: maxResults,
+    include_hidden: includeHidden, include_ignored: Type.Optional(Type.Boolean({ description: 'Include files excluded by Workspace .gitignore rules. Hidden files still require include_hidden. Omit for false.' })), max_results: maxResults,
     max_bytes_per_file: Type.Optional(Type.Integer({ minimum: 4, maximum: 10485760,
       description: 'Maximum bytes scanned per file. Omit for 1048576 bytes. Larger files make the result incomplete.' }))
   }),

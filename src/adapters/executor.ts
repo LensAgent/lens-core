@@ -261,13 +261,14 @@ export class ExecutorClient implements CapabilityAdapter {
     if (capabilityId === 'patch_file') return this.#fileChange('patchFile', {
       ...common, ...change, path: string(input.path), patch: bounded(string(input.patch), 'patch')
     }, invocation.signal, audit)
-    if (capabilityId === 'glob') return result(await call('glob', { ...common, pattern: string(input.pattern), path: input.path ?? '.', include_hidden: input.include_hidden === true, max_results: input.max_results ?? 1000 }, 30000, invocation.signal))
+    if (capabilityId === 'glob') return result(await call('glob', { ...common, pattern: string(input.pattern), path: input.path ?? '.', include_hidden: input.include_hidden === true, include_ignored: input.include_ignored === true, max_results: input.max_results ?? 1000 }, 30000, invocation.signal))
     if (capabilityId === 'grep') return result(await call('grep', {
       ...common,
       pattern: string(input.pattern),
       path: input.path ?? '.',
       glob: input.glob ?? '',
       include_hidden: input.include_hidden === true,
+      include_ignored: input.include_ignored === true,
       literal: input.literal === true,
       case_insensitive: input.case_sensitive === false,
       max_results: input.max_results ?? 1000,
@@ -490,8 +491,8 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only'),
   definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded for revert_call.', 'workspace_write'),
   definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write'),
-  definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern.', 'read_only'),
-  definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only'),
+  definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read.', 'read_only'),
+  definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only'),
   definition('terminal_command_run', 'Run command', 'Run an executable directly, or pass one complete script to an explicitly selected Shell preset on the Workspace Executor. Shell mode does not accept separate args. Workspace, execution authorization, timeout and output limits still apply.', 'full')
 ]
 
