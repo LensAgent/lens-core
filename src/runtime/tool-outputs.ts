@@ -105,9 +105,10 @@ export const executorOutputs = {
   view_image: ToolObject({ path: id, media_type: id, size_bytes: count, evidence: Type.Optional(evidence) }),
   edit_file: fileChange,
   patch_file: fileChange,
-  glob: ToolObject({ matches: Type.Array(text), count, truncated: Type.Boolean() }),
+  glob: ToolObject({ matches: Type.Array(text), count, truncated: Type.Boolean(),
+    gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
   grep: ToolObject({ matches: Type.Array(ToolObject({ path: text, line: Type.Integer({ minimum: 1 }), text })),
-    count, truncated: Type.Boolean() }),
+    count, truncated: Type.Boolean(), gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
   terminal_command_run: ToolObject({ exit_code: Type.Integer(), signal: text, stdout: text, stderr: text,
     duration_ms: count, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean() })
 } as const satisfies Record<keyof typeof executorInputs, TSchema>

@@ -4,6 +4,7 @@ import { ExecutorRouter } from '../src/adapters/executor-router.ts'
 import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
 import { adapterTarget, capabilityManifest } from '../src/runtime/manifests.ts'
 import { executorInputs, kernelInputs, routedExecutorInputs } from '../src/runtime/tool-inputs.ts'
+import { executorOutputs } from '../src/runtime/tool-outputs.ts'
 import { structuredOutput } from '../src/runtime/tool-schema.ts'
 
 function tool(inputSchema, outputSchema, execute) {
@@ -40,6 +41,16 @@ test('Registry reports invalid successful output and preserves explicit tool fai
   await assert.rejects(invoke({}), { code: 'RESULT_NORMALIZATION_FAILED' })
   output = structuredOutput({ message: 'Tool failed.' }, { outcome: 'failed', errorCode: 'FIXTURE_FAILED' })
   assert.deepEqual(await invoke({}), { content: { message: 'Tool failed.' }, outcome: 'failed', errorCode: 'FIXTURE_FAILED' })
+})
+
+test('search outputs retain gitignore status through Registry validation', async () => {
+  for (const name of ['glob', 'grep']) {
+    const result = { matches: [], count: 0, truncated: false, gitignore_status: 'not_applicable', gitignore_path_ignored: false }
+    const invoke = tool({}, executorOutputs[name], async () => structuredOutput(result))
+    assert.deepEqual((await invoke({})).content, result)
+    result.gitignore_status = 'unexpected'
+    await assert.rejects(invoke({}), { code: 'RESULT_NORMALIZATION_FAILED' })
+  }
 })
 
 test('list_workspaces preserves named Executor IDs through Registry validation', async () => {
