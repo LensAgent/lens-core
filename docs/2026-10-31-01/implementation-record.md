@@ -85,6 +85,10 @@ C4：Core eb9e10e9576d3130e7049f2277e997607df1e1de、Facet 215f65385abfdad1f7e69
 
 验证：Core Context 完整测试 95/95，Facet 完整测试 271 通过、12 跳过；随后新增的响应未知与显式重试路径在 Facet 定向测试 11/11 中通过。两仓 typecheck、修改文件 ESLint、12/12 真实 HTTP 契约和构建后 BetterLeaks 通过。Core HTTP 测试覆盖分页、完整/未完成/锁定组、旧 revision、根与子 Fork、原 Context 和工作区不变；Facet 测试覆盖重复提交、切换项目/Session、冲突与重试。浏览器使用隔离数据实际创建根 Fork 并检查导航，另以校验失败确认原会话和未发送草稿保留；没有调用真实 Provider 或发布新包。
 
+C5a：Facet 0be8be302c896de0d3ab49d38216ab944c1c8260、Launcher f76a963915349251ff4e874bc515fd8260cd188a。Calls 界面对已加载的文件操作按 Workspace 分组，分别调用现有只读预览并确认执行；不提供强制覆盖。执行通过当前用户的直接 Call 和现有权限链，显示 Call 状态及 Executor 历史 COMMITTED/ABORTED/UNKNOWN，响应丢失时同一选择复用幂等键。跨 Workspace 不作为原子操作；预览不覆盖终端等外部副作用。文件内容差异及配套 RPC 尚属 C5b。
+
+验证：Facet 全量测试 285 通过、12 跳过，typecheck、修改文件 ESLint、12/12 配套 HTTP 契约和构建后 BetterLeaks 通过；浏览器使用隔离的模拟授权和模拟回退结果核对选择、预览、确认和状态。Launcher 夹具用先前固定的 Core bafae3a、Facet 01bc900、Executor a87283e 本地包与真实 HTTP/gRPC 进程，验证多文件、外部修改后拒绝执行、无历史/缺记录、跨 Workspace 拒绝、回退自身和预览后撤权；Executor 同一源码版本的现有故障注入测试 6/6 覆盖第二文件失败及写入前撤权。真实组件结果不代表最新 Facet 界面已装包验收，也未覆盖远程 TLS 或真实 Provider。
+
 ## 尚未验收的边界
 
 - Core 工作流默认 Facet 82863d97 仍为可远程检出的旧支持基线，其合同没有新增阈值断言；新 Facet 提交可获取后，须用显式完整 SHA 验证候选，再推进支持固定值。不能把当前默认 Core CI 声称为新增 12 项覆盖。
