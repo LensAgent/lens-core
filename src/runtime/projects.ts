@@ -12,7 +12,7 @@ import { CallRuntime } from './calls.js'
 import { ContextEngine } from './context.js'
 import { AgentRuntime } from './agent.js'
 import { KernelAdapter, kernelCapabilities } from './kernel-capabilities.js'
-import { workspaceSkills } from './skills.js'
+import { scanWorkspaceSkills, type SkillIssue, type SkillSource } from './skills.js'
 import { webCapabilities } from '../adapters/web.js'
 import { coreManifests, manifestSetDigest, type AdapterTarget } from './manifests.js'
 import type { EventBus } from './events.js'
@@ -27,6 +27,7 @@ export interface ProjectRuntime {
   contractDigest(): string
   capabilitiesDigest(): string
   refreshSkills(): void
+  skillDiscovery(): { readonly available: boolean; readonly sources: Readonly<Record<string, SkillSource>>; readonly issues: readonly SkillIssue[] }
 }
 
 export class ProjectRuntimes {
@@ -129,6 +130,8 @@ export class ProjectRuntimes {
     )
     for (const capability of kernelCapabilities(kernel)) registry.register(capability)
     const definitionsDigest = (): string => digest(JSON.parse(JSON.stringify(registry.list())) as Json)
+    let skillSnapshots: ReadonlyMap<string, RegisteredCapability> = new Map()
+    let discovery: ReturnType<ProjectRuntime['skillDiscovery']> = { available: true, sources: {}, issues: [] }
     const refreshSkills = (): void => {
       const previous = definitionsDigest()
       const paths = this.store.listWorkspaces(projectId).flatMap((workspace) => {
@@ -137,9 +140,13 @@ export class ProjectRuntimes {
       })
       let skills: readonly RegisteredCapability[]
       try {
-        skills = workspaceSkills(paths)
+        const scan = scanWorkspaceSkills(paths, skillSnapshots)
+        skills = scan.capabilities
+        skillSnapshots = scan.snapshots
+        discovery = { available: true, sources: scan.sources, issues: scan.issues }
       } catch {
         // Keep the last complete catalog when a Workspace temporarily becomes inaccessible.
+        discovery = { ...discovery, available: false }
         this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'skill_refresh_failed', component: 'capabilities', message: 'Workspace Skills could not be refreshed; the previous catalog remains active.' })
         return
       }
@@ -161,6 +168,7 @@ export class ProjectRuntimes {
       context,
       agents,
       refreshSkills,
+      skillDiscovery: () => discovery,
       capabilitiesDigest: definitionsDigest,
       contractDigest
     }

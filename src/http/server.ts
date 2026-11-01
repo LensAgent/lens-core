@@ -828,10 +828,21 @@ function createAgent(dependencies: Dependencies, projectId: string, taskId: stri
 function projectSkills(dependencies: Dependencies, projectId: string): Readonly<Record<string, Json>> {
   const project = dependencies.store.getProject(projectId)
   if (typeof project.revision !== 'number') fail('DATABASE_CORRUPT', 503, 'The Project revision is invalid.')
-  const skills = dependencies.runtime(projectId).registry.discoveredSkills().map(definition => ({
-    capability_id: definition.id, name: definition.title, description: definition.description
-  }))
-  return { project_revision: project.revision, disabled_skill_ids: dependencies.store.disabledSkills(projectId), skills }
+  const runtime = dependencies.runtime(projectId)
+  const discovery = runtime.skillDiscovery()
+  const skills = runtime.registry.discoveredSkills().map(definition => {
+    const source = discovery.sources[definition.id]
+    return { capability_id: definition.id, name: definition.title, description: definition.description,
+      ...(source === undefined ? {} : { source: { workspace_index: source.workspace_index, path: source.path } }) }
+  })
+  const issues = discovery.issues.map(issue => ({ code: issue.code,
+    source: { workspace_index: issue.source.workspace_index, path: issue.source.path },
+    ...(issue.retained === undefined ? {} : { retained: issue.retained }),
+    ...(issue.reason === undefined ? {} : { reason: issue.reason }),
+    ...(issue.capability_id === undefined ? {} : { capability_id: issue.capability_id }),
+    ...(issue.selected_source === undefined ? {} : { selected_source: { workspace_index: issue.selected_source.workspace_index, path: issue.selected_source.path } }) }))
+  return { project_revision: project.revision, disabled_skill_ids: dependencies.store.disabledSkills(projectId), skills,
+    discovery_available: discovery.available, issues }
 }
 
 function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 'agent' | 'subagent', input: Readonly<Record<string, unknown>>): {
@@ -1443,9 +1454,11 @@ function responses(method: string, path: string): Json {
   if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
   if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
   if (path === '/api/v1/projects/:project_id/skills') {
-    const item = objectSchema({ capability_id: stringSchema, name: stringSchema, description: { type: 'string' } }, ['capability_id', 'name', 'description'])
+    const source = objectSchema({ workspace_index: { type: 'integer', minimum: 1 }, path: stringSchema }, ['workspace_index', 'path'])
+    const item = objectSchema({ capability_id: stringSchema, name: stringSchema, description: { type: 'string' }, source }, ['capability_id', 'name', 'description'])
+    const issue = objectSchema({ code: stringSchema, source, retained: booleanSchema, reason: stringSchema, capability_id: stringSchema, selected_source: source }, ['code', 'source'])
     const data = objectSchema({ project_revision: revisionSchema, disabled_skill_ids: { type: 'array', items: stringSchema },
-      skills: { type: 'array', items: item } }, ['project_revision', 'disabled_skill_ids', 'skills'])
+      skills: { type: 'array', items: item }, discovery_available: booleanSchema, issues: { type: 'array', items: issue } }, ['project_revision', 'disabled_skill_ids', 'skills'])
     const schema = objectSchema({ data, correlation_id: stringSchema, meta: { type: 'object', additionalProperties: true } }, ['data', 'correlation_id'])
     return { '200': { description: 'Project Skill availability and disabled identifiers', content: { 'application/json': { schema } } }, ...errors }
   }
