@@ -433,17 +433,26 @@ export class Store {
     return doc(row)
   }
 
-  createProject(name: string, paths: readonly string[], executorId: string = 'remote'): Document {
+  createProject(name: string, paths: readonly string[], executorId: string = 'remote', worktree?: { readonly projectId: string; readonly callId: string }): Document {
     const projectId = id('project')
     const workspaceId = id('workspace')
     const timestamp = now()
     return this.#write(projectId, refs(['project', projectId], ['workspace', workspaceId]), () => {
+      if (worktree !== undefined) {
+        const origin = this.getGitWorktree(worktree.projectId, worktree.callId)
+        if (origin.state !== 'created' || origin.derived_project_id !== null || origin.executor_id !== executorId
+          || paths.length !== 1 || origin.path !== paths[0]) {
+          fail('WORKTREE_PROJECT_CONFLICT', 409, 'The Worktree is unavailable, already linked, or does not match this Project.')
+        }
+      }
       this.#database.prepare(`INSERT INTO projects(id, name, archived_at, revision, created_at, updated_at) VALUES (?, ?, NULL, 0, ?, ?)`)
         .run(projectId, name, timestamp, timestamp)
       this.#database.prepare(`INSERT INTO workspaces(id, project_id, name, is_default, revision, created_at, updated_at) VALUES (?, ?, 'Default', 1, 0, ?, ?)`)
         .run(workspaceId, projectId, timestamp, timestamp)
       this.#replaceWorkspacePaths(workspaceId, paths)
       this.#database.prepare('UPDATE workspaces SET executor_ref = ? WHERE id = ?').run(executorId, workspaceId)
+      if (worktree !== undefined) this.#database.prepare(`UPDATE git_worktrees SET derived_project_id = ?, revision = revision + 1, updated_at = ?
+        WHERE project_id = ? AND call_id = ?`).run(projectId, timestamp, worktree.projectId, worktree.callId)
       return this.getProject(projectId)
     })
   }
