@@ -75,7 +75,11 @@ Facet 包内 17 个文件与包输出逐字节一致，其中 7 个 UI 资源也
 
 C1：Core 8f2588b69026ada01ee17cc2526e647d3b15606b、Facet b0188d173ccd90e70dbab6034c37baf3e16065ed。工具设置展示 Core 返回的 load_mode，移除无效的本地切换及旧偏好；Agent 仍使用现有 Load/Unload，读取状态失败时不误报未加载。旧 compaction 尾部字段被保留并由 Core 返回 CONFIG_NOT_IMPLEMENTED，说明当前固定阈值；UI 显示警告代码和来源路径。
 
-验证：Facet 定向 33/33；Core 配置校验定向测试通过；双方 typecheck、针对修改文件的 ESLint 和 12/12 真实 HTTP 契约通过；Core、Facet WebUI、Facet host 分别构建后立即执行 BetterLeaks，均退出 0。C1 与待完成的 C6a 属于同一后续用户可见发布批次；本轮没有发布。
+验证：Facet 定向 33/33；Core 配置校验定向测试通过；双方 typecheck、针对修改文件的 ESLint 和 12/12 真实 HTTP 契约通过；Core、Facet WebUI、Facet host 分别构建后立即执行 BetterLeaks，均退出 0。C1 与 C6a 属于同一后续用户可见发布批次；本轮没有发布。
+
+C6a：Core 3c3ea08ac826e3c39f8c1c6557b8cf3e8cd3f453、Facet 12027a77ef426fc0e746a562e4821dbd242485a3。消息详情按需读取已记录的来源 Step、模型尝试、投影、压缩尝试、调用与文件结果；以 Step 为粒度并标明分页，只有调用和结果均确认成功才显示文件变更。历史消息缺少来源 Step、请求详情未记录提示来源或结果未确认时显示未知；C6b 仍需定义和实现真实提示来源合同。可识别的模型、配对、执行端、权限、拒绝和冲突错误附恢复指引，使用现有 Trace/Context/Calls 页面。
+
+验证：Facet 完整测试 263 通过、12 跳过，typecheck 与修改文件 ESLint 通过；Core 实际 HTTP 定向测试和配套 HTTP 契约 12/12 通过。Facet WebUI 构建后 BetterLeaks 扫描当前工作树及新增文件，退出 0。浏览器使用隔离测试数据库、模拟授权和合成数据，核对详情展开、文件结果、滚动、深色主题入口与 Calls 跳转；未调用真实 Provider，也未发布新候选包。
 
 ## 尚未验收的边界
 
