@@ -152,7 +152,7 @@ class StdioMcpClient implements McpConnection {
     try {
       const result = await this.#client.listTools(undefined, { timeout, signal: signal === undefined ? deadline : AbortSignal.any([signal, deadline]) })
       return result.tools.map(tool).sort((left, right) => left.name.localeCompare(right.name))
-    } catch (error) {
+    } catch {
       if (signal?.aborted === true) throw signal.reason
       if (deadline.aborted) fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} discovery timed out.`)
       fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} discovery failed.`)

@@ -269,7 +269,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     return { data: { ...dependencies.config.document(), ...(dependencies.mcpDiscovery === undefined ? {} : { mcp_discovery: dependencies.mcpDiscovery }) }, meta: configMeta(dependencies) }
   })
   route('POST', '/api/v1/config/mcp-servers/:server_id/refresh', async (request) => {
-    dependencies.pair.requireStrong(request.headers)
+    await dependencies.pair.requireStrong(request.headers)
     if (dependencies.refreshMcp === undefined) fail('MCP_SERVER_UNAVAILABLE', 503, 'MCP discovery refresh is unavailable.')
     const toolCount = await dependencies.refreshMcp(param(request, 'server_id'))
     return { data: { state: 'succeeded', tool_count: toolCount } }

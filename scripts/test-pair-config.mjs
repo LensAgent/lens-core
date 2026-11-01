@@ -8,6 +8,7 @@ import { ConfigRuntime } from '../src/config/runtime.ts'
 import { PairStore } from '../src/core/access.ts'
 import { ConfigFiles } from '../src/config/files.ts'
 import { createServer } from '../src/http/server.ts'
+import { LensError } from '../src/core/domain.ts'
 
 async function fixture(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'lens-pair-config-')))
@@ -128,6 +129,30 @@ test('complete configuration routes require strong trust and protect execution b
     assert.equal(response.statusCode, 403, `${method} ${url}`)
     assert.equal(response.json().error.code, 'PERMISSION_DENIED')
   }
+})
+
+test('MCP discovery refresh waits for a fresh strong-trust check', async t => {
+  const f = await fixture(t)
+  let refreshes = 0
+  const app = createServer({
+    config: f.config, pair: f.pair, store: { getProject: () => ({ id: 'project' }) }, runtime: () => ({}),
+    defaultProjectId: 'project', observability: { record() {} }, ready: () => ({ mode: 'full', blockers: [] }),
+    refreshMcp: async () => { refreshes++; return 2 }
+  })
+  t.after(() => app.close())
+  const check = t.mock.method(f.pair, 'requireStrong', async () => {
+    await Promise.resolve()
+    throw new LensError('PERMISSION_DENIED', 403, 'Authorization changed.')
+  })
+  const denied = await app.inject({ method: 'POST', url: '/api/v1/config/mcp-servers/example/refresh', headers: f.headers, payload: {} })
+  assert.equal(denied.statusCode, 403)
+  assert.equal(denied.json().error.code, 'PERMISSION_DENIED')
+  assert.equal(refreshes, 0)
+  check.mock.restore()
+  const allowed = await app.inject({ method: 'POST', url: '/api/v1/config/mcp-servers/example/refresh', headers: f.headers, payload: {} })
+  assert.equal(allowed.statusCode, 200)
+  assert.equal(allowed.json().data.tool_count, 2)
+  assert.equal(refreshes, 1)
 })
 
 test('additional configuration uses server-listed filenames and version checks', async t => {
