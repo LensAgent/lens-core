@@ -29,6 +29,7 @@ import { componentIdentity } from '../core/identity.js'
 import type { TaskAuditReader } from '../runtime/task-audit.js'
 import { resolveWebSearch } from '../runtime/web-settings.js'
 import { listProviderModels } from '../runtime/provider-catalog.js'
+import { readCommunityModelCatalog } from '../runtime/community-catalog.js'
 
 interface Dependencies {
   readonly taskAudit?: TaskAuditReader
@@ -296,6 +297,21 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     if (dependencies.config.current.digest !== snapshot.digest) fail('CONFIG_CONFLICT', 409, 'The configuration changed during Provider discovery.')
     dependencies.store.saveProviderModelCatalog(project(request), providerId, provider.adapter, snapshot.digest, modelIds, expectedRevision)
     return { data: providerModelCatalog(dependencies, providerId) }
+  })
+  route('GET', '/api/v1/config/model-catalogs/:provider_id/community', (request) => ({ data: communityModelCatalog(dependencies, param(request, 'provider_id')) }))
+  route('POST', '/api/v1/config/model-catalogs/:provider_id/community/refresh', async (request, reply) => {
+    const providerId = param(request, 'provider_id'), sourceProviderId = text(body(request).source_provider_id, 'source_provider_id', 128)
+    const snapshot = dependencies.config.current
+    if (!Object.hasOwn(snapshot.config.providers, providerId)) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
+    const previous = dependencies.store.getCommunityModelCatalog(providerId)
+    const expectedRevision = previous === null ? null : Number(previous.revision)
+    const models = await readCommunityModelCatalog(sourceProviderId, clientSignal(request, reply))
+    for (const permission of routePermissions(request.method, '/api/v1/config/model-catalogs/:provider_id/community/refresh')) {
+      dependencies.pair.validateAuthority(requestAuthority(request), permission)
+    }
+    if (dependencies.config.current.digest !== snapshot.digest) fail('CONFIG_CONFLICT', 409, 'The configuration changed during catalog discovery.')
+    dependencies.store.saveCommunityModelCatalog(project(request), providerId, sourceProviderId, snapshot.digest, models, expectedRevision)
+    return { data: communityModelCatalog(dependencies, providerId) }
   })
   route('GET', '/api/v1/access', (request) => {
     const authority = requestAuthority(request)
@@ -1197,6 +1213,21 @@ function providerModelCatalog(dependencies: Dependencies, providerId: string): D
     revision: catalog?.revision ?? null, configuration_changed: catalog !== null && catalog.config_digest !== snapshot.digest }
 }
 
+function communityModelCatalog(dependencies: Dependencies, providerId: string): Document {
+  const snapshot = dependencies.config.current
+  if (!Object.hasOwn(snapshot.config.providers, providerId)) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
+  const catalog = dependencies.store.getCommunityModelCatalog(providerId)
+  if (catalog !== null && (!Array.isArray(catalog.models) || (catalog.models as readonly Json[]).some(model => {
+    if (!jsonObject(model)) return true
+    return typeof model.model_id !== 'string' || typeof model.context_window_tokens !== 'number'
+      || !Number.isSafeInteger(model.context_window_tokens) || model.context_window_tokens < 1
+      || (model.source_updated_at !== null && typeof model.source_updated_at !== 'string')
+  }))) fail('DATABASE_CORRUPT', 503, 'The stored community model catalog is invalid.')
+  return { provider_id: providerId, source: 'models.dev', source_provider_id: catalog?.source_provider_id ?? null,
+    models: catalog?.models ?? [], fetched_at: catalog?.fetched_at ?? null, content_digest: catalog?.content_digest ?? null,
+    revision: catalog?.revision ?? null, configuration_changed: catalog !== null && catalog.config_digest !== snapshot.digest }
+}
+
 function configOptions(dependencies: Dependencies, projectId: string): Readonly<Record<string, Json>> {
   const config = dependencies.config.current.config
   const profiles = config.modelHarnessProfiles ?? {}
@@ -1229,6 +1260,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     catalog_revision: String(metadataRevision(dependencies)),
     user_prompts_supported: true,
     provider_model_catalog_supported: true,
+    community_model_catalog_supported: true,
     initial_prompt_defaults_supported: true,
     initial_prompt_default_version: dependencies.config.current.config.userPrompts?.initial?.content
       ? dependencies.config.current.config.userPrompts.initial.version : null,
@@ -1476,6 +1508,7 @@ function requestBody(method: string, path: string): Json | null {
   // not rejected before it reaches the handler.
   if (path === '/health/shutdown') return null
   if (path === '/api/v1/config/validate') return objectSchema({ content: { type: 'string', minLength: 1 } }, ['content'])
+  if (path === '/api/v1/config/model-catalogs/:provider_id/community/refresh') return objectSchema({ source_provider_id: stringSchema }, ['source_provider_id'])
   if (path === '/api/v1/config' || path === '/api/v1/config/files/:file_id') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
   if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema, executor_id: stringSchema,
     create_if_missing: booleanSchema, worktree_call_id: stringSchema }, ['name', 'workspace_paths'])

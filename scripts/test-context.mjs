@@ -2031,6 +2031,30 @@ test('Skill edits invalidate only the project capability digest and reach the ne
   } finally { await runtimes.close() }
 })
 
+test('community model catalog keeps the selected Provider mapping and previous result on failure', async t => {
+  const f = await fixture(t)
+  f.config.providers.catalog_fixture = { adapter: '@ai-sdk/openai-compatible', options: { baseURL: 'https://example.invalid/v1' }, models: {} }
+  const config = { current: { config: f.config, digest: 'fixture-config' } }
+  const app = createHarnessServer({ store: f.store, config, pair: fixturePair(), observability: { record() {} },
+    defaultProjectId: f.project.id, ready: () => ({ mode: 'full', blockers: [] }) })
+  const originalFetch = globalThis.fetch
+  t.after(async () => { globalThis.fetch = originalFetch; await app.close() })
+  const path = '/api/v1/config/model-catalogs/catalog_fixture/community'
+  globalThis.fetch = async (_url, options) => {
+    assert.equal(options.headers.has('authorization'), false)
+    return Response.json({ openai: { models: { exact: { id: 'exact', limit: { context: 120000 } }, unknown: { id: 'unknown' } } } })
+  }
+  const refreshed = await app.inject({ method: 'POST', url: `${path}/refresh`, payload: { source_provider_id: 'openai' } })
+  assert.equal(refreshed.statusCode, 200, refreshed.body)
+  assert.equal(refreshed.json().data.source_provider_id, 'openai')
+  assert.deepEqual(refreshed.json().data.models, [{ model_id: 'exact', context_window_tokens: 120000, source_updated_at: null }])
+  const invalid = await app.inject({ method: 'POST', url: `${path}/refresh`, payload: { source_provider_id: 'missing' } })
+  assert.equal(invalid.statusCode, 404, invalid.body)
+  const saved = (await app.inject({ url: path })).json().data
+  assert.equal(saved.source_provider_id, 'openai')
+  assert.equal(saved.models.length, 1)
+})
+
 test('Provider catalog refresh retains successful results after upstream failure or revoked permission', async t => {
   const f = await fixture(t)
   f.config.providers.catalog_fixture = { adapter: '@ai-sdk/openai-compatible', options: { baseURL: 'https://example.invalid/v1' }, models: {} }
