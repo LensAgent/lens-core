@@ -28,6 +28,7 @@ import { tokenEstimateVersion } from '../runtime/tokenizer.js'
 import { componentIdentity } from '../core/identity.js'
 import type { TaskAuditReader } from '../runtime/task-audit.js'
 import { resolveWebSearch } from '../runtime/web-settings.js'
+import { listProviderModels } from '../runtime/provider-catalog.js'
 
 interface Dependencies {
   readonly taskAudit?: TaskAuditReader
@@ -278,6 +279,23 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     if (dependencies.refreshMcp === undefined) fail('MCP_SERVER_UNAVAILABLE', 503, 'MCP discovery refresh is unavailable.')
     const toolCount = await dependencies.refreshMcp(param(request, 'server_id'))
     return { data: { state: 'succeeded', tool_count: toolCount } }
+  })
+  route('GET', '/api/v1/config/model-catalogs/:provider_id', (request) => ({ data: providerModelCatalog(dependencies, param(request, 'provider_id')) }))
+  route('POST', '/api/v1/config/model-catalogs/:provider_id/refresh', async (request, reply) => {
+    const providerId = param(request, 'provider_id')
+    const snapshot = dependencies.config.current
+    if (!Object.hasOwn(snapshot.config.providers, providerId)) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
+    const provider = snapshot.config.providers[providerId]
+    if (provider === undefined) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
+    const previous = dependencies.store.getProviderModelCatalog(providerId)
+    const expectedRevision = previous === null ? null : Number(previous.revision)
+    const modelIds = await listProviderModels(provider, clientSignal(request, reply))
+    for (const permission of routePermissions(request.method, '/api/v1/config/model-catalogs/:provider_id/refresh')) {
+      dependencies.pair.validateAuthority(requestAuthority(request), permission)
+    }
+    if (dependencies.config.current.digest !== snapshot.digest) fail('CONFIG_CONFLICT', 409, 'The configuration changed during Provider discovery.')
+    dependencies.store.saveProviderModelCatalog(project(request), providerId, provider.adapter, snapshot.digest, modelIds, expectedRevision)
+    return { data: providerModelCatalog(dependencies, providerId) }
   })
   route('GET', '/api/v1/access', (request) => {
     const authority = requestAuthority(request)
@@ -1165,6 +1183,20 @@ const POLICY_VALUE_DESCRIPTIONS: Readonly<Record<string, string>> = {
   full_access: 'Allowed without Workspace containment.'
 }
 
+function providerModelCatalog(dependencies: Dependencies, providerId: string): Document {
+  const snapshot = dependencies.config.current
+  if (!Object.hasOwn(snapshot.config.providers, providerId)) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
+  const provider = snapshot.config.providers[providerId]
+  if (provider === undefined) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
+  const catalog = dependencies.store.getProviderModelCatalog(providerId)
+  if (catalog !== null && (!Array.isArray(catalog.model_ids) || catalog.model_ids.some(id => typeof id !== 'string'))) {
+    fail('DATABASE_CORRUPT', 503, 'The stored Provider model catalog is invalid.')
+  }
+  return { provider_id: providerId, configured_adapter: provider.adapter, source: 'provider_api',
+    model_ids: catalog?.model_ids ?? [], fetched_at: catalog?.fetched_at ?? null, content_digest: catalog?.content_digest ?? null,
+    revision: catalog?.revision ?? null, configuration_changed: catalog !== null && catalog.config_digest !== snapshot.digest }
+}
+
 function configOptions(dependencies: Dependencies, projectId: string): Readonly<Record<string, Json>> {
   const config = dependencies.config.current.config
   const profiles = config.modelHarnessProfiles ?? {}
@@ -1196,6 +1228,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     config_digest: dependencies.config.current.digest,
     catalog_revision: String(metadataRevision(dependencies)),
     user_prompts_supported: true,
+    provider_model_catalog_supported: true,
     initial_prompt_defaults_supported: true,
     initial_prompt_default_version: dependencies.config.current.config.userPrompts?.initial?.content
       ? dependencies.config.current.config.userPrompts.initial.version : null,

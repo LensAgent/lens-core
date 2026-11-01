@@ -31,7 +31,7 @@ import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
 import { Scheduler } from '../src/runtime/scheduler.ts'
 import { CallRuntime } from '../src/runtime/calls.ts'
 
-const { AbortController, URL, structuredClone } = globalThis
+const { AbortController, Response, URL, structuredClone } = globalThis
 const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
 
 test('Todo supports read/update/clear and persists without injecting its contents', async t => {
@@ -2029,6 +2029,35 @@ test('Skill edits invalidate only the project capability digest and reach the ne
     runtime.refreshSkills()
     assert.equal(changes.length, count)
   } finally { await runtimes.close() }
+})
+
+test('Provider catalog refresh retains successful results after upstream failure or revoked permission', async t => {
+  const f = await fixture(t)
+  f.config.providers.catalog_fixture = { adapter: '@ai-sdk/openai-compatible', options: { baseURL: 'https://example.invalid/v1' }, models: {} }
+  const config = { current: { config: f.config, digest: 'fixture-config-v1' } }
+  let trusted = true
+  const app = createHarnessServer({ store: f.store, config, pair: fixturePair({ strongTrust: () => trusted }),
+    observability: { record() {} }, defaultProjectId: f.project.id, ready: () => ({ mode: 'full', blockers: [] }) })
+  const originalFetch = globalThis.fetch
+  t.after(async () => { globalThis.fetch = originalFetch; await app.close() })
+  const path = '/api/v1/config/model-catalogs/catalog_fixture'
+  const read = async () => (await app.inject({ url: path })).json().data
+  const refresh = () => app.inject({ method: 'POST', url: `${path}/refresh`, payload: {} })
+  globalThis.fetch = async () => Response.json({ data: [{ id: 'model-b' }, { id: 'model-a' }] })
+  const first = await refresh()
+  assert.equal(first.statusCode, 200, first.body)
+  assert.deepEqual(first.json().data.model_ids, ['model-a', 'model-b'])
+  assert.equal((await read()).configuration_changed, false)
+  globalThis.fetch = async () => new Response(null, { status: 503 })
+  assert.equal((await refresh()).statusCode, 502)
+  assert.deepEqual((await read()).model_ids, ['model-a', 'model-b'])
+  globalThis.fetch = async () => { trusted = false; return Response.json({ data: [{ id: 'other' }] }) }
+  assert.equal((await refresh()).statusCode, 403)
+  trusted = true
+  config.current.digest = 'fixture-config-v2'
+  const saved = await read()
+  assert.equal(saved.configuration_changed, true)
+  assert.deepEqual(saved.model_ids, ['model-a', 'model-b'])
 })
 
 test('new Sessions snapshot default or explicit initial instructions and replay the original choice', async t => {
