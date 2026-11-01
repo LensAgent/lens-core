@@ -790,7 +790,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     }
   })
   route('GET', '/api/v1/events', async (request, reply) => streamEvents(dependencies, contexts.get(request), reply))
-  route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats(), observability: dependencies.observability.status(), authorization: dependencies.authorizationStatus?.() ?? null } }))
+  route('GET', '/api/v1/runtime/diagnostics', () => ({ data: { readiness: dependencies.ready(), config: configMeta(dependencies), state_revision: dependencies.store.stateRevision(), storage: dependencies.store.storageStats(dependencies.config.current.config.historyRetention.idempotencyResponseDays ?? 30), observability: dependencies.observability.status(), authorization: dependencies.authorizationStatus?.() ?? null } }))
   // The three diagnostic windows are documented as RuntimeRecordWindow<T>, not bare arrays.
   // They are bounded in-process buffers with no replay, so `next_sequence` is the highest
   // sequence returned and `has_more` reports whether the window filled the requested limit.
@@ -809,7 +809,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     // purged_calls is an instruction for applyPurge, not part of the Route response.
     return { data: { purged_tasks: purged.purged_tasks, orphaned_artifact_paths: purged.orphaned_artifact_paths, files } }
   })
-  route('GET', '/api/v1/runtime/storage', () => ({ data: dependencies.store.storageStats() }))
+  route('GET', '/api/v1/runtime/storage', () => ({ data: dependencies.store.storageStats(dependencies.config.current.config.historyRetention.idempotencyResponseDays ?? 30) }))
 
   app.setNotFoundHandler((_request, reply) => reply.status(404).send({ error: { code: 'ROUTE_NOT_FOUND', message: 'The requested Route does not exist.', retryable: false, details: {} } }))
   return app

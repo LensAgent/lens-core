@@ -284,6 +284,13 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     })
   })
   const maintenanceTimer = setInterval(() => {
+    try {
+      const days = config.current.config.historyRetention.idempotencyResponseDays ?? 30
+      const before = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
+      store.pruneIngressResponses(before, 256)
+    } catch (error: unknown) {
+      observability.record('maintenance', 'ingress_retention', 'failed', 0, { error_code: errorCode(error) })
+    }
     void runRetention(store, artifacts, executorRouter, config).catch((error: unknown) => {
       observability.record('maintenance', 'retention', 'failed', 0, { error_code: errorCode(error) })
     })

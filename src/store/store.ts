@@ -101,6 +101,7 @@ export class Store {
   #maintenanceImmediate: ReturnType<typeof setImmediate> | undefined
   #maintenanceJob: Promise<{ cooled: number; warmed: number }> | undefined
   #maintenanceError: string | null = null
+  #ingressRetentionError: string | null = null
   #checkpointPending = false
   #initializing = true
   #closed = false
@@ -3126,12 +3127,17 @@ export class Store {
     }
   }
 
-  storageStats(): Document {
+  storageStats(idempotencyResponseDays = 30): Document {
     const pageCount = Number(this.#one('PRAGMA page_count').page_count)
     const pageSize = Number(this.#one('PRAGMA page_size').page_size)
     const tables = ['projects', 'workspaces', 'tasks', 'sessions', 'agents', 'messages', 'runs', 'steps', 'model_attempts', 'calls', 'results', 'artifacts', 'context_items']
     return {
       bytes: pageCount * pageSize,
+      ingress_responses: {
+        retention_days: idempotencyResponseDays,
+        pruned: this.#count('SELECT COUNT(*) AS count FROM ingress_requests WHERE response_pruned_at IS NOT NULL'),
+        last_error: this.#ingressRetentionError ?? (eventLogFailed(this.#eventLog) ? 'EVENT_LOG_UNAVAILABLE' : null)
+      },
       tables: Object.fromEntries(tables.map((table) => [table, this.#count(`SELECT COUNT(*) AS count FROM ${table}`)]))
     }
   }
@@ -3183,12 +3189,49 @@ export class Store {
     return { revision: this.stateRevision(), project, workspaces, tasks, sessions, agents, runs, calls }
   }
 
+  /** Remove response bodies in a bounded transaction without deleting deduplication records. */
+  pruneIngressResponses(before: string, batchRows = 32): number {
+    try {
+      if (eventLogFailed(this.#eventLog)) fail('EVENT_LOG_UNAVAILABLE', 503, 'Ingress retention is paused because the Event Log is unavailable.')
+      const transaction = this.#database.transaction(() => {
+        const rows = this.#all(`SELECT client_id, key FROM ingress_requests
+          WHERE response_pruned_at IS NULL AND created_at < ? ORDER BY created_at, client_id, key LIMIT ?`, before, batchRows)
+        if (rows.length === 0) return { count: 0, revision: 0, snapshot: undefined }
+        const update = this.#database.prepare(`UPDATE ingress_requests SET response_json = ?, response_pruned_at = ?
+          WHERE client_id = ? AND key = ? AND response_pruned_at IS NULL`)
+        const timestamp = now()
+        let count = 0
+        for (const row of rows) count += update.run(encodeJson(null), timestamp, row.client_id, row.key).changes
+        if (count === 0) return { count, revision: 0, snapshot: undefined }
+        return { count, revision: this.stateRevision(), snapshot: this.#eventLog === undefined ? undefined : this.#storedSnapshot() }
+      })
+      const result = transaction()
+      if (result.snapshot !== undefined) this.#eventLog?.appendSnapshot(result.revision, result.snapshot)
+      if (eventLogFailed(this.#eventLog)) fail('EVENT_LOG_UNAVAILABLE', 503, 'Ingress retention was committed but its Event Log snapshot failed.')
+      this.#ingressRetentionError = null
+      return result.count
+    } catch (error) {
+      this.#ingressRetentionError = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+        ? error.code : 'INGRESS_RETENTION_FAILED'
+      throw error
+    }
+  }
+
   #ingressReplay(input: IngressCommand): Document | null {
-    const row = this.#database.prepare('SELECT operation, request_digest, response_json, scope_key FROM ingress_requests WHERE client_id = ? AND key = ?')
+    const row = this.#database.prepare('SELECT operation, request_digest, response_json, scope_key, response_pruned_at, result_reference_json FROM ingress_requests WHERE client_id = ? AND key = ?')
       .get(input.clientId, input.key) as Row | undefined
     if (row === undefined) return null
     if (row.operation !== input.operation || row.request_digest !== input.digest) {
       fail('IDEMPOTENCY_CONFLICT', 409, 'The Idempotency-Key was already used for a different request.')
+    }
+    if (row.response_pruned_at !== null) {
+      if (typeof row.response_pruned_at !== 'string') fail('DATABASE_CORRUPT', 503, 'Ingress retention metadata is invalid.')
+      const reference = row.result_reference_json === null ? null : decodeJson(row.result_reference_json)
+      if (reference !== null && !isJsonObject(reference)) fail('DATABASE_CORRUPT', 503, 'An ingress result reference is invalid.')
+      fail('IDEMPOTENCY_EXPIRED', 410, 'The original request may already have succeeded. Check its result before submitting a new request.', {
+        response_pruned_at: row.response_pruned_at,
+        result_reference: reference ?? { scope_key: typeof row.scope_key === 'string' ? row.scope_key : null }
+      })
     }
     this.#touchStorage(String(row.scope_key))
     const value = decodeJson(row.response_json)
@@ -3207,8 +3250,8 @@ export class Store {
     }
     scope ??= `project:${projectId}`
     this.#touchStorage(scope)
-    this.#database.prepare('INSERT INTO ingress_requests(client_id, key, operation, request_digest, response_json, created_at, scope_key) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(input.clientId, input.key, input.operation, input.digest, encodeJson(response), now(), scope)
+    this.#database.prepare('INSERT INTO ingress_requests(client_id, key, operation, request_digest, response_json, result_reference_json, created_at, scope_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(input.clientId, input.key, input.operation, input.digest, encodeJson(response), encodeJson(ingressResultReference(projectId, input.operation, response)), now(), scope)
   }
 
   #observationStates(changes: readonly EntityRef[]): Map<string, string> {
@@ -3999,6 +4042,23 @@ function policyAnswer(value: Json): 'approve' | 'reject' | null {
 function jsonRecord(value: Json | undefined): Readonly<Record<string, Json>> | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
   return value as Readonly<Record<string, Json>>
+}
+
+function ingressResultReference(projectId: string, operation: string, response: Json): Json {
+  const reference: Record<string, Json> = { project_id: projectId }
+  const value = jsonRecord(response)
+  if (value === null) return reference
+  const direct = operation === 'session.create' ? 'session' : operation === 'call.create' ? 'call' : undefined
+  if (direct !== undefined && typeof value.id === 'string') reference[`${direct}_id`] = value.id
+  for (const name of ['session', 'agent', 'message', 'pending', 'run', 'call']) {
+    const nested = jsonRecord(value[name])
+    if (typeof nested?.id === 'string') reference[`${name}_id`] = nested.id
+  }
+  return reference
+}
+
+function eventLogFailed(eventLog: EventLog | undefined): boolean {
+  return eventLog?.failed === true
 }
 
 function stringField(value: Json | undefined): string {

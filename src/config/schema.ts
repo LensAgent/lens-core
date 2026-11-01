@@ -238,7 +238,8 @@ export const ConfigSchema = Type.Object({
   }, { additionalProperties: false })),
   historyRetention: Type.Object({
     purgeMode: Type.Union([Type.Literal('manual'), Type.Literal('after_days')]),
-    purgeArchivedAfterDays: Type.Union([PositiveInteger, Type.Null()])
+    purgeArchivedAfterDays: Type.Union([PositiveInteger, Type.Null()]),
+    idempotencyResponseDays: Type.Optional(Type.Integer({ minimum: 1, maximum: 3650 }))
   }, { additionalProperties: false }),
   snapshot: Type.Object({ maxRuntimeEntities: PositiveInteger, pageSizeDefault: PositiveInteger, pageSizeMax: PositiveInteger }, { additionalProperties: false }),
   sse: Type.Object({

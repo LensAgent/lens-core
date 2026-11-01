@@ -12,7 +12,7 @@ function assertDatabaseFormat(database: Sqlite): boolean {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as readonly { readonly name: string }[]
   const version = database.pragma('user_version', { simple: true })
   if (tables.length === 0 && version === 0) return true
-  if (version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
+  if (version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
   if (database.pragma('auto_vacuum', { simple: true }) !== 2) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database does not support incremental storage reclamation. Use a new data directory and preserve the old database.')
   const tableInfo = database.prepare('PRAGMA table_list').all() as readonly { readonly name: string; readonly strict: number }[]
   if (!tableInfo.some(entry => entry.name === 'storage_cold_scopes' && entry.strict === 1)) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing cold scope ownership.')
@@ -29,6 +29,9 @@ function assertDatabaseFormat(database: Sqlite): boolean {
     }
     if (table === 'ingress_requests' && !columns.some(entry => entry.name === 'scope_key' && entry.type === 'TEXT')) {
       fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing ingress storage ownership.')
+    }
+    if (table === 'ingress_requests' && version >= 8 && ['response_pruned_at', 'result_reference_json'].some(name => !columns.some(entry => entry.name === name && entry.type === 'TEXT'))) {
+      fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing ingress retention metadata.')
     }
     for (const column of PAYLOAD_COLUMNS[table] ?? []) {
       if ((version === 3 || version === 4) && column === 'authorization_json') continue
@@ -69,6 +72,10 @@ export function openDatabase(root: string, file: string): Sqlite {
       if (!isNew && Number(db.pragma('user_version', { simple: true })) < 7) {
         db.exec('ALTER TABLE projects ADD COLUMN max_subagent_depth INTEGER NOT NULL DEFAULT 4 CHECK (max_subagent_depth >= 0)')
       }
+      if (!isNew && Number(db.pragma('user_version', { simple: true })) < 8) {
+        db.exec('ALTER TABLE ingress_requests ADD COLUMN response_pruned_at TEXT; ALTER TABLE ingress_requests ADD COLUMN result_reference_json TEXT')
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS ingress_response_retention ON ingress_requests(response_pruned_at, created_at)')
       db.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
     })()
     // Preserve existing checklist assignments; Todo wins, then update_todo, then update_plan.

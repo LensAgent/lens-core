@@ -1,5 +1,5 @@
-/** Version 7 persists the project Subagent depth limit. */
-export const DATABASE_FORMAT_VERSION = 7
+/** Version 8 records pruned ingress responses while retaining their deduplication keys. */
+export const DATABASE_FORMAT_VERSION = 8
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -409,6 +409,8 @@ CREATE TABLE IF NOT EXISTS ingress_requests (
   operation TEXT NOT NULL,
   request_digest TEXT NOT NULL,
   response_json ANY NOT NULL CHECK (response_json IS NULL OR typeof(response_json) IN ('text', 'blob')),
+  response_pruned_at TEXT,
+  result_reference_json TEXT,
   created_at TEXT NOT NULL,
   PRIMARY KEY(client_id, key)
 ) STRICT;

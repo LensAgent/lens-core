@@ -206,6 +206,7 @@ test('version 3 Agent Workspace bindings migrate while Calls and legacy rebuild 
   const legacy = f.store.exportState()
   for (const row of legacy.agents) row.workspace_id = workspace.id
   for (const row of legacy.projects) delete row.max_subagent_depth
+  for (const row of legacy.ingress_requests) { delete row.response_pruned_at; delete row.result_reference_json }
   for (const table of ['runs', 'calls']) for (const row of legacy[table]) delete row.authorization_json
   const log = new EventLog(f.root, 'legacy.zlog', false)
   await log.load()
@@ -213,6 +214,7 @@ test('version 3 Agent Workspace bindings migrate while Calls and legacy rebuild 
   await log.close()
   f.db.exec('ALTER TABLE agents ADD COLUMN workspace_id TEXT REFERENCES workspaces(id) ON DELETE RESTRICT')
   f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')
+  dropIngressRetentionColumns(f.db)
   f.db.exec('ALTER TABLE runs DROP COLUMN authorization_json; ALTER TABLE calls DROP COLUMN authorization_json')
   f.db.prepare('UPDATE agents SET workspace_id = ?').run(workspace.id)
   f.db.pragma('user_version = 3')
@@ -250,12 +252,14 @@ test('version 5 databases and snapshots migrate with empty Project Skill setting
   const legacy = f.store.exportState()
   delete legacy.project_disabled_skills
   for (const row of legacy.projects) delete row.max_subagent_depth
+  for (const row of legacy.ingress_requests) { delete row.response_pruned_at; delete row.result_reference_json }
   const log = new EventLog(f.root, 'version5.zlog', false)
   await log.load()
   log.append(f.store.stateRevision(), legacy)
   await log.close()
   f.db.exec('DROP TABLE project_disabled_skills')
   f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')
+  dropIngressRetentionColumns(f.db)
   f.db.pragma('user_version = 5')
   await f.store.close()
   const upgraded = new Store(openDatabase(f.root, 'state.db'), f.events, undefined, undefined, { intervalMs: 0 })
@@ -285,6 +289,7 @@ test('version 4 preserves history while leaving legacy execution authority unass
     capabilityId: 'echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
   f.db.exec('ALTER TABLE runs DROP COLUMN authorization_json; ALTER TABLE calls DROP COLUMN authorization_json')
   f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')
+  dropIngressRetentionColumns(f.db)
   f.db.pragma('user_version = 4')
   await f.store.close()
   const upgraded = new Store(openDatabase(f.root, 'state.db'), f.events, undefined, undefined, { intervalMs: 0 })
@@ -294,3 +299,31 @@ test('version 4 preserves history while leaving legacy execution authority unass
     assert.equal(upgraded.getMessage(f.project.id, f.message.id).content, f.message.content)
   } finally { await upgraded.close() }
 })
+
+test('version 7 ingress records remain deduplicated after response retention', async t => {
+  const f = await fixture(t)
+  const task = f.store.createTask(f.project.id, 'retention')
+  const ingress = { clientId: 'fixture-client', key: 'fixture-request', operation: 'session.create', digest: 'fixture-digest' }
+  const session = f.store.createSession(f.project.id, task.id, 'original', ingress)
+  dropIngressRetentionColumns(f.db)
+  f.db.pragma('user_version = 7')
+  await f.store.close()
+
+  const db = openDatabase(f.root, 'state.db')
+  const store = new Store(db, f.events, undefined, undefined, { intervalMs: 0 })
+  try {
+    assert.equal(store.ingressReplay(ingress).id, session.id)
+    db.prepare('UPDATE ingress_requests SET created_at = ? WHERE client_id = ? AND key = ?').run('2000-01-01T00:00:00.000Z', ingress.clientId, ingress.key)
+    const revision = store.stateRevision()
+    assert.equal(store.pruneIngressResponses('2001-01-01T00:00:00.000Z'), 1)
+    assert.equal(store.stateRevision(), revision)
+    assert.throws(() => store.createSession(f.project.id, task.id, 'original', ingress), { code: 'IDEMPOTENCY_EXPIRED', status: 410 })
+    assert.throws(() => store.ingressReplay({ ...ingress, digest: 'different' }), { code: 'IDEMPOTENCY_CONFLICT', status: 409 })
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM ingress_requests').get().count, 1)
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE task_id = ?').get(task.id).count, 1)
+  } finally { await store.close() }
+})
+
+function dropIngressRetentionColumns(database) {
+  database.exec('DROP INDEX ingress_response_retention; ALTER TABLE ingress_requests DROP COLUMN response_pruned_at; ALTER TABLE ingress_requests DROP COLUMN result_reference_json')
+}
