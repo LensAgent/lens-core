@@ -1077,6 +1077,83 @@ test('compact Subagent inherits the checkpoint and 5000-token tail with parent p
   assert.equal(f.store.getContextItem(f.project.id, checkpoint.id).role, 'assistant')
 })
 
+test('Context HTTP exposes Fork boundaries and preserves source history for root and child forks', async t => {
+  const f = await fixture(t)
+  f.turn('first turn')
+  const first = f.store.listContext(f.project.id, f.agent.id, { limit: 100 }).items.find(item => item.kind === 'message')
+  f.turn('later turn')
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
+    pair: fixturePair(), models: { resolve() {} }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const page = await app.inject({ url: `/api/v1/agents/${f.agent.id}/context?limit=1&direction=forward` })
+  assert.equal(page.statusCode, 200, page.body)
+  assert.equal(page.json().data.items[0].context_item_id, first.id)
+  assert.equal(page.json().data.items[0].turn_group_state, 'COMPLETE')
+  assert.equal(page.json().data.items[0].turn_group_locked, false)
+  assert.ok(page.json().data.next_cursor)
+  const next = await app.inject({ url: `/api/v1/agents/${f.agent.id}/context?limit=1&direction=forward&cursor=${encodeURIComponent(page.json().data.next_cursor)}` })
+  assert.equal(next.statusCode, 200, next.body)
+  assert.ok(next.json().data.items[0].context_item_id)
+  assert.equal(next.json().data.items[0].turn_group_id, first.turn_group_id)
+  assert.equal(next.json().data.items[0].turn_group_state, 'COMPLETE')
+  const detail = await app.inject({ url: `/api/v1/context/${first.id}` })
+  assert.equal(detail.json().data.turn_group_id, first.turn_group_id)
+  assert.equal(detail.json().data.turn_group_state, 'COMPLETE')
+  assert.equal(detail.json().data.turn_group_locked, false)
+  const before = f.store.contextSource(f.project.id, f.agent.id).items
+  const workspaces = f.store.listWorkspaces(f.project.id)
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  const post = (agentId, group, expected, name) => app.inject({ method: 'POST', url: `/api/v1/agents/${agentId}/context/fork`,
+    payload: { through_turn_group_id: group, expected_context_revision: expected, name } })
+  const stale = await post(f.agent.id, first.turn_group_id, revision - 1, 'stale')
+  assert.equal(stale.statusCode, 409, stale.body)
+  assert.equal(stale.json().error.code, 'FORK_SOURCE_CHANGED')
+  const fork = await post(f.agent.id, first.turn_group_id, revision, 'root fork')
+  assert.equal(fork.statusCode, 201, fork.body)
+  assert.notEqual(fork.json().data.aggregate_session_id, f.agent.session_id)
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id).items, before)
+  assert.deepEqual(f.store.listWorkspaces(f.project.id), workspaces)
+  const copied = f.store.contextSource(f.project.id, fork.json().data.agent_id).items
+  assert.ok(copied.some(item => item.content === 'first turn'))
+  assert.ok(!copied.some(item => item.content === 'later turn'))
+
+  const child = childAgent(f)
+  const run = f.store.claimRun(f.project.id, child.id)
+  for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
+  f.store.appendAssistantMessage(f.project.id, child.id, run.step.id, 'child answer')
+  f.store.finishStep(f.project.id, run.step.id, 'success')
+  const childItem = f.store.listContext(f.project.id, child.id, { limit: 100 }).items.find(item => item.kind === 'message')
+  const childFork = await post(child.id, childItem.turn_group_id, f.store.getAgent(f.project.id, child.id).context_revision, 'child fork')
+  assert.equal(childFork.statusCode, 201, childFork.body)
+  assert.equal(childFork.json().data.aggregate_session_id, child.session_id)
+  assert.equal(childFork.json().data.parent_agent_id, child.parent_agent_id)
+})
+
+test('Context HTTP marks open and locked TurnGroups as unavailable for Fork', async t => {
+  const f = await fixture(t)
+  f.turn('locked turn')
+  const locked = f.store.listContext(f.project.id, f.agent.id, { limit: 100 }).items.find(item => item.kind === 'message')
+  f.db.prepare('UPDATE context_items SET locked = 1 WHERE turn_group_id = ?').run(locked.turn_group_id)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'open turn')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
+    pair: fixturePair(), models: { resolve() {} }, observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const page = await app.inject({ url: `/api/v1/agents/${f.agent.id}/context?limit=100` })
+  const items = page.json().data.items
+  assert.equal(items.find(item => item.context_item_id === locked.id).turn_group_locked, true)
+  assert.equal(items.find(item => item.turn_group_id === run.step.turn_group_id).turn_group_state, 'OPEN')
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  for (const [group, code] of [[locked.turn_group_id, 'CONTEXT_LOCKED'], [run.step.turn_group_id, 'CONTEXT_GROUP_INVALID']]) {
+    const response = await app.inject({ method: 'POST', url: `/api/v1/agents/${f.agent.id}/context/fork`,
+      payload: { through_turn_group_id: group, expected_context_revision: revision, name: 'unavailable' } })
+    assert.equal(response.statusCode, 409, response.body)
+    assert.equal(response.json().error.code, code)
+  }
+})
+
 test('reorder and public Fork remain valid when Compact splits a long TurnGroup', async t => {
   const f = await fixture(t)
   f.turn('older ' + '旧'.repeat(6000), ['新'.repeat(6000)])

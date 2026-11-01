@@ -17,6 +17,11 @@ import { ACCESS_PERMISSIONS, authorityAllows, intersectProjects, type RunAuthori
 type Row = Readonly<Record<string, unknown>>
 export type Document = Readonly<Record<string, Json>>
 
+const CONTEXT_WITH_GROUP = `SELECT c.*, c.id AS context_item_id,
+  (SELECT state FROM context_turn_groups WHERE id = c.turn_group_id) AS turn_group_state,
+  EXISTS(SELECT 1 FROM context_items AS grouped WHERE grouped.turn_group_id = c.turn_group_id AND grouped.locked = 1) AS turn_group_locked
+  FROM context_items AS c`
+
 /** A checked cleanup target, scoped to the Workspace bindings observed before network I/O. */
 export interface ScopedCleanupIdentity {
   readonly stateId: string
@@ -2365,8 +2370,8 @@ export class Store {
    */
   listContext(projectId: string, agentId: string, options: PageOptions, direction: 'forward' | 'backward' = 'forward'): Page<Document> {
     this.getAgent(projectId, agentId)
-    const order = direction === 'backward' ? 'ordinal DESC, id DESC' : 'ordinal ASC, id ASC'
-    return this.#page('SELECT * FROM context_items WHERE agent_id = ?', [agentId], options, order)
+    const order = direction === 'backward' ? 'c.ordinal DESC, c.id DESC' : 'c.ordinal ASC, c.id ASC'
+    return this.#page(`${CONTEXT_WITH_GROUP} WHERE c.agent_id = ?`, [agentId], options, order)
   }
 
   contextSource(projectId: string, agentId: string, completedOnly = false): { readonly workspaces: readonly Document[]; readonly agent: Document; readonly items: readonly Document[]; readonly workingItems: readonly Document[]; readonly unsettledItemIds: readonly string[]; readonly todo: Document | null; readonly overrides: readonly Document[]; readonly capabilities: readonly Document[] } {
@@ -2494,7 +2499,7 @@ export class Store {
   getContextItem(projectId: string, contextItemId: string): Document {
     const row = this.#require('context_items', contextItemId)
     this.#ownedAgent(String(row.agent_id), projectId)
-    return doc(row)
+    return doc(this.#one(`${CONTEXT_WITH_GROUP} WHERE c.id = ?`, contextItemId))
   }
 
   updateContextItem(projectId: string, contextItemId: string, expectedRevision: number, content: string): Document {
@@ -3735,7 +3740,7 @@ function doc(row: Row): Document {
 
 const textPayloads = new Set(Object.values(PAYLOAD_COLUMNS).flat().filter(column => !column.endsWith('_json')))
 
-const booleans = new Set(['is_default', 'visible', 'locked', 'complete', 'loaded', 'truncated', 'snipped', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending', 'existed_before'])
+const booleans = new Set(['is_default', 'visible', 'locked', 'turn_group_locked', 'complete', 'loaded', 'truncated', 'snipped', 'outcome_unknown', 'auto_review_passed', 'initial_step_pending', 'existed_before'])
 
 /** The table each published entity type lives in, used to resolve its owner and revision. */
 const TABLE_BY_ENTITY: Readonly<Record<string, string | undefined>> = {
