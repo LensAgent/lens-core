@@ -12,7 +12,7 @@ function assertDatabaseFormat(database: Sqlite): boolean {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as readonly { readonly name: string }[]
   const version = database.pragma('user_version', { simple: true })
   if (tables.length === 0 && version === 0) return true
-  if (version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
+  if (version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
   if (database.pragma('auto_vacuum', { simple: true }) !== 2) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database does not support incremental storage reclamation. Use a new data directory and preserve the old database.')
   const tableInfo = database.prepare('PRAGMA table_list').all() as readonly { readonly name: string; readonly strict: number }[]
   if (!tableInfo.some(entry => entry.name === 'storage_cold_scopes' && entry.strict === 1)) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing cold scope ownership.')
@@ -24,6 +24,7 @@ function assertDatabaseFormat(database: Sqlite): boolean {
     if (table === 'side_questions' && version < 11 && !tableInfo.some(entry => entry.name === table)) continue
     if (table === 'git_worktrees' && version < 12 && !tableInfo.some(entry => entry.name === table)) continue
     if (table === 'provider_model_catalogs' && version < 13 && !tableInfo.some(entry => entry.name === table)) continue
+    if (table === 'community_model_catalogs' && version < 14 && !tableInfo.some(entry => entry.name === table)) continue
     if (!tableInfo.some((entry) => entry.name === table && entry.strict === 1)) {
       fail('DATABASE_FORMAT_UNSUPPORTED', 503, `The database is missing the required STRICT table ${table}.`)
     }

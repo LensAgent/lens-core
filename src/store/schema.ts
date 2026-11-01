@@ -1,5 +1,5 @@
-/** Version 13 retains the last successful Provider model listing. */
-export const DATABASE_FORMAT_VERSION = 13
+/** Version 14 retains explicitly selected community model metadata. */
+export const DATABASE_FORMAT_VERSION = 14
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -24,7 +24,7 @@ export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
 }
 
 export const STATE_TABLES = [
-  'instance', 'provider_model_catalogs', 'projects', 'project_disabled_skills', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'agent_idle_compactions', 'messages',
+  'instance', 'provider_model_catalogs', 'community_model_catalogs', 'projects', 'project_disabled_skills', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'agent_idle_compactions', 'messages',
   'pending_messages', 'runs', 'side_questions', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
   'call_partitions', 'calls', 'results', 'git_worktrees', 'artifacts', 'result_artifacts', 'context_turn_groups',
   'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions',
@@ -51,6 +51,16 @@ CREATE TABLE IF NOT EXISTS provider_model_catalogs (
   adapter TEXT NOT NULL,
   content_digest TEXT NOT NULL,
   model_ids_json TEXT NOT NULL CHECK (json_valid(model_ids_json)),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  fetched_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS community_model_catalogs (
+  provider_id TEXT PRIMARY KEY,
+  source_provider_id TEXT NOT NULL,
+  config_digest TEXT NOT NULL,
+  content_digest TEXT NOT NULL,
+  models_json TEXT NOT NULL CHECK (json_valid(models_json)),
   revision INTEGER NOT NULL CHECK (revision >= 0),
   fetched_at TEXT NOT NULL
 ) STRICT;

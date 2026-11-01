@@ -444,6 +444,29 @@ export class Store {
     })
   }
 
+  getCommunityModelCatalog(providerId: string): Document | null {
+    const row = this.#database.prepare('SELECT * FROM community_model_catalogs WHERE provider_id = ?').get(providerId) as Row | undefined
+    return row === undefined ? null : doc(row)
+  }
+
+  saveCommunityModelCatalog(projectId: string, providerId: string, sourceProviderId: string, configDigest: string,
+    models: readonly { readonly model_id: string; readonly context_window_tokens: number; readonly source_updated_at: string | null }[],
+    expectedRevision: number | null): Document {
+    return this.#write(projectId, [], () => {
+      const current = this.getCommunityModelCatalog(providerId)
+      if ((current === null ? null : current.revision) !== expectedRevision) {
+        fail('MODEL_CATALOG_REFRESH_CONFLICT', 409, 'The community model catalog changed during refresh.')
+      }
+      const revision = expectedRevision === null ? 0 : expectedRevision + 1
+      this.#database.prepare(`INSERT INTO community_model_catalogs(provider_id, source_provider_id, config_digest, content_digest, models_json, revision, fetched_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(provider_id) DO UPDATE SET source_provider_id = excluded.source_provider_id,
+          config_digest = excluded.config_digest, content_digest = excluded.content_digest, models_json = excluded.models_json,
+          revision = excluded.revision, fetched_at = excluded.fetched_at`)
+        .run(providerId, sourceProviderId, configDigest, digest({ provider_id: sourceProviderId, models }), JSON.stringify(models), revision, now())
+      return this.getCommunityModelCatalog(providerId) as Document
+    })
+  }
+
   listGitWorktrees(projectId: string, options: PageOptions): Page<Document> {
     this.getProject(projectId)
     return this.#page('SELECT * FROM git_worktrees WHERE project_id = ?', [projectId], options, 'created_at DESC, call_id DESC')

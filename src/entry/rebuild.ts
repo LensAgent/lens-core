@@ -13,9 +13,10 @@ const latest = await readLatestEventLog(resolve(eventLog))
 const state = latest?.state
 if (typeof state !== 'object' || state === null || Array.isArray(state)) throw new Error('Event Log has no rebuildable state.')
 const stateRecord = state as Readonly<Record<string, Json>>
-const beforeCatalogs = STATE_TABLES.filter(table => table !== 'provider_model_catalogs')
+const beforeCommunity = STATE_TABLES.filter(table => table !== 'community_model_catalogs')
+const beforeCatalogs = beforeCommunity.filter(table => table !== 'provider_model_catalogs')
 const previousTables = beforeCatalogs.filter(table => table !== 'git_worktrees')
-const supportedSnapshots = [STATE_TABLES, beforeCatalogs, previousTables, previousTables.filter(table => table !== 'side_questions'),
+const supportedSnapshots = [STATE_TABLES, beforeCommunity, beforeCatalogs, previousTables, previousTables.filter(table => table !== 'side_questions'),
   previousTables.filter(table => table !== 'side_questions' && table !== 'agent_idle_compactions'),
   previousTables.filter(table => table !== 'side_questions' && table !== 'agent_idle_compactions' && table !== 'project_disabled_skills')]
 if (!supportedSnapshots.some(tables => Object.keys(stateRecord).length === tables.length && tables.every(table => Object.hasOwn(stateRecord, table)))) {
