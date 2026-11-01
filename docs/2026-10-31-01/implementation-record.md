@@ -173,6 +173,10 @@ F1 空闲调度实现待验收：Core 97f9b66/d10cba4/52e3055、Facet 657e19a。
 
 仅完成隔离空库从版本 9 升至 10 的一次迁移冒烟，以及两仓 typecheck、修改文件 ESLint、差异检查和提交前 BetterLeaks；未调用真实 Provider。旧库含数据迁移、旧事件日志重建、授权撤销、单次收费、并发输入、慢或忽略取消的 Provider、启动恢复、界面和各平台仍待集中验证。未构建、未发布，不能将 F1 记为已验收。
 
+F7 Shell 首版实现待验收：Core 1180787、Executor a3079a6、Facet 1313fcd。Executor 在自身 PATH 的绝对目录中发现 PowerShell、Windows PowerShell、Bash 或 sh，目录有数量上限并报告截断；通过工作区及 process.execute 授权返回预设。用户显式选择后，Executor 在派发时重新发现程序，以固定参数将脚本作为一个参数交给选定 Shell，沿用现有工作区、权限、超时和输出限制；直接执行命令及参数的原模式仍保留。Facet 显示实际程序并提供刷新，不自动选择 Shell。Core/Executor RPC 升至 15，两份 proto 规范化换行后的 SHA-256 为 bd96f0205de04b85d5337652032523dd120c4a056109d5e49df89b6fe31aa198；需使用配套组件，不能与 RPC 14 混用。
+
+当前完成三仓 typecheck、修改文件 ESLint、差异检查及提交前 BetterLeaks。尚未验证真实 RPC、撤权、输出/超时/取消、带空格及 Unicode 的脚本、Windows Shell 或其他平台；PATH 之外的安装不会被发现，Git Bash/MSYS2 专属路径转换、交互终端、gitignore 和 Bun 未实现。工作区限制不构成操作系统进程沙箱；未构建或发布，不能将 F7 整项记为已验收。
+
 ## 尚未验收的边界
 
 - Core 工作流默认 Facet 82863d97 仍为可远程检出的旧支持基线，其合同没有新增阈值断言；新 Facet 提交可获取后，须用显式完整 SHA 验证候选，再推进支持固定值。不能把当前默认 Core CI 声称为新增 12 项覆盖。
