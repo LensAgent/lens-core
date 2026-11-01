@@ -48,6 +48,7 @@ interface Dependencies {
   readonly requestShutdown: () => void
   readonly authorizationStatus?: () => Json
   readonly mcpDiscovery?: Readonly<Record<string, { readonly state: 'succeeded' | 'failed'; readonly tool_count: number | null; readonly error_code?: string }>>
+  readonly refreshMcp?: (serverId: string) => Promise<number>
 }
 
 interface RequestContext {
@@ -266,6 +267,12 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const input = body(request)
     await dependencies.config.replace(text(input.content, 'content', 4 * 1024 * 1024), text(input.expected_file_digest, 'expected_file_digest'), () => dependencies.pair.requireStrong(request.headers))
     return { data: { ...dependencies.config.document(), ...(dependencies.mcpDiscovery === undefined ? {} : { mcp_discovery: dependencies.mcpDiscovery }) }, meta: configMeta(dependencies) }
+  })
+  route('POST', '/api/v1/config/mcp-servers/:server_id/refresh', async (request) => {
+    dependencies.pair.requireStrong(request.headers)
+    if (dependencies.refreshMcp === undefined) fail('MCP_SERVER_UNAVAILABLE', 503, 'MCP discovery refresh is unavailable.')
+    const toolCount = await dependencies.refreshMcp(param(request, 'server_id'))
+    return { data: { state: 'succeeded', tool_count: toolCount } }
   })
   route('GET', '/api/v1/access', (request) => {
     const authority = requestAuthority(request)

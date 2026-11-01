@@ -32,6 +32,7 @@ export interface ProjectRuntime {
 
 export class ProjectRuntimes {
   readonly #runtimes = new Map<string, { readonly runtime: ProjectRuntime; lastAccessedAt: number }>()
+  readonly sharedCapabilities: RegisteredCapability[]
   #evictionTimer: NodeJS.Timeout | undefined
   #closed = false
 
@@ -42,13 +43,13 @@ export class ProjectRuntimes {
     readonly artifacts: ArtifactStore,
     readonly models: AiModelGateway,
     readonly reviewer: AutoReviewer,
-    readonly sharedCapabilities: readonly RegisteredCapability[],
+    sharedCapabilities: readonly RegisteredCapability[],
     readonly target: AdapterTarget,
     readonly events: EventBus,
     readonly pinnedProjectId: string,
     readonly sharedWorkspace: (path: string, executorId?: string) => boolean = () => false,
     readonly options: { readonly authorize?: AuthorityValidator } = {}
-  ) {}
+  ) { this.sharedCapabilities = [...sharedCapabilities] }
 
   get(projectId: string): ProjectRuntime {
     if (this.#closed) throw new Error('Project runtimes are closed.')
@@ -65,6 +66,22 @@ export class ProjectRuntimes {
 
   refresh(projectId: string): void {
     this.#runtimes.get(projectId)?.runtime.refreshSkills()
+  }
+
+  replaceSharedAdapter(adapterId: string, capabilities: readonly RegisteredCapability[]): void {
+    const next = [...this.sharedCapabilities.filter(entry => entry.definition.adapterId !== adapterId), ...capabilities]
+    const validation = new CapabilityRegistry(this.target)
+    for (const capability of next) validation.register(capability)
+    const updates = [...this.#runtimes.values()].map(({ runtime }) => ({
+      runtime, previous: runtime.capabilitiesDigest(), apply: runtime.registry.prepareAdapterReplacement(adapterId, capabilities)
+    }))
+    for (const update of updates) update.apply()
+    this.sharedCapabilities.splice(0, this.sharedCapabilities.length, ...next)
+    for (const { runtime, previous } of updates) {
+      const current = runtime.capabilitiesDigest()
+      if (current !== previous) this.events.emit(runtime.projectId, this.store.stateRevision(), 'runtime.notice',
+        { code: 'snapshot_required', component: 'capabilities', project_capabilities_digest: current })
+    }
   }
 
   revokeClient(clientId: string): void {

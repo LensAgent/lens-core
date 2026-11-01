@@ -43,12 +43,29 @@ export class CapabilityRegistry {
 
   register(capability: RegisteredCapability): void {
     if (this.#entries.has(capability.definition.id)) fail('CAPABILITY_DUPLICATE', 503, `Capability ${capability.definition.id} is already registered.`)
+    this.#entries.set(capability.definition.id, this.#compile(capability))
+  }
+
+  #compile(capability: RegisteredCapability): Entry {
     assertCapabilityManifest(capability.manifest, capability.definition, this.target)
-    this.#entries.set(capability.definition.id, {
+    return {
       ...capability,
       validate: this.#ajv.compile(capability.definition.inputSchema),
       ...(capability.definition.outputSchema === undefined ? {} : { validateOutput: this.#ajv.compile(capability.definition.outputSchema) })
-    })
+    }
+  }
+
+  prepareAdapterReplacement(adapterId: string, capabilities: readonly RegisteredCapability[]): () => void {
+    const next = new Map([...this.#entries].filter(([, entry]) => entry.definition.adapterId !== adapterId))
+    for (const capability of capabilities) {
+      if (capability.definition.adapterId !== adapterId) fail('ADAPTER_INCOMPATIBLE', 503, 'A replacement Capability belongs to a different adapter.')
+      if (next.has(capability.definition.id)) fail('CAPABILITY_DUPLICATE', 503, `Capability ${capability.definition.id} is already registered.`)
+      next.set(capability.definition.id, this.#compile(capability))
+    }
+    return () => {
+      this.#entries.clear()
+      for (const [id, entry] of next) this.#entries.set(id, entry)
+    }
   }
 
   removeByAdapter(adapterId: string): void {

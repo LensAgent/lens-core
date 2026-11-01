@@ -122,21 +122,27 @@ export class McpClient {
 class StdioMcpClient implements McpConnection {
   readonly #client: Client
   readonly #transport: StdioClientTransport
+  #closed = false
 
-  constructor(readonly id: string, readonly config: StdioMcpConfig, root: string) {
+  constructor(readonly id: string, readonly config: StdioMcpConfig, root: string, onChanged: () => void) {
     const timeout = config.timeoutMs ?? 30000
     const mode = config.protocol === '2026-07-28' ? { pin: '2026-07-28' as const } : config.protocol ?? 'auto'
     this.#client = new Client({ name: 'Lens', version: componentIdentity().softwareVersion }, {
       versionNegotiation: { mode, probe: { timeoutMs: Math.min(timeout, 2000) } },
-      inputRequired: { autoFulfill: false }, listMaxPages: 64
+      inputRequired: { autoFulfill: false }, listMaxPages: 64,
+      listChanged: { tools: { autoRefresh: false, onChanged: () => onChanged() } }
     })
+    this.#client.onclose = () => { this.#closed = true }
     this.#transport = new StdioClientTransport({ command: config.command, args: [...(config.args ?? [])], cwd: root,
       env: resolveEnvironment(id, config.env ?? {}), stderr: 'ignore', maxBufferSize: config.outputLimitBytes ?? 1048576 })
   }
 
-  async connect(): Promise<void> {
+  get closed(): boolean { return this.#closed }
+
+  async connect(signal?: AbortSignal): Promise<void> {
     const timeout = this.config.timeoutMs ?? 30000
-    try { await this.#client.connect(this.#transport, { timeout, signal: AbortSignal.timeout(timeout) }) }
+    const deadline = AbortSignal.timeout(timeout)
+    try { await this.#client.connect(this.#transport, { timeout, signal: signal === undefined ? deadline : AbortSignal.any([signal, deadline]) }) }
     catch { fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} could not start or initialize.`) }
   }
 
@@ -170,16 +176,25 @@ class StdioMcpClient implements McpConnection {
 }
 
 export class McpPool {
-  readonly #clients = new Set<StdioMcpClient>()
+  readonly #clients = new Map<string, StdioMcpClient>()
+  readonly #configs = new Map<string, McpConfig>()
+  readonly #refreshes = new Map<string, Promise<number>>()
+  readonly #dirty = new Set<string>()
+  readonly #lifetime = new AbortController()
+  #update: ((serverId: string, capabilities: readonly RegisteredCapability[]) => void) | undefined
+  #failure: ((serverId: string, error: unknown) => void) | undefined
+  #closed = false
   constructor(readonly root: string) {}
 
   async capabilities(serverId: string, config: McpConfig): Promise<readonly RegisteredCapability[]> {
-    if (config.transport !== 'stdio') return mcpCapabilities(serverId, config, new McpClient(serverId, config))
-    const client = new StdioMcpClient(serverId, config, this.root)
+    this.#configs.set(serverId, config)
+    if (config.transport !== 'stdio') return mcpCapabilities(serverId, config, new McpClient(serverId, config), this.#lifetime.signal)
+    const client = new StdioMcpClient(serverId, config, this.root, () => this.#changed(serverId))
     try {
-      await client.connect()
-      const result = await mcpCapabilities(serverId, config, client)
-      this.#clients.add(client)
+      await client.connect(this.#lifetime.signal)
+      const result = await mcpCapabilities(serverId, config, client, this.#lifetime.signal)
+      this.#lifetime.signal.throwIfAborted()
+      this.#clients.set(serverId, client)
       return result
     } catch (error) {
       await client.close()
@@ -187,8 +202,56 @@ export class McpPool {
     }
   }
 
+  onUpdate(update: (serverId: string, capabilities: readonly RegisteredCapability[]) => void,
+    failure: (serverId: string, error: unknown) => void): void {
+    this.#update = update
+    this.#failure = failure
+    for (const serverId of this.#dirty) this.#changed(serverId)
+  }
+
+  refresh(serverId: string): Promise<number> {
+    if (this.#closed) return Promise.reject(new Error('MCP pool is closed.'))
+    const existing = this.#refreshes.get(serverId)
+    if (existing !== undefined) return existing
+    const config = this.#configs.get(serverId)
+    if (config === undefined) fail('MCP_SERVER_UNAVAILABLE', 404, 'The MCP server is not configured in the running Core.')
+    const operation = (async () => {
+      try {
+        let capabilities: readonly RegisteredCapability[]
+        const client = this.#clients.get(serverId)
+        if (config.transport === 'stdio' && client !== undefined && !client.closed) {
+          capabilities = await mcpCapabilities(serverId, config, client, this.#lifetime.signal)
+        } else {
+          if (client !== undefined) { this.#clients.delete(serverId); await client.close() }
+          capabilities = await this.capabilities(serverId, config)
+        }
+        this.#lifetime.signal.throwIfAborted()
+        this.#update?.(serverId, capabilities)
+        return capabilities.length
+      } catch (error) {
+        if (!this.#closed) this.#failure?.(serverId, error)
+        throw error
+      }
+    })().finally(() => {
+      this.#refreshes.delete(serverId)
+      if (!this.#closed && this.#dirty.delete(serverId)) queueMicrotask(() => this.#changed(serverId))
+    })
+    this.#refreshes.set(serverId, operation)
+    return operation
+  }
+
+  #changed(serverId: string): void {
+    if (this.#closed) return
+    if (this.#update === undefined || this.#refreshes.has(serverId)) { this.#dirty.add(serverId); return }
+    this.#dirty.delete(serverId)
+    void this.refresh(serverId).catch(() => undefined)
+  }
+
   async close(): Promise<void> {
-    const clients = [...this.#clients]
+    this.#closed = true
+    this.#lifetime.abort(new Error('MCP pool closed.'))
+    await Promise.allSettled(this.#refreshes.values())
+    const clients = [...this.#clients.values()]
     this.#clients.clear()
     await Promise.all(clients.map(client => client.close()))
   }
@@ -211,10 +274,10 @@ export class McpAdapter implements CapabilityAdapter {
   }
 }
 
-async function mcpCapabilities(serverId: string, config: McpConfig, client: McpConnection): Promise<readonly RegisteredCapability[]> {
+async function mcpCapabilities(serverId: string, config: McpConfig, client: McpConnection, signal?: AbortSignal): Promise<readonly RegisteredCapability[]> {
   const adapter = new McpAdapter(serverId, client)
   const definitions = new Map<string, CapabilityDefinition>()
-  for (const entry of await client.discover()) {
+  for (const entry of await client.discover(signal)) {
     const id = `mcp:${serverId}/${entry.name}`
     if (definitions.has(id)) continue
     definitions.set(id, {

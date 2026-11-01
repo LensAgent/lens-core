@@ -215,6 +215,15 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     } while (cursor !== undefined)
   }
   const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorRouter.endpoint(executorId ?? 'remote').sharedWorkspace(path), { authorize: pair.validateAuthority.bind(pair) })
+  mcp.onUpdate((serverId, capabilities) => {
+    runtimes.replaceSharedAdapter(`mcp:${serverId}`, capabilities)
+    mcpDiscovery[serverId] = { state: 'succeeded', tool_count: capabilities.length }
+    events.emit(defaultProjectId, store.stateRevision(), 'runtime.notice', { code: 'mcp_discovery_changed', server_id: serverId })
+  }, (serverId, error) => {
+    mcpDiscovery[serverId] = { state: 'failed', tool_count: null, error_code: errorCode(error) }
+    observability.record('mcp', 'discover', 'failed', 0, { server_id: serverId, error_code: errorCode(error) })
+    events.emit(defaultProjectId, store.stateRevision(), 'runtime.notice', { code: 'mcp_discovery_changed', server_id: serverId })
+  })
   revokeHooks.add(clientId => runtimes.revokeClient(clientId))
   rollback.push(() => runtimes.close())
   runtimes.get(defaultProjectId)
@@ -243,6 +252,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     defaultProjectId,
     authorizationStatus: () => ({ applied_revision: pair.metadataRevision, revocations: Object.fromEntries(revocations) }),
     mcpDiscovery,
+    refreshMcp: serverId => mcp.refresh(serverId),
     ready: () => {
       const current = [...blockers, ...(eventLog?.failed === true ? ['event_log'] : [])]
       return { mode: current.length === 0 ? 'full' : 'health_only', blockers: current }
@@ -292,9 +302,9 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         () => { clearInterval(maintenanceTimer); config.close(); pair.close() },
         () => runtimes.close(),
         () => scheduler.close(),
+        () => mcp.close(),
         () => events.close(),
         () => lsp.close(),
-        () => mcp.close(),
         () => executor.close(),
         () => localExecutor?.close(),
         ...[...additionalExecutors.values()].map(client => () => client.close()),
