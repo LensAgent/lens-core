@@ -9,6 +9,7 @@ import type { ResolvedProfile } from './profile.js'
 import type { CapabilityRegistry } from './capabilities.js'
 import { estimateRequest, estimateTokens, tokenSlice, type TokenEstimate } from './tokenizer.js'
 import { resultImages } from './images.js'
+import { userSystemMessages } from './prompt-settings.js'
 
 export interface ContextDecision {
   readonly stage: 'snip'
@@ -70,8 +71,8 @@ export class ContextEngine {
     const sourceRevision = Number(source.agent.context_revision)
     const fullItems = activeContextItems(source.items)
     let workItems = activeContextItems(source.workingItems ?? source.items)
-    const fullMessages = this.#messages(source, fullItems, profile)
-    let messages = this.#messages(source, workItems, profile)
+    const fullMessages = this.#messages(source, fullItems, profile, config)
+    let messages = this.#messages(source, workItems, profile, config)
     assertContextBoundaries(fullMessages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
     assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
     let estimate = estimateMessages(messages, requestFrame)
@@ -90,14 +91,14 @@ export class ContextEngine {
         // Everything except the payload is retained, including source identity and metadata.
         return { ...item, content, snipped: true }
       })
-      messages = this.#messages(source, workItems, profile)
+      messages = this.#messages(source, workItems, profile, config)
       estimate = estimateMessages(messages, requestFrame)
       if (edits.length > 0) decisions.push({ stage: 'snip', sourceTokens, projectedTokens: estimate.expected })
     }
     return { source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, sourceRevision, digest: digest(messages as unknown as Json), decisions, edits }
   }
 
-  #messages(source: ContextSource, items: readonly Document[], profile: ResolvedProfile): ModelMessage[] {
+  #messages(source: ContextSource, items: readonly Document[], profile: ResolvedProfile, config: HarnessConfig): ModelMessage[] {
     const overrides = new Map(source.overrides.map((entry) => [`${string(entry.target_kind)}:${string(entry.target_id)}`, string(entry.instructions)]))
     let messages = items.map((item): ModelMessage => {
       const role = roleOf(item.role)
@@ -141,7 +142,7 @@ export class ContextEngine {
       role: 'system',
       content: `Project workspaces are inherited by every Agent in this Project. The default Workspace supplies the working directory and execution endpoint; other Workspaces are available as read-only sources. Capability policies and filesystem permissions still apply.\n${JSON.stringify(source.workspaces.map(workspace => ({ name: workspace.name, is_default: workspace.is_default, executor_id: workspace.executor_id, paths: workspace.paths })))}`
     }]
-    return [{ role: 'system', content: profile.value.systemPrompt.content }, ...workspaceHints, ...messages]
+    return [{ role: 'system', content: profile.value.systemPrompt.content }, ...userSystemMessages(config), ...workspaceHints, ...messages]
   }
 }
 

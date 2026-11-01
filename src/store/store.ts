@@ -956,7 +956,7 @@ export class Store {
         loadedCapabilities: input.loadedCapabilities
       }, timestamp)
       if (promptIds !== null && input.initialPrompt !== undefined) {
-        this.#insertContextMessage(agentId, 'system', input.initialPrompt, promptIds, timestamp)
+        this.#insertContextMessage(agentId, 'system', input.initialPrompt, promptIds, timestamp, 'included', { purpose: 'initial_prompt' })
       }
       const queued = messageIds === null || input.initialMessage === undefined
         ? null
@@ -1216,7 +1216,7 @@ export class Store {
           this.#copyContextRange(parentAgentId, agentId, through, timestamp, retained)
         }
       }
-      if (input.initialPrompt !== undefined) this.#insertStandaloneContextMessage(agentId, 'system', input.initialPrompt, 'message', timestamp)
+      if (input.initialPrompt !== undefined) this.#insertStandaloneContextMessage(agentId, 'system', input.initialPrompt, 'message', timestamp, { purpose: 'initial_prompt' })
       const queued = queuedIds === null || input.initialMessage === undefined
         ? null
         : this.#insertQueuedMessage(projectId, agentId, input.initialMessage, parentAgentId, queuedIds, timestamp, false, authorization)
@@ -3626,14 +3626,15 @@ export class Store {
     content: string,
     ids: { readonly messageId: string; readonly contextId: string; readonly turnGroupId: string },
     timestamp: string,
-    groupKind: 'included' | 'ledger' = 'included'
+    groupKind: 'included' | 'ledger' = 'included',
+    metadata: Json | null = null
   ): void {
-    this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, NULL, ?, ?, NULL, ?)`)
-      .run(ids.messageId, agentId, role, encodeText(content), timestamp)
+    this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?)`)
+      .run(ids.messageId, agentId, role, encodeText(content), metadata === null ? null : encodeJson(metadata), timestamp)
     this.#insertTurnGroup(ids.turnGroupId, agentId, groupKind, 'COMPLETE', timestamp)
     const ordinal = this.#nextOrdinal('context_items', 'agent_id', agentId)
-    this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, 'message', ?, ?, ?, ?, 1, 0, 0, ?, ?)`)
-      .run(ids.contextId, agentId, ids.turnGroupId, ids.messageId, role, encodeText(content), ordinal, timestamp, timestamp)
+    this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at, metadata_json) VALUES (?, ?, ?, 0, 'message', ?, ?, ?, ?, 1, 0, 0, ?, ?, ?)`)
+      .run(ids.contextId, agentId, ids.turnGroupId, ids.messageId, role, encodeText(content), ordinal, timestamp, timestamp, metadata === null ? null : encodeJson(metadata))
     this.#touchContext(agentId)
   }
 

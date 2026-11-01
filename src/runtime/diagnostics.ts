@@ -23,6 +23,11 @@ export function derivePromptSources(prepared: PreparedContext, profile: Resolved
   if (header !== undefined) add('profile', profile.id === 'generic-v1' ? 'built_in_profile' : 'model_harness_profile', header.content, 0,
     { profile_id: profile.id, source_version: profile.value.systemPrompt.sourceVersion })
   let prefix = 1
+  const userSystem = prepared.messages[prefix]
+  if (userSystem?.metadata?.purpose === 'user_system_prompt') {
+    add('user_system_prompt', 'user_config', userSystem.content, prefix, { source_version: userSystem.metadata.prompt_version ?? null })
+    prefix += 1
+  }
   if (prepared.source.workspaces !== undefined) {
     const workspace = prepared.messages[prefix]
     if (workspace !== undefined) add('workspace', 'project', workspace.content, prefix)
@@ -44,6 +49,8 @@ export function derivePromptSources(prepared: PreparedContext, profile: Resolved
         context_item_id: message.contextItemId,
         capability_id: typeof metadata.capability_id === 'string' ? metadata.capability_id : null
       })
+    } else if (metadata?.purpose === 'initial_prompt') {
+      add('initial_prompt', 'agent_context', message.content, ordinal, { context_item_id: message.contextItemId })
     } else if (message.role === 'system') {
       add('context_instruction', 'agent_context', message.content, ordinal, { context_item_id: message.contextItemId })
     }
@@ -56,15 +63,24 @@ export function derivePromptSources(prepared: PreparedContext, profile: Resolved
 }
 
 export function deriveCompactionPromptSources(prepared: PreparedContext, profile: ResolvedProfile,
-  messages: readonly ModelMessage[], historyIds: readonly string[], roles: readonly string[], reusePrefix: boolean): Json {
+  messages: readonly ModelMessage[], historyIds: readonly string[], roles: readonly string[], reusePrefix: boolean,
+  userInstruction?: { readonly version: number; readonly content: string }): Json {
   const entries = reusePrefix
     ? derivePromptSources({ ...prepared, messages: messages.slice(0, -1) }, profile, historyIds, roles).entries
     : [{ category: 'profile', layer: profile.id === 'generic-v1' ? 'built_in_profile' : 'model_harness_profile',
       content_digest: digest(messages[0]?.content ?? ''), included_in_request: true, request_ordinal: 0,
       request_role: roles[0] ?? null, profile_id: profile.id, source_version: profile.value.systemPrompt.sourceVersion }]
-  const ordinal = reusePrefix ? historyIds.length - 1 : 1
-  entries.push({ category: 'compaction_instruction', layer: 'built_in', content_digest: digest(messages[reusePrefix ? messages.length - 1 : 1]?.content ?? ''),
+  const userSystem = messages[1]
+  if (!reusePrefix && userSystem?.metadata?.purpose === 'user_system_prompt') {
+    entries.push({ category: 'user_system_prompt', layer: 'user_config', content_digest: digest(userSystem.content), included_in_request: true,
+      request_ordinal: 1, request_role: roles[1] ?? null, source_version: userSystem.metadata.prompt_version ?? null })
+  }
+  const instructionIndex = reusePrefix ? messages.length - 1 : messages.length - 2
+  const ordinal = reusePrefix ? historyIds.length - 1 : instructionIndex
+  entries.push({ category: 'compaction_instruction', layer: userInstruction === undefined ? 'built_in' : 'composed', content_digest: digest(messages[instructionIndex]?.content ?? ''),
     included_in_request: true, request_ordinal: ordinal, request_role: roles[ordinal] ?? null })
+  if (userInstruction !== undefined) entries.push({ category: 'compaction_instruction', layer: 'user_config', content_digest: digest(userInstruction.content),
+    included_in_request: true, request_ordinal: ordinal, request_role: roles[ordinal] ?? null, source_version: userInstruction.version })
   return { version: 1, entries }
 }
 

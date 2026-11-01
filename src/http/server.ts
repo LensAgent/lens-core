@@ -1106,6 +1106,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
   return {
     config_digest: dependencies.config.current.digest,
     catalog_revision: String(metadataRevision(dependencies)),
+    user_prompts_supported: true,
     models,
     model_profiles: Object.entries(profiles).map(([id, profile]) => ({
       id,
