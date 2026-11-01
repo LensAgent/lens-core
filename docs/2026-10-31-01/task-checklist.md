@@ -32,7 +32,7 @@
 | C4 | 消息旁的上下文 Fork | C6a；必要时先 D2/D3 | 已验证完成 | Core eb9e10e、Facet 215f653；根/子 Agent、冲突、锁定、分页和切换验证通过 |
 | C5 | 文件回退预览和执行 | C4；a 既有接口→b 配套 RPC | 已验证完成 | C5a：Facet 0be8be3、Launcher f76a963；C5b：Core 634bea8、Executor 20c854e、Facet 3cb7d2e、Launcher 46c4e5d |
 | C6 | 请求解释与恢复入口 | a 在 C1 后；b 后续 | 部分完成 | C6a：Core 3c3ea08、Facet 12027a7；C6b：Core 8d1fe16、Facet d58f37d，待集中验收 |
-| D1 | Artifact 路由注册 | A3/A4/C3；独占 server.ts | 待执行 | 未领用；未运行验收 |
+| D1 | Artifact 路由注册 | A3/A4/C3；独占 server.ts | 部分完成 | Core 7050091 已提取并通过静态检查；权限、Range、OpenAPI 等行为待集中验收 |
 | D2 | 项目和工作区切换协调 | A4；与 C4/C5 同文件串行 | 待执行 | 未领用；未运行验收 |
 | D3 | ChatView 查询和流式收尾 | D2；与 C4/C5 同文件串行 | 待执行 | 未领用；未运行验收 |
 | D4 | Result 纯投影 | D1/C2/C3；独占 Store | 待执行 | 未领用；未运行验收 |
@@ -76,7 +76,7 @@
 
 ## 执行游标
 
-- 当前：A0/A1/A2-code/A4/B1/B2/B3a/B4/B5a/B6 本地首轮及 C1/C2/C6a/C4/C5a/C5b 已完成本地验证；B3b、C3/C6b 和 F5/F6 部分实现待集中验收；A2-ext 与远程候选门禁仍未完成，尚未发布。
+- 当前：A0/A1/A2-code/A4/B1/B2/B3a/B4/B5a/B6 本地首轮及 C1/C2/C6a/C4/C5a/C5b 已完成本地验证；B3b、C3/C6b、D1 和 F5/F6 部分实现待集中验收；A2-ext 与远程候选门禁仍未完成，尚未发布。
 - 首轮：A1 → A3 → A0/A2-code → B1 → B2 → B3a → B4 → B5a → B6；A4 在结构提取前完成，A2-ext 在发布前汇合。
 - 用户可见后续：C1 → C6a → C4 → C5a → C5b → C2 → C3。
 - Core 热点：C2 → C3 → D1 → D4 → D5 → E1a → E2，不能同时写 schema/Store/server。
