@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import process from 'node:process'
 import { test } from 'node:test'
+import { parse } from 'jsonc-parser'
+import { ConfigRuntime } from '../src/config/runtime.ts'
 import { listProviderModels } from '../src/runtime/provider-catalog.ts'
 import { readCommunityModelCatalog } from '../src/runtime/community-catalog.ts'
 
-const { Response } = globalThis
+const { Response, URL } = globalThis
 
 test('Provider model discovery returns only explicit IDs and rejects ambiguous responses', async () => {
   const credential = randomUUID()
@@ -38,4 +42,16 @@ test('community metadata requires an exact Provider and model ID and does not in
     { model_id: 'known', context_window_tokens: 120000, source_updated_at: '2026-01-01' }
   ])
   await assert.rejects(readCommunityModelCatalog('other', undefined, fetcher), error => error.code === 'MODEL_CATALOG_PROVIDER_NOT_FOUND')
+})
+
+test('catalog provenance preserves a manual window and rejects a different model ID', async () => {
+  const config = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
+  const model = config.providers.openai.models['gpt-5']
+  model.catalogMetadata = { source: 'models.dev', sourceProviderId: 'openai', modelId: 'gpt-5', fetchedAt: '2026-01-01T00:00:00Z',
+    contentDigest: 'a'.repeat(64), sourceUpdatedAt: null, contextWindowTokens: 120000 }
+  const runtime = new ConfigRuntime(process.cwd())
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, true)
+  assert.notEqual(model.contextWindowTokens, model.catalogMetadata.contextWindowTokens)
+  model.catalogMetadata.modelId = 'different-model'
+  assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
 })

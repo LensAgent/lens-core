@@ -177,6 +177,15 @@ export const ConfigSchema = Type.Object({
       usageReliable: Type.Optional(Type.Boolean()),
       cacheSupported: Type.Optional(Type.Boolean()),
       nativeWebSearch: Type.Optional(Type.Boolean()),
+      catalogMetadata: Type.Optional(Type.Object({
+        source: Type.Literal('models.dev'),
+        sourceProviderId: Type.String({ minLength: 1, maxLength: 128, pattern: '^[a-z0-9][a-z0-9._-]*$' }),
+        modelId: Type.String({ minLength: 1, maxLength: 512 }),
+        fetchedAt: Type.String({ minLength: 1, maxLength: 64 }),
+        contentDigest: Type.String({ pattern: '^[0-9a-f]{64}$' }),
+        sourceUpdatedAt: Type.Union([Type.String({ maxLength: 64 }), Type.Null()]),
+        contextWindowTokens: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })
+      }, { additionalProperties: false })),
       promptCache: Type.Optional(PromptCache),
       // Legacy Provider flag; local PTC works without it.
       programmaticToolCallingSupported: Type.Optional(Type.Boolean())
