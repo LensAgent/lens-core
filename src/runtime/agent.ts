@@ -70,7 +70,7 @@ export interface SubagentCreateInput {
 export class AgentRuntime {
   readonly #controllers = new Map<string, AbortController>()
   readonly #running = new Map<string, Promise<void>>()
-  readonly #compactions = new Map<string, { readonly controller: AbortController; readonly finished: Promise<void>; readonly preemptible: boolean; readonly clientId?: string }>()
+  readonly #compactions = new Map<string, { readonly controller: AbortController; readonly finished: Promise<void>; readonly preemptible: boolean; readonly idle: boolean; readonly clientId?: string }>()
   readonly #wakeRequested = new Set<string>()
   #closed = false
 
@@ -133,6 +133,17 @@ export class AgentRuntime {
     }
   }
 
+  cancelIdleCompaction(projectId: string, agentId: string): void {
+    const compaction = this.#compactions.get(`${projectId}:${agentId}`)
+    if (compaction?.idle === true) compaction.controller.abort(new LensError('IDLE_COMPACTION_DISABLED', 409, 'Idle Compaction was disabled.'))
+  }
+
+  cancelIdleCompactions(): void {
+    for (const compaction of this.#compactions.values()) {
+      if (compaction.idle) compaction.controller.abort(new LensError('IDLE_COMPACTION_DISABLED', 409, 'Idle Compaction was disabled.'))
+    }
+  }
+
   async close(): Promise<void> {
     this.#closed = true
     for (const key of this.#controllers.keys()) {
@@ -163,6 +174,40 @@ export class AgentRuntime {
     const selected = this.gateway.resolve(string(agent.model), snapshot.config)
     const prepared = this.context.prepare(projectId, agentId, snapshot.config, selected.contextWindowTokens, selected.profile)
     return this.#compact(projectId, agentId, null, prepared, snapshot, signal, focus, authorization)
+  }
+
+  async compactIdle(projectId: string, agentId: string, settingsRevision: number, before: string, signal: AbortSignal, authorization: RunAuthority): Promise<void> {
+    const key = `${projectId}:${agentId}`
+    const snapshot = this.config.current
+    const idle = snapshot.config.compaction?.idle
+    if (this.#closed || idle?.enabled !== true || this.#running.has(key) || this.#compactions.has(key)) return
+    signal.throwIfAborted()
+    this.#authorizeModel(projectId, null, authorization)
+    const agent = this.store.getAgent(projectId, agentId)
+    if (agent.state !== 'IDLE') return
+    const selected = this.gateway.resolve(string(agent.model), snapshot.config)
+    const prepared = this.context.previewSource(this.context.capture(projectId, agentId), snapshot.config, selected.contextWindowTokens, selected.profile, undefined, projectId)
+    if (prepared.estimate.expected < Math.ceil(selected.contextWindowTokens * (idle.thresholdPercent ?? 70) / 100)) return
+    try { compactionRange(prepared) } catch (error) {
+      if (error instanceof LensError && error.code === 'COMPACTION_NOT_NEEDED') return
+      throw error
+    }
+    const previousAttempt = this.store.latestModelAttempt(projectId, agentId, 'compaction')
+    const claim = this.store.claimIdleCompaction(projectId, agentId, prepared.sourceRevision, Number(prepared.source.agent.revision), settingsRevision, before)
+    if (typeof claim.revision !== 'number' || typeof claim.last_started_at !== 'string') fail('DATABASE_CORRUPT', 503, 'Idle Compaction claim is invalid.')
+    let outcome: 'succeeded' | 'failed' | 'superseded' = 'succeeded'
+    let errorCode: string | null = null
+    try {
+      await this.#compact(projectId, agentId, null, prepared, snapshot, signal, undefined, authorization, true)
+    } catch (error) {
+      errorCode = error instanceof LensError ? error.code : 'IDLE_COMPACTION_FAILED'
+      outcome = errorCode === 'COMPACTION_SUPERSEDED' || errorCode === 'IDLE_COMPACTION_DISABLED' ? 'superseded' : 'failed'
+    } finally {
+      const latest = this.store.latestModelAttempt(projectId, agentId, 'compaction')
+      const attemptId = latest !== null && latest.id !== previousAttempt?.id && latest.context_revision === prepared.sourceRevision
+        && typeof latest.created_at === 'string' && latest.created_at >= claim.last_started_at && typeof latest.id === 'string' ? latest.id : null
+      this.store.finishIdleCompaction(projectId, agentId, claim.revision, outcome, errorCode, attemptId)
+    }
   }
 
   async createSubagent(projectId: string, input: SubagentCreateInput, signal: AbortSignal): Promise<Document> {
@@ -812,19 +857,19 @@ export class AgentRuntime {
     }
   }
 
-  async #compact(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority): Promise<Document> {
+  async #compact(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority, idle = false): Promise<Document> {
     if (this.#closed) fail('RUNTIME_UNAVAILABLE', 503, 'Agent Runtime is closing.')
     const key = `${projectId}:${agentId}`
     if (this.#compactions.has(key)) fail('COMPACTION_IN_PROGRESS', 409, 'Compaction is already running for this Agent.')
     const controller = new AbortController()
     const finished = Promise.withResolvers<undefined>()
-    this.#compactions.set(key, { controller, finished: finished.promise, preemptible: stepId === null,
+    this.#compactions.set(key, { controller, finished: finished.promise, preemptible: stepId === null, idle,
       ...(authorization === undefined ? {} : { clientId: authorization.clientId }) })
     const compactionSignal = AbortSignal.any([signal, controller.signal])
     try {
       compactionSignal.throwIfAborted()
       const range = compactionRange(prepared)
-      const summary = await this.#summarize(projectId, agentId, stepId, prepared, range.messages, configSnapshot, compactionSignal, focus, authorization)
+      const summary = await this.#summarize(projectId, agentId, stepId, prepared, range.messages, configSnapshot, compactionSignal, focus, authorization, idle)
       compactionSignal.throwIfAborted()
       this.#authorizeModel(projectId, stepId, authorization)
       const result = this.store.compactContext(projectId, agentId, summary, range.ids, prepared.sourceRevision, focus, Number(prepared.source.agent.revision))
@@ -837,11 +882,11 @@ export class AgentRuntime {
     }
   }
 
-  async #summarize(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, sourceMessages: readonly ModelMessage[], configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority): Promise<string> {
+  async #summarize(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, sourceMessages: readonly ModelMessage[], configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority, idle = false): Promise<string> {
     const role = configSnapshot.config.roles.compactor
     if (role.model === null) fail('CONFIG_INVALID', 503, 'The compactor role requires a model.')
     const primary = role.model
-    const candidates = [
+    const candidates = idle ? [primary] : [
       ...Array.from({ length: role.providerRouting.retryMaxAttempts }, () => primary),
       ...role.providerRouting.fallback
     ]
@@ -854,6 +899,7 @@ export class AgentRuntime {
     let lastError: unknown
     for (const model of candidates) {
       if (!await retries.enter(model, signal)) continue
+      signal.throwIfAborted()
       const resolved = this.gateway.resolve(model, configSnapshot.config)
       const assigned = new Set(this.store.listCapabilities(projectId, agentId).map((entry) => entry.capability_id))
       if (compactorTools.some((entry) => !assigned.has(entry.id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked during Compaction.')
@@ -938,7 +984,8 @@ export class AgentRuntime {
         lastError = error
         const current = this.store.getAttempt(projectId, attemptId)
         if (current.state === 'RUNNING') this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', usage, 'COMPACTION_FAILED', observation.finish())
-        if (signal.aborted) throw error
+        if (signal.aborted) signal.throwIfAborted()
+        if (error instanceof LensError && ['AUTHORIZATION_REVOKED', 'PERMISSION_DENIED', 'AUTHORITY_REQUIRED'].includes(error.code)) throw error
         try { retries.failed(model, error) } catch { break }
       }
     }

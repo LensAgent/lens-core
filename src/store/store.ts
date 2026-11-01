@@ -928,9 +928,36 @@ export class Store {
     if (current?.state !== 'running' || current.revision !== revision) return
     this.#write(projectId, refs(['agent', agentId]), () => {
       const timestamp = now()
+      const invalidAuthority = errorCode === 'AUTHORIZATION_REVOKED' || errorCode === 'PERMISSION_DENIED' || errorCode === 'AUTHORITY_REQUIRED'
       this.#database.prepare(`UPDATE agent_idle_compactions SET state = ?, revision = revision + 1,
-        last_finished_at = ?, last_error_code = ?, last_attempt_id = ?, updated_at = ? WHERE agent_id = ? AND revision = ? AND state = 'running'`)
-        .run(state, timestamp, errorCode, attemptId, timestamp, agentId, revision)
+        last_finished_at = ?, last_error_code = ?, last_attempt_id = ?, updated_at = ?,
+        enabled = CASE WHEN ? = 1 THEN 0 ELSE enabled END,
+        authorization_json = CASE WHEN ? = 1 THEN NULL ELSE authorization_json END
+        WHERE agent_id = ? AND revision = ? AND state = 'running'`)
+        .run(state, timestamp, errorCode, attemptId, timestamp, invalidAuthority ? 1 : 0, invalidAuthority ? 1 : 0, agentId, revision)
+    })
+  }
+
+  rejectIdleCompactionAuthority(projectId: string, agentId: string, revision: number, errorCode: string): void {
+    const current = this.#database.prepare('SELECT revision, enabled FROM agent_idle_compactions WHERE agent_id = ?').get(agentId) as Row | undefined
+    if (current?.enabled !== 1 || current.revision !== revision) return
+    this.#write(projectId, refs(['agent', agentId]), () => {
+      this.#database.prepare(`UPDATE agent_idle_compactions SET enabled = 0, authorization_json = NULL, state = 'failed',
+        revision = revision + 1, last_error_code = ?, updated_at = ? WHERE agent_id = ? AND revision = ?`)
+        .run(errorCode, now(), agentId, revision)
+    })
+  }
+
+  failIdleCompactionBeforeDispatch(projectId: string, agentId: string, revision: number, errorCode: string): void {
+    const current = this.#database.prepare('SELECT revision, enabled, state FROM agent_idle_compactions WHERE agent_id = ?').get(agentId) as Row | undefined
+    if (current?.enabled !== 1 || current.revision !== revision || current.state === 'running') return
+    this.#write(projectId, refs(['agent', agentId]), () => {
+      const timestamp = now()
+      this.#database.prepare(`UPDATE agent_idle_compactions SET state = 'failed', revision = revision + 1,
+        last_context_revision = (SELECT context_revision FROM agents WHERE id = ?), last_started_at = NULL,
+        last_finished_at = ?, last_error_code = ?, last_attempt_id = NULL, updated_at = ?
+        WHERE agent_id = ? AND revision = ? AND enabled = 1 AND state != 'running'`)
+        .run(agentId, timestamp, errorCode, timestamp, agentId, revision)
     })
   }
 

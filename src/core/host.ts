@@ -18,6 +18,7 @@ import { ModelAuditLog } from '../runtime/model-audit.js'
 import { TaskAuditReader } from '../runtime/task-audit.js'
 import { AutoReviewer } from '../runtime/review.js'
 import { ProjectRuntimes } from '../runtime/projects.js'
+import { IdleCompactionScheduler } from '../runtime/idle-compaction.js'
 import { Observability } from '../runtime/observability.js'
 import { adapterTarget, assertManifestSet, coreManifests } from '../runtime/manifests.js'
 import { ExecutorClient } from '../adapters/executor.js'
@@ -275,6 +276,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   config.start((snapshot) => {
     observability.record('config', 'reload', snapshot.error === null ? 'success' : 'failed', 0, { error_code: snapshot.error === null ? null : 'CONFIG_INVALID' })
     scheduler.updateLimits(snapshot.config.concurrency)
+    if (snapshot.config.compaction?.idle?.enabled !== true) runtimes.cancelIdleCompactions()
     events.updateLimits(snapshot.config.sse)
     events.emit(defaultProjectId, store.stateRevision(), 'config.changed', {
       config_digest: snapshot.digest,
@@ -283,6 +285,9 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       error: snapshot.error
     })
   })
+  const idleCompaction = new IdleCompactionScheduler(store, config, runtimes, observability)
+  idleCompaction.start()
+  rollback.push(() => idleCompaction.close())
   const maintenanceTimer = setInterval(() => {
     try {
       const days = config.current.config.historyRetention.idempotencyResponseDays ?? 30
@@ -313,6 +318,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       const serverClosing = server.close()
       void serverClosing.catch(() => undefined)
       closing = closeResources([
+        () => idleCompaction.close(),
         () => { clearInterval(maintenanceTimer); config.close(); pair.close() },
         () => runtimes.close(),
         () => scheduler.close(),

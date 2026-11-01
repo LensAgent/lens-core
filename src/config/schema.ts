@@ -228,7 +228,12 @@ export const ConfigSchema = Type.Object({
     // Accepted for existing configuration files; the retained tail is now fixed at 5000 tokens.
     preservedSegmentTokens: Type.Optional(PositiveInteger),
     preservedSegmentBytes: Type.Optional(PositiveInteger),
-    summaryMaxTokens: PositiveInteger
+    summaryMaxTokens: PositiveInteger,
+    idle: Type.Optional(Type.Object({
+      enabled: Type.Boolean(),
+      idleMs: Type.Optional(Type.Integer({ minimum: 60000, maximum: 604800000 })),
+      thresholdPercent: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 }))
+    }, { additionalProperties: false }))
   }, { additionalProperties: false })),
   autoReview: Type.Object({ timeoutMs: PositiveInteger, goalMaxBytes: PositiveInteger }, { additionalProperties: false }),
   executive: Type.Object({

@@ -99,6 +99,10 @@ export class ProjectRuntimes {
     }
   }
 
+  cancelIdleCompactions(): void {
+    for (const entry of this.#runtimes.values()) entry.runtime.agents.cancelIdleCompactions()
+  }
+
   startIdleEviction(maxIdleMs = 30 * 60 * 1000): void {
     if (this.#evictionTimer !== undefined || this.#closed) return
     this.#evictionTimer = setInterval(() => { void this.#evictIdle(maxIdleMs) }, Math.min(maxIdleMs, 5 * 60 * 1000))
