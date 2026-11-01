@@ -207,6 +207,7 @@ test('version 3 Agent Workspace bindings migrate while Calls and legacy rebuild 
   for (const row of legacy.agents) row.workspace_id = workspace.id
   for (const row of legacy.projects) delete row.max_subagent_depth
   for (const row of legacy.ingress_requests) { delete row.response_pruned_at; delete row.result_reference_json }
+  for (const row of legacy.model_attempts) { delete row.request_snapshot_state; delete row.request_snapshot_pruned_at }
   for (const table of ['runs', 'calls']) for (const row of legacy[table]) delete row.authorization_json
   const log = new EventLog(f.root, 'legacy.zlog', false)
   await log.load()
@@ -215,6 +216,7 @@ test('version 3 Agent Workspace bindings migrate while Calls and legacy rebuild 
   f.db.exec('ALTER TABLE agents ADD COLUMN workspace_id TEXT REFERENCES workspaces(id) ON DELETE RESTRICT')
   f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')
   dropIngressRetentionColumns(f.db)
+  dropAttemptRetentionColumns(f.db)
   f.db.exec('ALTER TABLE runs DROP COLUMN authorization_json; ALTER TABLE calls DROP COLUMN authorization_json')
   f.db.prepare('UPDATE agents SET workspace_id = ?').run(workspace.id)
   f.db.pragma('user_version = 3')
@@ -253,6 +255,7 @@ test('version 5 databases and snapshots migrate with empty Project Skill setting
   delete legacy.project_disabled_skills
   for (const row of legacy.projects) delete row.max_subagent_depth
   for (const row of legacy.ingress_requests) { delete row.response_pruned_at; delete row.result_reference_json }
+  for (const row of legacy.model_attempts) { delete row.request_snapshot_state; delete row.request_snapshot_pruned_at }
   const log = new EventLog(f.root, 'version5.zlog', false)
   await log.load()
   log.append(f.store.stateRevision(), legacy)
@@ -260,6 +263,7 @@ test('version 5 databases and snapshots migrate with empty Project Skill setting
   f.db.exec('DROP TABLE project_disabled_skills')
   f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')
   dropIngressRetentionColumns(f.db)
+  dropAttemptRetentionColumns(f.db)
   f.db.pragma('user_version = 5')
   await f.store.close()
   const upgraded = new Store(openDatabase(f.root, 'state.db'), f.events, undefined, undefined, { intervalMs: 0 })
@@ -290,6 +294,7 @@ test('version 4 preserves history while leaving legacy execution authority unass
   f.db.exec('ALTER TABLE runs DROP COLUMN authorization_json; ALTER TABLE calls DROP COLUMN authorization_json')
   f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')
   dropIngressRetentionColumns(f.db)
+  dropAttemptRetentionColumns(f.db)
   f.db.pragma('user_version = 4')
   await f.store.close()
   const upgraded = new Store(openDatabase(f.root, 'state.db'), f.events, undefined, undefined, { intervalMs: 0 })
@@ -306,6 +311,7 @@ test('version 7 ingress records remain deduplicated after response retention', a
   const ingress = { clientId: 'fixture-client', key: 'fixture-request', operation: 'session.create', digest: 'fixture-digest' }
   const session = f.store.createSession(f.project.id, task.id, 'original', ingress)
   dropIngressRetentionColumns(f.db)
+  dropAttemptRetentionColumns(f.db)
   f.db.pragma('user_version = 7')
   await f.store.close()
 
@@ -324,6 +330,44 @@ test('version 7 ingress records remain deduplicated after response retention', a
   } finally { await store.close() }
 })
 
+test('attempt request retention preserves model baselines and active calls', async t => {
+  const f = await fixture(t)
+  const agentId = f.message.agent_id
+  const create = (model, kind = 'agent', terminal = true) => {
+    const attempt = f.store.createAttempt(f.project.id, {
+      agentId, stepId: null, kind, model, profileId: 'fixture', profileVersion: 1,
+      profileDigest: 'profile', configDigest: 'config', contextRevision: 0,
+      request: { model, marker: 'fixture' }, preparation: { model }, capabilities: []
+    })
+    f.store.transitionAttempt(f.project.id, attempt.id, 'PREPARED', 'RUNNING')
+    if (terminal) f.store.transitionAttempt(f.project.id, attempt.id, 'RUNNING', 'TERMINAL', 'success')
+    return attempt.id
+  }
+  const obsolete = create('fixture/a')
+  const protectedByCall = create('fixture/a')
+  f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId, attemptId: protectedByCall,
+    source: 'user', capabilityId: 'echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
+  const baselineA = create('fixture/a')
+  const baselineB = create('fixture/b')
+  const active = create('fixture/c', 'agent', false)
+  const latestDiagnostic = create('fixture/compact', 'compaction')
+  f.db.prepare('UPDATE model_attempts SET updated_at = ? WHERE agent_id = ?').run('2000-01-01T00:00:00.000Z', agentId)
+  const before = f.store.modelAttemptInputs(f.project.id, agentId, 'fixture/a')
+  assert.equal(f.store.pruneAttemptRequests('2001-01-01T00:00:00.000Z', 1), 1)
+  const pruned = f.store.getAttempt(f.project.id, obsolete)
+  assert.equal(pruned.request, null)
+  assert.equal(pruned.request_snapshot_state, 'pruned')
+  assert.equal(typeof pruned.request_snapshot_pruned_at, 'string')
+  for (const attemptId of [protectedByCall, baselineA, baselineB, active, latestDiagnostic]) {
+    assert.equal(f.store.getAttempt(f.project.id, attemptId).request_snapshot_state, 'present')
+  }
+  assert.deepEqual(f.store.modelAttemptInputs(f.project.id, agentId, 'fixture/a'), before)
+})
+
 function dropIngressRetentionColumns(database) {
   database.exec('DROP INDEX ingress_response_retention; ALTER TABLE ingress_requests DROP COLUMN response_pruned_at; ALTER TABLE ingress_requests DROP COLUMN result_reference_json')
+}
+
+function dropAttemptRetentionColumns(database) {
+  database.exec('DROP INDEX attempt_request_retention; ALTER TABLE model_attempts DROP COLUMN request_snapshot_state; ALTER TABLE model_attempts DROP COLUMN request_snapshot_pruned_at')
 }

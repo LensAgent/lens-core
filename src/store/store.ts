@@ -102,6 +102,7 @@ export class Store {
   #maintenanceJob: Promise<{ cooled: number; warmed: number }> | undefined
   #maintenanceError: string | null = null
   #ingressRetentionError: string | null = null
+  #attemptRetentionError: string | null = null
   #checkpointPending = false
   #initializing = true
   #closed = false
@@ -3127,7 +3128,7 @@ export class Store {
     }
   }
 
-  storageStats(idempotencyResponseDays = 30): Document {
+  storageStats(idempotencyResponseDays = 30, attemptRequestDays = 30, attemptRequestMinPerAgent = 100): Document {
     const pageCount = Number(this.#one('PRAGMA page_count').page_count)
     const pageSize = Number(this.#one('PRAGMA page_size').page_size)
     const tables = ['projects', 'workspaces', 'tasks', 'sessions', 'agents', 'messages', 'runs', 'steps', 'model_attempts', 'calls', 'results', 'artifacts', 'context_items']
@@ -3137,6 +3138,12 @@ export class Store {
         retention_days: idempotencyResponseDays,
         pruned: this.#count('SELECT COUNT(*) AS count FROM ingress_requests WHERE response_pruned_at IS NOT NULL'),
         last_error: this.#ingressRetentionError ?? (eventLogFailed(this.#eventLog) ? 'EVENT_LOG_UNAVAILABLE' : null)
+      },
+      attempt_requests: {
+        retention_days: attemptRequestDays,
+        minimum_per_agent: attemptRequestMinPerAgent,
+        pruned: this.#count("SELECT COUNT(*) AS count FROM model_attempts WHERE request_snapshot_state = 'pruned'"),
+        last_error: this.#attemptRetentionError ?? (eventLogFailed(this.#eventLog) ? 'EVENT_LOG_UNAVAILABLE' : null)
       },
       tables: Object.fromEntries(tables.map((table) => [table, this.#count(`SELECT COUNT(*) AS count FROM ${table}`)]))
     }
@@ -3192,29 +3199,69 @@ export class Store {
   /** Remove response bodies in a bounded transaction without deleting deduplication records. */
   pruneIngressResponses(before: string, batchRows = 32): number {
     try {
-      if (eventLogFailed(this.#eventLog)) fail('EVENT_LOG_UNAVAILABLE', 503, 'Ingress retention is paused because the Event Log is unavailable.')
-      const transaction = this.#database.transaction(() => {
+      const count = this.#commitRetention(() => {
         const rows = this.#all(`SELECT client_id, key FROM ingress_requests
           WHERE response_pruned_at IS NULL AND created_at < ? ORDER BY created_at, client_id, key LIMIT ?`, before, batchRows)
-        if (rows.length === 0) return { count: 0, revision: 0, snapshot: undefined }
         const update = this.#database.prepare(`UPDATE ingress_requests SET response_json = ?, response_pruned_at = ?
           WHERE client_id = ? AND key = ? AND response_pruned_at IS NULL`)
         const timestamp = now()
         let count = 0
         for (const row of rows) count += update.run(encodeJson(null), timestamp, row.client_id, row.key).changes
-        if (count === 0) return { count, revision: 0, snapshot: undefined }
-        return { count, revision: this.stateRevision(), snapshot: this.#eventLog === undefined ? undefined : this.#storedSnapshot() }
+        return count
       })
-      const result = transaction()
-      if (result.snapshot !== undefined) this.#eventLog?.appendSnapshot(result.revision, result.snapshot)
-      if (eventLogFailed(this.#eventLog)) fail('EVENT_LOG_UNAVAILABLE', 503, 'Ingress retention was committed but its Event Log snapshot failed.')
       this.#ingressRetentionError = null
-      return result.count
+      return count
     } catch (error) {
       this.#ingressRetentionError = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
         ? error.code : 'INGRESS_RETENTION_FAILED'
       throw error
     }
+  }
+
+  /** Keep recent attempts and the exact rows used for current model comparisons. */
+  pruneAttemptRequests(before: string, minimumPerAgent = 100, batchRows = 64): number {
+    try {
+      const count = this.#commitRetention(() => {
+        const rows = this.#all(`SELECT m.rowid AS storage_rowid FROM model_attempts m
+          WHERE m.request_snapshot_state = 'present' AND m.request_json IS NOT NULL
+            AND m.state = 'TERMINAL' AND m.updated_at < ?
+            AND m.rowid < COALESCE((SELECT recent.rowid FROM model_attempts recent
+              WHERE recent.agent_id = m.agent_id ORDER BY recent.rowid DESC LIMIT 1 OFFSET ?), 0)
+            AND m.rowid != (SELECT latest.rowid FROM model_attempts latest
+              WHERE latest.agent_id = m.agent_id AND latest.state != 'PREPARED' ORDER BY latest.rowid DESC LIMIT 1)
+            AND (m.kind != 'agent' OR m.rowid != (SELECT baseline.rowid FROM model_attempts baseline
+              WHERE baseline.agent_id = m.agent_id AND baseline.kind = 'agent' AND baseline.model = m.model
+                AND baseline.state != 'PREPARED' ORDER BY baseline.rowid DESC LIMIT 1))
+            AND NOT EXISTS (SELECT 1 FROM calls c WHERE c.attempt_id = m.id AND c.state != 'TERMINAL')
+            AND NOT EXISTS (SELECT 1 FROM steps s JOIN runs r ON r.id = s.run_id WHERE s.id = m.step_id AND r.state != 'TERMINAL')
+          ORDER BY m.updated_at, m.rowid LIMIT ?`, before, minimumPerAgent - 1, batchRows)
+        const update = this.#database.prepare(`UPDATE model_attempts SET request_json = NULL,
+          request_snapshot_state = 'pruned', request_snapshot_pruned_at = ?
+          WHERE rowid = ? AND state = 'TERMINAL' AND request_snapshot_state = 'present'`)
+        const timestamp = now()
+        let count = 0
+        for (const row of rows) count += update.run(timestamp, row.storage_rowid).changes
+        return count
+      })
+      this.#attemptRetentionError = null
+      return count
+    } catch (error) {
+      this.#attemptRetentionError = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+        ? error.code : 'ATTEMPT_RETENTION_FAILED'
+      throw error
+    }
+  }
+
+  #commitRetention(command: () => number): number {
+    if (eventLogFailed(this.#eventLog)) fail('EVENT_LOG_UNAVAILABLE', 503, 'Retention is paused because the Event Log is unavailable.')
+    const transaction = this.#database.transaction(() => {
+      const count = command()
+      return { count, revision: this.stateRevision(), snapshot: count === 0 || this.#eventLog === undefined ? undefined : this.#storedSnapshot() }
+    })
+    const result = transaction()
+    if (result.snapshot !== undefined) this.#eventLog?.appendSnapshot(result.revision, result.snapshot)
+    if (eventLogFailed(this.#eventLog)) fail('EVENT_LOG_UNAVAILABLE', 503, 'Retention was committed but its Event Log snapshot failed.')
+    return result.count
   }
 
   #ingressReplay(input: IngressCommand): Document | null {

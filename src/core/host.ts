@@ -291,6 +291,13 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     } catch (error: unknown) {
       observability.record('maintenance', 'ingress_retention', 'failed', 0, { error_code: errorCode(error) })
     }
+    try {
+      const retention = config.current.config.historyRetention
+      const before = new Date(Date.now() - (retention.attemptRequestDays ?? 30) * 24 * 60 * 60 * 1000).toISOString()
+      store.pruneAttemptRequests(before, retention.attemptRequestMinPerAgent ?? 100)
+    } catch (error: unknown) {
+      observability.record('maintenance', 'attempt_request_retention', 'failed', 0, { error_code: errorCode(error) })
+    }
     void runRetention(store, artifacts, executorRouter, config).catch((error: unknown) => {
       observability.record('maintenance', 'retention', 'failed', 0, { error_code: errorCode(error) })
     })

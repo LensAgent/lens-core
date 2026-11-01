@@ -1,5 +1,5 @@
-/** Version 8 records pruned ingress responses while retaining their deduplication keys. */
-export const DATABASE_FORMAT_VERSION = 8
+/** Version 9 records pruned model request snapshots. */
+export const DATABASE_FORMAT_VERSION = 9
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -186,6 +186,8 @@ CREATE TABLE IF NOT EXISTS model_attempts (
   context_revision INTEGER NOT NULL CHECK (context_revision >= 0),
   request_digest TEXT NOT NULL,
   request_json ANY CHECK (request_json IS NULL OR typeof(request_json) IN ('text', 'blob')),
+  request_snapshot_state TEXT NOT NULL DEFAULT 'present' CHECK (request_snapshot_state IN ('present', 'pruned')),
+  request_snapshot_pruned_at TEXT,
   observation_json ANY CHECK (observation_json IS NULL OR typeof(observation_json) IN ('text', 'blob')),
   preparation_json ANY NOT NULL CHECK (preparation_json IS NULL OR typeof(preparation_json) IN ('text', 'blob')),
   usage_json ANY CHECK (usage_json IS NULL OR typeof(usage_json) IN ('text', 'blob')),
