@@ -111,7 +111,8 @@ export const executorOutputs = {
     count, truncated: Type.Boolean(), gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
   terminal_command_run: ToolObject({ exit_code: Type.Integer(), signal: text, stdout: text, stderr: text,
     duration_ms: count, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean() }),
-  git_worktree_create: ToolObject({ path: id, branch: id, commit: Type.String({ pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' }) })
+  git_worktree_create: ToolObject({ path: id, branch: id, commit: Type.String({ pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' }),
+    source_root: id, target_root: id, executor_id: id })
 } as const satisfies Record<keyof typeof executorInputs, TSchema>
 
 export const webOutputs = {

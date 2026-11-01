@@ -365,6 +365,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     return reply.status(201).send({ data: dependencies.store.createProject(text(input.name, 'name', 256), validatedWorkspacePaths(validation), selected) })
   })
   route('GET', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.projectDetail(param(request, 'project_id')) }))
+  route('GET', '/api/v1/projects/:project_id/worktrees', (request) => ({ data: dependencies.store.listGitWorktrees(param(request, 'project_id'), page(request)) }))
+  route('GET', '/api/v1/projects/:project_id/worktrees/:call_id', (request) => ({ data: dependencies.store.getGitWorktree(param(request, 'project_id'), param(request, 'call_id')) }))
   route('PATCH', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.updateProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), text(body(request).name, 'name', 256), body(request).max_subagent_depth === undefined ? undefined : integer(body(request).max_subagent_depth, 'max_subagent_depth')) }))
   route('GET', '/api/v1/projects/:project_id/skills', (request) => {
     const projectId = param(request, 'project_id')

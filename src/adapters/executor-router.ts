@@ -45,7 +45,12 @@ export class ExecutorRouter implements CapabilityAdapter {
       const targetPaths = Array.isArray(destination.paths) ? destination.paths.filter((value): value is string => typeof value === 'string') : []
       const source = sourcePaths[Number(input.source_root_index)], target = targetPaths[Number(input.target_root_index)]
       if (typeof source !== 'string' || typeof target !== 'string') fail('INVALID_INPUT', 400, 'Worktree Workspace roots are invalid.')
-      return this.workspace(invocation.projectId, targetId).execute({ ...invocation, workspaceId: targetId, workspacePaths: [source, target], fullAccess: false })
+      if (typeof workspace.executor_id !== 'string') fail('EXECUTOR_NOT_CONFIGURED', 409, 'Workspace Executor binding is invalid.')
+      const output = await this.endpoint(workspace.executor_id).execute({ ...invocation, workspaceId: targetId, workspacePaths: [source, target], fullAccess: false })
+      const content = jsonObject(output.content)
+      const result = content === null ? null : jsonObject(content.structured_content)
+      if (result === null) fail('RESULT_NORMALIZATION_FAILED', 422, 'Worktree creation returned an invalid result.')
+      return { ...output, content: { structured_content: { ...result, source_root: source, target_root: target, executor_id: workspace.executor_id } } }
     }
     if (targetId !== invocation.workspaceId && !['read_pdf', 'read_file', 'view_image', 'glob', 'grep'].includes(invocation.capabilityId)) {
       fail('WORKSPACE_WRITE_DENIED', 403, 'Cross-Workspace operations are read-only.')
@@ -118,4 +123,8 @@ export class ExecutorRouter implements CapabilityAdapter {
 function stateId(value: Json): string {
   if (typeof value !== 'object' || value === null || !('state_id' in value) || typeof value.state_id !== 'string' || value.state_id.length === 0) fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is unavailable.')
   return value.state_id
+}
+
+function jsonObject(value: Json | undefined): Readonly<Record<string, Json>> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Readonly<Record<string, Json>> : null
 }

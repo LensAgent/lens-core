@@ -1,5 +1,5 @@
-/** Version 11 records isolated side-question Runs. */
-export const DATABASE_FORMAT_VERSION = 11
+/** Version 12 records Worktree ownership and creation provenance. */
+export const DATABASE_FORMAT_VERSION = 12
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -26,7 +26,7 @@ export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
 export const STATE_TABLES = [
   'instance', 'projects', 'project_disabled_skills', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'agent_idle_compactions', 'messages',
   'pending_messages', 'runs', 'side_questions', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
-  'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
+  'call_partitions', 'calls', 'results', 'git_worktrees', 'artifacts', 'result_artifacts', 'context_turn_groups',
   'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions',
   'projection_decisions', 'capability_assignments', 'capability_loads', 'agent_plans', 'todo_reminder_state',
   'ingress_requests', 'side_effect_ledgers', 'purge_cleanups'
@@ -293,6 +293,25 @@ CREATE TABLE IF NOT EXISTS results (
   error_message ANY CHECK (error_message IS NULL OR typeof(error_message) IN ('text', 'blob')),
   created_at TEXT NOT NULL
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS git_worktrees (
+  call_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_workspace_id TEXT NOT NULL,
+  target_workspace_id TEXT NOT NULL,
+  executor_id TEXT NOT NULL,
+  source_root TEXT NOT NULL,
+  target_root TEXT NOT NULL,
+  path TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  derived_project_id TEXT UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
+  state TEXT NOT NULL CHECK (state IN ('created', 'removed')),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS git_worktrees_by_project ON git_worktrees(project_id, created_at);
 
 CREATE TABLE IF NOT EXISTS artifacts (
   id TEXT PRIMARY KEY,

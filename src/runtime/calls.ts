@@ -169,7 +169,7 @@ export class CallRuntime {
           ? (output.artifacts?.length ?? 0) + (output.artifactReferences?.length ?? 0) > 0
             ? await storeOutput(projectId, output, this.artifacts, false)
             : { content: output.content, artifacts: [], truncated: false }
-          : await storeOutput(projectId, output, this.artifacts)
+          : await storeOutput(projectId, output, this.artifacts, capabilityId !== 'git_worktree_create')
         if (this.store.getCall(projectId, callId).state === 'RUNNING') {
           const outcome = output.outcome ?? 'success'
           this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
