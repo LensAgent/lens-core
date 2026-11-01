@@ -391,9 +391,14 @@ function unsupportedSettings(config: HarnessConfig): Json[] {
         message: `Search mode ${web.mode} is not fully available for this model; native search support has not been declared.` })
     }
   }
-  const warn = (path: string): void => { warnings.push({ path, code: 'CONFIG_NOT_IMPLEMENTED', message: 'This setting is accepted for existing files but does not control runtime behavior.' }) }
+  const warn = (path: string, message = 'This setting is accepted for existing files but does not control runtime behavior.'): void => {
+    warnings.push({ path, code: 'CONFIG_NOT_IMPLEMENTED', message })
+  }
   if (config.capabilityInput !== undefined) warn('/capabilityInput')
   if (config.contextProjection !== undefined) warn('/contextProjection')
+  const retainedTail = 'Core keeps at least 5000 estimated tokens at complete message or tool-exchange boundaries; this legacy value does not change that threshold.'
+  if (config.compaction?.preservedSegmentTokens !== undefined) warn('/compaction/preservedSegmentTokens', retainedTail)
+  if (config.compaction?.preservedSegmentBytes !== undefined) warn('/compaction/preservedSegmentBytes', retainedTail)
   for (const [id, profile] of Object.entries(config.modelHarnessProfiles ?? {})) {
     const root = `/modelHarnessProfiles/${id}`
     warn(`${root}/context/segmentOrder`)

@@ -1803,6 +1803,18 @@ test('configuration validation identifies legacy settings that do not enforce ru
   const config = structuredClone(f.config)
   delete config.capabilityInput
   assert.ok(!runtime.validate(JSON.stringify(config)).warnings.some(w => w.path === '/capabilityInput'))
+  config.compaction = { ...config.compaction, summaryMaxTokens: config.compaction?.summaryMaxTokens ?? 5000,
+    preservedSegmentTokens: 6000, preservedSegmentBytes: 10000 }
+  const legacy = runtime.validate(JSON.stringify(config))
+  assert.equal(legacy.valid, true)
+  for (const path of ['/compaction/preservedSegmentTokens', '/compaction/preservedSegmentBytes']) {
+    const warning = legacy.warnings.find(w => w.path === path)
+    assert.equal(warning?.code, 'CONFIG_NOT_IMPLEMENTED')
+    assert.match(warning.message, /at least 5000 estimated tokens/)
+  }
+  delete config.compaction.preservedSegmentTokens
+  delete config.compaction.preservedSegmentBytes
+  assert.ok(!runtime.validate(JSON.stringify(config)).warnings.some(w => w.path.startsWith('/compaction/preservedSegment')))
 })
 
 test('model options expose actual compaction thresholds and their configured source', async t => {
