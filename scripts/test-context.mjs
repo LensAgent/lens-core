@@ -1855,12 +1855,34 @@ test('Step output distinguishes live, unpublished success, committed response an
   f.store.appendModelResponse(f.project.id, f.agent.id, step.id, 'answer', [], { route: 'fixture', content: [
     { type: 'reasoning', text: 'saved thinking' }, { type: 'text', text: 'answer' }
   ] })
+  const fileCall = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id,
+    agentId: f.agent.id, stepId: step.id, attemptId: attempt.id, source: 'llm', capabilityId: 'edit_file',
+    arguments: {}, effect: 'workspace_write', state: 'QUEUED' })
+  f.store.startCall(f.project.id, fileCall.id)
+  f.store.completeCall(f.project.id, fileCall.id, 'success', { structured_content: { path: 'fixture.txt', changed: true, units_applied: 1, bytes_written: 5 } })
   const committed = output()
   assert.equal(committed.source, 'assistant_message')
   assert.equal(committed.incomplete, false)
   assert.equal(committed.text, 'answer')
   assert.equal(committed.thinking, 'saved thinking')
   assert.equal(f.store.getMessage(f.project.id, committed.assistant_message_id).content, 'answer')
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
+    pair: fixturePair(), observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const messageResponse = await app.inject({ method: 'POST', url: '/api/v1/messages/batch', payload: { message_ids: [committed.assistant_message_id] } })
+  assert.equal(messageResponse.statusCode, 200, messageResponse.body)
+  assert.equal(messageResponse.json().data.items[0].metadata.source_step_id, step.id)
+  const attemptsResponse = await app.inject({ url: `/api/v1/steps/${step.id}/model-attempts?limit=100` })
+  assert.equal(attemptsResponse.statusCode, 200, attemptsResponse.body)
+  assert.equal(attemptsResponse.json().data.items[0].model, 'openai/gpt-5')
+  const callsResponse = await app.inject({ url: `/api/v1/steps/${step.id}/calls?limit=100` })
+  assert.equal(callsResponse.statusCode, 200, callsResponse.body)
+  assert.equal(callsResponse.json().data.items[0].capability_id, 'edit_file')
+  const outputResponse = await app.inject({ url: `/api/v1/steps/${step.id}/output` })
+  assert.equal(outputResponse.statusCode, 200, outputResponse.body)
+  assert.deepEqual(outputResponse.json().data.results[0].content.structured_content,
+    { path: 'fixture.txt', changed: true, units_applied: 1, bytes_written: 5 })
   assert.equal(committed.last_persisted_stream_sequence, null)
   assert.equal(committed.attempt_revision, null)
   assert.equal(committed.step_revision, null)
