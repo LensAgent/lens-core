@@ -175,7 +175,11 @@ F1 空闲调度实现待验收：Core 97f9b66/d10cba4/52e3055、Facet 657e19a。
 
 F7 Shell 首版实现待验收：Core 1180787、Executor a3079a6、Facet 1313fcd。Executor 在自身 PATH 的绝对目录中发现 PowerShell、Windows PowerShell、Bash 或 sh，目录有数量上限并报告截断；通过工作区及 process.execute 授权返回预设。用户显式选择后，Executor 在派发时重新发现程序，以固定参数将脚本作为一个参数交给选定 Shell，沿用现有工作区、权限、超时和输出限制；直接执行命令及参数的原模式仍保留。Facet 显示实际程序并提供刷新，不自动选择 Shell。Core/Executor RPC 升至 15，两份 proto 规范化换行后的 SHA-256 为 bd96f0205de04b85d5337652032523dd120c4a056109d5e49df89b6fe31aa198；需使用配套组件，不能与 RPC 14 混用。
 
-当前完成三仓 typecheck、修改文件 ESLint、差异检查及提交前 BetterLeaks。尚未验证真实 RPC、撤权、输出/超时/取消、带空格及 Unicode 的脚本、Windows Shell 或其他平台；PATH 之外的安装不会被发现，Git Bash/MSYS2 专属路径转换、交互终端、gitignore 和 Bun 未实现。工作区限制不构成操作系统进程沙箱；未构建或发布，不能将 F7 整项记为已验收。
+当时完成三仓 typecheck、修改文件 ESLint、差异检查及提交前 BetterLeaks。尚未验证真实 RPC、撤权、输出/超时/取消、带空格及 Unicode 的脚本、Windows Shell 或其他平台；PATH 之外的安装不会被发现，Git Bash/MSYS2 专属路径转换、交互终端与 Bun 未实现。工作区限制不构成操作系统进程沙箱；未构建或发布，不能将 F7 整项记为已验收。
+
+F7 Git 忽略首版实现待验收：Core 875ce47、Executor 2148600。Workspace 根目录自身包含 .git 标记时，glob/grep 的递归遍历默认应用该根以内逐层 .gitignore；include_ignored 可绕过，隐藏项仍由 include_hidden 控制，显式文件不应用忽略规则。响应报告已遍历根的适用状态和显式目录是否被排除。读取规则前检查相应目录及读取权限，规则文件超过 1 MiB 或无权读取时明确失败；使用已固定版本的 ignore 库，不调用 Git。Core/Executor RPC 升至 16，两份 proto 规范化换行后的 SHA-256 为 ef24710f0948c5992d14a605b4ba9dcd0f30735c9c80b8e58f9684090cb55a68，需使用配套组件。
+
+本实现大小写敏感，不读取 Git index、.git/info/exclude、全局排除或 Git 大小写配置；根目录位于更大仓库内部而自身没有 .git 标记时显示不适用。已跟踪文件也按 .gitignore 过滤；规则不是权限控制。仅完成离线锁文件安装、两仓 typecheck、修改文件 ESLint、差异检查及提交前 BetterLeaks，嵌套规则、否定项、授权、链接、不同平台、真实 RPC 与既有搜索回归均待集中验证；未构建或发布。
 
 ## 尚未验收的边界
 

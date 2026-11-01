@@ -47,7 +47,7 @@
 | F4 | Prompt cache warming | E3 证明净收益，否则不启用 | 待执行 | 未领用；未运行验收 |
 | F5 | Skill 发现补强与项目规则 | C2；额外根/远端分次 | 部分完成 | Core 5d5f103/63e7c5b/2d294a3/1ebaf70、Facet 1bbac87/3d2109d；本地发现及样本说明待集中验收，远端、完整递归清单与项目规则待执行 |
 | F6 | MCP stdio、发现状态与目录更新 | A3；状态→stdio→目录刷新 | 部分完成 | Core 4317d20/ee91177/69b5915/dfc8fb8/011481d、Facet 4e9cbb2/1d4be0e/a280897/ee18fd8；刷新授权单项通过，其余待集中验收 |
-| F7 | gitignore guard、Shell 与 Bun | 明确 Git/Shell/运行时场景 | 部分完成 | Core 1180787、Executor a3079a6、Facet 1313fcd 实现 PATH Shell 发现及显式脚本调用；平台和授权行为待集中验收，gitignore、Bun 及交互终端未实现 |
+| F7 | gitignore guard、Shell 与 Bun | 明确 Git/Shell/运行时场景 | 部分完成 | Core 1180787/875ce47、Executor a3079a6/2148600、Facet 1313fcd 实现 PATH Shell 及工作区内 .gitignore 搜索；行为待集中验收，Bun、交互终端与完整 Git 排除来源未实现 |
 | F8 | /btw 独立侧问 | C4；稳定上下文与侧问模式 | 待执行 | 未领用；未运行验收 |
 | F9 | Git worktree 与整轮 Undo | C5；Worktree 与 Undo 分别交付 | 待执行 | 未领用；未运行验收 |
 | F10 | 提示词编辑与插件第一版 | C6b；选定真实扩展点 | 部分完成 | Core e7cd1df、Facet c73ae22 实现用户系统/摘要指令及会话初始化输入；功能待集中验收，初始化提示可复用版本与插件待实现 |
