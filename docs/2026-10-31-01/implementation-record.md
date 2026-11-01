@@ -125,6 +125,10 @@ F6 目录刷新实现待验收：Core dfc8fb8271b3f58e1c5f6ca1c8d2e535a3d86458�
 
 当前仅完成两仓 typecheck、差异检查与提交前 BetterLeaks；真实 Core/Facet 能力控制、stdio 握手、环境变量、超时、退出清理、不同协议版本、交互请求、目录变更并发、冻结尝试、权限及界面行为待集中验证。不能将 F6 整项记为已验收。
 
+F6 授权修复：Core 011481d。回读静态检查发现目录刷新接口没有等待异步强信任复核，授权变更时可能提前执行刷新；现已等待复核。单项 HTTP 测试覆盖复核拒绝不刷新及通过后刷新，相关源码 lint 和提交前 BetterLeaks 通过；其余 F6 集成验收仍未完成。
+
+A4 本地门禁：Core 236f734、Facet 38ca6b1、Launcher 13c2050。在现有 ESLint 入口检查 TypeScript 运行时导入环与未解析导入，Launcher 新增同类入口并接入 native CI；Facet 将 workspace 别名视为内部依赖。校准夹具确认 NodeNext .js 到 .ts、Launcher .ts 导入、纯类型环、缺失导入和 Facet 别名环的预期结果。三仓完整 lint 与当前工作树 BetterLeaks 均退出 0；Rust 现有 crate 依赖方向已检查，远程 CI 尚未运行。该检查不将跨进程动态关系当作静态导入关系。
+
 B3b 实现待验收：Launcher 3dc379d。原生设置页按组件查询安装所用 scoped registry 及 npm 报告的来源，并可打开来源配置文件；只将脱敏地址、来源和文件路径传回界面，不记录配置正文。查询复用安装的 cwd、隔离 prefix 和项目配置，目录不存在时不为查询创建组件目录；临时目录无法清理时在界面报告路径。
 
 当前完成 Launcher TypeScript typecheck、Rust cargo check、格式及差异检查，并在沙箱内 Git 子进程 EPERM 后于授权环境运行 BetterLeaks，退出 0。用户级与组件级优先级、环境覆盖、相对配置、路径含空格、脱敏、异常清理、文件打开及原生界面行为待集中验证；尚未构建或发布该版本。
