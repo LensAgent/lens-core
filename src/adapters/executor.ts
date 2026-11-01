@@ -192,8 +192,9 @@ export class ExecutorClient implements CapabilityAdapter {
   // What revert_call would do to these Calls right now, without doing it. The answer can be
   // invalidated by any later write, so it is a preview for the user -- not a permission the
   // subsequent revert relies on. The Executor re-simulates when the revert actually runs.
-  describeCallHistory(workspaceId: string, callIds: readonly string[], workspacePaths: readonly string[], fullAccess: boolean, signal?: AbortSignal): Promise<Json> {
-    return this.call('describeCallHistory', { workspace_paths: workspacePaths, workspace_id: workspaceId, call_ids: callIds, full_access: fullAccess }, 30000, signal)
+  describeCallHistory(workspaceId: string, callIds: readonly string[], workspacePaths: readonly string[], fullAccess: boolean, previewPath?: string, signal?: AbortSignal): Promise<Json> {
+    return this.call('describeCallHistory', { workspace_paths: workspacePaths, workspace_id: workspaceId, call_ids: callIds, full_access: fullAccess,
+      ...(previewPath === undefined ? {} : { preview_path: previewPath }) }, 30000, signal)
   }
 
   async execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
@@ -213,8 +214,8 @@ export class ExecutorClient implements CapabilityAdapter {
     const common = { workspace_paths: invocation.workspacePaths, full_access: invocation.fullAccess === true }
     const worker = this.config.current.config.worker
     // edit_file/patch_file carry the Workspace and Call identity so the Executor can record the
-    // change in its own file history for a later revert_call. Core never sees the file bytes or
-    // their object ids -- see docs/architecture/harness-level3/09-file-snapshot-storage-decision.md.
+    // change in its own file history for a later revert_call. File bodies are returned separately
+    // only when an authorized history preview requests a simulated path.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
     if (capabilityId === 'read_pdf') return result(await call('readPdf', {
       ...common, path: string(input.path), start_page: input.start_page ?? 1,

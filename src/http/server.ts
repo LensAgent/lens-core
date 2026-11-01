@@ -702,7 +702,8 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     if (workspaceIds.size > 1) fail('INVALID_INPUT', 400, 'call_ids must all belong to one Workspace.')
     const workspaceId = [...workspaceIds][0] ?? ''
     const paths = dependencies.store.projectWorkspacePaths(projectId, workspaceId)
-    return { data: await (dependencies.executorRouter?.workspace(project(request), workspaceId) ?? dependencies.executor).describeCallHistory(workspaceId, callIds, paths, false) }
+    const previewPath = optionalText(body(request).preview_path, 'preview_path', 4096)
+    return { data: await (dependencies.executorRouter?.workspace(project(request), workspaceId) ?? dependencies.executor).describeCallHistory(workspaceId, callIds, paths, false, previewPath) }
   })
 
   route('POST', '/api/v1/agents/:agent_id/subagents', async (request, reply) => {
@@ -1291,7 +1292,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path === '/api/v1/projects/:project_id') return objectSchema({ name: stringSchema, expected_revision: revisionSchema }, ['name', 'expected_revision'])
   if (path === '/api/v1/projects/browse/open') return objectSchema({ workspace_paths: stringArraySchema, path: stringSchema, executor_id: stringSchema }, ['workspace_paths', 'path'])
   if (path === '/api/v1/projects/choose-folder') return objectSchema({ initial_path: stringSchema, executor_id: stringSchema })
-  if (path === '/api/v1/calls/revert-preview') return objectSchema({ call_ids: stringArraySchema }, ['call_ids'])
+  if (path === '/api/v1/calls/revert-preview') return objectSchema({ call_ids: stringArraySchema, preview_path: { type: 'string', minLength: 1, maxLength: 4096 } }, ['call_ids'])
   if (/\/projects\/:project_id\/workspaces(?:\/:workspace_id)?$/.test(path)) return objectSchema({ name: stringSchema, paths: stringArraySchema, executor_id: stringSchema, is_default: booleanSchema, create_if_missing: booleanSchema, expected_revision: revisionSchema }, method === 'patch' ? ['name', 'paths', 'expected_revision'] : ['name', 'paths'])
   if (path.endsWith('/archive') || path.endsWith('/restore')) return objectSchema({ expected_revision: revisionSchema }, ['expected_revision'])
   if (path === '/api/v1/tasks' || path === '/api/v1/projects/:project_id/tasks') return objectSchema({ title: stringSchema }, ['title'])
@@ -1411,6 +1412,22 @@ function responses(method: string, path: string): Json {
   const errors = errorResponses(path.startsWith('/api/v1/'))
   if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
   if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
+  if (path === '/api/v1/calls/revert-preview') {
+    const text = { type: 'string' } as const
+    const preview = objectSchema({ path: stringSchema, current_hash: text, target_hash: text, current_text: text, target_text: text,
+      current_exists: booleanSchema, target_exists: booleanSchema, binary: booleanSchema, truncated: booleanSchema },
+    ['path', 'current_hash', 'target_hash', 'current_text', 'target_text', 'current_exists', 'target_exists', 'binary', 'truncated'])
+    const data = objectSchema({
+      revertable: booleanSchema,
+      calls: { type: 'array', items: objectSchema({ call_id: stringSchema, found: booleanSchema, status: text,
+        sequence: { type: 'integer', minimum: 0 }, paths: { type: 'array', items: text } }, ['call_id', 'found', 'status', 'sequence', 'paths']) },
+      conflicts: { type: 'array', items: objectSchema({ call_id: stringSchema, path: text, reason: stringSchema }, ['call_id', 'path', 'reason']) },
+      files: { type: 'array', items: objectSchema({ path: stringSchema, action: { type: 'string', enum: ['restored', 'deleted'] } }, ['path', 'action']) },
+      preview: { anyOf: [preview, { type: 'null' }] }
+    }, ['revertable', 'calls', 'conflicts', 'files'])
+    const schema = objectSchema({ data, correlation_id: stringSchema, meta: { type: 'object', additionalProperties: true } }, ['data', 'correlation_id'])
+    return { '200': { description: 'File history simulation and optional bounded file preview', content: { 'application/json': { schema } } }, ...errors }
+  }
   if (path === '/api/v1/artifacts/:artifact_id') {
     const content = { 'application/octet-stream': { schema: { type: 'string', contentEncoding: 'binary' } } }
     return {

@@ -2202,6 +2202,29 @@ test('idle eviction removes the old runtime before asynchronous cleanup', async 
 })
 
 
+test('file history OpenAPI describes optional bounded content previews', async t => {
+  const f = await fixture(t)
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
+    pair: fixturePair(), observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const operation = (await app.inject({ url: '/api/v1/openapi.json' })).json().paths['/api/v1/calls/revert-preview'].post
+  const { Ajv } = await import('ajv')
+  const ajv = new Ajv({ strict: false })
+  const request = ajv.compile(operation.requestBody.content['application/json'].schema)
+  assert.equal(request({ call_ids: ['call'] }), true)
+  assert.equal(request({ call_ids: ['call'], preview_path: '' }), false)
+  const response = ajv.compile(operation.responses['200'].content['application/json'].schema)
+  const data = { revertable: true, calls: [], conflicts: [], files: [] }
+  assert.equal(response({ data, correlation_id: 'request' }), true, JSON.stringify(response.errors))
+  assert.equal(response({ data: { ...data, preview: null }, correlation_id: 'request' }), true)
+  const preview = { path: 'file', current_hash: 'hash', target_hash: '', current_text: '', target_text: '',
+    current_exists: true, target_exists: false, binary: false, truncated: false }
+  assert.equal(response({ data: { ...data, preview }, correlation_id: 'request' }), true, JSON.stringify(response.errors))
+  delete preview.target_exists
+  assert.equal(response({ data: { ...data, preview }, correlation_id: 'request' }), false)
+})
+
 test('removed broadcast endpoint is absent from HTTP and OpenAPI without sending messages', async t => {
   const f = await fixture(t)
   const child = childAgent(f)
