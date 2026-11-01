@@ -198,10 +198,10 @@ export class AgentRuntime {
     let outcome: 'succeeded' | 'failed' | 'superseded' = 'succeeded'
     let errorCode: string | null = null
     try {
-      await this.#compact(projectId, agentId, null, prepared, snapshot, signal, undefined, authorization, true)
+      await this.#compact(projectId, agentId, null, prepared, snapshot, signal, undefined, authorization, claim.revision)
     } catch (error) {
       errorCode = error instanceof LensError ? error.code : 'IDLE_COMPACTION_FAILED'
-      outcome = errorCode === 'COMPACTION_SUPERSEDED' || errorCode === 'IDLE_COMPACTION_DISABLED' ? 'superseded' : 'failed'
+      outcome = ['COMPACTION_SUPERSEDED', 'IDLE_COMPACTION_DISABLED', 'IDLE_COMPACTION_STALE'].includes(errorCode) ? 'superseded' : 'failed'
     } finally {
       const latest = this.store.latestModelAttempt(projectId, agentId, 'compaction')
       const attemptId = latest !== null && latest.id !== previousAttempt?.id && latest.context_revision === prepared.sourceRevision
@@ -857,19 +857,25 @@ export class AgentRuntime {
     }
   }
 
-  async #compact(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority, idle = false): Promise<Document> {
+  async #compact(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority, idleClaimRevision?: number): Promise<Document> {
     if (this.#closed) fail('RUNTIME_UNAVAILABLE', 503, 'Agent Runtime is closing.')
     const key = `${projectId}:${agentId}`
     if (this.#compactions.has(key)) fail('COMPACTION_IN_PROGRESS', 409, 'Compaction is already running for this Agent.')
     const controller = new AbortController()
     const finished = Promise.withResolvers<undefined>()
-    this.#compactions.set(key, { controller, finished: finished.promise, preemptible: stepId === null, idle,
+    this.#compactions.set(key, { controller, finished: finished.promise, preemptible: stepId === null, idle: idleClaimRevision !== undefined,
       ...(authorization === undefined ? {} : { clientId: authorization.clientId }) })
     const compactionSignal = AbortSignal.any([signal, controller.signal])
     try {
       compactionSignal.throwIfAborted()
+      if (idleClaimRevision !== undefined) {
+        await waitForFlush(this.store.flushEventLog(), compactionSignal)
+        compactionSignal.throwIfAborted()
+        this.#authorizeModel(projectId, stepId, authorization)
+        this.store.assertIdleCompactionClaim(projectId, agentId, idleClaimRevision, prepared.sourceRevision, Number(prepared.source.agent.revision))
+      }
       const range = compactionRange(prepared)
-      const summary = await this.#summarize(projectId, agentId, stepId, prepared, range.messages, configSnapshot, compactionSignal, focus, authorization, idle)
+      const summary = await this.#summarize(projectId, agentId, stepId, prepared, range.messages, configSnapshot, compactionSignal, focus, authorization, idleClaimRevision)
       compactionSignal.throwIfAborted()
       this.#authorizeModel(projectId, stepId, authorization)
       const result = this.store.compactContext(projectId, agentId, summary, range.ids, prepared.sourceRevision, focus, Number(prepared.source.agent.revision))
@@ -882,14 +888,14 @@ export class AgentRuntime {
     }
   }
 
-  async #summarize(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, sourceMessages: readonly ModelMessage[], configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority, idle = false): Promise<string> {
+  async #summarize(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, sourceMessages: readonly ModelMessage[], configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority, idleClaimRevision?: number): Promise<string> {
     const role = configSnapshot.config.roles.compactor
     if (role.model === null) fail('CONFIG_INVALID', 503, 'The compactor role requires a model.')
     const primary = role.model
-    const candidates = idle ? [primary] : [
+    const candidates = idleClaimRevision === undefined ? [
       ...Array.from({ length: role.providerRouting.retryMaxAttempts }, () => primary),
       ...role.providerRouting.fallback
-    ]
+    ] : [primary]
     const source = JSON.stringify({ messages: sourceMessages, ...(focus === undefined ? {} : { retention_focus: focus }) })
     const previousAgent = this.store.latestModelAttempt(projectId, agentId, 'agent')
     const previousMainRequest = record(previousAgent?.request)
@@ -900,6 +906,10 @@ export class AgentRuntime {
     for (const model of candidates) {
       if (!await retries.enter(model, signal)) continue
       signal.throwIfAborted()
+      if (idleClaimRevision !== undefined) {
+        if (this.config.current.config.compaction?.idle?.enabled !== true) fail('IDLE_COMPACTION_DISABLED', 409, 'Idle Compaction was disabled.')
+        this.store.assertIdleCompactionClaim(projectId, agentId, idleClaimRevision, prepared.sourceRevision, Number(prepared.source.agent.revision))
+      }
       const resolved = this.gateway.resolve(model, configSnapshot.config)
       const assigned = new Set(this.store.listCapabilities(projectId, agentId).map((entry) => entry.capability_id))
       if (compactorTools.some((entry) => !assigned.has(entry.id))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'A capability was revoked during Compaction.')
@@ -1008,6 +1018,18 @@ export class AgentRuntime {
     if (step !== undefined && step.state !== 'TERMINAL') this.store.finishStep(projectId, string(step.id), 'failed', code(error))
     else if (run.state === 'READY') this.store.rejectReadyRun(projectId, string(run.id), code(error), reason(error) ?? code(error))
   }
+}
+
+function waitForFlush(flush: Promise<void>, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted()
+  return new Promise<void>((resolve, reject) => {
+    const abort = (): void => { signal.removeEventListener('abort', abort); reject(signal.reason instanceof Error ? signal.reason : new Error('Idle Compaction was cancelled.')) }
+    signal.addEventListener('abort', abort, { once: true })
+    void flush.then(() => { signal.removeEventListener('abort', abort); resolve() }, (error: unknown) => {
+      signal.removeEventListener('abort', abort)
+      reject(error instanceof Error ? error : new Error('Event Log flush failed.'))
+    })
+  })
 }
 
 function inputLimit(config: ConfigSnapshot, contextWindow: number): number {

@@ -616,6 +616,18 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const prepared = dependencies.runtime(project(request)).context.prepareSource(source, dependencies.config.current.config, model.contextWindowTokens, model.profile)
     return { data: prepared }
   })
+  route('GET', '/api/v1/agents/:agent_id/context/idle-compaction', (request) => ({ data: idleCompactionStatus(dependencies, project(request), param(request, 'agent_id')) }))
+  route('PUT', '/api/v1/agents/:agent_id/context/idle-compaction', (request) => {
+    const projectId = project(request)
+    const agentId = param(request, 'agent_id')
+    const input = body(request)
+    if (typeof input.enabled !== 'boolean') fail('INVALID_INPUT', 400, 'enabled must be a boolean.')
+    const authority = requestAuthority(request)
+    if (input.enabled) dependencies.pair.validateAuthority(authority, 'run.start', projectId)
+    dependencies.store.setIdleCompaction(projectId, agentId, input.enabled, expectedRevision(input.expected_revision), authority)
+    if (!input.enabled) dependencies.runtime(projectId).agents.cancelIdleCompaction(projectId, agentId)
+    return { data: idleCompactionStatus(dependencies, projectId, agentId) }
+  })
   route('POST', '/api/v1/agents/:agent_id/context/compact', async (request, reply) => ({ data: await dependencies.runtime(project(request)).agents.compact(
     project(request),
     param(request, 'agent_id'),
@@ -1107,6 +1119,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     config_digest: dependencies.config.current.digest,
     catalog_revision: String(metadataRevision(dependencies)),
     user_prompts_supported: true,
+    idle_compaction_supported: true,
     models,
     model_profiles: Object.entries(profiles).map(([id, profile]) => ({
       id,
@@ -1134,6 +1147,12 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     providers: Object.keys(config.providers),
     capabilities: dependencies.runtime(projectId).registry.list().map((entry) => entry.id)
   } as Readonly<Record<string, Json>>
+}
+
+function idleCompactionStatus(dependencies: Dependencies, projectId: string, agentId: string): Document {
+  const idle = dependencies.config.current.config.compaction?.idle
+  return { ...dependencies.store.idleCompactionStatus(projectId, agentId), global_enabled: idle?.enabled === true,
+    idle_ms: idle?.idleMs ?? 600_000, threshold_percent: idle?.thresholdPercent ?? 70 }
 }
 
 /**
@@ -1380,6 +1399,7 @@ function requestBody(method: string, path: string): Json | null {
     stages: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', enum: ['snip'] } }
   }, ['expected_context_revision'])
   if (path.endsWith('/context/preview')) return objectSchema({ expected_context_revision: revisionSchema }, ['expected_context_revision'])
+  if (path.endsWith('/context/idle-compaction')) return objectSchema({ enabled: booleanSchema, expected_revision: revisionSchema }, ['enabled', 'expected_revision'])
   if (path.endsWith('/context/compact')) return objectSchema({ expected_context_revision: revisionSchema, focus: stringSchema }, ['expected_context_revision'])
   if (path.endsWith('/context/fork')) return objectSchema({
     through_turn_group_id: stringSchema,
@@ -1468,6 +1488,18 @@ function responses(method: string, path: string): Json {
   const errors = errorResponses(path.startsWith('/api/v1/'))
   if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
   if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
+  if (path === '/api/v1/agents/:agent_id/context/idle-compaction') {
+    const nullableString = { anyOf: [stringSchema, { type: 'null' }] }
+    const data = objectSchema({ agent_id: stringSchema, enabled: booleanSchema, global_enabled: booleanSchema,
+      state: { type: 'string', enum: ['disabled', 'waiting', 'running', 'succeeded', 'failed', 'superseded', 'interrupted'] },
+      revision: revisionSchema, last_context_revision: { anyOf: [revisionSchema, { type: 'null' }] },
+      last_started_at: nullableString, last_finished_at: nullableString, last_error_code: nullableString,
+      last_attempt_id: nullableString, last_attempt_usage: { anyOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
+      idle_ms: { type: 'integer', minimum: 60000 }, threshold_percent: { type: 'integer', minimum: 1, maximum: 100 } },
+    ['agent_id', 'enabled', 'global_enabled', 'state', 'revision', 'last_context_revision', 'last_started_at', 'last_finished_at', 'last_error_code', 'last_attempt_id', 'last_attempt_usage', 'idle_ms', 'threshold_percent'])
+    const schema = objectSchema({ data, correlation_id: stringSchema }, ['data', 'correlation_id'])
+    return { '200': { description: 'Idle Compaction settings and latest status', content: { 'application/json': { schema } } }, ...errors }
+  }
   if (path === '/api/v1/projects/:project_id/skills') {
     const source = objectSchema({ workspace_index: { type: 'integer', minimum: 1 }, path: stringSchema }, ['workspace_index', 'path'])
     const item = objectSchema({ capability_id: stringSchema, name: stringSchema, description: { type: 'string' }, source, outdated_agents: revisionSchema }, ['capability_id', 'name', 'description'])

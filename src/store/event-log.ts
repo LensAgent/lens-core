@@ -81,10 +81,12 @@ export class EventLog {
     }).finally(release)
   }
 
-  async close(): Promise<void> {
+  async flush(): Promise<void> {
     await this.#tail
     if (this.#error !== undefined) throw this.#error
   }
+
+  async close(): Promise<void> { await this.flush() }
 }
 
 async function materializeSnapshot(snapshot: StoredSnapshot): Promise<Json> {

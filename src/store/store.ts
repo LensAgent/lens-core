@@ -923,6 +923,25 @@ export class Store {
     })
   }
 
+  async flushEventLog(): Promise<void> {
+    try { await this.#eventLog?.flush() }
+    catch { fail('EVENT_LOG_UNAVAILABLE', 503, 'Idle Compaction is paused because its Event Log snapshot could not be written.') }
+  }
+
+  assertIdleCompactionClaim(projectId: string, agentId: string, revision: number, contextRevision: number, agentRevision: number): void {
+    const candidate = this.#database.prepare(`SELECT a.id FROM agent_idle_compactions i
+      JOIN agents a ON a.id = i.agent_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
+      JOIN sessions s ON s.id = a.session_id
+      WHERE a.id = ? AND t.project_id = ? AND i.enabled = 1 AND i.state = 'running' AND i.revision = ?
+        AND a.state = 'IDLE' AND a.context_revision = ? AND a.revision = ?
+        AND p.archived_at IS NULL AND t.archived_at IS NULL AND s.archived_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND r.state != 'TERMINAL')
+        AND NOT EXISTS (SELECT 1 FROM calls c WHERE c.agent_id = a.id AND c.state != 'TERMINAL')
+        AND NOT EXISTS (SELECT 1 FROM pending_messages m WHERE m.agent_id = a.id)`)
+      .get(agentId, projectId, revision, contextRevision, agentRevision)
+    if (candidate === undefined) fail('IDLE_COMPACTION_STALE', 409, 'The Agent is no longer eligible for idle Compaction.')
+  }
+
   finishIdleCompaction(projectId: string, agentId: string, revision: number, state: 'succeeded' | 'failed' | 'superseded', errorCode: string | null, attemptId: string | null): void {
     const current = this.#database.prepare('SELECT revision, state FROM agent_idle_compactions WHERE agent_id = ?').get(agentId) as Row | undefined
     if (current?.state !== 'running' || current.revision !== revision) return
