@@ -1,0 +1,79 @@
+# 首轮实施记录
+
+日期：2026-10-31。状态：执行中。按 [方案](./development-plan.md) 和 [工单](./task-checklist.md) 推进；本文件只记录可复核结果，不包含本机目录、会话标识或凭据。
+
+## 固定基线
+
+| 仓库 | 源码基线 | 组件版本 | 合同 |
+| --- | --- | --- | --- |
+| Core | 1af4dd283a95daf940fabffb968c14a50a3dae07 | 0.1.3 | HTTP 7 / RPC 13 |
+| Facet | 82863d97c12f301faa863cbb651e49ad03f10837 | 0.1.3 | HTTP 7 |
+| Executor | a87283e683e6dd34bc27229b5de67f4fefd22e68 | 0.1.3 | RPC 13 |
+| Launcher | ee0ffe658777e8332136c6541f7565b22a830fcd | 0.2.0-dev | 原生界面与 Node 管理引擎 |
+
+Core 实现分支从规划提交 4e207d3 创建，其软件源码仍是上表基线。三仓在各自独立 worktree 的 codex/lens-first-use 分支实施；Executor 本轮先作只读配套。主工作区不切换分支。
+
+Core/Executor 换行规范化后的 proto SHA-256 一致：
+f34827e6c0dbc507512b5b8440d8f5455f673824fb9fda9014279bad6feaaf96。
+本地工具为 Node 24.16.0、pnpm 11.16.0。候选包摘要在产物生成并扫描后补录，当前不以源码结果代替产物结果。
+
+## 责任与回读点
+
+- Facet：A3 合同 fixture/断言和 Facet CI；之后继续 B4。
+- Launcher 配对：A0/B1 审批进程、原生后台接入及相关夹具。
+- Core 初始化：B2a 命令入口、缺配置诊断及定向测试。
+- 集成：Core 配套 CI、Launcher 安装/npm 范围、工单记录和配套验收。
+
+各完整任务块开始、提交前和发现新证据时回读方案与工单。Core 工作树内的 CLI 与 CI/文档按文件分工，暂存/提交串行协调，不暂存其他任务的文件。
+
+## 已核对的执行结果
+
+1. Executor CI 缺少运行记录的原因是工作流状态 disabled_manually。已恢复启用并读回 active；这不是一次 CI 成功记录，尚未对候选触发远程运行。
+2. Core 新增配套 RPC 检查入口，对真实基线组合通过。隔离 CLI 夹具验证 LF/CRLF 规范化后相同协议通过，协议号不匹配和同协议号下的描述漂移均被拒绝。
+3. Core 配套 CI/release 工作流已编写，通过 YAML 解析和关键依赖检查；尚未远程执行。默认对侧 SHA 为已存在的支持基线，候选可显式指定完整 SHA。
+4. 新脚本 ESLint 通过。隔离检查最初受沙箱临时目录访问限制，随后在限定测试范围执行通过；没有修改工作区 ACL。
+
+## 已提交任务块
+
+| 工单 | 仓库与提交 | 可复核结果 |
+| --- | --- | --- |
+| A3 | Facet 8608671、8f60c4e；Core 22cb023 | 真实 HTTP 合同 12/12；阈值字段缺失/类型破坏均非零失败；fixture 不可用失败；配套 RPC 13 与描述摘要一致，版本/描述漂移被拒绝。 |
+| B2a | Core 464ef8f | 共用 init/help/配置路径入口；10 个 CLI 定向测试；解包候选执行 help/init/重复初始化/自定义目标/错误输入通过，既有文件未覆盖。 |
+| B2b | Launcher 7bf8416、f6d6aab | 缺模板候选在激活前被拒绝，旧安装/数据保留；27 个配置/安装测试；新增管理结果测试区分包已安装与配置失败，修正后重试保留自定义字段。 |
+| A0/B1 | Launcher d922a51 | 常驻 Node worker 与 Rust 服务所有权；单管理消费者等待 blocking job；删除 report 隐式审批。Node 10/10、管理 13/13、Rust 17/17，真实 Core/Executor 配对 smoke 通过。 |
+| B3a | Launcher 92c9047 | npm 查询和安装共用 cwd/prefix/scoped registry；域名解析不宣称联网成功；错误脱敏并分类。npm/安装 26/26，含真实本地 registry 的 401/403/404/ETARGET；相对 cache 和离线本地候选仍可用。 |
+| B4 | Facet 01bc900、Core bafae3a | 正安全整数上下文窗口；JSONC/CAS；运行时值与待重启状态；旧 PTC 字段保留但不再提供假开关。19 个表单交互＋8 个相关诊断测试、Core 3 组边界测试通过。 |
+| B5a | Launcher 9847461、b9e6e64 | 筛选设备快照、锁内文件摘要 CAS、批准/撤销/重置及原生设备页；真实 Core/Executor 拒绝旧凭据、重配并保留范围；实际窗口检查了列表和撤销确认。 |
+| A2-code | Launcher 9664a6a、c551031 | 构建归档包含原生程序、三个 helper 及许可；解包后从独立工作目录运行 helper 和配对 IPC。Windows 双实例验证锁，修正冲突提示。 |
+| B6 | Launcher db06fae、1744c6b、733178a、e29f11e | 实际候选进程完成首次消息、重启、重配、旧基线升级、项目隔离及真实 gRPC 权限生命周期；网络分区期间撤权和租约收敛 4/4。 |
+
+B1 的实际组件 smoke 覆盖：无 worker 时延迟确认停在 pending；worker 启动后批准；真实 native-control 长管理响应期间审批仍前进；Core→Executor 激活；丢失确认响应重试；撤销不复活；worker 停止/重启后处理新申请。单次 Windows 测量为 ready 139 ms、工作集 58.1 MiB、1.5 秒空闲采样 CPU 增量 0 ms；这是一个样本，不是性能承诺。
+
+B5a 回读修正：首轮与 B1 复用 Node pair-lock/原子写入，Rust 承担生命周期，G0 再迁移写入引擎。文件写入快照 applied=unknown，不能把落盘等同于组件已应用。
+
+## 本地候选包
+
+均为未发布的本地验证产物，同名版本不能替代源码与摘要识别。每个项目 build 成功后立即执行 BetterLeaks，启用 redact/stdlib 扫描当前工作树和新增文件，退出码均为 0；随后 pack 使用 ignore-scripts，不重复构建。
+
+| 组件 | 源码完整 SHA | 包 SHA-256 |
+| --- | --- | --- |
+| Core 0.1.3 | bafae3ae72619b5a280fccbcdcb2197c8f0f67e5 | 1c568c76c4c7a8aadbd8f28ed7c1ae389a7fc70672d0f1122edc0eafe1e4ecea |
+| Facet 0.1.3 | 01bc900aed1d12d83b3ec7b2c32cbf1bb039e6c9 | 80735eb3446156e8c0ac8f0f0006e4e7cc92ad1825cd6a1b82692f05b04f619d |
+| Executor 0.1.3 | a87283e683e6dd34bc27229b5de67f4fefd22e68 | 4fbe470c97e1eed8d4e7d9a4010433c3f8f93e3b51c1d61bc167d8938c986454 |
+| Launcher 0.2.0-dev Windows ZIP | c551031b0d71b1ae333d31993bd66954c1e2f3ec | 8ca4d3321d54a5fae4b98606310329f268d7b45eaeb63c52bbcfbbbdc37705bc |
+
+Facet 包内 17 个文件与包输出逐字节一致，其中 7 个 UI 资源也与本次 WebUI 构建输出一致；包含 host 入口与配置模板。Windows ZIP 校验完整性并逐字节核对打包文件；从 ZIP 解压后验证了单实例锁和隔离配置写入。针对实测 Windows 锁错误码的提示修复已通过单元和双实例复测。
+
+## 真实组件验收
+
+- 首次安装、首聊、重启重连、显式恢复和同包重装均使用候选包及隔离模型服务。旧基线升级使用 Core 1af4dd2 和 Facet 82863d9 的本地构建；升级后消息、真实 Executor 文件历史和 Artifact 字节保持可读。旧包和候选均声明 0.1.3，此结果不代表任意历史版本或数据库迁移。
+- 实际 HTTP 项目隔离覆盖列表、Context、Artifact 和 SSE；Executor 重启后旧 Grant 被拒，新 Grant 生效；命令副作用后真实 TCP 中断未触发重放。现有授权定向测试 33/33，Launcher Node 完整测试 136/136。
+- 真实 Core/Executor 网络分区时，Core 显示撤权 pending 后 unconfirmed，正在运行的调用为 outcome_unknown，排队调用终止且没有副作用，新请求被拒；约 25 秒后 Executor 实际租约终止命令。恢复后新凭据可执行且旧操作未重放。此链路没有调用模型。
+- 原生设备页显示真实筛选快照和文件 revision，明确标示组件应用状态未知；实际窗口检查了设备选择与撤销二次确认，变更结果由实际 IPC/组件测试覆盖。
+
+## 尚未验收的边界
+
+- Core 工作流默认 Facet 82863d97 仍为可远程检出的旧支持基线，其合同没有新增阈值断言；新 Facet 提交可获取后，须用显式完整 SHA 验证候选，再推进支持固定值。不能把当前默认 Core CI 声称为新增 12 项覆盖。
+- 本地工作流静态验证和合同运行不等于远程 CI 成功；没有推送、触发发布或更改账户配额。Executor CI 已启用，但没有把 enabled 当作通过。
+- 真实 Provider、Bun、POSIX、远端 TLS、任意历史版本升级和公开发布包尚未验证。
+- Windows ZIP 从隔离目录解压并使用隔离配置/临时目录验证；部分测试在限定范围提升执行以读取自建临时目录，没有修改 ACL，也没有覆盖所有安装目录的完整性标签组合。
