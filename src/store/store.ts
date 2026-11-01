@@ -75,6 +75,13 @@ export interface IngressCommand {
   readonly authorization?: RunAuthority
 }
 
+export interface IdleCompactionCandidate {
+  readonly projectId: string
+  readonly agentId: string
+  readonly settingsRevision: number
+  readonly authorization: RunAuthority
+}
+
 type AgentDelivery = {
   readonly agent_id: string
   readonly session_id: string
@@ -326,6 +333,15 @@ export class Store {
       const attempts = this.#all("SELECT id FROM model_attempts WHERE state IN ('PREPARED', 'RUNNING')")
       for (const row of attempts) interrupted.push({ type: 'model_attempt', id: String(row.id) })
       this.#database.prepare(`UPDATE model_attempts SET state = 'TERMINAL', outcome = 'interrupted', error_code = 'PROCESS_INTERRUPTED', updated_at = ? WHERE state IN ('PREPARED', 'RUNNING')`).run(timestamp)
+
+      for (const row of this.#all("SELECT agent_id FROM agent_idle_compactions WHERE state = 'running'")) {
+        interrupted.push({ type: 'agent', id: String(row.agent_id) })
+      }
+      this.#database.prepare(`UPDATE agent_idle_compactions AS i SET state = 'interrupted', revision = revision + 1,
+        last_finished_at = ?, last_error_code = 'PROCESS_INTERRUPTED', updated_at = ?,
+        last_attempt_id = (SELECT m.id FROM model_attempts m WHERE m.agent_id = i.agent_id AND m.kind = 'compaction'
+          AND m.context_revision = i.last_context_revision AND m.created_at >= i.last_started_at ORDER BY m.sequence DESC LIMIT 1)
+        WHERE state = 'running'`).run(timestamp, timestamp)
 
       interrupted.push(...this.#materializeInterruptedCalls(timestamp))
       for (const row of this.#all("SELECT * FROM calls WHERE state != 'TERMINAL'")) {
@@ -833,6 +849,89 @@ export class Store {
       session: this.#agentRuntime(agent),
       active_run: this.#activeRun(agentId)
     }
+  }
+
+  idleCompactionStatus(projectId: string, agentId: string): Document {
+    this.getAgent(projectId, agentId)
+    const row = this.#database.prepare('SELECT * FROM agent_idle_compactions WHERE agent_id = ?').get(agentId) as Row | undefined
+    const attemptId = typeof row?.last_attempt_id === 'string' ? row.last_attempt_id : null
+    const attempt = attemptId === null ? null : this.getAttempt(projectId, attemptId)
+    return { agent_id: agentId, enabled: row?.enabled === 1, state: typeof row?.state === 'string' ? row.state : 'disabled',
+      revision: typeof row?.revision === 'number' ? row.revision : 0,
+      last_context_revision: typeof row?.last_context_revision === 'number' ? row.last_context_revision : null,
+      last_started_at: typeof row?.last_started_at === 'string' ? row.last_started_at : null,
+      last_finished_at: typeof row?.last_finished_at === 'string' ? row.last_finished_at : null,
+      last_error_code: typeof row?.last_error_code === 'string' ? row.last_error_code : null,
+      last_attempt_id: attemptId, last_attempt_usage: attempt?.usage ?? null }
+  }
+
+  setIdleCompaction(projectId: string, agentId: string, enabled: boolean, expectedRevision: number, authorization: RunAuthority | undefined): Document {
+    this.getAgent(projectId, agentId)
+    if (enabled && (authorization === undefined || !authorityAllows(authorization, 'run.start', projectId))) {
+      fail('AUTHORITY_REQUIRED', 403, 'Idle Compaction requires an explicit originating authorization.')
+    }
+    return this.#write(projectId, refs(['agent', agentId]), () => {
+      const current = this.#database.prepare('SELECT * FROM agent_idle_compactions WHERE agent_id = ?').get(agentId) as Row | undefined
+      if (Number(current?.revision ?? 0) !== expectedRevision) fail('REVISION_CONFLICT', 409, 'Idle Compaction settings changed.')
+      if (enabled && current?.state === 'running') fail('COMPACTION_IN_PROGRESS', 409, 'Wait for the current Compaction to finish.')
+      const timestamp = now()
+      this.#database.prepare(`INSERT INTO agent_idle_compactions(agent_id, enabled, authorization_json, state, revision, updated_at)
+        VALUES (?, ?, ?, ?, 1, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET enabled = excluded.enabled, authorization_json = excluded.authorization_json,
+          state = excluded.state, revision = agent_idle_compactions.revision + 1, updated_at = excluded.updated_at`)
+        .run(agentId, enabled ? 1 : 0, enabled ? encodeJson(authorityJson(authorization)) : null, enabled ? 'waiting' : 'disabled', timestamp)
+      return this.idleCompactionStatus(projectId, agentId)
+    })
+  }
+
+  idleCompactionCandidates(before: string, afterAgentId: string, limit: number): readonly IdleCompactionCandidate[] {
+    const rows = this.#all(`SELECT a.id AS agent_id, t.project_id, i.authorization_json, i.revision AS settings_revision FROM agent_idle_compactions i
+      JOIN agents a ON a.id = i.agent_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
+      JOIN sessions s ON s.id = a.session_id
+      WHERE i.enabled = 1 AND i.state != 'running' AND a.state = 'IDLE' AND a.updated_at <= ? AND a.id > ?
+        AND p.archived_at IS NULL AND t.archived_at IS NULL AND s.archived_at IS NULL
+        AND (i.last_context_revision IS NULL OR i.last_context_revision != a.context_revision)
+        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND r.state != 'TERMINAL')
+        AND NOT EXISTS (SELECT 1 FROM calls c WHERE c.agent_id = a.id AND c.state != 'TERMINAL')
+        AND NOT EXISTS (SELECT 1 FROM pending_messages m WHERE m.agent_id = a.id)
+      ORDER BY a.id LIMIT ?`, before, afterAgentId, limit)
+    return rows.map(row => {
+      const authorization = storedAuthority(decodeJson(row.authorization_json))
+      if (authorization === undefined) fail('DATABASE_CORRUPT', 503, 'An enabled idle Compaction has no authorization.')
+      return { projectId: String(row.project_id), agentId: String(row.agent_id), settingsRevision: Number(row.settings_revision), authorization }
+    })
+  }
+
+  claimIdleCompaction(projectId: string, agentId: string, contextRevision: number, agentRevision: number, settingsRevision: number, before: string): Document {
+    return this.#write(projectId, refs(['agent', agentId]), () => {
+      const candidate = this.#database.prepare(`SELECT a.id FROM agent_idle_compactions i
+        JOIN agents a ON a.id = i.agent_id JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
+        JOIN sessions s ON s.id = a.session_id
+        WHERE a.id = ? AND t.project_id = ? AND i.enabled = 1 AND i.state != 'running' AND a.state = 'IDLE'
+          AND a.context_revision = ? AND a.revision = ? AND i.revision = ? AND a.updated_at <= ?
+          AND p.archived_at IS NULL AND t.archived_at IS NULL AND s.archived_at IS NULL
+          AND (i.last_context_revision IS NULL OR i.last_context_revision != a.context_revision)
+          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.agent_id = a.id AND r.state != 'TERMINAL')
+          AND NOT EXISTS (SELECT 1 FROM calls c WHERE c.agent_id = a.id AND c.state != 'TERMINAL')
+          AND NOT EXISTS (SELECT 1 FROM pending_messages m WHERE m.agent_id = a.id)`).get(agentId, projectId, contextRevision, agentRevision, settingsRevision, before)
+      if (candidate === undefined) fail('IDLE_COMPACTION_STALE', 409, 'The Agent is no longer eligible for idle Compaction.')
+      const timestamp = now()
+      this.#database.prepare(`UPDATE agent_idle_compactions SET state = 'running', revision = revision + 1,
+        last_context_revision = ?, last_started_at = ?, last_finished_at = NULL, last_error_code = NULL,
+        last_attempt_id = NULL, updated_at = ? WHERE agent_id = ?`).run(contextRevision, timestamp, timestamp, agentId)
+      return this.idleCompactionStatus(projectId, agentId)
+    })
+  }
+
+  finishIdleCompaction(projectId: string, agentId: string, revision: number, state: 'succeeded' | 'failed' | 'superseded', errorCode: string | null, attemptId: string | null): void {
+    const current = this.#database.prepare('SELECT revision, state FROM agent_idle_compactions WHERE agent_id = ?').get(agentId) as Row | undefined
+    if (current?.state !== 'running' || current.revision !== revision) return
+    this.#write(projectId, refs(['agent', agentId]), () => {
+      const timestamp = now()
+      this.#database.prepare(`UPDATE agent_idle_compactions SET state = ?, revision = revision + 1,
+        last_finished_at = ?, last_error_code = ?, last_attempt_id = ?, updated_at = ? WHERE agent_id = ? AND revision = ? AND state = 'running'`)
+        .run(state, timestamp, errorCode, attemptId, timestamp, agentId, revision)
+    })
   }
 
   /**
@@ -4188,7 +4287,7 @@ const callOwner = { joins: 'LEFT JOIN agents a ON a.id = p.agent_id', scope: "CO
 const STORAGE_OWNERS: Readonly<Record<string, { readonly joins: string; readonly scope: string }>> = {
   messages: agentOwner, pending_messages: agentOwner, runs: agentOwner, model_attempts: agentOwner,
   context_items: agentOwner, context_overrides: agentOwner, working_context_items: agentOwner,
-  working_contexts: agentOwner, projection_decisions: agentOwner, agent_plans: agentOwner,
+  working_contexts: agentOwner, projection_decisions: agentOwner, agent_plans: agentOwner, agent_idle_compactions: agentOwner,
   steps: { joins: 'JOIN runs r ON r.id = p.run_id JOIN agents a ON a.id = r.agent_id', scope: "'task:' || a.task_id" },
   attempt_capabilities: { joins: 'JOIN model_attempts m ON m.id = p.attempt_id JOIN agents a ON a.id = m.agent_id', scope: "'task:' || a.task_id" },
   calls: callOwner,

@@ -1,5 +1,5 @@
-/** Version 9 records pruned model request snapshots. */
-export const DATABASE_FORMAT_VERSION = 9
+/** Version 10 records explicitly authorized idle-compaction state. */
+export const DATABASE_FORMAT_VERSION = 10
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -17,13 +17,14 @@ export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   context_compactions: ['covered_item_ids_json', 'focus'],
   projection_decisions: ['details_json'],
   agent_plans: ['items_json'],
+  agent_idle_compactions: ['authorization_json'],
   ingress_requests: ['response_json'],
   side_effect_ledgers: ['content'],
   purge_cleanups: ['payload_json']
 }
 
 export const STATE_TABLES = [
-  'instance', 'projects', 'project_disabled_skills', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'messages',
+  'instance', 'projects', 'project_disabled_skills', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'agent_idle_compactions', 'messages',
   'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
   'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
   'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions',
@@ -116,6 +117,21 @@ CREATE TABLE IF NOT EXISTS agents (
   revision INTEGER NOT NULL CHECK (revision >= 0),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS agent_idle_compactions (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  authorization_json ANY CHECK (authorization_json IS NULL OR typeof(authorization_json) IN ('text', 'blob')),
+  state TEXT NOT NULL CHECK (state IN ('disabled', 'waiting', 'running', 'succeeded', 'failed', 'superseded', 'interrupted')),
+  revision INTEGER NOT NULL CHECK (revision >= 0),
+  last_context_revision INTEGER CHECK (last_context_revision IS NULL OR last_context_revision >= 0),
+  last_started_at TEXT,
+  last_finished_at TEXT,
+  last_error_code TEXT,
+  last_attempt_id TEXT REFERENCES model_attempts(id) ON DELETE SET NULL,
+  updated_at TEXT NOT NULL,
+  CHECK (enabled = 0 OR authorization_json IS NOT NULL)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS messages (
