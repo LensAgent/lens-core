@@ -84,7 +84,7 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
           ].join('\n')
           const adapter: CapabilityAdapter = {
             id: `skill.${name}`,
-            execute: () => Promise.resolve<CapabilityOutput>(structuredOutput({ instructions: promptText, base_directory: dirname(canonical), files: skillFiles(dirname(canonical)) }))
+            execute: () => Promise.resolve<CapabilityOutput>(structuredOutput({ instructions: promptText, base_directory: dirname(canonical), ...skillFiles(dirname(canonical)) }))
           }
           const definition = {
             id,
@@ -128,11 +128,11 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
   return { capabilities: [...selected.values()].sort((left, right) => left.definition.id.localeCompare(right.definition.id)), snapshots, sources, issues }
 }
 
-function skillFiles(root: string): readonly string[] {
+function skillFiles(root: string): { readonly files: readonly string[]; readonly file_list_truncated: boolean } {
   const files: string[] = []
   const visit = (path: string): void => {
     for (const entry of readdirSync(path, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
-      if (files.length === 10) return
+      if (files.length > 10) return
       if (entry.isSymbolicLink()) continue
       const target = resolve(path, entry.name)
       if (entry.isDirectory()) visit(target)
@@ -140,7 +140,7 @@ function skillFiles(root: string): readonly string[] {
     }
   }
   visit(root)
-  return files
+  return { files: files.slice(0, 10), file_list_truncated: files.length > 10 }
 }
 
 function directory(path: string): boolean {

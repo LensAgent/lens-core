@@ -19,7 +19,7 @@ const artifactIdentity = {
   artifact_id: id, sha256: id, integrity: Type.Literal('verified'),
   capture: StringEnum(['complete', 'partial', 'unknown']), stored: Type.Literal('full')
 }
-const skillProperties = { instructions: text, base_directory: id, files: Type.Array(text) }
+const skillProperties = { instructions: text, base_directory: id, files: Type.Array(text), file_list_truncated: Type.Boolean() }
 export const skillOutput = ToolObject(skillProperties)
 
 const capability = ToolObject({
@@ -50,7 +50,7 @@ export const kernelOutputs = {
     effective_from: Type.Literal('next_eligible_model_attempt') }),
   skill: Type.Union([
     ToolObject({ skills: Type.Array(ToolObject({ name: id, title: text, description: text, loaded: Type.Boolean() })) }),
-    ToolObject({ base_directory: id, files: Type.Array(text), name: id, loaded: Type.Literal(true), file_list_sampled: Type.Literal(true),
+    ToolObject({ base_directory: id, files: Type.Array(text), file_list_truncated: Type.Boolean(), name: id, loaded: Type.Literal(true), file_list_sampled: Type.Literal(true),
       effective_from: Type.Literal('next_eligible_model_attempt') })
   ]),
   get_system_time: ToolObject({ unix_ms: count,
