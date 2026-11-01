@@ -14,7 +14,8 @@ export function routePermissions(method: string, path: string): readonly AccessP
   if (path === '/api/v1/projects' && !read) return ['project.create']
   if (read || path.endsWith('/batch') || path.endsWith('/preview') || path.endsWith('/revert-preview')) return ['project.read']
   if (path.endsWith('/cancel')) return ['project.read', 'run.cancel']
-  if (path === '/api/v1/calls' || /\/(?:messages|retry|subagents|subagent-messages|compact|approve|answer)$/u.test(path)
+  if (path === '/api/v1/calls' || /\/(?:messages|retry|subagents|subagent-messages|compact|approve|answer|side-questions)$/u.test(path)
+    || path.endsWith('/side-questions/:side_agent_id/include')
     || method === 'POST' && path === '/api/v1/tasks/:task_id/sessions') return ['project.write', 'run.start']
   return ['project.write']
 }

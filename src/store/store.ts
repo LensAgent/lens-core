@@ -1117,6 +1117,82 @@ export class Store {
     })
   }
 
+  createSideQuestion(projectId: string, sourceAgentId: string, question: string, ingress: IngressCommand): Document {
+    const replay = this.#ingressReplay(ingress)
+    if (replay !== null) return replay
+    const sessionId = id('session')
+    const agentId = id('agent')
+    const ids = messageIdsForWrite()
+    return this.#write(projectId, refs(['agent', sourceAgentId], ['session', sessionId], ['agent', agentId], ...messageRefs(ids)), () => {
+      const source = this.getAgent(projectId, sourceAgentId)
+      const taskId = stringField(source.task_id)
+      const task = this.getTask(projectId, taskId)
+      const sourceSession = this.getSession(projectId, stringField(source.session_id))
+      if (task.archived_at !== null || sourceSession.archived_at !== null) fail('SESSION_ARCHIVED', 409, 'The source Session or Task is archived.')
+      const authorization = this.inheritAgentAuthority(projectId, sourceAgentId, ingress.authorization)
+      if (authorization === undefined || !authorityAllows(authorization, 'run.start', projectId)) fail('AUTHORITY_REQUIRED', 403, 'A side question requires Run authorization.')
+      const items = activeContextItems(this.#workingItems(sourceAgentId))
+      const boundaries = assertContextBoundaries(boundaryMessages(items), { allowOpenTail: true, unsettledItemIds: this.#unsettledContextItems(sourceAgentId) })
+      const selected = items.slice(0, boundaries.legalCuts.at(-1) ?? 0)
+      const boundary = selected.at(-1)
+      const timestamp = now()
+      this.#database.prepare('INSERT INTO sessions(id, task_id, title, archived_at, revision, created_at, updated_at) VALUES (?, ?, ?, NULL, 0, ?, ?)')
+        .run(sessionId, taskId, 'Side question', timestamp, timestamp)
+      this.#insertAgent(projectId, agentId, {
+        taskId, sessionId, name: 'Side question', model: stringField(source.model),
+        modelReasoningEffort: stringField(source.model_reasoning_effort), policyPreset: stringField(source.policy_preset),
+        capabilities: {}, loadedCapabilities: []
+      }, timestamp)
+      if (boundary !== undefined) {
+        const throughOrdinal = selected.reduce((maximum, item) => Math.max(maximum, Number(item.ordinal)), 0)
+        this.#copyContextRange(sourceAgentId, agentId, throughOrdinal, timestamp, selected.map(item => stringField(item.id)), true)
+      }
+      this.#insertQueuedMessage(projectId, agentId, question, undefined, ids, timestamp, false, authorization)
+      this.#database.prepare(`INSERT INTO side_questions(agent_id, source_agent_id, source_context_revision, source_turn_group_id, run_id, question_message_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(agentId, sourceAgentId, Number(source.context_revision), boundary?.turn_group_id ?? null, ids.runId, ids.messageId, timestamp)
+      const response = this.getSideQuestion(projectId, sourceAgentId, agentId)
+      this.#recordIngress(projectId, ingress, response)
+      return response
+    })
+  }
+
+  isSideQuestion(projectId: string, agentId: string): boolean {
+    this.getAgent(projectId, agentId)
+    return this.#database.prepare('SELECT 1 FROM side_questions WHERE agent_id = ?').get(agentId) !== undefined
+  }
+
+  listSideQuestions(projectId: string, sourceAgentId: string): Document {
+    this.getAgent(projectId, sourceAgentId)
+    const rows = this.#all('SELECT agent_id FROM side_questions WHERE source_agent_id = ? ORDER BY created_at DESC, agent_id DESC LIMIT 51', sourceAgentId)
+    return { items: rows.slice(0, 50).map(row => this.getSideQuestion(projectId, sourceAgentId, String(row.agent_id))), truncated: rows.length > 50 }
+  }
+
+  getSideQuestion(projectId: string, sourceAgentId: string, agentId: string): Document {
+    this.getAgent(projectId, sourceAgentId)
+    const row = this.#database.prepare('SELECT * FROM side_questions WHERE source_agent_id = ? AND agent_id = ?').get(sourceAgentId, agentId) as Row | undefined
+    if (row === undefined) fail('SIDE_QUESTION_NOT_FOUND', 404, 'The side question does not exist for this Agent.')
+    const agent = this.getAgent(projectId, agentId)
+    const run = this.getRun(projectId, String(row.run_id))
+    const question = this.getMessage(projectId, String(row.question_message_id))
+    const answer = this.#database.prepare(`SELECT ci.source_id FROM context_items ci JOIN steps s ON s.turn_group_id = ci.turn_group_id
+      WHERE ci.agent_id = ? AND s.run_id = ? AND ci.kind = 'message' AND ci.role = 'assistant' ORDER BY ci.ordinal DESC LIMIT 1`)
+      .get(agentId, row.run_id) as Row | undefined
+    return { agent_id: agentId, session_id: agent.session_id ?? null, run_id: row.run_id as string,
+      source_context_revision: Number(row.source_context_revision), source_turn_group_id: typeof row.source_turn_group_id === 'string' ? row.source_turn_group_id : null,
+      question: stringField(question.body_text), answer: answer === undefined ? null : this.getMessage(projectId, String(answer.source_id)).body_text ?? null,
+      state: run.state ?? null, outcome: run.outcome ?? null, error_code: run.error_code ?? null, created_at: row.created_at as string }
+  }
+
+  includeSideQuestion(projectId: string, sourceAgentId: string, agentId: string, ingress: IngressCommand): Document {
+    const replay = this.#ingressReplay(ingress)
+    if (replay !== null) return replay
+    const question = this.getSideQuestion(projectId, sourceAgentId, agentId)
+    if (question.state !== 'TERMINAL' || question.outcome !== 'success' || typeof question.answer !== 'string' || question.answer.length === 0) {
+      fail('SIDE_QUESTION_NOT_READY', 409, 'The side question has no completed answer to include.')
+    }
+    return this.enqueueMessage(projectId, sourceAgentId, `Side question:\n${stringField(question.question)}\n\nAnswer:\n${question.answer}`, undefined, ingress)
+  }
+
   updateSession(projectId: string, sessionId: string, expectedRevision: number, title: string): Document {
     return this.#write(projectId, refs(['session', sessionId]), () => {
       const current = this.#require('sessions', sessionId)
@@ -2013,8 +2089,12 @@ export class Store {
     const timestamp = now()
     return this.#write(projectId, refs(['call', callId]), () => {
       this.getWorkspace(projectId, input.workspaceId)
-      if (input.agentId !== undefined) this.getAgent(projectId, input.agentId)
-      if (input.stepId !== undefined) this.getStep(projectId, input.stepId)
+      if (input.agentId !== undefined && this.isSideQuestion(projectId, input.agentId)) fail('SIDE_QUESTION_TOOL_FORBIDDEN', 403, 'Side questions cannot create Calls.')
+      if (input.stepId !== undefined) {
+        const step = this.getStep(projectId, input.stepId)
+        const run = this.getRun(projectId, stringField(step.run_id))
+        if (this.isSideQuestion(projectId, stringField(run.agent_id))) fail('SIDE_QUESTION_TOOL_FORBIDDEN', 403, 'Side questions cannot create Calls.')
+      }
       if (input.attemptId !== undefined) this.getAttempt(projectId, input.attemptId)
       const inherited = input.parentCallId !== undefined ? this.callAuthority(projectId, input.parentCallId)
         : input.stepId !== undefined ? this.stepAuthority(projectId, input.stepId) : undefined

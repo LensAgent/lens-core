@@ -1,5 +1,5 @@
-/** Version 10 records explicitly authorized idle-compaction state. */
-export const DATABASE_FORMAT_VERSION = 10
+/** Version 11 records isolated side-question Runs. */
+export const DATABASE_FORMAT_VERSION = 11
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -25,7 +25,7 @@ export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
 
 export const STATE_TABLES = [
   'instance', 'projects', 'project_disabled_skills', 'workspaces', 'workspace_paths', 'tasks', 'sessions', 'agents', 'agent_idle_compactions', 'messages',
-  'pending_messages', 'runs', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
+  'pending_messages', 'runs', 'side_questions', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
   'call_partitions', 'calls', 'results', 'artifacts', 'result_artifacts', 'context_turn_groups',
   'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions',
   'projection_decisions', 'capability_assignments', 'capability_loads', 'agent_plans', 'todo_reminder_state',
@@ -171,6 +171,17 @@ CREATE TABLE IF NOT EXISTS runs (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS side_questions (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+  source_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+  source_context_revision INTEGER NOT NULL CHECK (source_context_revision >= 0),
+  source_turn_group_id TEXT,
+  run_id TEXT NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+  question_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS side_questions_by_source ON side_questions(source_agent_id, created_at);
 
 CREATE TABLE IF NOT EXISTS steps (
   id TEXT PRIMARY KEY,

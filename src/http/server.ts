@@ -543,6 +543,35 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     dependencies.runtime(project(request)).agents.wake(project(request), agentId)
     return reply.status(202).send({ data: created })
   })
+  route('GET', '/api/v1/agents/:agent_id/side-questions', (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    return { data: dependencies.store.listSideQuestions(project(request), param(request, 'agent_id')) }
+  })
+  route('POST', '/api/v1/agents/:agent_id/side-questions', (request, reply) => {
+    const projectId = project(request)
+    const agentId = param(request, 'agent_id')
+    const question = text(body(request).text, 'text')
+    const command = ingressCommand(request, 'side_question.create', { agent_id: agentId, question }, 'SIDE_QUESTION_REQUEST_KEY_REQUIRED')
+    const replay = dependencies.store.ingressReplay(command)
+    if (replay === null) {
+      const source = dependencies.store.getAgent(projectId, agentId)
+      const model = stringValue(source.model)
+      dependencies.models.resolve(model)
+      resolveReasoningEffort(dependencies.config.current.config, model, stringValue(source.model_reasoning_effort))
+    }
+    const created = replay ?? dependencies.store.createSideQuestion(projectId, agentId, question, command)
+    dependencies.runtime(projectId).agents.wake(projectId, stringValue(created.agent_id))
+    return reply.status(201).send({ data: created })
+  })
+  route('POST', '/api/v1/agents/:agent_id/side-questions/:side_agent_id/include', (request, reply) => {
+    const projectId = project(request)
+    const agentId = param(request, 'agent_id')
+    const sideAgentId = param(request, 'side_agent_id')
+    const command = ingressCommand(request, 'side_question.include', { agent_id: agentId, side_agent_id: sideAgentId }, 'SIDE_QUESTION_INCLUDE_KEY_REQUIRED')
+    const created = dependencies.store.includeSideQuestion(projectId, agentId, sideAgentId, command)
+    dependencies.runtime(projectId).agents.wake(projectId, agentId)
+    return reply.status(202).send({ data: created })
+  })
   route('POST', '/api/v1/agents/:agent_id/cancel', (request) => {
     dependencies.runtime(project(request)).agents.cancel(project(request), param(request, 'agent_id'))
     return { data: { ok: true } }
@@ -1130,6 +1159,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     user_prompts_supported: true,
     idle_compaction_supported: true,
     shell_discovery_supported: true,
+    side_questions_supported: true,
     models,
     model_profiles: Object.entries(profiles).map(([id, profile]) => ({
       id,
@@ -1395,6 +1425,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path === '/api/v1/tasks/:task_id/agents' || path === '/api/v1/sessions/:session_id/agents') return agentBody()
   if (path === '/api/v1/agents/:agent_id') return objectSchema({ name: stringSchema, model_reference: stringSchema, model_reasoning_effort: stringSchema, policy_preset: stringSchema, expected_revision: revisionSchema }, ['expected_revision'])
   if (path === '/api/v1/agents/:agent_id/messages') return objectSchema({ text: stringSchema }, ['text'])
+  if (path === '/api/v1/agents/:agent_id/side-questions') return objectSchema({ text: stringSchema }, ['text'])
   if (path === '/api/v1/agents/:agent_id/cancel' || path.endsWith('/retry') || path.endsWith('/capabilities/refresh')) return null
   if (path === '/api/v1/pending-messages/:pending_message_id') return objectSchema({ text: stringSchema, expected_revision: revisionSchema }, ['text', 'expected_revision'])
   if (path.endsWith('/pending-messages/reorder')) return objectSchema({ ids: stringArraySchema }, ['ids'])
@@ -1489,6 +1520,8 @@ function parameters(method: string, path: string): Json {
 function idempotentRoute(method: string, path: string): boolean {
   return method === 'post' && (path === '/api/v1/tasks/:task_id/sessions'
     || path === '/api/v1/agents/:agent_id/messages'
+    || path === '/api/v1/agents/:agent_id/side-questions'
+    || path === '/api/v1/agents/:agent_id/side-questions/:side_agent_id/include'
     || path === '/api/v1/calls'
     || path.endsWith('/subagents')
     || path.endsWith('/subagent-messages'))
@@ -1496,6 +1529,16 @@ function idempotentRoute(method: string, path: string): boolean {
 
 function responses(method: string, path: string): Json {
   const errors = errorResponses(path.startsWith('/api/v1/'))
+  if (path === '/api/v1/agents/:agent_id/side-questions') {
+    const nullableText = { anyOf: [{ type: 'string' }, { type: 'null' }] }
+    const sideQuestion = objectSchema({ agent_id: stringSchema, session_id: stringSchema, run_id: stringSchema,
+      source_context_revision: revisionSchema, source_turn_group_id: nullableText, question: stringSchema,
+      answer: nullableText, state: stringSchema, outcome: nullableText, error_code: nullableText, created_at: stringSchema },
+    ['agent_id', 'session_id', 'run_id', 'source_context_revision', 'source_turn_group_id', 'question', 'answer', 'state', 'outcome', 'error_code', 'created_at'])
+    const data = method === 'get' ? objectSchema({ items: { type: 'array', items: sideQuestion, maxItems: 50 }, truncated: booleanSchema }, ['items', 'truncated']) : sideQuestion
+    const schema = objectSchema({ data, correlation_id: stringSchema }, ['data', 'correlation_id'])
+    return { [method === 'get' ? '200' : '201']: { description: 'Isolated side questions', content: { 'application/json': { schema } } }, ...errors }
+  }
   if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
   if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
   if (path === '/api/v1/projects/:project_id/workspaces/:workspace_id/shells') {
@@ -1550,7 +1593,7 @@ function responses(method: string, path: string): Json {
     }
   }
   const status = method === 'post' && (/\/projects$|\/workspaces$|\/tasks$|\/sessions$|\/agents$|\/subagents$|\/context-overrides$|\/context\/fork$|\/results\/:result_id\/include$/.test(path)) ? '201'
-    : method === 'post' && (path === '/health/shutdown' || path.endsWith('/messages') || path === '/api/v1/calls' || path.endsWith('/subagent-messages')) ? '202'
+    : method === 'post' && (path === '/health/shutdown' || path.endsWith('/messages') || path === '/api/v1/calls' || path.endsWith('/subagent-messages') || path.endsWith('/side-questions/:side_agent_id/include')) ? '202'
       : '200'
   return { [status]: { description: 'Success', content: { 'application/json': { schema: { '$ref': '#/components/schemas/Success' } } } }, ...errors }
 }

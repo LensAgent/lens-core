@@ -344,13 +344,14 @@ export class AgentRuntime {
 
   async #sample(projectId: string, agent: Document, stepId: string, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, consumedPending: Document[], reactiveCompacted = false): Promise<Sample> {
     const role = agent.parent_agent_id === null ? configSnapshot.config.roles.agent : configSnapshot.config.roles.subagent
+    const sideQuestion = this.store.isSideQuestion(projectId, string(agent.id))
     const primary = string(agent.model)
     const candidates = [
       ...Array.from({ length: role.providerRouting.retryMaxAttempts }, () => primary),
       ...role.providerRouting.fallback
     ]
-    const executableTools = this.#modelTools(projectId, string(agent.id))
-    const manifestTools = this.#nativeTools(this.#modelTools(projectId, string(agent.id), false), configSnapshot.config)
+    const executableTools = sideQuestion ? [] : this.#modelTools(projectId, string(agent.id))
+    const manifestTools = sideQuestion ? [] : this.#nativeTools(this.#modelTools(projectId, string(agent.id), false), configSnapshot.config)
     let workingSource = prepared.source
     const preparedByModel = new Map<string, PreparedContext>()
     const compiledByModel = new Map<string, ReturnType<typeof compileModelRequest>>()
@@ -376,7 +377,7 @@ export class AgentRuntime {
       const resolved = this.gateway.resolve(model, configSnapshot.config)
       const web = resolveWebSearch(configSnapshot.config, model)
       const searchPolicy = this.store.listCapabilities(projectId, string(agent.id)).find(entry => entry.capability_id === 'web_search')?.policy
-      const nativeWebSearch = authorizeNativeSearch(configSnapshot.config, model, searchPolicy)
+      const nativeWebSearch = !sideQuestion && authorizeNativeSearch(configSnapshot.config, model, searchPolicy)
       if (nativeWebSearch) this.#authorizeModel(projectId, stepId, undefined, 'network.use')
       const tools = manifestTools
       const reasoningEffort = resolveReasoningEffort(configSnapshot.config, model, string(agent.model_reasoning_effort))
@@ -426,6 +427,7 @@ export class AgentRuntime {
         model,
         messages,
         tools,
+        ...(sideQuestion ? { toolChoice: 'none' as const } : {}),
         reasoningEffort,
         maxOutputTokens: maximumOutputTokens,
         nativeWebSearch,
@@ -501,6 +503,12 @@ export class AgentRuntime {
           signal.throwIfAborted()
           this.#authorizeModel(projectId, stepId)
           if (nativeWebSearch) this.#authorizeModel(projectId, stepId, undefined, 'network.use')
+          if (sideQuestion && (event.type === 'toolStart' || event.type === 'tool' || event.type === 'toolResult' || event.type === 'webSource')) {
+            fail('SIDE_QUESTION_TOOL_FORBIDDEN', 502, 'The Provider returned a tool action for a side question.')
+          }
+          if (sideQuestion && event.type === 'response' && (event.response.content.some(part => part.type === 'tool-call') || (event.response.sources?.length ?? 0) > 0)) {
+            fail('SIDE_QUESTION_TOOL_FORBIDDEN', 502, 'The Provider returned a tool action for a side question.')
+          }
           observation.observe(event)
           if (event.type === 'text') {
             contentStarted = true
@@ -899,7 +907,7 @@ export class AgentRuntime {
     const source = JSON.stringify({ messages: sourceMessages, ...(focus === undefined ? {} : { retention_focus: focus }) })
     const previousAgent = this.store.latestModelAttempt(projectId, agentId, 'agent')
     const previousMainRequest = record(previousAgent?.request)
-    const compactorTools = this.#nativeTools(this.#modelTools(projectId, agentId, false), configSnapshot.config)
+    const compactorTools = this.store.isSideQuestion(projectId, agentId) ? [] : this.#nativeTools(this.#modelTools(projectId, agentId, false), configSnapshot.config)
     const compaction = configSnapshot.config.compaction
     const retries = new ModelRetryBudget()
     let lastError: unknown
