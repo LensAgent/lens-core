@@ -100,6 +100,12 @@ test('all database payloads support hot TEXT, cold BLOB and logical export rebui
     capabilities: { 'skill:storage': 'read_only' }, loadedCapabilities: ['skill:storage']
   })
   const agent = createAgent('main')
+  const idleCompactionAuthority = {
+    clientId: 'storage-test', authEpoch: 1, policyRevision: 1,
+    permissions: ['run.start'], projectIds: [project.id]
+  }
+  store.setIdleCompaction(project.id, agent.id, true, 0, idleCompactionAuthority)
+  assert.deepEqual(decodeJson(db.prepare('SELECT authorization_json FROM agent_idle_compactions WHERE agent_id = ?').get(agent.id).authorization_json), idleCompactionAuthority)
   const ingress = { clientId: 'test', key: 'message-once', operation: 'message', digest: 'body-digest' }
   const message = '\uFEFF中文正文 🙂 searchable needle'
   const queued = store.enqueueMessage(project.id, agent.id, message, undefined, ingress)
