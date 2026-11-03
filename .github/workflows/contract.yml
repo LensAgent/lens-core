@@ -2,6 +2,10 @@ name: Paired component contracts
 
 on:
   workflow_call:
+    secrets:
+      CROSS_REPO_READ_TOKEN:
+        description: Read-only token for paired private Lens repositories
+        required: true
     inputs:
       facet_revision:
         description: Full Facet commit SHA; empty uses the pinned supported revision
@@ -48,11 +52,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: LensAgent/lens-facet
+          token: ${{ secrets.CROSS_REPO_READ_TOKEN }}
+          persist-credentials: false
           ref: ${{ env.FACET_REVISION }}
           path: facet
       - uses: actions/checkout@v4
         with:
           repository: LensAgent/lens-remote-executor
+          token: ${{ secrets.CROSS_REPO_READ_TOKEN }}
+          persist-credentials: false
           ref: ${{ env.EXECUTOR_REVISION }}
           path: executor
       - name: Record source revisions

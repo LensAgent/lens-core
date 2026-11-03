@@ -27,6 +27,8 @@ concurrency:
 jobs:
   contract:
     uses: ./.github/workflows/contract.yml
+    secrets:
+      CROSS_REPO_READ_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN }}
     with:
       facet_revision: ${{ inputs.facet_revision }}
       executor_revision: ${{ inputs.executor_revision }}

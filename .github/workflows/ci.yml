@@ -23,6 +23,8 @@ concurrency:
 jobs:
   contract:
     uses: ./.github/workflows/contract.yml
+    secrets:
+      CROSS_REPO_READ_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN }}
 
   build:
     name: Node 24 / ${{ matrix.label }}
