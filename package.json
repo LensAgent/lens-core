@@ -35,7 +35,8 @@
     "proto",
     "config/lens.example.jsonc",
     "config/pair.example.json",
-    "README.md"
+    "README.md",
+    "NOTICE"
   ],
   "publishConfig": {
     "access": "public"
