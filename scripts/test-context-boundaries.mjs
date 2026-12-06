@@ -52,6 +52,16 @@ test('parallel results may arrive out of order; only the complete batch has a cu
   assert.doesNotThrow(() => assertContextBoundaries([batch, result('a'), result('b'), batch, result('b'), result('a')]))
 })
 
+test('image tokens retain a complete recent tool batch while earlier text can be compacted', () => {
+  const images = ['first', 'second'].map(artifactId => ({ projectId: 'project', artifactId }))
+  const messages = [text('old', '旧'.repeat(2000)), text('new', 'inspect images'), batch, result('a'), { ...result('b'), images }]
+  const items = messages.map(m => ({ id: m.contextItemId, role: m.role,
+    kind: m.toolCalls ? 'tool_calls' : m.role === 'tool' ? 'result' : 'message', turn_group_id: m.contextItemId === 'old' ? 'old' : 'new' }))
+  const range = compactionRange({ source: { items }, messages })
+  assert.deepEqual(range.ids, ['old'])
+  assert.deepEqual(range.messages, [messages[0]])
+})
+
 test('duplicate calls, orphan/duplicate results, mismatched names and interleaving are rejected', () => {
   for (const messages of [
     [result('a')],

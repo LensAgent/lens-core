@@ -23,7 +23,7 @@ export function compactionRange(prepared: PreparedContext): { readonly ids: read
   let naiveCut = history.length
   while (naiveCut > 0 && retained < 5000) {
     naiveCut -= 1
-    retained += estimateRequest([history[naiveCut]]).expected
+    retained += estimateRequest({ messages: [history[naiveCut]] }).expected
   }
   let cut = boundaries.legalCuts.findLast((position) => position <= naiveCut) ?? 0
   const legal = new Set(boundaries.legalCuts)
@@ -41,7 +41,7 @@ export function compactionRange(prepared: PreparedContext): { readonly ids: read
       cut = candidate
       break
     }
-    extraTokens += estimateRequest([previous]).expected
+    extraTokens += estimateRequest({ messages: [previous] }).expected
     if (extraTokens > 5000) break
   }
   const covered = history.slice(0, cut)
