@@ -71,7 +71,7 @@ export async function assertCompressedLogFile(path: string): Promise<void> {
   } finally { await file.close() }
 }
 
-export async function scanCompressedLog(path: string, consume: (bytes: Buffer) => void | Promise<void>, maximumBytes = Number.MAX_SAFE_INTEGER, observe = true): Promise<{ rawBytes: number; incompleteTail: boolean }> {
+export async function scanCompressedLog(path: string, consume: (bytes: Buffer, block: number) => void | Promise<void>, maximumBytes = Number.MAX_SAFE_INTEGER, observe = true, firstBlock = LOG_MAGIC.length): Promise<{ rawBytes: number; incompleteTail: boolean }> {
   const finish = observe ? beginStorageAccess(path) : () => {}
   try {
   const file = await open(path, 'r')
@@ -82,7 +82,7 @@ export async function scanCompressedLog(path: string, consume: (bytes: Buffer) =
     const magic = await readAt(file, Math.min(8, size), 0)
     if (magic.length < 8 && LOG_MAGIC.subarray(0, magic.length).equals(magic)) return { rawBytes: 0, incompleteTail: true }
     assertMagic(magic)
-    let position = 8
+    let position = firstBlock
     let rawBytes = 0
     while (position < size) {
       if (size - position < 12) return { rawBytes, incompleteTail: true }
@@ -104,7 +104,7 @@ export async function scanCompressedLog(path: string, consume: (bytes: Buffer) =
       catch { throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Compressed log frame failed integrity verification.') }
       if (decoded.length !== rawLength) throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Compressed log frame length does not match.')
       rawBytes += rawLength
-      await consume(decoded)
+      await consume(decoded, position - 12)
       position += compressedLength
     }
     return { rawBytes, incompleteTail: false }
@@ -132,13 +132,18 @@ export async function readCompressedLines(path: string, maximumBytes: number) {
 }
 
 /** Keep only one bounded record in memory while validating an arbitrarily long log. */
-export async function scanCompressedLines(path: string, consume: (line: string, bytes: number) => void, maximumLineBytes: number): Promise<{ rawBytes: number; incompleteTail: boolean }> {
+export interface LogPosition { block: number; offset: number }
+
+export async function scanCompressedLines(path: string, consume: (line: string, bytes: number, position: LogPosition) => void, maximumLineBytes: number,
+  from?: LogPosition): Promise<{ rawBytes: number; incompleteTail: boolean }> {
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   let pending: Buffer[] = []
   let pendingBytes = 0
-  const state = await scanCompressedLog(path, chunk => {
-    let offset = 0
+  let start: LogPosition = from ?? { block: LOG_MAGIC.length, offset: 0 }
+  const state = await scanCompressedLog(path, (chunk, block) => {
+    let offset = block === from?.block ? from.offset : 0
     while (offset < chunk.length) {
+      if (pendingBytes === 0) start = { block, offset }
       const newline = chunk.indexOf(10, offset)
       const part = chunk.subarray(offset, newline === -1 ? chunk.length : newline)
       pendingBytes += part.length
@@ -149,12 +154,12 @@ export async function scanCompressedLines(path: string, consume: (line: string, 
       let line: string
       try { line = decoder.decode(bytes) }
       catch { throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Compressed log contains invalid UTF-8.') }
-      consume(line.endsWith('\r') ? line.slice(0, -1) : line, pendingBytes)
+      consume(line.endsWith('\r') ? line.slice(0, -1) : line, pendingBytes, start)
       pending = []
       pendingBytes = 0
       offset = newline + 1
     }
-  })
+  }, Number.MAX_SAFE_INTEGER, true, from?.block)
   return { rawBytes: state.rawBytes, incompleteTail: state.incompleteTail || pendingBytes > 0 }
 }
 

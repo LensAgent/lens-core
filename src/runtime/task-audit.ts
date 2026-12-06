@@ -2,13 +2,31 @@ import { readdir, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fail, type Json } from '../core/domain.js'
 import { sha256 } from './model-audit.js'
-import { CompressedLogError, scanCompressedLines } from '../store/compressed-log.js'
+import { CompressedLogError, scanCompressedLines, type LogPosition } from '../store/compressed-log.js'
 
 const maximumRecordBytes = 32 * 1024 * 1024
 const maximumPageBytes = 32 * 1024 * 1024
 
+interface ResumePoint {
+  name: string
+  position: LogPosition
+  previous: string | null
+  sequence: number
+  segment: string | undefined
+}
+
+interface Continuation {
+  scope: string
+  cursor: string
+  segments: Map<string, { stamp: string; incomplete: boolean }>
+  resume: ResumePoint
+}
+
+const pageComplete = Symbol('verified audit page complete')
+
 /** Metadata only. Never reads Executor snapshots or claims remote coverage. */
 export class TaskAuditReader {
+  #continuation: Continuation | undefined
   constructor(readonly directory: string) {}
 
   async query(projectId: string, taskId: string, limit: number, cursor?: string) {
@@ -41,13 +59,28 @@ export class TaskAuditReader {
       .sort((left, right) => segmentName(left) < segmentName(right) ? -1 : segmentName(left) > segmentName(right) ? 1 : 0)
     const items: Json[] = []
     const page = { returnedBytes: 0, lastKey: '', hasMore: false }
+    const scope = JSON.stringify([projectId, taskId])
+    const prior = this.#continuation?.scope === scope && this.#continuation.cursor === after ? this.#continuation : undefined
+    const segments: Continuation['segments'] = new Map()
+    let resume: ResumePoint | undefined
     let incompleteTail = false
     let cursorFound = after === ''
     for (const name of names) {
-      let previous: string | null = null
-      let sequence = 0
-      let segment: string | undefined
-      const decoded = await readSegment(join(this.directory, name), name.endsWith('.active.zlog'), (line, bytes) => {
+      const path = join(this.directory, name), normalized = segmentName(name)
+      const stamp = await segmentStamp(path)
+      const old = prior?.segments.get(name)
+      const verified = old !== undefined && old.stamp === stamp
+      if (verified && after.startsWith(normalized + ':')) cursorFound = true
+      if (verified && prior && (normalized < prior.resume.name || page.hasMore)) {
+        segments.set(name, old)
+        incompleteTail ||= old.incomplete
+        continue
+      }
+      const start = verified && prior?.resume.name === normalized ? prior.resume : undefined
+      let previous: string | null = start?.previous ?? null
+      let sequence = start?.sequence ?? 0
+      let segment = start?.segment
+      const decoded = await readSegment(path, name.endsWith('.active.zlog'), (line, bytes, position) => {
         let event: Record<string, unknown>
         try {
           const parsed: unknown = JSON.parse(line)
@@ -60,6 +93,7 @@ export class TaskAuditReader {
         if (record.segment_id !== segment || segment === undefined || record.sequence !== sequence + 1 || record.previous_hash !== previous || hash !== sha256(JSON.stringify(record))) {
           fail('AUDIT_INTEGRITY_ERROR', 503, 'Audit segment hash chain is invalid.')
         }
+        const parent = previous
         previous = hash
         sequence += 1
         const key = `${segmentName(name)}:${String(sequence).padStart(16, '0')}`
@@ -71,11 +105,22 @@ export class TaskAuditReader {
           items.push(event as Json)
           page.returnedBytes += bytes
           page.lastKey = key
-        } else page.hasMore = true
+        } else {
+          resume ??= { name: normalized, position, previous: parent, sequence: sequence - 1, segment }
+          page.hasMore = true
+          if (verified) throw pageComplete
+        }
+      }, start?.position).catch((error: unknown) => {
+        if (error !== pageComplete || !old) throw error
+        return { incompleteTail: old.incomplete }
       })
+      const endStamp = await segmentStamp(path)
+      if (verified && stamp !== endStamp) fail('AUDIT_UNAVAILABLE', 503, 'Audit segment changed during pagination. Retry this page.')
+      if (stamp !== undefined && stamp === endStamp) segments.set(name, { stamp, incomplete: decoded.incompleteTail })
       incompleteTail ||= decoded.incompleteTail
     }
     if (!cursorFound) fail('AUDIT_CURSOR_STALE', 409, 'The audit cursor record is no longer available.')
+    this.#continuation = resume ? { scope, cursor: page.lastKey, segments, resume } : undefined
     return {
       items, next_cursor: page.hasMore ? Buffer.from(JSON.stringify({ project_id: projectId, task_id: taskId, key: page.lastKey })).toString('base64url') : null,
       coverage: { model_transport: 'core_reported', executor_access: 'not_queried', exports: 'not_recorded',
@@ -87,16 +132,23 @@ export class TaskAuditReader {
 
 function segmentName(name: string): string { return name.replace(/\.active\.zlog$/u, '.zlog') }
 
-async function readSegment(path: string, active: boolean, consume: (line: string, bytes: number) => void): ReturnType<typeof scanCompressedLines> {
+async function segmentStamp(path: string): Promise<string | undefined> {
+  try {
+    const s = await lstat(path, { bigint: true })
+    return `${s.dev}/${s.ino}/${s.size}/${s.mtimeNs}/${s.ctimeNs}`
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error }
+}
+
+async function readSegment(path: string, active: boolean, consume: (line: string, bytes: number, position: LogPosition) => void, from?: LogPosition): ReturnType<typeof scanCompressedLines> {
   try {
     const info = await lstat(path)
     if (!info.isFile() || info.isSymbolicLink()) fail('AUDIT_INTEGRITY_ERROR', 503, 'Audit segment is not a regular file.')
     if (!active && info.size === 0) fail('AUDIT_INTEGRITY_ERROR', 503, 'A sealed audit segment is empty.')
-    const decoded = await scanCompressedLines(path, consume, maximumRecordBytes)
+    const decoded = await scanCompressedLines(path, consume, maximumRecordBytes, from)
     if (!active && decoded.incompleteTail) fail('AUDIT_INTEGRITY_ERROR', 503, 'A sealed audit segment is incomplete.')
     return decoded
   } catch (error) {
-    if (active && error instanceof Error && 'code' in error && error.code === 'ENOENT') return readSegment(segmentName(path), false, consume)
+    if (active && error instanceof Error && 'code' in error && error.code === 'ENOENT') return readSegment(segmentName(path), false, consume, from)
     throw error
   }
 }
