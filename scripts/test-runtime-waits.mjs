@@ -14,6 +14,16 @@ const { AbortController } = globalThis
 const bus = () => new EventBus('test', { maxBufferedEvents: 1, maxBufferedBytes: 1 }, () => 0)
 const publish = (events, projectId = 'p') => events.publish({ projectId, stateRevision: 1, changes: [] })
 
+test('an overflowed subscription ends after its resync notice even if more events arrive', async () => {
+  const events = new EventBus('test', { maxBufferedEvents: 2, maxBufferedBytes: 65536 }, () => 0)
+  const subscription = events.subscribe('a', 'p')
+  const signal = new AbortController().signal
+  for (let i = 0; i < 4; i++) events.emit('p', i, 'runtime.notice', {})
+  assert.equal((await subscription.next(signal)).type, 'snapshot.required')
+  assert.equal(await subscription.next(signal), null)
+  events.close()
+})
+
 test('condition reads cover changes before subscription and during the first read', async () => {
   const events = bus()
   const signal = new AbortController().signal

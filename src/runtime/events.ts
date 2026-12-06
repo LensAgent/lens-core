@@ -197,6 +197,7 @@ export class EventBus {
   }
 
   #enqueue(subscriber: Subscriber, event: RuntimeEvent): void {
+    if (subscriber.closeAfterDrain) return
     const eventBytes = bytes(event)
     if (subscriber.queue.length >= this.#limits.maxBufferedEvents || subscriber.bytes + eventBytes > this.#limits.maxBufferedBytes) {
       const overflow: RuntimeEvent = {
