@@ -14,13 +14,15 @@ test('the runtime lease survives path aliases and is released after process term
   assert.throws(() => acquireRuntimeLock(root, './nested/../database.sqlite'), { code: 'CORE_ALREADY_RUNNING' })
   release()
   const source = `import { acquireRuntimeLock } from ${JSON.stringify(new globalThis.URL('../src/core/runtime-lock.ts', import.meta.url).href)};
-    acquireRuntimeLock(process.argv[1], 'database.sqlite'); process.stdout.write('locked'); setInterval(() => {}, 1000);`
+    process.on('exit', acquireRuntimeLock(process.argv[1], 'database.sqlite')); process.stdout.write('locked'); setInterval(() => {}, 1000);`
   const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', source, root], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-  t.after(() => { if (child.exitCode === null) child.kill() })
-  await once(child.stdout, 'data')
-  assert.throws(() => acquireRuntimeLock(root, 'database.sqlite'), { code: 'CORE_ALREADY_RUNNING' })
   const exited = once(child, 'exit')
-  child.kill()
-  await exited
+  try {
+    await Promise.race([once(child.stdout, 'data'), exited.then(() => { throw new Error('The child exited before acquiring the lock.') })])
+    assert.throws(() => acquireRuntimeLock(root, 'database.sqlite'), { code: 'CORE_ALREADY_RUNNING' })
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill()
+    await exited
+  }
   acquireRuntimeLock(root, 'database.sqlite')()
 })
