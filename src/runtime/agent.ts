@@ -398,7 +398,8 @@ export class AgentRuntime {
           resolved.contextWindowTokens,
           resolved.profile,
           requestFrame,
-          projectId
+          projectId,
+          model
         )
         for (const edit of evaluated.edits) pendingEdits.set(edit.id, edit)
         projectionDecisions.push(...evaluated.decisions)
@@ -947,12 +948,13 @@ export class AgentRuntime {
           { role: 'user', content: source }
         ] as readonly ModelMessage[]
       } as const
-      if (estimateRequest({ messages: request.messages, tools: providerToolDefinitions(request.tools) }).safe + request.maxOutputTokens + (configSnapshot.config.contextBudget?.safetyMarginTokens ?? 1024) > resolved.contextWindowTokens) {
+      const compiled = compileModelRequest(request, configSnapshot.config, previous ?? undefined)
+      const budget = { messages: compiled.messages, tools: providerToolDefinitions(compiled.tools) }
+      if (estimateRequest(budget).safe + request.maxOutputTokens + (configSnapshot.config.contextBudget?.safetyMarginTokens ?? 1024) > resolved.contextWindowTokens) {
         lastError = new Error('The complete Compaction source exceeds the Compactor context window.')
         retries.skip(model)
         continue
       }
-      const compiled = compileModelRequest(request, configSnapshot.config, previous ?? undefined)
       const attempt = this.store.createAttempt(projectId, {
         agentId,
         stepId,

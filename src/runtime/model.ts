@@ -13,7 +13,7 @@ import { resolveSecret, type ConfigRuntime } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
 import { googleReasoningLevels, isGoogleReasoningLevel, resolveProfile, resolveReasoningEffort, type GoogleReasoningLevel, type ResolvedProfile } from './profile.js'
 import { anthropicCachePositions, record, selectCacheBreakpoints } from './cache.js'
-import { estimateTokens } from './tokenizer.js'
+import { estimateRequest, estimateTokens } from './tokenizer.js'
 import type { Json } from '../core/domain.js'
 import type { ArtifactStore } from './artifacts.js'
 import { imageMessages, imageReference, imageTokenEstimate, materializeImages } from './images.js'
@@ -541,6 +541,18 @@ function aiMessage(message: ModelMessage, route: string, adapter: string): AiMes
     }
   }
   return { role: message.role, content: message.content }
+}
+
+export function messageBudgetRoute(config: HarnessConfig, reference: string) {
+  const { providerId, modelId } = splitReference(reference)
+  const provider = config.providers?.[providerId]
+  return provider === undefined ? undefined : { adapter: provider.adapter, route: responseRoute(providerId, provider, modelId) }
+}
+
+export function estimateModelMessages(messages: readonly ModelMessage[], target: ReturnType<typeof messageBudgetRoute>, frame?: Json) {
+  const logical = imageMessages(target?.adapter === '@ai-sdk/anthropic' ? anthropicMessages(messages) : messages)
+  const projected = logical.map(message => aiMessage(message, target?.route ?? '', target?.adapter ?? ''))
+  return estimateRequest({ ...frame as Readonly<Record<string, Json>> | undefined, messages: projected })
 }
 
 function responseRoute(providerId: string, provider: HarnessConfig['providers'][string], modelId: string): string {

@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parse } from 'jsonc-parser'
-import { AiModelGateway, compileModelRequest } from '../src/runtime/model.ts'
+import { AiModelGateway, compileModelRequest, estimateModelMessages, messageBudgetRoute } from '../src/runtime/model.ts'
+import { estimateRequest } from '../src/runtime/tokenizer.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
 import { resolveProfile } from '../src/runtime/profile.ts'
 import { ConfigRuntime } from '../src/config/runtime.ts'
@@ -114,6 +115,28 @@ async function fixture(t, c, web = false) {
     async reopen() { await runtime?.close(); await store.close(); store = new Store(openDatabase(root, 'test.db'), events) }
   }
 }
+
+test('the context budget charges replayable text, reasoning and call arguments once on the selected route', () => {
+  const c = structuredClone(baseline)
+  c.providers.openai.promptCache = { mode: 'off' }
+  const model = 'openai/gpt-5'
+  const target = messageBudgetRoute(c, model)
+  const text = '任务进度'.repeat(1000)
+  const input = { value: '证据'.repeat(500) }
+  const response = { route: target.route, content: [{ type: 'text', text },
+    { type: 'reasoning', text: 'state', providerOptions: { openai: { reasoningEncryptedContent: 'opaque' } } },
+    { type: 'tool-call', toolCallId: 'call', toolName: 'echo', input }] }
+  const messages = [{ role: 'user', content: 'go' }, { role: 'assistant', content: text, response,
+    contextItemId: 'local-id', metadata: { diagnostic: text }, toolCalls: [{ id: 'call', name: 'echo', arguments: input }] },
+  { role: 'tool', toolName: 'echo', toolCallId: 'call', content: 'ok' }]
+  const compiled = compileModelRequest(request(messages), c)
+  const expected = estimateRequest({ messages: compiled.messages })
+  assert.deepEqual(estimateModelMessages(messages, target), expected)
+  assert.deepEqual(estimateModelMessages(JSON.parse(JSON.stringify(messages)), target), expected)
+  const fallback = { route: 'different', adapter: target.adapter }
+  const textReplay = [{ role: 'assistant', content: text, response: { ...response, content: [{ type: 'text', text }] } }]
+  assert.deepEqual(estimateModelMessages(textReplay, fallback), estimateRequest({ messages: [{ role: 'assistant', content: text }] }))
+})
 
 async function run(f, runtime, text = 'test', authorization) {
   const queued = f.store.enqueueMessage(f.project.id, f.agent.id, text, undefined,

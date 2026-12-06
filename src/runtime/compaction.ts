@@ -2,7 +2,7 @@ import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { fail, type ModelMessage } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
 import type { PreparedContext } from './context.js'
-import { estimateRequest } from './tokenizer.js'
+import { estimateModelMessages } from './model.js'
 
 export function compactionThreshold(config: HarnessConfig, reference: string, window: number): number {
   const slash = reference.indexOf('/')
@@ -23,7 +23,7 @@ export function compactionRange(prepared: PreparedContext): { readonly ids: read
   let naiveCut = history.length
   while (naiveCut > 0 && retained < 5000) {
     naiveCut -= 1
-    retained += estimateRequest({ messages: [history[naiveCut]] }).expected
+    retained += estimateModelMessages(history.slice(naiveCut, naiveCut + 1), prepared.budgetRoute).expected
   }
   let cut = boundaries.legalCuts.findLast((position) => position <= naiveCut) ?? 0
   const legal = new Set(boundaries.legalCuts)
@@ -41,7 +41,7 @@ export function compactionRange(prepared: PreparedContext): { readonly ids: read
       cut = candidate
       break
     }
-    extraTokens += estimateRequest({ messages: [previous] }).expected
+    extraTokens += estimateModelMessages([previous], prepared.budgetRoute).expected
     if (extraTokens > 5000) break
   }
   const covered = history.slice(0, cut)

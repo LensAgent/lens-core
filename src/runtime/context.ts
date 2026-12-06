@@ -7,7 +7,8 @@ import type { Store, Document } from '../store/store.js'
 import type { HarnessConfig } from '../config/schema.js'
 import type { ResolvedProfile } from './profile.js'
 import type { CapabilityRegistry } from './capabilities.js'
-import { estimateRequest, estimateTokens, tokenSlice, type TokenEstimate } from './tokenizer.js'
+import { estimateTokens, tokenSlice, type TokenEstimate } from './tokenizer.js'
+import { estimateModelMessages, messageBudgetRoute } from './model.js'
 import { resultImages } from './images.js'
 import { userSystemMessages } from './prompt-settings.js'
 
@@ -18,6 +19,7 @@ export interface ContextDecision {
 }
 
 export interface PreparedContext {
+  readonly budgetRoute: ReturnType<typeof messageBudgetRoute>
   readonly source: ContextSource
   readonly fullMessages: readonly ModelMessage[]
   readonly messages: readonly ModelMessage[]
@@ -67,7 +69,7 @@ export class ContextEngine {
       prepared.messages.filter(message => message.contextItemId === undefined) as unknown as Json, requestFrame ?? null)
   }
 
-  previewSource(source: ContextSource, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json, projectId?: string): PreparedContext {
+  previewSource(source: ContextSource, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json, projectId?: string, model = string(source.agent.model)): PreparedContext {
     const sourceRevision = Number(source.agent.context_revision)
     const fullItems = activeContextItems(source.items)
     let workItems = activeContextItems(source.workingItems ?? source.items)
@@ -75,7 +77,8 @@ export class ContextEngine {
     let messages = this.#messages(source, workItems, profile, config)
     assertContextBoundaries(fullMessages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
     assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
-    let estimate = estimateMessages(messages, requestFrame)
+    const budgetRoute = messageBudgetRoute(config, model)
+    let estimate = estimateModelMessages(messages, budgetRoute, requestFrame)
     const decisions: ContextDecision[] = []
     const edits: { id: string; content: string }[] = []
     if (estimate.expected >= contextWindowTokens * 0.6) {
@@ -92,10 +95,10 @@ export class ContextEngine {
         return { ...item, content, snipped: true }
       })
       messages = this.#messages(source, workItems, profile, config)
-      estimate = estimateMessages(messages, requestFrame)
+      estimate = estimateModelMessages(messages, budgetRoute, requestFrame)
       if (edits.length > 0) decisions.push({ stage: 'snip', sourceTokens, projectedTokens: estimate.expected })
     }
-    return { source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, sourceRevision, digest: digest(messages as unknown as Json), decisions, edits }
+    return { source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, budgetRoute, sourceRevision, digest: digest(messages as unknown as Json), decisions, edits }
   }
 
   #messages(source: ContextSource, items: readonly Document[], profile: ResolvedProfile, config: HarnessConfig): ModelMessage[] {
@@ -160,10 +163,6 @@ function projectResponseText(response: ModelResponse, text: string): ModelRespon
   })
   if (firstText === -1 && text.length > 0) content.push({ type: 'text', text })
   return { ...response, content }
-}
-
-function estimateMessages(messages: readonly ModelMessage[], requestFrame: Json | undefined): TokenEstimate {
-  return estimateRequest({ messages, ...(requestFrame as Readonly<Record<string, Json>> | undefined) })
 }
 
 function snipResult(content: string, omittedImages: number): string {

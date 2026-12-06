@@ -1,6 +1,7 @@
 import { imageTokenEstimate } from './images.js'
+import type { ModelMessage as AiMessage } from 'ai'
 
-export const tokenEstimateVersion = 2
+export const tokenEstimateVersion = 3
 
 export interface TokenEstimate {
   readonly expected: number
@@ -41,10 +42,10 @@ export function estimateTokens(value: string): TokenEstimate {
   return { expected, safe: Math.ceil(expected * 1.25) + 8, estimated: true, version: tokenEstimateVersion }
 }
 
-export function estimateRequest(value: unknown): TokenEstimate {
+export function estimateRequest(value: { readonly messages: readonly AiMessage[] }): TokenEstimate {
   const estimate = estimateTokens(JSON.stringify(value))
-  const messages = (value as { messages?: readonly { images?: readonly unknown[] }[] } | null)?.messages
-  const images = messages?.reduce((count, message) => count + (message.images?.length ?? 0), 0) ?? 0
+  const images = value.messages.reduce((count, message) => count + (message.role === 'user' && Array.isArray(message.content)
+    ? message.content.filter(part => part.type === 'image').length : 0), 0)
   return { ...estimate, expected: estimate.expected + images * imageTokenEstimate, safe: estimate.safe + images * imageTokenEstimate * 2 }
 }
 
