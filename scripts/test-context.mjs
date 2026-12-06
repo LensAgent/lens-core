@@ -1078,6 +1078,17 @@ test('Snip starts at 60 percent, not before it', async t => {
   assert.equal(f.context.prepareSource(source, f.config, Math.floor(thresholdWindow), f.profile).decisions[0].stage, 'snip')
 })
 
+test('capture reads one complete snapshot when no reminder or skill instruction is due', async t => {
+  const f = await fixture(t)
+  f.turn('inspect', Array.from({ length: 25 }, () => 'history '.repeat(240)))
+  const before = f.prepare()
+  const snapshot = t.mock.method(f.store, 'contextSource')
+  const after = f.prepare()
+  assert.equal(snapshot.mock.callCount(), 1)
+  assert.deepEqual(after.messages, before.messages)
+  assert.equal(after.digest, before.digest)
+})
+
 test('compact Subagent inherits the checkpoint and 5000-token tail with parent provenance', async t => {
   const f = await fixture(t)
   historyForCompact(f)

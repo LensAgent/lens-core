@@ -2808,8 +2808,7 @@ export class Store {
   }
 
   syncTodoReminder(projectId: string, agentId: string): void {
-    const source = this.contextSource(projectId, agentId)
-    if (!source.capabilities.some((entry) => entry.capability_id === 'todo')) return
+    if (!this.listCapabilities(projectId, agentId).some(entry => entry.capability_id === 'todo' && entry.loaded === true)) return
     const state = this.#database.prepare('SELECT * FROM todo_reminder_state WHERE agent_id = ?').get(agentId) as Row | undefined
     const cursor = Number(state?.last_context_rowid ?? 0)
     // Count each newly projected payload once. Compact/Snip/retries must not reset or
@@ -2823,9 +2822,13 @@ export class Store {
       if (item.visible !== true || item.locked === true || item.kind === 'compaction' || item.role === 'system' || metadata?.purpose === 'todo_reminder') continue
       pending += estimateTokens(json(boundaryMessages([item]).map((message) => ({ role: message.role, content: message.content, ...(message.toolCalls === undefined ? {} : { toolCalls: message.toolCalls }) })) as unknown as Json)).expected
     }
-    const messages = boundaryMessages(activeContextItems(source.items))
-    const boundaries = assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds })
-    const due = pending >= 30000 && boundaries.legalCuts.at(-1) === messages.length
+    let due = false
+    if (pending >= 30000) {
+      const source = this.contextSource(projectId, agentId)
+      const messages = boundaryMessages(activeContextItems(source.items))
+      const boundaries = assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds })
+      due = boundaries.legalCuts.at(-1) === messages.length
+    }
     if (added.length === 0 && !due) return
     this.#write(projectId, refs(['agent', agentId]), () => {
       if (due) {
@@ -2843,11 +2846,12 @@ export class Store {
 
   /** Materialize each load once, after the complete tool-result batch, in load order. */
   syncSkillInstructions(projectId: string, agentId: string, skills: readonly { readonly capabilityId: string; readonly instructions: string }[]): void {
-    const source = this.contextSource(projectId, agentId)
+    if (skills.length === 0) return
+    this.getAgent(projectId, agentId)
     const prompts = new Map(skills.map((skill) => [skill.capabilityId, skill.instructions]))
     // Hidden snapshots still count: a user Context edit must not cause an automatic reload.
     const snapshots = new Set(this.#all(`SELECT json_extract(zstd_decode_text(metadata_json), '$.capability_id') AS capability_id FROM context_items
-      WHERE agent_id = ? AND json_extract(zstd_decode_text(metadata_json), '$.purpose') = 'skill'
+      WHERE agent_id = ? AND kind = 'message' AND role = 'system' AND json_extract(zstd_decode_text(metadata_json), '$.purpose') = 'skill'
       AND json_extract(zstd_decode_text(metadata_json), '$.active') IS NOT 0`, agentId).map((row) => String(row.capability_id)))
     const additions = this.#all('SELECT capability_id FROM capability_loads WHERE agent_id = ? ORDER BY rowid', agentId)
       .flatMap((entry) => {
@@ -2856,6 +2860,7 @@ export class Store {
         return snapshots.has(capabilityId) || instructions === undefined ? [] : [{ capabilityId, instructions }]
       })
     if (additions.length === 0) return
+    const source = this.contextSource(projectId, agentId)
     const messages = boundaryMessages(activeContextItems(source.items))
     const boundaries = assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds })
     if (boundaries.legalCuts.at(-1) !== messages.length) return

@@ -45,12 +45,13 @@ export class ContextEngine {
   constructor(readonly store: Store, readonly registry: CapabilityRegistry) {}
 
   capture(projectId: string, agentId: string): ContextSource {
-    this.store.syncSkillInstructions(projectId, agentId, this.store.listCapabilities(projectId, agentId).flatMap((entry) => {
+    const capabilities = this.store.listCapabilities(projectId, agentId)
+    this.store.syncSkillInstructions(projectId, agentId, capabilities.flatMap((entry) => {
       const definition = entry.loaded === true && this.registry.available(string(entry.capability_id)) ? this.registry.find(string(entry.capability_id)) : undefined
       return definition?.kind === 'skill' && definition.promptText !== undefined
         ? [{ capabilityId: definition.id, instructions: definition.promptText }] : []
     }))
-    this.store.syncTodoReminder(projectId, agentId)
+    if (capabilities.some(entry => entry.capability_id === 'todo' && entry.loaded === true)) this.store.syncTodoReminder(projectId, agentId)
     return this.store.contextSource(projectId, agentId)
   }
 
