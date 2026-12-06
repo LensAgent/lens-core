@@ -160,9 +160,11 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       cursor = page.nextCursor ?? undefined
     } while (cursor !== undefined)
   }
-  const lsp = new LspPool(config.current.config.lspServers ?? {}, async paths => {
-    if (config.current.config.executor.sharedFilesystem !== true) throw new Error('Local LSP requires executor.sharedFilesystem and a verified shared Workspace.')
-    await executor.verifySharedPaths(paths)
+  const lsp = new LspPool(config.current.config.lspServers ?? {}, async (paths, binding, signal) => {
+    if (!binding) throw new Error('Local LSP requires a Workspace binding.')
+    const client = executorRouter.workspace(binding.projectId, binding.workspaceId)
+    if (client.endpoint.sharedFilesystem !== true) throw new Error('Local LSP requires a shared filesystem on the Workspace Executor.')
+    await client.verifySharedPaths(paths, signal)
   })
   rollback.push(() => lsp.close())
   const sharedCapabilities = [

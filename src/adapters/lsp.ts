@@ -11,6 +11,8 @@ import { LspProcess } from '../execution/lsp-process.js'
 import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
 
+type WorkspaceBinding = Pick<CapabilityInvocation, 'workspaceId' | 'projectId'>
+
 interface Client {
   readonly serverId: string
   readonly process: LspProcess
@@ -25,18 +27,18 @@ export class LspPool {
   readonly #clients = new Map<string, Client>()
   #closed = false
 
-  constructor(readonly servers: NonNullable<HarnessConfig['lspServers']>, readonly verifyWorkspace: (paths: readonly string[]) => Promise<void> = async () => {}) {}
+  constructor(readonly servers: NonNullable<HarnessConfig['lspServers']>, readonly verifyWorkspace: (paths: readonly string[], binding?: WorkspaceBinding, signal?: AbortSignal) => Promise<void> = async () => {}) {}
 
-  async request(serverId: string, workspacePaths: readonly string[], sessionId: string, method: string, params: Json, signal: AbortSignal): Promise<Json> {
+  async request(serverId: string, workspacePaths: readonly string[], sessionId: string, method: string, params: Json, signal: AbortSignal, binding?: WorkspaceBinding): Promise<Json> {
     signal.throwIfAborted()
     if (this.#closed) fail('LSP_SERVER_UNAVAILABLE', 503, 'The LSP pool is closed.')
-    await this.verifyWorkspace(workspacePaths)
+    await this.verifyWorkspace(workspacePaths, binding, signal)
     signal.throwIfAborted()
     const projectPath = this.projectPath(serverId, workspacePaths)
     assertFileUris(workspacePaths, params)
     const config = this.servers[serverId]
     if (config === undefined) fail('LSP_SERVER_UNAVAILABLE', 404, 'The LSP server is not configured.')
-    const sessionKey = key(serverId, projectPath, sessionId)
+    const sessionKey = JSON.stringify([binding?.projectId, binding?.workspaceId, serverId, projectPath, sessionId])
     const restarted = this.#clients.get(sessionKey)?.process.closed ?? true
     const client = this.#client(serverId, projectPath, sessionKey)
     client.active++
@@ -144,7 +146,7 @@ export class LspAdapter implements CapabilityAdapter {
     const method = string(input.method)
     if (!allowedMethods.has(method)) fail('CALL_ARGUMENTS_INVALID', 422, `LSP method ${method} is not allowed.`)
     if (invocation.workspacePaths.length === 0) fail('WORKSPACE_INVALID', 503, 'LSP requires a Workspace root.')
-    return structuredOutput(await this.pool.request(serverId, invocation.workspacePaths, optionalString(input.session_id) ?? 'default', method, jsonValue(input.params ?? {}), invocation.signal))
+    return structuredOutput(await this.pool.request(serverId, invocation.workspacePaths, optionalString(input.session_id) ?? 'default', method, jsonValue(input.params ?? {}), invocation.signal, invocation))
   }
 }
 
@@ -216,9 +218,7 @@ function within(root: string, target: string): boolean {
   return relation === '' || (relation !== '..' && !relation.startsWith(`..${sep}`) && !isAbsolute(relation))
 }
 
-function key(serverId: string, workspacePath: string, sessionId: string): string {
-  return `${serverId}\u0000${workspacePath}\u0000${sessionId}`
-}
+
 
 function object(value: Json): Readonly<Record<string, unknown>> {
   if (!objectLike(value)) fail('INVALID_INPUT', 400, 'LSP input must be an object.')

@@ -590,7 +590,7 @@ export class Store {
   }
 
   /**
-   * The ordered folder set a Call may reach: every Workspace in the Project, with the Call's own
+   * The ordered folder set a Call may reach: every Workspace on the bound Executor in the Project, with the Call's own
    * Workspace first.
    *
    * The bound Workspace leads because the first path is the primary one that relative paths resolve
@@ -600,7 +600,7 @@ export class Store {
    */
   projectWorkspacePaths(projectId: string, workspaceId: string): readonly string[] {
     const bound = this.getWorkspace(projectId, workspaceId)
-    const ordered = [bound, ...this.listWorkspaces(projectId).filter((workspace) => workspace.id !== bound.id)]
+    const ordered = [bound, ...this.listWorkspaces(projectId).filter((workspace) => workspace.id !== bound.id && workspace.executor_id === bound.executor_id)]
     const seen = new Set<string>()
     const paths: string[] = []
     for (const workspace of ordered) {
