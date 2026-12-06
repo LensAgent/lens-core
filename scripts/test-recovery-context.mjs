@@ -249,7 +249,7 @@ test('a failed tool batch transaction publishes no partial Call or Context', asy
   const f = await fixture(t)
   const before = f.items()
   const revision = f.store.stateRevision()
-  assert.throws(() => f.store.commitToolBatch(f.project.id, () => {
+  assert.throws(() => f.store.commitBatch(f.project.id, () => {
     f.batch([['a', 'system_echo'], ['b', 'system_echo']])
     f.call('a')
     throw new Error('injected batch write failure')

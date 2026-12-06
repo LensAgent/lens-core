@@ -114,8 +114,8 @@ export class Store {
   #initializing = true
   #closed = false
 
-  /** Persist a model tool batch before reviews or execution can yield control. */
-  commitToolBatch(projectId: string, command: () => readonly string[]): readonly string[] {
+  /** Publish a group of synchronous mutations as one revision. */
+  commitBatch(projectId: string, command: () => readonly string[]): readonly string[] {
     const changes: EntityRef[] = []
     return this.#write(projectId, changes, () => {
       this.#batchChanges = changes
@@ -2638,10 +2638,15 @@ export class Store {
     })
   }
 
+  findArtifact(projectId: string, sha256: string, name: string, mediaType: string): Document | undefined {
+    const row = this.#database.prepare('SELECT * FROM artifacts WHERE project_id = ? AND sha256 = ? AND name = ? AND media_type = ?')
+      .get(projectId, sha256, name, mediaType) as Row | undefined
+    return row === undefined ? undefined : doc(row)
+  }
+
   createArtifact(projectId: string, input: { readonly name: string; readonly mediaType: string; readonly relativePath: string; readonly sha256: string; readonly sizeBytes: number }): Document {
-    const existing = this.#database.prepare('SELECT * FROM artifacts WHERE project_id = ? AND sha256 = ? AND name = ? AND media_type = ?')
-      .get(projectId, input.sha256, input.name, input.mediaType) as Row | undefined
-    if (existing !== undefined) return doc(existing)
+    const existing = this.findArtifact(projectId, input.sha256, input.name, input.mediaType)
+    if (existing !== undefined) return existing
     const artifactId = id('artifact')
     return this.#write(projectId, refs(['artifact', artifactId]), () => {
       this.getProject(projectId)

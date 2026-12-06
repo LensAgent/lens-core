@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto'
 import { ExecutorClient, executorCapabilities } from '../src/adapters/executor.ts'
 import { McpAdapter } from '../src/adapters/mcp.ts'
-import { writeFile, readFile, unlink } from 'node:fs/promises'
+import { writeFile, readFile, readdir, stat, unlink } from 'node:fs/promises'
 import { compressBytes, decodeText, encodeText } from '../src/store/compression.ts'
 import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
 import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
@@ -489,6 +490,25 @@ test('Artifact ranges preserve UTF-8, search chunk boundaries and paginate witho
   const aligned = await f.artifacts.readRange(artifact, 16383, 8)
   assert.equal(aligned.offset, 16385)
   assert.ok(aligned.content.startsWith('😀'))
+})
+
+test('duplicate saves retain the verified file and a failed batch leaves only referenced blobs', async t => {
+  const f = await fixture(t)
+  const make = name => ({ name, mediaType: 'text/plain', bytes: Buffer.from(name) })
+  const [id] = await f.artifacts.save(f.project.id, [make('kept')])
+  const path = f.artifacts.resolve(f.store.getArtifact(f.project.id, id).relative_path)
+  const before = await stat(path, { bigint: true })
+  assert.deepEqual(await f.artifacts.save(f.project.id, [make('kept')]), [id])
+  assert.equal((await stat(path, { bigint: true })).ino, before.ino)
+  const create = f.store.createArtifact.bind(f.store)
+  t.mock.method(f.store, 'createArtifact', (project, input) => {
+    if (input.name === 'failure') throw new Error('injected registration failure')
+    return create(project, input)
+  })
+  await assert.rejects(f.artifacts.save(f.project.id, [make('kept'), make('new'), make('failure')]), /injected/)
+  assert.equal((await readdir(join(f.artifacts.root, f.project.id))).length, 1)
+  assert.equal(f.store.findArtifact(f.project.id, createHash('sha256').update('new').digest('hex'), 'new', 'text/plain'), undefined)
+  assert.equal((await f.artifacts.read(f.store.getArtifact(f.project.id, id))).toString(), 'kept')
 })
 
 test('Artifact full and partial reads reject corrupt, missing, oversized and cancelled objects', async t => {

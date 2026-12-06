@@ -3,7 +3,7 @@ import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, relative, resolve, sep } from 'node:path'
 import { objectHeader, scanStoredObject } from '../store/stored-object.js'
 import { beginStorageAccess, requestStorageWarm } from '../store/file-activity.js'
-import { fail, type ArtifactOutput, type Json } from '../core/domain.js'
+import { fail, LensError, type ArtifactOutput, type Json } from '../core/domain.js'
 import type { Document, Store } from '../store/store.js'
 
 const maximumArtifactBytes = 64 * 1024 * 1024
@@ -25,34 +25,50 @@ export class ArtifactStore {
 
   async #save(projectId: string, artifacts: readonly ArtifactOutput[]): Promise<readonly string[]> {
     if (artifacts.some((artifact) => artifact.bytes.byteLength > maximumArtifactBytes)) fail('ARTIFACT_WRITE_LIMIT', 413, 'Artifact exceeds the 64 MiB verification limit.')
-    const ids: string[] = []
-    for (const artifact of artifacts) {
-      const sha256 = createHash('sha256').update(artifact.bytes).digest('hex')
-      const relativePath = this.mode === 'content_addressed'
-        ? `${sha256.slice(0, 2)}/${sha256}.blob`
-        : `${projectId}/${sha256}-${safeName(artifact.name)}.blob`
-      const path = this.resolve(relativePath)
-      await mkdir(dirname(path), { recursive: true })
-      const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
-      const finish = beginStorageAccess(path)
-      try {
-        await writeFile(temporary, Buffer.concat([objectHeader(0, artifact.bytes.length), artifact.bytes]))
-        await rename(temporary, path)
-      } finally { finish() }
-      const document = this.store.createArtifact(projectId, {
-        name: artifact.name,
-        mediaType: artifact.mediaType,
-        relativePath,
-        sha256,
-        sizeBytes: artifact.bytes.byteLength
-      })
-      ids.push(string(document.id))
+    if (!artifacts.length) return []
+    const records: Parameters<Store['createArtifact']>[1][] = []
+    const published = new Set<string>()
+    try {
+      for (const artifact of artifacts) {
+        const sha256 = createHash('sha256').update(artifact.bytes).digest('hex')
+        const existing = this.store.findArtifact(projectId, sha256, artifact.name, artifact.mediaType)
+        const relativePath = existing ? string(existing.relative_path) : this.mode === 'content_addressed'
+          ? `${sha256.slice(0, 2)}/${sha256}.blob` : `${projectId}/${sha256}-${safeName(artifact.name)}.blob`
+        const record = { name: artifact.name, mediaType: artifact.mediaType, relativePath, sha256, sizeBytes: artifact.bytes.byteLength }
+        records.push(record)
+        if (published.has(relativePath)) continue
+        if (existing || this.store.artifactPathReferenced(relativePath)) {
+          try {
+            await this.#scan({ relative_path: relativePath, sha256, size_bytes: record.sizeBytes }, () => {}, undefined, false)
+            continue
+          } catch (error) {
+            if (!(error instanceof LensError && ['ARTIFACT_MISSING', 'ARTIFACT_INTEGRITY_FAILED'].includes(error.code))) throw error
+          }
+        }
+        const path = this.resolve(relativePath)
+        await mkdir(dirname(path), { recursive: true })
+        const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+        const finish = beginStorageAccess(path)
+        try {
+          await writeFile(temporary, Buffer.concat([objectHeader(0, record.sizeBytes), artifact.bytes]))
+          await rename(temporary, path)
+          published.add(relativePath)
+        } catch (error) {
+          await unlink(temporary).catch((cleanup: NodeJS.ErrnoException) => { if (cleanup.code !== 'ENOENT') throw cleanup })
+          throw error
+        } finally { finish() }
+      }
+      const save = () => records.map(record => string(this.store.createArtifact(projectId, record).id))
+      if (records.length === 1 || records.every(r => this.store.findArtifact(projectId, r.sha256, r.name, r.mediaType))) return save()
+      return this.store.commitBatch(projectId, save)
+    } catch (error) {
+      for (const path of published) if (!this.store.artifactPathReferenced(path)) await unlink(this.resolve(path))
+      throw error
     }
-    return ids
   }
 
   /** Verify the entire object before releasing any requested bytes. Memory is bounded by the selected range. */
-  async #scan(artifact: Document, consume: (chunk: Buffer, offset: number) => void, signal?: AbortSignal): Promise<void> {
+  async #scan(artifact: Document, consume: (chunk: Buffer, offset: number) => void, signal?: AbortSignal, warmOnRead = true): Promise<void> {
     const maximum = maximumArtifactBytes
     const size = Number(artifact.size_bytes)
     if (!Number.isSafeInteger(size) || size < 0) fail('ARTIFACT_METADATA_INVALID', 503, 'Invalid Artifact size.')
@@ -78,7 +94,7 @@ export class ArtifactStore {
       fail('ARTIFACT_INTEGRITY_FAILED', 422, 'Artifact storage failed integrity verification.')
     }
     if (bytes !== size || hash.digest('hex') !== artifact.sha256) fail('ARTIFACT_INTEGRITY_FAILED', 422, 'Artifact size or SHA-256 does not match.')
-    if (cold) requestStorageWarm(path)
+    if (cold && warmOnRead) requestStorageWarm(path)
   }
 
   async read(artifact: Document): Promise<Buffer> {

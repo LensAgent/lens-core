@@ -307,7 +307,7 @@ export class AgentRuntime {
           // Later compaction failures must not requeue input already handled by this sample.
           consumedPending.length = 0
           const toolCalls = sample.tools.map(entry => ({ id: entry.providerId, name: entry.name, arguments: entry.arguments }))
-          const callIds = this.store.commitToolBatch(projectId, () => {
+          const callIds = this.store.commitBatch(projectId, () => {
             if (sample.response !== undefined) this.store.appendModelResponse(projectId, agentId, stepId, sample.text, toolCalls, sample.response)
             else if (sample.text.length > 0) this.store.appendAssistantMessage(projectId, agentId, stepId, sample.text)
             if (sample.tools.length === 0) return []
