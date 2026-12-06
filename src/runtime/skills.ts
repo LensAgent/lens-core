@@ -2,6 +2,7 @@ import { skillOutput } from './tool-outputs.js'
 import { structuredOutput } from './tool-schema.js'
 import { skillInput } from './tool-inputs.js'
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { lstat } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import { parse } from 'yaml'
@@ -25,6 +26,7 @@ export interface SkillScan {
   readonly snapshots: ReadonlyMap<string, RegisteredCapability>
   readonly sources: Readonly<Record<string, SkillSource>>
   readonly issues: readonly SkillIssue[]
+  readonly unchanged: () => Promise<boolean>
 }
 
 export function workspaceSkills(workspacePaths: readonly string[]): readonly RegisteredCapability[] {
@@ -33,23 +35,32 @@ export function workspaceSkills(workspacePaths: readonly string[]): readonly Reg
 
 export function scanWorkspaceSkills(workspacePaths: readonly string[], previous: ReadonlyMap<string, RegisteredCapability> = new Map(),
   options: { readonly extraRoots?: readonly string[]; readonly exclude?: readonly string[] } = {}): SkillScan {
+  const signatures = new Map<string, string | undefined>()
+  const observe = (path: string) => {
+    const info = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+    signatures.set(path, info && signature(info))
+    return info
+  }
   const selected = new Map<string, RegisteredCapability>()
   const snapshots = new Map<string, RegisteredCapability>()
   const sources: Record<string, SkillSource> = {}
   const issues: SkillIssue[] = []
   for (const [index, workspacePath] of workspacePaths.entries()) {
+    observe(resolve(workspacePath))
     const workspace = realpathSync(resolve(workspacePath))
     const exclusions = (options.exclude ?? []).flatMap(entry => {
       const path = resolve(workspace, entry)
+      observe(path)
       try {
         const canonical = realpathSync(path)
+        observe(canonical)
         return inside(workspace, canonical) ? [path, canonical] : [path]
       } catch (error) { if (missing(error)) return [path]; throw error }
     })
     const excluded = (path: string): boolean => exclusions.some(entry => inside(entry, path))
     for (const rootName of new Set([...roots, ...(options.extraRoots ?? [])])) {
       const root = resolve(workspace, rootName)
-      if (!inside(workspace, root) || excluded(root) || !directory(root)) continue
+      if (!inside(workspace, root) || excluded(root) || !observe(root)?.isDirectory()) continue
       const canonicalRoot = realpathSync(root)
       if (!inside(workspace, canonicalRoot) || excluded(canonicalRoot)) continue
       for (const entry of readdirSync(root, { withFileTypes: true }).filter((item) => item.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -58,7 +69,7 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
         let sourceInfo: SkillSource = { workspace_index: index + 1, path: relative(workspace, source).replaceAll(sep, '/') }
         let capability: RegisteredCapability | undefined
         try {
-          if (!file(source)) continue
+          if (!observe(source)?.isFile()) continue
           const canonical = realpathSync(source)
           if (!inside(workspace, canonical) || excluded(canonical)) continue
           sourceInfo = { workspace_index: index + 1, path: relative(workspace, canonical).replaceAll(sep, '/') }
@@ -125,7 +136,17 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
       }
     }
   }
-  return { capabilities: [...selected.values()].sort((left, right) => left.definition.id.localeCompare(right.definition.id)), snapshots, sources, issues }
+  const unchanged = async (): Promise<boolean> => {
+    // Retry incomplete discovery, including unreadable files whose permissions may change.
+    if (issues.some(issue => issue.code === 'invalid_skill')) return false
+    for (const [path, previous] of signatures) {
+      try {
+        if (signature(await lstat(path, { bigint: true })) !== previous) return false
+      } catch (error) { if (!missing(error) || previous !== undefined) return false }
+    }
+    return true
+  }
+  return { unchanged, capabilities: [...selected.values()].sort((left, right) => left.definition.id.localeCompare(right.definition.id)), snapshots, sources, issues }
 }
 
 function skillFiles(root: string): { readonly files: readonly string[]; readonly file_list_truncated: boolean } {
@@ -143,12 +164,8 @@ function skillFiles(root: string): { readonly files: readonly string[]; readonly
   return { files: files.slice(0, 10), file_list_truncated: files.length > 10 }
 }
 
-function directory(path: string): boolean {
-  try { return lstatSync(path).isDirectory() } catch (error) { if (missing(error)) return false; throw error }
-}
-
-function file(path: string): boolean {
-  try { return lstatSync(path).isFile() } catch (error) { if (missing(error)) return false; throw error }
+function signature(info: import('node:fs').BigIntStats): string {
+  return `${info.dev}/${info.ino}/${info.mode}/${info.size}/${info.mtimeNs}/${info.ctimeNs}`
 }
 
 function missing(error: unknown): boolean {

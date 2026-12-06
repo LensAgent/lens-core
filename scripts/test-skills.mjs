@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { workspaceSkills } from '../src/runtime/skills.ts'
+import { scanWorkspaceSkills, workspaceSkills } from '../src/runtime/skills.ts'
 import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
 import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
@@ -70,6 +70,27 @@ test('Project Skill disabling persists, removes active instructions and blocks l
   store.replaceDisabledSkills(other.id, other.revision, ['skill:fixture'])
   db.prepare('DELETE FROM projects WHERE id = ?').run(other.id)
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM project_disabled_skills WHERE project_id = ?').get(other.id).count, 0)
+})
+
+test('discovery signatures detect creation, edits and removal between model steps', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lens-skill-change-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const scan = () => scanWorkspaceSkills([root])
+  const absent = scan()
+  assert.equal(await absent.unchanged(), true)
+  const skill = join(root, 'skills', 'example')
+  await mkdir(skill, { recursive: true })
+  assert.equal(await absent.unchanged(), false)
+  const empty = scan()
+  await writeFile(join(skill, 'SKILL.md'), '# First')
+  assert.equal(await empty.unchanged(), false)
+  const installed = scan()
+  assert.equal(await installed.unchanged(), true)
+  await writeFile(join(skill, 'SKILL.md'), '# Other')
+  assert.equal(await installed.unchanged(), false)
+  const changed = scan()
+  await rm(join(skill, 'SKILL.md'))
+  assert.equal(await changed.unchanged(), false)
 })
 
 test('Skill instructions append in load order and preserve snapshots across refresh and restart', async t => {

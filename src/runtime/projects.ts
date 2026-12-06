@@ -139,7 +139,7 @@ export class ProjectRuntimes {
     for (const capability of webCapabilities(() => this.config.current.config)) registry.register(capability)
     const context = new ContextEngine(this.store, registry)
     const calls = new CallRuntime(this.store, registry, this.scheduler, this.artifacts, this.events, this.options.authorize)
-    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshSkills(), this.options.authorize)
+    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshChangedSkills(), this.options.authorize)
     const kernel = new KernelAdapter(
       this.store,
       registry,
@@ -154,20 +154,29 @@ export class ProjectRuntimes {
     const definitionsDigest = (): string => digest(JSON.parse(JSON.stringify(registry.list())) as Json)
     let skillSnapshots: ReadonlyMap<string, RegisteredCapability> = new Map()
     let discovery: ReturnType<ProjectRuntime['skillDiscovery']> = { available: true, sources: {}, issues: [] }
+    const sharedPaths = () => this.store.listWorkspaces(projectId).flatMap((workspace) => {
+      const value = workspace.paths
+      return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && this.sharedWorkspace(entry, typeof workspace.executor_id === 'string' ? workspace.executor_id : 'remote')) : []
+    })
+    let lastScan: { inputs: string; unchanged: () => Promise<boolean> } | undefined
+    const refreshChangedSkills = async (): Promise<void> => {
+      const current = lastScan
+      if (current && current.inputs === JSON.stringify([sharedPaths(), this.config.current.config.skills]) && await current.unchanged()) return
+      refreshSkills()
+    }
     const refreshSkills = (): void => {
       const previous = definitionsDigest()
-      const paths = this.store.listWorkspaces(projectId).flatMap((workspace) => {
-        const value = workspace.paths
-        return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && this.sharedWorkspace(entry, typeof workspace.executor_id === 'string' ? workspace.executor_id : 'remote')) : []
-      })
+      const paths = sharedPaths()
       let skills: readonly RegisteredCapability[]
       try {
         const scan = scanWorkspaceSkills(paths, skillSnapshots, this.config.current.config.skills)
+        lastScan = { inputs: JSON.stringify([paths, this.config.current.config.skills]), unchanged: scan.unchanged }
         skills = scan.capabilities
         skillSnapshots = scan.snapshots
         discovery = { available: true, sources: scan.sources, issues: scan.issues }
       } catch {
         // Keep the last complete catalog when a Workspace temporarily becomes inaccessible.
+        lastScan = undefined
         discovery = { ...discovery, available: false }
         this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'skill_refresh_failed', component: 'capabilities', message: 'Workspace Skills could not be refreshed; the previous catalog remains active.' })
         return

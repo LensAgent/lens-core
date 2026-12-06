@@ -83,7 +83,7 @@ export class AgentRuntime {
     readonly calls: CallRuntime,
     readonly reviewer: AutoReviewer,
     readonly events: EventBus,
-    readonly refreshCapabilities: () => void = () => {},
+    readonly refreshCapabilities: () => void | Promise<void> = () => {},
     readonly authorize?: AuthorityValidator
   ) {}
 
@@ -289,7 +289,8 @@ export class AgentRuntime {
         for (let stepCount = 0; stepCount < 64; stepCount += 1) {
           signal.throwIfAborted()
           this.#authorizeModel(projectId, stepId)
-          this.refreshCapabilities()
+          await this.refreshCapabilities()
+          signal.throwIfAborted()
           consumedPending.push(...this.store.consumePendingForStep(projectId, stepId))
           const agent = this.store.getAgent(projectId, agentId)
           const configSnapshot = this.config.current
