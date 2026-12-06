@@ -97,9 +97,14 @@ export class ArtifactStore {
     if (cold && warmOnRead) requestStorageWarm(path)
   }
 
-  async read(artifact: Document): Promise<Buffer> {
+  async read(artifact: Document, range?: { start: number; end: number } | null): Promise<Buffer> {
     const chunks: Buffer[] = []
-    await this.#scan(artifact, (chunk) => { chunks.push(chunk) })
+    await this.#scan(artifact, (chunk, offset) => {
+      if (!range) { chunks.push(chunk); return }
+      const from = Math.max(0, range.start - offset)
+      const to = Math.min(chunk.length, range.end + 1 - offset)
+      if (from < to) chunks.push(chunk.subarray(from, to))
+    })
     return Buffer.concat(chunks)
   }
 

@@ -19,17 +19,17 @@ export function registerArtifactRoutes(dependencies: ArtifactRouteDependencies):
   route('GET', '/api/v1/artifacts/:artifact_id/metadata', (request) => ({ data: store.getArtifact(project(request), param(request, 'artifact_id')) }))
   route('GET', '/api/v1/artifacts/:artifact_id', async (request, reply) => {
     const artifact = store.getArtifact(project(request), param(request, 'artifact_id'))
-    const bytes = await artifacts.read(artifact)
-    const range = byteRange(request.headers.range, bytes.byteLength)
+    const size = Number(artifact.size_bytes)
+    const range = byteRange(request.headers.range, size)
+    const bytes = await artifacts.read(artifact, range)
     reply.type(stringValue(artifact.media_type))
       .header('accept-ranges', 'bytes')
       .header('etag', `"${stringValue(artifact.sha256)}"`)
     if (range === null) return reply.header('content-length', bytes.byteLength).send(bytes)
-    const content = bytes.subarray(range.start, range.end + 1)
     return reply.status(206)
-      .header('content-length', content.byteLength)
-      .header('content-range', `bytes ${range.start}-${range.end}/${bytes.byteLength}`)
-      .send(content)
+      .header('content-length', bytes.byteLength)
+      .header('content-range', `bytes ${range.start}-${range.end}/${size}`)
+      .send(bytes)
   })
 }
 
