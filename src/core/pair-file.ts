@@ -42,8 +42,15 @@ export async function writePairFile(path: string, source: string, beforeCommit?:
   const temporary = join(staging, `${process.pid}.${randomUUID()}.tmp`)
   try {
     await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
-    await beforeCommit?.()
-    await rename(temporary, path)
+    const deadline = performance.now() + 500
+    for (;;) {
+      await beforeCommit?.()
+      try { await rename(temporary, path); break }
+      catch (error) {
+        if (process.platform !== 'win32' || errorCode(error) !== 'EPERM' || performance.now() >= deadline) throw error
+        await delay(25)
+      }
+    }
   } finally { await rm(temporary, { force: true }) }
 }
 
