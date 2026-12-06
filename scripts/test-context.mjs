@@ -880,7 +880,8 @@ test('Snip at 60% only changes results older than the last 15; metadata and Full
   assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, beforeRevision)
   await f.reopen()
   assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.find(i => i.id === first.id).content, first.content)
-  assert.equal(f.prepare(100000).messages.find(m => m.contextItemId === first.id).content, first.content)
+  const replayed = f.prepare(100000).messages.find(m => m.contextItemId === first.id)
+  assert.deepEqual(JSON.parse(replayed.content), { ...JSON.parse(first.content), history_read: { context_item_id: first.id } })
   f.turn('new message')
   assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.find(i => i.id === first.id).snipped, true)
 })
@@ -890,6 +891,33 @@ test('1500-token results are not snipped and recent results are protected', asyn
   f.turn('inspect', ['中'.repeat(1500), ...Array.from({ length: 15 }, () => '新'.repeat(3000))])
   f.prepare(50000)
   assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.filter(i => i.snipped).length, 0)
+})
+
+test('a Snip hint reads the omitted evidence after restart and from a Working fork', async t => {
+  const f = await fixture(t)
+  const marker = 'E_CONTEXT_MIDDLE'
+  f.turn('inspect', ['a'.repeat(3500) + marker + 'b'.repeat(4200), ...Array.from({ length: 15 }, () => 'ok')])
+  const parentPreview = f.prepare(1000).messages.find(m => m.metadata?.snipped)
+  const hint = JSON.parse(parentPreview.content).history_read
+  assert.equal(hint.context_item_id, parentPreview.contextItemId)
+  assert.ok(!parentPreview.content.includes(marker))
+  // Existing databases can have a persisted preview from before readback hints.
+  const legacy = JSON.parse(parentPreview.content)
+  delete legacy.history_read
+  f.db.prepare('UPDATE working_context_items SET content = ? WHERE context_item_id = ?').run(JSON.stringify(legacy), hint.context_item_id)
+  const child = childAgent(f, f.agent, 'full')
+  await f.reopen()
+  const childPreview = f.context.prepare(f.project.id, child.id, f.config, 100000, f.profile).messages.find(m => m.metadata?.snipped)
+  assert.deepEqual(JSON.parse(childPreview.content).history_read, hint)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  const adapter = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
+  registry.register(kernelCapabilities(adapter).find(entry => entry.definition.id === 'history_read'))
+  const read = args => registry.execute({ capabilityId: 'history_read', projectId: f.project.id, agentId: child.id,
+    arguments: args, signal: new AbortController().signal })
+  const first = (await read(hint)).content
+  assert.ok(!first.content.includes(marker))
+  const next = (await read({ ...hint, offset: first.next_offset, digest: first.digest })).content
+  assert.ok(next.content.includes(marker))
 })
 
 test('compact uses Working source, inserts at cutoff, retains tail and rebuilds persistent Working', async t => {

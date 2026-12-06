@@ -89,8 +89,9 @@ export class ContextEngine {
       workItems = workItems.map((item) => {
         if (!olderIds.has(item.id) || item.snipped === true || item.tool_name === 'programmatic_tool_run') return item
         const images = resultImages(item, projectId ?? (typeof source.agent.project_id === 'string' ? source.agent.project_id : undefined), this.store)
-        const content = snipResult(string(item.content), images.length)
-        if (content === item.content) return item
+        const preview = snipResult(string(item.content), images.length)
+        if (preview === item.content) return item
+        const content = withHistoryRead(preview, () => string(item.id))
         edits.push({ id: string(item.id), content })
         // Everything except the payload is retained, including source identity and metadata.
         return { ...item, content, snipped: true }
@@ -104,9 +105,16 @@ export class ContextEngine {
 
   #messages(source: ContextSource, items: readonly Document[], profile: ResolvedProfile, config: HarnessConfig): ModelMessage[] {
     const overrides = new Map(source.overrides.map((entry) => [`${string(entry.target_kind)}:${string(entry.target_id)}`, string(entry.instructions)]))
+    const originals = items.some(item => item.snipped === true) ? new Map(source.items.map(item => [item.id, item.content])) : undefined
     let messages = items.map((item): ModelMessage => {
       const role = roleOf(item.role)
-      const content = string(item.content)
+      let content = string(item.content)
+      if (item.snipped === true && item.kind === 'result') {
+        // A Working fork can hold only the parent's preview, even in its own Full Context.
+        content = withHistoryRead(content, () => originals?.get(item.id) === item.content
+          ? this.store.visibleResultOrigin(string(source.agent.project_id), string(item.source_id))
+          : string(item.id))
+      }
       const metadata = { ...object(item.metadata) }
       const response = metadata.model_response as unknown as ModelResponse | undefined
       delete metadata.model_response
@@ -181,6 +189,18 @@ function snipResult(content: string, omittedImages: number): string {
 
 function snippedText(payload: string): string {
   return `${tokenSlice(payload, 800, false)}\n\n[... snipped; original retained in Full Context ...]\n\n${tokenSlice(payload, 400, true)}`
+}
+
+function withHistoryRead(content: string, origin: () => string | undefined): string {
+  let envelope: Readonly<Record<string, Json>> | null = null
+  try { envelope = object(JSON.parse(content) as Json) } catch { /* Legacy plain text or a scoped instruction prefix. */ }
+  if (typeof object(envelope?.history_read)?.context_item_id === 'string' ||
+    /\n\nRead the Full Context item with history_read\(\{"context_item_id":"[^"]+"\}\)\.$/u.test(content)) return content
+  const contextItemId = origin()
+  if (contextItemId === undefined) return content
+  const args = { context_item_id: contextItemId }
+  return envelope !== null && envelope.content !== undefined ? canonicalize({ ...envelope, history_read: args })
+    : `${content}\n\nRead the Full Context item with history_read(${JSON.stringify(args)}).`
 }
 
 function object(value: Json | undefined): Readonly<Record<string, Json>> | null {

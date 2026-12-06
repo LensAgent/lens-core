@@ -2670,6 +2670,13 @@ export class Store {
     return { ...artifact, capture: captures.includes('partial') ? 'partial' : captures.includes('unknown') ? 'unknown' : 'complete' }
   }
 
+  visibleResultOrigin(projectId: string, resultId: string): string | undefined {
+    const row = this.#database.prepare(`SELECT ci.id FROM results r JOIN calls c ON c.id = r.call_id
+      JOIN context_items ci ON ci.agent_id = c.agent_id AND ci.kind = 'result' AND ci.source_id = r.id
+      WHERE r.id = ? AND c.project_id = ? AND ci.visible = 1 ORDER BY ci.ordinal LIMIT 1`).get(resultId, projectId) as Row | undefined
+    return row === undefined ? undefined : String(row.id)
+  }
+
   readHistoryItem(projectId: string, agentId: string, contextId: string): Document {
     this.getAgent(projectId, agentId)
     const row = this.#database.prepare(`SELECT ci.*, CASE WHEN co.instructions IS NULL THEN zstd_decode_text(ci.content)
