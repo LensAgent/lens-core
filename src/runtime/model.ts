@@ -543,7 +543,7 @@ function aiMessage(message: ModelMessage, route: string, adapter: string): AiMes
   return { role: message.role, content: message.content }
 }
 
-export function messageBudgetRoute(config: HarnessConfig, reference: string) {
+export function messageBudgetRoute(config: Partial<Pick<HarnessConfig, 'providers'>>, reference: string) {
   const { providerId, modelId } = splitReference(reference)
   const provider = config.providers?.[providerId]
   return provider === undefined ? undefined : { adapter: provider.adapter, route: responseRoute(providerId, provider, modelId) }
