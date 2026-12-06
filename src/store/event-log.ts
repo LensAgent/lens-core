@@ -6,12 +6,15 @@ import { now } from '../core/codec.js'
 import { fail, type Json } from '../core/domain.js'
 import { appendCompressedLog, scanCompressedLog, LOG_MAGIC, encodeLogBlocks } from './compressed-log.js'
 import { decompressBytesAsync, decodeText, MAX_DATABASE_PAYLOAD_BYTES } from './compression.js'
-import { PAYLOAD_COLUMNS } from './schema.js'
+import { PAYLOAD_COLUMNS, STATE_TABLES } from './schema.js'
 
 export const MAX_EVENT_RECORD_BYTES = 256 * 1024 * 1024
 export type StoredSnapshot = Readonly<Record<string, readonly Readonly<Record<string, unknown>>[]>>
 
+type RowFormat = 'rows-base-v1' | 'rows-delta-v1'
+
 interface EventRecord {
+  readonly format?: RowFormat
   readonly revision: number
   readonly occurred_at: string
   readonly previous_hash: string | null
@@ -46,7 +49,7 @@ export class EventLog {
   }
 
   /** The Store captures immutable SQLite values in its transaction; cold decoding belongs to the mirror queue. */
-  appendSnapshot(revision: number, snapshot: StoredSnapshot): void {
+  appendSnapshot(revision: number, snapshot: StoredSnapshot, format?: RowFormat): void {
     if (this.failed) return
     let bytes = 0
     for (const rows of Object.values(snapshot)) for (const row of rows) {
@@ -58,10 +61,10 @@ export class EventLog {
       return
     }
     this.#queuedBytes += bytes
-    this.#append(revision, () => materializeSnapshot(snapshot), () => { this.#queuedBytes -= bytes })
+    this.#append(revision, () => materializeSnapshot(snapshot), () => { this.#queuedBytes -= bytes }, format)
   }
 
-  #append(revision: number, materialize: () => Json | Promise<Json>, release = () => {}): void {
+  #append(revision: number, materialize: () => Json | Promise<Json>, release = () => {}, format?: RowFormat): void {
     if (this.failed) return
     this.#tail = this.#tail.then(async () => {
       if (this.failed) return
@@ -69,7 +72,7 @@ export class EventLog {
       // Another queued append may exhaust the budget while native decoding is awaiting its callback.
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
       if (this.failed) return
-      const base = { revision, occurred_at: now(), previous_hash: this.#hash, state }
+      const base = { revision, occurred_at: now(), previous_hash: this.#hash, state, ...(format && { format }) }
       const record: EventRecord = { ...base, hash: hash(base as unknown as Json) }
       const bytes = Buffer.from(`${JSON.stringify(record)}\n`)
       if (bytes.length > MAX_EVENT_RECORD_BYTES) fail('EVENT_LOG_LIMIT', 503, 'An Event Log record exceeds the 256 MiB decoded limit.')
@@ -117,22 +120,57 @@ async function materializeSnapshot(snapshot: StoredSnapshot): Promise<Json> {
   return state
 }
 
+/** A new Store connection writes a baseline before its first row delta. Old full records remain readable. */
+class RowReplay {
+  readonly tables = new Map<string, Map<number, Json>>()
+
+  apply(record: EventRecord): void {
+    if (record.format !== 'rows-delta-v1') this.tables.clear()
+    if (!record.format) return
+    const state = record.state
+    if (!state || typeof state !== 'object' || Array.isArray(state)) fail('EVENT_LOG_INVALID', 503, 'Invalid mirror tables.')
+    if (record.format === 'rows-base-v1' && STATE_TABLES.some(table => !Object.hasOwn(state, table))) fail('EVENT_LOG_INVALID', 503, 'Incomplete mirror baseline.')
+    for (const [table, changes] of Object.entries(state as Record<string, Json>)) {
+      if (!Array.isArray(changes) || !STATE_TABLES.some(name => name === table)) fail('EVENT_LOG_INVALID', 503, 'Invalid mirror table.')
+      const rows = this.tables.get(table) ?? new Map<number, Json>()
+      this.tables.set(table, rows)
+      for (const entry of changes as Json[]) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) fail('EVENT_LOG_INVALID', 503, 'Invalid mirror row.')
+        const { _mirror_id: rid, ...row } = entry as Record<string, Json>
+        if (typeof rid !== 'number' || !Number.isSafeInteger(rid)) fail('EVENT_LOG_INVALID', 503, 'Invalid mirror row identity.')
+        if (Object.keys(row).length === 0) rows.delete(rid)
+        else rows.set(rid, table === 'context_items' ? { rowid: rid, ...row } : row)
+      }
+    }
+  }
+
+  snapshot(record: EventRecord): EventRecord {
+    if (!record.format) return record
+    const state = Object.fromEntries([...this.tables].map(([table, rows]) => [table, [...rows].sort(([a], [b]) => a - b).map(([, row]) => row)]))
+    return { ...record, state }
+  }
+}
+
 /** Bounded collection for callers that need history; startup and rebuild use streaming consumers. */
 export async function readEventLog(path: string, maximumBytes = MAX_EVENT_RECORD_BYTES): Promise<readonly EventRecord[]> {
   const records: EventRecord[] = []
   let retained = 0
+  const replay = new RowReplay()
   await visitEventLog(path, (record, bytes) => {
-    retained += bytes
+    replay.apply(record)
+    const snapshot = replay.snapshot(record)
+    retained += record.format ? Buffer.byteLength(JSON.stringify(snapshot)) : bytes
     if (retained > maximumBytes) fail('EVENT_LOG_LIMIT', 503, 'The requested Event Log history exceeds the decoded limit.')
-    records.push(record)
+    records.push(snapshot)
   })
   return records
 }
 
 export async function readLatestEventLog(path: string): Promise<EventRecord | undefined> {
   let latest: EventRecord | undefined
-  await visitEventLog(path, record => { latest = record })
-  return latest
+  const replay = new RowReplay()
+  await visitEventLog(path, record => { replay.apply(record); latest = record })
+  return latest && replay.snapshot(latest)
 }
 
 /** Explicit offline recovery creates a new file and retains only the verified complete-record prefix. */
@@ -161,6 +199,7 @@ export async function repairEventLog(source: string, destination: string): Promi
 
 async function visitEventLog(path: string, consume: (record: EventRecord, bytes: number) => void | Promise<void>, allowIncompleteTail = false): Promise<{ hash: string | null; incompleteTail: boolean }> {
   let previous: string | null = null
+  let hasRowBaseline = false
   let fragments: Buffer[] = []
   let recordBytes = 0
   const source = await scanCompressedLog(path, async chunk => {
@@ -178,13 +217,16 @@ async function visitEventLog(path: string, consume: (record: EventRecord, bytes:
           const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(fragments, recordBytes))
           const parsed: unknown = JSON.parse(text)
           if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid record')
-          const candidate = parsed as Partial<EventRecord>
+          const candidate = parsed as Partial<Omit<EventRecord, 'format'>> & { format?: unknown }
+          if (candidate.format !== undefined && candidate.format !== 'rows-base-v1' && candidate.format !== 'rows-delta-v1') throw new Error('Unknown mirror format')
           if (typeof candidate.revision !== 'number' || !Number.isSafeInteger(candidate.revision) || candidate.revision < 0 ||
               typeof candidate.occurred_at !== 'string' || typeof candidate.hash !== 'string' ||
               (candidate.previous_hash !== null && typeof candidate.previous_hash !== 'string') || !Object.hasOwn(candidate, 'state')) throw new Error('Invalid record')
           value = candidate as EventRecord
         } catch { fail('EVENT_LOG_INVALID', 503, 'The Event Log contains an invalid record.') }
-        const base = { revision: value.revision, occurred_at: value.occurred_at, previous_hash: value.previous_hash, state: value.state }
+        if (value.format === 'rows-delta-v1' && !hasRowBaseline) fail('EVENT_LOG_INVALID', 503, 'Missing mirror baseline.')
+        hasRowBaseline = value.format !== undefined
+        const base = { revision: value.revision, occurred_at: value.occurred_at, previous_hash: value.previous_hash, state: value.state, ...(value.format && { format: value.format }) }
         if (value.previous_hash !== previous || value.hash !== hash(base as unknown as Json)) fail('EVENT_LOG_INVALID', 503, 'The Event Log hash chain is invalid.')
         await consume(value, recordBytes)
         previous = value.hash

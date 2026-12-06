@@ -54,6 +54,28 @@ test('a corrupt cold payload fails the mirror explicitly without misreporting a 
   assert.equal(changes.at(-1).projectId, later.id)
 })
 
+test('row mirror covers rollback, deletes and reuse of SQLite row identities', async t => {
+  const f = await fixture(t)
+  const path = 'fixture.blob'
+  const input = { name: 'old', mediaType: 'text/plain', relativePath: path, sha256: 'fixture', sizeBytes: 0 }
+  const artifact = f.store.createArtifact(f.project.id, input)
+  assert.throws(() => f.db.transaction(() => {
+    f.db.prepare('DELETE FROM artifacts WHERE id = ?').run(artifact.id)
+    throw new Error('rollback')
+  })(), /rollback/)
+  f.store.createProject('after rollback', [f.root])
+  const before = f.store.exportState()
+  f.db.prepare('DELETE FROM artifacts WHERE id = ?').run(artifact.id)
+  f.store.createProject('after deletion', [f.root])
+  const deleted = f.store.exportState()
+  f.store.createArtifact(f.project.id, { ...input, name: 'replacement' })
+  await f.store.flushEventLog()
+  const records = await readEventLog(f.log.path)
+  assert.deepEqual(records.at(-3).state, before)
+  assert.deepEqual(records.at(-2).state, deleted)
+  assert.deepEqual(records.at(-1).state, f.store.exportState())
+})
+
 test('queued snapshots preserve their commit revision while cold decoding runs asynchronously', async t => {
   const f = await fixture(t)
   await f.log.close()

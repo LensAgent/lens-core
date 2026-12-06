@@ -8,7 +8,8 @@ import { policyPrompt } from '../runtime/policy.js'
 import { activeContextItems } from '../core/context.js'
 import type { Sqlite } from './database.js'
 import type { AutoReviewResult, ReviewContext } from '../contracts/review.js'
-import type { EventLog, StoredSnapshot } from './event-log.js'
+import { EventLogCapture } from './event-log-capture.js'
+import type { EventLog } from './event-log.js'
 import { compressBytesAsync, decompressBytesAsync, decodeJson, decodeText, encodeJson, encodeText, MAX_DATABASE_PAYLOAD_BYTES } from './compression.js'
 import { PAYLOAD_COLUMNS, STATE_TABLES } from './schema.js'
 import { webActivity } from '../core/web-activity.js'
@@ -95,6 +96,7 @@ export class Store {
   readonly #database: Sqlite
   readonly #events: EventBus
   readonly #eventLog: EventLog | undefined
+  readonly #mirror: EventLogCapture | undefined
   #batchChanges: EntityRef[] | undefined
   readonly #clock: () => number
   readonly #startedAt: number
@@ -127,6 +129,7 @@ export class Store {
     this.#database = database
     this.#events = events
     this.#eventLog = eventLog
+    this.#mirror = eventLog && new EventLogCapture(database)
     this.#clock = storage.now ?? Date.now
     this.#startedAt = this.#clock()
     this.#idleMs = storage.idleMs ?? 30 * 60 * 1000
@@ -3507,12 +3510,6 @@ export class Store {
     ]))
   }
 
-  #storedSnapshot(): StoredSnapshot {
-    return Object.fromEntries(STATE_TABLES.map(table => [table,
-      this.#all(`SELECT ${table === 'context_items' ? 'rowid, *' : '*'} FROM ${table} ORDER BY rowid`)
-    ]))
-  }
-
   purgeArchived(projectId: string, before: string, executorStateId: CleanupIdentity): Document {
     return this.#write(projectId, refs(['maintenance', projectId]), () => {
       const tasks = this.#all('SELECT id FROM tasks WHERE project_id = ? AND archived_at IS NOT NULL AND archived_at < ?', projectId, before).map((row) => String(row.id))
@@ -3608,10 +3605,10 @@ export class Store {
     if (eventLogFailed(this.#eventLog)) fail('EVENT_LOG_UNAVAILABLE', 503, 'Retention is paused because the Event Log is unavailable.')
     const transaction = this.#database.transaction(() => {
       const count = command()
-      return { count, revision: this.stateRevision(), snapshot: count === 0 || this.#eventLog === undefined ? undefined : this.#storedSnapshot() }
+      return { count, revision: this.stateRevision(), snapshot: count === 0 ? undefined : this.#mirror?.capture() }
     })
     const result = transaction()
-    if (result.snapshot !== undefined) this.#eventLog?.appendSnapshot(result.revision, result.snapshot)
+    if (result.snapshot !== undefined) this.#eventLog?.appendSnapshot(result.revision, result.snapshot.rows, result.snapshot.format)
     if (eventLogFailed(this.#eventLog)) fail('EVENT_LOG_UNAVAILABLE', 503, 'Retention was committed but its Event Log snapshot failed.')
     return result.count
   }
@@ -3694,10 +3691,10 @@ export class Store {
     const transaction = this.#database.transaction(() => {
       const value = command()
       this.#database.prepare('UPDATE instance SET state_revision = state_revision + 1 WHERE id = 1').run()
-      return { value, stateRevision: this.stateRevision(), snapshot: this.#eventLog !== undefined && !this.#eventLog.failed ? this.#storedSnapshot() : undefined }
+      return { value, stateRevision: this.stateRevision(), snapshot: this.#eventLog?.failed ? undefined : this.#mirror?.capture() }
     })
     const result = transaction()
-    if (result.snapshot !== undefined) this.#eventLog?.appendSnapshot(result.stateRevision, result.snapshot)
+    if (result.snapshot !== undefined) this.#eventLog?.appendSnapshot(result.stateRevision, result.snapshot.rows, result.snapshot.format)
     // Resolved after the transaction commits: the owner and revision are read from the state the
     // subscriber is about to see, and an entity that is gone is reported as deleted.
     const change: ChangeSet = {
