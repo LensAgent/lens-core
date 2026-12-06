@@ -1,7 +1,7 @@
 import { skillOutput } from './tool-outputs.js'
 import { structuredOutput } from './tool-schema.js'
 import { skillInput } from './tool-inputs.js'
-import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { type BigIntStats, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -164,7 +164,7 @@ function skillFiles(root: string): { readonly files: readonly string[]; readonly
   return { files: files.slice(0, 10), file_list_truncated: files.length > 10 }
 }
 
-function signature(info: import('node:fs').BigIntStats): string {
+function signature(info: BigIntStats): string {
   return `${info.dev}/${info.ino}/${info.mode}/${info.size}/${info.mtimeNs}/${info.ctimeNs}`
 }
 

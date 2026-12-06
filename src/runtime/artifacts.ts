@@ -54,7 +54,7 @@ export class ArtifactStore {
           await rename(temporary, path)
           published.add(relativePath)
         } catch (error) {
-          await unlink(temporary).catch((cleanup: NodeJS.ErrnoException) => { if (cleanup.code !== 'ENOENT') throw cleanup })
+          await unlink(temporary).catch((cleanup: unknown) => { if ((cleanup as NodeJS.ErrnoException).code !== 'ENOENT') throw cleanup })
           throw error
         } finally { finish() }
       }

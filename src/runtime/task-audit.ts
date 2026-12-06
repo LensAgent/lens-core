@@ -22,7 +22,7 @@ interface Continuation {
   resume: ResumePoint
 }
 
-const pageComplete = Symbol('verified audit page complete')
+const pageComplete = new Error('Verified audit page complete.')
 
 /** Metadata only. Never reads Executor snapshots or claims remote coverage. */
 export class TaskAuditReader {
