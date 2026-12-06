@@ -14,6 +14,7 @@ import { compressBytesAsync, decompressBytesAsync, decodeJson, decodeText, encod
 import { PAYLOAD_COLUMNS, STATE_TABLES } from './schema.js'
 import { webActivity } from '../core/web-activity.js'
 import { ACCESS_PERMISSIONS, authorityAllows, intersectProjects, type RunAuthority } from '../contracts/authorization.js'
+import { runtimeSnapshotRows } from './projections/runtime-snapshot.js'
 import { projectResult } from './projections/result.js'
 
 type Row = Readonly<Record<string, unknown>>
@@ -3534,15 +3535,13 @@ export class Store {
 
   snapshot(projectId: string, maxEntities: number): Document {
     const project = this.getProject(projectId)
-    const workspaces = this.listWorkspaces(projectId)
-    const tasks = this.#all('SELECT * FROM tasks WHERE project_id = ? AND archived_at IS NULL ORDER BY updated_at DESC', projectId).map(doc)
-    const sessions = this.#all(`SELECT s.* FROM sessions s JOIN tasks t ON t.id = s.task_id WHERE t.project_id = ? AND s.archived_at IS NULL ORDER BY s.updated_at DESC`, projectId).map(doc)
-    const agents = this.#all(`SELECT a.* FROM agents a JOIN tasks t ON t.id = a.task_id WHERE t.project_id = ? AND a.state != 'STOPPED' ORDER BY a.updated_at DESC`, projectId).map((row) => this.#agent(row))
-    const runs = this.#all(`SELECT r.* FROM runs r JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE t.project_id = ? AND r.state != 'TERMINAL' ORDER BY r.updated_at DESC`, projectId).map(doc)
-    const calls = this.#all(`SELECT * FROM calls WHERE project_id = ? AND state != 'TERMINAL' ORDER BY updated_at DESC`, projectId).map(doc)
-    const count = workspaces.length + tasks.length + sessions.length + agents.length + runs.length + calls.length
-    if (count > maxEntities) fail('SNAPSHOT_TOO_LARGE', 503, 'The runtime Snapshot exceeds its configured bound.', { count, maximum: maxEntities })
-    return { revision: this.stateRevision(), project, workspaces, tasks, sessions, agents, runs, calls }
+    const rows = runtimeSnapshotRows(this.#database, projectId, maxEntities)
+    return {
+      revision: this.stateRevision(), project,
+      workspaces: rows.workspaces.map(row => this.#workspace(row)), tasks: rows.tasks.map(doc),
+      sessions: rows.sessions.map(doc), agents: rows.agents.map(row => this.#agent(row)),
+      runs: rows.runs.map(doc), calls: rows.calls.map(doc)
+    }
   }
 
   /** Remove response bodies in a bounded transaction without deleting deduplication records. */
