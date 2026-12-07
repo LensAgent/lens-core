@@ -23,6 +23,7 @@ import { Store } from '../src/store/store.ts'
 import { EventBus } from '../src/runtime/events.ts'
 import { ContextEngine } from '../src/runtime/context.ts'
 import { AgentRuntime } from '../src/runtime/agent.ts'
+import { executorCapabilities } from '../src/adapters/executor.ts'
 import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
 import { resolveProfile } from '../src/runtime/profile.ts'
 import { compactionRange, compactionThreshold } from '../src/runtime/compaction.ts'
@@ -470,6 +471,41 @@ test('idle pending edits, deletion and order are reflected in the claimed Contex
   const claimed = f.store.claimRun(f.project.id, f.agent.id)
   f.store.consumePendingForStep(f.project.id, claimed.step.id)
   assert.deepEqual(f.prepare().messages.filter(m => m.role === 'user').map(m => m.content), ['second', 'first'])
+})
+
+test('an authorized step receives the Workspace Shell catalog; a later restricted run cannot replay its paths', async t => {
+  const f = await fixture(t)
+  const registry = new CapabilityRegistry(adapterTarget('node'))
+  for (const capability of executorCapabilities({})) registry.register(capability)
+  const id = 'terminal_command_run'
+  f.store.replaceCapabilities(f.project.id, f.agent.id, { [id]: 'ask' }, [id])
+  const requests = []
+  const gateway = { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }), stream: async function* (request) {
+    requests.push(request)
+    yield { type: 'text', text: 'done' }
+    yield { type: 'end', reason: 'stop' }
+  } }
+  let discoveries = 0
+  const discover = async (projectId, workspace) => {
+    assert.equal(workspace.id, f.store.defaultWorkspace(projectId).id)
+    discoveries++
+    return { status: 'available', shells: [{ kind: 'bash', executable: '/fixture-shell/bash' }], truncated: false }
+  }
+  const runtime = new AgentRuntime(f.store, { current: { config: f.config, digest: 'test' } },
+    new ContextEngine(f.store, registry), gateway, registry, {}, {}, f.events, undefined, undefined, discover)
+  try {
+    for (const allowed of [true, false]) {
+      const permissions = ['run.start', 'project.read', ...(allowed ? ['process.execute'] : [])]
+      const authorization = { clientId: 'fixture', authEpoch: 1, policyRevision: 1, permissions, projectIds: ['*'] }
+      const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'inspect environment', undefined,
+        { clientId: 'fixture', key: String(allowed), digest: String(allowed), operation: 'message', authorization })
+      runtime.wake(f.project.id, f.agent.id)
+      await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
+      assert.equal(f.store.getRun(f.project.id, queued.run.id).outcome, 'success')
+      assert.equal(requests.at(-1).messages.some(message => message.content.includes('/fixture-shell/bash')), allowed)
+    }
+    assert.equal(discoveries, 1)
+  } finally { await runtime.close() }
 })
 
 test('runtime delivers model and ask_user pending input after tool results without an extra turn', async t => {

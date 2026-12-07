@@ -35,6 +35,7 @@ export interface ContextSource {
   readonly agent: Document
   readonly workspaces?: readonly Document[]
   readonly items: readonly Document[]
+  readonly stepShellScope?: string | null
   readonly todo?: Document | null
   readonly unsettledItemIds?: readonly string[]
   readonly workingItems?: readonly Document[]
@@ -80,7 +81,10 @@ export class ContextEngine {
   }
 
   captureForStep(projectId: string, agentId: string, shells?: Json): ContextSource {
-    const source = this.capture(projectId, agentId)
+    const captured = this.capture(projectId, agentId)
+    const workspace = captured.workspaces?.find(entry => entry.is_default === true)
+    const stepShellScope = shells === undefined || !workspace ? null : JSON.stringify([workspace.id, workspace.executor_id, workspace.paths])
+    const source = { ...captured, stepShellScope }
     const blocks: { id: string; order: number; value: Json }[] = [{
       id: 'workspace.current', order: 100,
       value: (source.workspaces ?? []).map(workspace => ({
@@ -96,8 +100,8 @@ export class ContextEngine {
     if (last?.content === content) return source
     const boundaries = assertContextBoundaries(boundaryMessages(items), { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
     if (boundaries.legalCuts.at(-1) !== items.length) return source
-    this.store.appendRuntimeContext(projectId, agentId, content, blocks.map(({ id, order }) => ({ id, order })), Number(source.agent.context_revision))
-    return this.store.contextSource(projectId, agentId)
+    this.store.appendRuntimeContext(projectId, agentId, content, blocks.map(({ id, order }) => ({ id, order })), Number(source.agent.context_revision), stepShellScope)
+    return { ...this.store.contextSource(projectId, agentId), stepShellScope }
   }
 
   prepare(projectId: string, agentId: string, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json): PreparedContext {
@@ -163,6 +167,10 @@ export class ContextEngine {
           : string(item.id))
       }
       const metadata = { ...object(item.metadata) }
+      if (metadata.purpose === 'runtime_context' && typeof metadata.shell_scope === 'string'
+        && source.stepShellScope !== undefined && source.stepShellScope !== metadata.shell_scope) {
+        content = 'Earlier runtime environment is outside the current Shell discovery scope.'
+      }
       const response = metadata.model_response as unknown as ModelResponse | undefined
       delete metadata.model_response
       const annotations = { contextItemId: string(item.id), metadata: { ...metadata, ...(item.snipped === true ? { snipped: true } : {}) } }

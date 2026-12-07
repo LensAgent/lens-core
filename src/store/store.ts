@@ -2823,10 +2823,10 @@ export class Store {
     })
   }
 
-  appendRuntimeContext(projectId: string, agentId: string, content: string, blocks: Json, expectedRevision: number): void {
+  appendRuntimeContext(projectId: string, agentId: string, content: string, blocks: Json, expectedRevision: number, shellScope: string | null): void {
     this.#write(projectId, refs(['agent', agentId]), () => {
       if (this.getAgent(projectId, agentId).context_revision !== expectedRevision) fail('REVISION_CONFLICT', 409, 'Context changed before environment capture.')
-      this.#insertStandaloneContextMessage(agentId, 'user', content, 'message', now(), { purpose: 'runtime_context', blocks })
+      this.#insertStandaloneContextMessage(agentId, 'user', content, 'message', now(), { purpose: 'runtime_context', blocks, ...(shellScope === null ? {} : { shell_scope: shellScope }) })
     })
   }
 

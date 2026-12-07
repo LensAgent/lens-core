@@ -160,7 +160,7 @@ export class ExecutorClient implements CapabilityAdapter {
     return this.call('openInFileManager', { workspace_paths: workspacePaths, path, full_access: false }, 30000, signal)
   }
 
-  async listShells(projectId: string, workspaceId: string, workspacePaths: readonly string[], signal?: AbortSignal): Promise<Json> {
+  async listShells(projectId: string, workspaceId: string, workspacePaths: readonly string[], signal?: AbortSignal): Promise<{ shells: { kind: string; executable: string }[]; truncated: boolean }> {
     const value = await this.call('listShells', { project_id: projectId, workspace_id: workspaceId, workspace_paths: workspacePaths }, 30000, signal)
     if (typeof value !== 'object' || value === null || Array.isArray(value)) fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Shell catalog.')
     const response = value as Readonly<Record<string, unknown>>

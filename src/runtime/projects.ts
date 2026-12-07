@@ -10,7 +10,7 @@ import type { AiModelGateway } from './model.js'
 import type { AutoReviewer } from './review.js'
 import { CallRuntime } from './calls.js'
 import { ContextEngine } from './context.js'
-import { AgentRuntime } from './agent.js'
+import { AgentRuntime, type ShellDiscovery } from './agent.js'
 import { KernelAdapter, kernelCapabilities } from './kernel-capabilities.js'
 import { scanWorkspaceSkills, type SkillIssue, type SkillSource } from './skills.js'
 import { webCapabilities } from '../adapters/web.js'
@@ -48,7 +48,7 @@ export class ProjectRuntimes {
     readonly events: EventBus,
     readonly pinnedProjectId: string,
     readonly sharedWorkspace: (path: string, executorId?: string) => boolean = () => false,
-    readonly options: { readonly authorize?: AuthorityValidator } = {}
+    readonly options: { readonly authorize?: AuthorityValidator; readonly discoverShells?: ShellDiscovery } = {}
   ) { this.sharedCapabilities = [...sharedCapabilities] }
 
   get(projectId: string): ProjectRuntime {
@@ -139,7 +139,7 @@ export class ProjectRuntimes {
     for (const capability of webCapabilities(() => this.config.current.config)) registry.register(capability)
     const context = new ContextEngine(this.store, registry)
     const calls = new CallRuntime(this.store, registry, this.scheduler, this.artifacts, this.events, this.options.authorize)
-    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshChangedSkills(), this.options.authorize)
+    const agents = new AgentRuntime(this.store, this.config, context, this.models, registry, calls, this.reviewer, this.events, () => refreshChangedSkills(), this.options.authorize, this.options.discoverShells)
     const kernel = new KernelAdapter(
       this.store,
       registry,

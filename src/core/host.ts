@@ -21,7 +21,8 @@ import { ProjectRuntimes } from '../runtime/projects.js'
 import { IdleCompactionScheduler } from '../runtime/idle-compaction.js'
 import { Observability } from '../runtime/observability.js'
 import { adapterTarget, assertManifestSet, coreManifests } from '../runtime/manifests.js'
-import { ExecutorClient } from '../adapters/executor.js'
+import { status as GrpcStatus } from '@grpc/grpc-js'
+import { ExecutorCallError, ExecutorClient } from '../adapters/executor.js'
 import { ExecutorRouter } from '../adapters/executor-router.js'
 import { McpPool } from '../adapters/mcp.js'
 import { LspPool, lspCapabilities } from '../adapters/lsp.js'
@@ -217,7 +218,21 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       cursor = page.nextCursor ?? undefined
     } while (cursor !== undefined)
   }
-  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorRouter.endpoint(executorId ?? 'remote').sharedWorkspace(path), { authorize: pair.validateAuthority.bind(pair) })
+  const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorRouter.endpoint(executorId ?? 'remote').sharedWorkspace(path), {
+    authorize: pair.validateAuthority.bind(pair),
+    async discoverShells(projectId, workspace, authority, signal) {
+      const workspaceId = string(workspace.id)
+      const paths = Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : []
+      try {
+        const catalog = await ExecutorClient.withAuthority(authority, () => executorRouter.workspace(projectId, workspaceId).listShells(projectId, workspaceId, paths, signal))
+        return { status: 'available', ...catalog }
+      } catch (error) {
+        signal.throwIfAborted()
+        if (error instanceof ExecutorCallError && (error.grpcCode === GrpcStatus.UNAVAILABLE || error.grpcCode === GrpcStatus.DEADLINE_EXCEEDED)) return { status: 'unavailable' }
+        throw error
+      }
+    }
+  })
   mcp.onUpdate((serverId, capabilities) => {
     runtimes.replaceSharedAdapter(`mcp:${serverId}`, capabilities)
     mcpDiscovery[serverId] = { state: 'succeeded', tool_count: capabilities.length }

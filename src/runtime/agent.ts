@@ -25,13 +25,22 @@ import type { EventBus } from './events.js'
 import { ModelRetryBudget } from './model-retry.js'
 import { buildRequestFrame } from './request-frame.js'
 import { compactionInstruction, userSystemMessages } from './prompt-settings.js'
-import type { AccessPermission, AuthorityValidator, RunAuthority } from '../contracts/authorization.js'
+import { authorityAllows, type AccessPermission, type AuthorityValidator, type RunAuthority } from '../contracts/authorization.js'
 
 interface ToolBlock {
   readonly ordinal: number
   readonly providerId: string
   readonly name: string
   readonly arguments: Json
+}
+
+export type ShellDiscovery = (projectId: string, workspace: Document, authority: RunAuthority, signal: AbortSignal) => Promise<Json>
+
+interface StepShells {
+  readonly workspaceId: string
+  readonly executorId: string
+  readonly revision: number
+  readonly catalog: Json
 }
 
 interface Sample {
@@ -84,7 +93,8 @@ export class AgentRuntime {
     readonly reviewer: AutoReviewer,
     readonly events: EventBus,
     readonly refreshCapabilities: () => void | Promise<void> = () => {},
-    readonly authorize?: AuthorityValidator
+    readonly authorize?: AuthorityValidator,
+    readonly discoverShells?: ShellDiscovery
   ) {}
 
   wake(projectId: string, agentId: string): void {
@@ -296,13 +306,16 @@ export class AgentRuntime {
           const configSnapshot = this.config.current
           const modelReference = string(agent.model)
           const resolved = this.gateway.resolve(modelReference, configSnapshot.config)
-          let prepared = this.context.previewSource(this.context.captureForStep(projectId, agentId), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
+          const shells = await this.#stepShells(projectId, agentId, stepId, signal)
+          this.#checkStepShells(projectId, agentId, stepId, shells)
+          let prepared = this.context.previewSource(this.context.captureForStep(projectId, agentId, shells?.catalog), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
           if (prepared.estimate.expected >= compactionThreshold(configSnapshot.config, modelReference, resolved.contextWindowTokens) || prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
             await this.#compact(projectId, agentId, stepId, prepared, configSnapshot, signal)
-            prepared = this.context.previewSource(this.context.captureForStep(projectId, agentId), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
+            prepared = this.context.previewSource(this.context.captureForStep(projectId, agentId, shells?.catalog), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
             if (prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) fail('CONTEXT_TOO_LARGE', 413, 'Context remains over the model input limit after Compaction.')
           }
-          const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending)
+          const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending, shells)
+          this.#checkStepShells(projectId, agentId, stepId, shells)
           signal.throwIfAborted()
           this.#authorizeModel(projectId, stepId)
           // Later compaction failures must not requeue input already handled by this sample.
@@ -343,7 +356,7 @@ export class AgentRuntime {
     }
   }
 
-  async #sample(projectId: string, agent: Document, stepId: string, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, consumedPending: Document[], reactiveCompacted = false): Promise<Sample> {
+  async #sample(projectId: string, agent: Document, stepId: string, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, consumedPending: Document[], shells: StepShells | undefined, reactiveCompacted = false): Promise<Sample> {
     const role = agent.parent_agent_id === null ? configSnapshot.config.roles.agent : configSnapshot.config.roles.subagent
     const sideQuestion = this.store.isSideQuestion(projectId, string(agent.id))
     const primary = string(agent.model)
@@ -364,10 +377,11 @@ export class AgentRuntime {
     for (const model of candidates) {
       if (!await retries.enter(model, signal)) continue
       this.#authorizeModel(projectId, stepId)
+      this.#checkStepShells(projectId, string(agent.id), stepId, shells)
       const pending = this.store.consumePendingForStep(projectId, stepId)
       if (pending.length > 0) {
         consumedPending.push(...pending)
-        workingSource = this.context.capture(projectId, string(agent.id))
+        workingSource = this.context.captureForStep(projectId, string(agent.id), shells?.catalog)
         preparedByModel.clear()
         compiledByModel.clear()
         pendingEdits.clear()
@@ -413,8 +427,8 @@ export class AgentRuntime {
         if (!reactiveCompacted) {
           await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
           const nextModel = this.gateway.resolve(string(agent.model), configSnapshot.config)
-          const next = this.context.previewSource(this.context.captureForStep(projectId, string(agent.id)), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile, undefined, projectId)
-          return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, true)
+          const next = this.context.previewSource(this.context.captureForStep(projectId, string(agent.id), shells?.catalog), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile, undefined, projectId)
+          return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, shells, true)
         }
         continue
       }
@@ -501,6 +515,7 @@ export class AgentRuntime {
       try {
         this.#authorizeModel(projectId, stepId)
         if (nativeWebSearch) this.#authorizeModel(projectId, stepId, undefined, 'network.use')
+        this.#checkStepShells(projectId, string(agent.id), stepId, shells)
         for await (const event of this.gateway.stream(request, configSnapshot.config, compiled)) {
           signal.throwIfAborted()
           this.#authorizeModel(projectId, stepId)
@@ -557,13 +572,38 @@ export class AgentRuntime {
         if (!reactiveCompacted && contextLimit(error)) {
            await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
            const nextModel = this.gateway.resolve(string(agent.model), configSnapshot.config)
-           const next = this.context.previewSource(this.context.captureForStep(projectId, string(agent.id)), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile, undefined, projectId)
-           return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, true)
+           const next = this.context.previewSource(this.context.captureForStep(projectId, string(agent.id), shells?.catalog), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile, undefined, projectId)
+           return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, shells, true)
         }
         retries.failed(model, error)
       }
     }
     throw asError(lastError ?? new Error('All model routes failed.'))
+  }
+
+  async #stepShells(projectId: string, agentId: string, stepId: string, signal: AbortSignal): Promise<StepShells | undefined> {
+    if (!this.discoverShells || this.store.isSideQuestion(projectId, agentId)) return
+    const assignment = this.store.listCapabilities(projectId, agentId).find(entry => entry.capability_id === 'terminal_command_run')
+    if (assignment?.loaded !== true || !this.registry.available('terminal_command_run') || !['ask', 'auto_approve', 'full_access'].includes(string(assignment.policy))) return
+    const native = this.#nativeTools(this.#modelTools(projectId, agentId, false), this.config.current.config)
+    if (!native.some(tool => tool.id === 'terminal_command_run') && !this.#modelTools(projectId, agentId).some(tool => tool.id === 'programmatic_tool_run')) return
+    const authority = this.#authorizeModel(projectId, stepId)
+    if (!authority || (assignment.policy === 'full_access' && !authorityAllows(authority, 'host.full_access', projectId)) || !authorityAllows(authority, 'project.read', projectId) || !authorityAllows(authority, 'process.execute', projectId)) return
+    const workspace = this.store.defaultWorkspace(projectId)
+    const catalog = await this.discoverShells(projectId, workspace, authority, signal)
+    signal.throwIfAborted()
+    return { workspaceId: string(workspace.id), executorId: string(workspace.executor_id), revision: Number(workspace.revision), catalog }
+  }
+
+  #checkStepShells(projectId: string, agentId: string, stepId: string, shells: StepShells | undefined): void {
+    if (!shells) return
+    this.#authorizeModel(projectId, stepId, undefined, 'project.read')
+    this.#authorizeModel(projectId, stepId, undefined, 'process.execute')
+    const assignment = this.store.getCapabilityAssignment(projectId, agentId, 'terminal_command_run')
+    if (assignment.policy === 'full_access') this.#authorizeModel(projectId, stepId, undefined, 'host.full_access')
+    if (assignment.loaded !== true || !['ask', 'auto_approve', 'full_access'].includes(string(assignment.policy))) fail('CAPABILITY_MANIFEST_CHANGED', 409, 'Shell access changed during the model step.')
+    const workspace = this.store.defaultWorkspace(projectId)
+    if (workspace.id !== shells.workspaceId || workspace.executor_id !== shells.executorId || workspace.revision !== shells.revision) fail('WORKSPACE_CHANGED', 409, 'The command Workspace changed during the model step.')
   }
 
   #nativeTools(tools: readonly ModelTool[], config: ConfigSnapshot['config']): readonly ModelTool[] {
