@@ -19,6 +19,7 @@ export interface ContextDecision {
 }
 
 export interface PreparedContext {
+  readonly prefixBlocks: readonly PrefixBlock[]
   readonly budgetRoute: ReturnType<typeof messageBudgetRoute>
   readonly source: ContextSource
   readonly fullMessages: readonly ModelMessage[]
@@ -39,6 +40,32 @@ export interface ContextSource {
   readonly workingItems?: readonly Document[]
   readonly overrides: readonly Document[]
   readonly capabilities: readonly Document[]
+}
+
+export const systemBlockOrders = {
+  'profile.system': 100,
+  'user.system': 200,
+  'workspace.instructions': 300,
+  'agent.instructions': 400
+} as const
+
+type SystemBlockId = keyof typeof systemBlockOrders
+interface PrefixBlock {
+  readonly id: SystemBlockId
+  readonly message: ModelMessage
+}
+
+function systemPrefix(source: ContextSource, config: HarnessConfig, profile: ResolvedProfile): PrefixBlock[] {
+  const blocks: PrefixBlock[] = [{ id: 'profile.system', message: { role: 'system', content: profile.value.systemPrompt.content } }]
+  for (const message of userSystemMessages(config)) blocks.push({ id: 'user.system', message })
+  const workspaceHints: ModelMessage[] = source.workspaces === undefined ? [] : [{
+      role: 'system',
+      content: `Project workspaces are inherited by every Agent in this Project. The default Workspace supplies the working directory and execution endpoint; other Workspaces are available as read-only sources. Capability policies and filesystem permissions still apply.\n${JSON.stringify(source.workspaces.map(workspace => ({ name: workspace.name, is_default: workspace.is_default, executor_id: workspace.executor_id, paths: workspace.paths })))}`
+    }]
+  for (const message of workspaceHints) blocks.push({ id: 'workspace.instructions', message })
+  const agentOverride = source.overrides.find(entry => entry.target_kind === 'agent' && entry.target_id === source.agent.id)
+  if (agentOverride) blocks.push({ id: 'agent.instructions', message: { role: 'system', content: string(agentOverride.instructions) } })
+  return blocks.sort((a, b) => systemBlockOrders[a.id] - systemBlockOrders[b.id] || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 }
 
 export class ContextEngine {
@@ -74,8 +101,10 @@ export class ContextEngine {
     const sourceRevision = Number(source.agent.context_revision)
     const fullItems = activeContextItems(source.items)
     let workItems = activeContextItems(source.workingItems ?? source.items)
-    const fullMessages = this.#messages(source, fullItems, profile, config)
-    let messages = this.#messages(source, workItems, profile, config)
+    const prefixBlocks = systemPrefix(source, config, profile)
+    const prefix = prefixBlocks.map(block => block.message)
+    const fullMessages = this.#messages(source, fullItems, prefix)
+    let messages = this.#messages(source, workItems, prefix)
     assertContextBoundaries(fullMessages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
     assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
     const budgetRoute = messageBudgetRoute(config, model)
@@ -96,17 +125,17 @@ export class ContextEngine {
         // Everything except the payload is retained, including source identity and metadata.
         return { ...item, content, snipped: true }
       })
-      messages = this.#messages(source, workItems, profile, config)
+      messages = this.#messages(source, workItems, prefix)
       estimate = estimateModelMessages(messages, budgetRoute, requestFrame)
       if (edits.length > 0) decisions.push({ stage: 'snip', sourceTokens, projectedTokens: estimate.expected })
     }
-    return { source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, budgetRoute, sourceRevision, digest: digest(messages as unknown as Json), decisions, edits }
+    return { prefixBlocks, source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, budgetRoute, sourceRevision, digest: digest(messages as unknown as Json), decisions, edits }
   }
 
-  #messages(source: ContextSource, items: readonly Document[], profile: ResolvedProfile, config: HarnessConfig): ModelMessage[] {
+  #messages(source: ContextSource, items: readonly Document[], prefix: readonly ModelMessage[]): ModelMessage[] {
     const overrides = new Map(source.overrides.map((entry) => [`${string(entry.target_kind)}:${string(entry.target_id)}`, string(entry.instructions)]))
     const originals = items.some(item => item.snipped === true) ? new Map(source.items.map(item => [item.id, item.content])) : undefined
-    let messages = items.map((item): ModelMessage => {
+    const messages = items.map((item): ModelMessage => {
       const role = roleOf(item.role)
       let content = string(item.content)
       if (item.snipped === true && item.kind === 'result') {
@@ -148,13 +177,7 @@ export class ContextEngine {
       if (role === 'assistant' && response !== undefined) return { ...base, response: projectResponseText(response, base.content) }
       return role === 'tool' && toolCallId !== undefined && toolName !== undefined ? { ...base, toolCallId, toolName } : base
     })
-    const agentOverride = overrides.get(`agent:${string(source.agent.id)}`)
-    if (agentOverride !== undefined) messages = [{ role: 'system', content: agentOverride }, ...messages]
-    const workspaceHints: ModelMessage[] = source.workspaces === undefined ? [] : [{
-      role: 'system',
-      content: `Project workspaces are inherited by every Agent in this Project. The default Workspace supplies the working directory and execution endpoint; other Workspaces are available as read-only sources. Capability policies and filesystem permissions still apply.\n${JSON.stringify(source.workspaces.map(workspace => ({ name: workspace.name, is_default: workspace.is_default, executor_id: workspace.executor_id, paths: workspace.paths })))}`
-    }]
-    return [{ role: 'system', content: profile.value.systemPrompt.content }, ...userSystemMessages(config), ...workspaceHints, ...messages]
+    return [...prefix, ...messages]
   }
 }
 
