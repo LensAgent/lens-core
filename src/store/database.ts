@@ -104,7 +104,7 @@ export function openDatabase(root: string, file: string): Sqlite {
         db.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'slash_command', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
         db.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'slash_command', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
       }
-      db.exec("DELETE FROM capability_loads WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run'); DELETE FROM capability_assignments WHERE capability_id IN ('compact', 'slash_command_list', 'slash_command_run');")
+      db.exec("DELETE FROM capability_loads WHERE capability_id IN ('compact', 'lsp_request', 'slash_command_list', 'slash_command_run'); DELETE FROM capability_assignments WHERE capability_id IN ('compact', 'lsp_request', 'slash_command_list', 'slash_command_run');")
     })()
     db.transaction(() => {
       // Upgrade existing messaging Agents once, without restoring capabilities removed later.

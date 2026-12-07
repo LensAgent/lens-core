@@ -39,6 +39,26 @@ test('init creates the bundled valid configuration at the default installation l
   assert.deepEqual(await readdir(root), ['config'], 'initialization must not start the runtime')
 })
 
+test('upgrades a legacy configuration on read and rejects its retired section on write', async t => {
+  const root = await directory(t)
+  const runtime = new ConfigRuntime(root, 'existing.jsonc')
+  const config = runtime.parse(template)
+  config.roles.agent.capabilities.push('lsp_request')
+  config.policyPresets.Write.capabilities.lsp_request = 'ask'
+  const source = JSON.stringify({ ...config, lspServers: { retired: { command: 'unused' } } })
+  await writeFile(runtime.path, source)
+  const loaded = await runtime.load()
+  assert.equal('lspServers' in loaded.config, false)
+  assert.equal(loaded.config.roles.agent.capabilities.includes('lsp_request'), false)
+  assert.equal('lsp_request' in loaded.config.policyPresets.Write.capabilities, false)
+  assert.equal(runtime.document().content, source)
+  assert.equal(runtime.validate(source).valid, false)
+  await assert.rejects(runtime.replace(source, loaded.fileDigest), { code: 'CONFIG_INVALID' })
+  assert.equal(await readFile(runtime.path, 'utf8'), source)
+  await runtime.replace(JSON.stringify(loaded.config), loaded.fileDigest)
+  assert.equal(runtime.validate(runtime.document().content).valid, true)
+})
+
 test('init preserves an existing invalid or read-only configuration without reading its contents', async t => {
   const root = await directory(t)
   const path = join(root, 'existing.jsonc')

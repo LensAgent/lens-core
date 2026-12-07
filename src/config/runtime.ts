@@ -76,7 +76,7 @@ export class ConfigRuntime {
     const previous = this.#snapshot
     const fileDigest = hash(source)
     if (previous?.fileDigest === fileDigest && previous.error === null) return previous
-    const candidate = this.parse(source)
+    const candidate = this.#parse(source, true)
     const config = previous === undefined ? candidate : effective(previous.config, candidate)
     const next: ConfigSnapshot = {
       config,
@@ -99,8 +99,16 @@ export class ConfigRuntime {
   }
 
   parse(source: string): HarnessConfig {
+    return this.#parse(source, false)
+  }
+
+  #parse(source: string, fromDisk: boolean): HarnessConfig {
     const errors: ParseError[] = []
     const document = parse(source, errors, { allowTrailingComma: true }) as unknown
+    // Older installation templates included this section even with no servers configured.
+    if (fromDisk && typeof document === 'object' && document !== null && 'lspServers' in document) {
+      delete document.lspServers
+    }
     if (errors.length > 0 || !this.#validate(document)) {
       fail('CONFIG_INVALID', 400, 'The configuration is invalid.', { issues: issues(errors, this.#validate.errors) })
     }
@@ -108,7 +116,7 @@ export class ConfigRuntime {
     if (semantic.length > 0) fail('CONFIG_INVALID', 400, 'The configuration is invalid.', { issues: semantic })
     // Migrate the two former checklist names without advertising executable aliases.
     for (const role of Object.values(document.roles)) {
-      role.capabilities = [...new Set(role.capabilities.filter((id) => id !== 'compact' && id !== 'subagent_broadcast').map((id) => id === 'subagent_message' ? 'agents_send_messages' : id === 'slash_command_list' || id === 'slash_command_run' ? 'slash_command' : id === 'update_plan' || id === 'update_todo' ? 'todo' : id))]
+      role.capabilities = [...new Set(role.capabilities.filter((id) => id !== 'compact' && id !== 'lsp_request' && id !== 'subagent_broadcast').map((id) => id === 'subagent_message' ? 'agents_send_messages' : id === 'slash_command_list' || id === 'slash_command_run' ? 'slash_command' : id === 'update_plan' || id === 'update_todo' ? 'todo' : id))]
     }
     for (const preset of Object.values(document.policyPresets)) {
       const policies = preset.capabilities
@@ -119,6 +127,7 @@ export class ConfigRuntime {
       if (policies.agents_send_messages === undefined && policies.subagent_message !== undefined) policies.agents_send_messages = policies.subagent_message
       delete policies.subagent_message
       delete policies.subagent_broadcast
+      delete policies.lsp_request
       delete policies.compact
       delete policies.slash_command_list
       delete policies.slash_command_run

@@ -20,6 +20,8 @@ pnpm run dev
 
 默认配置模板位于 `config/lens.example.jsonc`。本地运行时复制为 `config/lens.jsonc`。配置与 `config/pair.json` 的相对路径均以进程 `cwd` 为根。
 
+从旧版升级时，Core 读取配置会忽略旧的 `lspServers` 并保留文件原文。下次通过配置 API 保存时，请先删除该顶层字段（包括空对象）。既有角色和 Agent 的 `lsp_request` 分配会自动清理。
+
 客户端通过 `pair/start` 获取候选凭据，并在 `pair/confirm` 证明已经收到后登记待批准申请。Launcher 自动批准符合本机准入策略且未过期的申请；远程申请需显式批准。浏览器随后通过 HttpOnly Cookie 自动连接，无需复制凭据。配对接口不依赖模型或 Executor 就绪。
 
 Pair v2 使用明确的状态、身份代数、操作权限和项目范围。原始配置读取还要求凭据展示权限，配对管理使用独立权限。HTTP、Artifact、SSE 和运行执行均检查当前授权；复制设备指纹或单独修改批准标志不能替代凭据持有证明。忘记浏览器凭据后，使用 Launcher 的 Restore 恢复该主体；恢复保留身份并提升代数，旧 Run 不会因此复活。`pair:approve` 本地命令保留为受信任管理员的显式恢复入口，不属于日常浏览器连接流程。
@@ -123,7 +125,5 @@ Anthropic 缓存按其回溯位置计数：连续工具调用、连续工具结�
 ## 许可证
 
 本项目使用 [Apache License 2.0](./LICENSE)，版权归 LensAgent 所有，详见 [NOTICE](./NOTICE)。
-
-从旧版升级时，请从 Core 配置文件中删除顶层 `lspServers` 字段（包括空对象），并从自定义角色和策略中移除 `lsp_request`。
 
 工作区 Skills 要求在 `executor` 中显式设置 `sharedFilesystem: true`。Core 使用短暂的随机文件探针验证 Executor 能读取同一工作区，探针随后删除；未通过验证的路径不用于本地 Skills。默认按远端文件系统处理。文件读、写、任意命令和 revert 在单 Core 调度器内使用保守的执行域锁，写操作串行、读操作可并发，不根据 Core 的 OS 猜测远端路径。该锁不约束其他 Core 或外部进程；未引入跨进程分布式锁或新的 RPC。

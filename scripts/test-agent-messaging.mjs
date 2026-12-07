@@ -73,6 +73,17 @@ async function fixture(t) {
   }
 }
 
+test('opening an existing database removes retired language server assignments and loads', async t => {
+  const f = await fixture(t)
+  const { project } = f.scope
+  f.store.replaceCapabilities(project.id, f.source.id,
+    { lsp_request: 'ask', read_file: 'read_only' }, ['lsp_request', 'read_file'])
+  await f.reopen()
+  assert.deepEqual(f.store.listCapabilities(project.id, f.source.id),
+    [{ capability_id: 'read_file', policy: 'read_only', loaded: true }])
+  assert.deepEqual(f.db.pragma('foreign_key_check'), [])
+})
+
 test('legacy messaging configuration and persisted assignments migrate while retaining policies', async t => {
   const config = structuredClone(baseline)
   config.roles.agent.capabilities = ['subagent_message', 'subagent_broadcast']
