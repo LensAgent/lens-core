@@ -238,7 +238,7 @@ export class CallRuntime {
     if (typeof call.step_id === 'string') permissions.push('run.start')
     if (call.policy === 'full_access') permissions.push('host.full_access')
     if (capability.id === 'git_worktree_create') permissions.push('process.execute', 'file.write')
-    else if (capability.id === 'terminal_command_run' || capability.id === 'lsp_request') permissions.push('process.execute')
+    else if (capability.id === 'terminal_command_run') permissions.push('process.execute')
     else if (capability.adapterId === 'executor' || capability.adapterId === 'revert') permissions.push(call.effect === 'read_only' ? 'file.read' : 'file.write')
     else if (capability.adapterId === 'web' || capability.adapterId.startsWith('mcp:')) permissions.push('network.use')
     else if (capability.id === 'programmatic_tool_run') permissions.push('run.start')

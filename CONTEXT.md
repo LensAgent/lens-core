@@ -13,7 +13,7 @@ For the detailed implementation snapshot, see [`docs/2026-09-19-01/current-syste
 - Current implementation facts come from source code, machine-readable Schema/configuration, tests, and runtime evidence.
 - `waste/` is historical material only. Never use it to infer current behavior.
 - A proposal, plan, or historical architecture is not an implemented fact.
-- If behavior depends on a live Provider, Executor, MCP server, LSP process, filesystem, or network and has not been exercised, describe the code path and mark the runtime conclusion as needing verification.
+- If behavior depends on a live Provider, Executor, MCP server, filesystem, or network and has not been exercised, describe the code path and mark the runtime conclusion as needing verification.
 - Use current identifiers, paths, state names and wire field names rather than replacing them with historical terminology.
 
 ## 2. Process vocabulary
@@ -32,9 +32,6 @@ A configured model backend exposed through `AiModelGateway`. Model references us
 
 **MCP server**  
 An optional external integration whose discovered tools are registered as capabilities. One unavailable MCP server can degrade independently of overall Core readiness.
-
-**LSP process**  
-A language-server subprocess owned by Core's LSP adapter/pool. It is distinct from Executor command execution.
 
 ## 3. Durable entity vocabulary
 
@@ -193,7 +190,7 @@ The configuration actually active in the process. Restart-only fields remain at 
 Top-level changes not in the restart-only set. Examples include policy/model/context/concurrency/SSE settings; their exact validity still comes from the current schema.
 
 **Restart-only settings**  
-`listen`, `tls`, `database`, `executor`, `artifacts`, `pairPath`, `persistence`, `observability`, `mcpServers`, and `lspServers` in the current implementation.
+`listen`, `tls`, `database`, `executor`, `artifacts`, `pairPath`, `persistence`, `observability`, and `mcpServers` in the current implementation.
 
 ## 9. Fact boundaries to preserve in reviews
 

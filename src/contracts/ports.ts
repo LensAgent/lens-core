@@ -9,6 +9,5 @@ export const PORT_CONTRACT_VERSIONS = Object.freeze({
   model: '1.0.0',
   tokenizer: '1.0.0',
   observability: '1.0.0',
-  mcp: '1.0.0',
-  lsp: '1.0.0'
+  mcp: '1.0.0'
 })

@@ -123,7 +123,6 @@ export const webOutputs = {
     retrieved_at: text, content_complete: Type.Boolean(), continuation: Type.Optional(text) })
 } as const satisfies Record<keyof typeof webInputs, TSchema>
 
-export const lspOutput = ToolObject({ method: id, response: JsonValue, notifications: Type.Array(JsonValue), restarted: Type.Boolean() })
 export const revertOutput = ToolObject({ reverted_calls: Type.Array(ToolObject({ call_id: id,
   files: Type.Array(ToolObject({ path: id, action: StringEnum(['restored', 'deleted']) })) })) })
 

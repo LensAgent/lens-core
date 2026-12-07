@@ -124,4 +124,6 @@ Anthropic 缓存按其回溯位置计数：连续工具调用、连续工具结�
 
 本项目使用 [Apache License 2.0](./LICENSE)，版权归 LensAgent 所有，详见 [NOTICE](./NOTICE)。
 
-本地 LSP 和工作区 Skills 要求在 `executor` 中显式设置 `sharedFilesystem: true`。Core 使用短暂的随机文件探针验证 Executor 能读取同一工作区，探针随后删除；未通过验证的路径不用于本地 Skills，LSP 请求明确失败。默认按远端文件系统处理。文件读、写、任意命令和 revert 在单 Core 调度器内使用保守的执行域锁，写操作串行、读操作可并发，不根据 Core 的 OS 猜测远端路径。该锁不约束其他 Core 或外部进程；未引入跨进程分布式锁或新的 RPC。
+从旧版升级时，请从 Core 配置文件中删除顶层 `lspServers` 字段（包括空对象），并从自定义角色和策略中移除 `lsp_request`。
+
+工作区 Skills 要求在 `executor` 中显式设置 `sharedFilesystem: true`。Core 使用短暂的随机文件探针验证 Executor 能读取同一工作区，探针随后删除；未通过验证的路径不用于本地 Skills。默认按远端文件系统处理。文件读、写、任意命令和 revert 在单 Core 调度器内使用保守的执行域锁，写操作串行、读操作可并发，不根据 Core 的 OS 猜测远端路径。该锁不约束其他 Core 或外部进程；未引入跨进程分布式锁或新的 RPC。

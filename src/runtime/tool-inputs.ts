@@ -193,18 +193,6 @@ export const webInputs = {
   })
 } as const
 
-export const lspMethods = ['textDocument/didOpen', 'textDocument/didChange', 'textDocument/didClose', 'textDocument/didSave',
-  'textDocument/diagnostic', 'textDocument/hover', 'textDocument/definition', 'textDocument/references',
-  'textDocument/rename', 'textDocument/codeAction', 'textDocument/completion', 'project/diagnostic', 'project/symbol', 'workspace/symbol'] as const
-
-export const lspInput = ToolObject({
-  server_id: identifier('Configured Language Server ID available in the current Project.'),
-  session_id: Type.Optional(identifier('Language Server session identity. Omit for default.')),
-  method: StringEnum(lspMethods, { description: 'Allowed Language Server request or notification method.' }),
-  params: Type.Optional(Type.Unsafe<Record<string, Json>>({ ...JsonObject,
-    description: 'Method-specific protocol parameters. Omit for an empty object. File URIs must obey Workspace access rules.' }))
-})
-
 export const revertInput = ToolObject({
   call_ids: Type.Array(identifier('ID of an edit_file or patch_file Call in the current Workspace.'), {
     minItems: 1, description: 'Calls whose file changes should be reverted. Duplicate IDs are handled once.' }),

@@ -143,17 +143,6 @@ export const ConfigSchema = Type.Object({
       outputLimitBytes: Type.Optional(PositiveInteger)
     }, { additionalProperties: false })
   ]))),
-  lspServers: Type.Optional(Type.Record(Type.String({ pattern: '^[a-z0-9][a-z0-9._-]{0,63}$' }), Type.Object({
-    command: Type.String({ minLength: 1 }),
-    args: Type.Optional(Type.Array(Type.String())),
-    project: Type.Optional(Type.String()),
-    initializationOptions: Type.Optional(Type.Unknown()),
-    maxFrameBytes: Type.Optional(PositiveInteger),
-    maxBufferBytes: Type.Optional(PositiveInteger),
-    requestTimeoutMs: Type.Optional(PositiveInteger),
-    maxSessions: Type.Optional(PositiveInteger),
-    idleTimeoutMs: Type.Optional(PositiveInteger)
-  }, { additionalProperties: false }))),
   providers: Type.Record(Type.String({ minLength: 1 }), Type.Object({
     reasoningEfforts: Type.Optional(ReasoningEfforts),
     compactionThresholdTokens: Type.Optional(PositiveInteger),

@@ -25,7 +25,6 @@ import { status as GrpcStatus } from '@grpc/grpc-js'
 import { ExecutorCallError, ExecutorClient } from '../adapters/executor.js'
 import { ExecutorRouter } from '../adapters/executor-router.js'
 import { McpPool } from '../adapters/mcp.js'
-import { LspPool, lspCapabilities } from '../adapters/lsp.js'
 import { revertCapabilities } from '../adapters/revert.js'
 import { applyPurge, commitPurge } from '../runtime/cleanup.js'
 import { createServer } from '../http/server.js'
@@ -161,16 +160,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       cursor = page.nextCursor ?? undefined
     } while (cursor !== undefined)
   }
-  const lsp = new LspPool(config.current.config.lspServers ?? {}, async (paths, binding, signal) => {
-    if (!binding) throw new Error('Local LSP requires a Workspace binding.')
-    const client = executorRouter.workspace(binding.projectId, binding.workspaceId)
-    if (client.endpoint.sharedFilesystem !== true) throw new Error('Local LSP requires a shared filesystem on the Workspace Executor.')
-    await client.verifySharedPaths(paths, signal)
-  })
-  rollback.push(() => lsp.close())
   const sharedCapabilities = [
     ...executorRouter.capabilities(),
-    ...lspCapabilities(config.current.config.lspServers ?? {}, lsp),
     ...revertCapabilities(store, executorRouter)
   ]
   // An MCP server that cannot be reached loses its own tools and nothing else. It used to add a
@@ -341,7 +332,6 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         () => scheduler.close(),
         () => mcp.close(),
         () => events.close(),
-        () => lsp.close(),
         () => executor.close(),
         () => localExecutor?.close(),
         ...[...additionalExecutors.values()].map(client => () => client.close()),

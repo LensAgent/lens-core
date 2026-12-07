@@ -9,9 +9,6 @@ import { createServer } from '../src/http/server.ts'
 import { revertCapabilities } from '../src/adapters/revert.ts'
 import { claimsConflict } from '../src/runtime/capabilities.ts'
 import { Scheduler } from '../src/runtime/scheduler.ts'
-import { LspPool } from '../src/adapters/lsp.ts'
-
-const { AbortController } = globalThis
 
 test('remote writes, commands and revert conflict across OS paths, aliases and workspaces', async () => {
   const capabilities = [...executorCapabilities({}), ...revertCapabilities({}, {})]
@@ -41,12 +38,6 @@ test('shared workspace probe verifies actual bytes and removes all temporary fil
   assert.deepEqual(await readdir(root), [])
   await assert.rejects(verifySharedWorkspace(root, async () => { throw new Error('remote unavailable') }), /remote unavailable/)
   assert.deepEqual(await readdir(root), [])
-})
-
-test('LSP refuses unverified remote paths before resolving or spawning locally', async () => {
-  const pool = new LspPool({ fixture: { command: 'must-not-start' } }, async () => { throw new Error('shared filesystem not verified') })
-  await assert.rejects(pool.request('fixture', ['remote-only-path'], 'one', 'workspace/symbol', {}, new AbortController().signal), /not verified/)
-  await pool.close()
 })
 
 test('local probe creation failures are shared-workspace errors before any remote read', async t => {
