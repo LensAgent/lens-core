@@ -2292,7 +2292,12 @@ test('Run projection preserves boolean initial-step state and OpenAPI accepts ac
     pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
-  const schemas = (await app.inject({ url: '/api/v1/openapi.json' })).json().components.schemas
+  const spec = (await app.inject({ url: '/api/v1/openapi.json' })).json()
+  const schemas = spec.components.schemas
+  const shell = spec.paths['/api/v1/projects/{project_id}/workspaces/{workspace_id}/shells'].get.responses['200']
+    .content['application/json'].schema.properties.data.properties.shells.items
+  assert.deepEqual(shell.required, ['kind', 'executable'])
+  assert.ok(shell.properties.kind.enum.includes('custom'))
   const { Ajv } = await import('ajv')
   const ajv = new Ajv({ strict: false })
   const ok = ajv.compile(schemas.Success), error = ajv.compile(schemas.Error)

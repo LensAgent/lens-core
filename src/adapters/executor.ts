@@ -35,6 +35,7 @@ export class ExecutorCallError extends Error {
 }
 
 type ObjectValue = Readonly<Record<string, unknown>>
+export const executorShellKinds: readonly string[] = ['powershell', 'windows-powershell', 'bash', 'sh', 'custom']
 type Unary = (request: ObjectValue, metadata: grpc.Metadata, options: grpc.CallOptions, callback: (error: grpc.ServiceError | null, response: ObjectValue) => void) => grpc.ClientUnaryCall
 type DynamicClient = grpc.Client & Readonly<Record<string, Unary>>
 
@@ -168,7 +169,7 @@ export class ExecutorClient implements CapabilityAdapter {
     const shells = (response.shells as readonly unknown[]).map(item => {
       if (typeof item !== 'object' || item === null || Array.isArray(item)) fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Shell preset.')
       const entry = item as Readonly<Record<string, unknown>>
-      if (typeof entry.kind !== 'string' || !['powershell', 'windows-powershell', 'bash', 'sh', 'custom'].includes(entry.kind)
+      if (typeof entry.kind !== 'string' || !executorShellKinds.includes(entry.kind)
         || typeof entry.executable !== 'string' || entry.executable.length === 0
         || entry.executable.length > 4096 || entry.executable.includes('\0')) fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Shell preset.')
       return { kind: entry.kind, executable: entry.executable }

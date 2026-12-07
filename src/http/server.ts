@@ -13,7 +13,7 @@ import { globalAccessRoute, routePermissions } from './access.js'
 import { registerArtifactRoutes } from './routes/artifacts.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { Document, IngressCommand, Store } from '../store/store.js'
-import { ExecutorCallError, ExecutorClient } from '../adapters/executor.js'
+import { ExecutorCallError, ExecutorClient, executorShellKinds } from '../adapters/executor.js'
 import type { EventBus } from '../runtime/events.js'
 import type { RuntimeRecord } from '../runtime/observability.js'
 import type { AiModelGateway } from '../runtime/model.js'
@@ -1673,7 +1673,7 @@ function responses(method: string, path: string): Json {
   if (path === '/api/v1/events') return { '200': { description: 'Server-sent RuntimeEvent stream', content: { 'text/event-stream': { schema: { type: 'string' } } } }, ...errors }
   if (path.endsWith('/runtime/metrics')) return { '200': { description: 'Prometheus metrics', content: { 'text/plain': { schema: { type: 'string' } } } }, ...errors }
   if (path === '/api/v1/projects/:project_id/workspaces/:workspace_id/shells') {
-    const shell = objectSchema({ id: stringSchema, kind: { type: 'string', enum: ['powershell', 'windows-powershell', 'bash', 'sh'] }, executable: stringSchema }, ['id', 'kind', 'executable'])
+    const shell = objectSchema({ kind: { type: 'string', enum: executorShellKinds }, executable: stringSchema }, ['kind', 'executable'])
     const data = objectSchema({ shells: { type: 'array', items: shell, maxItems: 32 }, truncated: booleanSchema }, ['shells', 'truncated'])
     const schema = objectSchema({ data, correlation_id: stringSchema }, ['data', 'correlation_id'])
     return { '200': { description: 'Shell presets available on the selected Workspace Executor', content: { 'application/json': { schema } } }, ...errors }
