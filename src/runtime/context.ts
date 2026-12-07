@@ -1,4 +1,4 @@
-import { assertContextBoundaries, contextToolCalls } from '../core/context-boundaries.js'
+import { assertContextBoundaries, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
 import { canonicalize } from 'json-canonicalize'
 import { digest, toolArguments } from '../core/codec.js'
 import { activeContextItems } from '../core/context.js'
@@ -58,11 +58,8 @@ interface PrefixBlock {
 function systemPrefix(source: ContextSource, config: HarnessConfig, profile: ResolvedProfile): PrefixBlock[] {
   const blocks: PrefixBlock[] = [{ id: 'profile.system', message: { role: 'system', content: profile.value.systemPrompt.content } }]
   for (const message of userSystemMessages(config)) blocks.push({ id: 'user.system', message })
-  const workspaceHints: ModelMessage[] = source.workspaces === undefined ? [] : [{
-      role: 'system',
-      content: `Project workspaces are inherited by every Agent in this Project. The default Workspace supplies the working directory and execution endpoint; other Workspaces are available as read-only sources. Capability policies and filesystem permissions still apply.\n${JSON.stringify(source.workspaces.map(workspace => ({ name: workspace.name, is_default: workspace.is_default, executor_id: workspace.executor_id, paths: workspace.paths })))}`
-    }]
-  for (const message of workspaceHints) blocks.push({ id: 'workspace.instructions', message })
+  if (source.workspaces !== undefined) blocks.push({ id: 'workspace.instructions', message: { role: 'system',
+    content: 'Project workspaces are inherited by every Agent in this Project. The default Workspace supplies the working directory and execution endpoint; other Workspaces are available as read-only sources. Capability policies and filesystem permissions still apply.' } })
   const agentOverride = source.overrides.find(entry => entry.target_kind === 'agent' && entry.target_id === source.agent.id)
   if (agentOverride) blocks.push({ id: 'agent.instructions', message: { role: 'system', content: string(agentOverride.instructions) } })
   return blocks.sort((a, b) => systemBlockOrders[a.id] - systemBlockOrders[b.id] || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
@@ -79,6 +76,27 @@ export class ContextEngine {
         ? [{ capabilityId: definition.id, instructions: definition.promptText }] : []
     }))
     if (capabilities.some(entry => entry.capability_id === 'todo' && entry.loaded === true)) this.store.syncTodoReminder(projectId, agentId)
+    return this.store.contextSource(projectId, agentId)
+  }
+
+  captureForStep(projectId: string, agentId: string, shells?: Json): ContextSource {
+    const source = this.capture(projectId, agentId)
+    const blocks: { id: string; order: number; value: Json }[] = [{
+      id: 'workspace.current', order: 100,
+      value: (source.workspaces ?? []).map(workspace => ({
+        id: workspace.id!, name: workspace.name!, is_default: workspace.is_default!, executor_id: workspace.executor_id!, paths: workspace.paths!
+      }))
+    }]
+    if (shells !== undefined) blocks.push({ id: 'workspace.shells', order: 200, value: shells })
+    blocks.sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const content = 'Current runtime environment (supersedes earlier environment snapshots):\n' +
+      JSON.stringify(Object.fromEntries(blocks.map(block => [block.id, block.value])))
+    const items = activeContextItems(source.workingItems ?? source.items)
+    const last = items.findLast(item => object(item.metadata)?.purpose === 'runtime_context')
+    if (last?.content === content) return source
+    const boundaries = assertContextBoundaries(boundaryMessages(items), { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
+    if (boundaries.legalCuts.at(-1) !== items.length) return source
+    this.store.appendRuntimeContext(projectId, agentId, content, blocks.map(({ id, order }) => ({ id, order })), Number(source.agent.context_revision))
     return this.store.contextSource(projectId, agentId)
   }
 

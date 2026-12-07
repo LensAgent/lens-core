@@ -45,7 +45,9 @@ export function derivePromptSources(prepared: PreparedContext, profile: Resolved
     if (ordinal < 0) continue
     const item = items.get(message.contextItemId)
     const metadata = message.metadata
-    if (metadata?.purpose === 'skill') {
+    if (metadata?.purpose === 'runtime_context') {
+      add('runtime_context', 'environment', message.content, ordinal, { context_item_id: message.contextItemId, blocks: metadata.blocks ?? [] })
+    } else if (metadata?.purpose === 'skill') {
       add('skill', 'agent_context', message.content, ordinal, {
         context_item_id: message.contextItemId,
         capability_id: typeof metadata.capability_id === 'string' ? metadata.capability_id : null
@@ -127,6 +129,7 @@ function unit(item: Document, ordinal: number): Readonly<Record<string, Json>> {
   const kind: UnitKind = itemKind === 'compaction' ? 'Checkpoint'
     : itemKind === 'tool_calls' ? 'ToolInvocation'
       : itemKind === 'result' ? resultKind(item)
+        : typeof item.metadata === 'object' && item.metadata !== null && 'purpose' in item.metadata && item.metadata.purpose === 'runtime_context' ? 'Observation'
         : role === 'user' ? 'UserIntent'
           : role === 'system' ? 'TaskConstraint'
             : 'Observation'

@@ -2823,6 +2823,13 @@ export class Store {
     })
   }
 
+  appendRuntimeContext(projectId: string, agentId: string, content: string, blocks: Json, expectedRevision: number): void {
+    this.#write(projectId, refs(['agent', agentId]), () => {
+      if (this.getAgent(projectId, agentId).context_revision !== expectedRevision) fail('REVISION_CONFLICT', 409, 'Context changed before environment capture.')
+      this.#insertStandaloneContextMessage(agentId, 'user', content, 'message', now(), { purpose: 'runtime_context', blocks })
+    })
+  }
+
   syncTodoReminder(projectId: string, agentId: string): void {
     if (!this.listCapabilities(projectId, agentId).some(entry => entry.capability_id === 'todo' && entry.loaded === true)) return
     const state = this.#database.prepare('SELECT * FROM todo_reminder_state WHERE agent_id = ?').get(agentId) as Row | undefined
@@ -2835,7 +2842,7 @@ export class Store {
     let pending = Number(state?.pending_tokens ?? 0)
     for (const item of added.map(doc)) {
       const metadata = item.metadata as Document | null | undefined
-      if (item.visible !== true || item.locked === true || item.kind === 'compaction' || item.role === 'system' || metadata?.purpose === 'todo_reminder') continue
+      if (item.visible !== true || item.locked === true || item.kind === 'compaction' || item.role === 'system' || metadata?.purpose === 'todo_reminder' || metadata?.purpose === 'runtime_context') continue
       pending += estimateTokens(json(boundaryMessages([item]).map((message) => ({ role: message.role, content: message.content, ...(message.toolCalls === undefined ? {} : { toolCalls: message.toolCalls }) })) as unknown as Json)).expected
     }
     let due = false

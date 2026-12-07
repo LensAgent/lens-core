@@ -2531,8 +2531,10 @@ test('Agents, subagents and forks inherit current Project Workspaces without a b
     assert.equal(Object.hasOwn(agent, 'workspace_id'), false)
     assert.deepEqual(f.store.contextSource(f.project.id, agent.id).workspaces.map(w => w.id), [second.id, original.id])
   }
-  const hints = f.prepare().messages.find(message => message.content.startsWith('Project workspaces'))
-  assert.deepEqual(JSON.parse(hints.content.slice(hints.content.indexOf('\n') + 1))[0].paths, second.paths)
+  const capture = () => f.context.captureForStep(f.project.id, f.agent.id).items.filter(item => item.metadata?.purpose === 'runtime_context')
+  const [hints] = capture()
+  assert.deepEqual(JSON.parse(hints.content.split('\n')[1])['workspace.current'][0].paths, second.paths)
+  assert.deepEqual(capture().map(item => item.id), [hints.id], 'unchanged environment is retained once')
   assert.deepEqual(f.store.taskDetail(f.project.id, f.agent.task_id).task.workspace_ids, [second.id, original.id])
   f.store.deleteWorkspace(f.project.id, original.id, original.revision)
   assert.equal(f.store.listWorkspaces(f.project.id).length, 1, 'Agents do not pin a former default')

@@ -36,7 +36,7 @@ export function compactionRange(prepared: PreparedContext): { readonly ids: read
     if (next === undefined || previous === undefined) break
     const nextItem = source.get(next.contextItemId ?? '')
     const previousItem = source.get(previous.contextItemId ?? '')
-    if (legal.has(candidate) && nextItem?.kind === 'message' && next.role === 'user' &&
+    if (legal.has(candidate) && nextItem?.kind === 'message' && next.role === 'user' && next.metadata?.purpose !== 'runtime_context' &&
       (nextItem.turn_group_id === undefined || nextItem.turn_group_id !== previousItem?.turn_group_id)) {
       cut = candidate
       break
@@ -49,7 +49,7 @@ export function compactionRange(prepared: PreparedContext): { readonly ids: read
   const coveredIds = new Set(covered.map((message) => message.contextItemId))
   return {
     ids: covered.map((message) => message.contextItemId as string),
-    messages: prepared.messages.filter((message) => message.contextItemId === undefined || coveredIds.has(message.contextItemId)
-      || (source.get(message.contextItemId)?.kind === 'message' && message.role === 'system'))
+    messages: prepared.messages.filter((message) => message.metadata?.purpose !== 'runtime_context' && (message.contextItemId === undefined || coveredIds.has(message.contextItemId)
+      || (source.get(message.contextItemId)?.kind === 'message' && message.role === 'system')))
   }
 }

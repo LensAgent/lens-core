@@ -296,10 +296,10 @@ export class AgentRuntime {
           const configSnapshot = this.config.current
           const modelReference = string(agent.model)
           const resolved = this.gateway.resolve(modelReference, configSnapshot.config)
-          let prepared = this.context.previewSource(this.context.capture(projectId, agentId), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
+          let prepared = this.context.previewSource(this.context.captureForStep(projectId, agentId), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
           if (prepared.estimate.expected >= compactionThreshold(configSnapshot.config, modelReference, resolved.contextWindowTokens) || prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
             await this.#compact(projectId, agentId, stepId, prepared, configSnapshot, signal)
-            prepared = this.context.previewSource(this.context.capture(projectId, agentId), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
+            prepared = this.context.previewSource(this.context.captureForStep(projectId, agentId), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
             if (prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) fail('CONTEXT_TOO_LARGE', 413, 'Context remains over the model input limit after Compaction.')
           }
           const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending)
@@ -413,7 +413,7 @@ export class AgentRuntime {
         if (!reactiveCompacted) {
           await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
           const nextModel = this.gateway.resolve(string(agent.model), configSnapshot.config)
-          const next = this.context.prepare(projectId, string(agent.id), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile)
+          const next = this.context.previewSource(this.context.captureForStep(projectId, string(agent.id)), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile, undefined, projectId)
           return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, true)
         }
         continue
@@ -557,7 +557,7 @@ export class AgentRuntime {
         if (!reactiveCompacted && contextLimit(error)) {
            await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
            const nextModel = this.gateway.resolve(string(agent.model), configSnapshot.config)
-           const next = this.context.prepare(projectId, string(agent.id), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile)
+           const next = this.context.previewSource(this.context.captureForStep(projectId, string(agent.id)), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile, undefined, projectId)
            return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, true)
         }
         retries.failed(model, error)

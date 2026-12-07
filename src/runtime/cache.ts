@@ -90,7 +90,7 @@ export function selectCacheBreakpoints(messages: readonly ModelMessage[], entrie
   if (firstSystem !== lastSystem) add(firstSystem, 'system_start', 90)
   add(lastSystem, 'system', 85)
   add(messages.findLastIndex((m) => m.metadata?.purpose === 'compaction'), 'summary', 60)
-  add(messages.findLastIndex((m) => m.role === 'user' && m.metadata?.purpose !== 'todo_reminder'), 'user', 65)
+  add(messages.findLastIndex((m) => m.role === 'user' && m.metadata?.purpose !== 'todo_reminder' && m.metadata?.purpose !== 'runtime_context'), 'user', 65)
   add(messages.findLastIndex((m, i) => m.role === 'tool' && legal.has(i + 1)), 'tool_group', 70)
   add(messages.length - 1, 'tail', 100)
   for (const [ordinal, message] of messages.entries()) {
