@@ -1571,7 +1571,8 @@ export class Store {
       ...message,
       body_text: typeof message.content === 'string' ? message.content : '',
       web: webActivity(response),
-      origin: fromAgent ? 'agent' : role === 'assistant' ? 'llm' : role === 'system' ? 'system' : role === 'tool' ? 'agent' : 'user',
+      origin: isJsonObject(message.metadata) && message.metadata.purpose === 'runtime_context' ? 'system'
+        : fromAgent ? 'agent' : role === 'assistant' ? 'llm' : role === 'system' ? 'system' : role === 'tool' ? 'agent' : 'user',
       origin_agent_id: typeof message.source_agent_id === 'string' ? message.source_agent_id : null,
       // No column carries structured model output yet; `null` says so rather than reusing metadata.
       structured: null
@@ -3883,7 +3884,10 @@ export class Store {
       if (row.kind === 'message') {
         const messageId = id('message')
         this.#database.prepare(`INSERT INTO messages(id, agent_id, source_agent_id, role, content, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-          .run(messageId, targetAgentId, sourceAgentId, row.role, decodeText(row.content), encodeJson({ ingress_origin: 'agent', context_copy: true }), timestamp)
+          .run(messageId, targetAgentId, sourceAgentId, row.role, decodeText(row.content), encodeJson({
+            ingress_origin: 'agent', context_copy: true,
+            ...(row.metadata_json !== null && jsonRecord(decodeJson(row.metadata_json))?.purpose === 'runtime_context' ? { purpose: 'runtime_context' } : {})
+          }), timestamp)
         sourceId = messageId
       } else if (row.kind !== 'result') sourceId = contextId
       const targetGroupId = groupIds.get(String(row.turn_group_id))

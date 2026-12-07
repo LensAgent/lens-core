@@ -1,6 +1,6 @@
 import { assertContextBoundaries, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
 import { canonicalize } from 'json-canonicalize'
-import { digest, toolArguments } from '../core/codec.js'
+import { digest, jsonValue, toolArguments } from '../core/codec.js'
 import { activeContextItems } from '../core/context.js'
 import { fail, type Json, type ModelMessage, type ModelResponse } from '../core/domain.js'
 import type { Store, Document } from '../store/store.js'
@@ -87,9 +87,7 @@ export class ContextEngine {
     const source = { ...captured, stepShellScope }
     const blocks: { id: string; order: number; value: Json }[] = [{
       id: 'workspace.current', order: 100,
-      value: (source.workspaces ?? []).map(workspace => ({
-        id: workspace.id!, name: workspace.name!, is_default: workspace.is_default!, executor_id: workspace.executor_id!, paths: workspace.paths!
-      }))
+      value: (source.workspaces ?? []).map(({ id, name, is_default, executor_id, paths }) => jsonValue({ id, name, is_default, executor_id, paths }))
     }]
     if (shells !== undefined) blocks.push({ id: 'workspace.shells', order: 200, value: shells })
     blocks.sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))

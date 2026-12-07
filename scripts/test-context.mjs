@@ -473,6 +473,34 @@ test('idle pending edits, deletion and order are reflected in the claimed Contex
   assert.deepEqual(f.prepare().messages.filter(m => m.role === 'user').map(m => m.content), ['second', 'first'])
 })
 
+test('environment snapshots survive restart and fork, avoid open tool batches, and refresh after compaction', async t => {
+  const f = await fixture(t)
+  const catalog = { status: 'available', shells: [{ kind: 'custom', executable: '/fixture-shell/custom' }], truncated: false }
+  const capture = (agent = f.agent) => f.context.captureForStep(f.project.id, agent.id, catalog)
+  const snapshots = source => source.items.filter(item => item.metadata?.purpose === 'runtime_context')
+  const first = snapshots(capture())[0]
+  await f.reopen()
+  assert.deepEqual(snapshots(capture()).map(item => item.id), [first.id])
+  const child = childAgent(f, f.agent, 'full')
+  const inherited = snapshots(capture(child))
+  assert.equal(inherited.length, 1)
+  assert.equal(f.store.getMessage(f.project.id, inherited[0].source_id).origin, 'system')
+  historyForCompact(f)
+  const range = compactionRange(f.prepare())
+  assert.ok(range.ids.includes(first.id))
+  assert.ok(range.messages.every(message => message.metadata?.purpose !== 'runtime_context'))
+  await compact(f)
+  assert.equal(snapshots(capture()).filter(item => !item.locked).length, 1)
+  assert.notEqual(snapshots(capture()).at(-1).id, first.id)
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'tool batch')
+  const run = f.store.claimRun(f.project.id, f.agent.id)
+  f.store.consumePendingForStep(f.project.id, run.step.id)
+  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'pending', name: 'read_file', arguments: {} }])
+  const before = snapshots(capture()).length
+  const later = f.context.captureForStep(f.project.id, f.agent.id, { status: 'unavailable' })
+  assert.equal(snapshots(later).length, before)
+})
+
 test('an authorized step receives the Workspace Shell catalog; a later restricted run cannot replay its paths', async t => {
   const f = await fixture(t)
   const registry = new CapabilityRegistry(adapterTarget('node'))
