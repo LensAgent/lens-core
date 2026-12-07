@@ -72,6 +72,9 @@ test('list_workspaces preserves named Executor IDs through Registry validation',
 })
 
 const inputCases = [
+  { name: 'terminal scripts select a Shell by executable path and take no separate arguments', schema: executorInputs.terminal_command_run,
+    accepted: [{ command: 'git', args: ['status'] }, { command: 'pwd', shell_executable_path: '/bin/sh' }],
+    rejected: [{ command: 'pwd', shell_id: 'sh:0123456789abcdef0123' }, { command: 'pwd', shell_executable_path: '/bin/sh', args: ['extra'] }] },
   { name: 'routed read_file retains line and byte offset exclusion', schema: routedExecutorInputs.read_file,
     accepted: [{ path: 'notes.txt', source_workspace_id: 'source', start_line: 2, offset: 0 },
       { path: 'notes.txt', source_workspace_id: 'source', offset: 4 }],

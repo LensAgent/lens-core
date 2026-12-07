@@ -168,11 +168,10 @@ export class ExecutorClient implements CapabilityAdapter {
     const shells = (response.shells as readonly unknown[]).map(item => {
       if (typeof item !== 'object' || item === null || Array.isArray(item)) fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Shell preset.')
       const entry = item as Readonly<Record<string, unknown>>
-      if (typeof entry.id !== 'string' || !/^(powershell|windows-powershell|bash|sh):[0-9a-f]{20}$/u.test(entry.id)
-        || typeof entry.kind !== 'string' || !['powershell', 'windows-powershell', 'bash', 'sh'].includes(entry.kind)
-        || !entry.id.startsWith(`${entry.kind}:`) || typeof entry.executable !== 'string' || entry.executable.length === 0
+      if (typeof entry.kind !== 'string' || !['powershell', 'windows-powershell', 'bash', 'sh'].includes(entry.kind)
+        || typeof entry.executable !== 'string' || entry.executable.length === 0
         || entry.executable.length > 4096 || entry.executable.includes('\0')) fail('EXECUTOR_RESPONSE_INVALID', 502, 'Executor returned an invalid Shell preset.')
-      return { id: entry.id, kind: entry.kind, executable: entry.executable }
+      return { kind: entry.kind, executable: entry.executable }
     })
     return { shells, truncated: response.truncated }
   }
@@ -293,7 +292,7 @@ export class ExecutorClient implements CapabilityAdapter {
     }
     if (invocation.capabilityId === 'terminal_command_run') {
       const timeout = input.timeout_ms ?? worker.timeoutMs
-      return processResult(await call('runCommand', { ...common, command: string(input.command), args: input.args ?? [], shell_id: input.shell_id ?? '', cwd: input.cwd ?? '.', env: input.env ?? {}, timeout_ms: timeout, output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
+      return processResult(await call('runCommand', { ...common, command: string(input.command), args: input.args ?? [], shell_executable_path: input.shell_executable_path ?? '', cwd: input.cwd ?? '.', env: input.env ?? {}, timeout_ms: timeout, output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000, invocation.signal))
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
   }
