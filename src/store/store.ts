@@ -2981,12 +2981,14 @@ export class Store {
       for (const [index, groupId] of turnGroupIds.entries()) {
         updateGroup.run(groupSlots[index], groupId)
         const items = this.#all('SELECT id FROM context_items WHERE turn_group_id = ? ORDER BY turn_group_ordinal', groupId)
-        const last = slot + items.length - 1
-        if (items.length > 1 && slots[last]!.position - slots[slot]!.position !== items.length - 1) {
-          fail('CONTEXT_BOUNDARY_INVALID', 409, 'A reordered TurnGroup cannot span a locked Context boundary.')
-        }
+        let previousPosition: number | undefined
         for (const row of items) {
-          updateItem.run(slots[slot]!.ordinal, now(), row.id)
+          const target = slots[slot]
+          if (!target || (previousPosition !== undefined && target.position !== previousPosition + 1)) {
+            fail('CONTEXT_BOUNDARY_INVALID', 409, 'A reordered TurnGroup cannot span a locked Context boundary.')
+          }
+          previousPosition = target.position
+          updateItem.run(target.ordinal, now(), row.id)
           slot += 1
         }
       }

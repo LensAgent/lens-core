@@ -128,7 +128,8 @@ export class TaskAuditReader {
     if (!cursorFound) fail('AUDIT_CURSOR_STALE', 409, 'The audit cursor record is no longer available.')
     this.#continuations.delete(scope)
     if (resume) {
-      if (this.#continuations.size >= 16) this.#continuations.delete(this.#continuations.keys().next().value!)
+      const oldest = this.#continuations.keys().next()
+      if (this.#continuations.size >= 16 && !oldest.done) this.#continuations.delete(oldest.value)
       this.#continuations.set(scope, { scope, cursor: page.lastKey, segments, resume })
     }
     return {

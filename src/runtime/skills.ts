@@ -166,20 +166,22 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
 function skillFiles(root: string): { readonly files: readonly string[]; readonly file_list_truncated: boolean } {
   const files: string[] = []
   let remainingDirectories = 256
-  let truncated = false
-  const visit = (path: string, depth: number): void => {
-    if (depth > 32 || remainingDirectories === 0) { truncated = true; return }
+  const visit = (path: string, depth: number): boolean => {
+    if (depth > 32 || remainingDirectories === 0) return true
     remainingDirectories--
     for (const entry of readdirSync(path, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
-      if (files.length > 10 || truncated) return
+      if (files.length > 10) return true
       if (entry.isSymbolicLink()) continue
       const target = resolve(path, entry.name)
-      if (entry.isDirectory()) visit(target, depth + 1)
+      if (entry.isDirectory()) {
+        if (visit(target, depth + 1)) return true
+      }
       else if (entry.isFile() && target !== resolve(root, 'SKILL.md')) files.push(relative(root, target).replaceAll(sep, '/'))
     }
+    return files.length > 10
   }
-  visit(root, 0)
-  return { files: files.slice(0, 10), file_list_truncated: truncated || files.length > 10 }
+  const truncated = visit(root, 0)
+  return { files: files.slice(0, 10), file_list_truncated: truncated }
 }
 
 function signature(info: BigIntStats): string {
