@@ -9,8 +9,15 @@ const module = await getQuickJS()
 const runtime = module.newRuntime()
 runtime.setMemoryLimit(64 * 1024 * 1024)
 runtime.setMaxStackSize(1024 * 1024)
-let deadline = Date.now() + input.timeoutMs
-runtime.setInterruptHandler(() => Date.now() >= deadline)
+let remainingMs = input.timeoutMs
+let deadline = 0
+runtime.setInterruptHandler(() => performance.now() >= deadline)
+
+function runWithBudget<T>(action: () => T): T {
+  const started = performance.now()
+  deadline = started + remainingMs
+  try { return action() } finally { remainingMs -= performance.now() - started }
+}
 const vm = runtime.newContext()
 const pending = new Map<number, QuickJSDeferredPromise>()
 let sequence = 0
@@ -26,7 +33,7 @@ function report(error: unknown): void {
 }
 
 function pump(): void {
-  const result = runtime.executePendingJobs()
+  const result = runWithBudget(() => runtime.executePendingJobs())
   if (result.error !== undefined) {
     const error: unknown = vm.dump(result.error)
     result.error.dispose()
@@ -52,10 +59,12 @@ try {
   })
   vm.setProp(vm.global, '__log', log)
   log.dispose()
-  const bootstrap = vm.evalCode(`
-    const tools = Object.freeze(Object.fromEntries(${JSON.stringify(input.capabilityIds)}.map(name => [name, async (args = {}) => JSON.parse(await __call(name, JSON.stringify(args)))])));
-    const console = Object.freeze({ log: (...args) => __log(args.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ')) });
-  `)
+  const bootstrap = runWithBudget(() => vm.evalCode(`
+    const tools = (call => Object.freeze(Object.fromEntries(${JSON.stringify(input.capabilityIds)}.map(name => [name, async (args = {}) => JSON.parse(await call(name, JSON.stringify(args)))]))))(globalThis.__call);
+    const console = (log => Object.freeze({ log: (...args) => log(args.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ')) }))(globalThis.__log);
+    delete globalThis.__call;
+    delete globalThis.__log;
+  `))
   vm.unwrapResult(bootstrap).dispose()
   port.on('message', (message: { id: number; value?: string; error?: string }) => {
     if (isFinished()) return
@@ -67,13 +76,13 @@ try {
     else deferred.reject(value)
     value.dispose()
     deferred.dispose()
-    deadline = Date.now() + input.timeoutMs
+
     pump()
   })
   // Strip an async function body so top-level await/return and erasable TS annotations work.
   const wrapped = `(async () => {\n${input.program}\n})()`
   const code = input.language === 'typescript' ? stripTypeScriptTypes(wrapped, { mode: 'transform' }) : wrapped
-  const result = vm.unwrapResult(vm.evalCode(code, 'program.js'))
+  const result = vm.unwrapResult(runWithBudget(() => vm.evalCode(code, 'program.js')))
   const settled = vm.resolvePromise(result)
   pump()
   const value = vm.unwrapResult(await settled)

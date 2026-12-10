@@ -15,17 +15,23 @@ export interface LocalProgram {
   execute(capabilityId: string, args: Json, ordinal: number, signal: AbortSignal): Promise<Json>
 }
 
+let activeWorkers = 0
+const maxWorkers = 8
+
 /** A fresh isolated interpreter per call. Only JSON crosses its tool bridge. */
 export async function runLocalProgram(input: LocalProgram): Promise<Json> {
   input.signal.throwIfAborted()
   if (Buffer.byteLength(input.program) > 262144) fail('PTC_INPUT_LIMIT', 400, 'Program exceeds 256 KiB.')
+  if (activeWorkers >= maxWorkers) fail('PTC_CAPACITY', 429, 'Local program workers are busy.')
   const controller = new AbortController()
   const abort = (): void => controller.abort(input.signal.reason)
-  input.signal.addEventListener('abort', abort, { once: true })
+
   const worker = new Worker(new URL(import.meta.url.endsWith('.ts') ? './ptc-worker.ts' : './ptc-worker.js', import.meta.url), {
     workerData: { program: input.program, language: input.language, capabilityIds: input.capabilityIds, timeoutMs: input.timeoutMs },
     execArgv: [], env: {}, resourceLimits: { maxOldGenerationSizeMb: 128, stackSizeMb: 4 }
   })
+  activeWorkers++
+  input.signal.addEventListener('abort', abort, { once: true })
   const pending = new Set<Promise<void>>()
   let count = 0
   let bridgeBytes = 0
@@ -108,7 +114,7 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
     unsubscribe?.()
     input.signal.removeEventListener('abort', abort)
     controller.abort(new Error('Local program finished.'))
-    await worker.terminate()
+    try { await worker.terminate() } finally { activeWorkers-- }
     await Promise.allSettled(pending)
   }
 }

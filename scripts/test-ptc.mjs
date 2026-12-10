@@ -53,8 +53,8 @@ test('syntax errors and runaway sync/async execution terminate without blocking 
 
 test('call budget and host allowlist cannot be bypassed through raw bridge', async () => {
   await assert.rejects(runLocalProgram({ ...base, maxToolCalls: 1, program: 'await tools.echo({}); await tools.echo({});' }), { code: 'PTC_CALL_LIMIT' })
-  await assert.rejects(runLocalProgram({ ...base, program: 'await __call("unassigned", "{}");' }), { code: 'CAPABILITY_NOT_LOADED' })
-  await assert.rejects(runLocalProgram({ ...base, capabilityIds: ['programmatic_tool_run'], program: 'await __call("programmatic_tool_run", "{}");' }), { code: 'CAPABILITY_NOT_LOADED' })
+  assert.deepEqual((await runLocalProgram({ ...base, program: 'return [typeof __call, typeof __log];' })).value, ['undefined', 'undefined'])
+  await assert.rejects(runLocalProgram({ ...base, capabilityIds: ['programmatic_tool_run'], program: 'await tools.programmatic_tool_run({});' }), { code: 'CAPABILITY_NOT_LOADED' })
 })
 
 test('large output and allocation fail explicitly rather than silently clip', async () => {
