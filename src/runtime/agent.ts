@@ -183,7 +183,7 @@ export class AgentRuntime {
     const snapshot = this.config.current
     const selected = this.gateway.resolve(string(agent.model), snapshot.config)
     const prepared = this.context.prepare(projectId, agentId, snapshot.config, selected.contextWindowTokens, selected.profile)
-    return this.#compact(projectId, agentId, null, prepared, snapshot, signal, focus, authorization)
+    return this.#compact(projectId, agentId, null, prepared, snapshot, signal, focus, authorization, { preemptible: false })
   }
 
   async compactIdle(projectId: string, agentId: string, settingsRevision: number, before: string, signal: AbortSignal, authorization: RunAuthority): Promise<void> {
@@ -208,7 +208,7 @@ export class AgentRuntime {
     let outcome: 'succeeded' | 'failed' | 'superseded' = 'succeeded'
     let errorCode: string | null = null
     try {
-      await this.#compact(projectId, agentId, null, prepared, snapshot, signal, undefined, authorization, claim.revision)
+      await this.#compact(projectId, agentId, null, prepared, snapshot, signal, undefined, authorization, { idleClaimRevision: claim.revision })
     } catch (error) {
       errorCode = error instanceof LensError ? error.code : 'IDLE_COMPACTION_FAILED'
       outcome = ['COMPACTION_SUPERSEDED', 'IDLE_COMPACTION_DISABLED', 'IDLE_COMPACTION_STALE'].includes(errorCode) ? 'superseded' : 'failed'
@@ -909,13 +909,14 @@ export class AgentRuntime {
     }
   }
 
-  async #compact(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority, idleClaimRevision?: number): Promise<Document> {
+  async #compact(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority,
+    { idleClaimRevision, preemptible = stepId === null }: { idleClaimRevision?: number; preemptible?: boolean } = {}): Promise<Document> {
     if (this.#closed) fail('RUNTIME_UNAVAILABLE', 503, 'Agent Runtime is closing.')
     const key = `${projectId}:${agentId}`
     if (this.#compactions.has(key)) fail('COMPACTION_IN_PROGRESS', 409, 'Compaction is already running for this Agent.')
     const controller = new AbortController()
     const finished = Promise.withResolvers<undefined>()
-    this.#compactions.set(key, { controller, finished: finished.promise, preemptible: stepId === null, idle: idleClaimRevision !== undefined,
+    this.#compactions.set(key, { controller, finished: finished.promise, preemptible, idle: idleClaimRevision !== undefined,
       ...(authorization === undefined ? {} : { clientId: authorization.clientId }) })
     const compactionSignal = AbortSignal.any([signal, controller.signal])
     try {
