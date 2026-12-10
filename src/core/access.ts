@@ -241,12 +241,14 @@ export class PairStore {
     })
   }
   /** Explicit local recovery command; routine pairing does not expose plaintext through Launcher. */
-  issueCredential(clientId: string, strongTrust: boolean): Promise<string> {
+  issueCredential(clientId: string, strongTrust: boolean, projectIds?: readonly string[]): Promise<string> {
     return this.#write(document => {
       const current = document.clients.find(record => record.client_id === clientId)
       if (current === undefined) fail('CLIENT_NOT_FOUND', 404, 'Connect the client first to register its identity.')
       const token = randomBytes(32).toString('base64url')
-      const next: PairRecord = { ...current, state: 'active', isVerified: true, strongTrust, credentialHash: tokenHash(token), permissions: strongTrust ? [...ACCESS_PERMISSIONS] : ['project.read'], auth_epoch: current.auth_epoch + 1, policy_revision: current.policy_revision + 1, auto_approve: false }
+      const next: PairRecord = { ...current, state: 'active', isVerified: true, strongTrust, credentialHash: tokenHash(token),
+        permissions: strongTrust ? [...ACCESS_PERMISSIONS] : ['project.read'], project_ids: projectIds ?? current.project_ids,
+        auth_epoch: current.auth_epoch + 1, policy_revision: current.policy_revision + 1, auto_approve: false }
       return { document: { ...document, revision: document.revision + 1, clients: document.clients.map(record => record.client_id === clientId ? next : record) }, result: token }
     })
   }

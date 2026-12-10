@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { test } from 'node:test'
 import { mkdtemp, readFile, writeFile, rm, realpath, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -60,6 +61,14 @@ test('Pair restores existing credentials after the identical valid file is resto
   await writeFile(f.pair.path, source)
   await f.pair.reload()
   assert.equal((await f.pair.authorize(f.headers, 'http', 'test')).strongTrust, true)
+})
+
+test('local credential recovery can narrow project scope independently of trust', async t => {
+  const f = await fixture(t)
+  const token = await f.pair.issueCredential(f.clientId, true, ['project'])
+  const recovered = await f.pair.authorize({ ...f.headers, authorization: `Bearer ${token}` }, 'http', 'test')
+  assert.deepEqual(recovered.authorization.projectIds, ['project'])
+  assert.equal(recovered.strongTrust, true)
 })
 
 test('a validated replacement that expands beyond capacity leaves the current document usable', async t => {
