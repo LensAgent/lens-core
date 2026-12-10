@@ -2957,7 +2957,8 @@ export class Store {
       // rows and the retained part of a partially locked group in place.
       const movable = new Set(current)
       const slots = this.#all('SELECT ordinal, turn_group_id FROM context_items WHERE agent_id = ? ORDER BY ordinal', agentId)
-        .filter((row) => movable.has(String(row.turn_group_id))).map((row) => Number(row.ordinal))
+        .map((row, position) => ({ group: String(row.turn_group_id), ordinal: Number(row.ordinal), position }))
+        .filter(row => movable.has(row.group))
       const groupSlots = this.#all('SELECT id, ordinal FROM context_turn_groups WHERE agent_id = ? ORDER BY ordinal', agentId)
         .filter((row) => movable.has(String(row.id))).map((row) => Number(row.ordinal))
       const offset = this.#nextOrdinal('context_items', 'agent_id', agentId)
@@ -2971,8 +2972,13 @@ export class Store {
       let slot = 0
       for (const [index, groupId] of turnGroupIds.entries()) {
         updateGroup.run(groupSlots[index], groupId)
-        for (const row of this.#all('SELECT id FROM context_items WHERE turn_group_id = ? ORDER BY turn_group_ordinal', groupId)) {
-          updateItem.run(slots[slot], now(), row.id)
+        const items = this.#all('SELECT id FROM context_items WHERE turn_group_id = ? ORDER BY turn_group_ordinal', groupId)
+        const last = slot + items.length - 1
+        if (items.length > 1 && slots[last]!.position - slots[slot]!.position !== items.length - 1) {
+          fail('CONTEXT_BOUNDARY_INVALID', 409, 'A reordered TurnGroup cannot span a locked Context boundary.')
+        }
+        for (const row of items) {
+          updateItem.run(slots[slot]!.ordinal, now(), row.id)
           slot += 1
         }
       }

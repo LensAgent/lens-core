@@ -1295,7 +1295,10 @@ test('reorder and public Fork remain valid when Compact splits a long TurnGroup'
   const full = f.store.contextSource(f.project.id, f.agent.id).items
   const movableGroups = [...new Set(full.filter(i => !i.locked).map(i => i.turn_group_id))]
     .filter(id => !full.some(i => i.turn_group_id === id && i.locked))
-  f.store.reorderContext(f.project.id, f.agent.id, movableGroups.reverse(), f.store.getAgent(f.project.id, f.agent.id).context_revision)
+  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  assert.throws(() => f.store.reorderContext(f.project.id, f.agent.id, [...movableGroups].reverse(), revision), { code: 'CONTEXT_BOUNDARY_INVALID' })
+  assert.deepEqual(f.store.contextSource(f.project.id, f.agent.id).items, full)
+  f.store.reorderContext(f.project.id, f.agent.id, movableGroups, revision)
   const boundary = full.find(i => i.kind === 'result').turn_group_id
   const fork = f.store.createContextFork(f.project.id, f.agent.id, { throughTurnGroupId: boundary, expectedContextRevision: f.store.getAgent(f.project.id, f.agent.id).context_revision, name: 'fork', model: 'openai/gpt-5', modelReasoningEffort: 'none' })
   assert.ok(fork)
