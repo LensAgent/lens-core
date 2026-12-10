@@ -1370,6 +1370,7 @@ export class Store {
 
   #stepRuntime(step: Document): Document {
     const state = step.state ?? null
+    const phase = this.#stepPhase(step)
     const outcome = typeof step.outcome === 'string' ? step.outcome : null
     const terminal: Readonly<Record<string, string>> = {
       success: 'COMPLETED', failed: 'FAILED', cancelled: 'CANCELLED', interrupted: 'INTERRUPTED'
@@ -1383,9 +1384,9 @@ export class Store {
       outcome,
       status: state === 'TERMINAL'
         ? terminal[outcome ?? ''] ?? 'FAILED'
-        : this.#stepPhase(step),
-      phase: this.#stepPhase(step),
-      stream_closed: this.#stepPhase(step) !== 'MODEL_STREAMING',
+        : phase,
+      phase,
+      stream_closed: phase !== 'MODEL_STREAMING',
       reactive_compaction_attempted: false,
       assistant_message_id: null,
       ended_at: null,
@@ -3714,10 +3715,11 @@ export class Store {
     const change: ChangeSet = {
       projectId,
       stateRevision: result.stateRevision,
-      changes: changes.map((entry) => {
+      changes: changes.flatMap((entry) => {
         const current = this.#describeChange(entry)
         const prior = before.get(`${entry.type}:${entry.id}`)
-        return current.change === 'deleted' && prior !== undefined ? { ...prior, change: 'deleted', revision: null } : current
+        if (current.change === 'deleted' && prior?.change === 'deleted') return []
+        return current.change === 'deleted' && prior !== undefined ? { ...prior, change: 'deleted' as const, revision: null } : current
       })
     }
     const scopes = new Set(change.changes.map(entry => typeof entry.task_id === 'string' ? `task:${entry.task_id}` : `project:${projectId}`))

@@ -567,7 +567,9 @@ export class AgentRuntime {
         return { attemptId, text, nativeCapabilities: manifestTools.map((entry) => entry.id), tools: toolBlocks.sort((left, right) => left.ordinal - right.ordinal), ...(response === undefined ? {} : { response }) }
       } catch (error) {
         lastError = error
-        this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', usage, code(error), observation.finish())
+        if (this.store.getAttempt(projectId, attemptId).state === 'RUNNING') {
+          this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', usage, code(error), observation.finish())
+        }
         if (contentStarted || signal.aborted) throw error
         if (!reactiveCompacted && contextLimit(error)) {
            await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
