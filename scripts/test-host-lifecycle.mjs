@@ -90,6 +90,21 @@ for (const mode of ['reject', 'hang']) test(`shutdown ${mode} still closes later
   assert.equal(logsClosed, true)
 })
 
+test('shutdown awaits durable Store close beyond the runtime drain budget', async t => {
+  const f = await fixture(t)
+  const runtime = await f.launch()
+  const storeClose = Store.prototype.close
+  let finished = false
+  t.mock.method(Store.prototype, 'close', async function () {
+    await delay(f.config.shutdown.graceMs + 25)
+    await storeClose.call(this)
+    finished = true
+  })
+  await runtime.close()
+  assert.equal(finished, true)
+  await (await f.launch()).close()
+})
+
 test('Pair file recovery clears the startup blocker through the existing watcher', async t => {
   const f = await fixture(t)
   f.config.shutdown.graceMs = 2000

@@ -136,6 +136,8 @@ test('local proxy eligibility and origin checks do not trust remote forwarded cl
   const relay = { host: '127.0.0.1:4317', 'x-forwarded-for': '127.0.0.1', 'x-forwarded-host': 'localhost:4173', 'x-forwarded-proto': 'http', origin: 'http://localhost:4173' }
   assert.equal(localPairingRequest('127.0.0.1', relay), true)
   assert.equal(assertRequestOrigin(relay, '127.0.0.1', false, '127.0.0.1'), true)
+  assert.equal(assertRequestOrigin({ ...relay, origin: 'https://localhost:4173' }, '127.0.0.1', false, '127.0.0.1'), false)
+  assert.equal(assertRequestOrigin({ ...relay, 'x-forwarded-proto': 'https', origin: 'https://localhost:4173' }, '127.0.0.1', false, '127.0.0.1'), true)
   assert.equal(localPairingRequest('192.0.2.1', relay), false)
   assert.equal(localPairingRequest('127.0.0.1', { ...relay, 'x-forwarded-for': '192.0.2.1' }), false)
   assert.equal(assertRequestOrigin({ ...relay, origin: 'https://example.invalid' }, '127.0.0.1', false, '127.0.0.1'), false)
