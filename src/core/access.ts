@@ -49,6 +49,9 @@ export interface PairStatus {
   readonly project_ids: readonly string[]
 }
 const CANDIDATE_LIFETIME = 10 * 60_000
+const MAX_PENDING_REQUESTS = 64
+const MAX_PAIR_BYTES = 1_048_576
+const MAX_PAIR_CLIENTS = 4096
 const OPERATOR_PERMISSIONS: readonly AccessPermission[] = ['project.read', 'project.write', 'run.start', 'run.cancel', 'file.read', 'file.write', 'process.execute', 'network.use']
 
 export class PairStore {
@@ -94,12 +97,13 @@ export class PairStore {
     this.#poll = setInterval(reload, 1000)
     this.#poll.unref()
   }
-  close(): void {
+  close(): Promise<void> {
     this.#watcher?.close()
     if (this.#poll !== undefined) clearInterval(this.#poll)
     this.#watcher = undefined
     this.#poll = undefined
     this.#candidates.clear()
+    return this.#writeTail
   }
   identify(headers: AccessHeaders): Identity {
     const kind = requiredHeader(headers, 'x-lens-client-kind')
@@ -180,7 +184,13 @@ export class PairStore {
         auth_epoch: current?.auth_epoch ?? 1, policy_revision: current?.policy_revision ?? 1,
         permissions, project_ids: projects, label: current?.label ?? null, first_seen_at: current?.first_seen_at ?? timestamp, last_seen_at: timestamp
       }
-      const clients = [...document.clients.filter(row => row.client_id !== client.clientId), next]
+      const clients = document.clients.filter(row => row.client_id !== client.clientId &&
+        !(row.state === 'pending' && row.request_expires_at !== null && Date.parse(row.request_expires_at) <= Date.now()
+          && row.auth_epoch === 1 && row.policy_revision === 1 && row.label === null))
+      if (clients.filter(row => row.state === 'pending' && row.request_expires_at !== null && Date.parse(row.request_expires_at) > Date.now()).length >= MAX_PENDING_REQUESTS) {
+        fail('PAIR_CAPACITY', 429, 'Too many pending pairing requests.')
+      }
+      clients.push(next)
       return { document: { ...document, revision: document.revision + 1, clients }, result: statusOf(client.clientId, 'pending', next) }
     }).then(result => { this.#candidates.delete(hash); return result })
   }
@@ -284,10 +294,16 @@ export class PairStore {
       const source = await readFile(this.path, 'utf8')
       const current = parsePair(source)
       const next = await operation(current)
-      if (next.document !== current) await writePairFile(this.path, serialize(next.document), async () => {
-        await next.beforeCommit?.()
-        if (await readFile(this.path, 'utf8') !== source) fail('CONFIG_CONFLICT', 409, 'The pairing file changed during the update.')
-      })
+      if (next.document !== current) {
+        const serialized = serialize(next.document)
+        if (next.document.clients.length > MAX_PAIR_CLIENTS || Buffer.byteLength(serialized) > MAX_PAIR_BYTES) {
+          fail('PAIR_CAPACITY', 409, 'The update exceeds pairing storage capacity.')
+        }
+        await writePairFile(this.path, serialized, async () => {
+          await next.beforeCommit?.()
+          if (await readFile(this.path, 'utf8') !== source) fail('CONFIG_CONFLICT', 409, 'The pairing file changed during the update.')
+        })
+      }
       await this.reload()
       return next.result
     }))
@@ -302,10 +318,10 @@ function statusOf(clientId: string, status: PairStatus['status'], record?: PairR
   return { client_id: clientId, status, request_id: candidate?.requestId ?? record?.request_id ?? null, expires_at: candidate === undefined ? record?.request_expires_at ?? null : new Date(candidate.expiresAt).toISOString(), auth_epoch: record?.auth_epoch ?? 0, policy_revision: record?.policy_revision ?? 0, permissions: status === 'active' ? record?.permissions ?? [] : [], project_ids: status === 'active' ? record?.project_ids ?? [] : [] }
 }
 function parsePair(source: string): PairDocument {
-  if (Buffer.byteLength(source) > 1_048_576) fail('PAIR_FILE_CAPACITY', 503, 'The pair file reached its size limit.')
+  if (Buffer.byteLength(source) > MAX_PAIR_BYTES) fail('PAIR_FILE_CAPACITY', 503, 'The pair file reached its size limit.')
   let value: unknown
   try { value = JSON.parse(source) } catch { fail('PAIR_FILE_INVALID', 503, 'The pair file is not valid JSON.') }
-  if (!isRecord(value) || !Array.isArray(value.clients) || value.clients.length > 4096) fail('PAIR_FILE_INVALID', 503, 'The pair file is invalid.')
+  if (!isRecord(value) || !Array.isArray(value.clients) || value.clients.length > MAX_PAIR_CLIENTS) fail('PAIR_FILE_INVALID', 503, 'The pair file is invalid.')
   if (value.schema_version !== undefined && value.schema_version !== 2) fail('PAIR_FILE_INVALID', 503, 'The pair file version is unsupported.')
   const clients = value.clients.map(pairRecord)
   if (new Set(clients.map(record => record.client_id)).size !== clients.length) fail('PAIR_FILE_INVALID', 503, 'Duplicate client identities.')
