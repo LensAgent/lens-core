@@ -62,6 +62,20 @@ test('Pair restores existing credentials after the identical valid file is resto
   assert.equal((await f.pair.authorize(f.headers, 'http', 'test')).strongTrust, true)
 })
 
+test('a validated replacement that expands beyond capacity leaves the current document usable', async t => {
+  const f = await fixture(t)
+  const before = await f.pair.document()
+  const proposed = JSON.parse(before.content)
+  const client = proposed.clients[0]
+  client.project_ids = Array.from({ length: 9500 }, (_, i) => `project-${i}-${'a'.repeat(91)}`)
+  assert.ok(Buffer.byteLength(JSON.stringify(proposed)) < 1_048_576)
+  assert.ok(Buffer.byteLength(JSON.stringify(proposed, null, 2)) > 1_048_576)
+  await assert.rejects(f.pair.replace(JSON.stringify(proposed), before.file_digest, f.headers), { code: 'PAIR_CAPACITY' })
+  assert.deepEqual(await f.pair.document(), before)
+  assert.equal((await f.pair.authorize(f.headers, 'http', 'test')).strongTrust, true)
+  assert.deepEqual(f.revoked, [])
+})
+
 test('managed configuration staging preserves an intervening administrator edit', async t => {
   const f = await fixture(t)
   const path = join(f.root, 'extra.json')
