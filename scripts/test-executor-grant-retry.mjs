@@ -30,7 +30,7 @@ async function fixture(t, mode) {
     revokeScope: handler('revokeScope', (call, reply) => reply(null, { scope_epoch: call.request.scope_epoch, executor_boot_id: 'fixture-boot' })),
     installGrant: handler('installGrant', (call, reply) => {
       observed.grants.push(call.request)
-      reply(null, { grant_id: `grant-${++observed.installations}`, executor_boot_id: 'fixture-boot', expires_at_ms: call.request.expires_at_ms })
+      reply(null, { grant_id: `grant-${++observed.installations}`, executor_boot_id: 'fixture-boot', ttl_ms: call.request.ttl_ms })
     }),
     readPdf: handler('readPdf', (call, reply) => {
       observed.pdfReads.push({ request: call.request, grant: call.metadata.get('x-lens-grant-id') })

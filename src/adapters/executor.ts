@@ -341,14 +341,15 @@ export class ExecutorClient implements CapabilityAdapter {
       protected_paths: this.#protectedPaths, protected_directories: this.#protectedDirectories }
     const key = JSON.stringify(grantRequest)
     let lease = this.#leases.get(key)
-    if (!lease || lease.expiresAt <= Date.now() + 5000) {
-      for (const [cachedKey, cached] of this.#leases) if (cached.expiresAt <= Date.now()) this.#leases.delete(cachedKey)
+    if (!lease || lease.expiresAt <= performance.now() + 5000) {
+      for (const [cachedKey, cached] of this.#leases) if (cached.expiresAt <= performance.now()) this.#leases.delete(cachedKey)
       if (this.#scopes.get(scope) !== epoch) {
         await this.#rawCall('revokeScope', { scope_id: scope, scope_epoch: epoch }, 5000, signal)
         this.#scopes.set(scope, epoch)
       }
       let installed: Readonly<Record<string, unknown>>
-      try { installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, expires_at_ms: Date.now() + 25000 }, 5000, signal)) }
+      let sentAt = performance.now()
+      try { installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, ttl_ms: 25000 }, 5000, signal)) }
       catch (error) {
         if (!(error instanceof ExecutorCallError) || !/EXECUTOR_BOOT_CHANGED|SCOPE_NOT_SYNCHRONIZED/u.test(error.message)) throw error
         this.#scopes.clear(); this.#leases.clear()
@@ -357,9 +358,10 @@ export class ExecutorClient implements CapabilityAdapter {
         if (current) checkAuthority(current)
         await this.#rawCall('revokeScope', { scope_id: scope, scope_epoch: epoch }, 5000, signal)
         this.#scopes.set(scope, epoch)
-        installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, expires_at_ms: Date.now() + 25000 }, 5000, signal))
+        sentAt = performance.now()
+        installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, ttl_ms: 25000 }, 5000, signal))
       }
-      lease = { id: string(installed.grant_id), scope, epoch, ...(current === undefined ? {} : { authority: current }), permission, projectId, expiresAt: Number(installed.expires_at_ms) }
+      lease = { id: string(installed.grant_id), scope, epoch, ...(current === undefined ? {} : { authority: current }), permission, projectId, expiresAt: grantDeadline(sentAt, installed.ttl_ms) }
       this.#leases.set(key, lease)
     }
     const metadata = audit?.clone() ?? new grpc.Metadata()
@@ -372,8 +374,9 @@ export class ExecutorClient implements CapabilityAdapter {
       renewing = true
       void (async () => {
         if (activeLease.authority && checkAuthority(activeLease.authority).policyRevision !== epoch) fail('AUTHORIZATION_CHANGED', 403, 'Execution authority changed.')
-        const renewed = object(await this.#rawCall('renewGrant', { grant_id: activeLease.id, scope_epoch: epoch, expires_at_ms: Date.now() + 25000 }, 5000, combined))
-        activeLease.expiresAt = Number(renewed.expires_at_ms)
+        const sentAt = performance.now()
+        const renewed = object(await this.#rawCall('renewGrant', { grant_id: activeLease.id, scope_epoch: epoch, ttl_ms: 25000 }, 5000, combined))
+        activeLease.expiresAt = grantDeadline(sentAt, renewed.ttl_ms)
       })().catch((error: unknown) => controller.abort(error)).finally(() => { renewing = false })
     }, 10000)
     timer.unref()
@@ -497,6 +500,13 @@ function invocationMetadata(invocation: CapabilityInvocation): grpc.Metadata {
   if (invocation.agentId !== null) audit.set('x-lens-agent-id', invocation.agentId)
   if (invocation.taskId !== undefined) audit.set('x-lens-task-id', invocation.taskId)
   return audit
+}
+
+function grantDeadline(sentAt: number, ttl: unknown): number {
+  if (typeof ttl !== 'number' || !Number.isSafeInteger(ttl) || ttl <= 0 || ttl > 30000) {
+    fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Executor returned an invalid grant lifetime.')
+  }
+  return sentAt + ttl
 }
 
 const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, patch_file: 262144, grep: 2097152 }
