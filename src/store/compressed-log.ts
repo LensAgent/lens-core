@@ -71,10 +71,10 @@ export async function assertCompressedLogFile(path: string): Promise<void> {
   } finally { await file.close() }
 }
 
-export async function scanCompressedLog(path: string, consume: (bytes: Buffer, block: number) => void | Promise<void>, maximumBytes = Number.MAX_SAFE_INTEGER, observe = true, firstBlock = LOG_MAGIC.length): Promise<{ rawBytes: number; incompleteTail: boolean }> {
+export async function scanCompressedLog(path: string, consume: (bytes: Buffer, block: number) => void | Promise<void>, maximumBytes = Number.MAX_SAFE_INTEGER, observe = true, firstBlock = LOG_MAGIC.length, handle?: FileHandle): Promise<{ rawBytes: number; incompleteTail: boolean }> {
   const finish = observe ? beginStorageAccess(path) : () => {}
   try {
-  const file = await open(path, 'r')
+  const file = handle ?? await open(path, 'r')
   try {
     // Snapshot the physical end so concurrent appends cannot change this read's boundary.
     const size = (await file.stat()).size
@@ -108,7 +108,7 @@ export async function scanCompressedLog(path: string, consume: (bytes: Buffer, b
       position += compressedLength
     }
     return { rawBytes, incompleteTail: false }
-  } finally { await file.close() }
+  } finally { if (!handle) await file.close() }
   } finally { finish() }
 }
 
@@ -135,7 +135,7 @@ export async function readCompressedLines(path: string, maximumBytes: number) {
 export interface LogPosition { block: number; offset: number }
 
 export async function scanCompressedLines(path: string, consume: (line: string, bytes: number, position: LogPosition) => void, maximumLineBytes: number,
-  from?: LogPosition): Promise<{ rawBytes: number; incompleteTail: boolean }> {
+  from?: LogPosition, handle?: FileHandle): Promise<{ rawBytes: number; incompleteTail: boolean }> {
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   let pending: Buffer[] = []
   let pendingBytes = 0
@@ -159,7 +159,7 @@ export async function scanCompressedLines(path: string, consume: (line: string, 
       pendingBytes = 0
       offset = newline + 1
     }
-  }, Number.MAX_SAFE_INTEGER, true, from?.block)
+  }, Number.MAX_SAFE_INTEGER, true, from?.block, handle)
   return { rawBytes: state.rawBytes, incompleteTail: state.incompleteTail || pendingBytes > 0 }
 }
 
