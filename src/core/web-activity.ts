@@ -28,8 +28,8 @@ export function webActivity(response: ModelResponse | undefined) {
         if (typeof entry === 'object' && entry !== null && 'url' in entry && typeof entry.url === 'string') add(entry.url, entry.url, `${part.toolCallId}:${index}`)
       }
     }
-    const input = part.input as { query?: unknown }
-    return [{ call_id: part.toolCallId, mode: 'native' as const, query: typeof input.query === 'string' ? input.query : resultQuery,
+    const input = part.input as { query?: unknown } | null | undefined
+    return [{ call_id: part.toolCallId, mode: 'native' as const, query: typeof input?.query === 'string' ? input.query : resultQuery,
       status: output === undefined ? 'incomplete' : output.type === 'error-json' || output.type === 'error-text' ? 'failed' : 'completed' }]
   })
   return { searches, sources: [...sources.values()] }
