@@ -9,6 +9,7 @@ import Database from 'better-sqlite3'
 import { EventBus } from '../src/runtime/events.ts'
 import { compressBytesAsync, decodeText } from '../src/store/compression.ts'
 import { openDatabase } from '../src/store/database.ts'
+import { EventLog } from '../src/store/event-log.ts'
 import { Store } from '../src/store/store.ts'
 
 async function fixture(t, options = {}) {
@@ -17,7 +18,8 @@ async function fixture(t, options = {}) {
   let db = openDatabase(root, 'test.db')
   const events = new EventBus('storage', { maxBufferedEvents: 100, maxBufferedBytes: 100000 }, () => 0)
   const settings = { idleMs: 100, intervalMs: 0, batchRows: 1024, now: () => clock, ...options }
-  let store = new Store(db, events, undefined, undefined, settings)
+  const mirror = options.mirror ? new EventLog(root, 'events.zlog', false) : undefined
+  let store = new Store(db, events, mirror, undefined, settings)
   const project = store.createProject('temperature', [root])
   function create(name) {
     const task = store.createTask(project.id, name)
@@ -37,6 +39,13 @@ async function fixture(t, options = {}) {
     async reopen() { await store.close(); db = openDatabase(root, 'test.db'); store = new Store(db, events, undefined, undefined, settings) }
   }
 }
+
+test('physical cooling leaves the business event mirror empty', async t => {
+  const f = await fixture(t, { mirror: true })
+  f.setClock(101)
+  assert.ok((await f.maintain()).cooled > 0)
+  assert.deepEqual(f.db.prepare('SELECT * FROM mirror_changes').all(), [])
+})
 
 test('first scope access after restart uses persisted indexed cold metadata instead of payload scans', async t => {
   const f = await fixture(t)

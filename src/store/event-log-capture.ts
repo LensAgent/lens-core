@@ -9,15 +9,23 @@ export interface CapturedRows {
 
 /** TEMP tables and triggers live on the Store connection and roll back with its transaction. */
 export class EventLogCapture {
+  #physicalUpdate = false
+
   constructor(readonly database: Sqlite) {
+    database.function('mirror_business_update', () => Number(!this.#physicalUpdate))
     database.exec(`CREATE TEMP TABLE mirror_changes (name TEXT, rid INTEGER, PRIMARY KEY(name, rid)) WITHOUT ROWID;
       INSERT INTO mirror_changes VALUES ('', 0);`)
     for (const table of STATE_TABLES) {
       const remember = (row: 'old' | 'new') => `INSERT INTO mirror_changes VALUES ('${table}', ${row}.rowid) ON CONFLICT DO NOTHING;`
       database.exec(`CREATE TEMP TRIGGER mirror_insert_${table} AFTER INSERT ON main.${table} BEGIN ${remember('new')} END;
         CREATE TEMP TRIGGER mirror_delete_${table} AFTER DELETE ON main.${table} BEGIN ${remember('old')} END;
-        CREATE TEMP TRIGGER mirror_update_${table} AFTER UPDATE ON main.${table} BEGIN ${remember('old')} ${remember('new')} END;`)
+        CREATE TEMP TRIGGER mirror_update_${table} AFTER UPDATE ON main.${table} WHEN mirror_business_update() BEGIN ${remember('old')} ${remember('new')} END;`)
     }
+  }
+
+  physicalUpdate<T>(update: () => T): T {
+    this.#physicalUpdate = true
+    try { return update() } finally { this.#physicalUpdate = false }
   }
 
   capture(): CapturedRows {

@@ -247,13 +247,14 @@ export class Store {
         continue
       }
       if (warm === undefined && this.#clock() - latest.time < this.#idleMs) continue
-      const changed = this.#database.transaction(() => {
+      const update = this.#database.transaction(() => {
         const changed = this.#database.prepare(`UPDATE ${field.table} SET ${field.column} = ? WHERE rowid = ? AND ${field.column} IS ?
         AND rowid IN (SELECT p.rowid FROM ${source} WHERE (${field.scope}) = ?)`)
         .run(replacement, cursor.rowid, expected, scope).changes
         if (changed !== 0 && warm === undefined) this.#database.prepare('INSERT OR IGNORE INTO storage_cold_scopes(scope) VALUES (?)').run(scope)
         return changed
-      })()
+      })
+      const changed = this.#mirror ? this.#mirror.physicalUpdate(() => update()) : update()
       if (changed !== 0) {
         if (warm === undefined) result.cooled++
         else result.warmed++
