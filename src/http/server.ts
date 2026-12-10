@@ -1081,7 +1081,7 @@ function refreshCapabilities(dependencies: Dependencies, projectId: string, agen
 
 async function streamEvents(dependencies: Dependencies, context: RequestContext | undefined, reply: FastifyReply): Promise<void> {
   if (context === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted ingress is missing.')
-  if (reply.raw.destroyed || reply.request.raw.aborted) return
+  if (reply.raw.destroyed || reply.request.socket.destroyed) return
   const configReader = context.ingress.authorization?.permissions.includes('config.read') === true
   const subscription = dependencies.events.subscribe(context.ingress.clientId, context.projectId, configReader)
   const controller = new AbortController()
@@ -1799,7 +1799,7 @@ function clientSignal(request: FastifyRequest, reply: FastifyReply): AbortSignal
   request.raw.once('aborted', abort)
   reply.raw.once('close', abort)
   reply.raw.once('finish', dispose)
-  if (request.raw.aborted || reply.raw.destroyed) abort()
+  if (request.socket.destroyed || reply.raw.destroyed) abort()
   return controller.signal
 }
 

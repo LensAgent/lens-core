@@ -13,8 +13,8 @@ export class ConfigFiles {
   async list(): Promise<readonly string[]> {
     const entries = await readdir(this.directory, { withFileTypes: true })
     const paths = typeof this.reserved === 'function' ? this.reserved() : this.reserved
-    const protectedFiles = await Promise.all(paths.map(path => stat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return undefined
+    const protectedFiles = await Promise.all(paths.map(path => stat(path, { bigint: true }).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined
       throw error
     })))
     const listed: string[] = []
