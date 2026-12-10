@@ -60,8 +60,9 @@ export class WebAdapter implements CapabilityAdapter {
     try { content = new TextDecoder(charset, { fatal: true }).decode(response.bytes) }
     catch { return fail('WEB_FETCH_ENCODING', 422, 'Response cannot be decoded using its declared text encoding.') }
     const html = mediaType === 'text/html' || mediaType === 'application/xhtml+xml'
-    const status = html ? pageStatus(content) : content.trim() === '' ? 'empty' : 'ok'
-    if (html && format !== 'html') content = htmlContent(content, format, response.url)
+    const document = html ? boundedDocument(content) : undefined
+    const status = document ? pageStatus(document, content) : content.trim() === '' ? 'empty' : 'ok'
+    if (document && format !== 'html') content = extractContent(document.children, format, response.url)
     const long = content.length > 12000
     const preview = long ? content.slice(0, 12000).replace(/[\uD800-\uDBFF]$/u, '') : content
     return { contentFormat: 'structured', capture: 'complete',
@@ -193,13 +194,27 @@ export function searchContent(body: string): string {
   return fail('WEB_SEARCH_RESPONSE_INVALID', 502, 'Search service returned no valid tool result.')
 }
 
-export function htmlContent(html: string, format: string, baseUrl?: string): string {
+function boundedDocument(html: string): ReturnType<typeof parseDocument> {
   const document = parseDocument(html)
-  const main = DomUtils.findOne(node => node.name === 'main' || node.name === 'article', document.children)
-  const roots = main === null ? document.children : [main]
+  type Node = typeof document.children[number]
+  const visit = (nodes: readonly Node[], depth: number): void => {
+    if (depth > 128) fail('WEB_FETCH_LIMIT', 422, 'HTML nesting exceeds the page extraction limit.')
+    for (const node of nodes) if ('children' in node) visit(node.children, depth + 1)
+  }
+  visit(document.children, 0)
+  return document
+}
+
+export function htmlContent(html: string, format: string, baseUrl?: string): string {
+  return extractContent(boundedDocument(html).children, format, baseUrl)
+}
+
+function extractContent(children: ReturnType<typeof parseDocument>['children'], format: string, baseUrl?: string): string {
+  const main = DomUtils.findOne(node => node.name === 'main' || node.name === 'article', children)
+  const roots = main === null ? children : [main]
   if (format === 'markdown') {
     if (baseUrl !== undefined) {
-      for (const node of DomUtils.findAll(node => node.name === 'a' || node.name === 'img', document.children)) {
+      for (const node of DomUtils.findAll(node => node.name === 'a' || node.name === 'img', roots)) {
         const attribute = node.name === 'a' ? 'href' : 'src'
         const value = node.attribs[attribute]
         if (value === undefined) continue
@@ -222,8 +237,7 @@ export function htmlContent(html: string, format: string, baseUrl?: string): str
 }
 
 /** Recognize concrete gate signals; ordinary pages are never rejected just for mentioning login or JavaScript. */
-function pageStatus(html: string): 'ok' | 'requires_auth' | 'blocked' | 'requires_render' | 'empty' {
-  const document = parseDocument(html)
+function pageStatus(document: ReturnType<typeof parseDocument>, html: string): 'ok' | 'requires_auth' | 'blocked' | 'requires_render' | 'empty' {
   const title = DomUtils.findOne(node => node.name === 'title', document.children)
   const heading = title === null ? '' : DomUtils.textContent(title).trim().toLowerCase()
   const hasBody = DomUtils.findOne(node => node.name === 'main' || node.name === 'article', document.children) !== null
@@ -232,7 +246,7 @@ function pageStatus(html: string): 'ok' | 'requires_auth' | 'blocked' | 'require
   if (/^(?:just a moment|verify you are human|access denied|security verification|安全验证)/u.test(heading) &&
     /(?:captcha|challenge-platform|cf-chl-)/iu.test(html)) return 'blocked'
   const body = DomUtils.findOne(node => node.name === 'body', document.children)
-  const visible = htmlContent(body === null ? html : render(body), 'text')
+  const visible = extractContent(body === null ? document.children : [body], 'text')
   if (visible.length > 0) return 'ok'
   return DomUtils.findOne(node => node.name === 'script', document.children) === null ? 'empty' : 'requires_render'
 }

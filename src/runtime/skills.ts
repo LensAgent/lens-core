@@ -1,7 +1,7 @@
 import { skillOutput } from './tool-outputs.js'
 import { structuredOutput } from './tool-schema.js'
 import { skillInput } from './tool-inputs.js'
-import { type BigIntStats, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { type BigIntStats, closeSync, lstatSync, openSync, readSync, readdirSync, realpathSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -69,11 +69,25 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
         let sourceInfo: SkillSource = { workspace_index: index + 1, path: relative(workspace, source).replaceAll(sep, '/') }
         let capability: RegisteredCapability | undefined
         try {
-          if (!observe(source)?.isFile()) continue
+          const info = observe(source)
+          if (!info?.isFile()) continue
+          if (info.size > 262144n) throw new Error('Skill instructions exceed 256 KiB.')
           const canonical = realpathSync(source)
           if (!inside(workspace, canonical) || excluded(canonical)) continue
           sourceInfo = { workspace_index: index + 1, path: relative(workspace, canonical).replaceAll(sep, '/') }
-          const content = readFileSync(canonical, 'utf8').trim()
+          const fd = openSync(canonical, 'r')
+          let content: string
+          try {
+            const bytes = Buffer.alloc(Number(info.size) + 1)
+            let offset = 0
+            while (offset < bytes.length) {
+              const read = readSync(fd, bytes, offset, bytes.length - offset, null)
+              if (read === 0) break
+              offset += read
+            }
+            if (offset !== Number(info.size)) throw new Error('Skill instructions changed while reading.')
+            content = bytes.toString('utf8', 0, offset).trim()
+          } finally { closeSync(fd) }
           const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(content)
           if (/^---\r?\n/u.test(content) && frontmatter === null) throw new Error('Skill frontmatter is incomplete.')
           const metadata: unknown = frontmatter === null ? {} : parse(frontmatter[1] ?? '')
@@ -151,17 +165,21 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
 
 function skillFiles(root: string): { readonly files: readonly string[]; readonly file_list_truncated: boolean } {
   const files: string[] = []
-  const visit = (path: string): void => {
+  let remainingDirectories = 256
+  let truncated = false
+  const visit = (path: string, depth: number): void => {
+    if (depth > 32 || remainingDirectories === 0) { truncated = true; return }
+    remainingDirectories--
     for (const entry of readdirSync(path, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
-      if (files.length > 10) return
+      if (files.length > 10 || truncated) return
       if (entry.isSymbolicLink()) continue
       const target = resolve(path, entry.name)
-      if (entry.isDirectory()) visit(target)
+      if (entry.isDirectory()) visit(target, depth + 1)
       else if (entry.isFile() && target !== resolve(root, 'SKILL.md')) files.push(relative(root, target).replaceAll(sep, '/'))
     }
   }
-  visit(root)
-  return { files: files.slice(0, 10), file_list_truncated: files.length > 10 }
+  visit(root, 0)
+  return { files: files.slice(0, 10), file_list_truncated: truncated || files.length > 10 }
 }
 
 function signature(info: BigIntStats): string {
