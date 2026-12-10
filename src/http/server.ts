@@ -1420,9 +1420,13 @@ function batchRead(
 ): Readonly<Record<string, Json>> {
   const items: Json[] = []
   const missing: string[] = []
-  for (const id of strings(body(request)[field], field)) {
+  let bytes = 0
+  for (const id of new Set(strings(body(request)[field], field))) {
     try {
-      items.push(read(id))
+      const item = read(id)
+      bytes += Buffer.byteLength(JSON.stringify(item))
+      if (bytes > 8 * 1024 * 1024) fail('BATCH_RESPONSE_LIMIT', 413, 'Batch data exceeds 8 MiB. Request fewer items or use the individual read route.')
+      items.push(item)
     } catch (error) {
       if (error instanceof LensError && error.status === 404) missing.push(id)
       else throw error
@@ -1590,7 +1594,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path.endsWith('/results/:result_id/include')) return objectSchema({ agent_id: stringSchema, expected_context_revision: revisionSchema }, ['agent_id', 'expected_context_revision'])
   if (path.endsWith('/batch')) {
     const field = batchIdField(path)
-    return objectSchema({ [field]: stringArraySchema }, [field])
+    return objectSchema({ [field]: { ...stringArraySchema, maxItems: 128, items: { ...stringSchema, maxLength: 256 } } }, [field])
   }
   if (path.endsWith('/subagents')) return objectSchema({
     name: stringSchema,
