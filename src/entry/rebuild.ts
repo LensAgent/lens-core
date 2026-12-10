@@ -41,6 +41,7 @@ const restore = database.transaction(() => {
       const rowRecord = row as Readonly<Record<string, Json>>
       // Version 3 snapshots contain the retired Agent binding; Calls retain their historical Workspace.
       const columns = Object.keys(rowRecord).filter(column => table !== 'agents' || column !== 'workspace_id')
+      if (columns.length === 0) throw new Error(`Event Log table ${table} contains an empty row.`)
       if (columns.some((column) => !allowedColumns.has(column))) throw new Error(`Event Log table ${table} contains an unknown column.`)
       database.prepare(`INSERT INTO ${table}(${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`).run(...columns.map((column) => {
         const value = scalar(rowRecord[column])
@@ -65,7 +66,7 @@ process.stdout.write(`rebuilt ${output} at revision ${latest?.revision ?? 0}\n`)
 function argument(name: string): string {
   const index = process.argv.indexOf(name)
   const value = process.argv[index + 1]
-  if (index < 0 || value === undefined) throw new Error(`${name} is required.`)
+  if (index < 0 || !value?.trim() || value.startsWith('--')) throw new Error(`${name} is required.`)
   return value
 }
 

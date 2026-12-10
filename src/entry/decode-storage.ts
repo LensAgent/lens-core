@@ -1,4 +1,4 @@
-import { open, readFile } from 'node:fs/promises'
+import { open, readFile, unlink } from 'node:fs/promises'
 import { LOG_MAGIC, scanCompressedLog } from '../store/compressed-log.js'
 import { decompressBytes, MAX_DATABASE_PAYLOAD_BYTES } from '../store/compression.js'
 import { OBJECT_MAGIC, scanStoredObject } from '../store/stored-object.js'
@@ -19,6 +19,7 @@ try {
 } finally { await source.close() }
 
 const destination = output === undefined ? undefined : await open(output, 'wx', 0o600)
+let completed = false
 try {
   const write = async (bytes: Buffer): Promise<void> => {
     if (destination !== undefined) await destination.writeFile(bytes)
@@ -34,4 +35,8 @@ try {
     }
   } else if (object) await scanStoredObject(input, MAX_DATABASE_PAYLOAD_BYTES, write)
   else await write(decompressBytes(await readFile(input), MAX_DATABASE_PAYLOAD_BYTES))
-} finally { await destination?.close() }
+  completed = true
+} finally {
+  await destination?.close()
+  if (!completed && output !== undefined) await unlink(output)
+}
