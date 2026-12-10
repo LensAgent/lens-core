@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, normalize, resolve, win32 } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, normalize, resolve, win32 } from 'node:path'
+import { writePairFile as writeManagedFile } from '../core/pair-file.js'
 import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv'
 import { canonicalize } from 'json-canonicalize'
 import { parse, type ParseError } from 'jsonc-parser'
@@ -153,16 +154,11 @@ export class ConfigRuntime {
       const currentSource = await readFile(this.path, 'utf8')
       if (expectedFileDigest !== hash(currentSource)) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
       this.parse(source)
-      const staging = `${this.path}.staging`
-      await mkdir(staging, { recursive: true, mode: 0o700 })
-      const temporary = join(staging, `${process.pid}.${randomUUID()}.tmp`)
-      try {
-        await writeFile(temporary, source, { encoding: 'utf8', mode: 0o600 })
+      await writeManagedFile(this.path, source, async () => {
         await authorize()
         if (expectedFileDigest !== hash(await readFile(this.path, 'utf8'))) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
-        await rename(temporary, this.path)
-        return await this.load()
-      } finally { await rm(temporary, { force: true }) }
+      })
+      return await this.load()
     })
     this.#reloadTail = operation.then(() => undefined, () => undefined)
     return operation
@@ -259,6 +255,9 @@ function semanticIssues(config: HarnessConfig): Json[] {
   const profiles = new Set(Object.keys(config.modelHarnessProfiles ?? {}))
   for (const [providerId, provider] of Object.entries(config.providers)) {
     if (!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(providerId)) issue(`/providers/${providerId}`, 'Provider ID is invalid.')
+    for (const [name, value] of Object.entries(provider.options.headers ?? {})) {
+      if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u.test(name) || hasControl(value)) issue(`/providers/${providerId}/options/headers`, 'Provider header name or value is invalid.')
+    }
     if (provider.adapter === '@ai-sdk/openai-compatible' && provider.options.baseURL === undefined) issue(`/providers/${providerId}/options/baseURL`, 'OpenAI-compatible providers require baseURL.')
     if (provider.adapter === '@ai-sdk/google' && provider.reasoningEfforts?.some(value => !isGoogleReasoningLevel(value))) {
       issue(`/providers/${providerId}/reasoningEfforts`, `Google reasoning levels must be one of: ${googleReasoningLevels.join(', ')}.`)
@@ -332,8 +331,12 @@ function semanticIssues(config: HarnessConfig): Json[] {
     }
   }
   if (config.tls.enabled && (config.tls.certFile === null || config.tls.keyFile === null)) issue('/tls', 'TLS requires certFile and keyFile.')
-  const executorTls = config.executor.tls
-  if (executorTls?.enabled === true && ((executorTls.certFile === undefined) !== (executorTls.keyFile === undefined))) issue('/executor/tls', 'Executor client certificate and key must be configured together.')
+  const loopbackEndpoint = /^(?:localhost|127\.0\.0\.1|\[::1\]):\d+$/u
+  if (config.localExecutor && !loopbackEndpoint.test(config.localExecutor.address)) issue('/localExecutor/address', 'The local Executor requires a loopback address.')
+  for (const [path, endpoint] of [['/executor', config.executor] as const, ...Object.entries(config.executors ?? {}).map(([id, value]) => [`/executors/${id}`, value] as const)]) {
+    if (!loopbackEndpoint.test(endpoint.address) && endpoint.tls?.enabled !== true) issue(path, 'Remote Executors require TLS.')
+    if (endpoint.tls?.enabled && ((endpoint.tls.certFile === undefined) !== (endpoint.tls.keyFile === undefined))) issue(path, 'Executor client certificate and key must be configured together.')
+  }
   if (config.historyRetention.purgeMode === 'after_days' && config.historyRetention.purgeArchivedAfterDays === null) issue('/historyRetention', 'Automatic purge requires purgeArchivedAfterDays.')
   if (config.snapshot.pageSizeMax > 500 || config.snapshot.pageSizeDefault > config.snapshot.pageSizeMax) issue('/snapshot', 'Snapshot page sizes are inconsistent or exceed 500.')
   const projection = config.contextProjection
@@ -341,7 +344,7 @@ function semanticIssues(config: HarnessConfig): Json[] {
   if (projection?.microcompact !== undefined && projection.microcompact.projectedTokens > projection.microcompact.triggerTokens) issue('/contextProjection/microcompact', 'Projected tokens exceed the trigger.')
   if (projection?.contextCollapse !== undefined && projection.contextCollapse.projectedTokens > projection.contextCollapse.triggerTokens) issue('/contextProjection/contextCollapse', 'Projected tokens exceed the trigger.')
   const logPath = config.observability?.logs?.path
-  if (logPath !== undefined && (isAbsolute(logPath) || normalize(logPath).split(/[\\/]/u).includes('..'))) issue('/observability/logs/path', 'Log path must stay inside the project root.')
+  if (logPath !== undefined && (isAbsolute(logPath) || win32.parse(logPath).root !== '' || normalize(logPath).split(/[\\/]/u).includes('..'))) issue('/observability/logs/path', 'Log path must stay inside the project root.')
   for (const field of ['extraRoots', 'exclude'] as const) {
     for (const [index, path] of (config.skills?.[field] ?? []).entries()) {
       if (isAbsolute(path) || win32.isAbsolute(path) || /^[A-Za-z]:/u.test(path) || path.split(/[\\/]/u).includes('..') || hasControl(path)) {

@@ -1,5 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { lstat, readFile, readdir, stat, rename, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { lstat, readFile, readdir, stat } from 'node:fs/promises'
+import { writePairFile as writeManagedFile } from '../core/pair-file.js'
 import { dirname, resolve } from 'node:path'
 import { parse, type ParseError } from 'jsonc-parser'
 import { fail } from '../core/domain.js'
@@ -45,13 +46,11 @@ export class ConfigFiles {
       const errors: ParseError[] = []
       const value: unknown = parse(content, errors, { allowTrailingComma: true })
       if (errors.length || value === null || typeof value !== 'object' || Array.isArray(value)) fail('CONFIG_INVALID', 400, 'Configuration must be a JSON object.')
-      const temporary = `${path}.${randomUUID()}.tmp`
-      try {
-        await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 })
+      await writeManagedFile(path, content, async () => {
         await authorize()
+        await this.#path(name)
         if (hash(await readFile(path, 'utf8')) !== expected) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
-        await rename(temporary, path)
-      } finally { await rm(temporary, { force: true }) }
+      })
     })
     this.#tail = operation.catch(() => undefined)
     return operation
