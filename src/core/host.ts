@@ -86,6 +86,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   databaseClosed = false
   rollback.push(() => { if (database.open) database.close(); databaseClosed = !database.open })
   const store = new Store(database, events, eventLog, observability)
+  rollback.push(() => store.close())
   const interrupted = store.recover()
   if (interrupted.length > 0) observability.record('store', 'recovery', 'success', 0, { interrupted: interrupted.length })
   // Not `root`. The app root is where config/lens.jsonc holds the Provider API keys and where
@@ -296,6 +297,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const idleCompaction = new IdleCompactionScheduler(store, config, runtimes, observability)
   idleCompaction.start()
   rollback.push(() => idleCompaction.close())
+  let retentionJob: Promise<void> | undefined
+  const retentionStop = new AbortController()
   const maintenanceTimer = setInterval(() => {
     try {
       const days = config.current.config.historyRetention.idempotencyResponseDays ?? 30
@@ -311,9 +314,9 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     } catch (error: unknown) {
       observability.record('maintenance', 'attempt_request_retention', 'failed', 0, { error_code: errorCode(error) })
     }
-    void runRetention(store, artifacts, executorRouter, config).catch((error: unknown) => {
+    retentionJob ??= runRetention(store, artifacts, executorRouter, config, retentionStop.signal).catch((error: unknown) => {
       observability.record('maintenance', 'retention', 'failed', 0, { error_code: errorCode(error) })
-    })
+    }).finally(() => { retentionJob = undefined })
   }, 60 * 60 * 1000)
   maintenanceTimer.unref()
   rollback.push(() => clearInterval(maintenanceTimer))
@@ -323,15 +326,23 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     shutdownRequested,
     close: () => {
       if (closing !== undefined) return closing
+      const graceMs = config.current.config.shutdown?.graceMs ?? 30_000
       const serverClosing = server.close()
       void serverClosing.catch(() => undefined)
+      const forceDisconnect = setTimeout(() => server.server.closeAllConnections(), graceMs)
+      clearInterval(maintenanceTimer)
+      retentionStop.abort()
+      config.close()
+      events.close()
       closing = closeResources([
-        () => idleCompaction.close(),
-        () => { clearInterval(maintenanceTimer); config.close(); pair.close() },
-        () => runtimes.close(),
-        () => scheduler.close(),
-        () => mcp.close(),
-        () => events.close(),
+        () => pair.close(),
+        () => retentionJob,
+        () => closeResources([
+          () => idleCompaction.close(),
+          () => runtimes.close(),
+          () => scheduler.close(),
+          () => mcp.close()
+        ], graceMs),
         () => executor.close(),
         () => localExecutor?.close(),
         ...[...additionalExecutors.values()].map(client => () => client.close()),
@@ -341,30 +352,27 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         () => store.close(),
         () => observability.close(),
         () => { if (!database.open) releaseRuntimeLock() }
-      ], config.current.config.shutdown?.graceMs ?? 30_000).catch((error: unknown) => {
-        server.server.closeAllConnections()
-        throw error
-      })
+      ]).finally(() => clearTimeout(forceDisconnect))
       return closing
     }
   }
   } catch (error) {
-    try { await closeResources(rollback.reverse(), config.current.config.shutdown?.graceMs ?? 30_000) }
+    try { await closeResources(rollback.reverse()) }
     catch (cleanupError) { throw new AggregateError([error, cleanupError], 'Core startup failed and cleanup was incomplete.', { cause: error }) }
     throw error
   }
 }
 
-async function closeResources(actions: readonly (() => void | Promise<void>)[], graceMs: number): Promise<void> {
-  const deadline = Date.now() + graceMs
+async function closeResources(actions: readonly (() => void | Promise<void>)[], graceMs?: number): Promise<void> {
   const failures: unknown[] = []
   for (const action of actions) {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
+      if (graceMs === undefined) { await action(); continue }
       await Promise.race([
         Promise.resolve().then(action),
         new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('Core shutdown grace period expired.')), Math.max(0, deadline - Date.now()))
+          timer = setTimeout(() => reject(new Error('Core shutdown grace period expired.')), graceMs)
         })
       ])
     } catch (error) { failures.push(error) }
@@ -373,7 +381,7 @@ async function closeResources(actions: readonly (() => void | Promise<void>)[], 
   if (failures.length > 0) throw new AggregateError(failures, 'Core cleanup failed or timed out.')
 }
 
-async function runRetention(store: Store, artifacts: ArtifactStore, executor: Pick<ExecutorClient, 'health' | 'deleteCallHistory'>, config: ConfigRuntime): Promise<void> {
+async function runRetention(store: Store, artifacts: ArtifactStore, executor: Pick<ExecutorClient, 'health' | 'deleteCallHistory'>, config: ConfigRuntime, signal: AbortSignal): Promise<void> {
   const retention = config.current.config.historyRetention
   if (retention.purgeMode !== 'after_days' || retention.purgeArchivedAfterDays === null) return
   const before = new Date(Date.now() - retention.purgeArchivedAfterDays * 24 * 60 * 60 * 1000).toISOString()
@@ -387,6 +395,7 @@ async function runRetention(store: Store, artifacts: ArtifactStore, executor: Pi
     cursor = page.nextCursor ?? undefined
   } while (cursor !== undefined)
   for (const projectId of projectIds) {
+    if (signal.aborted) return
     await commitPurge(executor, stateId => store.purgeArchived(projectId, before, stateId))
     await applyPurge(projectId, store, artifacts, executor)
   }
