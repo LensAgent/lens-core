@@ -231,14 +231,17 @@ export class ExecutorClient implements CapabilityAdapter {
     return executorAuthority.run({ authority: invocation.authorization, invocation }, () => this.#execute(invocation))
   }
 
+  async revertCall(invocation: CapabilityInvocation, callIds: readonly string[], force: boolean): Promise<Json> {
+    if (invocation.authorization === undefined) fail('AUTHORIZATION_REQUIRED', 403, 'Executor calls require a run authority.')
+    return executorAuthority.run({ authority: invocation.authorization, invocation }, () => this.call('revertCall', {
+      workspace_paths: invocation.workspacePaths, workspace_id: invocation.workspaceId, call_ids: callIds,
+      force, full_access: invocation.fullAccess === true, call_id: invocation.callId
+    }, 120000, invocation.signal, invocationMetadata(invocation)))
+  }
+
   async #execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const { capabilityId, arguments: input } = invocation as ToolInvocation<typeof executorInputs>
-    const audit = new grpc.Metadata()
-    audit.set('x-lens-call-id', invocation.callId)
-    audit.set('x-lens-project-id', invocation.projectId)
-    audit.set('x-lens-workspace-id', invocation.workspaceId)
-    if (invocation.agentId !== null) audit.set('x-lens-agent-id', invocation.agentId)
-    if (invocation.taskId !== undefined) audit.set('x-lens-task-id', invocation.taskId)
+    const audit = invocationMetadata(invocation)
     const call = (method: string, request: ObjectValue, timeout: number, signal: AbortSignal): Promise<Json> => this.call(method, request, timeout, signal, audit)
     const common = { workspace_paths: invocation.workspacePaths, full_access: invocation.fullAccess === true }
     const worker = this.config.current.config.worker
@@ -484,6 +487,16 @@ export function executorCapabilities(adapter: ExecutorClient): readonly Register
     manifest: capabilityManifest(definition),
     claims: () => claims(definition.id)
   }))
+}
+
+function invocationMetadata(invocation: CapabilityInvocation): grpc.Metadata {
+  const audit = new grpc.Metadata()
+  audit.set('x-lens-call-id', invocation.callId)
+  audit.set('x-lens-project-id', invocation.projectId)
+  audit.set('x-lens-workspace-id', invocation.workspaceId)
+  if (invocation.agentId !== null) audit.set('x-lens-agent-id', invocation.agentId)
+  if (invocation.taskId !== undefined) audit.set('x-lens-task-id', invocation.taskId)
+  return audit
 }
 
 const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, patch_file: 262144, grep: 2097152 }

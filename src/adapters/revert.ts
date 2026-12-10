@@ -37,18 +37,10 @@ export class RevertAdapter implements CapabilityAdapter {
       if (target.workspace_id !== invocation.workspaceId) fail('CALL_ARGUMENTS_INVALID', 422, `Call ${callId} belongs to a different Workspace.`)
     }
     const executor = this.executor instanceof ExecutorRouter ? this.executor.workspace(invocation.projectId, invocation.workspaceId) : this.executor
-    const response = object(await executor.call('revertCall', {
-      workspace_paths: invocation.workspacePaths,
-      workspace_id: invocation.workspaceId,
-      call_ids: callIds,
-      // Reverting over content the recorded Call did not leave behind is refused by default. The
-      // Agent has to ask for it, and the Result says which paths were affected either way.
-      force: input.force === true,
-      full_access: invocation.fullAccess === true,
-      call_id: invocation.callId
-    }, 120000, invocation.signal))
+    const response = object(await executor.revertCall(invocation, callIds, input.force === true))
+    const reverted = array(response.calls)
     const conflicts = array(response.conflicts)
-    if (conflicts.length > 0) {
+    if (conflicts.length > 0 && reverted.length === 0) {
       return {
         contentFormat: 'structured',
         content: { structured_content: { reverted_calls: [], conflicts } },
@@ -56,7 +48,7 @@ export class RevertAdapter implements CapabilityAdapter {
         errorCode: 'REVERT_CONFLICT'
       }
     }
-    return structuredOutput({ reverted_calls: array(response.calls) })
+    return structuredOutput({ reverted_calls: reverted, ...(conflicts.length > 0 ? { conflicts } : {}) })
   }
 }
 

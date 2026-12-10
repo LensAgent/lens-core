@@ -124,7 +124,8 @@ export const webOutputs = {
 } as const satisfies Record<keyof typeof webInputs, TSchema>
 
 export const revertOutput = ToolObject({ reverted_calls: Type.Array(ToolObject({ call_id: id,
-  files: Type.Array(ToolObject({ path: id, action: StringEnum(['restored', 'deleted']) })) })) })
+  files: Type.Array(ToolObject({ path: id, action: StringEnum(['restored', 'deleted']) })) })),
+  conflicts: Type.Optional(Type.Array(ToolObject({ call_id: id, path: text, reason: text }))) })
 
 export const workspaceOutputs = {
   list_workspaces: ToolObject({ workspaces: Type.Array(ToolObject({ id, project_id: id, name: text,
