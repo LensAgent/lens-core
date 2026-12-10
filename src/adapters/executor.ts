@@ -102,17 +102,34 @@ export class ExecutorClient implements CapabilityAdapter {
     }
     const credentials = await channelCredentials(root, config)
     if (config.tls?.enabled !== true && !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/u.test(config.address)) throw new Error('Core Executor service credentials require TLS outside loopback.')
-    const identityPath = resolve(root, config.identityPath ?? `config/executor-${createHash('sha256').update(config.address).digest('hex').slice(0, 16)}.identity.json`)
+    const identityPath = executorIdentityPath(root, config)
     const clientIdentity = await loadIdentity(identityPath)
     const options = { 'grpc.max_receive_message_length': maxMessageBytes, 'grpc.max_send_message_length': maxMessageBytes }
     const adapter = new ExecutorClient(new loaded.lens.executor.v1.Executor(config.address, credentials, options) as DynamicClient, runtime, config, clientIdentity)
     adapter.#credentialPath = config.credentialPath === undefined ? `${identityPath}.credential` : resolve(root, config.credentialPath)
     if (config.sharedFilesystem === true) {
-      const pairPath = resolve(root, runtime.current.config.pairPath ?? 'config/pair.json')
-      adapter.#protectedPaths = [...new Set([runtime.path, pairPath, identityPath, adapter.#credentialPath,
-        ...[runtime.current.config.tls.keyFile, runtime.current.config.tls.certFile, config.tls?.keyFile, config.tls?.certFile, config.tls?.caFile]
-          .filter((path): path is string => typeof path === 'string').map(path => resolve(root, path))])]
-      adapter.#protectedDirectories = [`${pairPath}.lock`, `${pairPath}.lock.reaper`, `${pairPath}.staging`, `${runtime.path}.staging`, `${adapter.#credentialPath}.staging`]
+      const settings = runtime.current.config
+      const pairPath = resolve(root, settings.pairPath ?? 'config/pair.json')
+      const database = resolve(root, settings.database.path)
+      const files = new Set([runtime.path, pairPath])
+      const directories = new Set([resolve(root, 'audit'), resolve(root, settings.artifacts.directory), `${pairPath}.staging`, `${runtime.path}.staging`])
+      for (const sqlite of [database, `${database}.runtime-lock`, `${pairPath}.lock.sqlite`]) {
+        for (const suffix of ['', '-wal', '-shm', '-journal']) files.add(sqlite + suffix)
+      }
+      for (const path of [settings.tls.keyFile, settings.tls.certFile]) if (path) files.add(resolve(root, path))
+      for (const endpoint of [config, settings.executor, settings.localExecutor, ...Object.values(settings.executors ?? {})]) {
+        if (!endpoint) continue
+        const identity = executorIdentityPath(root, endpoint)
+        const credential = resolve(root, endpoint.credentialPath ?? `${identity}.credential`)
+        files.add(identity)
+        files.add(credential)
+        directories.add(`${credential}.staging`)
+        if ('tls' in endpoint) {
+          for (const path of [endpoint.tls?.keyFile, endpoint.tls?.certFile, endpoint.tls?.caFile]) if (path) files.add(resolve(root, path))
+        }
+      }
+      adapter.#protectedPaths = [...files]
+      adapter.#protectedDirectories = [...directories]
     }
     await adapter.#loadCredential()
     return adapter
@@ -338,7 +355,10 @@ export class ExecutorClient implements CapabilityAdapter {
       agent_id: invocation?.agentId ?? metadataValue(audit, 'x-lens-agent-id'), workspace_id: invocation?.workspaceId ?? (typeof request.workspace_id === 'string' ? request.workspace_id : metadataValue(audit, 'x-lens-workspace-id')),
       workspace_paths: invocation?.workspacePaths ?? (Array.isArray(request.workspace_paths) ? request.workspace_paths : []),
       allowed_actions: [method.charAt(0).toUpperCase() + method.slice(1)], full_access: fullAccess, core_boot_id: coreBootId,
-      protected_paths: this.#protectedPaths, protected_directories: this.#protectedDirectories }
+      protected_paths: this.#protectedPaths, protected_directories: this.#protectedDirectories,
+      protected_file_families: this.endpoint.sharedFilesystem === true
+        ? [this.config.current.config.persistence?.eventLog?.path, this.config.current.config.observability?.logs?.path]
+          .filter((path): path is string => typeof path === 'string').map(path => resolve(this.config.root, path)) : [] }
     const key = JSON.stringify(grantRequest)
     let lease = this.#leases.get(key)
     if (!lease || lease.expiresAt <= performance.now() + 5000) {
@@ -507,6 +527,10 @@ function grantDeadline(sentAt: number, ttl: unknown): number {
     fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Executor returned an invalid grant lifetime.')
   }
   return sentAt + ttl
+}
+
+function executorIdentityPath(root: string, config: { address: string; identityPath?: string }): string {
+  return resolve(root, config.identityPath ?? `config/executor-${createHash('sha256').update(config.address).digest('hex').slice(0, 16)}.identity.json`)
 }
 
 const outputLimits: Readonly<Record<string, number>> = { edit_file: 262144, patch_file: 262144, grep: 2097152 }
