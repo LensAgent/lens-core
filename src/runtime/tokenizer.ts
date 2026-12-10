@@ -59,7 +59,9 @@ export function tokenSlice(value: string, limit: number, fromEnd: boolean): stri
     return fromEnd ? value.slice(boundary) : value.slice(0, boundary)
   }
   let low = 0
-  let high = value.length
+  // Four UTF-16 units per token is the estimator's most compact case.
+  // One extra unit permits the boundary adjustment for a surrogate pair.
+  let high = Math.min(value.length, Math.max(0, limit) * 4 + 1)
   while (low < high) {
     const middle = Math.ceil((low + high) / 2)
     if (estimateTokens(slice(middle)).expected <= limit) low = middle
