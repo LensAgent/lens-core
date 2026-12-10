@@ -789,22 +789,22 @@ export class Store {
   }
 
   listHarnessSessions(authorization?: RunAuthority): Document {
-    const sessions = this.#all(`WITH activity(session_id, occurred_at) AS (
-      SELECT id, updated_at FROM sessions
-      UNION ALL SELECT session_id, updated_at FROM agents
-      UNION ALL SELECT a.session_id, m.created_at FROM messages m JOIN agents a ON a.id = m.agent_id
-      UNION ALL SELECT a.session_id, r.updated_at FROM runs r JOIN agents a ON a.id = r.agent_id
-      UNION ALL SELECT a.session_id, c.updated_at FROM calls c JOIN agents a ON a.id = c.agent_id
-      UNION ALL SELECT a.session_id, st.updated_at FROM steps st JOIN runs r ON r.id = st.run_id JOIN agents a ON a.id = r.agent_id
-      UNION ALL SELECT a.session_id, ma.updated_at FROM model_attempts ma JOIN agents a ON a.id = ma.agent_id
-    ), latest AS (SELECT session_id, MAX(occurred_at) AS last_activity_at FROM activity GROUP BY session_id)
-    SELECT s.id AS session_id, s.title, t.project_id, p.name AS project_name, s.task_id, t.title AS task_title,
+    if (authorization && !authorization.permissions.includes('project.read')) return { sessions: [] }
+    const projects = authorization && !authorization.projectIds.includes('*') ? authorization.projectIds : undefined
+    const sessions = this.#all(`SELECT s.id AS session_id, s.title, t.project_id, p.name AS project_name, s.task_id, t.title AS task_title,
       (SELECT a.id FROM agents a WHERE a.session_id = s.id AND a.parent_agent_id IS NULL ORDER BY a.created_at, a.id LIMIT 1) AS root_agent_id,
-      latest.last_activity_at, (s.archived_at IS NOT NULL OR t.archived_at IS NOT NULL OR p.archived_at IS NOT NULL) AS archived
-    FROM sessions s JOIN tasks t ON t.id = s.task_id JOIN projects p ON p.id = t.project_id
-      JOIN latest ON latest.session_id = s.id ORDER BY latest.last_activity_at DESC, s.id DESC`)
-    return { sessions: sessions.filter(row => authorization === undefined || authorityAllows(authorization, 'project.read', String(row.project_id)))
-      .map(row => ({ ...doc(row), archived: row.archived === 1 })) }
+      MAX(s.updated_at, COALESCE((SELECT MAX(MAX(a.updated_at,
+        COALESCE((SELECT MAX(created_at) FROM messages WHERE agent_id = a.id), ''),
+        COALESCE((SELECT MAX(updated_at) FROM calls WHERE agent_id = a.id), ''),
+        COALESCE((SELECT MAX(updated_at) FROM model_attempts WHERE agent_id = a.id), ''),
+        COALESCE((SELECT MAX(MAX(r.updated_at, COALESCE((SELECT MAX(updated_at) FROM steps WHERE run_id = r.id), '')))
+          FROM runs r WHERE r.agent_id = a.id), '')))
+        FROM agents a WHERE a.session_id = s.id), '')) AS last_activity_at,
+      (s.archived_at IS NOT NULL OR t.archived_at IS NOT NULL OR p.archived_at IS NOT NULL) AS archived
+      FROM sessions s JOIN tasks t ON t.id = s.task_id JOIN projects p ON p.id = t.project_id
+      ${projects ? 'WHERE t.project_id IN (SELECT value FROM json_each(?))' : ''}
+      ORDER BY last_activity_at DESC, s.id DESC`, ...(projects ? [JSON.stringify(projects)] : []))
+    return { sessions: sessions.map(row => ({ ...doc(row), archived: row.archived === 1 })) }
   }
 
   listSessionAgents(projectId: string, sourceAgentId: string, sessionId?: string, authorization?: RunAuthority): Document {
@@ -1761,12 +1761,13 @@ export class Store {
 
   skillSnapshotDigests(projectId: string): readonly Document[] {
     this.getProject(projectId)
-    return this.#all(`SELECT DISTINCT a.id AS agent_id, l.capability_id,
-      json_extract(zstd_decode_text(c.metadata_json), '$.content_digest') AS content_digest
+    return this.#all(`WITH snapshots AS MATERIALIZED (
+      SELECT c.agent_id, zstd_decode_text(c.metadata_json) AS metadata
       FROM context_items c JOIN agents a ON a.id = c.agent_id JOIN tasks t ON t.id = a.task_id
-      JOIN capability_loads l ON l.agent_id = a.id AND l.capability_id = json_extract(zstd_decode_text(c.metadata_json), '$.capability_id')
-      WHERE t.project_id = ? AND json_extract(zstd_decode_text(c.metadata_json), '$.purpose') = 'skill'
-      AND json_extract(zstd_decode_text(c.metadata_json), '$.active') IS NOT 0`, projectId).map(doc)
+      WHERE t.project_id = ? AND c.kind = 'message' AND c.role = 'system')
+      SELECT DISTINCT s.agent_id, l.capability_id, json_extract(s.metadata, '$.content_digest') AS content_digest
+      FROM snapshots s JOIN capability_loads l ON l.agent_id = s.agent_id AND l.capability_id = json_extract(s.metadata, '$.capability_id')
+      WHERE json_extract(s.metadata, '$.purpose') = 'skill' AND json_extract(s.metadata, '$.active') IS NOT 0`, projectId).map(doc)
   }
 
   getCapabilityAssignment(projectId: string, agentId: string, capabilityId: string): Document {
@@ -2084,13 +2085,14 @@ export class Store {
 
   cacheUsage(projectId: string, agentId: string): Document {
     this.getAgent(projectId, agentId)
-    const row = this.#one(`SELECT COUNT(*) AS attempts,
-      SUM(CASE WHEN json_type(zstd_decode_text(usage_json), '$.cache_read_tokens') = 'integer' THEN 1 ELSE 0 END) AS reported_attempts,
-      SUM(CASE WHEN json_type(zstd_decode_text(usage_json), '$.cache_read_tokens') = 'integer' THEN json_extract(zstd_decode_text(usage_json), '$.input_tokens') ELSE 0 END) AS reported_input_tokens,
-      SUM(json_extract(zstd_decode_text(usage_json), '$.cache_read_tokens')) AS cache_read_tokens,
-      SUM(json_extract(zstd_decode_text(usage_json), '$.cache_write_tokens')) AS cache_write_tokens,
-      SUM(json_extract(zstd_decode_text(usage_json), '$.uncached_input_tokens')) AS uncached_input_tokens
-      FROM model_attempts WHERE agent_id = ?`, agentId)
+    const row = this.#one(`WITH usage AS MATERIALIZED (SELECT zstd_decode_text(usage_json) AS body FROM model_attempts WHERE agent_id = ?)
+      SELECT COUNT(*) AS attempts,
+      SUM(CASE WHEN json_type(body, '$.cache_read_tokens') = 'integer' THEN 1 ELSE 0 END) AS reported_attempts,
+      SUM(CASE WHEN json_type(body, '$.cache_read_tokens') = 'integer' THEN json_extract(body, '$.input_tokens') ELSE 0 END) AS reported_input_tokens,
+      SUM(json_extract(body, '$.cache_read_tokens')) AS cache_read_tokens,
+      SUM(json_extract(body, '$.cache_write_tokens')) AS cache_write_tokens,
+      SUM(json_extract(body, '$.uncached_input_tokens')) AS uncached_input_tokens
+      FROM usage`, agentId)
     const denominator = Number(row.reported_input_tokens ?? 0)
     const latest = this.#database.prepare("SELECT preparation_json FROM model_attempts WHERE agent_id = ? AND state != 'PREPARED' ORDER BY rowid DESC LIMIT 1").get(agentId) as Row | undefined
     const preparation = latest === undefined ? null : decodeJson(latest.preparation_json)
@@ -2726,17 +2728,22 @@ export class Store {
       filters.push('(a.created_at, a.id, ci.ordinal) > (?, ?, ?)')
       parameters.push(stringField(owner.created_at), stringField(cursor.agent_id), Number(cursor.ordinal))
     }
-    const rows = this.#all(`WITH history AS (
-      SELECT ci.id, ci.source_id, ci.agent_id, a.session_id, a.task_id, a.name AS agent_name, a.parent_agent_id,
-      a.created_at AS agent_created_at, ci.ordinal, ci.role, ci.kind, ci.locked, ci.revision,
-      CASE WHEN co.instructions IS NULL THEN zstd_decode_text(ci.content) ELSE zstd_decode_text(co.instructions) || char(10) || char(10) || zstd_decode_text(ci.content) END AS body
+    const candidates = this.#database.prepare(`SELECT ci.id AS context_item_id, ci.source_id, ci.agent_id, a.session_id, a.task_id,
+      a.name AS agent_name, a.parent_agent_id, ci.ordinal, ci.role, ci.kind, ci.locked, ci.revision
       FROM context_items ci JOIN agents a ON a.id = ci.agent_id JOIN tasks t ON t.id = a.task_id
-      LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
-      AND co.target_kind = ci.kind AND co.target_id = ci.source_id
-      WHERE ${filters.join(' AND ')})
-      SELECT id AS context_item_id, source_id, agent_id, session_id, task_id, agent_name, parent_agent_id, ordinal, role, kind, locked, revision,
-      substr(body, max(1, instr(body, ?) - 50), 160) AS snippet
-      FROM history WHERE ? = '' OR instr(body, ?) > 0 ORDER BY agent_created_at, agent_id, ordinal LIMIT ?`, ...parameters, query, query, query, limit + 1)
+      WHERE ${filters.join(' AND ')} ORDER BY a.created_at, a.id, ci.ordinal`)
+    const preview = this.#database.prepare(`WITH decoded AS MATERIALIZED (
+      SELECT CASE WHEN co.instructions IS NULL THEN zstd_decode_text(ci.content)
+        ELSE zstd_decode_text(co.instructions) || char(10) || char(10) || zstd_decode_text(ci.content) END AS body
+      FROM context_items ci LEFT JOIN context_overrides co ON co.agent_id = ci.agent_id
+        AND co.target_kind = ci.kind AND co.target_id = ci.source_id WHERE ci.id = ?)
+      SELECT substr(body, max(1, instr(body, ?) - 50), 160) AS snippet FROM decoded WHERE ? = '' OR instr(body, ?) > 0`)
+    const rows: Row[] = []
+    for (const row of candidates.iterate(...parameters) as Iterable<Row>) {
+      const hit = preview.get(row.context_item_id, query, query, query) as Row | undefined
+      if (hit) rows.push({ ...row, ...hit })
+      if (rows.length > limit) break
+    }
     const matches = rows.slice(0, limit).map(doc)
     for (const scope of new Set(matches.map(row => `task:${stringField(row.task_id)}`))) this.#touchStorage(scope)
     return { matches, has_more: rows.length > limit,
@@ -3476,11 +3483,13 @@ export class Store {
   stepOutput(projectId: string, stepId: string): Document {
     const step = this.getStep(projectId, stepId)
     const attempt = this.#database.prepare("SELECT id, state, outcome FROM model_attempts WHERE step_id = ? AND kind = 'agent' ORDER BY rowid DESC LIMIT 1").get(stepId) as Row | undefined
-    const messageRow = this.#database.prepare(`SELECT m.* FROM messages m JOIN runs r ON r.agent_id = m.agent_id
-      WHERE r.id = ? AND m.role = 'assistant' AND (
-        json_extract(zstd_decode_text(m.metadata_json), '$.source_step_id') = ? OR
-        EXISTS (SELECT 1 FROM context_items c WHERE c.turn_group_id = ? AND c.kind = 'message' AND c.source_id = m.id)
-      ) ORDER BY m.rowid DESC LIMIT 1`).get(step.run_id, stepId, step.turn_group_id) as Row | undefined
+    const messageRow = this.#database.prepare(`WITH candidates AS (
+      SELECT m.rowid AS rid FROM messages m JOIN runs r ON r.agent_id = m.agent_id
+      WHERE r.id = ? AND m.role = 'assistant' AND json_extract(zstd_decode_text(m.metadata_json), '$.source_step_id') = ?
+      UNION ALL SELECT m.rowid FROM context_items c JOIN messages m ON m.id = c.source_id JOIN runs r ON r.agent_id = m.agent_id
+      WHERE c.turn_group_id = ? AND c.kind = 'message' AND m.role = 'assistant' AND r.id = ?)
+      SELECT * FROM messages WHERE rowid = (SELECT MAX(rid) FROM candidates)`)
+      .get(step.run_id, stepId, step.turn_group_id, step.run_id) as Row | undefined
     const message = messageRow === undefined ? null : doc(messageRow)
     const response = message === null ? undefined : (message.metadata as { model_response?: ModelResponse } | null)?.model_response
     const thinking = response?.content.filter(part => part.type === 'reasoning').map(part => part.text).join('') ?? ''

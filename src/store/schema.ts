@@ -511,5 +511,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_live_run_per_agent ON runs(agent_id) WHERE
 CREATE INDEX IF NOT EXISTS attempts_by_step ON model_attempts(step_id, sequence);
 CREATE INDEX IF NOT EXISTS calls_by_project ON calls(project_id, state, created_at DESC);
 CREATE INDEX IF NOT EXISTS context_by_agent ON context_items(agent_id, ordinal);
+CREATE INDEX IF NOT EXISTS messages_by_agent_time ON messages(agent_id, created_at);
+CREATE INDEX IF NOT EXISTS calls_by_agent_time ON calls(agent_id, updated_at);
+CREATE INDEX IF NOT EXISTS attempts_by_agent_time ON model_attempts(agent_id, updated_at);
+CREATE INDEX IF NOT EXISTS steps_by_run_time ON steps(run_id, updated_at);
+
 CREATE INDEX IF NOT EXISTS artifacts_by_project ON artifacts(project_id, created_at DESC);
 `

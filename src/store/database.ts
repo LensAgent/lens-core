@@ -67,6 +67,9 @@ export function openDatabase(root: string, file: string): Sqlite {
       return encodeText(value)
     })
     database.exec(schema)
+    // This expression index needs the connection's logical TEXT/zstd decoder.
+    database.exec(`CREATE INDEX IF NOT EXISTS assistant_message_step ON messages(agent_id,
+      json_extract(zstd_decode_text(metadata_json), '$.source_step_id')) WHERE role = 'assistant'`)
     const db = database
     db.transaction(() => {
       if (!isNew && db.pragma('user_version', { simple: true }) === 3) {
