@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, readFile, readdir, stat, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { parse, type ParseError } from 'jsonc-parser'
 import { fail } from '../core/domain.js'
@@ -7,11 +7,22 @@ import { fail } from '../core/domain.js'
 /** Additional local configuration files; logical names never accept arbitrary paths. */
 export class ConfigFiles {
   #tail: Promise<void> = Promise.resolve()
-  constructor(readonly directory: string, readonly reserved: readonly string[]) {}
+  constructor(readonly directory: string, readonly reserved: readonly string[] | (() => readonly string[])) {}
 
   async list(): Promise<readonly string[]> {
     const entries = await readdir(this.directory, { withFileTypes: true })
-    return entries.filter(entry => entry.isFile() && /\.jsonc?$/u.test(entry.name) && !entry.name.includes('.example.') && !this.reserved.includes(resolve(this.directory, entry.name))).map(entry => entry.name).sort()
+    const paths = typeof this.reserved === 'function' ? this.reserved() : this.reserved
+    const protectedFiles = await Promise.all(paths.map(path => stat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined
+      throw error
+    })))
+    const listed: string[] = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !/\.jsonc?$/u.test(entry.name) || entry.name.includes('.example.') || /\.identity\.json$/iu.test(entry.name)) continue
+      const info = await lstat(resolve(this.directory, entry.name), { bigint: true })
+      if (info.isFile() && !protectedFiles.some(file => file?.dev === info.dev && file.ino === info.ino)) listed.push(entry.name)
+    }
+    return listed.sort()
   }
 
   async #path(name: string): Promise<string> {

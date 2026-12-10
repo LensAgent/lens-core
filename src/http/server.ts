@@ -62,7 +62,17 @@ interface RequestContext {
 export function createServer(dependencies: Dependencies): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 4 * 1024 * 1024, requestIdHeader: 'x-correlation-id', ajv: { customOptions: { removeAdditional: false } }, ...(dependencies.https === undefined ? {} : { https: dependencies.https }) })
   let managedFiles: ConfigFiles | undefined
-  const files = (): ConfigFiles => managedFiles ??= new ConfigFiles(dirname(dependencies.config.path), [dependencies.config.path, dependencies.pair.path])
+  const files = (): ConfigFiles => managedFiles ??= new ConfigFiles(dirname(dependencies.config.path), () => {
+    const config = dependencies.config.current
+    const reserved = new Set([dependencies.config.path, dependencies.pair.path])
+    for (const snapshot of [config.config, config.fileConfig]) {
+      if (snapshot.pairPath) reserved.add(resolve(dependencies.config.root, snapshot.pairPath))
+      for (const endpoint of [snapshot.executor, snapshot.localExecutor, ...Object.values(snapshot.executors ?? {})]) {
+        for (const path of [endpoint?.identityPath, endpoint?.credentialPath]) if (path) reserved.add(resolve(dependencies.config.root, path))
+      }
+    }
+    return [...reserved]
+  })
   const contexts = new WeakMap<FastifyRequest, RequestContext>()
   const starts = new WeakMap<FastifyRequest, number>()
   const pairAttempts = new Map<string, number>()
@@ -355,7 +365,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       await dependencies.pair.replace(source, expected, request.headers)
       return { data: { saved: true } }
     }
-    await files().replace(fileId, source, expected, () => dependencies.pair.requireStrong(request.headers))
+    await files().replace(fileId, source, expected, async () => {
+      await dependencies.pair.requireStrong(request.headers)
+      await dependencies.pair.requireStrong(request.headers, 'pair.manage')
+    })
     return { data: await files().document(fileId) }
   })
   route('GET', '/api/v1/config/options', (request) => ({ data: configOptions(dependencies, project(request)) }))

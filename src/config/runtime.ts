@@ -51,7 +51,7 @@ export class ConfigRuntime {
   #source: string | null = null
   #onChange: ((snapshot: ConfigSnapshot) => void) | undefined
 
-  constructor(root: string, path = 'config/lens.jsonc') {
+  constructor(readonly root: string, path = 'config/lens.jsonc') {
     this.path = resolve(root, path)
     this.#validate = new Ajv({ allErrors: true, strict: false }).compile<HarnessConfig>(ConfigSchema)
   }
