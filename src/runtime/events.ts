@@ -1,12 +1,13 @@
 import { EventEmitter } from 'node:events'
 import { id, now } from '../core/codec.js'
-import type { ChangedEntity, ChangeSet, Json, RuntimeEvent } from '../core/domain.js'
+import { fail, type ChangedEntity, type ChangeSet, type Json, type RuntimeEvent } from '../core/domain.js'
 
 interface Subscriber {
   readonly id: string
   readonly clientId: string
   readonly projectId: string
-  readonly queue: RuntimeEvent[]
+  readonly configReader: boolean
+  readonly queue: { event: RuntimeEvent; bytes: number }[]
   bytes: number
   wake: (() => void) | undefined
   closeAfterDrain: boolean
@@ -66,16 +67,28 @@ export class EventBus {
       payload,
       occurredAt: now()
     }
+    let size: number | undefined
     for (const subscriber of this.#subscribers.values()) {
-      if (subscriber.projectId === projectId && !subscriber.closed) this.#enqueue(subscriber, event)
+      if (subscriber.projectId === projectId && !subscriber.closed && (type !== 'config.changed' || subscriber.configReader)) {
+        size ??= bytes(event)
+        this.#enqueue(subscriber, event, size)
+      }
     }
   }
 
-  subscribe(clientId: string, projectId: string): Subscription {
+  emitConfigChange(stateRevision: number, payload: Json): void {
+    const projects = new Set([...this.#subscribers.values()].filter(subscriber => subscriber.configReader).map(subscriber => subscriber.projectId))
+    for (const projectId of projects) this.emit(projectId, stateRevision, 'config.changed', payload)
+  }
+
+  subscribe(clientId: string, projectId: string, configReader = false): Subscription {
+    if (this.#closed) fail('EVENTS_CLOSED', 503, 'The event service is closing.')
+    if (this.#subscribers.size >= 256 || [...this.#subscribers.values()].filter(entry => entry.clientId === clientId).length >= 8) fail('SUBSCRIPTION_LIMIT', 429, 'Too many open event subscriptions.')
     const subscriber: Subscriber = {
       id: id('subscription'),
       clientId,
       projectId,
+      configReader,
       queue: [],
       bytes: 0,
       wake: undefined,
@@ -178,9 +191,9 @@ export class EventBus {
     while (!subscriber.closed) {
       const event = subscriber.queue.shift()
       if (event !== undefined) {
-        subscriber.bytes -= bytes(event)
+        subscriber.bytes -= event.bytes
         if (subscriber.closeAfterDrain && subscriber.queue.length === 0) this.#close(subscriber)
-        return event
+        return event.event
       }
       if (signal.aborted) return null
       await new Promise<void>((resolve) => {
@@ -196,9 +209,8 @@ export class EventBus {
     return null
   }
 
-  #enqueue(subscriber: Subscriber, event: RuntimeEvent): void {
+  #enqueue(subscriber: Subscriber, event: RuntimeEvent, eventBytes: number): void {
     if (subscriber.closeAfterDrain) return
-    const eventBytes = bytes(event)
     if (subscriber.queue.length >= this.#limits.maxBufferedEvents || subscriber.bytes + eventBytes > this.#limits.maxBufferedBytes) {
       const overflow: RuntimeEvent = {
         ...event,
@@ -206,11 +218,11 @@ export class EventBus {
         type: 'snapshot.required',
         payload: { reason: 'buffer_overflow' }
       }
-      subscriber.queue.splice(0, subscriber.queue.length, overflow)
       subscriber.bytes = bytes(overflow)
+      subscriber.queue.splice(0, subscriber.queue.length, { event: overflow, bytes: subscriber.bytes })
       subscriber.closeAfterDrain = true
     } else {
-      subscriber.queue.push(event)
+      subscriber.queue.push({ event, bytes: eventBytes })
       subscriber.bytes += eventBytes
     }
     subscriber.wake?.()

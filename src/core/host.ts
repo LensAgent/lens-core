@@ -279,14 +279,14 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   pair.start((error) => {
     blockers.add('pair')
     observability.record('access', 'pair_reload', 'failed', 0, { error_code: errorCode(error) })
-    events.emit(defaultProjectId, store.stateRevision(), 'config.changed', { component: 'pair', error: error.message })
+    events.emitConfigChange(store.stateRevision(), { component: 'pair', error: error.message })
   }, () => { blockers.delete('pair') })
   config.start((snapshot) => {
     observability.record('config', 'reload', snapshot.error === null ? 'success' : 'failed', 0, { error_code: snapshot.error === null ? null : 'CONFIG_INVALID' })
     scheduler.updateLimits(snapshot.config.concurrency)
     if (snapshot.config.compaction?.idle?.enabled !== true) runtimes.cancelIdleCompactions()
     events.updateLimits(snapshot.config.sse)
-    events.emit(defaultProjectId, store.stateRevision(), 'config.changed', {
+    events.emitConfigChange(store.stateRevision(), {
       config_digest: snapshot.digest,
       file_digest: snapshot.fileDigest,
       pending_restart: snapshot.pendingRestart,

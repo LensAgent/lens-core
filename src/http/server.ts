@@ -1081,9 +1081,9 @@ function refreshCapabilities(dependencies: Dependencies, projectId: string, agen
 
 async function streamEvents(dependencies: Dependencies, context: RequestContext | undefined, reply: FastifyReply): Promise<void> {
   if (context === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted ingress is missing.')
-  const subscription = dependencies.events.subscribe(context.ingress.clientId, context.projectId)
-  reply.hijack()
-  reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive' })
+  if (reply.raw.destroyed || reply.request.raw.aborted) return
+  const configReader = context.ingress.authorization?.permissions.includes('config.read') === true
+  const subscription = dependencies.events.subscribe(context.ingress.clientId, context.projectId, configReader)
   const controller = new AbortController()
   const abort = (): void => controller.abort()
   reply.raw.once('close', abort)
@@ -1113,18 +1113,23 @@ async function streamEvents(dependencies: Dependencies, context: RequestContext 
     const value = jsonObject(data) ? { ...envelope, ...data, kind, sequence } : { data, ...envelope }
     reply.raw.write(`id: ${sequence}\nevent: ${kind}\ndata: ${JSON.stringify(value)}\n\n`)
   }
-  // Handshake and keepalive are notices carrying a `code`, not event kinds of their own.
-  send('runtime.notice', {
-    code: 'subscription.ready',
-    subscription_id: subscription.id,
-    instance_epoch: dependencies.events.instanceEpoch,
-    state_revision: String(dependencies.store.stateRevision()),
-    ...runtimeMeta(dependencies, context.projectId)
-  })
-  const heartbeat = setInterval(() => {
-    if (!reply.raw.writableNeedDrain && !controller.signal.aborted) send('runtime.notice', { code: 'heartbeat', state_revision: String(dependencies.store.stateRevision()), ...runtimeMeta(dependencies, context.projectId) })
-  }, dependencies.config.current.config.sse.heartbeatIntervalMs)
+  let heartbeat: NodeJS.Timeout | undefined
   try {
+    reply.hijack()
+    reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', connection: 'keep-alive' })
+    send('runtime.notice', {
+      code: 'subscription.ready',
+      subscription_id: subscription.id,
+      instance_epoch: dependencies.events.instanceEpoch,
+      state_revision: String(dependencies.store.stateRevision()),
+      ...runtimeMeta(dependencies, context.projectId)
+    })
+    heartbeat = setInterval(() => {
+      if (reply.raw.writableNeedDrain || controller.signal.aborted) return
+      try { send('runtime.notice', { code: 'heartbeat', state_revision: String(dependencies.store.stateRevision()), ...runtimeMeta(dependencies, context.projectId) }) }
+      catch { dependencies.observability.record('http', 'sse', 'failed', 0, { error_code: 'SSE_HEARTBEAT_FAILED' }); abort() }
+    }, dependencies.config.current.config.sse.heartbeatIntervalMs)
+    heartbeat.unref()
     for (;;) {
       await drain()
       const event = await subscription.next(controller.signal)
