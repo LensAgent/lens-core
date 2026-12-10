@@ -1,4 +1,5 @@
-import type { FastifyRequest, HTTPMethods, RouteHandlerMethod } from 'fastify'
+import type { FastifyRequest, FastifyReply, HTTPMethods, RouteHandlerMethod } from 'fastify'
+import { MIMEType } from 'node:util'
 import { fail, type Json } from '../../core/domain.js'
 import type { ArtifactStore } from '../../runtime/artifacts.js'
 import type { Store } from '../../store/store.js'
@@ -7,6 +8,7 @@ interface ArtifactRouteDependencies {
   readonly route: (method: HTTPMethods, path: string, handler: RouteHandlerMethod) => void
   readonly store: Pick<Store, 'listArtifacts' | 'getArtifact'>
   readonly artifacts: Pick<ArtifactStore, 'read'>
+  readonly clientSignal: (request: FastifyRequest, reply: FastifyReply) => AbortSignal
   readonly project: (request: FastifyRequest) => string
   readonly page: (request: FastifyRequest) => Parameters<Store['listArtifacts']>[1]
   readonly param: (request: FastifyRequest, name: string) => string
@@ -21,8 +23,14 @@ export function registerArtifactRoutes(dependencies: ArtifactRouteDependencies):
     const artifact = store.getArtifact(project(request), param(request, 'artifact_id'))
     const size = Number(artifact.size_bytes)
     const range = byteRange(request.headers.range, size)
-    const bytes = await artifacts.read(artifact, range)
-    reply.type(stringValue(artifact.media_type))
+    const bytes = await artifacts.read(artifact, range, dependencies.clientSignal(request, reply))
+    let media = 'application/octet-stream'
+    try { media = new MIMEType(stringValue(artifact.media_type)).essence } catch { /* Unknown media is downloaded as binary. */ }
+    reply.type(media)
+      .header('cache-control', 'no-store')
+      .header('x-content-type-options', 'nosniff')
+      .header('content-disposition', 'attachment')
+      .header('content-security-policy', "default-src 'none'; sandbox")
       .header('accept-ranges', 'bytes')
       .header('etag', `"${stringValue(artifact.sha256)}"`)
     if (range === null) return reply.header('content-length', bytes.byteLength).send(bytes)

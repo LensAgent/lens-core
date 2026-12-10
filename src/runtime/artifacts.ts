@@ -1,12 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
-import { basename, dirname, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { objectHeader, scanStoredObject } from '../store/stored-object.js'
 import { beginStorageAccess, requestStorageWarm } from '../store/file-activity.js'
 import { fail, LensError, type ArtifactOutput, type Json } from '../core/domain.js'
 import type { Document, Store } from '../store/store.js'
 
 const maximumArtifactBytes = 64 * 1024 * 1024
+
+function artifactSize(artifact: Document): number {
+  const size = Number(artifact.size_bytes)
+  if (!Number.isSafeInteger(size) || size < 0) fail('ARTIFACT_METADATA_INVALID', 503, 'Invalid Artifact size.')
+  if (size > maximumArtifactBytes) fail('ARTIFACT_READ_LIMIT', 413, 'Artifact exceeds the 64 MiB verification limit.')
+  return size
+}
 
 export class ArtifactStore {
   readonly root: string
@@ -70,9 +77,7 @@ export class ArtifactStore {
   /** Verify the entire object before releasing any requested bytes. Memory is bounded by the selected range. */
   async #scan(artifact: Document, consume: (chunk: Buffer, offset: number) => void, signal?: AbortSignal, warmOnRead = true): Promise<void> {
     const maximum = maximumArtifactBytes
-    const size = Number(artifact.size_bytes)
-    if (!Number.isSafeInteger(size) || size < 0) fail('ARTIFACT_METADATA_INVALID', 503, 'Invalid Artifact size.')
-    if (size > maximum) fail('ARTIFACT_READ_LIMIT', 413, 'Artifact exceeds the 64 MiB verification limit.')
+    const size = artifactSize(artifact)
     const path = this.resolve(string(artifact.relative_path))
     const hash = createHash('sha256')
     let bytes = 0
@@ -97,15 +102,19 @@ export class ArtifactStore {
     if (cold && warmOnRead) requestStorageWarm(path)
   }
 
-  async read(artifact: Document, range?: { start: number; end: number } | null): Promise<Buffer> {
-    const chunks: Buffer[] = []
+  async read(artifact: Document, range?: { start: number; end: number } | null, signal?: AbortSignal): Promise<Buffer> {
+    const size = artifactSize(artifact)
+    signal?.throwIfAborted()
+    const start = range?.start ?? 0
+    const end = range === null || range === undefined ? size : range.end + 1
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > size) fail('RANGE_NOT_SATISFIABLE', 416, 'Invalid Artifact range.')
+    const bytes = Buffer.allocUnsafe(end - start)
     await this.#scan(artifact, (chunk, offset) => {
-      if (!range) { chunks.push(chunk); return }
-      const from = Math.max(0, range.start - offset)
-      const to = Math.min(chunk.length, range.end + 1 - offset)
-      if (from < to) chunks.push(chunk.subarray(from, to))
-    })
-    return Buffer.concat(chunks)
+      const from = Math.max(start, offset)
+      const to = Math.min(end, offset + chunk.length)
+      if (from < to) chunk.copy(bytes, from - start, from - offset, to - offset)
+    }, signal)
+    return bytes
   }
 
   async readRange(artifact: Document, offset: number, limit: number, signal?: AbortSignal): Promise<Json> {
@@ -166,7 +175,7 @@ export class ArtifactStore {
   resolve(relativePath: string): string {
     const path = resolve(this.root, relativePath)
     const relation = relative(this.root, path)
-    if (relation === '..' || relation.startsWith(`..${sep}`)) fail('ARTIFACT_PATH_INVALID', 503, 'Artifact metadata escapes the Artifact root.')
+    if (isAbsolute(relation) || relation === '..' || relation.startsWith(`..${sep}`)) fail('ARTIFACT_PATH_INVALID', 503, 'Artifact metadata escapes the Artifact root.')
     return path
   }
 }

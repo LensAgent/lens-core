@@ -868,7 +868,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     text(body(request).agent_id, 'agent_id'),
     expectedRevision(body(request).expected_context_revision)
   ) }))
-  registerArtifactRoutes({ route, store: dependencies.store, artifacts: dependencies.artifacts, project, page, param, stringValue })
+  registerArtifactRoutes({ route, store: dependencies.store, artifacts: dependencies.artifacts, project, page, param, stringValue, clientSignal })
 
   route('POST', '/api/v1/context-items/batch', (request) => ({ data: batchRead(request, 'context_item_ids', (id) => dependencies.store.getContextItem(project(request), id), dependencies) }))
   route('POST', '/api/v1/messages/batch', (request) => ({ data: batchRead(request, 'message_ids', (id) => dependencies.store.getMessage(project(request), id), dependencies) }))
@@ -1794,6 +1794,7 @@ function clientSignal(request: FastifyRequest, reply: FastifyReply): AbortSignal
   request.raw.once('aborted', abort)
   reply.raw.once('close', abort)
   reply.raw.once('finish', dispose)
+  if (request.raw.aborted || reply.raw.destroyed) abort()
   return controller.signal
 }
 
