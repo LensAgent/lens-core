@@ -204,7 +204,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
       handler: function(request, reply) {
         const authority = contexts.get(request)?.ingress.authorization
         if (authority !== undefined) for (const permission of routePermissions(request.method, path)) dependencies.pair.validateAuthority(authority, permission, globalAccessRoute(path) ? undefined : contexts.get(request)?.projectId)
-        return authority === undefined ? handler.call(this, request, reply) : ExecutorClient.withAuthority(authority, () => handler.call(this, request, reply))
+        return authority === undefined ? handler.call(this, request, reply) : ExecutorClient.withAuthority(authority, () => handler.call(this, request, reply), contexts.get(request)?.projectId)
       },
       ...(bodySchema === null ? {} : { schema: { body: bodySchema } }) })
   }
