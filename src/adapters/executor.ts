@@ -57,7 +57,7 @@ const maxMessageBytes = 16 * 1024 * 1024
 // RESOURCE_EXHAUSTED. Below maxMessageBytes so the rest of the request always fits.
 const contentLimitBytes = 8 * 1024 * 1024
 const coreBootId = randomUUID()
-const executorAuthority = new AsyncLocalStorage<{ readonly authority?: RunAuthority; readonly invocation?: CapabilityInvocation; readonly service?: boolean }>()
+const executorAuthority = new AsyncLocalStorage<{ readonly authority?: RunAuthority; readonly invocation?: CapabilityInvocation; readonly projectId?: string; readonly service?: boolean }>()
 const rpcPermissions: Readonly<Record<string, AccessPermission>> = {
   readPdf: 'file.read', readFile: 'file.read', viewImage: 'file.read', glob: 'file.read', grep: 'file.read', browseProject: 'file.read',
   editFile: 'file.write', patchFile: 'file.write', revertCall: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listShells: 'process.execute', createWorktree: 'process.execute', getWorktreeStatus: 'process.execute',
@@ -82,7 +82,9 @@ export class ExecutorClient implements CapabilityAdapter {
   readonly #leases = new Map<string, GrantLease>()
   readonly #scopes = new Map<string, number>()
 
-  static withAuthority<T>(authority: RunAuthority, operation: () => T): T { return executorAuthority.run({ authority }, operation) }
+  static withAuthority<T>(authority: RunAuthority, operation: () => T, projectId?: string): T {
+    return executorAuthority.run({ authority, ...(projectId === undefined ? {} : { projectId }) }, operation)
+  }
   setAuthorityValidator(validator: AuthorityValidator): void { this.#validator = validator }
 
   private constructor(client: DynamicClient, readonly config: ConfigRuntime, readonly endpoint: HarnessConfig['executor'], identity?: ExecutorIdentity) {
@@ -126,7 +128,7 @@ export class ExecutorClient implements CapabilityAdapter {
         files.add(credential)
         directories.add(`${credential}.staging`)
         if ('tls' in endpoint) {
-          for (const path of [endpoint.tls?.keyFile, endpoint.tls?.certFile, endpoint.tls?.caFile]) if (path) files.add(resolve(root, path))
+          for (const path of [endpoint.tls.keyFile, endpoint.tls.certFile, endpoint.tls.caFile]) if (path) files.add(resolve(root, path))
         }
       }
       adapter.#protectedPaths = [...files]
@@ -342,7 +344,7 @@ export class ExecutorClient implements CapabilityAdapter {
     const context = executorAuthority.getStore()
     if (!context?.authority && context?.service !== true) fail('AUTHORIZATION_REQUIRED', 403, 'Executor operations require an authenticated authority.')
     const invocation = context.invocation
-    const projectId = invocation?.projectId ?? (typeof request.project_id === 'string' ? request.project_id : metadataValue(audit, 'x-lens-project-id'))
+    const projectId = invocation?.projectId ?? (typeof request.project_id === 'string' ? request.project_id : context.projectId ?? metadataValue(audit, 'x-lens-project-id'))
     const checkAuthority = (authority: RunAuthority): RunAuthority => {
       const checked = this.#checkAuthority(authority, permission, projectId)
       if (method === 'createWorktree') return this.#checkAuthority(checked, 'file.write', projectId)
@@ -442,7 +444,7 @@ export class ExecutorClient implements CapabilityAdapter {
     if (!caller) return this.#connect
     const operation = this.#connect
     return new Promise<void>((resolve, reject) => {
-      const abort = (): void => reject(caller.reason)
+      const abort = (): void => reject(caller.reason instanceof Error ? caller.reason : new Error('Executor pairing wait cancelled.'))
       caller.addEventListener('abort', abort, { once: true })
       void operation.then(resolve, reject).finally(() => caller.removeEventListener('abort', abort))
     })
