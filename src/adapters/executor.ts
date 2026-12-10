@@ -74,6 +74,7 @@ export class ExecutorClient implements CapabilityAdapter {
   #pairRequest: string | undefined
   #paired = false
   #connect: Promise<void> | undefined
+  readonly #lifetime = new AbortController()
   #executorBootId = ''
   #protectedPaths: readonly string[] = []
   #protectedDirectories: readonly string[] = []
@@ -136,6 +137,7 @@ export class ExecutorClient implements CapabilityAdapter {
   }
 
   close(): void {
+    this.#lifetime.abort()
     this.#leases.clear()
     this.#client.close()
   }
@@ -144,7 +146,7 @@ export class ExecutorClient implements CapabilityAdapter {
     for (const [key, lease] of this.#leases) if (lease.scope === clientId) this.#leases.delete(key)
     await this.#ensurePair()
     const response = await this.#rawCall('revokeScope', { scope_id: clientId, scope_epoch: epoch }, 5000)
-    this.#scopes.set(clientId, epoch)
+    this.#scopes.set(clientId, Math.max(this.#scopes.get(clientId) ?? 0, epoch))
     return response
   }
 
@@ -365,7 +367,7 @@ export class ExecutorClient implements CapabilityAdapter {
       for (const [cachedKey, cached] of this.#leases) if (cached.expiresAt <= performance.now()) this.#leases.delete(cachedKey)
       if (this.#scopes.get(scope) !== epoch) {
         await this.#rawCall('revokeScope', { scope_id: scope, scope_epoch: epoch }, 5000, signal)
-        this.#scopes.set(scope, epoch)
+        this.#scopes.set(scope, Math.max(this.#scopes.get(scope) ?? 0, epoch))
       }
       let installed: Readonly<Record<string, unknown>>
       let sentAt = performance.now()
@@ -377,7 +379,7 @@ export class ExecutorClient implements CapabilityAdapter {
         this.#executorBootId = string(identity.executor_boot_id)
         if (current) checkAuthority(current)
         await this.#rawCall('revokeScope', { scope_id: scope, scope_epoch: epoch }, 5000, signal)
-        this.#scopes.set(scope, epoch)
+        this.#scopes.set(scope, Math.max(this.#scopes.get(scope) ?? 0, epoch))
         sentAt = performance.now()
         installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, ttl_ms: 25000 }, 5000, signal))
       }
@@ -433,46 +435,53 @@ export class ExecutorClient implements CapabilityAdapter {
     if ('request_id' in value && typeof value.request_id === 'string') this.#pairRequest = value.request_id
   }
 
-  async #ensurePair(signal?: AbortSignal): Promise<void> {
+  async #ensurePair(caller?: AbortSignal): Promise<void> {
+    caller?.throwIfAborted()
     if (this.#paired) return
-    if (this.#connect) return this.#connect
-    const operation = (async () => {
-      const identity = object(await this.#rawCall('identity', {}, 5000, signal))
-      this.#executorBootId = string(identity.executor_boot_id)
-      let status = object(await this.#rawCall('pairStatus', {}, 5000, signal))
-      if (status.status === 'active') { this.#paired = true; return }
-      if (status.status === 'reset') {
-        this.#pairRequest = undefined
-        this.#metadata.remove('x-lens-core-credential')
-        status = { ...status, status: 'unknown' }
+    this.#connect ??= this.#pair(this.#lifetime.signal).finally(() => { this.#connect = undefined })
+    if (!caller) return this.#connect
+    const operation = this.#connect
+    return new Promise<void>((resolve, reject) => {
+      const abort = (): void => reject(caller.reason)
+      caller.addEventListener('abort', abort, { once: true })
+      void operation.then(resolve, reject).finally(() => caller.removeEventListener('abort', abort))
+    })
+  }
+
+  async #pair(signal: AbortSignal): Promise<void> {
+    const identity = object(await this.#rawCall('identity', {}, 5000, signal))
+    this.#executorBootId = string(identity.executor_boot_id)
+    let status = object(await this.#rawCall('pairStatus', {}, 5000, signal))
+    if (status.status === 'active') { this.#paired = true; return }
+    if (status.status === 'reset') {
+      this.#pairRequest = undefined
+      this.#metadata.remove('x-lens-core-credential')
+      status = { ...status, status: 'unknown' }
+    }
+    if (status.status === 'revoked') fail('EXECUTOR_PAIR_REVOKED', 403, 'Executor pairing was revoked. Recover it in local pairing management.')
+    if (status.status === 'recovery_required') fail('EXECUTOR_PAIR_RECOVERY_REQUIRED', 403, 'Executor pairing requires local credential recovery.')
+    if (status.status === 'unknown') {
+      // A lost confirmation response is safe: an existing pending record is checked before starting again.
+      if (this.#pairRequest) {
+        try { status = object(await this.#rawCall('pairConfirm', { request_id: this.#pairRequest }, 5000, signal)) }
+        catch (error) { if (!(error instanceof ExecutorCallError) || error.grpcCode !== grpc.status.UNAUTHENTICATED) throw error; this.#pairRequest = undefined }
       }
-      if (status.status === 'revoked') fail('EXECUTOR_PAIR_REVOKED', 403, 'Executor pairing was revoked. Recover it in local pairing management.')
-      if (status.status === 'recovery_required') fail('EXECUTOR_PAIR_RECOVERY_REQUIRED', 403, 'Executor pairing requires local credential recovery.')
-      if (status.status === 'unknown') {
-        // A lost confirmation response is safe: an existing pending record is checked before starting again.
-        if (this.#pairRequest) {
-          try { status = object(await this.#rawCall('pairConfirm', { request_id: this.#pairRequest }, 5000, signal)) }
-          catch (error) { if (!(error instanceof ExecutorCallError) || error.grpcCode !== grpc.status.UNAUTHENTICATED) throw error; this.#pairRequest = undefined }
-        }
-        if (status.status === 'unknown' && !this.#pairRequest) {
-          const started = object(await this.#rawCall('pairStart', {}, 5000, signal))
-          const credential = string(started.credential), requestId = string(started.request_id)
-          if (!/^[A-Za-z0-9_-]{43}$/u.test(credential)) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Executor returned an invalid pairing credential.')
-          await mkdir(dirname(this.#credentialPath), { recursive: true })
-          const staging = `${this.#credentialPath}.staging`
-          await mkdir(staging, { recursive: true, mode: 0o700 })
-          const temporary = join(staging, `${randomUUID()}.tmp`)
-          try { await writeFile(temporary, JSON.stringify({ request_id: requestId, credential }), { mode: 0o600 }); await rename(temporary, this.#credentialPath) }
-          finally { await rm(temporary, { force: true }) }
-          this.#metadata.set('x-lens-core-credential', credential); this.#pairRequest = requestId
-          status = object(await this.#rawCall('pairConfirm', { request_id: requestId }, 5000, signal))
-        }
+      if (status.status === 'unknown' && !this.#pairRequest) {
+        const started = object(await this.#rawCall('pairStart', {}, 5000, signal))
+        const credential = string(started.credential), requestId = string(started.request_id)
+        if (!/^[A-Za-z0-9_-]{43}$/u.test(credential)) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Executor returned an invalid pairing credential.')
+        await mkdir(dirname(this.#credentialPath), { recursive: true })
+        const staging = `${this.#credentialPath}.staging`
+        await mkdir(staging, { recursive: true, mode: 0o700 })
+        const temporary = join(staging, `${randomUUID()}.tmp`)
+        try { await writeFile(temporary, JSON.stringify({ request_id: requestId, credential }), { mode: 0o600 }); await rename(temporary, this.#credentialPath) }
+        finally { await rm(temporary, { force: true }) }
+        this.#metadata.set('x-lens-core-credential', credential); this.#pairRequest = requestId
+        status = object(await this.#rawCall('pairConfirm', { request_id: requestId }, 5000, signal))
       }
-      if (status.status === 'active') { this.#paired = true; return }
-      fail('EXECUTOR_PAIR_PENDING', 503, 'Executor pairing is awaiting Launcher approval.')
-    })()
-    this.#connect = operation
-    try { await operation } finally { if (this.#connect === operation) this.#connect = undefined }
+    }
+    if (status.status === 'active') { this.#paired = true; return }
+    fail('EXECUTOR_PAIR_PENDING', 503, 'Executor pairing is awaiting Launcher approval.')
   }
 
   #rawCall(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal, audit?: grpc.Metadata): Promise<Json> {
