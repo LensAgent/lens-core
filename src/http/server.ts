@@ -315,7 +315,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const providerId = param(request, 'provider_id')
     const snapshot = dependencies.config.current
     if (!Object.hasOwn(snapshot.config.providers, providerId)) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
-    const provider = snapshot.config.providers[providerId]
+    const provider = ownEntry(snapshot.config.providers, providerId)
     if (provider === undefined) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
     const previous = dependencies.store.getProviderModelCatalog(providerId)
     const expectedRevision = previous === null ? null : Number(previous.revision)
@@ -1059,7 +1059,7 @@ function refreshCapabilities(dependencies: Dependencies, projectId: string, agen
   const agent = dependencies.store.getAgent(projectId, agentId)
   const role = agent.parent_agent_id === null ? dependencies.config.current.config.roles.agent : dependencies.config.current.config.roles.subagent
   const presetName = stringValue(agent.policy_preset)
-  const policies = dependencies.config.current.config.policyPresets[presetName]?.capabilities ?? {}
+  const policies = ownEntry(dependencies.config.current.config.policyPresets, presetName)?.capabilities ?? {}
   const current = dependencies.store.listCapabilities(projectId, agentId)
   const registry = dependencies.runtime(projectId).registry
   const capabilityIds = [...new Set([
@@ -1245,7 +1245,7 @@ const POLICY_VALUE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 function providerModelCatalog(dependencies: Dependencies, providerId: string): Document {
   const snapshot = dependencies.config.current
   if (!Object.hasOwn(snapshot.config.providers, providerId)) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
-  const provider = snapshot.config.providers[providerId]
+  const provider = ownEntry(snapshot.config.providers, providerId)
   if (provider === undefined) fail('PROVIDER_NOT_FOUND', 404, 'The Provider is not configured.')
   const catalog = dependencies.store.getProviderModelCatalog(providerId)
   if (catalog !== null && (!Array.isArray(catalog.model_ids) || catalog.model_ids.some(id => typeof id !== 'string'))) {
