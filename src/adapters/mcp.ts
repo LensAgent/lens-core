@@ -42,10 +42,15 @@ export class McpClient {
   async discover(signal?: AbortSignal): Promise<readonly McpTool[]> {
     const tools: McpTool[] = []
     const cursors = new Set<string>()
+    let catalogBytes = 0
     let cursor: string | undefined
     do {
       const result = object(await this.request('tools/list', cursor === undefined ? {} : { cursor }, signal))
       if (!Array.isArray(result.tools)) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned an invalid tools/list result.`)
+      catalogBytes += Buffer.byteLength(JSON.stringify(result.tools))
+      if (cursors.size >= 128 || tools.length + result.tools.length > 4096 || catalogBytes > 16 * 1024 * 1024) {
+        fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} exceeded the tool catalog limit.`)
+      }
       tools.push(...result.tools.map(tool))
       if (result.nextCursor === undefined) cursor = undefined
       else {
@@ -78,6 +83,7 @@ export class McpClient {
       try {
         response = await fetch(this.config.endpoint, {
           method: 'POST',
+          redirect: 'error',
           signal: controller.signal,
           headers: {
             ...this.headers,
@@ -188,13 +194,21 @@ export class McpPool {
 
   async capabilities(serverId: string, config: McpConfig): Promise<readonly RegisteredCapability[]> {
     this.#configs.set(serverId, config)
-    if (config.transport !== 'stdio') return mcpCapabilities(serverId, config, new McpClient(serverId, config), this.#lifetime.signal)
+    if (config.transport !== 'stdio') {
+      const result = await mcpCapabilities(serverId, config, new McpClient(serverId, config), this.#lifetime.signal)
+      const previous = this.#clients.get(serverId)
+      this.#clients.delete(serverId)
+      await previous?.close()
+      return result
+    }
     const client = new StdioMcpClient(serverId, config, this.root, () => this.#changed(serverId))
     try {
       await client.connect(this.#lifetime.signal)
       const result = await mcpCapabilities(serverId, config, client, this.#lifetime.signal)
       this.#lifetime.signal.throwIfAborted()
+      const previous = this.#clients.get(serverId)
       this.#clients.set(serverId, client)
+      await previous?.close()
       return result
     } catch (error) {
       await client.close()
