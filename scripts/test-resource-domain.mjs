@@ -55,7 +55,8 @@ test('local probe creation failures are shared-workspace errors before any remot
 
 test('HTTP classifies actual shared probes separately from Executor transport failures', async t => {
   const root = await mkdtemp(join(tmpdir(), 'lens-probe-http-'))
-  const config = { current: { config: { tls: { enabled: false }, listen: { host: '127.0.0.1' }, executor: { address: '127.0.0.1:1', sharedFilesystem: true } } } }
+  const config = { root, path: join(root, 'config.json'), current: { config: { database: { path: 'data/core.db' },
+    artifacts: { directory: 'artifacts' }, tls: { enabled: false }, listen: { host: '127.0.0.1' }, executor: { address: '127.0.0.1:1', sharedFilesystem: true } } } }
   const executor = await ExecutorClient.create(root, config)
   const initialEntries = await readdir(root)
   let mode = 'missing', reads = 0
