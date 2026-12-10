@@ -80,23 +80,31 @@ export function localPairingRequest(peerAddress: string | undefined, headers: Re
     && headers.forwarded === undefined && headers.via === undefined
 }
 
+/** A local reverse proxy must supply one complete, unambiguous forwarding hop. */
+export function relayProtocol(headers: Readonly<Record<string, unknown>>, peerAddress: string | undefined): 'http' | 'https' | undefined {
+  const protocol = headers['x-forwarded-proto']
+  if (!loopbackAddress(peerAddress) || headers.forwarded !== undefined || headers.via !== undefined ||
+    typeof headers['x-forwarded-for'] !== 'string' || !headers['x-forwarded-for'] || headers['x-forwarded-for'].includes(',') ||
+    typeof headers['x-forwarded-host'] !== 'string' || (protocol !== 'https' && protocol !== 'http')) return undefined
+  return protocol
+}
+
 /** Browser origin checks supplement credential possession; they never grant identity. */
 export function assertRequestOrigin(headers: Readonly<Record<string, unknown>>, peerAddress: string | undefined, tls: boolean, listenHost: string): boolean {
-  const local = localPairingRequest(peerAddress, headers)
+  const forwarded = relayProtocol(headers, peerAddress)
   if (headers['sec-fetch-site'] === 'cross-site') return false
-  const rawHost = local && isRelayed(headers) ? headers['x-forwarded-host'] : headers.host
+  const rawHost = forwarded === undefined ? headers.host : headers['x-forwarded-host']
   if (typeof rawHost !== 'string' || /[\s,/@\\]/u.test(rawHost)) return false
   let target: URL
-  try { target = new URL(`${tls ? 'https' : 'http'}://${rawHost}`) } catch { return false }
+  try { target = new URL(`${forwarded ?? (tls ? 'https' : 'http')}://${rawHost}`) } catch { return false }
   const hostname = target.hostname.replace(/^\[|\]$/gu, '')
-  if (!tls && hostname !== 'localhost' && !loopbackAddress(hostname) && hostname !== listenHost) return false
+  if (target.protocol === 'http:' && hostname !== 'localhost' && !loopbackAddress(hostname) && hostname !== listenHost) return false
   const origin = headers.origin
   if (origin === undefined) return true
   if (typeof origin !== 'string') return false
   try {
     const source = new URL(origin)
     if (source.protocol !== 'http:' && source.protocol !== 'https:') return false
-    const expected = new URL(`${source.protocol}//${rawHost}`)
-    return source.host === expected.host
+    return source.origin === target.origin
   } catch { return false }
 }

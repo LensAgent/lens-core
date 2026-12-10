@@ -7,7 +7,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, 
 import { digest, expectedRevision, integer, jsonValue, optionalText, record, text } from '../core/codec.js'
 import { LensError, fail, type Json, type RuntimeEvent, type TrustedIngress } from '../core/domain.js'
 import type { PairStore } from '../core/access.js'
-import { assertRequestOrigin, localPairingRequest, loopbackAddress } from '../core/access-policy.js'
+import { assertRequestOrigin, isRelayed, localPairingRequest, loopbackAddress, relayProtocol } from '../core/access-policy.js'
 import { authorityAllows, type RunAuthority } from '../contracts/authorization.js'
 import { globalAccessRoute, routePermissions } from './access.js'
 import { registerArtifactRoutes } from './routes/artifacts.js'
@@ -65,6 +65,12 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   const files = (): ConfigFiles => managedFiles ??= new ConfigFiles(dirname(dependencies.config.path), [dependencies.config.path, dependencies.pair.path])
   const contexts = new WeakMap<FastifyRequest, RequestContext>()
   const starts = new WeakMap<FastifyRequest, number>()
+  const pairAttempts = new Map<string, number>()
+  let windowEnd = 0
+  const requestTls = (request: FastifyRequest): boolean => {
+    const protocol = relayProtocol(request.headers, request.socket.remoteAddress)
+    return protocol === undefined ? dependencies.config.current.config.tls.enabled : protocol === 'https'
+  }
   const specs: { readonly method: string; readonly path: string }[] = []
 
   app.setErrorHandler((error, request, reply) => {
@@ -86,25 +92,36 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
 
   app.addHook('onRequest', async (request, reply) => {
     starts.set(request, performance.now())
-    if (request.url.split('?')[0] === '/health/shutdown' && !assertRequestOrigin(request.headers, request.socket.remoteAddress, dependencies.config.current.config.tls.enabled, dependencies.config.current.config.listen.host)) fail('REQUEST_ORIGIN_FORBIDDEN', 403, 'The request origin is not allowed.')
-    if (!request.url.startsWith('/api/v1/')) return
-    if (!dependencies.config.current.config.tls.enabled && !loopbackAddress(request.socket.remoteAddress)) {
+    const matchedPath = request.routeOptions.url ?? request.url.split('?')[0] ?? ''
+    if (matchedPath === '/health/shutdown' && !assertRequestOrigin(request.headers, request.socket.remoteAddress, dependencies.config.current.config.tls.enabled, dependencies.config.current.config.listen.host)) fail('REQUEST_ORIGIN_FORBIDDEN', 403, 'The request origin is not allowed.')
+    if (!matchedPath.startsWith('/api/v1/')) return
+    if (!requestTls(request) && !localPairingRequest(request.socket.remoteAddress, request.headers)) {
       fail('HTTPS_REQUIRED', 403, 'Remote clients must use HTTPS.')
     }
     if (!assertRequestOrigin(request.headers, request.socket.remoteAddress, dependencies.config.current.config.tls.enabled, dependencies.config.current.config.listen.host)) fail('REQUEST_ORIGIN_FORBIDDEN', 403, 'The request origin is not allowed.')
-    if (request.url.split('?')[0]?.startsWith('/api/v1/pair/')) { reply.header('Cache-Control', 'no-store'); return }
+    if (matchedPath.startsWith('/api/v1/pair/')) {
+      reply.header('Cache-Control', 'no-store')
+      if (matchedPath.endsWith('/start') || matchedPath.endsWith('/confirm')) {
+        const now = performance.now()
+        if (now >= windowEnd) { pairAttempts.clear(); windowEnd = now + 60_000 }
+        const peer = request.socket.remoteAddress ?? ''
+        const count = pairAttempts.get(peer) ?? 0
+        if (count >= 32 || (count === 0 && pairAttempts.size >= 1024)) fail('PAIR_RATE_LIMITED', 429, 'Too many pairing requests. Retry later.')
+        pairAttempts.set(peer, count + 1)
+      }
+      return
+    }
     const readiness = dependencies.ready()
     if (readiness.mode !== 'full') fail('RUNTIME_NOT_READY', 503, 'Lens Core is not ready.', { blockers: readiness.blockers })
     const ingress = await dependencies.pair.authorize(
       request.headers,
-      dependencies.config.current.config.tls.enabled ? 'https' : 'http',
+      requestTls(request) ? 'https' : 'http',
       request.id
     )
     const authority = ingress.authorization
     const defaultProject = authority !== undefined && !authority.projectIds.includes('*') && !authority.projectIds.includes(dependencies.defaultProjectId)
       ? authority.projectIds[0] ?? dependencies.defaultProjectId : dependencies.defaultProjectId
     const projectId = resolveProjectId(request, defaultProject)
-    const matchedPath = request.routeOptions.url ?? request.url.split('?')[0] ?? ''
     const targetProject = matchedPath.includes(':project_id') ? param(request, 'project_id') : projectId
     if (authority !== undefined) for (const permission of routePermissions(request.method, matchedPath)) dependencies.pair.validateAuthority(authority, permission, globalAccessRoute(matchedPath) ? undefined : targetProject)
     contexts.set(request, { ingress, projectId })
@@ -158,12 +175,13 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
           else if (path.includes(':pending_message_id')) agentId = stringValue(dependencies.store.getPending(targetProject, param(request, 'pending_message_id')).agent_id)
           else if (path.includes(':context_item_id')) agentId = stringValue(dependencies.store.getContextItem(targetProject, param(request, 'context_item_id')).agent_id)
           else if (path.includes(':context_override_id')) agentId = stringValue(dependencies.store.getOverride(targetProject, param(request, 'context_override_id')).agent_id)
+          else if (path === '/api/v1/calls') agentId = optionalText(body(request).agent_id, 'agent_id')
           else if (path === '/api/v1/context-overrides' || path.endsWith('/include')) agentId = text(body(request).agent_id, 'agent_id')
           if (agentId !== undefined) {
             const active = dependencies.store.activeRunAuthority(targetProject, agentId)
             if (active !== undefined && !sameRunAuthority(active, context.ingress.authorization)) fail('RUN_AUTHORITY_CONFLICT', 409, 'The active run has a different authorization source or scope.')
           }
-          if (path.includes(':call_id') && (path.endsWith('/approve') || path.endsWith('/answer'))) {
+          if (path.includes(':call_id') && (path.endsWith('/approve') || path.endsWith('/answer') || path.endsWith('/reject'))) {
             const callAuthority = dependencies.store.callAuthority(targetProject, param(request, 'call_id'))
             if (callAuthority !== undefined && !sameRunAuthority(callAuthority, context.ingress.authorization)) fail('RUN_AUTHORITY_CONFLICT', 409, 'This call has a different authorization source or scope.')
           }
@@ -209,16 +227,16 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   }
   route('POST', '/api/v1/pair/start', (request, reply) => {
     const started = dependencies.pair.startPair(request.headers, localPairingRequest(request.socket.remoteAddress, request.headers))
-    if (started.credential !== null) reply.header('Set-Cookie', dependencies.pair.cookie(started.credential, dependencies.config.current.config.tls.enabled))
+    if (started.credential !== null) reply.header('Set-Cookie', dependencies.pair.cookie(started.credential, requestTls(request)))
     return { data: started.status }
   })
   route('POST', '/api/v1/pair/confirm', async request => ({ data: await dependencies.pair.confirmPair(request.headers, text(body(request).request_id, 'request_id', 128), dependencies.defaultProjectId) }))
   route('GET', '/api/v1/pair/status', (request, reply) => {
     const status = dependencies.pair.status(request.headers)
-    if (status.status === 'active' && typeof request.headers.authorization === 'string') reply.header('Set-Cookie', dependencies.pair.cookie(dependencies.pair.credential(request.headers), dependencies.config.current.config.tls.enabled))
+    if (status.status === 'active' && typeof request.headers.authorization === 'string') reply.header('Set-Cookie', dependencies.pair.cookie(dependencies.pair.credential(request.headers), requestTls(request)))
     return { data: status }
   })
-  route('POST', '/api/v1/pair/logout', (_request, reply) => { reply.header('Set-Cookie', dependencies.pair.cookie('', dependencies.config.current.config.tls.enabled)); return { data: { forgotten: true } } })
+  route('POST', '/api/v1/pair/logout', (request, reply) => { reply.header('Set-Cookie', dependencies.pair.cookie('', requestTls(request))); return { data: { forgotten: true } } })
 
   route('GET', '/health/live', () => ({ data: { status: 'live', instance_epoch: dependencies.events.instanceEpoch, ...componentSummary() } }))
   route('GET', '/health/ready', (_request, reply) => {
@@ -397,7 +415,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const worktreeCallId = optionalText(input.worktree_call_id, 'worktree_call_id')
     const sourceProjectId = project(request)
     if (worktreeCallId !== undefined) {
-      dependencies.pair.validateAuthority(requestAuthority(request), 'project.read', sourceProjectId)
+      dependencies.pair.validateAuthority(requestAuthority(request), 'project.write', sourceProjectId)
       const origin = dependencies.store.getGitWorktree(sourceProjectId, worktreeCallId)
       if (input.create_if_missing === true || workspacePaths.length !== 1 || origin.path !== workspacePaths[0] || origin.executor_id !== selected) {
         fail('WORKTREE_PROJECT_CONFLICT', 409, 'The Project must use the registered Worktree and Executor.')
@@ -405,7 +423,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     }
     const validation = await validateWorkspacePaths({ executor: endpoint(selected) }, workspacePaths, input.create_if_missing === true)
     dependencies.pair.validateAuthority(requestAuthority(request), 'project.create')
-    if (worktreeCallId !== undefined) dependencies.pair.validateAuthority(requestAuthority(request), 'project.read', sourceProjectId)
+    if (worktreeCallId !== undefined) dependencies.pair.validateAuthority(requestAuthority(request), 'project.write', sourceProjectId)
     return reply.status(201).send({ data: dependencies.store.createProject(text(input.name, 'name', 256), validatedWorkspacePaths(validation), selected,
       worktreeCallId === undefined ? undefined : { projectId: sourceProjectId, callId: worktreeCallId }) })
   })
@@ -1166,7 +1184,7 @@ function requireLoopback(request: FastifyRequest): void {
   // The raw socket address, not `request.ip`: the latter honours forwarded headers under
   // `trustProxy`, and a caller-supplied header must never be able to satisfy the one check
   // standing between a LAN listener and process termination.
-  if (!loopbackAddress(request.socket.remoteAddress)) {
+  if (!loopbackAddress(request.socket.remoteAddress) || isRelayed(request.headers)) {
     fail('SHUTDOWN_FORBIDDEN', 403, 'Shutdown may only be requested from the local machine.')
   }
 }
