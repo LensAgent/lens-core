@@ -1,6 +1,7 @@
 import { dirname, resolve } from 'node:path'
 import { once } from 'node:events'
 import { status as GrpcStatus } from '@grpc/grpc-js'
+import { ownEntry } from '../config/lookup.js'
 import { ConfigFiles } from '../config/files.js'
 import { applyPurge, commitPurge } from '../runtime/cleanup.js'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, type HTTPMethods, type RouteHandlerMethod } from 'fastify'
@@ -632,11 +633,13 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const effort = optionalText(input.model_reasoning_effort, 'model_reasoning_effort') ?? stringValue(current.model_reasoning_effort)
     dependencies.models.resolve(model)
     resolveReasoningEffort(dependencies.config.current.config, model, effort)
+    const preset = optionalText(input.policy_preset, 'policy_preset') ?? stringValue(current.policy_preset)
+    if (!Object.hasOwn(dependencies.config.current.config.policyPresets, preset)) fail('POLICY_PRESET_MISSING', 409, 'The selected Policy preset does not exist.')
     return { data: dependencies.store.updateAgent(project(request), param(request, 'agent_id'), expectedRevision(input.expected_revision), {
       name: optionalText(input.name, 'name', 256) ?? stringValue(current.name),
       model,
       modelReasoningEffort: effort,
-      policyPreset: optionalText(input.policy_preset, 'policy_preset') ?? stringValue(current.policy_preset)
+      policyPreset: preset
     }) }
   })
   route('POST', '/api/v1/agents/:agent_id/messages', (request, reply) => {
@@ -1031,7 +1034,7 @@ function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 
   const model = typeof input.model_reference === 'string' ? input.model_reference : typeof input.model === 'string' ? input.model : role.model
   const modelReasoningEffort = typeof input.model_reasoning_effort === 'string' ? input.model_reasoning_effort : role.modelReasoningEffort
   const policyPreset = typeof input.policy_preset === 'string' ? input.policy_preset : role.policyPreset
-  const preset = dependencies.config.current.config.policyPresets[policyPreset]
+  const preset = ownEntry(dependencies.config.current.config.policyPresets, policyPreset)
   if (preset === undefined) fail('POLICY_PRESET_MISSING', 409, 'The selected Policy preset does not exist.')
   dependencies.models.resolve(model)
   resolveReasoningEffort(dependencies.config.current.config, model, modelReasoningEffort)

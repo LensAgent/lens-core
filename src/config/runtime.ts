@@ -6,6 +6,7 @@ import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv'
 import { canonicalize } from 'json-canonicalize'
 import { parse, type ParseError } from 'jsonc-parser'
 import { fail, type Json } from '../core/domain.js'
+import { ownEntry } from './lookup.js'
 import { ConfigSchema, type HarnessConfig } from './schema.js'
 import { googleReasoningLevels, isGoogleReasoningLevel, modelReasoningEfforts } from '../runtime/profile.js'
 import { resolveWebSearch } from '../runtime/web-settings.js'
@@ -302,7 +303,7 @@ function semanticIssues(config: HarnessConfig): Json[] {
     else if (model !== undefined && role.model !== null) {
       if (!modelReasoningEfforts(config, role.model).includes(role.modelReasoningEffort)) issue(`/roles/${roleName}/modelReasoningEffort`, 'Select an effort from the Model or Provider reasoningEfforts.')
     }
-    if (agentRole && (role.policyPreset === null || config.policyPresets[role.policyPreset] === undefined)) issue(`/roles/${roleName}/policyPreset`, 'Agent roles require an existing Policy preset.')
+    if (agentRole && (role.policyPreset === null || !Object.hasOwn(config.policyPresets, role.policyPreset))) issue(`/roles/${roleName}/policyPreset`, 'Agent roles require an existing Policy preset.')
     if ((agentRole || roleName === 'compactor') && role.contextStrategy !== 'default') issue(`/roles/${roleName}/contextStrategy`, 'The v1 Context Strategy is default.')
     if (roleName === 'compactor' && (role.policyPreset !== null || role.capabilities.length > 0)) issue(`/roles/${roleName}`, 'Compactor has no Policy or Capabilities.')
     if (roleName === 'auto-review' && (role.policyPreset !== null || role.capabilities.length > 0 || role.contextStrategy !== null)) issue(`/roles/${roleName}`, 'Auto Review has no Policy, Capabilities or Context Strategy.')
@@ -356,7 +357,7 @@ function semanticIssues(config: HarnessConfig): Json[] {
 function configuredModel(config: HarnessConfig, reference: string): HarnessConfig['providers'][string]['models'][string] | undefined {
   const separator = reference.indexOf('/')
   if (separator <= 0 || separator === reference.length - 1) return undefined
-  return config.providers[reference.slice(0, separator)]?.models[reference.slice(separator + 1)]
+  return ownEntry(ownEntry(config.providers, reference.slice(0, separator))?.models, reference.slice(separator + 1))
 }
 
 function hasControl(value: string): boolean {

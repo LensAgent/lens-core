@@ -1,3 +1,4 @@
+import { ownEntry } from '../config/lookup.js'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { randomUUID } from 'node:crypto'
 import { type ModelAuditLog, sha256 } from './model-audit.js'
@@ -44,8 +45,8 @@ export class AiModelGateway implements ModelGateway {
 
   resolve(reference: string, config: HarnessConfig = this.config.current.config): ResolvedModel {
     const { providerId, modelId } = splitReference(reference)
-    const provider = config.providers[providerId]
-    const model = provider?.models[modelId]
+    const provider = ownEntry(config.providers, providerId)
+    const model = ownEntry(provider?.models, modelId)
     if (provider === undefined || model === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${reference} is not configured.`)
     assertProviderManifest(providerManifest(config, providerId), reference, this.target)
     return {
@@ -60,8 +61,8 @@ export class AiModelGateway implements ModelGateway {
   async *stream(request: ModelRequest, config: HarnessConfig = this.config.current.config, compiled = compileModelRequest(request, config)): AsyncIterable<ModelStreamEvent> {
     assertContextBoundaries(request.messages)
     const { providerId, modelId } = splitReference(request.model)
-    const providerConfig = config.providers[providerId]
-    const modelConfig = providerConfig?.models[modelId]
+    const providerConfig = ownEntry(config.providers, providerId)
+    const modelConfig = ownEntry(providerConfig?.models, modelId)
     if (providerConfig === undefined || modelConfig === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
     assertProviderManifest(providerManifest(config, providerId), request.model, this.target)
     const requestId = randomUUID()
@@ -250,8 +251,8 @@ export function effectivePromptCache(config: HarnessConfig, provider: HarnessCon
 export function compileModelRequest(request: ModelRequest, config: HarnessConfig, previous?: { readonly request?: Json; readonly preparation?: Json }) {
   assertContextBoundaries(request.messages)
   const { providerId, modelId } = splitReference(request.model)
-  const provider = config.providers[providerId]
-  const model = provider?.models[modelId]
+  const provider = ownEntry(config.providers, providerId)
+  const model = ownEntry(provider?.models, modelId)
   if (provider === undefined || model === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${request.model} is not configured.`)
   const profile = resolveProfile(config, model.harnessProfile)
   const nativeWebSearch = request.nativeWebSearch === true && request.toolChoice !== 'none' &&
