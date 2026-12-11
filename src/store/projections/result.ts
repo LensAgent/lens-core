@@ -1,3 +1,4 @@
+import { jsonRecord } from '../../core/codec.js'
 import type { Json } from '../../core/domain.js'
 
 export function projectResult(result: Readonly<Record<string, Json>>): Readonly<Record<string, Json>> {
@@ -17,9 +18,4 @@ export function projectResult(result: Readonly<Record<string, Json>>): Readonly<
     payload: { capture: result.capture ?? 'unknown', stored: result.stored ?? 'unknown', view: result.truncated === true ? 'preview' : 'full' },
     created_at: result.created_at ?? null
   }
-}
-
-function jsonRecord(value: Json | undefined): Readonly<Record<string, Json>> | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
-  return value as Readonly<Record<string, Json>>
 }

@@ -1,6 +1,6 @@
 import type { Observability } from '../runtime/observability.js'
 import { assertContextBoundaries, assertContextTransition, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
-import { digest, id, json, now } from '../core/codec.js'
+import { digest, id, json, jsonRecord, now } from '../core/codec.js'
 import { fail, LensError, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type ModelMessage, type ModelResponse, type Page, type ResultEnvelope } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
 import { estimateTokens } from '../runtime/tokenizer.js'
@@ -2322,12 +2322,6 @@ export class Store {
       .map((row) => String(row.id))
   }
 
-  queuedDirectCallIds(projectId: string): readonly string[] {
-    this.getProject(projectId)
-    return this.#all(`SELECT id FROM calls WHERE project_id = ? AND source = 'user' AND step_id IS NULL AND state = 'QUEUED' ORDER BY created_at, id`, projectId)
-      .map((row) => String(row.id))
-  }
-
   hasActiveRuntimeObjects(projectId: string): boolean {
     this.getProject(projectId)
     return this.#count(`SELECT COUNT(*) AS count FROM runs r JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE t.project_id = ? AND r.state != 'TERMINAL'`, projectId) > 0
@@ -4473,11 +4467,6 @@ function validateAnswer(prompt: Readonly<Record<string, Json>> | null, answer: J
 function policyAnswer(value: Json): 'approve' | 'reject' | null {
   const selected = typeof value === 'string' ? value : jsonRecord(value)?.decision
   return selected === 'approve' || selected === 'reject' ? selected : null
-}
-
-function jsonRecord(value: Json | undefined): Readonly<Record<string, Json>> | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
-  return value as Readonly<Record<string, Json>>
 }
 
 function ingressResultReference(projectId: string, operation: string, response: Json): Json {

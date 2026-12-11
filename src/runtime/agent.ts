@@ -350,11 +350,7 @@ export class AgentRuntime {
   async #sample(projectId: string, agent: Document, stepId: string, prepared: PreparedContext, configSnapshot: ConfigSnapshot, signal: AbortSignal, consumedPending: Document[], shells: StepShells | undefined, reactiveCompacted = false): Promise<Sample> {
     const role = agent.parent_agent_id === null ? configSnapshot.config.roles.agent : configSnapshot.config.roles.subagent
     const sideQuestion = this.store.isSideQuestion(projectId, string(agent.id))
-    const primary = string(agent.model)
-    const candidates = [
-      ...Array.from({ length: role.providerRouting.retryMaxAttempts }, () => primary),
-      ...role.providerRouting.fallback
-    ]
+    const candidates = modelCandidates(string(agent.model), role.providerRouting)
     const executableTools = sideQuestion ? [] : this.#modelTools(projectId, string(agent.id))
     const manifestTools = sideQuestion ? [] : this.#nativeTools(this.#modelTools(projectId, string(agent.id), false), configSnapshot.config)
     let workingSource = prepared.source
@@ -935,11 +931,7 @@ export class AgentRuntime {
   async #summarize(projectId: string, agentId: string, stepId: string | null, prepared: PreparedContext, sourceMessages: readonly ModelMessage[], configSnapshot: ConfigSnapshot, signal: AbortSignal, focus?: string, authorization?: RunAuthority, idleClaimRevision?: number): Promise<string> {
     const role = configSnapshot.config.roles.compactor
     if (role.model === null) fail('CONFIG_INVALID', 503, 'The compactor role requires a model.')
-    const primary = role.model
-    const candidates = idleClaimRevision === undefined ? [
-      ...Array.from({ length: role.providerRouting.retryMaxAttempts }, () => primary),
-      ...role.providerRouting.fallback
-    ] : [primary]
+    const candidates = idleClaimRevision === undefined ? modelCandidates(role.model, role.providerRouting) : [role.model]
     const source = JSON.stringify({ messages: sourceMessages, ...(focus === undefined ? {} : { retention_focus: focus }) })
     const previousAgent = this.store.latestModelAttempt(projectId, agentId, 'agent')
     const previousMainRequest = record(previousAgent?.request)
@@ -1075,6 +1067,10 @@ function waitForFlush(flush: Promise<void>, signal: AbortSignal): Promise<void> 
       reject(error instanceof Error ? error : new Error('Event Log flush failed.'))
     })
   })
+}
+
+function modelCandidates(primary: string, routing: ConfigSnapshot['config']['roles']['agent']['providerRouting']): string[] {
+  return [...Array.from({ length: routing.retryMaxAttempts }, () => primary), ...routing.fallback]
 }
 
 function inputLimit(config: ConfigSnapshot, contextWindow: number): number {

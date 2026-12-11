@@ -2,12 +2,6 @@ import type { RunAuthority } from './authorization.js'
 
 export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json }
 
-export type RunState = 'READY' | 'RUNNING' | 'WAITING' | 'TERMINAL'
-export type StepState = 'RUNNING' | 'WAITING' | 'TERMINAL'
-export type AttemptState = 'PREPARED' | 'RUNNING' | 'TERMINAL'
-export type CallState = 'WAITING' | 'QUEUED' | 'RUNNING' | 'TERMINAL'
-export type Outcome = 'success' | 'failed' | 'cancelled' | 'interrupted'
-export type WaitReason = 'user_input' | 'policy_review'
 export type Policy = 'read_only' | 'workspace_write' | 'external' | 'ask' | 'auto_approve' | 'full_access'
 export type EffectScope = 'read_only' | 'workspace_write' | 'external' | 'full'
 

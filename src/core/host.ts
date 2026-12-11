@@ -150,17 +150,29 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   rollback.push(() => modelAudit.close())
   const models = new AiModelGateway(config, target, artifacts, modelAudit)
   const reviewer = new AutoReviewer(models, config)
-  if (config.current.config.executor.sharedFilesystem === true) {
+  async function verifySharedPaths(executorId: string, client: ExecutorClient): Promise<void> {
+    const event = executorId === 'local' ? 'local_shared_workspace' : 'shared_workspace'
+    const paths = (projectId: unknown) => store.listWorkspaces(string(projectId))
+      .filter(workspace => workspace.executor_id === executorId)
+      .flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])
     let cursor: string | undefined
     do {
       const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
       for (const project of page.items) {
-        try { await executor.verifySharedPaths(store.listWorkspaces(string(project.id)).filter(workspace => workspace.executor_id === 'remote').flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])) }
-        catch { observability.record('executor', 'shared_workspace', 'failed', 0, { error_code: 'SHARED_WORKSPACE_REQUIRED' }) }
+        // Only the default remote probe tolerates a failure reading the workspace list.
+        const requiredPaths = executorId === 'remote' ? undefined : paths(project.id)
+        try { await client.verifySharedPaths(requiredPaths ?? paths(project.id)) }
+        catch {
+          observability.record('executor', event, 'failed', 0, {
+            error_code: 'SHARED_WORKSPACE_REQUIRED',
+            ...(additionalExecutors.has(executorId) ? { executor_id: executorId } : {})
+          })
+        }
       }
       cursor = page.nextCursor ?? undefined
     } while (cursor !== undefined)
   }
+  if (config.current.config.executor.sharedFilesystem === true) await verifySharedPaths('remote', executor)
   const sharedCapabilities = [
     ...executorRouter.capabilities(),
     ...revertCapabilities(store, executorRouter)
@@ -185,30 +197,9 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
       observability.record('mcp', 'discover', 'failed', 0, { server_id: serverId, error_code: errorCode(error) })
     }
   }
-  if (localExecutor) {
-    let cursor: string | undefined
-    do {
-      const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
-      for (const project of page.items) {
-        const paths = store.listWorkspaces(string(project.id)).filter(workspace => workspace.executor_id === 'local').flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])
-        try { await localExecutor.verifySharedPaths(paths) }
-        catch { observability.record('executor', 'local_shared_workspace', 'failed', 0, { error_code: 'SHARED_WORKSPACE_REQUIRED' }) }
-      }
-      cursor = page.nextCursor ?? undefined
-    } while (cursor !== undefined)
-  }
+  if (localExecutor) await verifySharedPaths('local', localExecutor)
   for (const [executorId, client] of additionalExecutors) {
-    if (client.endpoint.sharedFilesystem !== true) continue
-    let cursor: string | undefined
-    do {
-      const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
-      for (const project of page.items) {
-        const paths = store.listWorkspaces(string(project.id)).filter(workspace => workspace.executor_id === executorId).flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])
-        try { await client.verifySharedPaths(paths) }
-        catch { observability.record('executor', 'shared_workspace', 'failed', 0, { error_code: 'SHARED_WORKSPACE_REQUIRED', executor_id: executorId }) }
-      }
-      cursor = page.nextCursor ?? undefined
-    } while (cursor !== undefined)
+    if (client.endpoint.sharedFilesystem === true) await verifySharedPaths(executorId, client)
   }
   const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorRouter.endpoint(executorId ?? 'remote').sharedWorkspace(path), {
     authorize: pair.validateAuthority.bind(pair),

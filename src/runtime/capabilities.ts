@@ -1,5 +1,6 @@
 import { isAbsolute, resolve, sep } from 'node:path'
 import { Ajv, type ValidateFunction } from 'ajv'
+import { jsonRecord } from '../core/codec.js'
 import { fail, type AdapterManifest, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type EffectScope, type Json } from '../core/domain.js'
 import { assertCapabilityManifest, type AdapterTarget } from './manifests.js'
 import { failToolSchema } from './tool-schema-errors.js'
@@ -65,12 +66,6 @@ export class CapabilityRegistry {
     return () => {
       this.#entries.clear()
       for (const [id, entry] of next) this.#entries.set(id, entry)
-    }
-  }
-
-  removeByAdapter(adapterId: string): void {
-    for (const [capabilityId, entry] of this.#entries) {
-      if (entry.definition.adapterId === adapterId) this.#entries.delete(capabilityId)
     }
   }
 
@@ -186,7 +181,7 @@ export class CapabilityRegistry {
     const entry = this.#validated(invocation.capabilityId, validationArguments)
     const output = await entry.adapter.execute(invocation)
     const { contentFormat, ...result } = output
-    const structured = jsonObject(output.content)?.structured_content
+    const structured = jsonRecord(output.content)?.structured_content
     const validateOutput = output.outcome === 'failed' ? undefined : entry.validateOutput
     if (contentFormat === 'structured' || validateOutput !== undefined) {
       if (structured === undefined) fail('RESULT_NORMALIZATION_FAILED', 422, 'Structured tool output requires content.structured_content.', {
@@ -214,11 +209,6 @@ export class CapabilityRegistry {
     if (entry === undefined) fail('CAPABILITY_NOT_FOUND', 404, `Capability ${capabilityId} is not registered.`)
     return entry
   }
-}
-
-function jsonObject(value: Json): Readonly<Record<string, Json>> | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
-  return value as Readonly<Record<string, Json>>
 }
 
 export function claimsConflict(left: readonly ResourceClaim[], right: readonly ResourceClaim[]): boolean {

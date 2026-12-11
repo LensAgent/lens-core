@@ -93,13 +93,7 @@ export function expectedRevision(value: unknown): number {
   return integer(value, 'expected_revision')
 }
 
-export function boolean(value: unknown, field: string): boolean {
-  if (typeof value !== 'boolean') fail('INVALID_INPUT', 400, `${field} must be a boolean.`)
-  return value
-}
-
-export function nullable(value: unknown): string | null {
-  if (value === null || value === undefined) return null
-  if (typeof value === 'string') return value
-  fail('DATABASE_CORRUPT', 503, 'A stored value has an invalid type.')
+export function jsonRecord(value: Json | undefined): Readonly<Record<string, Json>> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  return value as Readonly<Record<string, Json>>
 }

@@ -47,10 +47,7 @@ test('image bytes reach all three Provider protocols after a complete parallel t
     assert.equal(project, 'p'); assert.equal(id, 'a')
     return { sha256: 'fixture-sha', media_type: 'image/png', size_bytes: Buffer.from(png, 'base64').length }
   } }, read: async () => Buffer.from(png, 'base64') }
-  const endpoint = await server(t, res => {
-    res.writeHead(400, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
-  })
+  const endpoint = await server(t)
   for (const [adapter, mode] of [['@ai-sdk/anthropic', 'anthropic'], ['@ai-sdk/openai', 'openai-explicit'], ['@ai-sdk/openai-compatible', 'implicit']]) {
     const c = config(adapter, mode)
     c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
@@ -81,7 +78,12 @@ test('image bytes reach all three Provider protocols after a complete parallel t
     else assert.equal(body.messages.at(-2).content.filter(p => p.type === 'image_url').length, 2)
   }
 })
-async function server(t, respond) {
+function capturedResponse(res) {
+  res.writeHead(400, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
+}
+
+async function server(t, respond = capturedResponse) {
   let captured
   const instance = createServer(async (req, res) => {
     const chunks = []
@@ -142,10 +144,7 @@ test('prefix comparison preserves appended system messages and detects earlier m
 
 test('late system instructions preserve real HTTP message order and the restored initial header', async t => {
   t.mock.method(console, 'error', () => {})
-  const endpoint = await server(t, res => {
-    res.writeHead(400, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
-  })
+  const endpoint = await server(t)
   for (const adapter of ['@ai-sdk/anthropic', '@ai-sdk/openai', '@ai-sdk/openai-compatible']) {
     const c = config(adapter)
     c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
@@ -217,10 +216,7 @@ test('Provider and Model configuration select explicit modes without guessing mo
 
 test('explicit hints and stable key reach real HTTP requests; none preserves tool schemas', async t => {
   t.mock.method(console, 'error', () => {})
-  const endpoint = await server(t, res => {
-    res.writeHead(400, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
-  })
+  const endpoint = await server(t)
   for (const [adapter, mode] of [['@ai-sdk/anthropic', 'anthropic'], ['@ai-sdk/openai', 'openai-explicit'], ['@ai-sdk/openai', 'implicit'], ['@ai-sdk/openai-compatible', 'implicit']]) {
     const c = config(adapter, mode)
     c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
@@ -254,10 +250,7 @@ test('explicit hints and stable key reach real HTTP requests; none preserves too
 
 test('Anthropic result hints reach the last block of a complete tool exchange', async t => {
   t.mock.method(console, 'error', () => {})
-  const endpoint = await server(t, res => {
-    res.writeHead(400, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
-  })
+  const endpoint = await server(t)
   const c = config('@ai-sdk/anthropic', 'anthropic')
   c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
   const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
@@ -292,10 +285,7 @@ test('stream usage preserves DeepSeek cache hits/misses and leaves missing cache
 
 test('OpenAI explicit tool output breakpoints reach HTTP without changing older output representation', async t => {
   t.mock.method(console, 'error', () => {})
-  const endpoint = await server(t, res => {
-    res.writeHead(400, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
-  })
+  const endpoint = await server(t)
   const c = config('@ai-sdk/openai', 'openai-explicit')
   c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
   const r = request([...request().messages,
@@ -312,10 +302,7 @@ test('OpenAI explicit tool output breakpoints reach HTTP without changing older 
 
 test('OpenAI caches multimodal input blocks, excludes assistant output and sends the planned TTLs', async t => {
   t.mock.method(console, 'error', () => {})
-  const endpoint = await server(t, res => {
-    res.writeHead(400, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
-  })
+  const endpoint = await server(t)
   const c = config('@ai-sdk/openai', 'openai-explicit')
   c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
   c.providers.openai.promptCache.ttl = '12h'
@@ -519,10 +506,7 @@ test('user TTLs are honored in legal order and incompatible marks get explicit r
 
 test('Anthropic tool-only baseline cache hint reaches actual HTTP', async t => {
   t.mock.method(console, 'error', () => {})
-  const endpoint = await server(t, res => {
-    res.writeHead(400, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
-  })
+  const endpoint = await server(t)
   const c = config('@ai-sdk/anthropic', 'anthropic')
   c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
   c.providers.openai.promptCache.positions = ['tool']
@@ -536,10 +520,7 @@ test('Anthropic tool-only baseline cache hint reaches actual HTTP', async t => {
 
 test('serialized baseline restoration produces identical Provider HTTP bodies', async t => {
   t.mock.method(console, 'error', () => {})
-  const endpoint = await server(t, res => {
-    res.writeHead(400, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ error: { message: 'captured', type: 'invalid_request_error' } }))
-  })
+  const endpoint = await server(t)
   for (const [adapter, mode] of [['@ai-sdk/anthropic', 'anthropic'], ['@ai-sdk/openai', 'openai-explicit'], ['@ai-sdk/openai-compatible', 'implicit']]) {
     const c = config(adapter, mode)
     c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }

@@ -242,7 +242,7 @@ test('restart terminates direct queued and waiting Calls instead of scheduling t
     assert.equal(call.state, 'TERMINAL')
     assert.equal(call.result.error_code, 'RECOVERY_CANCELLED')
   }
-  assert.deepEqual(f.store.queuedDirectCallIds(f.project.id), [])
+  assert.deepEqual(f.store.listCalls(f.project.id, { limit: 1 }, { state: 'QUEUED' }).items, [])
 })
 
 test('a failed tool batch transaction publishes no partial Call or Context', async t => {

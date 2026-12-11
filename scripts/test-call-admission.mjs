@@ -241,7 +241,7 @@ test('removing a blocked capability prevents execution when its predecessor fini
   const second = f.call(f.partition().id, 'second')
   f.calls.dispatch(f.project.id, second.id)
   await delay(0)
-  f.registry.removeByAdapter('fixture')
+  f.registry.prepareAdapterReplacement('fixture', [])()
   f.store.decideCall(f.project.id, first.id, 'reject')
   await f.calls.waitAll(f.project.id, [second.id], AbortSignal.timeout(1000))
   assert.equal(f.store.getCall(f.project.id, second.id).result.error_code, 'CAPABILITY_NOT_FOUND')
@@ -264,9 +264,10 @@ test('the frozen contract is rechecked after a scheduler wait and inside start',
     await waiting
     assert.throws(() => f.store.replaceCapabilities(f.project.id, f.agent.id, { fixture_tool: 'read_only' }, ['fixture_tool']), { code: 'AGENT_BUSY' })
     const definition = { ...f.registry.get('fixture_tool'), inputSchema: { ...f.schema, additionalProperties: true } }
-    f.registry.removeByAdapter('fixture')
-    f.registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [],
-      adapter: { id: 'fixture', execute: async () => { f.executions.push('unexpected'); return { content: {} } } } })
+    f.registry.prepareAdapterReplacement('fixture', [{
+      definition, manifest: capabilityManifest(definition), claims: () => [],
+      adapter: { id: 'fixture', execute: async () => { f.executions.push('unexpected'); return { content: {} } } }
+    }])()
     f.scheduler.release('holder')
     await f.calls.waitAll(f.project.id, [queued.id], AbortSignal.timeout(1000))
     assert.equal(f.store.getCall(f.project.id, queued.id).result.error_code, 'CAPABILITY_MANIFEST_CHANGED')
