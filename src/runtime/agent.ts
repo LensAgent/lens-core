@@ -1,3 +1,4 @@
+import { initialCapabilities, roleSettings } from './agent-defaults.js'
 import { schemaFailureContent } from './tool-schema-errors.js'
 import { performance } from 'node:perf_hooks'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
@@ -224,22 +225,16 @@ export class AgentRuntime {
     const parent = this.store.getAgent(projectId, input.parentAgentId)
     let authorization = this.store.inheritAgentAuthority(projectId, input.parentAgentId, input.authorization ?? input.ingress?.authorization)
     authorization = this.#authorizeModel(projectId, null, authorization)
-    if (input.ingress === undefined || this.store.ingressReplay(input.ingress) === null) {
-      this.store.assertSubagentDepth(projectId, input.parentAgentId)
+    if (input.ingress !== undefined) {
+      const replay = this.store.ingressReplay(input.ingress)
+      if (replay !== null) return replay
     }
+    this.store.assertSubagentDepth(projectId, input.parentAgentId)
     const snapshot = this.config.current
-    const role = snapshot.config.roles.subagent
-    const model = input.model ?? role.model
-    const modelReasoningEffort = input.modelReasoningEffort ?? role.modelReasoningEffort
-    if (model === null || modelReasoningEffort === null || role.policyPreset === null) fail('CONFIG_INVALID', 503, 'The subagent role is incomplete.')
+    const { model, modelReasoningEffort, policyPreset } = roleSettings(snapshot.config, 'subagent', input.model, input.modelReasoningEffort)
     const selected = this.gateway.resolve(model, snapshot.config)
     resolveReasoningEffort(snapshot.config, model, modelReasoningEffort)
-    const policies = snapshot.config.policyPresets[role.policyPreset]?.capabilities
-    if (policies === undefined) fail('POLICY_PRESET_MISSING', 409, 'The Subagent Policy preset does not exist.')
-    const capabilityIds = [...new Set([
-      ...this.registry.list().filter((definition) => definition.defaultAssignment === 'all_new_agents').map((definition) => definition.id),
-      ...role.capabilities
-    ])].filter(capabilityId => !this.store.isSkillDisabled(projectId, capabilityId))
+    const assignments = initialCapabilities(snapshot.config, 'subagent', policyPreset, this.registry, this.store, projectId)
     let compactSummary: string | undefined
     let compactCoveredItemIds: readonly string[] | undefined
     let compactRetainedItemIds: readonly string[] | undefined
@@ -264,12 +259,8 @@ export class AgentRuntime {
       name: input.name,
       model,
       modelReasoningEffort,
-      policyPreset: role.policyPreset,
-      capabilities: Object.fromEntries(capabilityIds.map((capabilityId) => {
-        const definition = this.registry.get(capabilityId)
-        return [capabilityId, policies[capabilityId] ?? (definition.effect === 'read_only' ? 'read_only' : 'ask')]
-      })),
-      loadedCapabilities: capabilityIds.filter((capabilityId) => this.registry.get(capabilityId).loadMode === 'eager'),
+      policyPreset,
+      ...assignments,
       forkContext,
       expectedParentContextRevision: Number(parent.context_revision),
       ...(compactCoveredItemIds === undefined ? {} : { compactCoveredItemIds }),

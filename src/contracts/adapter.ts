@@ -1,7 +1,7 @@
 import type { EffectScope } from './domain.js'
 
 export type AdapterPlatform = 'windows-x64' | 'linux-x64' | 'darwin-x64' | 'darwin-arm64'
-export type AdapterRuntime = 'node' | 'bun'
+export type AdapterRuntime = 'node'
 
 export const ADAPTER_CONTRACT_VERSIONS = Object.freeze({
   concurrency: '1.0.0',

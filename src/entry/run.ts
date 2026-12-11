@@ -16,7 +16,7 @@ existing file. Configure your Provider and model before starting a conversation.
 Initialization does not test connections or start any components.
 `
 
-export async function run(runtime: 'node' | 'bun', args: readonly string[] = process.argv.slice(2)): Promise<void> {
+export async function run(runtime: 'node', args: readonly string[] = process.argv.slice(2)): Promise<void> {
   ignoreStdoutErrors()
   try {
     const { values, positionals } = parseArgs({

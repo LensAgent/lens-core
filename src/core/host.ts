@@ -32,7 +32,7 @@ import { createServer } from '../http/server.js'
 export interface LaunchOptions {
   readonly installRoot?: string
   readonly configPath?: string
-  readonly runtime?: 'node' | 'bun'
+  readonly runtime?: 'node'
 }
 
 export interface LensRuntime {

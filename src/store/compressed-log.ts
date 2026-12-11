@@ -1,4 +1,3 @@
-import { closeSync, fstatSync, openSync, readSync, writeFileSync, fsyncSync } from 'node:fs'
 import { mkdir, open, rename, rm, type FileHandle } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
@@ -42,25 +41,6 @@ export async function appendCompressedLog(path: string, bytes: Uint8Array, sync 
     await file.writeFile(encoded)
     if (sync) await file.sync()
   } finally { await file.close() }
-  } finally { finish() }
-}
-
-/** Synchronous audit acknowledgement preserves write + fsync before the caller proceeds. */
-export function appendCompressedLogSync(path: string, bytes: Uint8Array): void {
-  registerStorageWriter(path)
-  const finish = beginStorageAccess(path)
-  try {
-  const encoded = encodeLogBlocks(bytes)
-  const file = openSync(path, 'a+', 0o600)
-  try {
-    if (fstatSync(file).size === 0) writeFileSync(file, LOG_MAGIC)
-    else {
-      const header = Buffer.alloc(8)
-      assertMagic(header.subarray(0, readSync(file, header, 0, 8, 0)))
-    }
-    writeFileSync(file, encoded)
-    fsyncSync(file)
-  } finally { closeSync(file) }
   } finally { finish() }
 }
 

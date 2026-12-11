@@ -1,3 +1,5 @@
+import type { HarnessConfig } from '../config/schema.js'
+import { initialCapabilities, roleSettings } from '../runtime/agent-defaults.js'
 import { dirname, resolve } from 'node:path'
 import { once } from 'node:events'
 import { status as GrpcStatus } from '@grpc/grpc-js'
@@ -900,7 +902,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const projectId = project(request)
     const parentId = param(request, 'agent_id')
     const input = body(request)
-    const defaults = agentDefaults(dependencies, projectId, 'subagent', input)
+    const defaults = requestRole(dependencies.config.current.config, 'subagent', input)
     const message = optionalText(input.message ?? input.initial_message, 'message')
     const command = ingressCommand(request, 'subagent.create', {
       parent_agent_id: parentId,
@@ -1020,39 +1022,21 @@ function projectSkills(dependencies: Dependencies, projectId: string): Readonly<
     discovery_available: discovery.available, issues }
 }
 
-function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 'agent' | 'subagent', input: Readonly<Record<string, unknown>>): {
-  readonly model: string
-  readonly modelReasoningEffort: string
-  readonly policyPreset: string
-  readonly capabilities: Readonly<Record<string, string>>
-  readonly loadedCapabilities: readonly string[]
-} {
-  const role = dependencies.config.current.config.roles[roleName]
-  if (role.model === null || role.modelReasoningEffort === null || role.policyPreset === null) {
-    fail('CONFIG_INVALID', 503, `Role ${roleName} requires model, modelReasoningEffort and policyPreset.`)
-  }
-  const model = typeof input.model_reference === 'string' ? input.model_reference : typeof input.model === 'string' ? input.model : role.model
-  const modelReasoningEffort = typeof input.model_reasoning_effort === 'string' ? input.model_reasoning_effort : role.modelReasoningEffort
-  const policyPreset = typeof input.policy_preset === 'string' ? input.policy_preset : role.policyPreset
-  const preset = ownEntry(dependencies.config.current.config.policyPresets, policyPreset)
-  if (preset === undefined) fail('POLICY_PRESET_MISSING', 409, 'The selected Policy preset does not exist.')
-  dependencies.models.resolve(model)
-  resolveReasoningEffort(dependencies.config.current.config, model, modelReasoningEffort)
-  const registry = dependencies.runtime(projectId).registry
-  const capabilityIds = [...new Set([
-    ...registry.list().filter((definition) => definition.defaultAssignment === 'all_new_agents').map((definition) => definition.id),
-    ...role.capabilities
-  ])].filter(capabilityId => !dependencies.store.isSkillDisabled(projectId, capabilityId))
+function requestRole(config: HarnessConfig, roleName: 'agent' | 'subagent', input: Readonly<Record<string, unknown>>) {
+  const defaults = roleSettings(config, roleName)
   return {
-    model,
-    modelReasoningEffort,
-    policyPreset,
-    capabilities: Object.fromEntries(capabilityIds.map((capabilityId) => {
-      const definition = registry.get(capabilityId)
-      return [capabilityId, preset.capabilities[capabilityId] ?? (definition.effect === 'read_only' ? 'read_only' : 'ask')]
-    })),
-    loadedCapabilities: capabilityIds.filter((capabilityId) => registry.get(capabilityId).loadMode === 'eager')
+    model: typeof input.model_reference === 'string' ? input.model_reference : typeof input.model === 'string' ? input.model : defaults.model,
+    modelReasoningEffort: typeof input.model_reasoning_effort === 'string' ? input.model_reasoning_effort : defaults.modelReasoningEffort,
+    policyPreset: typeof input.policy_preset === 'string' ? input.policy_preset : defaults.policyPreset
   }
+}
+
+function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 'agent' | 'subagent', input: Readonly<Record<string, unknown>>) {
+  const config = dependencies.config.current.config
+  const settings = requestRole(config, roleName, input)
+  dependencies.models.resolve(settings.model)
+  resolveReasoningEffort(config, settings.model, settings.modelReasoningEffort)
+  return { ...settings, ...initialCapabilities(config, roleName, settings.policyPreset, dependencies.runtime(projectId).registry, dependencies.store, projectId) }
 }
 
 function refreshCapabilities(dependencies: Dependencies, projectId: string, agentId: string): readonly Readonly<Record<string, Json>>[] {

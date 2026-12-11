@@ -1186,14 +1186,23 @@ test('compact Subagent inherits the checkpoint and 5000-token tail with parent p
   historyForCompact(f)
   f.config.roles.subagent.capabilities = []
   const parentRevision = f.store.getAgent(f.project.id, f.agent.id).context_revision
+  let summaries = 0
   const runtime = f.runtime(async function* (request) {
+    summaries++
     assert.ok(JSON.stringify(request.messages).includes('focus for child'))
     assert.ok(!JSON.stringify(request.messages).includes('TAIL_TO_KEEP'))
     yield { type: 'text', text: 'child checkpoint' }
     yield { type: 'end', reason: 'stop' }
   })
-  runtime.wake = () => {}
-  const created = await runtime.createSubagent(f.project.id, { parentAgentId: f.agent.id, name: 'child', forkContext: 'compact', compactFocus: 'focus for child' }, new AbortController().signal)
+  let wakeups = 0
+  runtime.wake = () => { wakeups++ }
+  const input = { parentAgentId: f.agent.id, name: 'child', forkContext: 'compact', compactFocus: 'focus for child',
+    ingress: { clientId: 'test', key: 'compact-replay', operation: 'subagent.create', digest: 'test-request' } }
+  const signal = new AbortController().signal
+  const created = await runtime.createSubagent(f.project.id, input, signal)
+  assert.deepEqual(await runtime.createSubagent(f.project.id, input, signal), created)
+  assert.equal(summaries, 1)
+  assert.equal(wakeups, 1)
   const childId = created.agent.id
   const work = f.store.workingContext(f.project.id, childId)
   assert.ok(work.items.some(i => i.content === 'child checkpoint'))

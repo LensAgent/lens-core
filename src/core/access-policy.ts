@@ -48,28 +48,6 @@ export function isRelayed(headers: Readonly<Record<string, unknown>>): boolean {
   })
 }
 
-/**
- * Whether an unknown caller may be approved on first contact.
- *
- * Three conditions, each earning its place.
- *
- * The connection comes from this machine, judged by the socket rather than by anything the caller can set.
- *
- * It identifies itself as a native component. Loopback alone is not enough, because a web page can reach
- * 127.0.0.1 and a browser fingerprint is whatever the other end says it is. A local process running as this user
- * could already read the same files directly, so granting it access adds no exposure; a browser is not in that
- * position, and still needs a person.
- *
- * Nothing relayed the request. Otherwise Facet's proxy would extend its own locality to every caller behind it.
- */
-export function qualifiesForAutoApproval(
-  kind: 'native' | 'browser',
-  peerAddress: string | undefined,
-  headers: Readonly<Record<string, unknown>>
-): boolean {
-  return kind === 'native' && loopbackAddress(peerAddress) && !isRelayed(headers)
-}
-
 /** Only the local Facet relay may describe another local client for enrollment. */
 export function localPairingRequest(peerAddress: string | undefined, headers: Readonly<Record<string, unknown>>): boolean {
   if (!loopbackAddress(peerAddress)) return false

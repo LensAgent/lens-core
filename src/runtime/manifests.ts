@@ -8,7 +8,7 @@ export interface AdapterTarget {
 }
 
 const platforms = Object.freeze(['windows-x64', 'linux-x64', 'darwin-x64', 'darwin-arm64'] as const)
-const runtimes = Object.freeze(['node', 'bun'] as const)
+const runtimes = Object.freeze(['node'] as const)
 
 export function adapterTarget(runtime: AdapterRuntime): AdapterTarget {
   if (process.platform === 'win32' && process.arch === 'x64') return { platform: 'windows-x64', runtime }
