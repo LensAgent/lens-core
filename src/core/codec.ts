@@ -18,10 +18,6 @@ export function json(value: Json): string {
   return JSON.stringify(value)
 }
 
-export function parseJson(value: string | null): Json | null {
-  return value === null ? null : JSON.parse(value) as Json
-}
-
 export function jsonValue(value: unknown): Json {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
   if (typeof value === 'number' && Number.isFinite(value)) return value

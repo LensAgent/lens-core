@@ -98,19 +98,6 @@ export async function readCompressedLog(path: string, maximumBytes = Number.MAX_
   return { ...state, bytes: Buffer.concat(chunks, state.rawBytes) }
 }
 
-export async function readCompressedLines(path: string, maximumBytes: number) {
-  const decoded = await readCompressedLog(path, maximumBytes)
-  const end = decoded.bytes.lastIndexOf(10) + 1
-  let source: string
-  try { source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(decoded.bytes.subarray(0, end)) }
-  catch { throw new CompressedLogError('COMPRESSED_LOG_CORRUPT', 'Compressed log contains invalid UTF-8.') }
-  return {
-    lines: source.length === 0 ? [] : source.slice(0, -1).split('\n').map(line => line.endsWith('\r') ? line.slice(0, -1) : line),
-    rawBytes: decoded.rawBytes,
-    incompleteTail: decoded.incompleteTail || end !== decoded.bytes.length
-  }
-}
-
 /** Keep only one bounded record in memory while validating an arbitrarily long log. */
 export interface LogPosition { block: number; offset: number }
 

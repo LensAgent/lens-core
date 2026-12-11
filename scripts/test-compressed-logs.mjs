@@ -1,10 +1,11 @@
+import { readCompressedLines } from './helpers/compressed-lines.mjs'
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { test } from 'node:test'
 import { mkdtemp, readFile, writeFile, rm, readdir, stat, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { LOG_MAGIC, LOG_BLOCK_BYTES, appendCompressedLog, compactCompressedLog, encodeLogBlocks, readCompressedLog, readCompressedLines } from '../src/store/compressed-log.ts'
+import { LOG_MAGIC, LOG_BLOCK_BYTES, appendCompressedLog, compactCompressedLog, encodeLogBlocks, readCompressedLog } from '../src/store/compressed-log.ts'
 import { EventLog, readEventLog, readLatestEventLog } from '../src/store/event-log.ts'
 import { Observability } from '../src/runtime/observability.ts'
 

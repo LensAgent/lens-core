@@ -1,3 +1,4 @@
+import { readCompressedLines } from './helpers/compressed-lines.mjs'
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { test } from 'node:test'
@@ -14,7 +15,7 @@ import { EventLog, readEventLog, repairEventLog } from '../src/store/event-log.t
 import { EventBus } from '../src/runtime/events.ts'
 import { compressBytes } from '../src/store/compression.ts'
 import { Observability } from '../src/runtime/observability.ts'
-import { appendCompressedLog, readCompressedLines, compactCompressedLog } from '../src/store/compressed-log.ts'
+import { appendCompressedLog, compactCompressedLog } from '../src/store/compressed-log.ts'
 import { FileStorageMaintenance } from '../src/store/file-activity.ts'
 
 async function directory(t) {

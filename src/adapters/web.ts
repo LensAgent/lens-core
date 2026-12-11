@@ -205,10 +205,6 @@ function boundedDocument(html: string): ReturnType<typeof parseDocument> {
   return document
 }
 
-export function htmlContent(html: string, format: string, baseUrl?: string): string {
-  return extractContent(boundedDocument(html).children, format, baseUrl)
-}
-
 function extractContent(children: ReturnType<typeof parseDocument>['children'], format: string, baseUrl?: string): string {
   const main = DomUtils.findOne(node => node.name === 'main' || node.name === 'article', children)
   const roots = main === null ? children : [main]

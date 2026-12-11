@@ -1,3 +1,4 @@
+import { readCompressedLines } from './helpers/compressed-lines.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import fsPromises, { mkdtemp, mkdir, readFile, rm, access } from 'node:fs/promises'
@@ -9,7 +10,6 @@ import { parse } from 'jsonc-parser'
 import { ModelAuditLog, sha256 } from '../src/runtime/model-audit.ts'
 import { AiModelGateway } from '../src/runtime/model.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
-import { readCompressedLines } from '../src/store/compressed-log.ts'
 
 const { AbortController, ReadableStream, Response, TextEncoder, URL, structuredClone } = globalThis
 const template = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
