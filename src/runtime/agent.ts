@@ -1,10 +1,9 @@
 import { initialCapabilities, roleSettings } from './agent-defaults.js'
 import { schemaFailureContent } from './tool-schema-errors.js'
-import { performance } from 'node:perf_hooks'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { runLocalProgram } from './ptc.js'
 import { jsonValue } from '../core/codec.js'
-import { fail, LensError, type EffectScope, type Json, type ModelMessage, type ModelResponse, type ModelStreamEvent, type ModelTool, type ModelToolBridgeInput, type CapabilityInvocation, type CapabilityOutput, type Policy } from '../core/domain.js'
+import { fail, LensError, type EffectScope, type Json, type ModelMessage, type ModelResponse, type ModelTool, type ModelToolBridgeInput, type CapabilityInvocation, type CapabilityOutput, type Policy } from '../core/domain.js'
 import type { ConfigRuntime, ConfigSnapshot } from '../config/runtime.js'
 import type { Document, IngressCommand, Store } from '../store/store.js'
 import type { CallRuntime } from './calls.js'
@@ -17,10 +16,10 @@ import { compileModelRequest, providerToolDefinitions, type AiModelGateway } fro
 import { isImageMediaType } from './images.js'
 import { decidePolicy, policyPrompt } from './policy.js'
 import { reviewFailure, type AutoReviewer } from './review.js'
-import { compareCachePrefix, record } from './cache.js'
+import { record } from './cache.js'
 import { resolveReasoningEffort } from './profile.js'
 import { estimateRequest, estimateTokens } from './tokenizer.js'
-import { deriveCompactionPromptSources, derivePreparationDiagnostics, derivePromptSources } from './diagnostics.js'
+import { prepareModelAttempt } from './model-attempt.js'
 import { compactionRange, compactionThreshold } from './compaction.js'
 import type { EventBus } from './events.js'
 import { ModelRetryBudget } from './model-retry.js'
@@ -439,40 +438,12 @@ export class AgentRuntime {
       const previous = this.store.modelAttemptInputs(projectId, string(agent.id), model)
       const compiled = compiledByModel.get(model) ?? compileModelRequest(requestBase, configSnapshot.config, previous)
       compiledByModel.set(model, compiled)
-      const attempt = this.store.createAttempt(projectId, {
-        agentId: string(agent.id),
-        stepId,
-        kind: 'agent',
-        model,
-        profileId: resolved.profile.id,
-        profileDigest: resolved.profile.digest,
-        profileVersion: resolved.profile.value.version,
-        configDigest: configSnapshot.digest,
-        contextRevision: candidateContext.sourceRevision,
-        request: compiledRequest(compiled),
-        preparation: {
-          context_digest: candidateContext.digest,
-          token_estimate: candidateContext.estimate as unknown as Json,
-          projection_decisions: candidateContext.decisions as unknown as Json,
-          prompt_sources: derivePromptSources(candidateContext, resolved.profile, compiled.cachePlan.historyIds, compiled.messages.map(message => message.role)),
-          cache_plan: { ...compiled.cachePlan, ...compareCachePrefix(previous.preparation, compiled.cachePlan) } as unknown as Json,
-          web_search: web,
-          ...derivePreparationDiagnostics(candidateContext.source, configSnapshot.config)
-        },
-        capabilities: executableTools.map((entry) => ({ id: entry.id, schema: entry.inputSchema }))
+      const attempt = prepareModelAttempt(this.store, projectId, {
+        kind: 'agent', agentId: string(agent.id), stepId, context: candidateContext, compiled,
+        snapshot: configSnapshot, profile: resolved.profile, previousPreparation: previous.preparation,
+        tools: executableTools, web
       })
-      const attemptId = string(attempt.id)
-      for (const decision of candidateContext.decisions) {
-        this.store.appendProjectionDecision(
-          projectId,
-          string(agent.id),
-          attemptId,
-          decision.stage,
-          decision.sourceTokens,
-          decision.projectedTokens,
-          { context_digest: candidateContext.digest, token_estimate_version: candidateContext.estimate.version }
-        )
-      }
+      const attemptId = attempt.id
       const step = this.store.getStep(projectId, stepId)
       const runId = string(step.run_id)
       let streamSequence = 0
@@ -491,14 +462,11 @@ export class AgentRuntime {
         })
       }
       const request = { ...requestBase, auditContext: { projectId, taskId: string(agent.task_id), agentId: string(agent.id), attemptId, purpose: 'agent' as const } }
-      this.store.transitionAttempt(projectId, attemptId, 'PREPARED', 'RUNNING')
+      const recording = attempt.start()
       let text = ''
       let response: ModelResponse | undefined
       let ended = false
       const toolBlocks: ToolBlock[] = []
-      let usage: Json | null = null
-      let contentStarted = false
-      const observation = attemptObservation()
       try {
         this.#authorizeModel(projectId, stepId)
         if (nativeWebSearch) this.#authorizeModel(projectId, stepId, undefined, 'network.use')
@@ -513,20 +481,16 @@ export class AgentRuntime {
           if (sideQuestion && event.type === 'response' && (event.response.content.some(part => part.type === 'tool-call') || (event.response.sources?.length ?? 0) > 0)) {
             fail('SIDE_QUESTION_TOOL_FORBIDDEN', 502, 'The Provider returned a tool action for a side question.')
           }
-          observation.observe(event)
+          recording.observe(event)
           if (event.type === 'text') {
-            contentStarted = true
             text += event.text
             stream('text', { text: event.text })
           } else if (event.type === 'thinking') {
-            contentStarted = true
             stream('thinking', { text: event.text })
           } else if (event.type === 'toolStart') {
-            contentStarted = true
             if (event.providerExecuted !== true) this.store.recordToolOrdinal(projectId, attemptId, event.ordinal, event.id, false)
             stream('tool', { provider_call_id: event.id, capability_id: event.name, phase: 'start', call_ordinal: event.ordinal, provider_executed: event.providerExecuted === true })
           } else if (event.type === 'tool') {
-            contentStarted = true
             if (event.providerExecuted !== true) {
               this.store.recordToolOrdinal(projectId, attemptId, event.ordinal, event.id, true)
               toolBlocks.push({ ordinal: event.ordinal, providerId: event.id, name: event.name, arguments: event.arguments })
@@ -541,23 +505,16 @@ export class AgentRuntime {
           } else if (event.type === 'end') {
             if (event.reason !== 'stop' && event.reason !== 'tool-calls') fail('MODEL_RESPONSE_INCOMPLETE', 502, `Model response did not complete: ${event.reason}.`)
             ended = true
-          } else if (event.type === 'usage') {
-            usage = { input_tokens: event.inputTokens, output_tokens: event.outputTokens,
-              ...(event.cacheReadTokens === undefined ? {} : { cache_read_tokens: event.cacheReadTokens }),
-              ...(event.cacheWriteTokens === undefined ? {} : { cache_write_tokens: event.cacheWriteTokens }),
-              ...(event.uncachedInputTokens === undefined ? {} : { uncached_input_tokens: event.uncachedInputTokens }) }
           }
         }
         signal.throwIfAborted()
         if (!ended) fail('MODEL_RESPONSE_INCOMPLETE', 502, 'Model stream ended without a completed response.')
-        this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', 'success', usage, null, observation.finish())
+        recording.succeed()
         return { attemptId, text, nativeCapabilities: manifestTools.map((entry) => entry.id), tools: toolBlocks.sort((left, right) => left.ordinal - right.ordinal), ...(response === undefined ? {} : { response }) }
       } catch (error) {
         lastError = error
-        if (this.store.getAttempt(projectId, attemptId).state === 'RUNNING') {
-          this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', usage, code(error), observation.finish())
-        }
-        if (contentStarted || signal.aborted) throw error
+        recording.fail(signal.aborted, code(error))
+        if (recording.contentStarted || signal.aborted) throw error
         if (!reactiveCompacted && contextLimit(error)) {
            await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
            const nextModel = this.gateway.resolve(string(agent.model), configSnapshot.config)
@@ -958,7 +915,6 @@ export class AgentRuntime {
       const reusePrefix = model === (previousAgent?.model ?? prepared.source.agent.model) && effort === mainEffort && resolved.profile.digest === main.profile.digest &&
         (previousMainRequest === undefined || (previousMainRequest.routeDigest === prefixProbe.routeDigest && priorPlan?.systemDigest === prefixProbe.cachePlan.systemDigest && priorPlan.toolsDigest === prefixProbe.cachePlan.toolsDigest && priorPlan.requestOptionsDigest === prefixProbe.cachePlan.requestOptionsDigest))
       const summaryInstruction = compactionInstruction(configSnapshot.config)
-      const userCompaction = configSnapshot.config.userPrompts?.compaction
       const suffix = `${summaryInstruction}\n${JSON.stringify({ ...(focus === undefined ? {} : { retention_focus: focus }) })}`
       const request = {
         cacheIdentity: agentId,
@@ -982,55 +938,32 @@ export class AgentRuntime {
         retries.skip(model)
         continue
       }
-      const attempt = this.store.createAttempt(projectId, {
-        agentId,
-        stepId,
-        kind: 'compaction',
-        model,
-        profileId: resolved.profile.id,
-        profileDigest: resolved.profile.digest,
-        profileVersion: resolved.profile.value.version,
-        configDigest: configSnapshot.digest,
-        contextRevision: prepared.sourceRevision,
-        request: compiledRequest(compiled),
-        preparation: {
-          context_digest: prepared.digest,
-          token_estimate: prepared.estimate as unknown as Json,
-          projection_decisions: prepared.decisions as unknown as Json,
-          prompt_sources: deriveCompactionPromptSources(prepared, resolved.profile, request.messages, compiled.cachePlan.historyIds,
-            compiled.messages.map(message => message.role), reusePrefix, userCompaction?.content ? userCompaction : undefined),
-          cache_plan: { ...compiled.cachePlan, ...compareCachePrefix(previous?.preparation, compiled.cachePlan), compactor_prefix_reused: reusePrefix } as unknown as Json
-        },
-        capabilities: []
+      const attempt = prepareModelAttempt(this.store, projectId, {
+        kind: 'compaction', agentId, stepId, context: prepared, compiled,
+        snapshot: configSnapshot, profile: resolved.profile, previousPreparation: previous?.preparation,
+        messages: request.messages, reusePrefix
       })
-      const attemptId = string(attempt.id)
-      this.store.transitionAttempt(projectId, attemptId, 'PREPARED', 'RUNNING')
+      const attemptId = attempt.id
+      const recording = attempt.start()
       let summary = ''
-      let usage: Json | null = null
       let finishReason: string | undefined
-      const observation = attemptObservation()
       try {
         this.#authorizeModel(projectId, stepId, authorization)
         for await (const event of this.gateway.stream({ ...request, auditContext: { projectId, taskId: string(this.store.getAgent(projectId, agentId).task_id), agentId, attemptId, purpose: 'compaction' } }, configSnapshot.config, compiled)) {
           this.#authorizeModel(projectId, stepId, authorization)
-          observation.observe(event)
+          recording.observe(event)
           if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') fail('COMPACTION_RESPONSE_INVALID', 502, 'The Compactor must not call tools.')
           if (event.type === 'text') summary += event.text
-          else if (event.type === 'usage') usage = { input_tokens: event.inputTokens, output_tokens: event.outputTokens,
-              ...(event.cacheReadTokens === undefined ? {} : { cache_read_tokens: event.cacheReadTokens }),
-              ...(event.cacheWriteTokens === undefined ? {} : { cache_write_tokens: event.cacheWriteTokens }),
-              ...(event.uncachedInputTokens === undefined ? {} : { uncached_input_tokens: event.uncachedInputTokens }) }
           else if (event.type === 'end') finishReason = event.reason
         }
         signal.throwIfAborted()
         if (finishReason !== 'stop' || estimateTokens(summary).expected > request.maxOutputTokens) fail('COMPACTION_RESPONSE_INVALID', 502, 'The Compactor did not return a complete summary within its output budget.')
         if (summary.trim().length === 0) fail('COMPACTION_EMPTY', 502, 'The Compactor returned an empty summary.')
-        this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', 'success', usage, null, observation.finish())
+        recording.succeed()
         return summary
       } catch (error) {
         lastError = error
-        const current = this.store.getAttempt(projectId, attemptId)
-        if (current.state === 'RUNNING') this.store.transitionAttempt(projectId, attemptId, 'RUNNING', 'TERMINAL', signal.aborted ? 'cancelled' : 'failed', usage, 'COMPACTION_FAILED', observation.finish())
+        recording.fail(signal.aborted, 'COMPACTION_FAILED')
         if (signal.aborted) signal.throwIfAborted()
         if (error instanceof LensError && ['AUTHORIZATION_REVOKED', 'PERMISSION_DENIED', 'AUTHORITY_REQUIRED'].includes(error.code)) throw error
         try { retries.failed(model, error) } catch { break }
@@ -1075,29 +1008,6 @@ function modelCandidates(primary: string, routing: ConfigSnapshot['config']['rol
 
 function inputLimit(config: ConfigSnapshot, contextWindow: number): number {
   return contextWindow - (config.config.contextBudget?.outputReserveTokens ?? 4096) - (config.config.contextBudget?.safetyMarginTokens ?? 1024)
-}
-
-function compiledRequest(compiled: ReturnType<typeof compileModelRequest>): Json {
-  const snapshot: Record<string, unknown> = { ...compiled }
-  delete snapshot.cachePlan
-  return jsonValue(snapshot)
-}
-
-function attemptObservation() {
-  const start = performance.now()
-  let firstOutput: number | null = null
-  let firstText: number | null = null
-  let cacheUsageReported = false
-  const warnings: Json[] = []
-  return {
-    observe(event: ModelStreamEvent): void {
-      if (['text', 'thinking', 'toolStart', 'tool'].includes(event.type)) firstOutput ??= Math.round(performance.now() - start)
-      if (event.type === 'text') firstText ??= Math.round(performance.now() - start)
-      if (event.type === 'providerWarnings') warnings.push(event.warnings)
-      if (event.type === 'usage') cacheUsageReported = event.cacheReadTokens !== undefined || event.cacheWriteTokens !== undefined
-    },
-    finish(): Json { return { request_ms: Math.round(performance.now() - start), first_output_ms: firstOutput, first_text_ms: firstText, cache_usage_reported: cacheUsageReported, provider_warnings: warnings } }
-  }
 }
 
 function policyValue(value: Json | undefined): Policy {

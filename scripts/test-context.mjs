@@ -1144,7 +1144,11 @@ test('a cancelled candidate cannot activate a checkpoint', async t => {
   })
   const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
   await assert.rejects(runtime.compact(f.project.id, f.agent.id, revision, undefined, controller.signal), /cancelled during summary/)
-  assert.deepEqual(f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0].usage, { input_tokens: 456, output_tokens: 7 })
+  const attempt = f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items[0]
+  assert.equal(attempt.outcome, 'cancelled')
+  assert.equal(attempt.error_code, 'COMPACTION_FAILED')
+  assert.equal(attempt.observation.cache_usage_reported, false)
+  assert.deepEqual(attempt.usage, { input_tokens: 456, output_tokens: 7 })
   assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, revision)
   assert.ok(!f.store.contextSource(f.project.id, f.agent.id).items.some(i => i.kind === 'compaction'))
 })
@@ -1601,7 +1605,10 @@ test('same-model retries reuse the compiled object and persist cache usage and p
     compiled.push(prepared)
     requests.push(request)
     yield { type: 'providerWarnings', warnings: [{ type: 'unsupported', feature: 'fixture' }] }
-    if (requests.length === 1) throw providerFailure('transient fixture failure')
+    if (requests.length === 1) {
+      yield { type: 'usage', inputTokens: 10, outputTokens: 0, cacheWriteTokens: 0 }
+      throw providerFailure('transient fixture failure')
+    }
     yield { type: 'text', text: 'answer' }
     yield { type: 'usage', inputTokens: 100, outputTokens: 5, cacheReadTokens: 80, uncachedInputTokens: 20 }
     yield { type: 'end', reason: 'stop' }
@@ -1616,7 +1623,13 @@ test('same-model retries reuse the compiled object and persist cache usage and p
   assert.strictEqual(compiled[0], compiled[1])
   const attempts = f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items
   assert.equal(attempts[0].request_digest, attempts[1].request_digest)
+  const failed = attempts.find(a => a.outcome === 'failed')
+  assert.equal(failed.state, 'TERMINAL')
+  assert.deepEqual(failed.usage, { input_tokens: 10, output_tokens: 0, cache_write_tokens: 0 })
+  assert.equal(failed.observation.cache_usage_reported, true)
+  assert.equal(failed.observation.first_output_ms, null)
   const last = attempts.find(a => a.outcome === 'success')
+  assert.equal(last.usage.cache_write_tokens, undefined)
   assert.equal(last.usage.cache_read_tokens, 80)
   assert.ok(last.observation.request_ms >= last.observation.first_output_ms)
   assert.ok(last.observation.first_text_ms >= 0)
