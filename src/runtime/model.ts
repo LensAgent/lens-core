@@ -32,11 +32,12 @@ export interface ResolvedModel {
   readonly cacheSupported: boolean
 }
 
-type CompiledTool = ModelTool & { readonly providerOptions?: NonNullable<AiMessage['providerOptions']> }
+type CompiledTool = ModelTool & { readonly strict?: false; readonly providerOptions?: NonNullable<AiMessage['providerOptions']> }
 
 /** The SDK sends input definitions to Providers; output contracts remain local SDK metadata. */
 export function providerToolDefinitions(definitions: readonly CompiledTool[]): readonly Omit<CompiledTool, 'outputSchema'>[] {
-  return definitions.map(({ id, description, inputSchema, providerOptions }) => ({ id, description, inputSchema,
+  return definitions.map(({ id, description, inputSchema, strict, providerOptions }) => ({ id, description, inputSchema,
+    ...(strict === undefined ? {} : { strict }),
     ...(providerOptions === undefined ? {} : { providerOptions }) }))
 }
 
@@ -291,6 +292,8 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const rawTools = request.tools.map(({ id, description, inputSchema, outputSchema }) => {
     const name = providerToolName(id)
     return { id: name, description: name === id ? description : `${description}\nCapability ID: ${id}`, inputSchema,
+      // Responses otherwise enforces a schema subset. Lens validates full capability schemas locally.
+      ...(provider.adapter === '@ai-sdk/openai' ? { strict: false as const } : {}),
       ...(outputSchema === undefined ? {} : { outputSchema }) }
   }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   const logical = imageMessages(provider.adapter === '@ai-sdk/anthropic'
@@ -304,8 +307,8 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const savedBaseline = record(prior?.baseline)
   const reuseBaseline = prior?.routeDigest === routeDigest && savedBaseline?.sourceDigest === sourceDigest
   // Restore the actual finalized header, not a newly rendered variant, on restart/retry.
-  const baseline = reuseBaseline ? savedBaseline as unknown as { sourceDigest: string; messages: AiMessage[]; tools: ModelTool[] }
-    : { sourceDigest, messages: JSON.parse(canonicalize(baselineSource.systems)) as AiMessage[], tools: JSON.parse(canonicalize(rawTools)) as ModelTool[] }
+  const baseline = reuseBaseline ? savedBaseline as unknown as { sourceDigest: string; messages: AiMessage[]; tools: CompiledTool[] }
+    : { sourceDigest, messages: JSON.parse(canonicalize(baselineSource.systems)) as AiMessage[], tools: JSON.parse(canonicalize(rawTools)) as CompiledTool[] }
   const definitions: CompiledTool[] = [...baseline.tools]
   const messages = JSON.parse(canonicalize([
     ...baseline.messages, ...logical.slice(headerLength).map(message => aiMessage(message, route, provider.adapter))
@@ -483,6 +486,7 @@ function compatibleUsage(usage: Record<string, unknown> | null | undefined) {
 function tools(definitions: readonly CompiledTool[]): ToolSet {
   return Object.fromEntries(definitions.map((definition) => [definition.id, tool({
     description: definition.description,
+    ...(definition.strict === undefined ? {} : { strict: definition.strict }),
     ...(definition.providerOptions === undefined ? {} : { providerOptions: definition.providerOptions }),
     inputSchema: jsonSchema(definition.inputSchema as never),
     ...(definition.outputSchema === undefined ? {} : { outputSchema: jsonSchema(definition.outputSchema as never) })

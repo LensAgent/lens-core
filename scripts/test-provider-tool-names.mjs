@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { providerToolName } from '../src/runtime/provider-tool-names.ts'
 import { AiModelGateway, compileModelRequest } from '../src/runtime/model.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
+import { kernelInputs } from '../src/runtime/tool-inputs.ts'
 
 const { AbortSignal } = globalThis
 
@@ -36,7 +37,7 @@ test('Provider aliases remain stable across discovery order and cannot be shadow
 for (const adapter of ['@ai-sdk/openai-compatible', '@ai-sdk/openai', '@ai-sdk/anthropic']) {
   test(`${adapter} sends legal tool names and restores internal identities through streaming and persisted history`, async t => {
     const internal = 'mcp:fixture/read'
-    const ids = [internal, providerToolName(internal), 'echo']
+    const ids = [internal, providerToolName(internal), 'slash_command']
     const wireNames = ids.map(providerToolName)
     const requests = []
     const server = createServer(async (request, response) => {
@@ -51,10 +52,17 @@ for (const adapter of ['@ai-sdk/openai-compatible', '@ai-sdk/openai', '@ai-sdk/a
       models: { model: { contextWindowTokens: 100000 } }, promptCache: { mode: 'off' } } } }
     const gateway = new AiModelGateway({ current: { config } }, adapterTarget('node'))
     const request = { model: 'fixture/model', reasoningEffort: null, maxOutputTokens: 128, signal: AbortSignal.timeout(10000),
-      tools: ids.map(id => ({ id, description: 'Fixture capability', inputSchema: { type: 'object', properties: {} } })),
+      tools: ids.map(id => ({ id, description: 'Fixture capability',
+        inputSchema: id === 'slash_command' ? kernelInputs.slash_command : { type: 'object', properties: {} } })),
       messages: [{ role: 'system', content: 'Fixture instructions' }, { role: 'user', content: 'Use the supplied tools' }] }
     const events = await Array.fromAsync(gateway.stream(request))
     const definitions = requests[0].tools.map(tool => tool.function?.name ?? tool.name)
+    if (adapter === '@ai-sdk/openai') {
+      assert.ok(requests[0].tools.every(tool => tool.strict === false))
+      assert.deepEqual(requests[0].tools.find(tool => tool.name === 'slash_command').parameters.dependencies, { focus: ['command'] })
+    } else {
+      assert.ok(requests[0].tools.every(tool => (tool.function ?? tool).strict === undefined))
+    }
     assert.deepEqual(new Set(definitions), new Set(wireNames))
     assert.ok(definitions.every(name => /^[a-zA-Z0-9_-]{1,64}$/.test(name)))
     assert.deepEqual(events.filter(event => event.type === 'toolStart').map(event => event.name), ids)
