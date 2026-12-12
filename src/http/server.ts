@@ -1028,7 +1028,7 @@ function projectSkills(dependencies: Dependencies, projectId: string): Readonly<
     ...(issue.capability_id === undefined ? {} : { capability_id: issue.capability_id }),
     ...(issue.selected_source === undefined ? {} : { selected_source: { workspace_index: issue.selected_source.workspace_index, path: issue.selected_source.path } }) }))
   return { project_revision: project.revision, disabled_skill_ids: dependencies.store.disabledSkills(projectId), skills,
-    discovery_available: discovery.available, issues }
+    discovery_available: discovery.available, unshared_executors: discovery.unsharedExecutors, issues }
 }
 
 function requestRole(config: HarnessConfig, roleName: 'agent' | 'subagent', input: Readonly<Record<string, unknown>>) {
@@ -1729,7 +1729,8 @@ function responses(method: string, path: string): Json {
     const item = objectSchema({ capability_id: stringSchema, name: stringSchema, description: { type: 'string' }, source, outdated_agents: revisionSchema }, ['capability_id', 'name', 'description'])
     const issue = objectSchema({ code: stringSchema, source, retained: booleanSchema, reason: stringSchema, capability_id: stringSchema, selected_source: source }, ['code', 'source'])
     const data = objectSchema({ project_revision: revisionSchema, disabled_skill_ids: { type: 'array', items: stringSchema },
-      skills: { type: 'array', items: item }, discovery_available: booleanSchema, issues: { type: 'array', items: issue } }, ['project_revision', 'disabled_skill_ids', 'skills'])
+      skills: { type: 'array', items: item }, discovery_available: booleanSchema, unshared_executors: stringArraySchema,
+      issues: { type: 'array', items: issue } }, ['project_revision', 'disabled_skill_ids', 'skills'])
     const schema = objectSchema({ data, correlation_id: stringSchema, meta: { type: 'object', additionalProperties: true } }, ['data', 'correlation_id'])
     return { '200': { description: 'Project Skill availability and disabled identifiers', content: { 'application/json': { schema } } }, ...errors }
   }

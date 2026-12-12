@@ -27,7 +27,7 @@ export interface ProjectRuntime {
   contractDigest(): string
   capabilitiesDigest(): string
   refreshSkills(): void
-  skillDiscovery(): { readonly available: boolean; readonly sources: Readonly<Record<string, SkillSource>>; readonly issues: readonly SkillIssue[] }
+  skillDiscovery(): { readonly available: boolean; readonly unsharedExecutors: readonly string[]; readonly sources: Readonly<Record<string, SkillSource>>; readonly issues: readonly SkillIssue[] }
 }
 
 export class ProjectRuntimes {
@@ -153,27 +153,37 @@ export class ProjectRuntimes {
     for (const capability of kernelCapabilities(kernel)) registry.register(capability)
     const definitionsDigest = (): string => digest(JSON.parse(JSON.stringify(registry.list())) as Json)
     let skillSnapshots: ReadonlyMap<string, RegisteredCapability> = new Map()
-    let discovery: ReturnType<ProjectRuntime['skillDiscovery']> = { available: true, sources: {}, issues: [] }
-    const sharedPaths = () => this.store.listWorkspaces(projectId).flatMap((workspace) => {
-      const value = workspace.paths
-      return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && this.sharedWorkspace(entry, typeof workspace.executor_id === 'string' ? workspace.executor_id : 'remote')) : []
-    })
+    let discovery: ReturnType<ProjectRuntime['skillDiscovery']> = { available: false, unsharedExecutors: [], sources: {}, issues: [] }
+    const skillInputs = () => {
+      const paths: string[] = []
+      const skipped = new Set<string>()
+      for (const workspace of this.store.listWorkspaces(projectId)) {
+        const executor = typeof workspace.executor_id === 'string' ? workspace.executor_id : 'remote'
+        if (!Array.isArray(workspace.paths)) continue
+        for (const path of workspace.paths) {
+          if (typeof path !== 'string') continue
+          if (this.sharedWorkspace(path, executor)) paths.push(path)
+          else skipped.add(executor)
+        }
+      }
+      return { paths, unsharedExecutors: [...skipped], settings: this.config.current.config.skills }
+    }
     let lastScan: { inputs: string; unchanged: () => Promise<boolean> } | undefined
     const refreshChangedSkills = async (): Promise<void> => {
       const current = lastScan
-      if (current && current.inputs === JSON.stringify([sharedPaths(), this.config.current.config.skills]) && await current.unchanged()) return
+      if (current && current.inputs === JSON.stringify(skillInputs()) && await current.unchanged()) return
       refreshSkills()
     }
     const refreshSkills = (): void => {
       const previous = definitionsDigest()
-      const paths = sharedPaths()
+      const inputs = skillInputs()
       let skills: readonly RegisteredCapability[]
       try {
-        const scan = scanWorkspaceSkills(paths, skillSnapshots, this.config.current.config.skills)
-        lastScan = { inputs: JSON.stringify([paths, this.config.current.config.skills]), unchanged: scan.unchanged }
+        const scan = scanWorkspaceSkills(inputs.paths, skillSnapshots, inputs.settings)
+        lastScan = { inputs: JSON.stringify(inputs), unchanged: scan.unchanged }
         skills = scan.capabilities
         skillSnapshots = scan.snapshots
-        discovery = { available: true, sources: scan.sources, issues: scan.issues }
+        discovery = { available: inputs.paths.length > 0, unsharedExecutors: inputs.unsharedExecutors, sources: scan.sources, issues: scan.issues }
       } catch {
         // Keep the last complete catalog when a Workspace temporarily becomes inaccessible.
         lastScan = undefined

@@ -2275,6 +2275,43 @@ test('HTTP pagination uses configured default and maximum page sizes', async t =
   }
 })
 
+test('Project Skill discovery reports skipped executors until the workspace path is verified', async t => {
+  const f = await fixture(t)
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  const root = f.store.listWorkspaces(f.project.id)[0].paths[0]
+  const dir = join(root, '.agents', 'skills', 'sales-check')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'SKILL.md'), '---\nname: sales-check\ndescription: Check sales\n---\nCheck the total.')
+  let verified = false
+  const config = { current: { config: f.config, digest: 'test' } }
+  const runtimes = new ProjectRuntimes(f.store, config, new Scheduler(f.config.concurrency), {}, {}, {}, [], adapterTarget('node'),
+    f.events, f.project.id, path => verified && path === root)
+  const app = createHarnessServer({ store: f.store, config, pair: fixturePair(), observability: { record() {} },
+    defaultProjectId: f.project.id, runtime: id => runtimes.get(id), ready: () => ({ mode: 'full', blockers: [] }) })
+  const read = async () => {
+    const response = await app.inject({ url: `/api/v1/projects/${f.project.id}/skills` })
+    assert.equal(response.statusCode, 200, response.body)
+    return response.json().data
+  }
+  try {
+    const skipped = await read()
+    assert.equal(skipped.discovery_available, false)
+    assert.deepEqual(skipped.unshared_executors, ['remote'])
+    assert.deepEqual(skipped.skills, [])
+    assert.ok(!JSON.stringify(skipped).includes('sales-check'))
+    verified = true
+    runtimes.get(f.project.id).refreshSkills()
+    const found = await read()
+    assert.equal(found.discovery_available, true)
+    assert.deepEqual(found.unshared_executors, [])
+    assert.equal(found.skills[0].capability_id, 'skill:sales-check')
+  } finally {
+    await app.close()
+    await runtimes.close()
+  }
+})
+
 test('Skill edits invalidate only the project capability digest and reach the next model request', async t => {
   const f = await fixture(t)
   const { mkdir, writeFile } = await import('node:fs/promises')
