@@ -1,5 +1,5 @@
 import type { HarnessConfig } from '../config/schema.js'
-import { initialCapabilities, roleSettings } from '../runtime/agent-defaults.js'
+import { initialCapabilities, roleCapabilityIds, roleSettings } from '../runtime/agent-defaults.js'
 import { dirname, resolve } from 'node:path'
 import { once } from 'node:events'
 import { status as GrpcStatus } from '@grpc/grpc-js'
@@ -1055,10 +1055,7 @@ function refreshCapabilities(dependencies: Dependencies, projectId: string, agen
   const policies = ownEntry(dependencies.config.current.config.policyPresets, presetName)?.capabilities ?? {}
   const current = dependencies.store.listCapabilities(projectId, agentId)
   const registry = dependencies.runtime(projectId).registry
-  const capabilityIds = [...new Set([
-    ...registry.list().filter((definition) => definition.defaultAssignment === 'all_new_agents').map((definition) => definition.id),
-    ...role.capabilities
-  ])].filter(capabilityId => !dependencies.store.isSkillDisabled(projectId, capabilityId))
+  const capabilityIds = roleCapabilityIds(role, registry, dependencies.store, projectId)
   const capabilities = Object.fromEntries(capabilityIds.map((capabilityId) => {
     const definition = registry.get(capabilityId)
     const existing = current.find((entry) => entry.capability_id === capabilityId)

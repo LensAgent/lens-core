@@ -23,6 +23,7 @@ import { Store } from '../src/store/store.ts'
 import { EventBus } from '../src/runtime/events.ts'
 import { ContextEngine } from '../src/runtime/context.ts'
 import { AgentRuntime } from '../src/runtime/agent.ts'
+import { initialCapabilities } from '../src/runtime/agent-defaults.ts'
 import { executorCapabilities } from '../src/adapters/executor.ts'
 import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
 import { resolveProfile } from '../src/runtime/profile.ts'
@@ -177,6 +178,26 @@ test('legacy checklist config and assignments migrate without losing data', asyn
   assert.ok(!f.prepare().messages.some(m => m.content.includes('legacy goal')))
   await f.reopen()
   assert.equal(f.store.listCapabilities(f.project.id, f.agent.id).length, 1)
+})
+
+test('MCP assignments require both role selection and current discovery', async t => {
+  const f = await fixture(t)
+  const tool = { id: 'mcp:localmath/double', defaultAssignment: 'configured', loadMode: 'deferred', effect: 'external' }
+  const available = []
+  const registry = { list: () => available, get: id => {
+    const definition = available.find(item => item.id === id)
+    if (!definition) throw new Error('unknown capability')
+    return definition
+  } }
+  const defaults = () => initialCapabilities(f.config, 'agent', 'Write', registry, f.store, f.project.id)
+  f.config.roles.agent.capabilities = [tool.id]
+  assert.deepEqual(defaults().capabilities, {})
+  available.push(tool)
+  assert.deepEqual(defaults(), { capabilities: { [tool.id]: 'ask' }, loadedCapabilities: [] })
+  f.config.roles.agent.capabilities = []
+  assert.deepEqual(defaults().capabilities, {})
+  f.config.roles.agent.capabilities = ['unknown_builtin']
+  assert.throws(defaults, /unknown capability/)
 })
 
 test('capability search returns and loads assigned matches beyond unassigned candidates without a count limit', async t => {
