@@ -2162,11 +2162,10 @@ test('declared structured output is required for success but not for tool errors
 test('configuration validation identifies legacy settings that do not enforce runtime limits', async t => {
   const f = await fixture(t)
   const runtime = new ConfigRuntime('.')
-  const validation = runtime.validate(JSON.stringify(f.config))
+  const validation = runtime.validate(JSON.stringify({ ...f.config, capabilityInput: { catalogMaxTokens: 4096, searchResultMaxTokens: 4096 } }))
   assert.equal(validation.valid, true)
   assert.ok(validation.warnings.some(w => w.path === '/capabilityInput' && w.code === 'CONFIG_NOT_IMPLEMENTED'))
   const config = structuredClone(f.config)
-  delete config.capabilityInput
   assert.ok(!runtime.validate(JSON.stringify(config)).warnings.some(w => w.path === '/capabilityInput'))
   config.compaction = { ...config.compaction, summaryMaxTokens: config.compaction?.summaryMaxTokens ?? 5000,
     preservedSegmentTokens: 6000, preservedSegmentBytes: 10000 }
