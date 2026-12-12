@@ -243,7 +243,17 @@ export class CallRuntime {
     else if (capability.adapterId === 'web' || capability.adapterId.startsWith('mcp:')) permissions.push('network.use')
     else if (capability.id === 'programmatic_tool_run') permissions.push('run.start')
     else permissions.push(call.effect === 'read_only' ? 'project.read' : call.effect === 'external' ? 'network.use' : call.effect === 'full' ? 'host.full_access' : 'project.write')
-    for (const permission of permissions) authority = this.authorize(authority, permission, projectId)
+    for (const permission of permissions) {
+      try { authority = this.authorize(authority, permission, projectId) }
+      catch (error) {
+        if (capability.id !== 'programmatic_tool_run' || permission !== 'host.full_access'
+          || !(error instanceof LensError) || error.code !== 'PERMISSION_DENIED') throw error
+        const guidance = authority.permissions.includes('file.write')
+          ? 'File tools have separate permissions. For file changes, call edit_file or patch_file directly if listed and permitted, then verify the result.'
+          : 'This client also lacks file.write. Report any file changes that could not be made.'
+        fail(error.code, error.status, `programmatic_tool_run requires host.full_access under the current policy. The program and its nested tools did not run. Do not retry it with the same permissions. ${guidance}`, error.details)
+      }
+    }
     return authority
   }
 }

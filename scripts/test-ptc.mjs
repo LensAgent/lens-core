@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parse } from 'jsonc-parser'
 import { runLocalProgram } from '../src/runtime/ptc.ts'
+import { LensError } from '../src/core/domain.ts'
 import { openDatabase } from '../src/store/database.ts'
 import { Store } from '../src/store/store.ts'
 import { EventBus } from '../src/runtime/events.ts'
@@ -160,6 +161,24 @@ test('actual Agent loop runs local PTC at concurrency one and yields only root s
   const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content)
   assert.deepEqual(result.content.value, [20000, 7])
   assert.equal(f.requests[1].messages.filter(m => m.role === 'tool').length, 1)
+})
+
+for (const writable of [true, false]) test(`PTC denial tells the next model which operation was blocked (file.write: ${writable})`, async t => {
+  const f = await fixture(t, 'return await tools.system_echo({value:7});', {}, 3000, {
+    authorization: { clientId: 'operator', authEpoch: 1, policyRevision: 1, projectIds: ['*'],
+      permissions: ['run.start', 'project.read', ...(writable ? ['file.write'] : [])] },
+    authorize(authority, permission) {
+      if (!authority.permissions.includes(permission)) throw new LensError('PERMISSION_DENIED', 403, 'Denied.', { permission })
+      return authority
+    }
+  })
+  assert.equal(f.rows.length, 1, 'no nested tool was dispatched')
+  assert.equal(f.rows[0].outcome, 'failed')
+  const result = JSON.parse(f.requests[1].messages.find(message => message.role === 'tool').content)
+  assert.equal(result.content.error_code, 'PERMISSION_DENIED')
+  assert.match(result.content.error_message, /programmatic_tool_run.*host\.full_access/)
+  if (writable) assert.match(result.content.error_message, /edit_file or patch_file directly/)
+  else assert.match(result.content.error_message, /also lacks file\.write/)
 })
 
 test('PTC child Calls retain the narrowed parent invocation ceiling after a regrant', async t => {
