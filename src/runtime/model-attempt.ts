@@ -38,6 +38,7 @@ export function prepareModelAttempt(store: Store, projectId: string, input: Atte
     request: jsonValue(request),
     preparation: {
       context_digest: context.digest,
+      ...(compiled.bodyOptions.service_tier === undefined ? {} : { requested_service_tier: compiled.bodyOptions.service_tier }),
       token_estimate: context.estimate as unknown as Json,
       projection_decisions: context.decisions as unknown as Json,
       prompt_sources: promptSources,
@@ -78,6 +79,7 @@ function startRecording(store: Store, projectId: string, id: string) {
     store.transitionAttempt(projectId, id, 'RUNNING', 'TERMINAL', outcome, tokens, errorCode, {
       request_ms: Math.round(performance.now() - start), first_output_ms: firstOutput, first_text_ms: firstText,
       cache_usage_reported: usage?.cacheReadTokens !== undefined || usage?.cacheWriteTokens !== undefined,
+      ...(usage?.serviceTier === undefined ? {} : { service_tier: usage.serviceTier }),
       provider_warnings: warnings
     })
   }

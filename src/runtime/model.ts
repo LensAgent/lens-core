@@ -120,6 +120,7 @@ export class AiModelGateway implements ModelGateway {
     let finishReason: string | undefined
     const openBlocks = new Set<string>()
     let reportedCache: { cacheReadTokens?: number; cacheWriteTokens?: number; uncachedInputTokens?: number } | undefined
+    let serviceTier: string | undefined
     for await (const part of result.stream) {
       if (part.type === 'text-start') openBlocks.add(`text:${part.id}`)
       else if (part.type === 'text-end') openBlocks.delete(`text:${part.id}`)
@@ -178,6 +179,8 @@ export class AiModelGateway implements ModelGateway {
         fail('MODEL_RESPONSE_UNSUPPORTED', 502, 'The Provider returned a document citation that cannot be displayed.',
           { part_type: 'source', source_type: part.sourceType })
       } else if (part.type === 'finish-step' && (providerConfig.adapter === '@ai-sdk/openai' || providerConfig.adapter === '@ai-sdk/anthropic')) {
+        const reportedTier = part.providerMetadata?.openai?.serviceTier
+        if (typeof reportedTier === 'string') serviceTier = reportedTier
         const raw = record(part.usage.raw as Json | undefined)
         const details = record(raw?.input_tokens_details)
         const read = providerConfig.adapter === '@ai-sdk/openai' ? details?.cached_tokens : raw?.cache_read_input_tokens
@@ -189,6 +192,7 @@ export class AiModelGateway implements ModelGateway {
           type: 'usage',
           inputTokens: part.totalUsage.inputTokens ?? 0,
           outputTokens: part.totalUsage.outputTokens ?? 0,
+          ...(serviceTier === undefined ? {} : { serviceTier }),
           ...(reportedCache ?? {
             ...(part.totalUsage.inputTokenDetails.cacheReadTokens === undefined ? {} : { cacheReadTokens: part.totalUsage.inputTokenDetails.cacheReadTokens }),
             ...(part.totalUsage.inputTokenDetails.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: part.totalUsage.inputTokenDetails.cacheWriteTokens }),
@@ -263,7 +267,10 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const nativeTools = nativeWebSearch ? [{ name: nativeSearchTool, type: provider.adapter === '@ai-sdk/openai' ? 'openai.web_search' : 'anthropic.web_search_20250305' }] : []
   const reasoningEffort = request.reasoningEffort === null ? null : resolveReasoningEffort(config, request.model, request.reasoningEffort)
   const googleReasoning = provider.adapter === '@ai-sdk/google' ? resolveGoogleReasoning(reasoningEffort) : null
-  const bodyOptions = provider.adapter === '@ai-sdk/google' ? {} : reasoningBody(provider.adapter, reasoningEffort)
+  const bodyOptions: Readonly<Record<string, Json>> = {
+    ...(provider.adapter === '@ai-sdk/google' ? {} : reasoningBody(provider.adapter, reasoningEffort)),
+    ...(provider.adapter === '@ai-sdk/openai' && model.serviceTier !== undefined ? { service_tier: model.serviceTier } : {})
+  }
   if (profile.value.semantics.reasoningStateRoundTrip === 'required' && provider.adapter === '@ai-sdk/openai-compatible') {
     fail('MODEL_REASONING_UNSUPPORTED', 400, 'This adapter cannot guarantee required reasoning state round trips.')
   }

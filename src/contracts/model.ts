@@ -92,7 +92,7 @@ export type ModelStreamEvent =
       readonly providerExecuted?: boolean
       readonly failed?: boolean
     }
-  | { readonly type: 'usage'; readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens?: number; readonly cacheWriteTokens?: number; readonly uncachedInputTokens?: number }
+  | { readonly type: 'usage'; readonly inputTokens: number; readonly outputTokens: number; readonly cacheReadTokens?: number; readonly cacheWriteTokens?: number; readonly uncachedInputTokens?: number; readonly serviceTier?: string }
   | { readonly type: 'end'; readonly reason: string }
 
 export interface ModelGateway {

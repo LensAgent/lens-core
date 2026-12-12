@@ -264,6 +264,9 @@ function semanticIssues(config: HarnessConfig): Json[] {
     }
     for (const [modelId, model] of Object.entries(provider.models)) {
       if (model.nativeWebSearch === true && provider.adapter !== '@ai-sdk/openai' && provider.adapter !== '@ai-sdk/anthropic') issue(`/providers/${providerId}/models/${modelId}/nativeWebSearch`, 'This adapter does not implement provider-native search.')
+      if (model.serviceTier !== undefined && provider.adapter !== '@ai-sdk/openai') {
+        issue(`/providers/${providerId}/models/${modelId}/serviceTier`, 'Service tiers require the OpenAI Responses adapter.')
+      }
       if (provider.adapter === '@ai-sdk/google' && model.reasoningEfforts?.some(value => !isGoogleReasoningLevel(value))) {
         issue(`/providers/${providerId}/models/${modelId}/reasoningEfforts`, `Google reasoning levels must be one of: ${googleReasoningLevels.join(', ')}.`)
       }

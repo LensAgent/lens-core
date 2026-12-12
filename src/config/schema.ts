@@ -163,6 +163,7 @@ export const ConfigSchema = Type.Object({
       contextWindowTokens: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
       compactionThresholdTokens: Type.Optional(PositiveInteger),
       wireModel: Type.Optional(Type.String({ minLength: 1 })),
+      serviceTier: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('default'), Type.Literal('priority'), Type.Literal('flex')])),
       harnessProfile: Type.Optional(Type.String({ minLength: 1 })),
       usageReliable: Type.Optional(Type.Boolean()),
       cacheSupported: Type.Optional(Type.Boolean()),

@@ -564,7 +564,7 @@ test('OpenAI and Anthropic SSE retain real cache accounting and distinguish omit
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         const emit = event => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
         if (adapter === '@ai-sdk/openai') {
-          emit({ type: 'response.completed', response: { usage: { input_tokens: 100, output_tokens: 5,
+          emit({ type: 'response.completed', response: { ...(reported ? { service_tier: 'default' } : {}), usage: { input_tokens: 100, output_tokens: 5,
             ...(reported ? { input_tokens_details: { cached_tokens: 70, cache_write_tokens: 10 } } : {}) } } })
         } else {
           emit({ type: 'message_start', message: { id: 'fixture', model: 'fixture', role: 'assistant', usage: { input_tokens: 20,
@@ -576,10 +576,14 @@ test('OpenAI and Anthropic SSE retain real cache accounting and distinguish omit
       })
       const c = config(adapter, adapter === '@ai-sdk/anthropic' ? 'anthropic' : 'implicit')
       c.providers.openai.options = { apiKey: 'fixture', baseURL: endpoint.baseURL }
+      const withTier = reported && adapter === '@ai-sdk/openai'
+      if (withTier) c.providers.openai.models['gpt-5'].serviceTier = 'priority'
       const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
       const events = []
       for await (const event of gateway.stream(request())) events.push(event)
       const usage = events.find(e => e.type === 'usage')
+      assert.equal(endpoint.body().service_tier, withTier ? 'priority' : undefined)
+      assert.equal(usage.serviceTier, withTier ? 'default' : undefined)
       assert.equal(usage.cacheReadTokens, reported ? 70 : undefined, adapter)
       assert.equal(usage.cacheWriteTokens, reported ? 10 : undefined, adapter)
       assert.equal(usage.uncachedInputTokens, reported || adapter === '@ai-sdk/anthropic' ? 20 : undefined, adapter)

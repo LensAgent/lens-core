@@ -1303,6 +1303,7 @@ function configOptions(dependencies: Dependencies, projectId: string, authority:
     provider_model_catalog_supported: true,
     community_model_catalog_supported: true,
     google_model_adapter_supported: true,
+    openai_service_tier_supported: true,
     turn_effects_supported: true,
     directory_snapshot_paging_supported: true,
     context_override_cas_supported: true,
