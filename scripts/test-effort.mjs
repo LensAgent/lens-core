@@ -109,6 +109,31 @@ test('effort participates in persisted request options and cache fingerprints', 
   assert.notEqual(first.cachePlan.providerVisibleFingerprint, second.cachePlan.providerVisibleFingerprint)
 })
 
+test('Catalog distinguishes terminal policy from client permissions before a task starts', async t => {
+  const config = structuredClone(baseline)
+  const permissions = ['project.read', 'config.read']
+  const app = createHarnessServer({
+    store: { getProject: () => ({ id: 'project' }) }, config: { current: { config, digest: 'test', metadataRevision: 1 } },
+    pair: fixturePair({ permissions, metadataRevision: 1 }), observability: { record() {} }, defaultProjectId: 'project',
+    runtime: () => ({ registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] })
+  })
+  t.after(() => app.close())
+  const access = async () => {
+    const response = await app.inject({ url: '/api/v1/config/options' })
+    assert.equal(response.statusCode, 200, response.body)
+    return response.json().data.policy_presets.find(preset => preset.name === 'Write').terminal_access
+  }
+  assert.equal(await access(), 'policy_denied')
+  config.policyPresets.Write.capabilities.terminal_command_run = 'ask'
+  assert.equal(await access(), 'permission_denied')
+  permissions.push('process.execute')
+  assert.equal(await access(), 'ask')
+  config.policyPresets.Write.capabilities.terminal_command_run = 'full_access'
+  assert.equal(await access(), 'permission_denied')
+  config.roles.agent.capabilities = []
+  assert.equal(await access(), 'unassigned')
+})
+
 test('HTTP catalog and Agent edits use the effective Model list', async t => {
   const c = structuredClone(baseline)
   c.providers.openai.reasoningEfforts = ['provider-default']

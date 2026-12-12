@@ -374,7 +374,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     })
     return { data: await files().document(fileId) }
   })
-  route('GET', '/api/v1/config/options', (request) => ({ data: configOptions(dependencies, project(request)) }))
+  route('GET', '/api/v1/config/options', (request) => ({ data: configOptions(dependencies, project(request), requestAuthority(request)) }))
   route('GET', '/api/v1/capabilities', (request) => {
     // 02A: Page<CapabilityCatalogEntry>. A bare array shares no shape with that, so a client
     // reading `items` got undefined and `items.length` threw during render. The catalog is not
@@ -1261,8 +1261,15 @@ function communityModelCatalog(dependencies: Dependencies, providerId: string): 
     revision: catalog?.revision ?? null, configuration_changed: catalog !== null && catalog.config_digest !== snapshot.digest }
 }
 
-function configOptions(dependencies: Dependencies, projectId: string): Readonly<Record<string, Json>> {
+function configOptions(dependencies: Dependencies, projectId: string, authority: RunAuthority): Readonly<Record<string, Json>> {
   const config = dependencies.config.current.config
+  const terminalAccess = (policy = 'ask') => {
+    if (!config.roles.agent.capabilities.includes('terminal_command_run')) return 'unassigned'
+    if (!['ask', 'auto_approve', 'full_access'].includes(policy)) return 'policy_denied'
+    if (!authorityAllows(authority, 'process.execute', projectId)
+      || (policy === 'full_access' && !authorityAllows(authority, 'host.full_access', projectId))) return 'permission_denied'
+    return policy
+  }
   const profiles = config.modelHarnessProfiles ?? {}
   const models = Object.entries(config.providers).flatMap(([providerId, provider]) =>
     Object.entries(provider.models).map(([modelId, model]) => {
@@ -1323,6 +1330,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
     })),
     policy_presets: Object.entries(config.policyPresets).map(([name, preset]) => ({
       name,
+      terminal_access: terminalAccess(preset.capabilities.terminal_command_run),
       values: preset.capabilities,
       value_descriptions: POLICY_VALUE_DESCRIPTIONS
     })),
