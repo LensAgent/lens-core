@@ -1097,6 +1097,7 @@ export class Store {
       session_id: run.agent_id ?? null,
       agent_session_id: run.agent_id ?? null,
       retry_of_run_id: run.retry_of_run_id ?? null,
+      retryable: this.#retryableFailure(run),
       initial_step_pending: run.initial_step_pending === true,
       tool_continuation_pending: false,
       phase: this.#runPhase(run),
@@ -1939,11 +1940,23 @@ export class Store {
     return context === undefined ? { content: '' } : doc(context)
   }
 
-  retryAgent(projectId: string, agentId: string, authorization?: RunAuthority): Document {
+  #retryableFailure(run: Document): boolean {
+    if (run.outcome !== 'failed') return false
+    if (run.error_code === 'COMPACTION_FAILED') return true
+    if (run.error_code !== 'MODEL_STREAM_FAILED' && run.error_code !== 'MODEL_CREDENTIAL_MISSING') return false
+    // Reuse the existing goal, never re-enqueue it or replay a Run that dispatched tools.
+    return this.#database.prepare(`SELECT 1 FROM steps s JOIN calls c ON c.step_id = s.id
+      WHERE s.run_id = ? LIMIT 1`).get(run.id) === undefined
+  }
+
+  retryAgent(projectId: string, agentId: string, authorization?: RunAuthority, expected?: { id: string; revision: number }): Document {
     const previous = this.#database.prepare(`SELECT * FROM runs WHERE agent_id = ? AND state = 'TERMINAL' ORDER BY created_at DESC, id DESC LIMIT 1`).get(agentId) as Row | undefined
     if (previous === undefined) fail('RUN_NOT_FOUND', 404, 'The Agent has no terminal Run to retry.')
     this.getAgent(projectId, agentId)
-    if (previous.outcome !== 'failed' || previous.error_code !== 'COMPACTION_FAILED') fail('RUN_NOT_RETRYABLE', 409, 'Only the latest Compaction failure can be retried.')
+    if (expected !== undefined && (previous.id !== expected.id || previous.revision !== expected.revision)) {
+      fail('RUN_STATE_CONFLICT', 409, 'The latest Run changed before retry.')
+    }
+    if (!this.#retryableFailure(doc(previous))) fail('RUN_NOT_RETRYABLE', 409, 'The latest Run cannot be retried.')
     if (this.#activeRunId(agentId) !== undefined) fail('AGENT_BUSY', 409, 'The Agent already has an active Run.')
     const previousAuthority = storedAuthority(decodeJson(previous.authorization_json))
     assertSameAuthority(previousAuthority, authorization)

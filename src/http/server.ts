@@ -687,7 +687,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('POST', '/api/v1/agents/:agent_id/retry', (request, reply) => {
     const agentId = param(request, 'agent_id')
-    const run = dependencies.store.retryAgent(project(request), agentId, requestAuthority(request))
+    const input = request.body === undefined ? {} : body(request)
+    const expected = input.failed_run_id === undefined && input.expected_failed_run_revision === undefined ? undefined
+      : { id: text(input.failed_run_id, 'failed_run_id'), revision: expectedRevision(input.expected_failed_run_revision) }
+    const run = dependencies.store.retryAgent(project(request), agentId, requestAuthority(request), expected)
     dependencies.runtime(project(request)).agents.wake(project(request), agentId)
     return reply.status(202).send({ data: run })
   })

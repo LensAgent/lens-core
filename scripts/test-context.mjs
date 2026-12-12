@@ -1321,6 +1321,41 @@ test('Session timeline returns an empty page and paginates messages with runs', 
   assert.equal(next.json().data.next_cursor, null)
 })
 
+test('Explicit model retry reuses the failed input once and rejects stale or tool-bearing runs', async t => {
+  const f = await fixture(t)
+  const { store, project, agent } = f
+  const failedStep = () => {
+    store.enqueueMessage(project.id, agent.id, 'try once')
+    const claimed = store.claimRun(project.id, agent.id)
+    store.consumePendingForStep(project.id, claimed.step.id)
+    return claimed.step
+  }
+  const first = failedStep()
+  const { run } = store.finishStep(project.id, first.id, 'failed', 'MODEL_STREAM_FAILED')
+  assert.equal(run.retryable, true)
+  assert.throws(() => store.retryAgent(project.id, agent.id, undefined, { id: run.id, revision: run.revision - 1 }), { code: 'RUN_STATE_CONFLICT' })
+  const retry = store.retryAgent(project.id, agent.id, undefined, { id: run.id, revision: run.revision })
+  assert.equal(store.getRunGoal(project.id, retry.id).content, 'try once')
+  const runtime = f.runtime(async function* (request) {
+    assert.equal(request.messages.filter(message => message.content === 'try once').length, 1)
+    yield { type: 'text', text: 'success' }
+    yield { type: 'end', reason: 'stop' }
+  })
+  runtime.wake(project.id, agent.id)
+  await until(() => store.getRun(project.id, retry.id).state === 'TERMINAL')
+  assert.equal(store.getRun(project.id, retry.id).outcome, 'success')
+  assert.throws(() => store.retryAgent(project.id, agent.id, undefined, { id: run.id, revision: run.revision }), { code: 'RUN_STATE_CONFLICT' })
+
+  const later = failedStep()
+  const call = store.createCall(project.id, { workspaceId: store.listWorkspaces(project.id)[0].id, agentId: agent.id,
+    stepId: later.id, source: 'llm', capabilityId: 'edit_file', providerCallId: 'edit', callOrdinal: 0,
+    arguments: {}, effect: 'workspace_write', state: 'QUEUED' })
+  store.startCall(project.id, call.id)
+  store.completeCall(project.id, call.id, 'success', 'done')
+  assert.equal(store.finishStep(project.id, later.id, 'failed', 'MODEL_STREAM_FAILED').run.retryable, false)
+  assert.throws(() => store.retryAgent(project.id, agent.id), { code: 'RUN_NOT_RETRYABLE' })
+})
+
 test('Fork preserves an earlier aborted turn but never accepts it as the boundary', async t => {
   const f = await fixture(t)
   const { store, project, agent } = f
