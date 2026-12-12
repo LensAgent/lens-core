@@ -353,7 +353,7 @@ export class AgentRuntime {
     const sideQuestion = this.store.isSideQuestion(projectId, string(agent.id))
     const candidates = modelCandidates(string(agent.model), role.providerRouting)
     const executableTools = sideQuestion ? [] : this.#modelTools(projectId, string(agent.id))
-    const manifestTools = sideQuestion ? [] : this.#nativeTools(this.#modelTools(projectId, string(agent.id), false), configSnapshot.config)
+    const manifestTools = sideQuestion ? [] : this.#nativeTools(this.#modelTools(projectId, string(agent.id), false), configSnapshot.config, this.#authorizeModel(projectId, stepId))
     let workingSource = prepared.source
     const preparedByModel = new Map<string, PreparedContext>()
     const compiledByModel = new Map<string, ReturnType<typeof compileModelRequest>>()
@@ -554,13 +554,17 @@ export class AgentRuntime {
     if (workspace.id !== shells.workspaceId || workspace.executor_id !== shells.executorId || workspace.revision !== shells.revision) fail('WORKSPACE_CHANGED', 409, 'The command Workspace changed during the model step.')
   }
 
-  #nativeTools(tools: readonly ModelTool[], config: ConfigSnapshot['config']): readonly ModelTool[] {
+  #nativeTools(tools: readonly ModelTool[], config: ConfigSnapshot['config'], authority?: RunAuthority): readonly ModelTool[] {
     // Disclosure follows assignments, not loading. Discovery only extends the
     // next attempt's executable set and must not rewrite the native tool prefix.
     if (!tools.some((entry) => entry.id === 'programmatic_tool_run')) return tools
     const native = config.localPtc?.nativeCapabilities
+    // Operators can write files even when the default full-access program bridge is unavailable.
+    const directFiles = authority?.permissions.includes('file.write') && !authority.permissions.includes('host.full_access')
     return tools.filter((entry) => entry.id === 'programmatic_tool_run' ||
-      (native === undefined ? this.registry.get(entry.id).loadMode === 'eager' : native.includes(entry.id)))
+      (native === undefined
+        ? this.registry.get(entry.id).loadMode === 'eager' || (directFiles && (entry.id === 'edit_file' || entry.id === 'patch_file'))
+        : native.includes(entry.id)))
   }
 
   #modelTools(projectId: string, agentId: string, loadedOnly = true): readonly ModelTool[] {
@@ -894,7 +898,7 @@ export class AgentRuntime {
     const source = JSON.stringify({ messages: sourceMessages, ...(focus === undefined ? {} : { retention_focus: focus }) })
     const previousAgent = this.store.latestModelAttempt(projectId, agentId, 'agent')
     const previousMainRequest = record(previousAgent?.request)
-    const compactorTools = this.store.isSideQuestion(projectId, agentId) ? [] : this.#nativeTools(this.#modelTools(projectId, agentId, false), configSnapshot.config)
+    const compactorTools = this.store.isSideQuestion(projectId, agentId) ? [] : this.#nativeTools(this.#modelTools(projectId, agentId, false), configSnapshot.config, this.#authorizeModel(projectId, stepId, authorization))
     const compaction = configSnapshot.config.compaction
     const retries = new ModelRetryBudget()
     let lastError: unknown

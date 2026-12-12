@@ -439,6 +439,42 @@ test('loading a PTC capability affects the next frozen execution set without cha
   assert.equal(attempts[0].preparation.cache_plan.toolsDigest, attempts[1].preparation.cache_plan.toolsDigest)
 })
 
+for (const mode of ['operator', 'read-only', 'fixed', 'full']) test(`direct file tool disclosure with PTC: ${mode}`, async t => {
+  const writes = []
+  const permissions = ['run.start', 'project.read', ...(mode === 'read-only' ? [] : ['file.write']), ...(mode === 'full' ? ['host.full_access'] : [])]
+  const f = await fixture(t, '', { capability_search: 'read_only', edit_file: 'workspace_write', patch_file: 'workspace_write' }, 3000, {
+    authorization: { clientId: 'client', authEpoch: 1, policyRevision: 1, projectIds: ['*'], permissions },
+    authorize(authority, permission) {
+      if (!authority.permissions.includes(permission)) throw new LensError('PERMISSION_DENIED', 403, 'Denied.', { permission })
+      return authority
+    },
+    ...(mode === 'fixed' ? { nativeCapabilities: ['capability_search'] } : {}),
+    initiallyUnloaded: ['edit_file', 'patch_file'],
+    beforeRun({ registry }) {
+      for (const id of ['edit_file', 'patch_file']) {
+        const definition = { id, title: id, description: id, adapterId: 'executor', effect: 'workspace_write',
+          loadMode: 'deferred', outputLimitBytes: 1024, inputSchema: { type: 'object' } }
+        registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [],
+          adapter: { id: 'executor', execute: async () => { writes.push(id); return { content: 'done' } } } })
+      }
+    },
+    async *stream({ requests }) {
+      const step = [['edit_file', {}], ['capability_search', { query: 'edit_file' }], ['edit_file', {}]][requests.length - 1]
+      if (step) yield { type: 'tool', ordinal: 0, id: `call-${requests.length}`, name: step[0], arguments: step[1] }
+      else yield { type: 'text', text: 'finished' }
+      yield { type: 'end', reason: step ? 'tool-calls' : 'stop' }
+    }
+  })
+  assert.equal(f.requests.length, 4)
+  for (const request of f.requests) {
+    const tools = request.tools.map(tool => tool.id)
+    assert.equal(tools.includes('edit_file'), mode === 'operator')
+    assert.equal(tools.includes('patch_file'), mode === 'operator')
+  }
+  assert.equal(f.rows.find(row => row.provider_call_id === 'call-1').outcome, 'failed')
+  assert.deepEqual(writes, mode === 'operator' ? ['edit_file'] : [])
+})
+
 test('automatic discovery keeps native tools stable in default PTC, fixed native and native-only modes', async t => {
   for (const mode of ['ptc', 'fixed', 'native']) {
     await t.test(mode, async t => {

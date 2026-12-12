@@ -249,7 +249,7 @@ export class CallRuntime {
         if (capability.id !== 'programmatic_tool_run' || permission !== 'host.full_access'
           || !(error instanceof LensError) || error.code !== 'PERMISSION_DENIED') throw error
         const guidance = authority.permissions.includes('file.write')
-          ? 'File tools have separate permissions. For file changes, call edit_file or patch_file directly if listed and permitted, then verify the result.'
+          ? 'File tools have separate permissions. Use capability_search to load the required file tool first, then call edit_file or patch_file directly if listed and permitted. Verify the result.'
           : 'This client also lacks file.write. Report any file changes that could not be made.'
         fail(error.code, error.status, `programmatic_tool_run requires host.full_access under the current policy. The program and its nested tools did not run. Do not retry it with the same permissions. ${guidance}`, error.details)
       }
