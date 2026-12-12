@@ -69,6 +69,27 @@ test('Todo supports read/update/clear and persists without injecting its content
   assert.deepEqual(f.store.getTodo(f.project.id, f.agent.id).items, [])
 })
 
+test('Agent plan reads project-scoped todo items as Facet steps and supports an empty checklist', async t => {
+  const f = await fixture(t)
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
+    pair: fixturePair(), observability: { record() {} }, defaultProjectId: f.project.id,
+    runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const url = `/api/v1/agents/${f.agent.id}/plan`
+  const read = async () => {
+    const response = await app.inject({ url })
+    assert.equal(response.statusCode, 200, response.body)
+    return response.json().data
+  }
+  assert.deepEqual(await read(), { agent_id: f.agent.id, items: [], revision: 0, updated_at: null })
+  const todo = f.store.updateTodo(f.project.id, f.agent.id, [{ content: 'Verify totals', status: 'in_progress' }])
+  assert.deepEqual(await read(), { agent_id: f.agent.id, items: [{ step: 'Verify totals', status: 'in_progress' }],
+    revision: todo.revision, updated_at: todo.updated_at })
+  f.store.updateTodo(f.project.id, f.agent.id, [])
+  assert.deepEqual((await read()).items, [])
+  assert.equal((await app.inject({ url: '/api/v1/agents/unknown/plan' })).statusCode, 404)
+})
+
 function enableTodo(f) {
   f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'todo', 'workspace_write', 'now')").run(f.agent.id)
   f.db.prepare("INSERT INTO capability_loads VALUES (?, 'todo', 'now')").run(f.agent.id)

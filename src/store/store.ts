@@ -4310,7 +4310,7 @@ function readRouteFor(type: string, entityId: string, row?: Row): string {
     call_partition: `/api/v1/steps/${String(row?.step_id)}/partitions`,
     turn_group: `/api/v1/agents/${String(row?.agent_id)}/context/turn-groups`,
     projection_decision: `/api/v1/agents/${String(row?.agent_id)}/context/projection/decisions`,
-    agent_plan: `/api/v1/agents/${entityId}`,
+    agent_plan: `/api/v1/agents/${entityId}/plan`,
     side_effect_ledger: `/api/v1/steps/${String(row?.step_id)}`,
     maintenance: '/api/v1/snapshot',
     task: `/api/v1/tasks/${entityId}`,
