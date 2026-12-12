@@ -27,6 +27,7 @@ export interface ProjectRuntime {
   contractDigest(): string
   capabilitiesDigest(): string
   refreshSkills(): void
+  ensureSkills(force?: boolean): Promise<void>
   skillDiscovery(): { readonly available: boolean; readonly unsharedExecutors: readonly string[]; readonly sources: Readonly<Record<string, SkillSource>>; readonly issues: readonly SkillIssue[] }
 }
 
@@ -48,7 +49,11 @@ export class ProjectRuntimes {
     readonly events: EventBus,
     readonly pinnedProjectId: string,
     readonly sharedWorkspace: (path: string, executorId?: string) => boolean = () => false,
-    readonly options: { readonly authorize?: AuthorityValidator; readonly discoverShells?: ShellDiscovery } = {}
+    readonly options: {
+      readonly authorize?: AuthorityValidator
+      readonly discoverShells?: ShellDiscovery
+      readonly retrySharedProbes?: (projectId: string) => Promise<void>
+    } = {}
   ) { this.sharedCapabilities = [...sharedCapabilities] }
 
   get(projectId: string): ProjectRuntime {
@@ -169,9 +174,14 @@ export class ProjectRuntimes {
       return { paths, unsharedExecutors: [...skipped], settings: this.config.current.config.skills }
     }
     let lastScan: { inputs: string; unchanged: () => Promise<boolean> } | undefined
-    const refreshChangedSkills = async (): Promise<void> => {
+    let probing: Promise<void> | undefined
+    const refreshChangedSkills = async (force = false): Promise<void> => {
+      if (this.options.retrySharedProbes) {
+        probing ??= this.options.retrySharedProbes(projectId).finally(() => { probing = undefined })
+        await probing
+      }
       const current = lastScan
-      if (current && current.inputs === JSON.stringify(skillInputs()) && await current.unchanged()) return
+      if (!force && current && current.inputs === JSON.stringify(skillInputs()) && await current.unchanged()) return
       refreshSkills()
     }
     const refreshSkills = (): void => {
@@ -209,6 +219,7 @@ export class ProjectRuntimes {
       context,
       agents,
       refreshSkills,
+      ensureSkills: refreshChangedSkills,
       skillDiscovery: () => discovery,
       capabilitiesDigest: definitionsDigest,
       contractDigest

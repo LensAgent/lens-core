@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { parse } from 'jsonc-parser'
 import { launchCore } from '../src/core/host.ts'
+import { LensError } from '../src/core/domain.ts'
 import { ExecutorClient } from '../src/adapters/executor.ts'
 import { Store } from '../src/store/store.ts'
 import { ProjectRuntimes } from '../src/runtime/projects.ts'
@@ -139,6 +140,38 @@ for (const unavailable of ['remote', 'local']) test(`an unavailable ${unavailabl
   assert.equal((await fetch(`${runtime.url}/health/ready`)).status, 200)
   // An unpaired request still reaches ingress authorization instead of a global 503.
   assert.notEqual((await fetch(`${runtime.url}/api/v1/executors`)).status, 503)
+})
+
+for (const matches of [true, false]) test(`shared Skill discovery rechecks a pending Executor after first pairing (matching bytes: ${matches})`, async t => {
+  const f = await fixture(t)
+  f.config.executor.sharedFilesystem = true
+  const dir = join(f.root, 'workspace', '.agents', 'skills', 'monthly-close')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'SKILL.md'), '---\nname: monthly-close\ndescription: Verify totals\n---\nCheck each row.')
+  let paired = false, probes = 0, runtime
+  t.mock.method(ExecutorClient.prototype, 'call', async (method, request) => {
+    assert.equal(method, 'readFile')
+    probes++
+    if (!paired) throw new LensError('EXECUTOR_PAIR_PENDING', 503, 'Awaiting approval')
+    assert.equal(request.full_access, false)
+    return { content: matches ? await readFile(request.path, 'utf8') : 'different filesystem' }
+  })
+  const get = ProjectRuntimes.prototype.get
+  t.mock.method(ProjectRuntimes.prototype, 'get', function (id) {
+    runtime = get.call(this, id)
+    return runtime
+  })
+  await f.launch()
+  assert.deepEqual(runtime.skillDiscovery().unsharedExecutors, ['remote'])
+  assert.equal(probes, 1)
+  await runtime.agents.refreshCapabilities()
+  assert.equal(runtime.skillDiscovery().available, false)
+  paired = true
+  await Promise.all([runtime.agents.refreshCapabilities(), runtime.ensureSkills(true)])
+  assert.equal(runtime.skillDiscovery().available, matches)
+  assert.deepEqual(runtime.registry.discoveredSkills().map(item => item.id), matches ? ['skill:monthly-close'] : [])
+  await runtime.agents.refreshCapabilities()
+  assert.equal(probes, 3, 'concurrent refreshes share a probe and only pending pairing defers it')
 })
 
 test('CLI exits nonzero when runtime shutdown fails', async t => {

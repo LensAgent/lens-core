@@ -150,25 +150,35 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   rollback.push(() => modelAudit.close())
   const models = new AiModelGateway(config, target, artifacts, modelAudit)
   const reviewer = new AutoReviewer(models, config)
-  async function verifySharedPaths(executorId: string, client: ExecutorClient): Promise<void> {
-    const event = executorId === 'local' ? 'local_shared_workspace' : 'shared_workspace'
-    const paths = (projectId: unknown) => store.listWorkspaces(string(projectId))
+  // Launcher can approve a new Executor pairing after Core's startup probes.
+  const pendingSharedProbes = new Map<string, Set<string>>()
+  async function verifyProjectPaths(projectId: string, executorId: string, client: ExecutorClient): Promise<void> {
+    const paths = () => store.listWorkspaces(projectId)
       .filter(workspace => workspace.executor_id === executorId)
       .flatMap(workspace => Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : [])
+    // Only the default remote probe tolerates a failure reading the workspace list.
+    const requiredPaths = executorId === 'remote' ? undefined : paths()
+    try { await client.verifySharedPaths(requiredPaths ?? paths()) }
+    catch (error) {
+      if (errorCode(error) === 'EXECUTOR_PAIR_PENDING') {
+        const pending = pendingSharedProbes.get(projectId) ?? new Set<string>()
+        pending.add(executorId)
+        pendingSharedProbes.set(projectId, pending)
+        return
+      }
+      observability.record('executor', executorId === 'local' ? 'local_shared_workspace' : 'shared_workspace', 'failed', 0, {
+        error_code: 'SHARED_WORKSPACE_REQUIRED',
+        ...(additionalExecutors.has(executorId) ? { executor_id: executorId } : {})
+      })
+    }
+    const pending = pendingSharedProbes.get(projectId)
+    if (pending?.delete(executorId) && pending.size === 0) pendingSharedProbes.delete(projectId)
+  }
+  async function verifySharedPaths(executorId: string, client: ExecutorClient): Promise<void> {
     let cursor: string | undefined
     do {
       const page = store.listProjects({ ...(cursor === undefined ? {} : { cursor }), limit: 500 }, 'all')
-      for (const project of page.items) {
-        // Only the default remote probe tolerates a failure reading the workspace list.
-        const requiredPaths = executorId === 'remote' ? undefined : paths(project.id)
-        try { await client.verifySharedPaths(requiredPaths ?? paths(project.id)) }
-        catch {
-          observability.record('executor', event, 'failed', 0, {
-            error_code: 'SHARED_WORKSPACE_REQUIRED',
-            ...(additionalExecutors.has(executorId) ? { executor_id: executorId } : {})
-          })
-        }
-      }
+      for (const project of page.items) await verifyProjectPaths(string(project.id), executorId, client)
       cursor = page.nextCursor ?? undefined
     } while (cursor !== undefined)
   }
@@ -203,6 +213,11 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   }
   const runtimes = new ProjectRuntimes(store, config, scheduler, artifacts, models, reviewer, sharedCapabilities, target, events, defaultProjectId, (path, executorId) => executorRouter.endpoint(executorId ?? 'remote').sharedWorkspace(path), {
     authorize: pair.validateAuthority.bind(pair),
+    async retrySharedProbes(projectId) {
+      const pending = pendingSharedProbes.get(projectId)
+      if (!pending) return
+      for (const executorId of pending) await verifyProjectPaths(projectId, executorId, executorRouter.endpoint(executorId))
+    },
     async discoverShells(projectId, workspace, authority, signal) {
       const workspaceId = string(workspace.id)
       const paths = Array.isArray(workspace.paths) ? workspace.paths.filter((path): path is string => typeof path === 'string') : []

@@ -467,13 +467,13 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     return { data: status }
   })
   route('PATCH', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.updateProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), text(body(request).name, 'name', 256), body(request).max_subagent_depth === undefined ? undefined : integer(body(request).max_subagent_depth, 'max_subagent_depth')) }))
-  route('GET', '/api/v1/projects/:project_id/skills', (request) => {
+  route('GET', '/api/v1/projects/:project_id/skills', async (request) => {
     const projectId = param(request, 'project_id')
     const runtime = dependencies.runtime(projectId)
-    runtime.refreshSkills()
+    await runtime.ensureSkills(true)
     return { data: projectSkills(dependencies, projectId) }
   })
-  route('PUT', '/api/v1/projects/:project_id/skills', (request) => {
+  route('PUT', '/api/v1/projects/:project_id/skills', async (request) => {
     const projectId = param(request, 'project_id')
     const value = body(request).disabled_skill_ids
     if (!Array.isArray(value)) fail('INVALID_INPUT', 400, 'disabled_skill_ids must be an array.')
@@ -481,7 +481,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const runtime = dependencies.runtime(projectId)
     const previous = runtime.capabilitiesDigest()
     dependencies.store.replaceDisabledSkills(projectId, expectedRevision(body(request).expected_project_revision), ids)
-    runtime.refreshSkills()
+    await runtime.ensureSkills(true)
     const current = runtime.capabilitiesDigest()
     if (current !== previous) dependencies.events.emit(projectId, dependencies.store.stateRevision(), 'runtime.notice',
       { code: 'snapshot_required', component: 'capabilities', project_capabilities_digest: current })
