@@ -1276,6 +1276,30 @@ test('Context HTTP exposes Fork boundaries and preserves source history for root
   assert.equal(childFork.json().data.parent_agent_id, child.parent_agent_id)
 })
 
+test('Session timeline returns an empty page and paginates messages with runs', async t => {
+  const f = await fixture(t)
+  const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
+    pair: fixturePair(), observability: { record() {} }, defaultProjectId: f.project.id,
+    runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
+  t.after(() => app.close())
+  const url = `/api/v1/sessions/${f.agent.session_id}/timeline?limit=2`
+  const empty = await app.inject({ url })
+  assert.equal(empty.statusCode, 200, empty.body)
+  assert.deepEqual(empty.json().data.items, [])
+  f.turn('timeline input')
+  const first = await app.inject({ url })
+  assert.equal(first.statusCode, 200, first.body)
+  const { items, next_cursor } = first.json().data
+  assert.equal(items.length, 2)
+  assert.ok(next_cursor)
+  const next = await app.inject({ url: `${url}&cursor=${encodeURIComponent(next_cursor)}` })
+  assert.equal(next.statusCode, 200, next.body)
+  const entries = [...items, ...next.json().data.items]
+  assert.deepEqual(entries.map(item => item.entity_type).sort(), ['message', 'message', 'run'])
+  assert.equal(entries.find(item => item.state === 'user').content, 'timeline input')
+  assert.equal(next.json().data.next_cursor, null)
+})
+
 test('Context HTTP marks open and locked TurnGroups as unavailable for Fork', async t => {
   const f = await fixture(t)
   f.turn('locked turn')

@@ -1422,7 +1422,7 @@ export class Store {
   sessionTimeline(projectId: string, sessionId: string, options: PageOptions): Page<Document> {
     this.getSession(projectId, sessionId)
     return this.#page(`
-      SELECT 'message' AS entity_type, m.id, m.created_at, m.role AS state, m.content
+      SELECT 'message' AS entity_type, m.id AS id, m.created_at AS created_at, m.role AS state, m.content
       FROM messages m JOIN agents a ON a.id = m.agent_id WHERE a.session_id = ?
       UNION ALL
       SELECT 'run' AS entity_type, r.id, r.created_at, r.state, NULL AS content
