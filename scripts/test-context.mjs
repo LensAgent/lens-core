@@ -1321,6 +1321,27 @@ test('Session timeline returns an empty page and paginates messages with runs', 
   assert.equal(next.json().data.next_cursor, null)
 })
 
+test('Fork preserves an earlier aborted turn but never accepts it as the boundary', async t => {
+  const f = await fixture(t)
+  const { store, project, agent } = f
+  store.enqueueMessage(project.id, agent.id, 'failed input')
+  const failed = store.claimRun(project.id, agent.id)
+  for (const entry of failed.pending) store.consumePending(project.id, entry.id)
+  store.finishStep(project.id, failed.step.id, 'failed', 'MODEL_STREAM_FAILED')
+  f.turn('resend')
+  const source = store.listContext(project.id, agent.id, { limit: 100 }).items
+  const fork = throughTurnGroupId => store.createContextFork(project.id, agent.id, {
+    throughTurnGroupId, expectedContextRevision: store.getAgent(project.id, agent.id).context_revision,
+    name: 'recovered', model: agent.model, modelReasoningEffort: 'none'
+  })
+  assert.throws(() => fork(failed.step.turn_group_id), { code: 'CONTEXT_GROUP_INVALID' })
+  const recovered = fork(source.find(item => item.role === 'assistant').turn_group_id)
+  const copy = store.listContext(project.id, recovered.id, { limit: 100 }).items
+  assert.deepEqual(copy.map(item => [item.content, item.turn_group_state]), source.map(item => [item.content, item.turn_group_state]))
+  assert.ok(copy.some(item => item.content === 'failed input' && item.turn_group_state === 'ABORTED'))
+  assert.ok(copy.some(item => item.content === 'done' && item.turn_group_state === 'COMPLETE'))
+})
+
 test('Context HTTP marks open and locked TurnGroups as unavailable for Fork', async t => {
   const f = await fixture(t)
   f.turn('locked turn')

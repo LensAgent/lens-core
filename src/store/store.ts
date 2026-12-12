@@ -3884,10 +3884,12 @@ export class Store {
     const groupIds = new Map<string, string>()
     for (const sourceGroupId of new Set(source.map((row) => String(row.turn_group_id)))) {
       const group = this.#require('context_turn_groups', sourceGroupId)
-      if (!working && group.state !== 'COMPLETE') fail('CONTEXT_GROUP_INVALID', 409, 'Only complete TurnGroups can be forked.')
+      // A failed earlier turn is settled history. It cannot itself be the fork boundary.
+      const abortedHistory = !working && group.state === 'ABORTED' && sourceGroupId !== lastGroupId
+      if (!working && group.state !== 'COMPLETE' && !abortedHistory) fail('CONTEXT_GROUP_INVALID', 409, 'Context Fork requires a complete boundary and no open turns.')
       const targetGroupId = id('turn')
       groupIds.set(sourceGroupId, targetGroupId)
-      this.#insertTurnGroup(targetGroupId, targetAgentId, String(group.kind), 'COMPLETE', timestamp)
+      this.#insertTurnGroup(targetGroupId, targetAgentId, String(group.kind), abortedHistory ? 'ABORTED' : 'COMPLETE', timestamp)
     }
     const insert = this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, tool_call_id, tool_name, ordinal, visible, locked, revision, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
     const contextIds = new Map(source.map((row) => [String(row.id), id('context')]))
