@@ -1428,10 +1428,15 @@ export class Store {
   sessionTimeline(projectId: string, sessionId: string, options: PageOptions): Page<Document> {
     this.getSession(projectId, sessionId)
     return this.#page(`
-      SELECT 'message' AS entity_type, m.id AS id, m.created_at AS created_at, m.role AS state, m.content
+      SELECT 'message' AS entity_type, m.id AS id, m.created_at AS created_at, m.role AS state, m.content,
+        a.id AS agent_id, a.name AS agent_name, a.parent_agent_id,
+        CASE WHEN m.role = 'user' THEN CASE
+          WHEN json_extract(zstd_decode_text(COALESCE(m.metadata_json, '{}')), '$.pending_cancelled_at') IS NOT NULL THEN 'cancelled'
+          WHEN EXISTS (SELECT 1 FROM pending_messages p WHERE p.agent_id = a.id AND p.message_id = m.id) THEN 'queued'
+        END END AS pending_status
       FROM messages m JOIN agents a ON a.id = m.agent_id WHERE a.session_id = ?
       UNION ALL
-      SELECT 'run' AS entity_type, r.id, r.created_at, r.state, NULL AS content
+      SELECT 'run' AS entity_type, r.id, r.created_at, r.state, NULL AS content, a.id, a.name, a.parent_agent_id, NULL
       FROM runs r JOIN agents a ON a.id = r.agent_id WHERE a.session_id = ?
     `, [sessionId, sessionId], options, 'created_at DESC, id DESC')
   }
@@ -1723,6 +1728,10 @@ export class Store {
       const timestamp = now()
       this.#database.prepare(`UPDATE context_turn_groups SET state = 'ABORTED', revision = revision + 1, completed_at = ? WHERE id IN (SELECT turn_group_id FROM context_items WHERE agent_id = ? AND kind = 'message' AND source_id = ?) AND state = 'OPEN'`)
         .run(timestamp, agentId, current.message_id)
+      // A message queued during a running step may never have a Context item.
+      this.#database.prepare(`UPDATE messages SET metadata_json = zstd_encode_text(
+        json_set(zstd_decode_text(COALESCE(metadata_json, '{}')), '$.pending_cancelled_at', ?)) WHERE id = ?`)
+        .run(timestamp, current.message_id)
       this.#database.prepare('DELETE FROM pending_messages WHERE id = ?').run(pendingId)
       const updated = this.#database.prepare(`UPDATE context_items SET visible = 0, revision = revision + 1, updated_at = ? WHERE agent_id = ? AND kind = 'message' AND source_id = ?`)
         .run(timestamp, agentId, current.message_id)

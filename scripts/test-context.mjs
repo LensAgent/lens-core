@@ -1350,6 +1350,27 @@ test('Session timeline returns an empty page and paginates messages with runs', 
   assert.equal(next.json().data.next_cursor, null)
 })
 
+test('Session timeline distinguishes queued and withdrawn messages while preserving the original record', async t => {
+  const f = await fixture(t)
+  const agentId = f.agent.id
+  const projectId = f.project.id
+  const queue = content => f.store.enqueueMessage(projectId, agentId, content)
+  const timeline = () => f.store.sessionTimeline(projectId, f.agent.session_id, { limit: 20 }).items
+  const blue = queue('BLUE')
+  const red = queue('RED')
+  const green = queue('GREEN')
+  f.store.updatePending(projectId, blue.pending.id, blue.pending.revision, 'GOLD')
+  f.store.reorderPending(projectId, agentId, [green.pending.id, red.pending.id, blue.pending.id])
+  const pending = f.store.getPending(projectId, red.pending.id)
+  assert.equal(timeline().find(item => item.id === red.message.id).pending_status, 'queued')
+  f.store.deletePending(projectId, pending.id, pending.revision)
+  const messages = timeline().filter(item => item.entity_type === 'message')
+  assert.deepEqual(Object.fromEntries(messages.map(row => [row.content, row.pending_status])), { GOLD: 'queued', RED: 'cancelled', GREEN: 'queued' })
+  assert.ok(messages.every(row => row.agent_id === agentId && row.agent_name === f.agent.name))
+  assert.equal(f.store.getMessage(projectId, red.message.id).metadata.ingress_origin, 'user')
+  assert.ok(!f.store.contextSource(projectId, agentId).items.some(item => item.content === 'RED'))
+})
+
 test('Explicit model retry reuses the failed input once and rejects stale or tool-bearing runs', async t => {
   const f = await fixture(t)
   const { store, project, agent } = f
