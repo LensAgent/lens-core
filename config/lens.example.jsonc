@@ -100,7 +100,6 @@
   // User controls which slash commands the LLM may discover and invoke.
   "localPtc": { "timeoutMs": 30000, "maxToolCalls": 32 },
   "slashCommands": { "llmVisible": [] },
-  "capabilityInput": { "catalogMaxTokens": 4096, "searchResultMaxTokens": 4096 },
   // Working Context Snip starts at 60% of the model window. Keep the newest 15 tool results;
   // older results over 1500 estimated tokens retain 800 head + 400 tail tokens.
   // Compaction retains at least 5000 tokens at whole-message/tool-exchange boundaries.
