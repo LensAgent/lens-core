@@ -574,12 +574,12 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     return { data: { ok: true } }
   })
   route('GET', '/api/v1/tasks/:task_id/sessions', (request) => ({ data: dependencies.store.listSessions(project(request), param(request, 'task_id'), page(request), query(request).archived === 'all') }))
-  route('POST', '/api/v1/tasks/:task_id/sessions', (request, reply) => {
+  route('POST', '/api/v1/tasks/:task_id/sessions', async (request, reply) => {
     const projectId = project(request)
     const taskId = param(request, 'task_id')
     const input = body(request)
     const title = text(input.title, 'title', 256)
-    const defaults = agentDefaults(dependencies, projectId, 'agent', input)
+    const defaults = await agentDefaults(dependencies, projectId, 'agent', input)
     const requestedPrompt = input.initial_prompt === '' ? '' : optionalText(input.initial_prompt, 'initial_prompt')
     const configuredPrompt = dependencies.config.current.config.userPrompts?.initial
     const selectedPrompt = requestedPrompt ?? configuredPrompt?.content
@@ -613,7 +613,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     return reply.status(201).send({ data: created })
   })
   route('GET', '/api/v1/tasks/:task_id/agents', (request) => ({ data: wholePage(dependencies.store.listAgents(project(request), 'task_id', param(request, 'task_id')), dependencies) }))
-  route('POST', '/api/v1/tasks/:task_id/agents', (request, reply) => reply.status(201).send({ data: createAgent(dependencies, project(request), param(request, 'task_id'), body(request)) }))
+  route('POST', '/api/v1/tasks/:task_id/agents', async (request, reply) => reply.status(201).send({ data: await createAgent(dependencies, project(request), param(request, 'task_id'), body(request)) }))
 
   route('GET', '/api/v1/sessions/:session_id', (request) => ({ data: dependencies.store.sessionDetail(project(request), param(request, 'session_id')) }))
   route('PATCH', '/api/v1/sessions/:session_id', (request) => ({ data: dependencies.store.updateSession(project(request), param(request, 'session_id'), expectedRevision(body(request).expected_revision), text(body(request).title, 'title', 256)) }))
@@ -622,9 +622,9 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/sessions/:session_id/snapshot', (request) => ({ data: dependencies.store.sessionSnapshot(project(request), param(request, 'session_id')) }))
   route('GET', '/api/v1/sessions/:session_id/timeline', (request) => ({ data: dependencies.store.sessionTimeline(project(request), param(request, 'session_id'), page(request)) }))
   route('GET', '/api/v1/sessions/:session_id/agents', (request) => ({ data: wholePage(dependencies.store.listAgents(project(request), 'session_id', param(request, 'session_id')), dependencies) }))
-  route('POST', '/api/v1/sessions/:session_id/agents', (request, reply) => {
+  route('POST', '/api/v1/sessions/:session_id/agents', async (request, reply) => {
     const session = dependencies.store.getSession(project(request), param(request, 'session_id'))
-    return reply.status(201).send({ data: createAgent(dependencies, project(request), stringValue(session.task_id), { ...body(request), session_id: session.id }) })
+    return reply.status(201).send({ data: await createAgent(dependencies, project(request), stringValue(session.task_id), { ...body(request), session_id: session.id }) })
   })
 
   route('GET', '/api/v1/agents/:agent_id', (request) => ({ data: dependencies.store.agentDetail(project(request), param(request, 'agent_id')) }))
@@ -722,7 +722,11 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
         current_attempt_id: attempt?.attemptId ?? null }
     }) }
   })
-  route('POST', '/api/v1/agents/:agent_id/capabilities/refresh', (request) => ({ data: refreshCapabilities(dependencies, project(request), param(request, 'agent_id')) }))
+  route('POST', '/api/v1/agents/:agent_id/capabilities/refresh', async (request) => {
+    const projectId = project(request)
+    await dependencies.runtime(projectId).ensureSkills()
+    return { data: refreshCapabilities(dependencies, projectId, param(request, 'agent_id')) }
+  })
   route('POST', '/api/v1/agents/:agent_id/capabilities/load', (request) => ({ data: dependencies.store.setCapabilityLoaded(project(request), param(request, 'agent_id'), text(body(request).capability_id, 'capability_id'), true) }))
   route('POST', '/api/v1/agents/:agent_id/capabilities/unload', (request) => ({ data: dependencies.store.setCapabilityLoaded(project(request), param(request, 'agent_id'), text(body(request).capability_id, 'capability_id'), false) }))
   route('GET', '/api/v1/agents/:agent_id/capabilities/:capability_id', (request) => ({ data: { assignment: dependencies.store.getCapabilityAssignment(project(request), param(request, 'agent_id'), param(request, 'capability_id')), definition: dependencies.runtime(project(request)).registry.get(param(request, 'capability_id')) } }))
@@ -991,9 +995,9 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   return app
 }
 
-function createAgent(dependencies: Dependencies, projectId: string, taskId: string, input: Readonly<Record<string, unknown>>): Readonly<Record<string, Json>> {
+async function createAgent(dependencies: Dependencies, projectId: string, taskId: string, input: Readonly<Record<string, unknown>>): Promise<Readonly<Record<string, Json>>> {
   const roleName = input.parent_agent_id === undefined ? 'agent' : 'subagent'
-  const defaults = agentDefaults(dependencies, projectId, roleName, input)
+  const defaults = await agentDefaults(dependencies, projectId, roleName, input)
   const sessionId = typeof input.session_id === 'string'
     ? input.session_id
     : stringValue(dependencies.store.listSessions(projectId, taskId, { limit: 1 }).items[0]?.id ?? dependencies.store.createSession(projectId, taskId, 'Session').id)
@@ -1040,12 +1044,14 @@ function requestRole(config: HarnessConfig, roleName: 'agent' | 'subagent', inpu
   }
 }
 
-function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 'agent' | 'subagent', input: Readonly<Record<string, unknown>>) {
+async function agentDefaults(dependencies: Dependencies, projectId: string, roleName: 'agent' | 'subagent', input: Readonly<Record<string, unknown>>) {
+  const runtime = dependencies.runtime(projectId)
+  await runtime.ensureSkills()
   const config = dependencies.config.current.config
   const settings = requestRole(config, roleName, input)
   dependencies.models.resolve(settings.model)
   resolveReasoningEffort(config, settings.model, settings.modelReasoningEffort)
-  return { ...settings, ...initialCapabilities(config, roleName, settings.policyPreset, dependencies.runtime(projectId).registry, dependencies.store, projectId) }
+  return { ...settings, ...initialCapabilities(config, roleName, settings.policyPreset, runtime.registry, dependencies.store, projectId) }
 }
 
 function refreshCapabilities(dependencies: Dependencies, projectId: string, agentId: string): readonly Readonly<Record<string, Json>>[] {

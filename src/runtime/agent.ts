@@ -229,6 +229,8 @@ export class AgentRuntime {
       if (replay !== null) return replay
     }
     this.store.assertSubagentDepth(projectId, input.parentAgentId)
+    await this.refreshCapabilities()
+    signal.throwIfAborted()
     const snapshot = this.config.current
     const { model, modelReasoningEffort, policyPreset } = roleSettings(snapshot.config, 'subagent', input.model, input.modelReasoningEffort)
     const selected = this.gateway.resolve(model, snapshot.config)

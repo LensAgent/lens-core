@@ -2291,10 +2291,12 @@ test('Project Skill discovery reports skipped executors until the workspace path
   await mkdir(dir, { recursive: true })
   await writeFile(join(dir, 'SKILL.md'), '---\nname: sales-check\ndescription: Check sales\n---\nCheck the total.')
   let verified = false
+  f.config.roles.agent.capabilities = []
   const config = { current: { config: f.config, digest: 'test' } }
   const runtimes = new ProjectRuntimes(f.store, config, new Scheduler(f.config.concurrency), {}, {}, {}, [], adapterTarget('node'),
     f.events, f.project.id, path => verified && path === root)
   const app = createHarnessServer({ store: f.store, config, pair: fixturePair(), observability: { record() {} },
+    models: { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }) },
     defaultProjectId: f.project.id, runtime: id => runtimes.get(id), ready: () => ({ mode: 'full', blockers: [] }) })
   const read = async () => {
     const response = await app.inject({ url: `/api/v1/projects/${f.project.id}/skills` })
@@ -2308,7 +2310,15 @@ test('Project Skill discovery reports skipped executors until the workspace path
     assert.deepEqual(skipped.skills, [])
     assert.ok(!JSON.stringify(skipped).includes('sales-check'))
     verified = true
-    runtimes.get(f.project.id).refreshSkills()
+    const created = await app.inject({ method: 'POST', url: `/api/v1/tasks/${f.agent.task_id}/sessions`,
+      headers: { 'idempotency-key': 'first-paired-session' }, payload: { title: 'First session after pairing' } })
+    assert.equal(created.statusCode, 201, created.body)
+    const agentId = created.json().data.agent.id
+    assert.ok(f.store.listCapabilities(f.project.id, agentId).some(entry => entry.capability_id === 'skill:sales-check'))
+    const runtime = runtimes.get(f.project.id)
+    await runtime.registry.execute({ projectId: f.project.id, agentId, capabilityId: 'skill', arguments: { name: 'sales-check' },
+      signal: new AbortController().signal })
+    assert.ok(f.store.listCapabilities(f.project.id, agentId).some(entry => entry.capability_id === 'skill:sales-check' && entry.loaded))
     const found = await read()
     assert.equal(found.discovery_available, true)
     assert.deepEqual(found.unshared_executors, [])
@@ -2414,7 +2424,7 @@ test('new Sessions snapshot default or explicit initial instructions and replay 
   f.config.userPrompts = { initial: { version: 1, content: 'Configured initial instruction' } }
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
     pair: fixturePair(), observability: { record() {} }, models: { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }) },
-    defaultProjectId: f.project.id, runtime: () => ({ registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] }) })
+    defaultProjectId: f.project.id, runtime: () => ({ async ensureSkills() {}, registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
   const url = `/api/v1/tasks/${f.agent.task_id}/sessions`
   const post = (key, payload) => app.inject({ method: 'POST', url, headers: { 'idempotency-key': key }, payload })
@@ -2448,7 +2458,7 @@ test('HTTP idempotent Calls keep their DTO, recheck trust, and bind Session/Suba
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
     pair: fixturePair({ strongTrust: () => trusted }), observability: { record() {} },
     models: { resolve: () => ({ profile: f.profile, contextWindowTokens: 100000 }) },
-    defaultProjectId: f.project.id, runtime: () => ({ agents, registry: { list: () => [], effect: () => 'read_only' }, calls: { dispatch() { dispatches++ } } }),
+    defaultProjectId: f.project.id, runtime: () => ({ agents, async ensureSkills() {}, registry: { list: () => [], effect: () => 'read_only' }, calls: { dispatch() { dispatches++ } } }),
     ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(async () => { await app.close(); await agents.close() })
   const post = (url, key, payload) => app.inject({ method: 'POST', url, headers: { 'idempotency-key': key }, payload })
@@ -2809,7 +2819,7 @@ test('Agent and Session HTTP contracts reject Workspace bindings and create with
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config } },
     models: { resolve: () => ({}) },
     pair: fixturePair(), observability: { record() {} },
-    defaultProjectId: f.project.id, runtime: () => ({ registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] }) })
+    defaultProjectId: f.project.id, runtime: () => ({ async ensureSkills() {}, registry: { list: () => [] } }), ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
   for (const [url, payload] of [
     [`/api/v1/tasks/${f.agent.task_id}/agents`, { name: 'root' }],
