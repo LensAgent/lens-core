@@ -1350,6 +1350,26 @@ test('Session timeline returns an empty page and paginates messages with runs', 
   assert.equal(next.json().data.next_cursor, null)
 })
 
+test('Session timeline labels runtime snapshots and exposes only the names of tool-only replies', async t => {
+  const f = await fixture(t)
+  const projectId = f.project.id
+  const agentId = f.agent.id
+  const input = '{"purpose":"runtime_context"}'
+  f.store.enqueueMessage(projectId, agentId, input)
+  const { step } = f.store.claimRun(projectId, agentId)
+  f.store.consumePendingForStep(projectId, step.id)
+  f.context.captureForStep(projectId, agentId)
+  f.store.appendModelResponse(projectId, agentId, step.id, '', [{ id: 'call', name: 'ask_user', arguments: {} }], {
+    route: 'fixture', content: [{ type: 'reasoning', text: 'private reasoning' },
+      { type: 'tool-call', toolCallId: 'call', toolName: 'ask_user', input: { question: 'private argument' } }]
+  })
+  const entries = f.store.sessionTimeline(projectId, f.agent.session_id, { limit: 20 }).items
+  assert.equal(entries.filter(item => item.purpose === 'runtime_context').length, 1)
+  assert.equal(entries.find(item => item.content === input).purpose, null)
+  assert.deepEqual(entries.find(item => item.state === 'assistant').tool_names, ['ask_user'])
+  assert.doesNotMatch(JSON.stringify(entries), /private reasoning|private argument|authorization/)
+})
+
 test('Session timeline distinguishes queued and withdrawn messages while preserving the original record', async t => {
   const f = await fixture(t)
   const agentId = f.agent.id

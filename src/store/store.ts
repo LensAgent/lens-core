@@ -1433,10 +1433,17 @@ export class Store {
         CASE WHEN m.role = 'user' THEN CASE
           WHEN json_extract(zstd_decode_text(COALESCE(m.metadata_json, '{}')), '$.pending_cancelled_at') IS NOT NULL THEN 'cancelled'
           WHEN EXISTS (SELECT 1 FROM pending_messages p WHERE p.agent_id = a.id AND p.message_id = m.id) THEN 'queued'
-        END END AS pending_status
+        END END AS pending_status,
+        CASE WHEN m.role = 'user' AND json_extract(zstd_decode_text(m.metadata_json), '$.purpose') = 'runtime_context'
+          THEN 'runtime_context' END AS purpose,
+        CASE WHEN m.role = 'assistant' AND zstd_decode_text(m.content) = '' THEN (
+          SELECT json_group_array(json_extract(part.value, '$.toolName'))
+          FROM json_each(zstd_decode_text(m.metadata_json), '$.model_response.content') part
+          WHERE json_extract(part.value, '$.type') = 'tool-call'
+        ) END AS tool_names_json
       FROM messages m JOIN agents a ON a.id = m.agent_id WHERE a.session_id = ?
       UNION ALL
-      SELECT 'run' AS entity_type, r.id, r.created_at, r.state, NULL AS content, a.id, a.name, a.parent_agent_id, NULL
+      SELECT 'run' AS entity_type, r.id, r.created_at, r.state, NULL AS content, a.id, a.name, a.parent_agent_id, NULL, NULL, NULL
       FROM runs r JOIN agents a ON a.id = r.agent_id WHERE a.session_id = ?
     `, [sessionId, sessionId], options, 'created_at DESC, id DESC')
   }
