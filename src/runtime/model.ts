@@ -423,6 +423,17 @@ interface ProviderModel {
   readonly model: LanguageModel
 }
 
+/** Local presence only. The SDK uses its own default variable when no key is passed. */
+export function modelCredentialStatus(provider: HarnessConfig['providers'][string]): 'present' | 'missing' | 'optional' {
+  const setting = provider.options.apiKey
+  const configured = typeof setting === 'string' ? setting : setting === undefined ? undefined : process.env[setting.env]
+  if (configured?.trim()) return 'present'
+  if (configured !== undefined || (setting !== undefined && typeof setting !== 'string' && !setting.optional)) return 'missing'
+  if (provider.adapter === '@ai-sdk/openai-compatible') return 'optional'
+  const variable = { '@ai-sdk/openai': 'OPENAI_API_KEY', '@ai-sdk/anthropic': 'ANTHROPIC_API_KEY', '@ai-sdk/google': 'GOOGLE_GENERATIVE_AI_API_KEY' }[provider.adapter]
+  return process.env[variable]?.trim() ? 'present' : 'missing'
+}
+
 function createModel(providerId: string, modelId: string, config: ConfigRuntime['current']['config']['providers'][string], bodyOptions: Readonly<Record<string, Json>>, report?: (event: Readonly<Record<string, unknown>>) => Promise<void>): ProviderModel {
   const apiKey = resolveSecret(config.options.apiKey)
   // Effort is user-owned. SDK enums must not reject or transform it before the

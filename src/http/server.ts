@@ -20,7 +20,7 @@ import { ExecutorCallError, ExecutorClient, executorShellKinds } from '../adapte
 import type { EventBus } from '../runtime/events.js'
 import type { RuntimeRecord } from '../runtime/observability.js'
 import type { AiModelGateway } from '../runtime/model.js'
-import { effectivePromptCache } from '../runtime/model.js'
+import { effectivePromptCache, modelCredentialStatus } from '../runtime/model.js'
 import type { ProjectRuntime } from '../runtime/projects.js'
 import type { ArtifactStore } from '../runtime/artifacts.js'
 import type { Observability } from '../runtime/observability.js'
@@ -1270,6 +1270,7 @@ function configOptions(dependencies: Dependencies, projectId: string): Readonly<
       const cache = effectivePromptCache(config, provider, model, resolveProfile(config, model.harnessProfile))
       return {
         model_reference: `${providerId}/${modelId}`,
+        credential_status: modelCredentialStatus(provider),
         web_search: resolveWebSearch(config, `${providerId}/${modelId}`),
         allowed_reasoning_efforts: allowed,
         default_reasoning_effort: allowed[0] ?? '',

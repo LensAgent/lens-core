@@ -113,6 +113,7 @@ test('HTTP catalog and Agent edits use the effective Model list', async t => {
   const c = structuredClone(baseline)
   c.providers.openai.reasoningEfforts = ['provider-default']
   c.providers.openai.models['gpt-5'].reasoningEfforts = [custom, 'second']
+  c.providers.openai.options.apiKey = { env: 'LENS_FIXTURE_MISSING_CREDENTIAL' }
   const agent = { id: 'agent', model: reference, model_reasoning_effort: custom, name: 'test', policy_preset: 'Read' }
   let updated
   const app = createHarnessServer({
@@ -128,6 +129,15 @@ test('HTTP catalog and Agent edits use the effective Model list', async t => {
   assert.equal(catalog.statusCode, 200, catalog.body)
   assert.deepEqual(catalog.json().data.models[0].allowed_reasoning_efforts, [custom, 'second'])
   assert.equal(catalog.json().data.models[0].default_reasoning_effort, custom)
+  assert.equal(catalog.json().data.models[0].credential_status, 'missing')
+  assert.ok(!catalog.body.includes('LENS_FIXTURE_MISSING_CREDENTIAL'))
+  c.providers.openai.options.apiKey = 'fixture-value-not-for-catalog'
+  const configured = await app.inject({ url: '/api/v1/config/options' })
+  assert.equal(configured.json().data.models[0].credential_status, 'present')
+  assert.ok(!configured.body.includes('fixture-value-not-for-catalog'))
+  c.providers.local = { ...c.providers.openai, adapter: '@ai-sdk/openai-compatible', options: { baseURL: 'http://localhost' } }
+  const local = await app.inject({ url: '/api/v1/config/options' })
+  assert.equal(local.json().data.models.find(entry => entry.model_reference === 'local/gpt-5').credential_status, 'optional')
   const valid = await app.inject({ method: 'PATCH', url: '/api/v1/agents/agent', payload: { expected_revision: 0, model_reasoning_effort: 'second' } })
   assert.equal(valid.statusCode, 200, valid.body)
   assert.equal(updated.modelReasoningEffort, 'second')
