@@ -224,16 +224,21 @@ test('nested policy approval, rejection, automatic review and user input use nor
       : 'return [await tools.system_echo({value:42}), await tools.large({unexpected:1})];',
     { system_echo: scenario.startsWith('review') ? 'auto_approve' : 'ask' }, 500, {
       reviewer: { async review(goal, call) { reviews++; assert.ok(goal); assert.equal(call.source, 'program'); return { status: 'reviewed', risk_level: 'low', user_authorization: 'high', outcome: scenario === 'review-pass' ? 'allow' : 'deny', rationale: 'Test assessment.' } } },
-      async tick({ db, store, project, calls }) {
+      async tick({ db, store, project, agent, calls }) {
         const row = db.prepare("SELECT id, parent_call_id FROM calls WHERE source = 'program' AND state = 'WAITING' AND wait_reason = 'user_input'").get()
         if (!row || handled) return
         handled = true
         await delay(700)
         const call = store.getCall(project.id, row.id)
         assert.equal(call.state, 'WAITING')
+        const run = store.listRuns(project.id, agent.id, { limit: 1 }).items[0]
+        assert.equal(run.status, 'WAITING')
+        assert.equal(run.phase, 'WAITING_USER')
+        assert.equal(store.getSession(project.id, agent.session_id).status, 'waiting')
         if (scenario === 'cancel') { calls.cancel(project.id, row.parent_call_id); return }
         if (interactive) store.answerCall(project.id, row.id, call.revision, 'hello')
         else store.decideCall(project.id, row.id, scenario === 'reject' ? 'reject' : 'approve')
+        assert.equal(store.getRun(project.id, run.id).status, 'RUNNING')
         if (store.getCall(project.id, row.id).state === 'QUEUED') calls.dispatch(project.id, row.id)
       }
     })

@@ -1362,6 +1362,8 @@ export class Store {
     if (step.state === 'TERMINAL') return 'TERMINAL'
     if (this.#count("SELECT COUNT(*) AS count FROM model_attempts WHERE step_id = ? AND state IN ('PREPARED', 'RUNNING')", step.id) > 0) return 'MODEL_STREAMING'
     const calls = this.#all("SELECT state, wait_reason FROM calls WHERE step_id = ? AND state != 'TERMINAL'", step.id)
+    // A running program can be suspended on a nested approval or question.
+    if (calls.some(call => call.state === 'WAITING' && call.wait_reason === 'user_input')) return 'WAITING_USER'
     if (calls.some(call => call.state === 'RUNNING')) return 'TOOLS_RUNNING'
     if (calls.some(call => call.state === 'WAITING' && call.wait_reason === 'policy_review')) return 'POLICY_REVIEW'
     if (calls.some(call => call.state === 'WAITING')) return 'WAITING_USER'
