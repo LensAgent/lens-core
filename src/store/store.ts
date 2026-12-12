@@ -1405,7 +1405,10 @@ export class Store {
     if (agentIds.length === 0) return []
     const placeholders = agentIds.map(() => '?').join(', ')
     return this.#all(
-      `SELECT * FROM runs WHERE agent_id IN (${placeholders}) ORDER BY created_at DESC, id DESC LIMIT ?`,
+      `SELECT r.*, CASE WHEN m.id IS NOT NULL THEN substr(zstd_decode_text(m.content), 1, 96) END AS goal_preview
+       FROM runs r LEFT JOIN messages m ON m.agent_id = r.agent_id
+         AND m.id = json_extract(zstd_decode_text(r.goal_message_ids_json), '$[0]')
+       WHERE r.agent_id IN (${placeholders}) ORDER BY r.created_at DESC, r.id DESC LIMIT ?`,
       ...agentIds,
       SNAPSHOT_RUN_LIMIT
     ).map(doc).reverse()

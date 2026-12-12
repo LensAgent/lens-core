@@ -1318,6 +1318,14 @@ test('Context HTTP exposes Fork boundaries and preserves source history for root
   assert.equal(childFork.json().data.parent_agent_id, child.parent_agent_id)
 })
 
+test('Session snapshot identifies each run by a bounded preview of its own input', async t => {
+  const f = await fixture(t)
+  f.turn('first request')
+  f.turn('second request '.repeat(20))
+  const { runs } = f.store.sessionSnapshot(f.project.id, f.agent.session_id)
+  assert.deepEqual(runs.map(run => run.goal_preview).sort(), ['first request', 'second request '.repeat(20).slice(0, 96)])
+})
+
 test('Session timeline returns an empty page and paginates messages with runs', async t => {
   const f = await fixture(t)
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
