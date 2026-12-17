@@ -472,37 +472,17 @@ export class Store {
     })
   }
 
-  listGitWorktrees(projectId: string, options: PageOptions): Page<Document> {
-    this.getProject(projectId)
-    return this.#page('SELECT * FROM git_worktrees WHERE project_id = ?', [projectId], options, 'created_at DESC, call_id DESC')
-  }
-
-  getGitWorktree(projectId: string, callId: string): Document {
-    const row = this.#database.prepare('SELECT * FROM git_worktrees WHERE project_id = ? AND call_id = ?').get(projectId, callId) as Row | undefined
-    if (row === undefined) fail('WORKTREE_NOT_FOUND', 404, 'The Worktree is not registered in this Project.')
-    return doc(row)
-  }
-
-  createProject(name: string, paths: readonly string[], executorId: string = 'remote', worktree?: { readonly projectId: string; readonly callId: string }): Document {
+  createProject(name: string, paths: readonly string[], executorId: string = 'remote'): Document {
     const projectId = id('project')
     const workspaceId = id('workspace')
     const timestamp = now()
     return this.#write(projectId, refs(['project', projectId], ['workspace', workspaceId]), () => {
-      if (worktree !== undefined) {
-        const origin = this.getGitWorktree(worktree.projectId, worktree.callId)
-        if (origin.state !== 'created' || origin.derived_project_id !== null || origin.executor_id !== executorId
-          || paths.length !== 1 || origin.path !== paths[0]) {
-          fail('WORKTREE_PROJECT_CONFLICT', 409, 'The Worktree is unavailable, already linked, or does not match this Project.')
-        }
-      }
       this.#database.prepare(`INSERT INTO projects(id, name, archived_at, revision, created_at, updated_at) VALUES (?, ?, NULL, 0, ?, ?)`)
         .run(projectId, name, timestamp, timestamp)
       this.#database.prepare(`INSERT INTO workspaces(id, project_id, name, is_default, revision, created_at, updated_at) VALUES (?, ?, 'Default', 1, 0, ?, ?)`)
         .run(workspaceId, projectId, timestamp, timestamp)
       this.#replaceWorkspacePaths(workspaceId, paths)
       this.#database.prepare('UPDATE workspaces SET executor_ref = ? WHERE id = ?').run(executorId, workspaceId)
-      if (worktree !== undefined) this.#database.prepare(`UPDATE git_worktrees SET derived_project_id = ?, revision = revision + 1, updated_at = ?
-        WHERE project_id = ? AND call_id = ?`).run(projectId, timestamp, worktree.projectId, worktree.callId)
       return this.getProject(projectId)
     })
   }
@@ -2617,17 +2597,6 @@ export class Store {
       this.#database.prepare('UPDATE results SET capture = ?, stored = ? WHERE id = ?').run(capture, stored, resultId)
       const link = this.#database.prepare('INSERT INTO result_artifacts(result_id, artifact_id) VALUES (?, ?)')
       for (const artifactId of artifacts) link.run(resultId, artifactId)
-      if (call.capability_id === 'git_worktree_create' && outcome === 'success') {
-        const result = jsonRecord(content)
-        const input = jsonRecord(call.input)
-        if (truncated || result === null || input === null) fail('WORKTREE_RECORD_INVALID', 503, 'The Worktree creation result cannot be registered.')
-        this.#database.prepare(`INSERT INTO git_worktrees(call_id, project_id, source_workspace_id, target_workspace_id, executor_id,
-          source_root, target_root, path, branch, base_commit, derived_project_id, state, revision, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'created', 0, ?, ?)`)
-          .run(callId, projectId, stringField(call.workspace_id), stringField(input.target_workspace_id), stringField(result.executor_id),
-            stringField(result.source_root), stringField(result.target_root), stringField(result.path), stringField(result.branch),
-            stringField(result.commit), timestamp, timestamp)
-      }
       return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
     })
   }

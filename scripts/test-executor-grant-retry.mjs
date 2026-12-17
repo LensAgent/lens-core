@@ -21,7 +21,7 @@ async function fixture(t, mode) {
   const definition = protoLoader.loadSync(fileURLToPath(new URL('../proto/executor.proto', import.meta.url)), { keepCase: true, longs: Number, defaults: true })
   const loaded = grpc.loadPackageDefinition(definition)
   const server = new grpc.Server()
-  const observed = { requests: [], executions: 0, installations: 0, grants: [], pdfReads: [] }
+  const observed = { requests: [], executions: 0, installations: 0, grants: [] }
   const handler = (name, callback) => (call, reply) => { observed.requests.push(name); callback(call, reply) }
   server.addService(loaded.lens.executor.v1.Executor.service, {
     identity: handler('identity', (_call, reply) => reply(null, { executor_boot_id: 'fixture-boot' })),
@@ -31,11 +31,6 @@ async function fixture(t, mode) {
     installGrant: handler('installGrant', (call, reply) => {
       observed.grants.push(call.request)
       reply(null, { grant_id: `grant-${++observed.installations}`, executor_boot_id: 'fixture-boot', ttl_ms: call.request.ttl_ms })
-    }),
-    readPdf: handler('readPdf', (call, reply) => {
-      observed.pdfReads.push({ request: call.request, grant: call.metadata.get('x-lens-grant-id') })
-      reply(null, { file_hash: 'a'.repeat(64), page_count: 4, pages: [{ page: 2, text: 'Item Amount', warnings: [],
-        tables: [{ rows: [{ cells: ['Item', 'Amount'] }], x: 10, y: 20, width: 100, height: 30, warnings: [] }] }], truncated: false, next_page: 0 })
     }),
     revertCall: handler('revertCall', (call, reply) => {
       const callId = call.request.call_ids[0]
@@ -100,27 +95,6 @@ test('already cancelled requests send neither identity nor pairing nor business 
   controller.abort(reason)
   await assert.rejects(client.health(controller.signal), error => error === reason)
   assert.deepEqual(observed.requests, [])
-})
-
-test('PDF extraction retains table contracts and requires a scoped file-read grant', async t => {
-  const { client, invocation, observed } = await fixture(t, 'pdf')
-  const request = { ...invocation, capabilityId: 'read_pdf', arguments: { path: 'report.pdf', start_page: 2, end_page: 4, max_chars: 1000, extract_tables: true } }
-  await assert.rejects(client.execute(request), /permission denied/)
-  assert.equal(observed.pdfReads.length, 0)
-  assert.equal(observed.installations, 0)
-  const authorized = { ...request, authorization: { ...invocation.authorization, permissions: ['file.read'] } }
-  const result = await client.execute(authorized)
-  assert.deepEqual(observed.grants[0].allowed_actions, ['ReadPdf'])
-  assert.equal(observed.grants[0].project_id, invocation.projectId)
-  assert.equal(observed.grants[0].workspace_id, invocation.workspaceId)
-  assert.deepEqual(observed.grants[0].workspace_paths, invocation.workspacePaths)
-  assert.deepEqual(observed.pdfReads[0].grant, ['grant-1'])
-  assert.deepEqual(observed.pdfReads[0].request, { workspace_paths: invocation.workspacePaths, path: 'report.pdf', full_access: false,
-    start_page: 2, end_page: 4, max_chars: 1000, extract_tables: true })
-  assert.deepEqual(result.content.structured_content.pages[0].tables[0].rows[0].cells, ['Item', 'Amount'])
-  assert.equal(result.capture, 'complete')
-  await assert.rejects(client.execute({ ...authorized, projectId: 'foreign-project' }), /permission denied/)
-  assert.equal(observed.pdfReads.length, 1)
 })
 
 test('revert preserves applied changes and associates their grant and audit with the task', async t => {

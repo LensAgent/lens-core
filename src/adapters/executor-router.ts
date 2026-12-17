@@ -36,23 +36,7 @@ export class ExecutorRouter implements CapabilityAdapter {
     const input = invocation.arguments as Readonly<Record<string, Json>>
     const targetId = typeof input.source_workspace_id === 'string' ? input.source_workspace_id : invocation.workspaceId
     const workspace = this.store.getWorkspace(invocation.projectId, targetId)
-    if (invocation.capabilityId === 'git_worktree_create') {
-      const destinationId = input.target_workspace_id
-      if (typeof destinationId !== 'string' || !Number.isSafeInteger(input.source_root_index) || !Number.isSafeInteger(input.target_root_index)) fail('INVALID_INPUT', 400, 'Worktree Workspace roots are invalid.')
-      const destination = this.store.getWorkspace(invocation.projectId, destinationId)
-      if (destination.executor_id !== workspace.executor_id) fail('WORKTREE_EXECUTOR_MISMATCH', 409, 'Source and destination Workspaces must use the same Executor.')
-      const sourcePaths = Array.isArray(workspace.paths) ? workspace.paths.filter((value): value is string => typeof value === 'string') : []
-      const targetPaths = Array.isArray(destination.paths) ? destination.paths.filter((value): value is string => typeof value === 'string') : []
-      const source = sourcePaths[Number(input.source_root_index)], target = targetPaths[Number(input.target_root_index)]
-      if (typeof source !== 'string' || typeof target !== 'string') fail('INVALID_INPUT', 400, 'Worktree Workspace roots are invalid.')
-      if (typeof workspace.executor_id !== 'string') fail('EXECUTOR_NOT_CONFIGURED', 409, 'Workspace Executor binding is invalid.')
-      const output = await this.endpoint(workspace.executor_id).execute({ ...invocation, workspaceId: targetId, workspacePaths: [source, target], fullAccess: false })
-      const content = jsonObject(output.content)
-      const result = content === null ? null : jsonObject(content.structured_content)
-      if (result === null) fail('RESULT_NORMALIZATION_FAILED', 422, 'Worktree creation returned an invalid result.')
-      return { ...output, content: { structured_content: { ...result, source_root: source, target_root: target, executor_id: workspace.executor_id } } }
-    }
-    if (targetId !== invocation.workspaceId && !['read_pdf', 'read_file', 'view_image', 'glob', 'grep'].includes(invocation.capabilityId)) {
+    if (targetId !== invocation.workspaceId && !['read_file', 'view_image', 'glob', 'grep'].includes(invocation.capabilityId)) {
       fail('WORKSPACE_WRITE_DENIED', 403, 'Cross-Workspace operations are read-only.')
     }
     const paths = Array.isArray(workspace.paths) ? workspace.paths.filter((value): value is string => typeof value === 'string') : []
@@ -63,7 +47,7 @@ export class ExecutorRouter implements CapabilityAdapter {
 
   capabilities(): readonly RegisteredCapability[] {
     const discovery = {
-      id: 'list_workspaces', title: 'List Project Workspaces', description: 'List Project Workspace IDs, execution endpoints and paths. Use source_workspace_id on read_file/read_pdf/view_image/glob/grep to retrieve source material from another Workspace. Write reports in the active local Workspace. Listing does not guarantee access or complete search coverage.',
+      id: 'list_workspaces', title: 'List Project Workspaces', description: 'List Project Workspace IDs, execution endpoints and paths. Use source_workspace_id on read_file/view_image/glob/grep to retrieve source material from another Workspace. Write reports in the active local Workspace. Listing does not guarantee access or complete search coverage.',
       adapterId: 'executor', effect: 'read_only' as const, loadMode: 'eager' as const, outputLimitBytes: 65536, defaultAssignment: 'all_new_agents' as const,
       inputSchema: workspaceInputs.list_workspaces,
       outputSchema: workspaceOutputs.list_workspaces
@@ -123,8 +107,4 @@ export class ExecutorRouter implements CapabilityAdapter {
 function stateId(value: Json): string {
   if (typeof value !== 'object' || value === null || !('state_id' in value) || typeof value.state_id !== 'string' || value.state_id.length === 0) fail('EXECUTOR_IDENTITY_REQUIRED', 503, 'Executor state identity is unavailable.')
   return value.state_id
-}
-
-function jsonObject(value: Json | undefined): Readonly<Record<string, Json>> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Readonly<Record<string, Json>> : null
 }

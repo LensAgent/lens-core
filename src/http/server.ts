@@ -428,44 +428,11 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const input = body(request)
     const workspacePaths = paths(input.workspace_paths ?? input.paths)
     const selected = executorId(input.executor_id)
-    const worktreeCallId = optionalText(input.worktree_call_id, 'worktree_call_id')
-    const sourceProjectId = project(request)
-    if (worktreeCallId !== undefined) {
-      dependencies.pair.validateAuthority(requestAuthority(request), 'project.write', sourceProjectId)
-      const origin = dependencies.store.getGitWorktree(sourceProjectId, worktreeCallId)
-      if (input.create_if_missing === true || workspacePaths.length !== 1 || origin.path !== workspacePaths[0] || origin.executor_id !== selected) {
-        fail('WORKTREE_PROJECT_CONFLICT', 409, 'The Project must use the registered Worktree and Executor.')
-      }
-    }
     const validation = await validateWorkspacePaths({ executor: endpoint(selected) }, workspacePaths, input.create_if_missing === true)
     dependencies.pair.validateAuthority(requestAuthority(request), 'project.create')
-    if (worktreeCallId !== undefined) dependencies.pair.validateAuthority(requestAuthority(request), 'project.write', sourceProjectId)
-    return reply.status(201).send({ data: dependencies.store.createProject(text(input.name, 'name', 256), validatedWorkspacePaths(validation), selected,
-      worktreeCallId === undefined ? undefined : { projectId: sourceProjectId, callId: worktreeCallId }) })
+    return reply.status(201).send({ data: dependencies.store.createProject(text(input.name, 'name', 256), validatedWorkspacePaths(validation), selected) })
   })
   route('GET', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.projectDetail(param(request, 'project_id')) }))
-  route('GET', '/api/v1/projects/:project_id/worktrees', (request) => ({ data: dependencies.store.listGitWorktrees(param(request, 'project_id'), page(request)) }))
-  route('GET', '/api/v1/projects/:project_id/worktrees/:call_id', (request) => ({ data: dependencies.store.getGitWorktree(param(request, 'project_id'), param(request, 'call_id')) }))
-  route('GET', '/api/v1/projects/:project_id/worktrees/:call_id/status', async (request, reply) => {
-    const projectId = param(request, 'project_id'), callId = param(request, 'call_id')
-    const binding = (): { readonly workspaceId: string; readonly roots: readonly string[]; readonly executorId: string; readonly path: string } => {
-      const worktree = dependencies.store.getGitWorktree(projectId, callId)
-      const workspaceId = stringValue(worktree.source_workspace_id)
-      const source = dependencies.store.getWorkspace(projectId, workspaceId)
-      const destination = dependencies.store.getWorkspace(projectId, stringValue(worktree.target_workspace_id))
-      const sourceRoot = stringValue(worktree.source_root), targetRoot = stringValue(worktree.target_root), executorId = stringValue(worktree.executor_id)
-      if (worktree.state !== 'created' || source.executor_id !== executorId || destination.executor_id !== executorId
-        || !Array.isArray(source.paths) || !source.paths.includes(sourceRoot)
-        || !Array.isArray(destination.paths) || !destination.paths.includes(targetRoot)) {
-        fail('WORKTREE_BINDING_CHANGED', 409, 'The registered Workspace roots or Executor have changed.')
-      }
-      return { workspaceId, roots: [sourceRoot, targetRoot], executorId, path: stringValue(worktree.path) }
-    }
-    const selected = binding()
-    const status = await projectExecutorOperation(() => endpoint(selected.executorId).getWorktreeStatus(projectId, selected.workspaceId, selected.roots, selected.path, clientSignal(request, reply)))
-    binding()
-    return { data: status }
-  })
   route('PATCH', '/api/v1/projects/:project_id', (request) => ({ data: dependencies.store.updateProject(param(request, 'project_id'), expectedRevision(body(request).expected_revision), text(body(request).name, 'name', 256), body(request).max_subagent_depth === undefined ? undefined : integer(body(request).max_subagent_depth, 'max_subagent_depth')) }))
   route('GET', '/api/v1/projects/:project_id/skills', async (request) => {
     const projectId = param(request, 'project_id')
@@ -1568,7 +1535,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path === '/api/v1/config/model-catalogs/:provider_id/community/refresh') return objectSchema({ source_provider_id: stringSchema }, ['source_provider_id'])
   if (path === '/api/v1/config' || path === '/api/v1/config/files/:file_id') return objectSchema({ content: { type: 'string', minLength: 1 }, expected_file_digest: stringSchema }, ['content', 'expected_file_digest'])
   if (path === '/api/v1/projects') return objectSchema({ name: stringSchema, workspace_paths: stringArraySchema, executor_id: stringSchema,
-    create_if_missing: booleanSchema, worktree_call_id: stringSchema }, ['name', 'workspace_paths'])
+    create_if_missing: booleanSchema }, ['name', 'workspace_paths'])
   if (path === '/api/v1/projects/:project_id') return objectSchema({ name: stringSchema, expected_revision: revisionSchema, max_subagent_depth: revisionSchema }, ['name', 'expected_revision'])
   if (path === '/api/v1/projects/:project_id/skills') return objectSchema({ disabled_skill_ids: { type: 'array', uniqueItems: true, items: stringSchema }, expected_project_revision: revisionSchema }, ['disabled_skill_ids', 'expected_project_revision'])
   if (path === '/api/v1/projects/browse/open') return objectSchema({ workspace_paths: stringArraySchema, path: stringSchema, executor_id: stringSchema }, ['workspace_paths', 'path'])

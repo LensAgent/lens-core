@@ -110,13 +110,6 @@ export const kernelInputs = {
 } as const
 
 export const executorInputs = {
-  read_pdf: ToolObject({
-    path: workspacePath,
-    extract_tables: Type.Optional(Type.Boolean({ description: 'Infer regular tables from text coordinates. No OCR, merged cells or cross-page joining. Verify heuristic rows against the PDF; absence is inconclusive. Omit for false. Table JSON shares max_chars budget with page text.' })),
-    start_page: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: 'One-based first page. Omit for 1.' })),
-    end_page: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: 'Inclusive last page. Omit for start_page + 9, capped at 2000. At most 20 pages per request.' })),
-    max_chars: Type.Optional(Type.Integer({ minimum: 100, maximum: 200000, description: 'Maximum returned UTF-16 code units. Omit for 60000.' }))
-  }),
   read_file: ToolObject({
     path: workspacePath,
     start_line: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
@@ -171,13 +164,6 @@ export const executorInputs = {
     output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647,
       description: 'Captured output limit in bytes. Omit to use worker.outputLimitBytes from the active configuration.' }))
   }, { allOf: [{ if: { required: ['shell_executable_path'] }, then: { properties: { args: { type: 'array', maxItems: 0 } } } }] }),
-  git_worktree_create: ToolObject({
-    target_workspace_id: identifier('Destination Workspace on the same Executor.'),
-    source_root_index: Type.Integer({ minimum: 0, description: 'Zero-based source Workspace root index.' }),
-    target_root_index: Type.Integer({ minimum: 0, description: 'Zero-based destination Workspace root index.' }),
-    target_name: Type.String({ minLength: 1, maxLength: 255, description: 'Name of a new directory directly under the destination root.' }),
-    branch: Type.String({ minLength: 1, maxLength: 255, description: 'Name of a new Git branch created at the source HEAD.' })
-  })
 } as const
 
 export const webInputs = {
@@ -210,7 +196,6 @@ function sourceWorkspaceInput<P extends TProperties>(schema: TObject<P>) {
 }
 
 export const routedExecutorInputs = {
-  read_pdf: sourceWorkspaceInput(executorInputs.read_pdf),
   read_file: sourceWorkspaceInput(executorInputs.read_file),
   view_image: sourceWorkspaceInput(executorInputs.view_image),
   glob: sourceWorkspaceInput(executorInputs.glob),
