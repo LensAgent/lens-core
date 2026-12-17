@@ -16,6 +16,9 @@ const maxResults = Type.Optional(Type.Integer({ minimum: 1, maximum: 10000,
   description: 'Maximum results to return. Omit for 1000 results.' }))
 const includeHidden = Type.Optional(Type.Boolean({ description: 'Include hidden entries. Omit for false.' }))
 
+const waitTimeout = Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647, default: 0,
+  description: 'Omit or set 0 to wait indefinitely. A positive deadline ends this wait and returns available results. Targets keep running.' }))
+
 export const kernelInputs = {
   history_search: ToolObject({
     query: Type.Optional(identifier('Literal case-sensitive text, at most 256 UTF-8 bytes. Omit to list visible history.')),
@@ -43,10 +46,10 @@ export const kernelInputs = {
     offset, limit: matchLimit,
     sha256: Type.Optional(identifier('Expected SHA-256 from the previous page; rejects a different Artifact body.'))
   }),
-  wait_tool: ToolObject({
+  wait_tools: ToolObject({
     call_ids: Type.Array(identifier('Call ID'), { minItems: 1, uniqueItems: true }),
     mode: Type.Optional(StringEnum(['any', 'all'])),
-    wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647 }))
+    timeout_ms: waitTimeout
   }),
   cancel_tool: ToolObject({ call_ids: Type.Array(identifier('Call ID'), { minItems: 1, uniqueItems: true }) }),
   get_tool_result: ToolObject({ call_id: identifier('Call ID') }),
@@ -106,12 +109,12 @@ export const kernelInputs = {
     session_id: Type.Optional(identifier('Session ID in the current Harness. Omit for the calling Agent\'s Session.'))
   }),
   list_sessions: ToolObject({}),
-  wait_agent: ToolObject({
+  wait_agents: ToolObject({
     agent_ids: Type.Array(identifier('Agent ID in an authorized Session.'), { minItems: 1, uniqueItems: true }),
     mode: Type.Optional(StringEnum(['any', 'all'])),
     event: Type.Optional(StringEnum(['message', 'result', 'both'])),
     cursor: Type.Optional(identifier('Resume the same targets and event filter.')),
-    wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647, description: 'End this wait after this many milliseconds. Omit or use 0 for no limit.' }))
+    timeout_ms: waitTimeout
   }),
   slash_command: ToolObject({
     command: Type.Optional(identifier('Enabled command name, with or without a leading slash. Omit to list commands.')),

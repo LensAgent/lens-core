@@ -281,7 +281,7 @@ test('Agent wait returns consumed messages once per cursor and terminal outcomes
   const f = await fixture(t)
   const child = childAgent(f)
   const signal = new AbortController().signal
-  const wait = cursor => f.store.waitForAgents(f.project.id, f.agent.id, { agent_ids: [child.id], wait_ms: 1000, cursor }, signal)
+  const wait = cursor => f.store.waitForAgents(f.project.id, f.agent.id, { agent_ids: [child.id], timeout_ms: 1000, cursor }, signal)
   const report = f.store.enqueueMessage(f.project.id, f.agent.id, 'progress', child.id)
   f.store.consumePending(f.project.id, report.pending.id)
   const received = await wait()
@@ -309,7 +309,7 @@ test('Agent wait returns consumed messages once per cursor and terminal outcomes
     assert.equal(terminal.events[0].message, null, 'must not return the previous run answer')
   }
   const idle = f.createAgent()
-  assert.equal((await f.store.waitForAgents(f.project.id, child.id, { agent_ids: [idle.id], wait_ms: 5 }, signal)).status, 'timeout')
+  assert.equal((await f.store.waitForAgents(f.project.id, child.id, { agent_ids: [idle.id], timeout_ms: 5 }, signal)).status, 'timeout')
   await assert.rejects(wait('invalid'), { code: 'INVALID_INPUT' })
 })
 
@@ -334,7 +334,7 @@ test('full Subagent inherits current Working payload and open turn without inher
   const prepared = f.context.prepare(f.project.id, child.id, f.config, 100000, f.profile)
   assert.doesNotThrow(() => compileModelRequest({ model: child.model, messages: prepared.messages, tools: [], reasoningEffort: 'none', signal: new AbortController().signal }, f.config))
   f.store.cancelAgent(f.project.id, f.agent.id)
-  const parentState = (await f.store.waitForAgents(f.project.id, child.id, { agent_ids: [f.agent.id], wait_ms: 10 }, new AbortController().signal)).events[0]
+  const parentState = (await f.store.waitForAgents(f.project.id, child.id, { agent_ids: [f.agent.id], timeout_ms: 10 }, new AbortController().signal)).events[0]
   assert.equal(parentState.run.outcome, 'cancelled', 'copied Context is not an incoming message')
   await f.reopen()
   assert.ok(f.store.workingContext(f.project.id, child.id).items.some(item => item.content === snipped.content && item.snipped))
@@ -363,7 +363,7 @@ test('Agent wait leaves the only tool slot available for the target Agent', asyn
   const controller = new AbortController()
   const timer = globalThis.setTimeout(() => controller.abort(new Error('wait blocked child tools')), 2000)
   try {
-    const waitCall = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, source: 'user', capabilityId: 'wait_agent', arguments: { agent_ids: [child.id], wait_ms: 1500 }, effect: 'read_only', state: 'QUEUED' })
+    const waitCall = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, source: 'user', capabilityId: 'wait_agents', arguments: { agent_ids: [child.id], timeout_ms: 1500 }, effect: 'read_only', state: 'QUEUED' })
     calls.dispatch(f.project.id, waitCall.id, controller.signal)
     const echo = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: child.id, stepId: childRun.step.id, source: 'llm', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
     calls.dispatch(f.project.id, echo.id, controller.signal)
@@ -417,7 +417,7 @@ test('subagent_create returns the created Agent and Run through the registry wit
         assert.equal(created.message.agent_id, created.agent.id)
         assert.equal(created.pending.message_id, created.message.id)
       }
-      const finished = (await f.store.waitForAgents(f.project.id, f.agent.id, { agent_ids: [created.agent.id], wait_ms: 1000 }, new AbortController().signal)).events[0]
+      const finished = (await f.store.waitForAgents(f.project.id, f.agent.id, { agent_ids: [created.agent.id], timeout_ms: 1000 }, new AbortController().signal)).events[0]
       assert.equal(finished.type, 'result')
       assert.equal(finished.run.id, created.run.id)
       assert.equal(finished.run.outcome, 'success')
@@ -447,7 +447,7 @@ test('runtime full fork sends the current parent goal to the child model', async
   })
   try {
     const created = await runtime.createSubagent(f.project.id, { parentAgentId: f.agent.id, name: 'child', forkContext: 'full' }, new AbortController().signal)
-    const result = (await f.store.waitForAgents(f.project.id, f.agent.id, { agent_ids: [created.agent.id], wait_ms: 1000 }, new AbortController().signal)).events[0]
+    const result = (await f.store.waitForAgents(f.project.id, f.agent.id, { agent_ids: [created.agent.id], timeout_ms: 1000 }, new AbortController().signal)).events[0]
     assert.equal(result.run.outcome, 'success')
     assert.equal(result.message.content, 'child answer')
     assert.ok(requests[0].messages.some(message => message.content === 'CURRENT_PARENT_GOAL'))

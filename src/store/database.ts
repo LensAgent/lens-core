@@ -109,11 +109,12 @@ export function openDatabase(root: string, file: string): Sqlite {
       }
       db.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
     })()
-    // Preserve existing checklist assignments; Todo wins, then update_todo, then update_plan.
+    // Preserve policies and load state. Existing plural assignments take precedence.
     db.transaction(() => {
-      for (const previous of ['update_todo', 'update_plan']) {
-        db.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, 'todo', policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(previous)
-        db.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, 'todo', loaded_at FROM capability_loads WHERE capability_id = ?").run(previous)
+      for (const [previous, next] of [['update_todo', 'todo'], ['update_plan', 'todo'],
+        ['wait_tool', 'wait_tools'], ['wait_agent', 'wait_agents'], ['subagent_wait', 'wait_agents']] as const) {
+        db.prepare("INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at) SELECT agent_id, ?, policy, assigned_at FROM capability_assignments WHERE capability_id = ?").run(next, previous)
+        db.prepare("INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at) SELECT agent_id, ?, loaded_at FROM capability_loads WHERE capability_id = ?").run(next, previous)
         db.prepare('DELETE FROM capability_loads WHERE capability_id = ?').run(previous)
         db.prepare('DELETE FROM capability_assignments WHERE capability_id = ?').run(previous)
       }

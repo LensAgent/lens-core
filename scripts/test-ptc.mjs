@@ -599,14 +599,40 @@ for (const nested of [false, true]) test('background receipt survives Run comple
   assert.equal(f.requests[2]?.messages.filter(m => m.content.includes('tool_events') && m.content.includes('late')).length, 1)
 })
 
+test('native wait_tools expires in the foreground while both target Calls remain active', async t => {
+  let ids
+  const f = await fixture(t, '', { wait_tools: 'read_only' }, 3000, {
+    beforeRun({ store, project, agent }) {
+      ids = [1, 2].map(() => store.createCall(project.id, { agentId: agent.id, workspaceId: store.defaultWorkspace(project.id).id,
+        source: 'user', capabilityId: 'system_echo', arguments: {}, state: 'QUEUED', effect: 'read_only' }).id)
+    },
+    async *stream({ requests }) {
+      if (requests.length === 1) yield { type: 'tool', ordinal: 0, id: 'wait', name: 'wait_tools',
+        arguments: { call_ids: ids, mode: 'all', timeout_ms: 5 } }
+      else yield { type: 'text', text: 'done' }
+      yield { type: 'end', reason: requests.length === 1 ? 'tool-calls' : 'stop' }
+    }
+  })
+  const schema = f.requests[0].tools.find(tool => tool.id === 'wait_tools').inputSchema
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['call_ids', 'mode', 'timeout_ms'])
+  const returned = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content)
+  assert.equal(returned.call_id, undefined)
+  assert.equal(returned.content.timed_out, true)
+  assert.deepEqual(returned.content.calls.map(c => c.call_id), ids)
+  assert.ok(ids.every(id => f.store.getCall(f.project.id, id).state === 'QUEUED'))
+  const waiting = f.rows.find(row => row.capability_id === 'wait_tools')
+  assert.equal(waiting.state, 'TERMINAL')
+  assert.notEqual(waiting.delivery, 'background')
+})
+
 test('nested wait, result reuse and batch cancellation at concurrency one', async t => {
   const f = await fixture(t, `
     const {call_id} = await tools.slow({}, {timeout_ms:-1})
-    const wait = await tools.wait_tool({call_ids:[call_id],wait_ms:5})
+    const wait = await tools.wait_tools({call_ids:[call_id],timeout_ms:5})
     await tools.cancel_tool({call_ids:[call_id]})
     const result = await tools.get_tool_result({call_id})
     return [wait.content.timed_out, result.content.outcome]
-  `, {wait_tool:'read_only',cancel_tool:'read_only',get_tool_result:'read_only'})
+  `, {wait_tools:'read_only',cancel_tool:'read_only',get_tool_result:'read_only'})
   assert.deepEqual(f.store.getCall(f.project.id, f.rows.find(r => r.source === 'llm').id).result.content.value, [true,'cancelled'])
 })
 

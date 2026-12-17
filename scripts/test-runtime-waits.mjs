@@ -170,7 +170,7 @@ test('Subagent waits have zero idle SQL reads, receive messages and honor cursor
   const { store, project, source, target } = f
   store.enqueueMessage(project.id, target.id, 'work')
   const signal = new AbortController().signal
-  const wait = cursor => store.waitForAgents(project.id, source.id, { agent_ids: [target.id], wait_ms: 2000, cursor }, signal)
+  const wait = cursor => store.waitForAgents(project.id, source.id, { agent_ids: [target.id], timeout_ms: 2000, cursor }, signal)
   f.queries.length = 0
   const waiting = wait()
   const initial = f.queries.length
@@ -192,7 +192,7 @@ test('Subagent timeout and abort stop SQL reads and detach AbortSignal listeners
   const f = await fixture(t)
   f.store.enqueueMessage(f.project.id, f.target.id, 'work')
   const controller = new AbortController()
-  const wait = (ms, signal) => f.store.waitForAgents(f.project.id, f.source.id, { agent_ids: [f.target.id], wait_ms: ms }, signal)
+  const wait = (ms, signal) => f.store.waitForAgents(f.project.id, f.source.id, { agent_ids: [f.target.id], timeout_ms: ms }, signal)
   assert.equal((await wait(40, controller.signal)).status, 'timeout')
   const pending = wait(1000, controller.signal)
   controller.abort(new Error('stop subagent'))

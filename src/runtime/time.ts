@@ -1,5 +1,10 @@
 import { setTimeout } from 'node:timers/promises'
 
+// These tools own their deadline and never yield a background receipt.
+export function isWaitTool(id: unknown): boolean {
+  return id === 'wait_tools' || id === 'wait_agents'
+}
+
 export function systemTime() {
   const unix_ms = Date.now()
   const date = new Date(unix_ms)

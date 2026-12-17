@@ -118,7 +118,8 @@ export class ConfigRuntime {
     if (semantic.length > 0) fail('CONFIG_INVALID', 400, 'The configuration is invalid.', { issues: semantic })
     // Normalize existing installations without exposing aliases for retired capabilities.
     const retired = new Set(['compact', 'lsp_request', 'subagent_broadcast', 'read_pdf', 'git_worktree_create', 'revert_call'])
-    const rename = (id: string): string => id === 'subagent_wait' ? 'wait_agent' : id === 'subagent_message' ? 'agents_send_messages'
+    const rename = (id: string): string => id === 'subagent_wait' || id === 'wait_agent' ? 'wait_agents'
+      : id === 'wait_tool' ? 'wait_tools' : id === 'subagent_message' ? 'agents_send_messages'
       : id === 'slash_command_list' || id === 'slash_command_run' ? 'slash_command' : id === 'update_plan' || id === 'update_todo' ? 'todo' : id
     const normalize = (ids: string[]): string[] => [...new Set(ids.filter(id => !retired.has(id)).map(rename))]
     if (document.localPtc?.nativeCapabilities) document.localPtc.nativeCapabilities = normalize(document.localPtc.nativeCapabilities)
@@ -133,8 +134,11 @@ export class ConfigRuntime {
       if (policies.slash_command === undefined && slashPolicy !== undefined) policies.slash_command = slashPolicy
       if (policies.agents_send_messages === undefined && policies.subagent_message !== undefined) policies.agents_send_messages = policies.subagent_message
       delete policies.subagent_message
-      if (policies.wait_agent === undefined && policies.subagent_wait !== undefined) policies.wait_agent = policies.subagent_wait
-      delete policies.subagent_wait
+      for (const legacy of ['wait_agent', 'subagent_wait', 'wait_tool']) {
+        const policy = policies[legacy]
+        if (policy !== undefined) policies[rename(legacy)] ??= policy
+        Reflect.deleteProperty(policies, legacy)
+      }
       for (const id of retired) Reflect.deleteProperty(policies, id)
       delete policies.slash_command_list
       delete policies.slash_command_run

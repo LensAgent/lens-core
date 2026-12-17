@@ -5,6 +5,7 @@ import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, ty
 import type { EventBus } from '../runtime/events.js'
 import { estimateTokens, tokenSlice } from '../runtime/tokenizer.js'
 import { policyPrompt } from '../runtime/policy.js'
+import { isWaitTool } from '../runtime/time.js'
 import { activeContextItems } from '../core/context.js'
 import type { Sqlite } from './database.js'
 import type { AutoReviewResult, ReviewContext } from '../contracts/review.js'
@@ -831,7 +832,7 @@ export class Store {
       const waitReason = phase === 'MODEL_STREAMING' ? 'model'
         : tools.some(tool => tool.wait_reason === 'policy_review') ? 'approval'
         : tools.some(tool => tool.wait_reason === 'user_input') ? 'user_input'
-        : tools.some(tool => tool.capability_id === 'wait_agent') ? 'agent'
+        : tools.some(tool => tool.capability_id === 'wait_agents') ? 'agent'
         : tools.length ? 'tool' : null
       agents.push({
         agent_id: agentId, name: String(row.name), parent_agent_id: typeof row.parent_agent_id === 'string' ? row.parent_agent_id : null,
@@ -1675,7 +1676,7 @@ export class Store {
   }
 
   async waitForAgents(projectId: string, sourceAgentId: string, input: {
-    readonly agent_ids: readonly string[]; readonly mode?: string; readonly event?: string; readonly cursor?: string; readonly wait_ms?: number
+    readonly agent_ids: readonly string[]; readonly mode?: string; readonly event?: string; readonly cursor?: string; readonly timeout_ms?: number
   }, signal: AbortSignal, authorization?: RunAuthority): Promise<Document> {
     this.getAgent(projectId, sourceAgentId)
     const ids = [...input.agent_ids].sort()
@@ -1732,7 +1733,7 @@ export class Store {
       if (!timeout && ready < (input.mode === 'all' ? ids.length : 1)) return undefined
       return { status: timeout ? 'timeout' : 'ready', events, cursor: Buffer.from(JSON.stringify([scope, next])).toString('base64url') }
     }
-    return await this.waitForEvents([...projects], read, signal, input.wait_ms) ?? read(true) as Document
+    return await this.waitForEvents([...projects], read, signal, input.timeout_ms) ?? read(true) as Document
   }
 
   listPending(projectId: string, agentId: string, options: PageOptions): Page<Document> {
@@ -3579,9 +3580,8 @@ export class Store {
     const view = { content: result.content ?? null, artifacts, truncated: result.truncated === true }
     // PTC roots retain their existing protocol result; nested program results are not auto-yielded.
     if (call.source === 'program' || call.capability_id === 'programmatic_tool_run') return json(view)
-    const envelope: ResultEnvelope = {
+    const envelope: Omit<ResultEnvelope, 'call_id'> = {
       result_id: stringField(result.id),
-      call_id: String(call.id),
       outcome: stringField(result.outcome),
       outcome_unknown: Number(call.outcome_unknown) === 1,
       error_code: result.error_code === null ? null : stringField(result.error_code),
@@ -3589,7 +3589,7 @@ export class Store {
       ...view,
       payload: { capture: result.capture === 'complete' || result.capture === 'partial' ? result.capture : 'unknown', stored: result.stored === 'full' ? 'full' : 'unknown', view: result.truncated === true ? 'preview' : 'full' }
     }
-    return json(envelope)
+    return json(isWaitTool(call.capability_id) ? envelope : { ...envelope, call_id: String(call.id) })
   }
 
   cancelAgent(projectId: string, agentId: string, includeBackground = true, source?: string): readonly Document[] {

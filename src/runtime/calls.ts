@@ -128,7 +128,7 @@ export class CallRuntime {
         const control = capabilityId === 'terminal_command_run' && jsonObject(argumentsValue) &&
           ('session_id' in argumentsValue || 'launch_call_id' in argumentsValue)
         try {
-          if (control || ['programmatic_tool_run', 'wait_agent', 'wait_tool', 'cancel_tool', 'get_tool_result', 'subagent_interrupt'].includes(capabilityId)) {
+          if (control || ['programmatic_tool_run', 'wait_agents', 'wait_tools', 'cancel_tool', 'get_tool_result', 'subagent_interrupt'].includes(capabilityId)) {
             // Coordinators must not occupy a tool lease while waiting for other work.
             start()
           } else {

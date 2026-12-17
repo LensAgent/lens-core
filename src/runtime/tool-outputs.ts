@@ -38,7 +38,7 @@ export const kernelOutputs = {
   artifact_read: ToolObject({ ...artifactIdentity, view: Type.Literal('range'), ...range }),
   artifact_search: ToolObject({ ...artifactIdentity, view: Type.Literal('search'), query: text,
     matches: Type.Array(ToolObject({ offset: count, text })), next_offset: nullableCount, has_more: Type.Boolean() }),
-  wait_tool: ToolObject({ timed_out: Type.Boolean(), calls: Type.Array(JsonObject) }),
+  wait_tools: ToolObject({ timed_out: Type.Boolean(), calls: Type.Array(JsonObject) }),
   cancel_tool: ToolObject({ calls: Type.Array(JsonObject) }),
   get_tool_result: JsonObject,
   capability_search: Type.Array(ToolObject({ id, title: text, description: text })),
@@ -77,7 +77,7 @@ export const kernelOutputs = {
     session_id: id, title: text, project_id: id, project_name: text, task_id: id, task_title: text,
     root_agent_id: nullableText, last_activity_at: text, archived: Type.Boolean()
   })) }),
-  wait_agent: ToolObject({
+  wait_agents: ToolObject({
     status: StringEnum(['ready', 'timeout']), cursor: id,
     events: Type.Array(ToolObject({ agent_id: id, type: StringEnum(['message', 'result']),
       run: Type.Optional(document), message: nullableDocument }))

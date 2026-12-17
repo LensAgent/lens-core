@@ -2,6 +2,7 @@ import { initialCapabilities, roleSettings } from './agent-defaults.js'
 import { schemaFailureContent } from './tool-schema-errors.js'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { programTools } from './ptc-types.js'
+import { isWaitTool } from './time.js'
 import { runLocalProgram } from './ptc.js'
 import { jsonValue } from '../core/codec.js'
 import { fail, LensError, type EffectScope, type Json, type ModelMessage, type ModelResponse, type ModelTool, type ModelToolBridgeInput, type CapabilityInvocation, type CapabilityOutput, type Policy } from '../core/domain.js'
@@ -599,7 +600,7 @@ export class AgentRuntime {
     const workspaceId = string(this.store.defaultWorkspace(projectId).id)
     const workspacePaths = strings(this.store.getWorkspace(projectId, workspaceId).paths)
     for (const block of sample.tools) {
-      let args = businessInput(block.arguments)
+      let args = isWaitTool(block.name) ? block.arguments : businessInput(block.arguments)
       let assignment: Document
       let claims: readonly ResourceClaim[]
       let effect: EffectScope
@@ -612,7 +613,7 @@ export class AgentRuntime {
         const timeout = toolTimeout(block.arguments)
         if (!Number.isSafeInteger(timeout)) fail('CALL_ARGUMENTS_INVALID', 400, 'timeout_ms must be an integer.')
         const schema = this.registry.get(block.name).inputSchema
-        if (wrapInput(schema)) {
+        if (!isWaitTool(block.name) && wrapInput(schema)) {
           if (!jsonObject(args) || !('arguments' in args) || Object.keys(args).length !== 1) {
             fail('CALL_ARGUMENTS_INVALID', 400, 'Expected a nested arguments object for this tool.')
           }
@@ -742,7 +743,7 @@ export class AgentRuntime {
       await Promise.all(partition.map(callId => {
         const call = this.store.getCall(projectId, callId)
         const block = sample.tools.find(tool => tool.ordinal === call.call_ordinal)
-        return this.#awaitCall(projectId, callId, toolTimeout(block?.arguments), signal)
+        return this.#awaitCall(projectId, callId, isWaitTool(call.capability_id) ? 0 : toolTimeout(block?.arguments), signal)
       }))
     }
   }
@@ -833,6 +834,9 @@ export class AgentRuntime {
   async #executePtcNested(projectId: string, state: PtcState, input: ModelToolBridgeInput, signal: AbortSignal, timeout: number): Promise<Json> {
     if (signal.aborted) return { error_code: 'CALL_CANCELLED' }
     if (input.parentProviderCallId === undefined) return { error_code: 'POLICY_REQUIRES_DIRECT_CALL' }
+    if (isWaitTool(input.capabilityId) && timeout !== 0) {
+      return { error_code: 'CALL_ARGUMENTS_INVALID', error_message: 'Pass timeout_ms in the wait arguments, without execution options.' }
+    }
     if (input.capabilityId === 'programmatic_tool_run' || !state.capabilityIds.includes(input.capabilityId)) {
       return { error_code: 'CAPABILITY_NOT_LOADED' }
     }
@@ -1154,6 +1158,7 @@ function wrapInput(schema: object): boolean {
 }
 
 function withExecutionOptions(tool: ModelTool): ModelTool {
+  if (isWaitTool(tool.id)) return tool
   // MCP tools can own a timeout_ms business field. Preserve the original schema inside arguments.
   const schema = wrapInput(tool.inputSchema) ? { type: 'object', required: ['arguments'], additionalProperties: false,
     properties: { arguments: tool.inputSchema } } : tool.inputSchema

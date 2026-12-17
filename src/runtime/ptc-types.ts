@@ -1,4 +1,5 @@
 import { jsonRecord } from '../core/codec.js'
+import { isWaitTool } from './time.js'
 import type { Json, ModelTool } from '../core/domain.js'
 
 function typeOf(schema?: Json): string {
@@ -27,7 +28,9 @@ export function programTools(native: readonly ModelTool[], loaded: readonly Mode
   if (!ids.has('programmatic_tool_run')) return native
   const declarations = loaded.filter(tool => !ids.has(tool.id)).map(tool =>
     '// ' + tool.description.replace(/[\r\n]+/gu, ' ') + '\n' +
-    JSON.stringify(tool.id) + '(args:' + typeOf(tool.inputSchema) + ',options?:Wait):Promise<Result<' + typeOf(tool.outputSchema) + '>|Receipt>;')
+    JSON.stringify(tool.id) + '(args:' + typeOf(tool.inputSchema) +
+    (isWaitTool(tool.id) ? '):Promise<Result<' + typeOf(tool.outputSchema) + '>>;'
+      : ',options?:Wait):Promise<Result<' + typeOf(tool.outputSchema) + '>|Receipt>;'))
   if (!declarations.length) return native
   return native.map(tool => tool.id === 'programmatic_tool_run' ? { ...tool, description: tool.description +
     '\nNative tools use their existing schemas. Additional loaded tools:\ntype Json=null|boolean|number|string|Json[]|{[k:string]:Json}; type Wait={timeout_ms?:number}; type Receipt={call_id:string,state:string,background:true}; type Result<T>={content:T,outcome:string,error_code:string|null,artifact_ids?:string[]};\ndeclare const tools:{\n' +

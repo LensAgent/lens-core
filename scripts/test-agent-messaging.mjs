@@ -84,6 +84,24 @@ test('opening an existing database removes retired language server assignments a
   assert.deepEqual(f.db.pragma('foreign_key_check'), [])
 })
 
+test('wait tool renames preserve assigned policies, explicit native lists and loaded state', async t => {
+  const config = structuredClone(baseline)
+  config.roles.agent.capabilities = ['subagent_wait', 'wait_agent', 'wait_tool']
+  config.localPtc = { timeoutMs: 3000, maxToolCalls: 8, nativeCapabilities: ['wait_agent', 'wait_tool'] }
+  config.policyPresets.Write.capabilities = { wait_tool: 'ask', wait_agent: 'ask', wait_agents: 'read_only' }
+  const parsed = new ConfigRuntime('.').parse(JSON.stringify(config))
+  assert.deepEqual(parsed.roles.agent.capabilities, ['wait_agents', 'wait_tools'])
+  assert.deepEqual(parsed.localPtc.nativeCapabilities, parsed.roles.agent.capabilities)
+  assert.deepEqual(parsed.policyPresets.Write.capabilities, { wait_tools: 'ask', wait_agents: 'read_only' })
+  const f = await fixture(t)
+  f.store.replaceCapabilities(f.scope.project.id, f.source.id, { wait_tool: 'ask', wait_agent: 'read_only' }, ['wait_agent'])
+  await f.reopen()
+  assert.deepEqual(f.store.listCapabilities(f.scope.project.id, f.source.id), [
+    { capability_id: 'wait_agents', policy: 'read_only', loaded: true },
+    { capability_id: 'wait_tools', policy: 'ask', loaded: false }
+  ])
+})
+
 test('legacy messaging configuration and persisted assignments migrate while retaining policies', async t => {
   const config = structuredClone(baseline)
   config.roles.agent.capabilities = ['subagent_message', 'subagent_broadcast']
@@ -190,26 +208,28 @@ test('cross-session and cross-project messages wake idle recipients and reuse ac
   }
 })
 
-test('wait_agent returns all ready events and binds cursors to the authorized targets and filter', async t => {
+test('wait_agents returns all ready events and binds cursors to the authorized targets and filter', async t => {
   const f = await fixture(t)
   const other = f.createScope('remote')
   const a = f.createAgent(f.scope, 'a')
   const b = f.createAgent(other, 'b')
   const run = f.start(b, other)
-  const args = { agent_ids: [a.id, b.id], wait_ms: 1000, mode: 'all' }
+  const args = { agent_ids: [a.id, b.id], timeout_ms: 1000, mode: 'all' }
   await f.send([f.source.id], 'first', a)
   await f.send([f.source.id], 'second', a)
-  const wait = f.invoke('wait_agent', args)
+  const wait = f.invoke('wait_agents', args)
   f.store.appendAssistantMessage(other.project.id, b.id, run.step.id, 'answer')
   f.store.finishStep(other.project.id, run.step.id, 'success')
   const { events, cursor, status } = await wait
   assert.equal(status, 'ready')
   assert.deepEqual(events.map(event => event.message.content).sort(), ['answer', 'first', 'second'])
-  const next = await f.invoke('wait_agent', { ...args, cursor, wait_ms: 5 })
+  const next = await f.invoke('wait_agents', { ...args, cursor, timeout_ms: 5 })
   assert.equal(next.status, 'timeout')
   assert.deepEqual(next.events, [])
-  await assert.rejects(f.invoke('wait_agent', { ...args, cursor, event: 'result' }), { code: 'INVALID_INPUT' })
-  await assert.rejects(f.invoke('wait_agent', { ...args, cursor, agent_ids: [a.id] }), { code: 'INVALID_INPUT' })
+  await assert.rejects(f.invoke('wait_agents', { ...args, timeout_ms: -1 }), { code: 'CAPABILITY_ARGUMENT_INVALID' })
+  await assert.rejects(f.invoke('wait_agents', { ...args, wait_ms: 1 }), { code: 'CAPABILITY_ARGUMENT_INVALID' })
+  await assert.rejects(f.invoke('wait_agents', { ...args, cursor, event: 'result' }), { code: 'INVALID_INPUT' })
+  await assert.rejects(f.invoke('wait_agents', { ...args, cursor, agent_ids: [a.id] }), { code: 'INVALID_INPUT' })
   await assert.rejects(f.store.waitForAgents(f.scope.project.id, f.source.id, args, new AbortController().signal,
     authority([f.scope.project.id])), { code: 'PERMISSION_DENIED' })
   const detail = await f.invoke('list_agents', { session_id: other.session.id })

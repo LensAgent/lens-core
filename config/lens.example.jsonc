@@ -56,7 +56,7 @@
       "model": "openai/gpt-5",
       "modelReasoningEffort": "high",
       "policyPreset": "Write",
-      "capabilities": ["capability_search", "capability_load", "wait_tool", "cancel_tool", "get_tool_result", "artifact_read", "artifact_search", "get_system_time", "sleep_milliseconds", "skill", "history_search", "history_read", "programmatic_tool_run", "system_echo", "read_file", "view_image", "patch_file", "edit_file", "glob", "grep", "terminal_command_run", "web_search", "web_fetch", "todo", "ask_user", "subagent_create", "subagent_interrupt", "agents_send_messages", "list_agents", "list_sessions", "wait_agent"],
+      "capabilities": ["capability_search", "capability_load", "wait_tools", "cancel_tool", "get_tool_result", "artifact_read", "artifact_search", "get_system_time", "sleep_milliseconds", "skill", "history_search", "history_read", "programmatic_tool_run", "system_echo", "read_file", "view_image", "patch_file", "edit_file", "glob", "grep", "terminal_command_run", "web_search", "web_fetch", "todo", "ask_user", "subagent_create", "subagent_interrupt", "agents_send_messages", "list_agents", "list_sessions", "wait_agents"],
       "contextStrategy": "default",
       "providerRouting": { "retryMaxAttempts": 2, "fallback": [] }
     },
@@ -64,7 +64,7 @@
       "model": "openai/gpt-5",
       "modelReasoningEffort": "medium",
       "policyPreset": "Write",
-      "capabilities": ["capability_search", "capability_load", "wait_tool", "cancel_tool", "get_tool_result", "artifact_read", "artifact_search", "get_system_time", "sleep_milliseconds", "skill", "history_search", "history_read", "programmatic_tool_run", "system_echo", "read_file", "view_image", "patch_file", "edit_file", "glob", "grep", "terminal_command_run", "web_search", "web_fetch", "todo", "ask_user", "agents_send_messages", "list_agents", "list_sessions", "wait_agent"],
+      "capabilities": ["capability_search", "capability_load", "wait_tools", "cancel_tool", "get_tool_result", "artifact_read", "artifact_search", "get_system_time", "sleep_milliseconds", "skill", "history_search", "history_read", "programmatic_tool_run", "system_echo", "read_file", "view_image", "patch_file", "edit_file", "glob", "grep", "terminal_command_run", "web_search", "web_fetch", "todo", "ask_user", "agents_send_messages", "list_agents", "list_sessions", "wait_agents"],
       "contextStrategy": "default",
       "providerRouting": { "retryMaxAttempts": 2, "fallback": [] }
     },
@@ -88,10 +88,10 @@
   "tokenizer": { "mode": "universal_tel", "version": 1 },
   "policyPresets": {
     "Read": { "capabilities": {
-      "capability_search": "read_only", "capability_load": "read_only", "wait_tool": "read_only", "cancel_tool": "read_only", "get_tool_result": "read_only", "artifact_read": "read_only", "artifact_search": "read_only", "get_system_time": "read_only", "sleep_milliseconds": "read_only", "skill": "read_only", "history_search": "read_only", "history_read": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "view_image": "read_only", "glob": "read_only", "grep": "read_only", "list_agents": "read_only", "list_sessions": "read_only", "wait_agent": "read_only"
+      "capability_search": "read_only", "capability_load": "read_only", "wait_tools": "read_only", "cancel_tool": "read_only", "get_tool_result": "read_only", "artifact_read": "read_only", "artifact_search": "read_only", "get_system_time": "read_only", "sleep_milliseconds": "read_only", "skill": "read_only", "history_search": "read_only", "history_read": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "view_image": "read_only", "glob": "read_only", "grep": "read_only", "list_agents": "read_only", "list_sessions": "read_only", "wait_agents": "read_only"
     } },
     "Write": { "capabilities": {
-      "capability_search": "read_only", "capability_load": "read_only", "wait_tool": "read_only", "cancel_tool": "read_only", "get_tool_result": "read_only", "artifact_read": "read_only", "artifact_search": "read_only", "get_system_time": "read_only", "sleep_milliseconds": "read_only", "skill": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "view_image": "read_only", "patch_file": "workspace_write", "edit_file": "workspace_write", "glob": "read_only", "grep": "read_only", "terminal_command_run": "external", "web_search": "external", "web_fetch": "external", "todo": "workspace_write", "ask_user": "read_only", "subagent_create": "workspace_write", "subagent_interrupt": "workspace_write", "agents_send_messages": "workspace_write", "list_agents": "read_only", "list_sessions": "read_only", "wait_agent": "read_only", "slash_command": "ask"
+      "capability_search": "read_only", "capability_load": "read_only", "wait_tools": "read_only", "cancel_tool": "read_only", "get_tool_result": "read_only", "artifact_read": "read_only", "artifact_search": "read_only", "get_system_time": "read_only", "sleep_milliseconds": "read_only", "skill": "read_only", "programmatic_tool_run": "full_access", "system_echo": "read_only", "read_file": "read_only", "view_image": "read_only", "patch_file": "workspace_write", "edit_file": "workspace_write", "glob": "read_only", "grep": "read_only", "terminal_command_run": "external", "web_search": "external", "web_fetch": "external", "todo": "workspace_write", "ask_user": "read_only", "subagent_create": "workspace_write", "subagent_interrupt": "workspace_write", "agents_send_messages": "workspace_write", "list_agents": "read_only", "list_sessions": "read_only", "wait_agents": "read_only", "slash_command": "ask"
     } }
   },
   "concurrency": { "instanceMax": 8, "perStepMax": 4, "perAdapterMax": 4 },
