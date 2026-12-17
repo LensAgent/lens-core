@@ -59,7 +59,7 @@ export const kernelOutputs = {
     utc: Type.String({ pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$' }),
     local: Type.String({ pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}[+-]\\d{2}:\\d{2}$' }) }),
   sleep_milliseconds: ToolObject({ started_at_unix_ms: count, ended_at_unix_ms: count }),
-  programmatic_tool_run: ToolObject({ value: JsonValue, logs: Type.Array(text) }),
+  programmatic_tool_run: ToolObject({ value: JsonValue, logs: Type.Array(text), images: Type.Optional(Type.Array(id)) }),
   system_echo: JsonObject,
   todo: ToolObject({ items: Type.Array(kernelInputs.todo.properties.items.items), revision: count,
     agent_id: Type.Optional(id), updated_at: Type.Optional(text) }),
@@ -94,11 +94,6 @@ const evidence = ToolObject({ evidence_id: text, content_sha256: text, returned_
 const fileChange = ToolObject({ path: id, changed: Type.Boolean(), units_applied: count, bytes_written: count })
 
 export const executorOutputs = {
-  read_pdf: ToolObject({ file_hash: text, page_count: count,
-    pages: Type.Array(ToolObject({ page: Type.Integer({ minimum: 1 }), text, warnings: Type.Array(text),
-      tables: Type.Array(ToolObject({ rows: Type.Array(ToolObject({ cells: Type.Array(text) })),
-        x: Type.Number(), y: Type.Number(), width: Type.Number(), height: Type.Number(), warnings: Type.Array(text) })) })),
-    truncated: Type.Boolean(), next_page: count, evidence: Type.Optional(Type.Union([evidence, Type.Null()])) }),
   read_file: ToolObject({ content: text, truncated: Type.Boolean(), offset: count, next_offset: count,
     eof: Type.Boolean(), size_bytes: count, kind: StringEnum(['file', 'directory']), total_entries: count,
     evidence: Type.Optional(Type.Union([evidence, Type.Null()])), directory_digest: Type.Optional(text) }),
@@ -111,8 +106,6 @@ export const executorOutputs = {
     count, truncated: Type.Boolean(), gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
   terminal_command_run: ToolObject({ exit_code: Type.Integer(), signal: text, stdout: text, stderr: text,
     duration_ms: count, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean() }),
-  git_worktree_create: ToolObject({ path: id, branch: id, commit: Type.String({ pattern: '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' }),
-    source_root: id, target_root: id, executor_id: id })
 } as const satisfies Record<keyof typeof executorInputs, TSchema>
 
 export const webOutputs = {

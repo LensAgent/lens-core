@@ -1,10 +1,10 @@
-import { parentPort, workerData } from 'node:worker_threads'
+import { parentPort, workerData, receiveMessageOnPort, type MessagePort } from 'node:worker_threads'
 import { stripTypeScriptTypes } from 'node:module'
 import { getQuickJS, type QuickJSDeferredPromise } from 'quickjs-emscripten'
 
 const port = parentPort
 if (port === null) throw new Error('PTC must run in a worker.')
-const input = workerData as { program: string; language: string; capabilityIds: string[]; timeoutMs: number }
+const input = workerData as { statePort: MessagePort; ready: Int32Array; program: string; language: string; capabilityIds: string[]; timeoutMs: number }
 const module = await getQuickJS()
 const runtime = module.newRuntime()
 runtime.setMemoryLimit(64 * 1024 * 1024)
@@ -29,7 +29,7 @@ const isFinished = (): boolean => finished
 function report(error: unknown): void {
   if (isFinished()) return
   finished = true
-  port?.postMessage({ type: 'error', error: error instanceof Error ? error.message : String(error) })
+  port?.postMessage({ type: 'error', error: error instanceof Error ? [error.message, error.stack?.split('\n').find(line => line.includes('program.js'))].filter(Boolean).join(' ') : String(error) })
 }
 
 function pump(): void {
@@ -59,9 +59,53 @@ try {
   })
   vm.setProp(vm.global, '__log', log)
   log.dispose()
+  const bridge = vm.newFunction('__state', (operation, key, value) => {
+    const op = vm.getString(operation)
+    if (op === 'notify') {
+      const message = vm.getString(value)
+      outputBytes += Buffer.byteLength(message)
+      if (outputBytes > 1024 * 1024) throw new Error('PTC output exceeds 1 MiB.')
+      port.postMessage({ type: 'notify', value: message })
+      return vm.undefined
+    }
+    Atomics.store(input.ready, 0, 0)
+    input.statePort.postMessage({ op, key: vm.getString(key), value: vm.getString(value) })
+    Atomics.wait(input.ready, 0, 0)
+    const reply = receiveMessageOnPort(input.statePort)?.message as string | undefined
+    return reply === undefined ? vm.undefined : vm.newString(reply)
+  })
+  vm.setProp(vm.global, '__state', bridge)
+  bridge.dispose()
   const bootstrap = runWithBudget(() => vm.evalCode(`
     const tools = (call => Object.freeze(Object.fromEntries(${JSON.stringify(input.capabilityIds)}.map(name => [name, async (args = {}) => JSON.parse(await call(name, JSON.stringify(args)))]))))(globalThis.__call);
     const console = (log => Object.freeze({ log: (...args) => log(args.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ')) }))(globalThis.__log);
+    const {store,load,remove,keys,notify,text,image,exit,finish} = ((bridge, log) => {
+      const end = Symbol(), images = [];
+      const request = (op, key, value = '') => {
+        if (typeof key !== 'string') throw new TypeError('State keys must be strings');
+        const result = bridge(op,key,value);
+        return result === undefined ? undefined : JSON.parse(result);
+      };
+      const encode = value => JSON.stringify(value, (_,v) => {
+        if (['undefined','symbol','function','bigint'].includes(typeof v) || typeof v === 'number' && !Number.isFinite(v))
+          throw new TypeError('Expected a JSON value');
+        return v;
+      });
+      return {
+        store: (key,value) => request('store',key,encode(value)),
+        load: key => request('load',key), remove: key => request('remove',key), keys: () => request('keys',''),
+        text: v => log(typeof v === 'string' ? v : encode(v)),
+        notify: v => request('notify','',typeof v === 'string' ? v : encode(v)),
+        image: id => { if (typeof id !== 'string') throw new TypeError('image expects an artifact ID'); images.push(id); },
+        exit: value => { throw {end,value}; },
+        finish: async fn => {
+          let value;
+          try { value = await fn(); } catch (e) { if (e?.end !== end) throw e; value = e.value; }
+          return encode({value:value === undefined ? null : value, ...(images.length ? {images} : {})});
+        }
+      };
+    })(globalThis.__state,globalThis.__log);
+    delete globalThis.__state;
     delete globalThis.__call;
     delete globalThis.__log;
   `))
@@ -80,15 +124,14 @@ try {
     pump()
   })
   // Strip an async function body so top-level await/return and erasable TS annotations work.
-  const wrapped = `(async () => {\n${input.program}\n})()`
+  const wrapped = `finish(async () => {\n${input.program}\n})`
   const code = input.language === 'typescript' ? stripTypeScriptTypes(wrapped, { mode: 'transform' }) : wrapped
   const result = vm.unwrapResult(runWithBudget(() => vm.evalCode(code, 'program.js')))
   const settled = vm.resolvePromise(result)
   pump()
   const value = vm.unwrapResult(await settled)
   if (!isFinished()) {
-    const content: unknown = vm.dump(value)
-    const serialized = JSON.stringify({ value: content ?? null, logs })
+    const serialized = JSON.stringify({ ...JSON.parse(vm.getString(value)) as object, logs })
     if (Buffer.byteLength(serialized) > 1024 * 1024) throw new Error('PTC output exceeds 1 MiB; return selected data.')
     finished = true
     port.postMessage({ type: 'done', value: serialized })

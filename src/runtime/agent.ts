@@ -77,6 +77,7 @@ export interface SubagentCreateInput {
 }
 
 export class AgentRuntime {
+  readonly #programState = new Map<string, Map<string, string>>()
   readonly #controllers = new Map<string, AbortController>()
   readonly #running = new Map<string, Promise<void>>()
   readonly #compactions = new Map<string, { readonly controller: AbortController; readonly finished: Promise<void>; readonly preemptible: boolean; readonly idle: boolean; readonly clientId?: string }>()
@@ -742,11 +743,17 @@ export class AgentRuntime {
       ...(invocation.authorization === undefined ? {} : { authorization: invocation.authorization }),
       providerCalls: new Map([[invocation.callId, invocation.callId]]), rootCallIds: new Set([invocation.callId]), nestedCount: 0
     }
+    const memory = this.#programState.get(invocation.agentId) ?? new Map<string, string>()
+    this.#programState.set(invocation.agentId, memory)
     const imageArtifacts = new Set<string>()
     try {
       const content = await runLocalProgram({
         program: input.program, language: input.language === 'typescript' ? 'typescript' : 'javascript',
         capabilityIds, timeoutMs: limits?.timeoutMs ?? 30000, maxToolCalls: state.maxToolCalls,
+        state: memory,
+        notify: text => this.events.emit(invocation.projectId, this.store.stateRevision(), 'runtime.notice', {
+          code: 'PTC_NOTIFY', call_id: invocation.callId, agent_id: invocation.agentId, text
+        }),
         signal: invocation.signal,
         waiting: {
           read: () => [...state.providerCalls.values()].some((id) => this.store.getCall(invocation.projectId, id).state === 'WAITING'),
@@ -764,7 +771,13 @@ export class AgentRuntime {
           return result
         }
       })
-      return { content, artifactReferences: [...imageArtifacts] }
+      const images = jsonObject(content) && Array.isArray(content.images) ? strings(content.images) : []
+      for (const id of images) {
+        if (!imageArtifacts.has(id) && !isImageMediaType(this.store.getAgentArtifact(invocation.projectId, invocation.agentId, id).media_type)) {
+          fail('INVALID_IMAGE', 400, 'Expected an image Artifact owned by this Agent.')
+        }
+      }
+      return { content, artifactReferences: images }
     } finally {
       for (const callId of state.providerCalls.values()) {
         if (callId !== invocation.callId && this.store.getCall(invocation.projectId, callId).state !== 'TERMINAL') this.calls.cancel(invocation.projectId, callId)

@@ -1,4 +1,4 @@
-import { Worker } from 'node:worker_threads'
+import { MessageChannel, Worker } from 'node:worker_threads'
 import { fail, type Json } from '../core/domain.js'
 
 export interface LocalProgram {
@@ -8,6 +8,8 @@ export interface LocalProgram {
   readonly timeoutMs: number
   readonly maxToolCalls: number
   readonly signal: AbortSignal
+  readonly state?: Map<string, string>
+  readonly notify?: (text: string) => void
   readonly waiting?: {
     read(): boolean
     subscribe(changed: () => void): () => void
@@ -26,8 +28,25 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
   const controller = new AbortController()
   const abort = (): void => controller.abort(input.signal.reason)
 
+  const state = input.state ?? new Map<string, string>()
+  // Only the worker blocks. The Core event loop serializes individual operations.
+  const { port1, port2 } = new MessageChannel()
+  const ready = new Int32Array(new SharedArrayBuffer(4))
+  port1.on('message', ({ op, key, value }: { op: string; key: string; value: string }) => {
+    let reply: string | undefined
+    switch (op) {
+      case 'store': state.set(key, value); break
+      case 'load': reply = state.get(key); break
+      case 'remove': reply = JSON.stringify(state.delete(key)); break
+      case 'keys': reply = JSON.stringify([...state.keys()]); break
+    }
+    port1.postMessage(reply)
+    Atomics.store(ready, 0, 1)
+    Atomics.notify(ready, 0)
+  })
   const worker = new Worker(new URL(import.meta.url.endsWith('.ts') ? './ptc-worker.ts' : './ptc-worker.js', import.meta.url), {
-    workerData: { program: input.program, language: input.language, capabilityIds: input.capabilityIds, timeoutMs: input.timeoutMs },
+    transferList: [port2],
+    workerData: { statePort: port2, ready, program: input.program, language: input.language, capabilityIds: input.capabilityIds, timeoutMs: input.timeoutMs },
     execArgv: [], env: {}, resourceLimits: { maxOldGenerationSizeMb: 128, stackSizeMb: 4 }
   })
   activeWorkers++
@@ -73,6 +92,7 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
       worker.on('exit', (code) => { if (!isStopped()) failure('PTC_WORKER_EXIT', `Local program worker exited without a result (${code}).`) })
       worker.on('message', (message: { type: string; id?: number; name?: string; arguments?: string; value?: string; error?: string }) => {
         if (isStopped()) return
+        if (message.type === 'notify') { input.notify?.(message.value ?? ''); return }
         if (message.type === 'error') { failure('PTC_EXECUTION_FAILED', message.error ?? 'Local program failed.'); return }
         if (message.type === 'done') {
           if (pending.size > 0) { failure('PTC_UNAWAITED_TOOLS', 'Await all tool calls before returning.'); return }
@@ -114,6 +134,7 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
     unsubscribe?.()
     input.signal.removeEventListener('abort', abort)
     controller.abort(new Error('Local program finished.'))
+    port1.close()
     try { await worker.terminate() } finally { activeWorkers-- }
     await Promise.allSettled(pending)
   }

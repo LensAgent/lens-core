@@ -27,6 +27,17 @@ import { Buffer } from 'node:buffer'
 const { AbortController, URL } = globalThis
 const base = { language: 'javascript', capabilityIds: ['echo'], timeoutMs: 5000, maxToolCalls: 8, signal: new AbortController().signal, execute: async (_, args) => args }
 
+test('Agent state survives worker replacement and keeps independent JSON snapshots', async () => {
+  const state = new Map()
+  const notices = []
+  const run = program => runLocalProgram({ ...base, state, program, notify: value => notices.push(value) })
+  await run('store("x",{n:1}); load("x").n++; notify("ready");')
+  await assert.rejects(run('store("x",[NaN]);'), /JSON/)
+  assert.deepEqual(await run('text(keys()); exit(load("x")); return false;'), { value: { n: 1 }, logs: ['["x"]'] })
+  assert.deepEqual(notices, ['ready'])
+  assert.deepEqual((await run('return [remove("x"),remove("x"),load("x")===undefined];')).value, [true,false,true])
+})
+
 test('JavaScript and TypeScript can await parallel tools and return only selected data', async () => {
   for (const language of ['javascript', 'typescript']) {
     const program = language === 'typescript'
