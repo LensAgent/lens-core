@@ -114,6 +114,12 @@ export const executorOutputs = {
     ToolObject({ path: id, count: Type.Optional(count) })
   ])), output_mode: StringEnum(['content', 'files', 'count']), truncation_reasons: truncationReasons,
     count, truncated: Type.Boolean(), gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
+  list_terminal_sessions: ToolObject({ sessions: Type.Array(ToolObject({
+    session_id: id, launch_call_id: text, command: text, command_truncated: Type.Boolean(), shell_executable_path: text,
+    cwd: text, started_at: text, duration_ms: count, execution_limit_ms: count, output_limit_bytes: count,
+    unread_bytes: count, cursor: text, running: Type.Boolean(), interactive: Type.Boolean(), stdin_open: Type.Boolean(),
+    exit_code: Type.Integer(), signal: text, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean()
+  })) }),
   terminal_command_run: ToolObject({ session_id: id, running: Type.Boolean(), stdin_open: Type.Boolean(), cursor: text,
     exit_code: Type.Integer(), signal: text, stdout: text, stderr: text,
     duration_ms: count, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean(), has_more: Type.Boolean(), cursor_expired: Type.Boolean() }),

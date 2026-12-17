@@ -125,6 +125,9 @@ export class ConfigRuntime {
     if (document.localPtc?.nativeCapabilities) document.localPtc.nativeCapabilities = normalize(document.localPtc.nativeCapabilities)
     for (const role of Object.values(document.roles)) {
       role.capabilities = normalize(role.capabilities)
+      if (role.capabilities.includes('terminal_command_run') && !role.capabilities.includes('list_terminal_sessions')) {
+        role.capabilities.push('list_terminal_sessions')
+      }
     }
     for (const preset of Object.values(document.policyPresets)) {
       const policies = preset.capabilities

@@ -128,7 +128,7 @@ export class CallRuntime {
         const control = capabilityId === 'terminal_command_run' && jsonObject(argumentsValue) &&
           ('session_id' in argumentsValue || 'launch_call_id' in argumentsValue)
         try {
-          if (control || ['programmatic_tool_run', 'wait_agents', 'wait_tools', 'cancel_tool', 'get_tool_result', 'subagent_interrupt'].includes(capabilityId)) {
+          if (control || ['list_terminal_sessions', 'programmatic_tool_run', 'wait_agents', 'wait_tools', 'cancel_tool', 'get_tool_result', 'subagent_interrupt'].includes(capabilityId)) {
             // Coordinators must not occupy a tool lease while waiting for other work.
             start()
           } else {
@@ -155,7 +155,7 @@ export class CallRuntime {
           ...(continuation == null ? {} : { continuation }),
           workspacePaths,
           workspaceId: string(call.workspace_id),
-          ...(call.policy === 'full_access' || (control && call.source === 'user' && authorization?.permissions.includes('host.full_access'))
+          ...(call.policy === 'full_access' || ((capabilityId === 'list_terminal_sessions' || (control && call.source === 'user')) && authorization?.permissions.includes('host.full_access'))
             ? { fullAccess: true } : {}),
           signal: executionSignal
         }, validationArguments)
@@ -235,7 +235,7 @@ export class CallRuntime {
     if (typeof call.step_id === 'string') permissions.push('run.start')
     if (call.policy === 'full_access' && capability.id !== 'programmatic_tool_run') permissions.push('host.full_access')
     if (capability.id === 'subagent_interrupt') permissions.push('project.read', 'run.cancel')
-    else if (capability.id === 'terminal_command_run') permissions.push('process.execute')
+    else if (capability.id === 'terminal_command_run' || capability.id === 'list_terminal_sessions') permissions.push('process.execute')
     else if (capability.adapterId === 'executor') permissions.push(call.effect === 'read_only' ? 'file.read' : 'file.write')
     else if (capability.adapterId === 'web' || capability.adapterId.startsWith('mcp:')) permissions.push('network.use')
     else if (capability.id === 'programmatic_tool_run') permissions.push('run.start')

@@ -31,6 +31,10 @@ async function fixture(t, mode) {
       observed.grants.push(call.request)
       reply(null, { grant_id: `grant-${++observed.installations}`, executor_boot_id: 'fixture-boot', ttl_ms: call.request.ttl_ms })
     }),
+    listTerminalSessions: handler('listTerminalSessions', (call, reply) => {
+      reply(null, { sessions: [{ session_id: 's', launch_call_id: 'original', command: 'echo hello',
+        running: true, unread_bytes: 17, cursor: '1:2', output_limit_bytes: 1073741824 }] })
+    }),
     runCommand: handler('runCommand', (call, reply) => {
       if (mode === 'session') {
         if (call.request.control) {
@@ -75,6 +79,18 @@ async function fixture(t, mode) {
   }
   return { client, invocation, observed, counter }
 }
+
+test('list_terminal_sessions requests only sessions scoped to the agent and workspace', async t => {
+  const { client, invocation, observed } = await fixture(t, 'session')
+  const result = await client.execute({ ...invocation, capabilityId: 'list_terminal_sessions', arguments: {} })
+  const [session] = result.content.structured_content.sessions
+  assert.equal(session.launch_call_id, 'original')
+  assert.equal(session.unread_bytes, 17)
+  assert.equal(session.output_limit_bytes, 1073741824)
+  assert.equal(observed.grants[0].agent_id, invocation.agentId)
+  assert.equal(observed.grants[0].workspace_id, invocation.workspaceId)
+  assert.deepEqual(observed.grants[0].allowed_actions, ['ListTerminalSessions'])
+})
 
 test('interactive command returns at spawn and accepts a separate control Call by launch ID', async t => {
   const { client, invocation, observed } = await fixture(t, 'session')

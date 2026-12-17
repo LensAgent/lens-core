@@ -178,6 +178,7 @@ export const executorInputs = {
     max_bytes_per_file: Type.Optional(Type.Integer({ minimum: 4, maximum: 10485760,
       description: 'Optional scan budget per file. Omit to scan to EOF.' }))
   }),
+  list_terminal_sessions: ToolObject({}),
   terminal_command_run: ToolObject({
     command: Type.Optional(identifier('Script to execute with the selected Workspace Shell.')),
     interactive: Type.Optional(Type.Boolean({ description: 'Return a live session after spawn with piped stdin. Default is EOF and wait for exit.' })),

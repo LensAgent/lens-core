@@ -84,6 +84,18 @@ test('opening an existing database removes retired language server assignments a
   assert.deepEqual(f.db.pragma('foreign_key_check'), [])
 })
 
+test('version 15 terminal owners gain the session list once', async t => {
+  const f = await fixture(t)
+  f.store.replaceCapabilities(f.scope.project.id, f.source.id, { terminal_command_run: 'ask' }, [])
+  f.db.pragma('user_version = 15')
+  await f.reopen()
+  const assigned = () => f.store.listCapabilities(f.scope.project.id, f.source.id).find(row => row.capability_id === 'list_terminal_sessions')
+  assert.deepEqual(assigned(), { capability_id: 'list_terminal_sessions', policy: 'read_only', loaded: true })
+  f.store.replaceCapabilities(f.scope.project.id, f.source.id, { terminal_command_run: 'ask' }, [])
+  await f.reopen()
+  assert.equal(assigned(), undefined)
+})
+
 test('wait tool renames preserve assigned policies, explicit native lists and loaded state', async t => {
   const config = structuredClone(baseline)
   config.roles.agent.capabilities = ['subagent_wait', 'wait_agent', 'wait_tool']

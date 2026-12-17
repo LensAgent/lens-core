@@ -1,5 +1,5 @@
 /** Version 14 retains explicitly selected community model metadata. */
-export const DATABASE_FORMAT_VERSION = 15
+export const DATABASE_FORMAT_VERSION = 16
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
