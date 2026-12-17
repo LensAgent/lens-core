@@ -106,7 +106,10 @@ export const executorOutputs = {
   ]),
   view_image: ToolObject({ path: id, media_type: id, size_bytes: count, evidence: Type.Optional(evidence) }),
   edit_file: fileChange,
-  patch_file: fileChange,
+  patch_file: ToolObject({ changed: Type.Boolean(), files: Type.Array(ToolObject({
+    path: id, operation: StringEnum(['add', 'update', 'delete', 'move']), move_to: text,
+    changed: Type.Boolean(), units_applied: count, bytes_written: count
+  })) }),
   glob: ToolObject({ matches: Type.Array(text), count, truncated: Type.Boolean(), truncation_reasons: truncationReasons,
     gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
   grep: ToolObject({ matches: Type.Array(Type.Union([

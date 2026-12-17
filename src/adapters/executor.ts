@@ -281,7 +281,7 @@ export class ExecutorClient implements CapabilityAdapter {
         ...(content === undefined ? {} : { content }), edits }, invocation.signal, audit)
     }
     if (capabilityId === 'patch_file') return this.#fileChange('patchFile', {
-      ...common, ...change, path: string(input.path), patch: bounded(string(input.patch), 'patch')
+      ...common, ...change, patch: bounded(string(input.patch), 'patch')
     }, invocation.signal, audit)
     if (capabilityId === 'glob') return result(await call('glob', {
       ...common, ...input, ...(typeof input.pattern === 'string' ? {} : { pattern: '', patterns: input.pattern })
@@ -562,27 +562,13 @@ const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultA
   read_file: 'all_new_agents', view_image: 'all_new_agents', edit_file: 'all_new_agents', patch_file: 'all_new_agents', glob: 'all_new_agents', grep: 'all_new_agents'
 }
 
-/**
- * The read-only file loop, loaded for every new Agent rather than discovered.
- *
- * Every Executor Capability used to be `deferred`, so a new Agent's loaded set held no way to see the
- * Workspace at all. Deferred loading is meant to keep rarely-used tool schemas out of the prompt, and
- * for `terminal_command_run` that is right -- but an Agent cannot decide whether it needs to
- * look at the files before it has looked at the files. Asked "does a PowerShell script run during the
- * VM build", one searched the catalogue for a VM-build capability, found none, and asked the user to
- * describe their setup -- while the answer sat in a Packer template two `glob` calls away. The failure
- * is structural, not a bad guess: discovery only works when the Agent knows what to look for, and the
- * first question about an unfamiliar Workspace is exactly when it does not.
- *
- * Five schemas is the whole cost. Writing, running commands and reaching the network stay deferred:
- * those are decisions an Agent makes *after* reading, when it does know what it is looking for.
- */
-const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'glob', 'grep', 'list_terminal_sessions'])
+// Both editing formats are available at the first model step.
+const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'edit_file', 'patch_file', 'glob', 'grep', 'list_terminal_sessions'])
 const definitions: readonly CapabilityDefinition[] = [
   definition('read_file', 'Read files or directories', 'Use path or files:[{path,...}] in one Workspace. UTF-8 files preserve line endings. Directories list sorted names including hidden entries and append / to subdirectories. Use start_line (1-based) or offset (UTF-8 byte). Continue a partial page with path and its cursor. Directory changes invalidate cursors. Default 2000 lines per target, 64 KiB shared. Batch files returns an ordered prefix. Resubmit omitted targets. Invalid reads fail the batch.', 'read_only'),
   definition('view_image', 'View image', 'View a Workspace PNG, JPEG, GIF or WebP up to 5 MiB. Direct calls display the image. In PTC, use image((await tools.view_image({path})).artifact_ids[0]) to display it.', 'read_only'),
-  definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded in file history.', 'workspace_write'),
-  definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record in file history.', 'workspace_write'),
+  definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. Supply different replacement text. Preserve indentation. LF and CRLF match interchangeably and inserted lines inherit local endings. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded in file history.', 'workspace_write'),
+  definition('patch_file', 'Patch files', 'Apply one or more file sections enclosed by *** Begin Patch and *** End Patch. Use *** Add File: path with + lines, *** Delete File: path, or *** Update File: path optionally followed by *** Move to: destination. For updates use @@ or @@ anchor, then prefix each line with space (context), - (remove) or + (insert). Preserve indentation after the prefix. Use *** End of File to match the end. Returns per-file changes. Example:\n*** Begin Patch\n*** Update File: app.ts\n@@\n-const n = 1\n+const n = 2\n*** End Patch', 'workspace_write'),
   definition('glob', 'Glob files', 'Find Workspace files by one or more patterns with *, **, ?, [a-z] and {a,b}. Excludes win. truncation_reasons identifies result or byte limits. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read.', 'read_only'),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read. Default content gives matching lines and optional context rows, with 1-based line and optional UTF-16 column. files gives paths, count gives per-path matching line counts. glob and include select files by any pattern, exclude wins. multiline matches across lines, invert_match selects untouched lines. before_context and after_context override context. max_results counts hits or files. See truncation_reasons for result, byte or scan limits.', 'read_only'),
   definition('list_terminal_sessions', 'List terminal sessions', 'List running and recently finished commands for this Agent in the active Workspace. Includes launch Call, script preview, Shell, cwd, start time, duration, limits, unread bytes, cursor, input availability, truncation and exit status. Use session_id with terminal_command_run to read or stop a process.', 'read_only'),

@@ -158,7 +158,7 @@ export const executorInputs = {
   }, { allOf: [{ if: { properties: { operation: { const: 'edit' } }, required: ['operation'] },
     then: { required: ['edits'], not: { required: ['content'] } },
     else: { required: ['content'], not: { required: ['edits'] } } }] }),
-  patch_file: ToolObject({ path: workspacePath, patch: identifier('Contextual update hunks beginning with @@. Preserve whitespace; at most 128 hunks and 8 MiB of UTF-8 bytes.') }),
+  patch_file: ToolObject({ patch: identifier('One multi-file patch from *** Begin Patch through *** End Patch. Put every path in its file header.') }),
   glob: ToolObject({
     pattern: Type.Union([identifier('File glob or array of globs. Match any.'), patterns]),
     exclude: Type.Optional(patterns),

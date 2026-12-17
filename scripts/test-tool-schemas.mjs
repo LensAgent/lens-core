@@ -72,6 +72,9 @@ test('list_workspaces preserves named Executor IDs through Registry validation',
 })
 
 const inputCases = [
+  { name: 'patch_file takes one patch with embedded file paths', schema: executorInputs.patch_file,
+    accepted: [{ patch: '*** Begin Patch\n*** Add File: hello.txt\n+hello\n*** End Patch' }],
+    rejected: [{ path: 'hello.txt', patch: '@@\n-before\n+after' }, { patch: '' }] },
   { name: 'terminal scripts select a Shell by executable path and take no separate arguments', schema: executorInputs.terminal_command_run,
     accepted: [{ session_id: 'live', stdin: 'hello', eof: true }, { launch_call_id: 'original', stop: true },
       { command: 'node', shell_executable_path: '/bin/sh', interactive: true, execution_limit_ms: 86400000, output_limit_bytes: 1073741824 }, { command: 'pwd', shell_executable_path: '/bin/sh' }],
