@@ -45,7 +45,7 @@ test('Registry reports invalid successful output and preserves explicit tool fai
 
 test('search outputs retain gitignore status through Registry validation', async () => {
   for (const name of ['glob', 'grep']) {
-    const result = { matches: [], count: 0, truncated: false, gitignore_status: 'not_applicable', gitignore_path_ignored: false }
+    const result = { matches: [], truncation_reasons: [], ...(name === 'grep' ? { output_mode: 'content' } : {}), count: 0, truncated: false, gitignore_status: 'not_applicable', gitignore_path_ignored: false }
     const invoke = tool({}, executorOutputs[name], async () => structuredOutput(result))
     assert.deepEqual((await invoke({})).content, result)
     result.gitignore_status = 'unexpected'

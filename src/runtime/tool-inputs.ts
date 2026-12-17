@@ -110,6 +110,8 @@ export const kernelInputs = {
   }, { dependencies: { focus: ['command'] } })
 } as const
 
+const patterns = Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), { minItems: 1, maxItems: 128 })
+const contextLines = Type.Integer({ minimum: 0, maximum: 100 })
 const readRange = {
   start_line: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: 'One-based first line or directory entry.' })),
   max_lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 10000, description: 'Lines or directory entries per page. Default 2000.' })),
@@ -146,18 +148,23 @@ export const executorInputs = {
     else: { required: ['content'], not: { required: ['edits'] } } }] }),
   patch_file: ToolObject({ path: workspacePath, patch: identifier('Contextual update hunks beginning with @@. Preserve whitespace; at most 128 hunks and 8 MiB of UTF-8 bytes.') }),
   glob: ToolObject({
-    pattern: identifier('Wildcard pattern selecting files under the search directory.'),
+    pattern: Type.Union([identifier('File glob or array of globs. Match any.'), patterns]),
+    exclude: Type.Optional(patterns),
     path: searchPath, include_hidden: includeHidden, include_ignored: Type.Optional(Type.Boolean({ description: 'Include files excluded by Workspace .gitignore rules. Hidden files still require include_hidden. Omit for false.' })), max_results: maxResults
   }),
   grep: ToolObject({
     pattern: identifier('Search expression; interpreted as literal text only when literal is true.'),
     path: searchPath,
-    glob: Type.Optional(identifier('Wildcard filter for searched files. Omit to search all eligible files.')),
+    glob: Type.Optional(Type.Union([identifier('Glob or globs selecting files.'), patterns])),
+    include: Type.Optional(patterns), exclude: Type.Optional(patterns),
+    output_mode: Type.Optional(StringEnum(['content', 'files', 'count'])),
+    context: Type.Optional(contextLines), before_context: Type.Optional(contextLines), after_context: Type.Optional(contextLines),
+    multiline: Type.Optional(Type.Boolean()), invert_match: Type.Optional(Type.Boolean()), column: Type.Optional(Type.Boolean()),
     literal: Type.Optional(Type.Boolean({ description: 'Interpret pattern as literal text. Omit for false (regular expression).' })),
     case_sensitive: Type.Optional(Type.Boolean({ description: 'Match case exactly. Omit for true.' })),
     include_hidden: includeHidden, include_ignored: Type.Optional(Type.Boolean({ description: 'Include files excluded by Workspace .gitignore rules. Hidden files still require include_hidden. Omit for false.' })), max_results: maxResults,
     max_bytes_per_file: Type.Optional(Type.Integer({ minimum: 4, maximum: 10485760,
-      description: 'Maximum bytes scanned per file. Omit for 1048576 bytes. Larger files make the result incomplete.' }))
+      description: 'Optional scan budget per file. Omit to scan to EOF.' }))
   }),
   terminal_command_run: ToolObject({
     command: identifier('Executable name or path in direct mode. With shell_executable_path, this is the complete script passed as one Shell argument.'),

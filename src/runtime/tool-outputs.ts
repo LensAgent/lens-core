@@ -86,6 +86,7 @@ const evidence = ToolObject({ evidence_id: text, content_sha256: text, returned_
   offset: count, next_offset: count, source_size_bytes: count, complete: Type.Boolean() })
 const fileChange = ToolObject({ path: id, changed: Type.Boolean(), units_applied: count, bytes_written: count })
 
+const truncationReasons = Type.Array(StringEnum(['max_results', 'output_bytes', 'max_bytes_per_file']))
 const readPage = {
   content: text, truncated: Type.Boolean(), offset: count, cursor: Type.Optional(id),
   eof: Type.Boolean(), size_bytes: count, kind: StringEnum(['file', 'directory']), total_entries: count
@@ -100,9 +101,12 @@ export const executorOutputs = {
   view_image: ToolObject({ path: id, media_type: id, size_bytes: count, evidence: Type.Optional(evidence) }),
   edit_file: fileChange,
   patch_file: fileChange,
-  glob: ToolObject({ matches: Type.Array(text), count, truncated: Type.Boolean(),
+  glob: ToolObject({ matches: Type.Array(text), count, truncated: Type.Boolean(), truncation_reasons: truncationReasons,
     gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
-  grep: ToolObject({ matches: Type.Array(ToolObject({ path: text, line: Type.Integer({ minimum: 1 }), text })),
+  grep: ToolObject({ matches: Type.Array(Type.Union([
+    ToolObject({ path: id, line: Type.Integer({ minimum: 1 }), text, column: Type.Optional(count), context: Type.Optional(Type.Boolean()) }),
+    ToolObject({ path: id, count: Type.Optional(count) })
+  ])), output_mode: StringEnum(['content', 'files', 'count']), truncation_reasons: truncationReasons,
     count, truncated: Type.Boolean(), gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
   terminal_command_run: ToolObject({ exit_code: Type.Integer(), signal: text, stdout: text, stderr: text,
     duration_ms: count, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean() }),
