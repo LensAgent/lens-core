@@ -2635,6 +2635,9 @@ test('idle eviction removes the old runtime before asynchronous cleanup', async 
   } }
   const runtimes = new ProjectRuntimes(f.store, { current: { config: f.config, digest: 'test' } }, new Scheduler(f.config.concurrency), {}, models, {}, [], adapterTarget('node'), f.events, 'another-project')
   const old = runtimes.get(f.project.id)
+  const memory = old.agents.store.programState(f.project.id, f.agent.id)
+  memory.set('key', '42')
+  assert.equal(f.store.programState(f.project.id, f.createAgent().id).has('key'), false)
   const close = old.agents.close.bind(old.agents)
   let release, entered
   const blocked = new Promise(resolve => { release = resolve })
@@ -2645,6 +2648,7 @@ test('idle eviction removes the old runtime before asynchronous cleanup', async 
     await closing
     const fresh = runtimes.get(f.project.id)
     assert.notEqual(fresh, old)
+    assert.equal(fresh.agents.store.programState(f.project.id, f.agent.id).get('key'), '42')
     // Prevent a second idle eviction while the old close finishes.
     const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'new input')
     release()
@@ -2899,4 +2903,16 @@ test('revocation covers detached tools after their Run ends and preserves other 
     assert.equal(f.store.getCall(f.project.id, first).outcome, 'cancelled')
     assert.deepEqual(f.store.authorityTargets('first'), { agents: [], calls: [] })
   } finally { await runtimes.close() }
+})
+
+test('Agent state survives rejected deletion but is cleared on committed Task purge', async t => {
+  const f = await fixture(t)
+  const memory = f.store.programState(f.project.id, f.agent.id)
+  memory.set('key', '42')
+  const task = f.store.getTask(f.project.id, f.agent.task_id)
+  assert.throws(() => f.store.deleteTask(f.project.id, task.id, task.revision, ''), { code: 'TASK_NOT_ARCHIVED' })
+  assert.equal(memory.get('key'), '42')
+  const archived = f.store.archiveTask(f.project.id, task.id, task.revision, true)
+  f.store.deleteTask(f.project.id, task.id, archived.revision, '')
+  assert.equal(memory.size, 0)
 })

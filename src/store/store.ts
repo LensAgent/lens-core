@@ -117,6 +117,19 @@ export class Store {
   #initializing = true
   #closed = false
 
+  // Runtime eviction must not discard in-memory Agent state. Never include it in the database or event log.
+  readonly #programStates = new Map<string, Map<string, string>>()
+
+  programState(projectId: string, agentId: string): Map<string, string> {
+    this.#ownedAgent(agentId, projectId)
+    let state = this.#programStates.get(agentId)
+    if (!state) {
+      state = new Map()
+      this.#programStates.set(agentId, state)
+    }
+    return state
+  }
+
   /** Publish a group of synchronous mutations as one revision. */
   commitBatch(projectId: string, command: () => readonly string[]): readonly string[] {
     const changes: EntityRef[] = []
@@ -162,6 +175,7 @@ export class Store {
 
   async close(): Promise<void> {
     this.#closed = true
+    this.#programStates.clear()
     clearInterval(this.#maintenanceTimer)
     clearImmediate(this.#maintenanceImmediate)
     try {
@@ -3831,6 +3845,16 @@ export class Store {
         if (current.change === 'deleted' && prior?.change === 'deleted') return []
         return current.change === 'deleted' && prior !== undefined ? { ...prior, change: 'deleted' as const, revision: null } : current
       })
+    }
+    // Only release state after committed deletions, including bulk archival purges.
+    if (this.#programStates.size && change.changes.some(entry =>
+      (entry.type === 'task' && entry.change === 'deleted') || entry.type === 'maintenance')) {
+      const exists = this.#database.prepare('SELECT 1 FROM agents WHERE id = ?')
+      for (const [agentId, state] of this.#programStates) {
+        if (exists.get(agentId)) continue
+        state.clear()
+        this.#programStates.delete(agentId)
+      }
     }
     const scopes = new Set(change.changes.map(entry => typeof entry.task_id === 'string' ? `task:${entry.task_id}` : `project:${projectId}`))
     for (const scope of scopes) this.#touchStorage(scope)
