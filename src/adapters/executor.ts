@@ -256,9 +256,12 @@ export class ExecutorClient implements CapabilityAdapter {
         const page = object(raw)
         const target = targets[index]
         if (!target) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Unexpected read page.')
-        const cursor = page.truncated ? Buffer.from(JSON.stringify([target.scope, page.next_offset, target.request.directory_nul_delimited === true, page.directory_digest || null])).toString('base64url') : undefined
-        return { ...(batch ? { path: target.request.path } : {}), content: page.content, truncated: page.truncated, offset: page.offset,
-          eof: page.eof, size_bytes: page.size_bytes, kind: page.kind, total_entries: page.total_entries, ...(cursor ? { cursor } : {}) }
+        const { next_offset, directory_digest, ...fields } = page
+        delete fields.files
+        const cursor = page.truncated && typeof next_offset === 'number'
+          ? Buffer.from(JSON.stringify([target.scope, next_offset, target.request.directory_nul_delimited === true, directory_digest || null])).toString('base64url')
+          : undefined
+        return { ...fields, ...(batch ? { path: target.request.path } : {}), ...(cursor ? { cursor } : {}) }
       })
       return result(jsonValue({ ...(batch ? { files: output, truncated: response.truncated } : output[0]), ...(response.evidence ? { evidence: response.evidence } : {}) }))
     }
