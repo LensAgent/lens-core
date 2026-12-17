@@ -1965,7 +1965,7 @@ export class Store {
       JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE r.state != 'TERMINAL'`)
       .filter(row => storedAuthority(decodeJson(row.authorization_json))?.clientId === clientId)
       .map(row => ({ projectId: String(row.project_id), agentId: String(row.agent_id) }))
-    const calls = this.#all("SELECT id, project_id, authorization_json FROM calls WHERE step_id IS NULL AND state != 'TERMINAL'")
+    const calls = this.#all("SELECT id, project_id, authorization_json FROM calls WHERE state != 'TERMINAL'")
       .filter(row => storedAuthority(decodeJson(row.authorization_json))?.clientId === clientId)
       .map(row => ({ projectId: String(row.project_id), callId: String(row.id) }))
     return { agents, calls }

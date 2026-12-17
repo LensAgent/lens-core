@@ -92,15 +92,16 @@ export class ProjectRuntimes {
   revokeClient(clientId: string): void {
     for (const entry of this.#runtimes.values()) entry.runtime.agents.revokeCompactions(clientId)
     const targets = this.store.authorityTargets(clientId)
-    for (const { projectId, agentId } of targets.agents) {
-      const runtime = this.#runtimes.get(projectId)?.runtime
-      if (runtime !== undefined) runtime.agents.cancel(projectId, agentId)
-      else this.store.cancelAgent(projectId, agentId)
-    }
+    // Calls retain their original authority even when a later Run has a different owner.
     for (const { projectId, callId } of targets.calls) {
       const runtime = this.#runtimes.get(projectId)?.runtime
       if (runtime !== undefined) runtime.calls.cancel(projectId, callId)
       else this.store.decideCall(projectId, callId, 'cancel')
+    }
+    for (const { projectId, agentId } of targets.agents) {
+      const runtime = this.#runtimes.get(projectId)?.runtime
+      if (runtime !== undefined) runtime.agents.cancel(projectId, agentId, false, 'authorization revoked')
+      else this.store.cancelAgent(projectId, agentId, false, 'authorization revoked')
     }
   }
 

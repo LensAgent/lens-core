@@ -2867,3 +2867,36 @@ test('Agent and Session HTTP contracts reject Workspace bindings and create with
     assert.equal(agent.project_id, f.project.id)
   }
 })
+
+test('revocation covers detached tools after their Run ends and preserves other principals', async t => {
+  const f = await fixture(t)
+  const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
+  const runtimes = new ProjectRuntimes(f.store, { current: { config: f.config } }, new Scheduler(f.config.concurrency),
+    {}, {}, {}, [], adapterTarget('node'), f.events, f.project.id)
+  const { calls } = runtimes.get(f.project.id)
+  const start = async (clientId, detach) => {
+    const authorization = { clientId, authEpoch: 1, policyRevision: 1, permissions: ['project.read','run.start'], projectIds: ['*'] }
+    f.store.enqueueMessage(f.project.id, f.agent.id, 'run', undefined, { clientId, key: clientId, operation: 'message', digest: 'test', authorization })
+    const { step } = f.store.claimRun(f.project.id, f.agent.id)
+    f.store.consumePendingForStep(f.project.id, step.id)
+    const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: step.id,
+      source: 'llm', capabilityId: 'sleep_milliseconds', arguments: { milliseconds: 30000 }, effect: 'read_only', state: 'QUEUED' })
+    calls.dispatch(f.project.id, call.id)
+    await until(() => f.store.getCall(f.project.id, call.id).state === 'RUNNING')
+    if (detach) {
+      f.store.detachCall(f.project.id, call.id)
+      f.store.finishStep(f.project.id, step.id, 'success')
+    }
+    return call.id
+  }
+  try {
+    const first = await start('first', true)
+    const second = await start('second', false)
+    runtimes.revokeClient('second')
+    assert.equal(f.store.getCall(f.project.id, second).outcome, 'cancelled')
+    assert.equal(f.store.getCall(f.project.id, first).state, 'RUNNING')
+    runtimes.revokeClient('first')
+    assert.equal(f.store.getCall(f.project.id, first).outcome, 'cancelled')
+    assert.deepEqual(f.store.authorityTargets('first'), { agents: [], calls: [] })
+  } finally { await runtimes.close() }
+})
