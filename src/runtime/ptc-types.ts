@@ -6,9 +6,11 @@ function typeOf(schema?: Json): string {
   if (!data) return 'Json'
   if ('const' in data) return JSON.stringify(data.const)
   if (Array.isArray(data.enum)) return data.enum.map(v => JSON.stringify(v)).join('|')
-  const union = data.anyOf ?? data.oneOf
+  // Object-level allOf/oneOf commonly encode conditional requirements.
+  // Keep the declared fields even when those constraints are not expressible here.
+  const union = data.properties ? undefined : data.anyOf ?? data.oneOf
   if (Array.isArray(union)) return union.map(typeOf).join('|')
-  if (Array.isArray(data.allOf)) return data.allOf.map((s: Json) => '(' + typeOf(s) + ')').join('&')
+  if (!data.properties && Array.isArray(data.allOf)) return data.allOf.map((s: Json) => '(' + typeOf(s) + ')').join('&')
   if (data.type === 'array') return 'Array<' + typeOf(data.items) + '>'
   if (data.type === 'object') {
     const required = new Set(Array.isArray(data.required) ? data.required : [])
@@ -25,9 +27,9 @@ export function programTools(native: readonly ModelTool[], loaded: readonly Mode
   if (!ids.has('programmatic_tool_run')) return native
   const declarations = loaded.filter(tool => !ids.has(tool.id)).map(tool =>
     '// ' + tool.description.replace(/[\r\n]+/gu, ' ') + '\n' +
-    JSON.stringify(tool.id) + '(args:' + typeOf(tool.inputSchema) + '):Promise<Result<' + typeOf(tool.outputSchema) + '>>;')
+    JSON.stringify(tool.id) + '(args:' + typeOf(tool.inputSchema) + ',options?:Wait):Promise<Result<' + typeOf(tool.outputSchema) + '>|Receipt>;')
   if (!declarations.length) return native
   return native.map(tool => tool.id === 'programmatic_tool_run' ? { ...tool, description: tool.description +
-    '\nNative tools use their existing schemas. Additional loaded tools:\ntype Result<T>={content:T,outcome:string,error_code:string|null,artifact_ids?:string[]};\ndeclare const tools:{\n' +
+    '\nNative tools use their existing schemas. Additional loaded tools:\ntype Json=null|boolean|number|string|Json[]|{[k:string]:Json}; type Wait={timeout_ms?:number}; type Receipt={call_id:string,state:string,background:true}; type Result<T>={content:T,outcome:string,error_code:string|null,artifact_ids?:string[]};\ndeclare const tools:{\n' +
     declarations.join('\n') + '\n}' } : tool)
 }

@@ -617,3 +617,23 @@ test('background PTC child waits for automatic approval after the program exits'
   await f.calls.waitAll(f.project.id, [child.id], globalThis.AbortSignal.timeout(2000))
   assert.equal(f.store.getCall(f.project.id, child.id).outcome, 'success')
 })
+
+test('native extension timeout stays distinct from model wait options', async t => {
+  const f = await fixture(t, '', { timed: 'read_only' }, 3000, {
+    beforeRun({ registry }) {
+      const definition = { id: 'timed', title: 'Timed', description: 'Extension', adapterId: 'test', effect: 'read_only',
+        loadMode: 'eager', outputLimitBytes: 1024, inputSchema: { type: 'object', required: ['timeout_ms'],
+          properties: { timeout_ms: { type: 'integer' } }, additionalProperties: false } }
+      registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [],
+        adapter: { id: 'test', execute: async invocation => ({ content: invocation.arguments }) } })
+    },
+    async *stream({ requests }) {
+      if (requests.length === 1) yield { type: 'tool', ordinal: 0, id: 'timed', name: 'timed',
+        arguments: { timeout_ms: 0, arguments: { timeout_ms: 17 } } }
+      else yield { type: 'text', text: 'done' }
+      yield { type: 'end', reason: requests.length === 1 ? 'tool-calls' : 'stop' }
+    }
+  })
+  assert.deepEqual(f.store.getCall(f.project.id, f.rows[0].id).result.content, { timeout_ms: 17 })
+  assert.deepEqual(f.requests[0].tools.find(tool => tool.id === 'timed').inputSchema.required, ['arguments'])
+})

@@ -600,6 +600,7 @@ export class AgentRuntime {
     const workspaceId = string(this.store.defaultWorkspace(projectId).id)
     const workspacePaths = strings(this.store.getWorkspace(projectId, workspaceId).paths)
     for (const block of sample.tools) {
+      let args = businessInput(block.arguments)
       let assignment: Document
       let claims: readonly ResourceClaim[]
       let effect: EffectScope
@@ -611,8 +612,15 @@ export class AgentRuntime {
         if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, `Capability ${block.name} is not loaded.`)
         const timeout = toolTimeout(block.arguments)
         if (!Number.isSafeInteger(timeout)) fail('CALL_ARGUMENTS_INVALID', 400, 'timeout_ms must be an integer.')
-        effect = this.registry.effect(block.name, businessInput(block.arguments))
-        claims = this.registry.claims(block.name, { projectId, workspaceId, workspacePaths, arguments: businessInput(block.arguments) })
+        const schema = this.registry.get(block.name).inputSchema
+        if (wrapInput(schema)) {
+          if (!jsonObject(args) || !('arguments' in args) || Object.keys(args).length !== 1) {
+            fail('CALL_ARGUMENTS_INVALID', 400, 'Expected a nested arguments object for this tool.')
+          }
+          args = args.arguments ?? null
+        }
+        effect = this.registry.effect(block.name, args)
+        claims = this.registry.claims(block.name, { projectId, workspaceId, workspacePaths, arguments: args })
         policy = policyValue(assignment.policy)
         decision = decidePolicy(policy, effect)
       } catch (error) {
@@ -627,7 +635,7 @@ export class AgentRuntime {
           capabilityId: block.name,
           providerCallId: block.providerId,
           callOrdinal: block.ordinal,
-          arguments: businessInput(block.arguments),
+          arguments: args,
           effect: 'full',
           state: 'QUEUED'
         })
@@ -656,7 +664,7 @@ export class AgentRuntime {
         capabilityId: block.name,
         providerCallId: block.providerId,
         callOrdinal: block.ordinal,
-        arguments: businessInput(block.arguments),
+        arguments: args,
         ...(decision.state === 'WAITING' && !decision.autoReview ? { prompt: policyPrompt(block.name) } : {}),
         effect,
         policy,
@@ -1137,9 +1145,16 @@ function toolTimeout(input?: Json): number {
   return typeof input.timeout_ms === 'number' ? input.timeout_ms : NaN
 }
 
+function wrapInput(schema: object): boolean {
+  return 'properties' in schema && typeof schema.properties === 'object' && schema.properties !== null && 'timeout_ms' in schema.properties
+}
+
 function withExecutionOptions(tool: ModelTool): ModelTool {
-  const properties = tool.inputSchema.properties
-  return { ...tool, inputSchema: { ...tool.inputSchema, properties: {
+  // MCP tools can own a timeout_ms business field. Preserve the original schema inside arguments.
+  const schema = wrapInput(tool.inputSchema) ? { type: 'object', required: ['arguments'], additionalProperties: false,
+    properties: { arguments: tool.inputSchema } } : tool.inputSchema
+  const properties = schema.properties
+  return { ...tool, inputSchema: { ...schema, properties: {
     ...(jsonObject(properties) ? properties : {}),
     timeout_ms: { type: 'integer', description: 'Wait only. Omitted/0 waits until done, positive waits up to ms, negative returns a background call_id immediately.' }
   } } }
