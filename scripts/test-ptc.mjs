@@ -649,3 +649,16 @@ test('PTC resumes the watchdog after waiting for all external responses', async 
     execute: async () => { await delay(700); return {} }
   }), { code: 'PTC_TIMEOUT' })
 })
+
+test('exit terminates the Worker outside catch and finally without further side effects', async () => {
+  const state = new Map()
+  let calls = 0
+  const result = await runLocalProgram({ ...base, state, execute: async () => { calls++; return null },
+    program: `text('before'); image('selected')
+      try { exit('stop') } catch { store('caught',1) } finally { store('finally',1) }
+      await tools.echo()
+      return "continued"` })
+  assert.deepEqual(result, { value: 'stop', logs: ['before'], images: ['selected'] })
+  assert.equal(state.size, 0)
+  assert.equal(calls, 0)
+})

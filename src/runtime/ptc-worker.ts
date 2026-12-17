@@ -26,6 +26,13 @@ const logs: string[] = []
 let finished = false
 const isFinished = (): boolean => finished
 
+function complete(payload: string): void {
+  const serialized = JSON.stringify({ ...JSON.parse(payload) as object, logs })
+  if (Buffer.byteLength(serialized) > 1024 * 1024) throw new Error('PTC output exceeds 1 MiB; return selected data.')
+  finished = true
+  port?.postMessage({ type: 'done', value: serialized })
+}
+
 function report(error: unknown): void {
   if (isFinished()) return
   finished = true
@@ -63,6 +70,11 @@ try {
   log.dispose()
   const bridge = vm.newFunction('__state', (operation, key, value) => {
     const op = vm.getString(operation)
+    if (op === 'exit') {
+      // This interpreter owns a dedicated Worker. End it outside the guest exception mechanism.
+      complete(vm.getString(value))
+      process.exit(0)
+    }
     if (op === 'notify') {
       const message = vm.getString(value)
       outputBytes += Buffer.byteLength(message)
@@ -85,7 +97,7 @@ try {
     }]))))(globalThis.__call);
     const console = (log => Object.freeze({ log: (...args) => log(args.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ')) }))(globalThis.__log);
     const {store,load,remove,keys,notify,text,image,exit,finish} = ((bridge, log) => {
-      const end = Symbol(), images = [];
+      const images = [];
       const request = (op, key, value = '') => {
         if (typeof key !== 'string') throw new TypeError('State keys must be strings');
         const result = bridge(op,key,value);
@@ -96,18 +108,15 @@ try {
           throw new TypeError('Expected a JSON value');
         return v;
       });
+      const result = value => encode({value:value === undefined ? null : value, ...(images.length ? {images} : {})});
       return {
         store: (key,value) => request('store',key,encode(value)),
         load: key => request('load',key), remove: key => request('remove',key), keys: () => request('keys',''),
         text: v => log(typeof v === 'string' ? v : encode(v)),
         notify: v => request('notify','',typeof v === 'string' ? v : encode(v)),
         image: id => { if (typeof id !== 'string') throw new TypeError('image expects an artifact ID'); images.push(id); },
-        exit: value => { throw {end,value}; },
-        finish: async fn => {
-          let value;
-          try { value = await fn(); } catch (e) { if (e?.end !== end) throw e; value = e.value; }
-          return encode({value:value === undefined ? null : value, ...(images.length ? {images} : {})});
-        }
+        exit: value => bridge('exit','',result(value)),
+        finish: async fn => result(await fn())
       };
     })(globalThis.__state,globalThis.__log);
     delete globalThis.__state;
@@ -135,12 +144,7 @@ try {
   const settled = vm.resolvePromise(result)
   pump()
   const value = vm.unwrapResult(await settled)
-  if (!isFinished()) {
-    const serialized = JSON.stringify({ ...JSON.parse(vm.getString(value)) as object, logs })
-    if (Buffer.byteLength(serialized) > 1024 * 1024) throw new Error('PTC output exceeds 1 MiB; return selected data.')
-    finished = true
-    port.postMessage({ type: 'done', value: serialized })
-  }
+  if (!isFinished()) complete(vm.getString(value))
   value.dispose()
   result.dispose()
 } catch (error) {
