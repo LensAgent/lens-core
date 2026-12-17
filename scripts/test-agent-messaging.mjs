@@ -226,7 +226,15 @@ test('wait_agents returns all ready events and binds cursors to the authorized t
   const next = await f.invoke('wait_agents', { ...args, cursor, timeout_ms: 5 })
   assert.equal(next.status, 'timeout')
   assert.deepEqual(next.events, [])
-  await assert.rejects(f.invoke('wait_agents', { ...args, timeout_ms: -1 }), { code: 'CAPABILITY_ARGUMENT_INVALID' })
+  let resumeCursor = cursor
+  for (const timeout_ms of [0, -1, -42]) {
+    const waiting = f.invoke('wait_agents', { ...args, cursor: resumeCursor, timeout_ms, mode: 'any' })
+    await new Promise(resolve => globalThis.setTimeout(resolve, 10))
+    await f.send([f.source.id], 'resume', a)
+    const resumed = await waiting
+    assert.equal(resumed.status, 'ready')
+    resumeCursor = resumed.cursor
+  }
   await assert.rejects(f.invoke('wait_agents', { ...args, wait_ms: 1 }), { code: 'CAPABILITY_ARGUMENT_INVALID' })
   await assert.rejects(f.invoke('wait_agents', { ...args, cursor, event: 'result' }), { code: 'INVALID_INPUT' })
   await assert.rejects(f.invoke('wait_agents', { ...args, cursor, agent_ids: [a.id] }), { code: 'INVALID_INPUT' })

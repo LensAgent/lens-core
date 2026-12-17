@@ -91,7 +91,7 @@ try {
   vm.setProp(vm.global, '__state', bridge)
   bridge.dispose()
   const bootstrap = runWithBudget(() => vm.evalCode(`
-    const tools = (call => Object.freeze(Object.fromEntries(${JSON.stringify(input.capabilityIds)}.map(name => [name, async (args = {}, {timeout_ms = 0} = {}) => {
+    const tools = (call => Object.freeze(Object.fromEntries(${JSON.stringify(input.capabilityIds)}.map(name => [name, async (args = {}, {timeout_ms = -1} = {}) => {
       if (!Number.isSafeInteger(timeout_ms)) throw new TypeError(name + ': timeout_ms must be an integer');
       return JSON.parse(await call(name, JSON.stringify(args), timeout_ms));
     }]))))(globalThis.__call);

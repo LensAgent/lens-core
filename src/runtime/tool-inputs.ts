@@ -16,8 +16,8 @@ const maxResults = Type.Optional(Type.Integer({ minimum: 1, maximum: 10000,
   description: 'Maximum results to return. Omit for 1000 results.' }))
 const includeHidden = Type.Optional(Type.Boolean({ description: 'Include hidden entries. Omit for false.' }))
 
-const waitTimeout = Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647, default: 0,
-  description: 'Omit or set 0 to wait indefinitely. A positive deadline ends this wait and returns available results. Targets keep running.' }))
+const waitTimeout = Type.Optional(Type.Integer({ minimum: Number.MIN_SAFE_INTEGER, maximum: 2147483647, default: 0,
+  description: 'Omit or use zero or a negative integer to wait indefinitely. A positive deadline ends this wait and returns available results. Targets keep running.' }))
 
 export const kernelInputs = {
   history_search: ToolObject({

@@ -743,7 +743,7 @@ export class AgentRuntime {
       await Promise.all(partition.map(callId => {
         const call = this.store.getCall(projectId, callId)
         const block = sample.tools.find(tool => tool.ordinal === call.call_ordinal)
-        return this.#awaitCall(projectId, callId, isWaitTool(call.capability_id) ? 0 : toolTimeout(block?.arguments), signal)
+        return this.#awaitCall(projectId, callId, isWaitTool(call.capability_id) ? -1 : toolTimeout(block?.arguments), signal)
       }))
     }
   }
@@ -753,7 +753,7 @@ export class AgentRuntime {
       const call = this.store.getCall(projectId, callId)
       return call.state === 'TERMINAL' ? call : undefined
     }
-    if (timeout === 0) {
+    if (timeout < 0) {
       await this.store.waitForEvents([projectId], read, signal)
       return
     }
@@ -834,7 +834,7 @@ export class AgentRuntime {
   async #executePtcNested(projectId: string, state: PtcState, input: ModelToolBridgeInput, signal: AbortSignal, timeout: number): Promise<Json> {
     if (signal.aborted) return { error_code: 'CALL_CANCELLED' }
     if (input.parentProviderCallId === undefined) return { error_code: 'POLICY_REQUIRES_DIRECT_CALL' }
-    if (isWaitTool(input.capabilityId) && timeout !== 0) {
+    if (isWaitTool(input.capabilityId) && timeout !== -1) {
       return { error_code: 'CALL_ARGUMENTS_INVALID', error_message: 'Pass timeout_ms in the wait arguments, without execution options.' }
     }
     if (input.capabilityId === 'programmatic_tool_run' || !state.capabilityIds.includes(input.capabilityId)) {
@@ -1149,7 +1149,7 @@ function businessInput(input: Json): Json {
 }
 
 function toolTimeout(input?: Json): number {
-  if (!jsonObject(input) || !('timeout_ms' in input)) return 0
+  if (!jsonObject(input) || !('timeout_ms' in input)) return -1
   return typeof input.timeout_ms === 'number' ? input.timeout_ms : NaN
 }
 
@@ -1165,6 +1165,6 @@ function withExecutionOptions(tool: ModelTool): ModelTool {
   const properties = schema.properties
   return { ...tool, inputSchema: { ...schema, properties: {
     ...(jsonObject(properties) ? properties : {}),
-    timeout_ms: { type: 'integer', description: 'Wait only. Omitted/0 waits until done, positive counts ms from execution start (after approval and queueing), negative returns a background call_id immediately.' }
+    timeout_ms: { type: 'integer', description: 'Wait only. Omitted or negative waits until done, positive counts ms from execution start (after approval and queueing), 0 returns a background call_id immediately.' }
   } } }
 }

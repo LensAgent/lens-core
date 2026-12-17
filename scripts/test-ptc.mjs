@@ -328,7 +328,7 @@ test('nested effect denial still follows the assigned policy', async t => {
 
 test('PTC excludes approval and ordinary tool waits from its computation budget', async t => {
   let approved = false
-  const f = await fixture(t, 'await tools.system_echo({}, {timeout_ms:100}); return await tools.slow({}, {timeout_ms:0});', { system_echo: 'ask' }, 500, {
+  const f = await fixture(t, 'await tools.system_echo({}, {timeout_ms:100}); return await tools.slow({}, {timeout_ms:-2});', { system_echo: 'ask' }, 500, {
     slowMs: 750,
     async tick({ db, store, project, calls }) {
       const child = db.prepare("SELECT id FROM calls WHERE source = 'program' AND state = 'WAITING'").get()
@@ -577,7 +577,7 @@ for (const nested of [false, true]) test('background receipt survives Run comple
     slowMs: 500,
     async *stream({ requests }) {
       if (requests.length === 1) yield { type: 'tool', ordinal: 0, id: 'async', name: nested ? 'programmatic_tool_run' : 'slow',
-        arguments: nested ? { program: 'return await tools.slow({}, {timeout_ms:-1});' } : { timeout_ms: 10 } }
+        arguments: nested ? { program: 'return await tools.slow({}, {timeout_ms:0});' } : { timeout_ms: 10 } }
       else yield { type: 'text', text: 'finished' }
       yield { type: 'end', reason: requests.length === 1 ? 'tool-calls' : 'stop' }
     }
@@ -627,7 +627,7 @@ test('native wait_tools expires in the foreground while both target Calls remain
 
 test('nested wait, result reuse and batch cancellation at concurrency one', async t => {
   const f = await fixture(t, `
-    const {call_id} = await tools.slow({}, {timeout_ms:-1})
+    const {call_id} = await tools.slow({}, {timeout_ms:0})
     const wait = await tools.wait_tools({call_ids:[call_id],timeout_ms:5})
     await tools.cancel_tool({call_ids:[call_id]})
     const result = await tools.get_tool_result({call_id})
@@ -642,7 +642,7 @@ for (const kill of [false, true]) test('Run interrupt respects background choice
     slowMs: 500,
     async *stream({ requests }) {
       yield { type: 'tool', ordinal: 0, id: 'call-' + requests.length, name: requests.length === 1 ? 'slow' : 'ask_user',
-        arguments: requests.length === 1 ? { timeout_ms: -1 } : { question: 'continue?' } }
+        arguments: requests.length === 1 ? { timeout_ms: 0 } : { question: 'continue?' } }
       yield { type: 'end', reason: 'tool-calls' }
     },
     tick({ db, project, agents, agent }) {
@@ -662,7 +662,7 @@ for (const kill of [false, true]) test('Run interrupt respects background choice
 
 test('background PTC child waits for automatic approval after the program exits', async t => {
   const gate = Promise.withResolvers()
-  const f = await fixture(t, 'return await tools.system_echo({value:1}, {timeout_ms:-1})',
+  const f = await fixture(t, 'return await tools.system_echo({value:1}, {timeout_ms:0})',
     { system_echo: 'auto_approve' }, 3000, { reviewer: { review: () => gate.promise } })
   const child = f.rows.find(row => row.source === 'program')
   assert.equal(child.state, 'WAITING')
@@ -683,7 +683,7 @@ test('native extension timeout stays distinct from model wait options', async t 
     },
     async *stream({ requests }) {
       if (requests.length === 1) yield { type: 'tool', ordinal: 0, id: 'timed', name: 'timed',
-        arguments: { timeout_ms: 0, arguments: { timeout_ms: 17 } } }
+        arguments: { timeout_ms: -1, arguments: { timeout_ms: 17 } } }
       else yield { type: 'text', text: 'done' }
       yield { type: 'end', reason: requests.length === 1 ? 'tool-calls' : 'stop' }
     }

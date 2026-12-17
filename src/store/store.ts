@@ -2198,7 +2198,7 @@ export class Store {
   async waitForEvents<T>(projectIds: readonly string[], read: () => T | undefined, signal: AbortSignal, waitMs?: number): Promise<T | undefined> {
     const error = new Error('Wait elapsed')
     try {
-      return await this.#events.waitFor(projectIds, read, signal, waitMs ? { ms: waitMs, error } : undefined)
+      return await this.#events.waitFor(projectIds, read, signal, waitMs !== undefined && waitMs > 0 ? { ms: waitMs, error } : undefined)
     } catch (cause) {
       if (cause === error) return undefined
       throw cause

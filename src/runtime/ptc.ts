@@ -108,7 +108,7 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
         if (bridgeBytes > 32 * 1024 * 1024) { failure('PTC_BRIDGE_LIMIT', 'Program tool traffic exceeds 32 MiB; narrow tool queries.'); return }
         const execution = (async () => {
           try {
-            const output = await input.execute(name, JSON.parse(argumentsText) as Json, count - 1, controller.signal, message.timeout ?? 0)
+            const output = await input.execute(name, JSON.parse(argumentsText) as Json, count - 1, controller.signal, message.timeout ?? -1)
             if (isStopped()) return
             const value = JSON.stringify(output)
             bridgeBytes += Buffer.byteLength(value)
