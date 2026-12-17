@@ -793,10 +793,6 @@ export class AgentRuntime {
           code: 'PTC_NOTIFY', call_id: invocation.callId, agent_id: invocation.agentId, text
         }),
         signal: invocation.signal,
-        waiting: {
-          read: () => [...state.providerCalls.values()].some((id) => this.store.getCall(invocation.projectId, id).state === 'WAITING'),
-          subscribe: (changed) => this.events.onProjectChange(invocation.projectId, changed)
-        },
         execute: async (capabilityId, args, ordinal, signal, timeout) => {
           const result = await this.#executePtcNested(invocation.projectId, state, {
             capabilityId, arguments: args, ordinal, providerCallId: `${invocation.callId}:${ordinal}`, parentProviderCallId: invocation.callId

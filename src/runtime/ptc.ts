@@ -10,10 +10,6 @@ export interface LocalProgram {
   readonly signal: AbortSignal
   readonly state?: Map<string, string>
   readonly notify?: (text: string) => void
-  readonly waiting?: {
-    read(): boolean
-    subscribe(changed: () => void): () => void
-  }
   execute(capabilityId: string, args: Json, ordinal: number, signal: AbortSignal, timeout: number): Promise<Json>
 }
 
@@ -57,7 +53,6 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
   let stopped = false
   const isStopped = (): boolean => stopped
   let timer: ReturnType<typeof setTimeout> | undefined
-  let unsubscribe: (() => void) | undefined
   try {
     return await new Promise<Json>((resolve, reject) => {
       const stop = (error: Error): void => {
@@ -70,28 +65,27 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
       controller.signal.addEventListener('abort', () => stop(controller.signal.reason instanceof Error ? controller.signal.reason : new Error('Program cancelled.')), { once: true })
       let remaining = input.timeoutMs
       let started = performance.now()
-      let paused = false
-      const refreshDeadline = (): void => {
-        if (isStopped()) return
-        const now = performance.now()
-        if (!paused) remaining -= now - started
-        started = now
-        clearTimeout(timer)
-        try {
-          paused = input.waiting?.read() === true
-        } catch (error) {
-          stop(error instanceof Error ? error : new Error(String(error)))
-          return
-        }
-        // Policy review and user input pause the remaining execution budget.
-        if (!paused) timer = setTimeout(() => failure('PTC_TIMEOUT', 'Local program exceeded its deadline.'), Math.max(0, remaining))
+      // Pause only once QuickJS has drained its jobs and is waiting on the bridge.
+      // A program starting a tool and then spinning must still hit the watchdog.
+      const resume = (): void => {
+        if (timer !== undefined || isStopped()) return
+        started = performance.now()
+        timer = setTimeout(() => failure('PTC_TIMEOUT', 'Local program exceeded its deadline.'), Math.max(0, remaining))
       }
-      unsubscribe = input.waiting?.subscribe(refreshDeadline)
-      refreshDeadline()
+      resume()
       worker.on('error', (error) => stop(error))
       worker.on('exit', (code) => { if (!isStopped()) failure('PTC_WORKER_EXIT', `Local program worker exited without a result (${code}).`) })
-      worker.on('message', (message: { type: string; timeout?: number; id?: number; name?: string; arguments?: string; value?: string; error?: string }) => {
+      worker.on('message', (message: { type: string; count?: number; timeout?: number; id?: number; name?: string; arguments?: string; value?: string; error?: string }) => {
         if (isStopped()) return
+        if (message.type === 'idle') {
+          // A response may already be on its way to the Worker.
+          if (timer !== undefined && pending.size > 0 && message.count === pending.size) {
+            remaining -= performance.now() - started
+            clearTimeout(timer)
+            timer = undefined
+          }
+          return
+        }
         if (message.type === 'notify') { input.notify?.(message.value ?? ''); return }
         if (message.type === 'error') { failure('PTC_EXECUTION_FAILED', message.error ?? 'Local program failed.'); return }
         if (message.type === 'done') {
@@ -119,8 +113,10 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
             const value = JSON.stringify(output)
             bridgeBytes += Buffer.byteLength(value)
             if (bridgeBytes > 32 * 1024 * 1024) { failure('PTC_BRIDGE_LIMIT', 'Program tool traffic exceeds 32 MiB; narrow tool queries.'); return }
+            resume()
             worker.postMessage({ id, value })
           } catch (error) {
+            resume()
             if (!isStopped()) worker.postMessage({ id, error: error instanceof Error ? error.message : String(error) })
           }
         })()
@@ -131,7 +127,6 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
   } finally {
     stopped = true
     clearTimeout(timer)
-    unsubscribe?.()
     input.signal.removeEventListener('abort', abort)
     controller.abort(new Error('Local program finished.'))
     port1.close()

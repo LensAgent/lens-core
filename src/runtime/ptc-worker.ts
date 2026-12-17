@@ -38,6 +38,8 @@ function pump(): void {
     const error: unknown = vm.dump(result.error)
     result.error.dispose()
     report(JSON.stringify(error))
+  } else if (pending.size) {
+    port?.postMessage({ type: 'idle', count: pending.size })
   }
 }
 

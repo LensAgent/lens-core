@@ -322,9 +322,10 @@ test('nested effect denial still follows the assigned policy', async t => {
   assert.equal(result.outcome, 'failed')
 })
 
-test('PTC execution deadline resumes after an approval wait longer than its budget', async t => {
+test('PTC excludes approval and ordinary tool waits from its computation budget', async t => {
   let approved = false
-  const f = await fixture(t, 'await tools.system_echo({}); return await tools.slow({});', { system_echo: 'ask' }, 500, {
+  const f = await fixture(t, 'await tools.system_echo({}); return await tools.slow({}, {timeout_ms:0});', { system_echo: 'ask' }, 500, {
+    slowMs: 750,
     async tick({ db, store, project, calls }) {
       const child = db.prepare("SELECT id FROM calls WHERE source = 'program' AND state = 'WAITING'").get()
       if (!child || approved) return
@@ -337,8 +338,8 @@ test('PTC execution deadline resumes after an approval wait longer than its budg
   })
   assert.equal(approved, true)
   const root = f.rows.find(call => call.source === 'llm')
-  assert.equal(f.store.getCall(f.project.id, root.id).result.error_code, 'PTC_TIMEOUT')
-  assert.equal(f.rows.find(call => call.capability_id === 'slow').outcome, 'cancelled')
+  assert.equal(f.store.getCall(f.project.id, root.id).result.content.value.content, 'late')
+  assert.equal(f.rows.find(call => call.capability_id === 'slow').outcome, 'success')
 })
 
 test('program failures remain visible in the model result', async t => {
@@ -350,7 +351,7 @@ test('program failures remain visible in the model result', async t => {
 
 
 test('deadline cancels running and queued children and exposes timeout', async t => {
-  const f = await fixture(t, 'await Promise.all([tools.slow({}), tools.slow({})]);', {}, 500)
+  const f = await fixture(t, 'tools.slow({}); tools.slow({}); while (true) {}', {}, 500)
   const root = f.rows.find(c => c.source === 'llm')
   assert.equal(f.store.getCall(f.project.id, root.id).result.error_code, 'PTC_TIMEOUT')
   const children = f.rows.filter(c => c.source === 'program')
@@ -636,4 +637,11 @@ test('native extension timeout stays distinct from model wait options', async t 
   })
   assert.deepEqual(f.store.getCall(f.project.id, f.rows[0].id).result.content, { timeout_ms: 17 })
   assert.deepEqual(f.requests[0].tools.find(tool => tool.id === 'timed').inputSchema.required, ['arguments'])
+})
+
+test('PTC resumes the watchdog after waiting for all external responses', async () => {
+  await assert.rejects(runLocalProgram({ ...base, timeoutMs: 500,
+    program: 'await Promise.all([tools.echo(), tools.echo()]); await new Promise(() => {})',
+    execute: async () => { await delay(700); return {} }
+  }), { code: 'PTC_TIMEOUT' })
 })
