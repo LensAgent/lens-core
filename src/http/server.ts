@@ -188,7 +188,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
           else if (path.includes(':pending_message_id')) agentId = stringValue(dependencies.store.getPending(targetProject, param(request, 'pending_message_id')).agent_id)
           else if (path.includes(':context_item_id')) agentId = stringValue(dependencies.store.getContextItem(targetProject, param(request, 'context_item_id')).agent_id)
           else if (path.includes(':context_override_id')) agentId = stringValue(dependencies.store.getOverride(targetProject, param(request, 'context_override_id')).agent_id)
-          else if (path === '/api/v1/calls') agentId = optionalText(body(request).agent_id, 'agent_id')
+          else if (path === '/api/v1/calls') agentId = text(body(request).agent_id, 'agent_id')
           else if (path === '/api/v1/context-overrides' || path.endsWith('/include')) agentId = text(body(request).agent_id, 'agent_id')
           if (agentId !== undefined) {
             const active = dependencies.store.activeRunAuthority(targetProject, agentId)
@@ -795,11 +795,12 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const input = body(request)
     const capabilityId = text(input.capability_id, 'capability_id')
     const workspaceId = text(input.workspace_id, 'workspace_id')
+    const agentId = text(input.agent_id, 'agent_id')
     const argumentsValue = jsonValue(input.arguments ?? {})
     const command = ingressCommand(request, 'call.create', {
       capability_id: capabilityId,
       workspace_id: workspaceId,
-      agent_id: typeof input.agent_id === 'string' ? input.agent_id : null,
+      agent_id: agentId,
       arguments: argumentsValue
     }, 'DIRECT_REQUEST_KEY_REQUIRED')
     const replay = dependencies.store.ingressReplay(command)
@@ -807,7 +808,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const effect = dependencies.runtime(project(request)).registry.effect(capabilityId, argumentsValue)
     const call = dependencies.store.createCall(project(request), {
       workspaceId,
-      ...(typeof input.agent_id === 'string' ? { agentId: input.agent_id } : {}),
+      agentId,
       source: 'user',
       capabilityId,
       arguments: argumentsValue,
@@ -1607,7 +1608,7 @@ function requestBody(method: string, path: string): Json | null {
     model_reference: stringSchema,
     model_reasoning_effort: stringSchema
   }, ['through_turn_group_id', 'expected_context_revision', 'name'])
-  if (path === '/api/v1/calls') return objectSchema({ workspace_id: stringSchema, agent_id: stringSchema, capability_id: stringSchema, arguments: {} }, ['workspace_id', 'capability_id'])
+  if (path === '/api/v1/calls') return objectSchema({ workspace_id: stringSchema, agent_id: stringSchema, capability_id: stringSchema, arguments: {} }, ['workspace_id', 'agent_id', 'capability_id'])
   if (/\/calls\/:call_id\/(?:approve|reject|cancel)$/.test(path)) return objectSchema({ expected_revision: revisionSchema }, ['expected_revision'])
   if (path.endsWith('/calls/:call_id/answer')) return objectSchema({ expected_revision: revisionSchema, answer: {} }, ['expected_revision', 'answer'])
   if (path.endsWith('/results/:result_id/include')) return objectSchema({ agent_id: stringSchema, expected_context_revision: revisionSchema }, ['agent_id', 'expected_context_revision'])

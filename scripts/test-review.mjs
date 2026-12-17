@@ -260,7 +260,7 @@ test('direct Agent loop cannot execute late approval after cancellation, new res
 
 test('inconsistent review storage is rejected without losing Calls or silently adding columns', async t => {
   const f = await storage(t)
-  const c = f.store.createCall(f.project.id, { workspaceId: f.workspace.id, source: 'user', capabilityId: 'read_file', arguments: {}, effect: 'read_only', state: 'QUEUED' })
+  const c = f.store.createCall(f.project.id, { workspaceId: f.workspace.id, agentId: f.agent.id, source: 'user', capabilityId: 'read_file', arguments: {}, effect: 'read_only', state: 'QUEUED' })
   f.db.exec('ALTER TABLE calls DROP COLUMN auto_review_json')
   assert.throws(() => openDatabase(f.root, 'test.db'), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
   assert.equal(f.db.prepare('SELECT id FROM calls WHERE id = ?').get(c.id).id, c.id)

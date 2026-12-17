@@ -2494,7 +2494,9 @@ test('HTTP idempotent Calls keep their DTO, recheck trust, and bind Session/Suba
     ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(async () => { await app.close(); await agents.close() })
   const post = (url, key, payload) => app.inject({ method: 'POST', url, headers: { 'idempotency-key': key }, payload })
-  const input = { capability_id: 'echo', workspace_id: f.store.defaultWorkspace(f.project.id).id, arguments: { value: 1 } }
+  const unbound = { capability_id: 'echo', workspace_id: f.store.defaultWorkspace(f.project.id).id, arguments: { value: 1 } }
+  assert.equal((await post('/api/v1/calls', 'unbound', unbound)).statusCode, 400)
+  const input = { ...unbound, agent_id: f.agent.id }
   const first = await post('/api/v1/calls', 'call', input)
   assert.equal(first.statusCode, 202, first.body)
   const replay = await post('/api/v1/calls', 'call', input)

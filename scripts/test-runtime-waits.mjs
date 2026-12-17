@@ -117,7 +117,7 @@ async function fixture(t) {
   const source = createAgent()
   const target = createAgent()
   const createCall = () => store.createCall(project.id, {
-    workspaceId: workspace.id, source: 'user', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED'
+    workspaceId: workspace.id, agentId: source.id, source: 'user', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED'
   })
   // Count executed SQL reads, not Store method calls or prepared statements.
   const queries = []
@@ -209,7 +209,11 @@ test('another project finishes while the first waits, without querying the first
   const a = f.createCall()
   const other = f.store.createProject('other', [join(f.root, 'other')])
   const workspace = f.store.listWorkspaces(other.id)[0]
-  const b = f.store.createCall(other.id, { workspaceId: workspace.id, source: 'user', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
+  const task = f.store.createTask(other.id, 'other')
+  const session = f.store.createSession(other.id, task.id, 'other')
+  const agent = f.store.createAgent(other.id, { taskId: task.id, sessionId: session.id, name: 'other',
+    model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  const b = f.store.createCall(other.id, { workspaceId: workspace.id, agentId: agent.id, source: 'user', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
   const controller = new AbortController()
   const waitingA = f.calls.waitAll(f.project.id, [a.id], controller.signal)
   const waitingB = f.calls.waitAll(other.id, [b.id], new AbortController().signal)

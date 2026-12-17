@@ -711,7 +711,7 @@ test('Call arguments stay unchanged through approval and two MCP input rounds', 
 test('missing Call payload columns are rejected without rewriting stored arguments', async t => {
   const f = await fixture(t)
   const old = { arguments: { path: 'original' }, prompt: { kind: 'question' } }
-  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, source: 'user', capabilityId: 'test', arguments: old, effect: 'read_only', state: 'WAITING', waitReason: 'user_input' })
+  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, source: 'user', capabilityId: 'test', arguments: old, effect: 'read_only', state: 'WAITING', waitReason: 'user_input' })
   f.db.exec('ALTER TABLE calls DROP COLUMN continuation_json')
   assert.throws(() => openDatabase(f.root, 'test.db'), { code: 'DATABASE_FORMAT_UNSUPPORTED' })
   const unchanged = f.db.prepare('SELECT input_json, state FROM calls WHERE id = ?').get(call.id)

@@ -2273,7 +2273,7 @@ export class Store {
 
   createCall(projectId: string, input: {
     readonly workspaceId: string
-    readonly agentId?: string
+    readonly agentId: string
     readonly stepId?: string
     readonly attemptId?: string
     readonly partitionId?: string
@@ -2298,18 +2298,24 @@ export class Store {
     const timestamp = now()
     return this.#write(projectId, refs(['call', callId]), () => {
       this.getWorkspace(projectId, input.workspaceId)
-      if (input.agentId !== undefined && this.isSideQuestion(projectId, input.agentId)) fail('SIDE_QUESTION_TOOL_FORBIDDEN', 403, 'Side questions cannot create Calls.')
+      if (!input.agentId) fail('AGENT_REQUIRED', 400, 'A Call requires an Agent.')
+      if (this.isSideQuestion(projectId, input.agentId)) fail('SIDE_QUESTION_TOOL_FORBIDDEN', 403, 'Side questions cannot create Calls.')
       if (input.stepId !== undefined) {
         const step = this.getStep(projectId, input.stepId)
         const run = this.getRun(projectId, stringField(step.run_id))
-        if (this.isSideQuestion(projectId, stringField(run.agent_id))) fail('SIDE_QUESTION_TOOL_FORBIDDEN', 403, 'Side questions cannot create Calls.')
+        if (run.agent_id !== input.agentId) fail('CALL_AGENT_INVALID', 409, 'The Call must belong to its Step’s Agent.')
       }
-      if (input.attemptId !== undefined) this.getAttempt(projectId, input.attemptId)
+      if (input.attemptId !== undefined && this.getAttempt(projectId, input.attemptId).agent_id !== input.agentId) {
+        fail('CALL_AGENT_INVALID', 409, 'The Call must belong to its model attempt’s Agent.')
+      }
+      if (input.parentCallId !== undefined && this.#callRow(projectId, input.parentCallId).agent_id !== input.agentId) {
+        fail('CALL_AGENT_INVALID', 409, 'The Call must belong to its parent’s Agent.')
+      }
       const inherited = input.parentCallId !== undefined ? this.callAuthority(projectId, input.parentCallId)
         : input.stepId !== undefined ? this.stepAuthority(projectId, input.stepId) : undefined
       const authorization = inheritAuthority(inherited, input.authorization ?? input.ingress?.authorization)
       this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, attempt_id, partition_id, parent_call_id, source, capability_id, provider_call_id, call_ordinal, input_json, continuation_json, effect, policy, state, wait_reason, outcome, outcome_unknown, auto_review_passed, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0, ?, ?)`)
-        .run(callId, projectId, input.workspaceId, input.agentId ?? null, input.stepId ?? null, input.attemptId ?? null, input.partitionId ?? null, input.parentCallId ?? null, input.source, input.capabilityId, input.providerCallId ?? null, input.callOrdinal ?? null, encodeJson(input.arguments), encodeJson(input.prompt === undefined ? {} : { prompt: input.prompt }), input.effect, input.policy ?? null, input.state, input.waitReason ?? null, input.autoReviewPassed === undefined ? null : input.autoReviewPassed ? 1 : 0, timestamp, timestamp)
+        .run(callId, projectId, input.workspaceId, input.agentId, input.stepId ?? null, input.attemptId ?? null, input.partitionId ?? null, input.parentCallId ?? null, input.source, input.capabilityId, input.providerCallId ?? null, input.callOrdinal ?? null, encodeJson(input.arguments), encodeJson(input.prompt === undefined ? {} : { prompt: input.prompt }), input.effect, input.policy ?? null, input.state, input.waitReason ?? null, input.autoReviewPassed === undefined ? null : input.autoReviewPassed ? 1 : 0, timestamp, timestamp)
       this.#database.prepare('UPDATE calls SET authorization_json = ? WHERE id = ?').run(encodeJson(authorityJson(authorization)), callId)
       const call = this.getCall(projectId, callId)
       if (input.ingress !== undefined) this.#recordIngress(projectId, input.ingress, call)

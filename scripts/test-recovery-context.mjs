@@ -232,7 +232,7 @@ test('cancel and Run termination close tool protocol without replay, preserving 
 test('restart terminates direct queued and waiting Calls instead of scheduling them', async t => {
   const f = await fixture(t)
   const ids = ['QUEUED', 'WAITING'].map(state => f.store.createCall(f.project.id, {
-    workspaceId: f.store.defaultWorkspace(f.project.id).id, source: 'user', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state,
+    workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, source: 'user', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state,
     ...(state === 'WAITING' ? { waitReason: 'user_input' } : {})
   }).id)
   await f.reopen()

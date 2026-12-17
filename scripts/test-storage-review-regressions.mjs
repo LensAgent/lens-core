@@ -277,7 +277,7 @@ test('version 4 preserves history while leaving legacy execution authority unass
   const agentId = f.message.agent_id
   const run = f.store.enqueueMessage(f.project.id, agentId, 'legacy pending input').run
   const workspace = f.store.defaultWorkspace(f.project.id)
-  const call = f.store.createCall(f.project.id, { workspaceId: workspace.id, source: 'user',
+  const call = f.store.createCall(f.project.id, { workspaceId: workspace.id, agentId, source: 'user',
     capabilityId: 'echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
   f.db.exec('ALTER TABLE runs DROP COLUMN authorization_json; ALTER TABLE calls DROP COLUMN authorization_json')
   f.db.exec('ALTER TABLE projects DROP COLUMN max_subagent_depth')

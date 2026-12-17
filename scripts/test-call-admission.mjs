@@ -190,7 +190,7 @@ test('ordering waits are event-driven, hold no lease and detach on cancellation'
   const initial = reads
   await delay(60)
   assert.equal(reads, initial)
-  const direct = f.store.createCall(f.project.id, { workspaceId: f.workspace.id, source: 'user',
+  const direct = f.store.createCall(f.project.id, { workspaceId: f.workspace.id, agentId: f.agent.id, source: 'user',
     capabilityId: 'fixture_tool', arguments: { label: 'direct' }, effect: 'read_only', state: 'QUEUED' })
   f.calls.dispatch(f.project.id, direct.id)
   await f.calls.waitAll(f.project.id, [direct.id], AbortSignal.timeout(1000))
@@ -374,7 +374,7 @@ test('runtime rejects a direct Call without authority and forwards inherited aut
     assert.ok(authorityAllows(value, permission, projectId))
     return value
   } })
-  const direct = f.store.createCall(f.project.id, { workspaceId: f.workspace.id, source: 'user', capabilityId: 'fixture_tool', arguments: { label: 'unowned' }, effect: 'read_only', state: 'QUEUED' })
+  const direct = f.store.createCall(f.project.id, { workspaceId: f.workspace.id, agentId: f.agent.id, source: 'user', capabilityId: 'fixture_tool', arguments: { label: 'unowned' }, effect: 'read_only', state: 'QUEUED' })
   f.calls.dispatch(f.project.id, direct.id)
   await f.calls.waitAll(f.project.id, [direct.id], AbortSignal.timeout(1000))
   assert.equal(f.store.getCall(f.project.id, direct.id).result.error_code, 'AUTHORITY_REQUIRED')
