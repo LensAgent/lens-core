@@ -13,15 +13,17 @@ export interface StoredOutput {
 
 export async function storeOutput(projectId: string, output: CapabilityOutput, store: ArtifactStore, preview = true): Promise<StoredOutput> {
   const serialized = typeof output.content === 'string' ? output.content : canonicalize(output.content)
-  const truncated = preview && estimateTokens(serialized).expected > 12000
-  const artifacts: ArtifactOutput[] = truncated
+  const large = estimateTokens(serialized).expected > 12000
+  const truncated = preview && large
+  const artifacts: ArtifactOutput[] = large
     ? [{
       name: typeof output.content === 'string' ? 'result.txt' : 'result.json',
       mediaType: typeof output.content === 'string' ? 'text/plain; charset=utf-8' : 'application/json',
       bytes: Buffer.from(serialized)
     }]
     : []
-  artifacts.push(...output.artifacts ?? [])
+  if (preview) artifacts.push(...output.artifacts ?? [])
+  else artifacts.unshift(...output.artifacts ?? [])
   for (const artifact of artifacts) {
     if (isImageMediaType(artifact.mediaType) && artifact.bytes.byteLength > imageByteLimit) fail('IMAGE_TOO_LARGE', 413, 'Images must not exceed 5 MiB.')
   }

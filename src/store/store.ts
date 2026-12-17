@@ -2711,7 +2711,7 @@ export class Store {
     const row = this.#require('results', resultId)
     const call = this.#require('calls', String(row.call_id))
     owned(call, 'project_id', projectId)
-    const artifacts = this.#all(`SELECT a.* FROM artifacts a JOIN result_artifacts ra ON ra.artifact_id = a.id WHERE ra.result_id = ? ORDER BY a.created_at, a.id`, resultId).map(doc)
+    const artifacts = this.#all(`SELECT a.* FROM artifacts a JOIN result_artifacts ra ON ra.artifact_id = a.id WHERE ra.result_id = ? ORDER BY ra.rowid`, resultId).map(doc)
     return { ...doc(row), artifacts }
   }
 

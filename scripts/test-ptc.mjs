@@ -102,12 +102,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const runtimeConfig = { current: { config, digest: 'test' } }
   const registry = new CapabilityRegistry(adapterTarget('node'), id => store.isSkillDisabled(project.id, id))
   const scheduler = new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 })
-  const artifacts = options.image ? new ArtifactStore(root, 'artifacts', store, 'filesystem') : {
-    async save(_, attachments) {
-      if (options.trailingTool || options.stream) { assert.deepEqual(attachments, []); return [] }
-      assert.fail('PTC must bypass Artifact storage')
-    }
-  }
+  const artifacts = new ArtifactStore(root, 'artifacts', store, 'filesystem')
   const calls = new CallRuntime(store, registry, scheduler, artifacts, events, options.authorize)
   const context = new ContextEngine(store, registry)
   const requests = []
@@ -169,6 +164,12 @@ test('actual Agent loop runs local PTC at concurrency one and yields only root s
   const raw = f.store.getCall(f.project.id, children.find(c => c.capability_id === 'large').id).result
   assert.equal(raw.content.length, 20000)
   assert.equal(raw.truncated, false)
+  const refs = f.store.resultDocument(f.project.id, raw.id).artifact_ids
+  assert.equal(refs.length, 1)
+  const body = await f.calls.artifacts.read(f.store.getArtifact(f.project.id, refs[0]))
+  assert.equal(body.length, 60000)
+  assert.equal(body.toString(), raw.content)
+  assert.ok(!JSON.stringify(f.requests[1].messages).includes(refs[0]))
   const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content)
   assert.deepEqual(result.content.value, [20000, 7])
   assert.equal(f.requests[1].messages.filter(m => m.role === 'tool').length, 1)
@@ -235,7 +236,10 @@ test('PTC explicitly selects child images for the next model request', async t =
   assert.equal(result.images.length, 1)
   assert.deepEqual(Object.keys(result.images[0]).sort(), ['artifactId', 'projectId'])
   assert.equal(f.store.getArtifact(f.project.id, result.images[0].artifactId).media_type, 'image/png')
-  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, 1)
+  const child = f.rows.find(c => c.source === 'program')
+  const ids = f.store.resultDocument(f.project.id, f.store.getCall(f.project.id, child.id).result.id).artifact_ids
+  assert.deepEqual(ids.map(id => f.store.getArtifact(f.project.id, id).media_type), ['image/png', 'text/plain; charset=utf-8'])
+  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, 2)
 })
 
 test('nested policy approval, rejection, automatic review and user input use normal Call lifecycle', async t => {

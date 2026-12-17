@@ -164,12 +164,8 @@ export class CallRuntime {
           return
         }
         if (this.store.getCall(projectId, callId).state !== 'RUNNING') return
-        // Local program calls return their raw content to the program, not a Context preview.
-        const normalized = call.source === 'program'
-          ? (output.artifacts?.length ?? 0) + (output.artifactReferences?.length ?? 0) > 0
-            ? await storeOutput(projectId, output, this.artifacts, false)
-            : { content: output.content, artifacts: [], truncated: false }
-          : await storeOutput(projectId, output, this.artifacts)
+        // All large bodies are archived. Programs consume the original data instead of a preview.
+        const normalized = await storeOutput(projectId, output, this.artifacts, call.source !== 'program')
         if (this.store.getCall(projectId, callId).state === 'RUNNING') {
           const outcome = output.outcome ?? 'success'
           this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
