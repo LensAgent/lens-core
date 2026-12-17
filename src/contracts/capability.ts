@@ -40,6 +40,7 @@ export interface CapabilityInvocation {
 export type CaptureStatus = 'complete' | 'partial' | 'unknown'
 
 export interface CapabilityOutput {
+  readonly terminalRecords?: readonly TerminalRecord[]
   /** Adapter-owned framing, consumed by the Registry before persistence or presentation. */
   readonly contentFormat?: 'structured'
   readonly capture?: CaptureStatus
@@ -48,6 +49,13 @@ export interface CapabilityOutput {
   readonly artifactReferences?: readonly string[]
   readonly outcome?: 'success' | 'failed'
   readonly errorCode?: string
+}
+
+export interface TerminalRecord {
+  readonly launchCallId: string
+  readonly sessionId: string
+  readonly exit?: Promise<Json>
+  read(cursor: string, signal: AbortSignal): Promise<Json>
 }
 
 export interface ArtifactOutput {

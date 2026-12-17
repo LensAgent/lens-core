@@ -10,9 +10,13 @@ import { digest } from '../core/codec.js'
 import { schemaFailureContent } from './tool-schema-errors.js'
 import type { AccessPermission, AuthorityValidator, RunAuthority } from '../contracts/authorization.js'
 import { ExecutorClient } from '../adapters/executor.js'
+import { archiveTerminalOutput } from './terminal-history.js'
+import type { TerminalRecord } from '../contracts/capability.js'
 
 export class CallRuntime {
   readonly #running = new Map<string, Promise<void>>()
+  readonly #archiving = new Map<string, Promise<void>>()
+  readonly #shutdown = new AbortController()
   readonly #controllers = new Map<string, AbortController>()
   #closed = false
   #failure: unknown
@@ -65,6 +69,23 @@ export class CallRuntime {
     }, signal)
   }
 
+  get archiving(): boolean { return this.#archiving.size > 0 }
+
+  #recordTerminal(projectId: string, agentId: string, record: TerminalRecord): void {
+    const id = record.launchCallId
+    if (this.#archiving.has(id) || this.#closed) return
+    const signal = this.#shutdown.signal
+    const pending = archiveTerminalOutput(this.artifacts, projectId, agentId, record, signal)
+      .catch((error: unknown) => {
+        if (signal.aborted) return
+        this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', {
+          code: 'TERMINAL_ARCHIVE_FAILED', agent_id: agentId, call_id: id, error_code: errorCode(error)
+        })
+      })
+      .finally(() => this.#archiving.delete(id))
+    this.#archiving.set(id, pending)
+  }
+
   async close(projectId?: string): Promise<void> {
     this.#closed = true
     if (projectId !== undefined) {
@@ -73,6 +94,8 @@ export class CallRuntime {
     }
     for (const controller of this.#controllers.values()) controller.abort(new Error('Call runtime closed.'))
     await Promise.allSettled(this.#running.values())
+    this.#shutdown.abort()
+    await Promise.allSettled(this.#archiving.values())
     if (this.#failure !== undefined) {
       throw this.#failure instanceof Error ? this.#failure : new Error('The Call runtime failed.', { cause: this.#failure })
     }
@@ -170,6 +193,7 @@ export class CallRuntime {
         if (this.store.getCall(projectId, callId).state === 'RUNNING') {
           const outcome = output.outcome ?? 'success'
           this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
+          for (const record of output.terminalRecords ?? []) this.#recordTerminal(projectId, string(call.agent_id), record)
         }
         return
       }

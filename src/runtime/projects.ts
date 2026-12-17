@@ -130,7 +130,7 @@ export class ProjectRuntimes {
     const timestamp = Date.now()
     for (const [projectId, entry] of this.#runtimes) {
       if (this.#closed || projectId === this.pinnedProjectId || timestamp - entry.lastAccessedAt < maxIdleMs) continue
-      if (entry.runtime.agents.hasActiveCompactions() || this.store.hasActiveRuntimeObjects(projectId)) {
+      if (entry.runtime.calls.archiving || entry.runtime.agents.hasActiveCompactions() || this.store.hasActiveRuntimeObjects(projectId)) {
         entry.lastAccessedAt = timestamp
         continue
       }

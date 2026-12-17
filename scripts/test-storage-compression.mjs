@@ -147,6 +147,12 @@ test('all database payloads support hot TEXT, cold BLOB and logical export rebui
   const checkpoint = store.compactContext(project.id, agent.id, '中文 summary', original.map(item => item.id),
     store.getAgent(project.id, agent.id).context_revision, '中文 focus')
 
+  const terminal = store.createCall(project.id, { workspaceId: workspace.id, agentId: agent.id, source: 'user',
+    capabilityId: 'terminal_command_run', arguments: { command: 'echo ok', shell_executable_path: '/bin/sh' }, effect: 'full', state: 'QUEUED' })
+  store.startCall(project.id, terminal.id)
+  store.completeCall(project.id, terminal.id, 'success', { session_id: 'session' })
+  store.archiveTerminal(project.id, agent.id, terminal.id, { session_id: 'session', exit_code: 0 }, [])
+
   const recovering = createAgent('recovering')
   store.enqueueMessage(project.id, recovering.id, 'recover')
   const recoveryRun = store.claimRun(project.id, recovering.id)

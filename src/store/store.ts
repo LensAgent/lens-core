@@ -2225,19 +2225,46 @@ export class Store {
     }
   }
 
+  terminalArchiveTarget(projectId: string, agentId: string, callId: string): Document | undefined {
+    const row = this.#database.prepare(`SELECT c.input_json, r.id AS result_id FROM calls c JOIN results r ON r.call_id = c.id
+      WHERE c.project_id = ? AND c.agent_id = ? AND c.id = ? AND c.capability_id = 'terminal_command_run'
+      AND r.terminal_archive_json IS NULL`).get(projectId, agentId, callId) as Row | undefined
+    if (!row) return
+    const command = jsonRecord(decodeJson(row.input_json))?.command
+    if (typeof command === 'string') return { result_id: String(row.result_id), command }
+  }
+
+  archiveTerminal(projectId: string, agentId: string, callId: string, summary: Document, artifacts: readonly string[]): void {
+    const target = this.terminalArchiveTarget(projectId, agentId, callId)
+    if (!target) return
+    const resultId = stringField(target.result_id)
+    const changes = [...refs(['result', resultId], ['call', callId])]
+    this.#write(projectId, changes, () => {
+      const link = this.#database.prepare('INSERT OR IGNORE INTO result_artifacts(result_id, artifact_id) VALUES (?, ?)')
+      for (const artifactId of artifacts) {
+        this.getArtifact(projectId, artifactId)
+        link.run(resultId, artifactId)
+      }
+      this.#database.prepare('UPDATE results SET terminal_archive_json = ?, archive_pending = 1, capture = ? WHERE id = ?')
+        .run(encodeJson({ ...summary, command: tokenSlice(stringField(target.command), 256, false) }),
+          summary.truncated ? 'partial' : 'complete', resultId)
+      if (!this.#activeRunId(agentId)) this.#deliverCallEvents(projectId, agentId, changes)
+    })
+  }
+
   deliverCallEvents(projectId: string, agentId: string): void {
     this.#deliverCallEvents(projectId, agentId)
   }
 
   #deliverCallEvents(projectId: string, agentId: string, changes?: EntityRef[]): void {
-    const rows = this.#all(`SELECT c.id, c.capability_id, c.outcome, r.id AS result_id, r.content_json, r.error_code, r.error_message
+    const rows = this.#all(`SELECT c.id, c.capability_id, c.outcome, r.id AS result_id, r.content_json, r.error_code, r.error_message, r.terminal_archive_json, r.archive_pending
       FROM calls c JOIN results r ON r.call_id = c.id WHERE c.agent_id = ? AND c.project_id = ?
-      AND (c.delivery = 'background' OR (c.delivery = 'foreground' AND c.outcome IN ('interrupted','cancelled')))
+      AND (r.archive_pending = 1 OR c.delivery = 'background' OR (c.delivery = 'foreground' AND c.outcome IN ('interrupted','cancelled')))
       ORDER BY r.created_at, r.rowid`, agentId, projectId)
     if (!rows.length) return
     const events = rows.map(row => {
       const result = this.resultDocument(projectId, String(row.result_id))
-      const content = decodeJson(row.content_json)
+      const content = row.archive_pending === 1 ? decodeJson(row.terminal_archive_json) : decodeJson(row.content_json)
       const body = typeof content === 'string' ? content : json(content)
       const tokens = estimateTokens(body).expected
       return { call_id: row.id, capability_id: row.capability_id, outcome: row.outcome, result_id: row.result_id,
@@ -2249,7 +2276,10 @@ export class Store {
     const insert = (): void => {
       this.#insertContextMessage(agentId, 'user', JSON.stringify({ tool_events: events }), ids, now(), 'ledger',
         { tool_result_ids: rows.map(row => String(row.result_id)) })
-      for (const row of rows) this.#database.prepare("UPDATE calls SET delivery = 'notified' WHERE id = ?").run(row.id)
+      for (const row of rows) {
+        if (row.archive_pending === 1) this.#database.prepare('UPDATE results SET archive_pending = 0 WHERE id = ?').run(row.result_id)
+        this.#database.prepare("UPDATE calls SET delivery = 'notified' WHERE id = ?").run(row.id)
+      }
     }
     if (!changes) return this.#write(projectId, entries, insert)
     changes.push(...entries)

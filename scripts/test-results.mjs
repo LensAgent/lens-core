@@ -354,6 +354,34 @@ function reader(f, agentId = f.agent.id) {
     projectId: f.project.id, agentId, signal: AbortSignal.timeout(5000) }).then(r => r.content) }
 }
 
+test('terminal exit is searchable after launch, with both full streams and no wake', async t => {
+  const f = await fixture(t)
+  const call = f.store.createCall(f.project.id, { agentId: f.agent.id, workspaceId: f.store.defaultWorkspace(f.project.id).id,
+    capabilityId: 'terminal_command_run', arguments: { command: 'long-build', shell_executable_path: '/bin/sh' },
+    source: 'user', effect: 'full', state: 'QUEUED' })
+  const exit = Promise.withResolvers()
+  const page = { session_id: 'session-build', running: false, stdout: 'start', stderr: '', cursor: '5:0', exit_code: 1 }
+  const record = { launchCallId: call.id, sessionId: 'session-build', exit: exit.promise, read: async cursor => {
+    assert.equal(cursor, '5:0')
+    return { ...page, stdout: 'end', stderr: 'bad-input', cursor: '8:9', has_more: false }
+  } }
+  const runtime = f.runtime(async () => ({ content: { running: true, session_id: record.sessionId }, terminalRecords: [record] }))
+  runtime.dispatch(f.project.id, call.id)
+  await runtime.waitAll(f.project.id, [call.id], AbortSignal.timeout(3000))
+  f.store.finishStep(f.project.id, f.run.step.id, 'success')
+  exit.resolve({ ...page, has_more: true })
+  for (let i = 0; i < 100 && runtime.archiving; i++) await new Promise(resolve => globalThis.setTimeout(resolve, 10))
+  const read = reader(f).call
+  const found = await read('history_search', { query: 'session-build' })
+  assert.equal(found.matches.length, 1)
+  const [event] = JSON.parse(f.store.contextSource(f.project.id, f.agent.id).items.at(-1).content).tool_events
+  assert.equal(event.call_id, call.id)
+  assert.equal(event.content.exit_code, 1)
+  assert.equal((await read('artifact_search', { artifact_id: event.content.streams.stderr[0], query: 'bad-input' })).matches.length, 1)
+  assert.equal((await read('artifact_read', { artifact_id: event.content.streams.stdout[0] })).content, 'startend')
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).state, 'IDLE')
+})
+
 test('history and Artifact tools retrieve omitted middle content without re-execution or new Artifacts', async t => {
   const f = await fixture(t)
   const body = 'a'.repeat(30000) + 'MIDDLE_ERROR 汉😀' + 'b'.repeat(30000)

@@ -300,9 +300,25 @@ export class ExecutorClient implements CapabilityAdapter {
       })
       return result(jsonValue({ ...response, matches }))
     }
+    const terminalRecord = (launchCallId: string, sessionId: string, exit?: Promise<Json>) => {
+      const context = executorAuthority.getStore()
+      if (!context) fail('AUTHORIZATION_REQUIRED', 403, 'Missing terminal authority.')
+      return {
+        launchCallId, sessionId, ...(exit ? { exit } : {}),
+        read: (cursor: string, signal: AbortSignal) => executorAuthority.run(context, () =>
+          call('runCommand', { ...common, control: true, transcript: true, session_id: sessionId, cursor }, 30000, signal))
+      }
+    }
     if (capabilityId === 'list_terminal_sessions') {
       if (!invocation.agentId) fail('AGENT_REQUIRED', 400, 'Terminal sessions require an Agent.')
-      return result(await call('listTerminalSessions', common, 10000, invocation.signal))
+      const listing = await call('listTerminalSessions', common, 10000, invocation.signal)
+      const sessions = object(listing).sessions
+      const terminalRecords = Array.isArray(sessions) ? sessions.flatMap((entry: Json) => {
+        const session = object(entry)
+        return session.running === false && session.launch_call_id
+          ? [terminalRecord(string(session.launch_call_id), string(session.session_id))] : []
+      }) : []
+      return { ...result(listing), terminalRecords }
     }
     if (invocation.capabilityId === 'terminal_command_run') {
       if (input.session_id !== undefined || input.launch_call_id !== undefined) {
@@ -327,7 +343,8 @@ export class ExecutorClient implements CapabilityAdapter {
         })
       })
       try {
-        return processResult(await Promise.race([execution, ready.promise]))
+        const first = await Promise.race([execution, ready.promise])
+        return { ...processResult(first), terminalRecords: [terminalRecord(invocation.callId, sessionId, execution)] }
       } catch (error) {
         if (invocation.signal.aborted && !this.#lifetime.signal.aborted) {
           await this.call('runCommand', { ...common, control: true, session_id: sessionId, stop: true }, 10000, this.#lifetime.signal, audit)

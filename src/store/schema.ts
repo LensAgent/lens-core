@@ -1,5 +1,5 @@
 /** Version 14 retains explicitly selected community model metadata. */
-export const DATABASE_FORMAT_VERSION = 16
+export const DATABASE_FORMAT_VERSION = 17
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -9,7 +9,7 @@ export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   model_attempts: ['request_json', 'preparation_json', 'observation_json', 'usage_json'],
   attempt_capabilities: ['schema_json'],
   calls: ['input_json', 'continuation_json', 'auto_review_json', 'authorization_json'],
-  results: ['content_json', 'error_message'],
+  results: ['content_json', 'error_message', 'terminal_archive_json'],
   context_items: ['content', 'metadata_json'],
   context_overrides: ['instructions'],
   working_context_items: ['content'],
@@ -303,6 +303,8 @@ CREATE TABLE IF NOT EXISTS calls (
 CREATE UNIQUE INDEX IF NOT EXISTS calls_by_provider_call ON calls(attempt_id, provider_call_id) WHERE provider_call_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS results (
+  terminal_archive_json ANY CHECK (terminal_archive_json IS NULL OR typeof(terminal_archive_json) IN ('text', 'blob')),
+  archive_pending INTEGER NOT NULL DEFAULT 0 CHECK (archive_pending IN (0,1)),
   capture TEXT NOT NULL DEFAULT 'unknown' CHECK (capture IN ('complete', 'partial', 'unknown')),
   stored TEXT NOT NULL DEFAULT 'unknown' CHECK (stored IN ('full', 'unknown')),
   id TEXT PRIMARY KEY,
