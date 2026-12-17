@@ -1,6 +1,7 @@
 import { initialCapabilities, roleSettings } from './agent-defaults.js'
 import { schemaFailureContent } from './tool-schema-errors.js'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
+import { programTools } from './ptc-types.js'
 import { runLocalProgram } from './ptc.js'
 import { jsonValue } from '../core/codec.js'
 import { fail, LensError, type EffectScope, type Json, type ModelMessage, type ModelResponse, type ModelTool, type ModelToolBridgeInput, type CapabilityInvocation, type CapabilityOutput, type Policy } from '../core/domain.js'
@@ -354,7 +355,7 @@ export class AgentRuntime {
     const sideQuestion = this.store.isSideQuestion(projectId, string(agent.id))
     const candidates = modelCandidates(string(agent.model), role.providerRouting)
     const executableTools = sideQuestion ? [] : this.#modelTools(projectId, string(agent.id))
-    const manifestTools = sideQuestion ? [] : this.#nativeTools(this.#modelTools(projectId, string(agent.id), false), configSnapshot.config, this.#authorizeModel(projectId, stepId))
+    const manifestTools = sideQuestion ? [] : programTools(this.#nativeTools(this.#modelTools(projectId, string(agent.id), false), configSnapshot.config, this.#authorizeModel(projectId, stepId)), executableTools)
     let workingSource = prepared.source
     const preparedByModel = new Map<string, PreparedContext>()
     const compiledByModel = new Map<string, ReturnType<typeof compileModelRequest>>()

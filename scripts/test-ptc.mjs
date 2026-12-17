@@ -174,22 +174,16 @@ test('actual Agent loop runs local PTC at concurrency one and yields only root s
   assert.equal(f.requests[1].messages.filter(m => m.role === 'tool').length, 1)
 })
 
-for (const writable of [true, false]) test(`PTC denial tells the next model which operation was blocked (file.write: ${writable})`, async t => {
+test('read-only programs no longer need full host access', async t => {
   const f = await fixture(t, 'return await tools.system_echo({value:7});', {}, 3000, {
-    authorization: { clientId: 'operator', authEpoch: 1, policyRevision: 1, projectIds: ['*'],
-      permissions: ['run.start', 'project.read', ...(writable ? ['file.write'] : [])] },
+    authorization: { clientId: 'operator', authEpoch: 1, policyRevision: 1, projectIds: ['*'], permissions: ['run.start', 'project.read'] },
     authorize(authority, permission) {
       if (!authority.permissions.includes(permission)) throw new LensError('PERMISSION_DENIED', 403, 'Denied.', { permission })
       return authority
     }
   })
-  assert.equal(f.rows.length, 1, 'no nested tool was dispatched')
-  assert.equal(f.rows[0].outcome, 'failed')
-  const result = JSON.parse(f.requests[1].messages.find(message => message.role === 'tool').content)
-  assert.equal(result.content.error_code, 'PERMISSION_DENIED')
-  assert.match(result.content.error_message, /programmatic_tool_run.*host\.full_access/)
-  if (writable) assert.match(result.content.error_message, /edit_file or patch_file directly/)
-  else assert.match(result.content.error_message, /also lacks file\.write/)
+  assert.equal(f.rows.length, 2)
+  assert.ok(f.rows.every(row => row.outcome === 'success'))
 })
 
 test('PTC child Calls retain the narrowed parent invocation ceiling after a regrant', async t => {
@@ -233,8 +227,8 @@ test('PTC nested parallel calls finish while the parent runs and later top-level
   assert.equal(f.requests[1].messages.filter(message => message.role === 'tool').length, 2)
 })
 
-test('PTC child images reach the next model request even when the program selects only text', async t => {
-  const f = await fixture(t, 'await tools.large({}); return "selected text";', {}, 3000, { image: true })
+test('PTC explicitly selects child images for the next model request', async t => {
+  const f = await fixture(t, 'image((await tools.large({})).artifact_ids[0]); return "selected text";', {}, 3000, { image: true })
   assert.equal(f.rows.find(c => c.source === 'llm').outcome, 'success')
   const result = f.requests[1].messages.find(m => m.role === 'tool')
   assert.equal(JSON.parse(result.content).content.value, 'selected text')
@@ -436,30 +430,31 @@ test('a Skill disabled after the PTC attempt freezes cannot be loaded by its nes
   assert.equal(executions, 0)
 })
 
-test('loading a PTC capability affects the next frozen execution set without changing native schemas', async t => {
+test('loading a PTC capability affects the next frozen execution set with an appended declaration', async t => {
   const f = await fixture(t, 'return await tools.system_echo({value:17});', {}, 3000, {
     nativeCapabilities: [], initiallyUnloaded: ['large'],
     onRequest({ store, project, agent, requests }) {
       if (requests.length === 1) store.loadCapabilities(project.id, agent.id, { large: 'read_only' })
     }
   })
-  assert.deepEqual(f.requests[0].tools, f.requests[1].tools)
+  assert.doesNotMatch(f.requests[0].tools[0].description, /"large"/)
+  assert.match(f.requests[1].tools[0].description, /"large"/)
   const attempts = f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items.map(a => f.store.getAttempt(f.project.id, a.id)).reverse()
   assert.ok(!attempts[0].capabilities.some(c => c.capability_id === 'large'))
   assert.ok(attempts[1].capabilities.some(c => c.capability_id === 'large'))
-  assert.equal(attempts[0].preparation.cache_plan.toolsDigest, attempts[1].preparation.cache_plan.toolsDigest)
+  assert.notEqual(attempts[0].preparation.cache_plan.toolsDigest, attempts[1].preparation.cache_plan.toolsDigest)
 })
 
 for (const mode of ['operator', 'read-only', 'fixed', 'full']) test(`direct file tool disclosure with PTC: ${mode}`, async t => {
   const writes = []
   const permissions = ['run.start', 'project.read', ...(mode === 'read-only' ? [] : ['file.write']), ...(mode === 'full' ? ['host.full_access'] : [])]
-  const f = await fixture(t, '', { capability_search: 'read_only', edit_file: 'workspace_write', patch_file: 'workspace_write' }, 3000, {
+  const f = await fixture(t, '', { capability_load: 'read_only', edit_file: 'workspace_write', patch_file: 'workspace_write' }, 3000, {
     authorization: { clientId: 'client', authEpoch: 1, policyRevision: 1, projectIds: ['*'], permissions },
     authorize(authority, permission) {
       if (!authority.permissions.includes(permission)) throw new LensError('PERMISSION_DENIED', 403, 'Denied.', { permission })
       return authority
     },
-    ...(mode === 'fixed' ? { nativeCapabilities: ['capability_search'] } : {}),
+    ...(mode === 'fixed' ? { nativeCapabilities: ['capability_load'] } : {}),
     initiallyUnloaded: ['edit_file', 'patch_file'],
     beforeRun({ registry }) {
       for (const id of ['edit_file', 'patch_file']) {
@@ -470,7 +465,7 @@ for (const mode of ['operator', 'read-only', 'fixed', 'full']) test(`direct file
       }
     },
     async *stream({ requests }) {
-      const step = [['edit_file', {}], ['capability_search', { query: 'edit_file' }], ['edit_file', {}]][requests.length - 1]
+      const step = [['edit_file', {}], ['capability_load', { capability_ids: ['edit_file'] }], ['edit_file', {}]][requests.length - 1]
       if (step) yield { type: 'tool', ordinal: 0, id: `call-${requests.length}`, name: step[0], arguments: step[1] }
       else yield { type: 'text', text: 'finished' }
       yield { type: 'end', reason: step ? 'tool-calls' : 'stop' }
@@ -490,12 +485,12 @@ test('automatic discovery keeps native tools stable in default PTC, fixed native
   for (const mode of ['ptc', 'fixed', 'native']) {
     await t.test(mode, async t => {
       const steps = [
-        ['capability_search', { query: 'large' }],
+        ['capability_load', { capability_ids: ['large'] }],
         mode === 'ptc' ? ['programmatic_tool_run', { program: 'return await tools.large({});' }] : ['large', {}]
       ]
-      const f = await fixture(t, '', { capability_search: 'read_only' }, 3000, {
+      const f = await fixture(t, '', { capability_load: 'read_only' }, 3000, {
         deferred: true, smallResult: true, initiallyUnloaded: ['large'], nativeOnly: mode === 'native',
-        ...(mode === 'fixed' ? { nativeCapabilities: ['capability_search', 'large'] } : {}),
+        ...(mode === 'fixed' ? { nativeCapabilities: ['capability_load', 'large'] } : {}),
         async *stream({ requests }) {
           const step = steps[requests.length - 1]
           if (step) yield { type: 'tool', ordinal: 0, id: `call-${requests.length}`, name: step[0], arguments: step[1] }
@@ -505,11 +500,11 @@ test('automatic discovery keeps native tools stable in default PTC, fixed native
       })
       assert.equal(f.requests.length, 3)
       assert.equal(f.requests[0].tools.some(tool => tool.id === 'large'), mode !== 'ptc')
-      for (const request of f.requests.slice(1)) assert.deepEqual(request.tools, f.requests[0].tools)
+      if (mode !== 'ptc') for (const request of f.requests.slice(1)) assert.deepEqual(request.tools, f.requests[0].tools)
       const attempts = f.store.listAttempts(f.project.id, 'agent_id', f.agent.id, { limit: 10 }).items.map(a => f.store.getAttempt(f.project.id, a.id)).reverse()
       assert.ok(!attempts[0].capabilities.some(tool => tool.capability_id === 'large'))
       assert.ok(attempts[1].capabilities.some(tool => tool.capability_id === 'large'))
-      assert.ok(attempts.every(attempt => attempt.preparation.cache_plan.toolsDigest === attempts[0].preparation.cache_plan.toolsDigest))
+      if (mode !== 'ptc') assert.ok(attempts.every(attempt => attempt.preparation.cache_plan.toolsDigest === attempts[0].preparation.cache_plan.toolsDigest))
       assert.equal(f.rows.find(call => call.capability_id === 'large').outcome, 'success')
     })
   }
@@ -518,12 +513,12 @@ test('automatic discovery keeps native tools stable in default PTC, fixed native
 test('fixed native disclosure does not authorize unloaded tools or expand when the PTC bridge loads', async t => {
   const steps = [
     ['large', {}],
-    ['capability_search', { query: 'programmatic_tool_run' }],
-    ['capability_search', { query: 'large' }],
+    ['capability_load', { capability_ids: ['programmatic_tool_run'] }],
+    ['capability_load', { capability_ids: ['large'] }],
     ['programmatic_tool_run', { program: 'return await tools.large({});' }]
   ]
-  const f = await fixture(t, '', { capability_search: 'read_only' }, 3000, {
-    nativeCapabilities: ['capability_search', 'large'], deferred: true, smallResult: true,
+  const f = await fixture(t, '', { capability_load: 'read_only' }, 3000, {
+    nativeCapabilities: ['capability_load', 'large'], deferred: true, smallResult: true,
     initiallyUnloaded: ['large', 'programmatic_tool_run'],
     async *stream({ requests }) {
       const step = steps[requests.length - 1]
@@ -533,7 +528,7 @@ test('fixed native disclosure does not authorize unloaded tools or expand when t
     }
   })
   assert.equal(f.requests.length, 5)
-  assert.deepEqual(f.requests[0].tools.map(tool => tool.id), ['capability_search', 'large', 'programmatic_tool_run'])
+  assert.deepEqual(f.requests[0].tools.map(tool => tool.id), ['capability_load', 'large', 'programmatic_tool_run'])
   for (const request of f.requests.slice(1)) assert.deepEqual(request.tools, f.requests[0].tools)
   const calls = f.rows.filter(call => call.capability_id === 'large')
   assert.equal(calls.length, 2)

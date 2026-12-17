@@ -210,10 +210,10 @@ test('Skills wait for all tool results and retain load order through search, ini
   const project = store.createProject('skill batch', [root])
   const task = store.createTask(project.id, 'skill batch')
   const session = store.createSession(project.id, task.id, 'skill batch')
-  const capabilities = { skill: 'read_only', capability_search: 'read_only', 'skill:a-first-id': 'read_only', 'skill:z-first-load': 'read_only' }
+  const capabilities = { skill: 'read_only', capability_load: 'read_only', 'skill:a-first-id': 'read_only', 'skill:z-first-load': 'read_only' }
   const create = loadedCapabilities => store.createAgent(project.id, { taskId: task.id, sessionId: session.id,
     name: 'reader', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities, loadedCapabilities })
-  const agent = create(['skill', 'capability_search'])
+  const agent = create(['skill', 'capability_load'])
   const kernel = new KernelAdapter(store, registry, {}, () => {}, async () => {}, async () => {})
   for (const capability of kernelCapabilities(kernel)) registry.register(capability)
   const context = new ContextEngine(store, registry)
@@ -223,7 +223,7 @@ test('Skills wait for all tool results and retain load order through search, ini
   const run = store.claimRun(project.id, agent.id)
   for (const pending of run.pending) store.consumePending(project.id, pending.id)
   const requests = [{ id: 'skill-load', name: 'skill', arguments: { name: 'z-first-load' } },
-    { id: 'skill-search', name: 'capability_search', arguments: { query: 'a-first-id' } }]
+    { id: 'skill-search', name: 'capability_load', arguments: { capability_ids: ['skill:a-first-id'] } }]
   store.appendToolCalls(project.id, agent.id, run.step.id, requests)
   const calls = requests.map((request, ordinal) => store.createCall(project.id, { workspaceId: store.defaultWorkspace(project.id).id, agentId: agent.id,
     stepId: run.step.id, source: 'llm', capabilityId: request.name, providerCallId: request.id, callOrdinal: ordinal,

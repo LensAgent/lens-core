@@ -22,14 +22,6 @@ const artifactIdentity = {
 const skillProperties = { instructions: text, base_directory: id, files: Type.Array(text), file_list_truncated: Type.Boolean() }
 export const skillOutput = ToolObject(skillProperties)
 
-const capability = ToolObject({
-  id, title: text, description: text, inputSchema: JsonObject, outputSchema: Type.Optional(JsonObject),
-  effect: StringEnum(['read_only', 'workspace_write', 'external', 'full']), adapterId: id,
-  loadMode: StringEnum(['eager', 'deferred']), outputLimitBytes: count,
-  defaultAssignment: Type.Optional(StringEnum(['all_new_agents', 'configured', 'none'])),
-  kind: Type.Optional(StringEnum(['tool', 'slash_command', 'skill']))
-})
-
 export const kernelOutputs = {
   history_search: ToolObject({
     matches: Type.Array(ToolObject({ context_item_id: id, source_id: nullableText, agent_id: id,
@@ -46,7 +38,8 @@ export const kernelOutputs = {
   artifact_read: ToolObject({ ...artifactIdentity, view: Type.Literal('range'), ...range }),
   artifact_search: ToolObject({ ...artifactIdentity, view: Type.Literal('search'), query: text,
     matches: Type.Array(ToolObject({ offset: count, text })), next_offset: nullableCount, has_more: Type.Boolean() }),
-  capability_search: ToolObject({ matches: Type.Array(capability), loaded: Type.Array(id),
+  capability_search: Type.Array(ToolObject({ id, title: text, description: text })),
+  capability_load: ToolObject({ loaded: Type.Array(id),
     effective_from: Type.Literal('next_eligible_model_attempt') }),
   skill: Type.Union([
     ToolObject({ skills: Type.Array(ToolObject({ name: id, title: text, description: text, loaded: Type.Boolean() })) }),

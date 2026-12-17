@@ -172,6 +172,19 @@ export class CapabilityRegistry {
 
   effect(capabilityId: string, argumentsValue: Json): EffectScope {
     const entry = this.#validated(capabilityId, argumentsValue)
+    if (capabilityId === 'programmatic_tool_run') {
+      const program = jsonRecord(argumentsValue)?.program
+      const levels: EffectScope[] = ['read_only', 'workspace_write', 'external', 'full']
+      let highest: EffectScope = 'read_only'
+      // Preflight literal accesses only. Computed calls still require independent admission.
+      if (typeof program === 'string') {
+        for (const match of program.matchAll(/\btools\s*(?:\.\s*(\w+)|\[\s*['"]([^'"]+)['"]\s*\])/gu)) {
+          const scope = this.find(match[1] ?? match[2] ?? '')?.effect
+          if (scope && levels.indexOf(scope) > levels.indexOf(highest)) highest = scope
+        }
+      }
+      return highest
+    }
     const effect = entry.effect?.(argumentsValue) ?? entry.definition.effect
     if (!entry.manifest.effectScopes.includes(effect)) fail('ADAPTER_INCOMPATIBLE', 503, `Adapter manifest ${entry.manifest.id} does not cover effect ${effect}.`)
     return effect
