@@ -296,6 +296,7 @@ export class AgentRuntime {
           await this.refreshCapabilities()
           signal.throwIfAborted()
           consumedPending.push(...this.store.consumePendingForStep(projectId, stepId))
+          this.store.deliverCallEvents(projectId, agentId)
           const agent = this.store.getAgent(projectId, agentId)
           const configSnapshot = this.config.current
           const modelReference = string(agent.model)
@@ -331,7 +332,7 @@ export class AgentRuntime {
             if (call.state === 'WAITING' && call.wait_reason === 'policy_review') await this.#reviewCall(projectId, call, signal)
             if (call.state === 'WAITING' && call.wait_reason === 'user_input') this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: agentId })
           }
-          await this.#executePartitions(projectId, callIds, signal)
+          await this.#executePartitions(projectId, callIds, sample, signal)
           this.store.yieldResults(projectId, agentId, callIds)
           stepId = string(this.store.continueRun(projectId, stepId).id)
         }
@@ -384,7 +385,7 @@ export class AgentRuntime {
       const searchPolicy = this.store.listCapabilities(projectId, string(agent.id)).find(entry => entry.capability_id === 'web_search')?.policy
       const nativeWebSearch = !sideQuestion && authorizeNativeSearch(configSnapshot.config, model, searchPolicy)
       if (nativeWebSearch) this.#authorizeModel(projectId, stepId, undefined, 'network.use')
-      const tools = manifestTools
+      const tools = manifestTools.map(withExecutionOptions)
       const reasoningEffort = resolveReasoningEffort(configSnapshot.config, model, string(agent.model_reasoning_effort))
       const maximumOutputTokens = configSnapshot.config.contextBudget?.outputReserveTokens ?? 4096
       const requestFrame = buildRequestFrame({
@@ -607,8 +608,10 @@ export class AgentRuntime {
         if (!sample.nativeCapabilities.includes(block.name)) fail('CAPABILITY_NOT_LOADED', 403, `Capability ${block.name} is not in the native request manifest.`)
         assignment = this.store.getCapabilityAssignment(projectId, string(agent.id), block.name)
         if (assignment.loaded !== true) fail('CAPABILITY_NOT_LOADED', 403, `Capability ${block.name} is not loaded.`)
-        effect = this.registry.effect(block.name, block.arguments)
-        claims = this.registry.claims(block.name, { projectId, workspaceId, workspacePaths, arguments: block.arguments })
+        const timeout = toolTimeout(block.arguments)
+        if (!Number.isSafeInteger(timeout)) fail('CALL_ARGUMENTS_INVALID', 400, 'timeout_ms must be an integer.')
+        effect = this.registry.effect(block.name, businessInput(block.arguments))
+        claims = this.registry.claims(block.name, { projectId, workspaceId, workspacePaths, arguments: businessInput(block.arguments) })
         policy = policyValue(assignment.policy)
         decision = decidePolicy(policy, effect)
       } catch (error) {
@@ -623,7 +626,7 @@ export class AgentRuntime {
           capabilityId: block.name,
           providerCallId: block.providerId,
           callOrdinal: block.ordinal,
-          arguments: block.arguments,
+          arguments: businessInput(block.arguments),
           effect: 'full',
           state: 'QUEUED'
         })
@@ -652,7 +655,7 @@ export class AgentRuntime {
         capabilityId: block.name,
         providerCallId: block.providerId,
         callOrdinal: block.ordinal,
-        arguments: block.arguments,
+        arguments: businessInput(block.arguments),
         ...(decision.state === 'WAITING' && !decision.autoReview ? { prompt: policyPrompt(block.name) } : {}),
         effect,
         policy,
@@ -705,7 +708,7 @@ export class AgentRuntime {
     }
   }
 
-  async #executePartitions(projectId: string, callIds: readonly string[], signal: AbortSignal): Promise<void> {
+  async #executePartitions(projectId: string, callIds: readonly string[], sample: Sample, signal: AbortSignal): Promise<void> {
     const partitions: string[][] = []
     let currentId: string | null = null
     for (const callId of callIds) {
@@ -721,8 +724,23 @@ export class AgentRuntime {
       for (const callId of partition) {
         if (this.store.getCall(projectId, callId).state === 'QUEUED') this.calls.dispatch(projectId, callId, signal)
       }
-      await this.calls.waitAll(projectId, partition, signal)
+      await Promise.all(partition.map(callId => {
+        const call = this.store.getCall(projectId, callId)
+        const block = sample.tools.find(tool => tool.ordinal === call.call_ordinal)
+        return this.#awaitCall(projectId, callId, toolTimeout(block?.arguments), signal)
+      }))
     }
+  }
+
+  async #awaitCall(projectId: string, callId: string, timeout: number, signal: AbortSignal): Promise<Json | undefined> {
+    const read = (): Document | undefined => {
+      const call = this.store.getCall(projectId, callId)
+      return call.state === 'TERMINAL' ? call : undefined
+    }
+    if (read()) return
+    if (timeout >= 0 && await this.store.waitForEvents([projectId], read, signal, Math.min(timeout, 2147483647))) return
+    const call = this.store.detachCall(projectId, callId)
+    if (call.state !== 'TERMINAL') return { call_id: callId, state: call.state ?? null, background: true }
   }
 
   async executeProgram(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
@@ -760,10 +778,10 @@ export class AgentRuntime {
           read: () => [...state.providerCalls.values()].some((id) => this.store.getCall(invocation.projectId, id).state === 'WAITING'),
           subscribe: (changed) => this.events.onProjectChange(invocation.projectId, changed)
         },
-        execute: async (capabilityId, args, ordinal, signal) => {
+        execute: async (capabilityId, args, ordinal, signal, timeout) => {
           const result = await this.#executePtcNested(invocation.projectId, state, {
             capabilityId, arguments: args, ordinal, providerCallId: `${invocation.callId}:${ordinal}`, parentProviderCallId: invocation.callId
-          }, signal)
+          }, signal, timeout)
           if (jsonObject(result) && Array.isArray(result.artifact_ids)) {
             for (const id of result.artifact_ids) {
               if (typeof id === 'string' && isImageMediaType(this.store.getArtifact(invocation.projectId, id).media_type)) imageArtifacts.add(id)
@@ -781,12 +799,12 @@ export class AgentRuntime {
       return { content, artifactReferences: images }
     } finally {
       for (const callId of state.providerCalls.values()) {
-        if (callId !== invocation.callId && this.store.getCall(invocation.projectId, callId).state !== 'TERMINAL') this.calls.cancel(invocation.projectId, callId)
+        if (callId !== invocation.callId && this.store.getCall(invocation.projectId, callId).delivery !== 'background' && this.store.getCall(invocation.projectId, callId).state !== 'TERMINAL') this.calls.cancel(invocation.projectId, callId)
       }
     }
   }
 
-  async #executePtcNested(projectId: string, state: PtcState, input: ModelToolBridgeInput, signal: AbortSignal): Promise<Json> {
+  async #executePtcNested(projectId: string, state: PtcState, input: ModelToolBridgeInput, signal: AbortSignal, timeout: number): Promise<Json> {
     if (signal.aborted) return { error_code: 'CALL_CANCELLED' }
     if (input.parentProviderCallId === undefined) return { error_code: 'POLICY_REQUIRES_DIRECT_CALL' }
     if (input.capabilityId === 'programmatic_tool_run' || !state.capabilityIds.includes(input.capabilityId)) {
@@ -853,7 +871,7 @@ export class AgentRuntime {
       if (decision?.autoReview === true) await this.#reviewCall(projectId, call, signal)
       if (this.store.getCall(projectId, callId).state === 'QUEUED') this.calls.dispatch(projectId, callId, signal)
     }
-    return this.#ptcResult(projectId, callId, signal)
+    return await this.#awaitCall(projectId, callId, timeout, signal) ?? this.#ptcResult(projectId, callId, signal)
   }
 
   async #ptcResult(projectId: string, callId: string, signal: AbortSignal): Promise<Json> {
@@ -1092,4 +1110,24 @@ function contextLimit(error: unknown): boolean {
 
 function jsonObject(value: Json | undefined): value is Readonly<Record<string, Json>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function businessInput(input: Json): Json {
+  if (!jsonObject(input) || !('timeout_ms' in input)) return input
+  const args = { ...input }
+  delete args.timeout_ms
+  return args
+}
+
+function toolTimeout(input?: Json): number {
+  if (!jsonObject(input) || !('timeout_ms' in input)) return 0
+  return typeof input.timeout_ms === 'number' ? input.timeout_ms : NaN
+}
+
+function withExecutionOptions(tool: ModelTool): ModelTool {
+  const properties = tool.inputSchema.properties
+  return { ...tool, inputSchema: { ...tool.inputSchema, properties: {
+    ...(jsonObject(properties) ? properties : {}),
+    timeout_ms: { type: 'integer', description: 'Wait only. Omitted/0 waits until done, positive waits up to ms, negative returns a background call_id immediately.' }
+  } } }
 }

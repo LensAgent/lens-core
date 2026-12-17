@@ -29,7 +29,7 @@ export async function storeOutput(projectId: string, output: CapabilityOutput, s
   for (const id of references) store.store.getArtifact(projectId, id)
   // Publish the complete body and attachments before making the Context preview. A failed save
   // must fail the Call, never publish a shortened result whose original cannot be retrieved.
-  const artifactIds = await store.save(projectId, artifacts)
+  const artifactIds = artifacts.length ? await store.save(projectId, artifacts) : []
   return {
     content: truncated
       ? `${tokenSlice(serialized, 2000, false)}\n\n[... result truncated; full content is stored in artifacts ...]\n\n${tokenSlice(serialized, 500, true)}`

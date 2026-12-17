@@ -14,7 +14,7 @@ export interface LocalProgram {
     read(): boolean
     subscribe(changed: () => void): () => void
   }
-  execute(capabilityId: string, args: Json, ordinal: number, signal: AbortSignal): Promise<Json>
+  execute(capabilityId: string, args: Json, ordinal: number, signal: AbortSignal, timeout: number): Promise<Json>
 }
 
 let activeWorkers = 0
@@ -90,7 +90,7 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
       refreshDeadline()
       worker.on('error', (error) => stop(error))
       worker.on('exit', (code) => { if (!isStopped()) failure('PTC_WORKER_EXIT', `Local program worker exited without a result (${code}).`) })
-      worker.on('message', (message: { type: string; id?: number; name?: string; arguments?: string; value?: string; error?: string }) => {
+      worker.on('message', (message: { type: string; timeout?: number; id?: number; name?: string; arguments?: string; value?: string; error?: string }) => {
         if (isStopped()) return
         if (message.type === 'notify') { input.notify?.(message.value ?? ''); return }
         if (message.type === 'error') { failure('PTC_EXECUTION_FAILED', message.error ?? 'Local program failed.'); return }
@@ -114,7 +114,7 @@ export async function runLocalProgram(input: LocalProgram): Promise<Json> {
         if (bridgeBytes > 32 * 1024 * 1024) { failure('PTC_BRIDGE_LIMIT', 'Program tool traffic exceeds 32 MiB; narrow tool queries.'); return }
         const execution = (async () => {
           try {
-            const output = await input.execute(name, JSON.parse(argumentsText) as Json, count - 1, controller.signal)
+            const output = await input.execute(name, JSON.parse(argumentsText) as Json, count - 1, controller.signal, message.timeout ?? 0)
             if (isStopped()) return
             const value = JSON.stringify(output)
             bridgeBytes += Buffer.byteLength(value)

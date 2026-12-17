@@ -2176,6 +2176,51 @@ export class Store {
     readonly authorization?: RunAuthority
   }): Document {
     const replay = input.ingress === undefined ? null : this.#ingressReplay(input.ingress)
+  async waitForEvents<T>(projectIds: readonly string[], read: () => T | undefined, signal: AbortSignal, waitMs?: number): Promise<T | undefined> {
+    const error = new Error('Wait elapsed')
+    try {
+      return await this.#events.waitFor(projectIds, read, signal, waitMs ? { ms: waitMs, error } : undefined)
+    } catch (cause) {
+      if (cause === error) return undefined
+      throw cause
+    }
+  }
+
+  detachCall(projectId: string, callId: string): Document {
+    return this.#write(projectId, refs(['call', callId]), () => {
+      this.#database.prepare("UPDATE calls SET delivery = 'background', revision = revision + 1 WHERE project_id = ? AND id = ? AND state != 'TERMINAL'")
+        .run(projectId, callId)
+      return this.getCall(projectId, callId)
+    })
+  }
+
+  isBackground(projectId: string, call: Document): boolean {
+    return call.delivery === 'background' || (typeof call.parent_call_id === 'string' &&
+      this.#callRow(projectId, call.parent_call_id).delivery === 'background')
+  }
+
+  // Deliver between complete provider exchanges only. This never schedules a Run.
+  deliverCallEvents(projectId: string, agentId: string): void {
+    const rows = this.#all(`SELECT c.id, c.capability_id, c.outcome, r.id AS result_id, r.content_json, r.error_code, r.error_message
+      FROM calls c JOIN results r ON r.call_id = c.id WHERE c.agent_id = ? AND c.project_id = ?
+      AND (c.delivery = 'background' OR (c.delivery = 'foreground' AND c.outcome IN ('interrupted','cancelled')))
+      ORDER BY r.created_at, r.rowid`, agentId, projectId)
+    if (!rows.length) return
+    const events = rows.map(row => {
+      const result = this.resultDocument(projectId, String(row.result_id))
+      const content = decodeJson(row.content_json)
+      const body = json(content)
+      return { call_id: row.id, capability_id: row.capability_id, outcome: row.outcome, result_id: row.result_id,
+        artifact_ids: result.artifact_ids, error_code: row.error_code, error_message: row.error_message === null ? null : decodeText(row.error_message),
+        ...(Buffer.byteLength(body) <= 4096 ? { content } : { preview: body.slice(0, 512), size_bytes: Buffer.byteLength(body) }) }
+    })
+    const ids = { messageId: id('message'), contextId: id('context'), turnGroupId: id('turn') }
+    this.#write(projectId, refs(['agent', agentId], ['context_item', ids.contextId]), () => {
+      this.#insertContextMessage(agentId, 'system', JSON.stringify({ tool_events: events }), ids, now(), 'ledger')
+      for (const row of rows) this.#database.prepare("UPDATE calls SET delivery = 'notified' WHERE id = ?").run(row.id)
+    })
+  }
+
     if (replay !== null) return replay
     const callId = id('call')
     const timestamp = now()
@@ -2520,7 +2565,7 @@ export class Store {
     if (call.state !== 'QUEUED') return 'inactive'
     if (typeof call.parent_call_id === 'string') {
       const parent = this.#callRow(projectId, call.parent_call_id)
-      if (parent.state !== 'RUNNING') fail('CALL_PARENT_INACTIVE', 409, 'The parent Call is no longer running.')
+      if (parent.state !== 'RUNNING' && call.delivery !== 'background') fail('CALL_PARENT_INACTIVE', 409, 'The parent Call is no longer running.')
       if (call.source !== 'program' || parent.capability_id !== 'programmatic_tool_run' ||
         typeof call.agent_id !== 'string' || typeof call.step_id !== 'string' || typeof call.attempt_id !== 'string' ||
         parent.agent_id !== call.agent_id || parent.step_id !== call.step_id || parent.attempt_id !== call.attempt_id) {
@@ -2541,7 +2586,7 @@ export class Store {
     if (partition.step_id !== call.step_id) fail('CALL_PARTITION_INVALID', 409, 'The Call does not belong to its partition Step.')
     const predecessor = this.#database.prepare(`SELECT 1 FROM calls c JOIN call_partitions p ON p.id = c.partition_id
       WHERE p.step_id = ? AND p.ordinal < ? AND c.parent_call_id IS NULL
-      AND c.attempt_id IS ? AND c.state != 'TERMINAL' LIMIT 1`)
+      AND c.attempt_id IS ? AND c.delivery = 'foreground' AND c.state != 'TERMINAL' LIMIT 1`)
       .get(partition.step_id, partition.ordinal, call.attempt_id ?? null)
     return predecessor === undefined ? 'ready' : 'blocked'
   }
@@ -2588,7 +2633,7 @@ export class Store {
     const resultId = id('result')
     const timestamp = now()
     return this.#write(projectId, refs(['call', callId], ['result', resultId]), () => {
-      const call = this.#callRow(projectId, callId)
+      this.#callRow(projectId, callId)
       const update = this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = ?, outcome_unknown = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'RUNNING'`)
         .run(outcome, timestamp, callId)
       if (update.changes !== 1) fail('CALL_STATE_CONFLICT', 409, 'The Call is not running.')
@@ -3298,6 +3343,7 @@ export class Store {
         .run(timestamp, stepId)
       if (update.changes !== 1) fail('STEP_STATE_CONFLICT', 409, 'The Step is already terminal.')
       const ordinal = this.#nextOrdinal('steps', 'run_id', runId)
+        if (this.isBackground(projectId, doc(call))) continue
       this.#database.prepare(`INSERT INTO steps(id, run_id, turn_group_id, ordinal, state, outcome, error_code, created_at, updated_at) VALUES (?, ?, ?, ?, 'RUNNING', NULL, NULL, ?, ?)`)
         .run(nextStepId, runId, step.turn_group_id, ordinal, timestamp, timestamp)
       this.#database.prepare(`UPDATE runs SET state = 'RUNNING', revision = revision + 1, updated_at = ? WHERE id = ?`).run(timestamp, runId)
@@ -3337,7 +3383,9 @@ export class Store {
 
   #insertResultContext(agentId: string, turnGroupId: string, call: Row, result: Row, timestamp: string, ordinal: number, groupOrdinal: number): string {
     const contextId = id('context')
-    const content = this.#resultContextContent(call, doc(result))
+    const content = call.delivery === 'background'
+      ? JSON.stringify({ call_id: call.id, state: call.state, background: true })
+      : this.#resultContextContent(call, doc(result))
     this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, tool_call_id, tool_name, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'result', ?, 'tool', ?, ?, ?, ?, 1, 0, 0, ?, ?)`)
       .run(contextId, agentId, turnGroupId, groupOrdinal, String(result.id), encodeText(content), call.provider_call_id, String(call.capability_id), ordinal, timestamp, timestamp)
     return contextId
@@ -3352,6 +3400,7 @@ export class Store {
       if (typeof metadata?.source_step_id !== 'string') continue
       const step = this.#database.prepare('SELECT s.*, t.project_id FROM steps s JOIN runs r ON r.id = s.run_id JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE s.id = ? AND r.agent_id = ? AND s.turn_group_id = ?').get(metadata.source_step_id, batch.agent_id, batch.turn_group_id) as Row | undefined
       if (step === undefined) continue
+        if (call.delivery === 'background') return { call, result: { id: callId } as Row }
       for (const [ordinal, tool] of contextToolCalls(decodeText(batch.content)).entries()) {
         if (this.#count('SELECT COUNT(*) AS count FROM calls WHERE step_id = ? AND provider_call_id = ? AND parent_call_id IS NULL', step.id, tool.id) > 0) continue
         const callId = id('call')
@@ -3451,7 +3500,7 @@ export class Store {
     return json(envelope)
   }
 
-  cancelAgent(projectId: string, agentId: string): readonly Document[] {
+  cancelAgent(projectId: string, agentId: string, includeBackground = true): readonly Document[] {
     const changes = [...refs(['agent', agentId]), ...this.#all("SELECT id FROM runs WHERE agent_id = ? AND state != 'TERMINAL'", agentId).map(row => ({ type: 'run', id: String(row.id) }))]
     return this.#write(projectId, changes, () => {
       this.getAgent(projectId, agentId)
@@ -3496,6 +3545,7 @@ export class Store {
     const results = this.#all('SELECT r.* FROM results r JOIN calls c ON c.id = r.call_id WHERE c.step_id = ? ORDER BY c.call_ordinal, c.id', stepId).map(doc)
     return {
       calls, results, step_id: stepId, attempt_id: attempt === undefined ? null : String(attempt.id),
+        if (!includeBackground && this.isBackground(projectId, doc(call))) continue
       attempt_state: attempt === undefined ? null : String(attempt.state),
       attempt_outcome: (attempt?.outcome as string | null | undefined) ?? null,
       assistant_message_id: message?.id ?? null, text: message?.content ?? '', thinking,
@@ -4125,8 +4175,8 @@ export class Store {
   #unsettledContextItems(agentId: string): readonly string[] {
     // Follow Result -> Call provenance, including copied results in forked histories.
     return this.#all(`SELECT i.id FROM context_items i LEFT JOIN results r ON r.id = i.source_id
-      LEFT JOIN calls c ON c.id = r.call_id WHERE i.agent_id = ? AND i.kind = 'result'
-      AND i.tool_call_id IS NOT NULL AND (c.id IS NULL OR c.state != 'TERMINAL'
+      LEFT JOIN calls c ON c.id = COALESCE(r.call_id, i.source_id) WHERE i.agent_id = ? AND i.kind = 'result'
+      AND i.tool_call_id IS NOT NULL AND (c.id IS NULL OR (c.state != 'TERMINAL' AND c.delivery = 'foreground')
         OR c.provider_call_id IS NULL OR c.provider_call_id != i.tool_call_id OR c.capability_id != i.tool_name)`, agentId).map((row) => String(row.id))
   }
 

@@ -12,7 +12,7 @@ function assertDatabaseFormat(database: Sqlite): boolean {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as readonly { readonly name: string }[]
   const version = database.pragma('user_version', { simple: true })
   if (tables.length === 0 && version === 0) return true
-  if (version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
+  if (version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13 && version !== 14 && version !== DATABASE_FORMAT_VERSION) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database uses an unsupported storage format. Use a new data directory and preserve the old database.')
   if (database.pragma('auto_vacuum', { simple: true }) !== 2) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'This database does not support incremental storage reclamation. Use a new data directory and preserve the old database.')
   const tableInfo = database.prepare('PRAGMA table_list').all() as readonly { readonly name: string; readonly strict: number }[]
   if (!tableInfo.some(entry => entry.name === 'storage_cold_scopes' && entry.strict === 1)) fail('DATABASE_FORMAT_UNSUPPORTED', 503, 'The database is missing cold scope ownership.')
@@ -91,6 +91,22 @@ export function openDatabase(root: string, file: string): Sqlite {
       }
       db.exec('CREATE INDEX IF NOT EXISTS ingress_response_retention ON ingress_requests(response_pruned_at, created_at)')
       db.exec('CREATE INDEX IF NOT EXISTS attempts_by_agent ON model_attempts(agent_id); CREATE INDEX IF NOT EXISTS attempts_by_model ON model_attempts(agent_id, kind, model); CREATE INDEX IF NOT EXISTS attempt_request_retention ON model_attempts(request_snapshot_state, state, updated_at); CREATE INDEX IF NOT EXISTS calls_by_attempt_state ON calls(attempt_id, state)')
+      if (!isNew && Number(db.pragma('user_version', { simple: true })) < 15) {
+        if (!db.prepare("SELECT 1 FROM pragma_table_info('calls') WHERE name = 'delivery'").get()) {
+          db.exec("ALTER TABLE calls ADD COLUMN delivery TEXT NOT NULL DEFAULT 'foreground' CHECK (delivery IN ('foreground','background','notified'))")
+        }
+        for (const [previous, next] of [['capability_search', 'capability_load'], ['subagent_wait', 'wait_agent'],
+          ['programmatic_tool_run', 'get_tool_result'], ['programmatic_tool_run', 'wait_tool'], ['programmatic_tool_run', 'cancel_tool']] as const) {
+          db.prepare(`INSERT OR IGNORE INTO capability_assignments(agent_id, capability_id, policy, assigned_at)
+            SELECT agent_id, ?, CASE WHEN ? IN ('capability_load','wait_agent') THEN policy ELSE 'read_only' END, assigned_at
+            FROM capability_assignments WHERE capability_id = ?`).run(next, next, previous)
+          db.prepare(`INSERT OR IGNORE INTO capability_loads(agent_id, capability_id, loaded_at)
+            SELECT agent_id, ?, loaded_at FROM capability_loads WHERE capability_id = ?`).run(next, previous)
+        }
+        for (const table of ['capability_loads', 'capability_assignments']) {
+          db.exec(`DELETE FROM ${table} WHERE capability_id IN ('read_pdf','revert_call','git_worktree_create','subagent_wait')`)
+        }
+      }
       db.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
     })()
     // Preserve existing checklist assignments; Todo wins, then update_todo, then update_plan.

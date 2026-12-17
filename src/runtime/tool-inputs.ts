@@ -43,6 +43,13 @@ export const kernelInputs = {
     offset, limit: matchLimit,
     sha256: Type.Optional(identifier('Expected SHA-256 from the previous page; rejects a different Artifact body.'))
   }),
+  wait_tool: ToolObject({
+    call_ids: Type.Array(identifier('Call ID'), { minItems: 1, uniqueItems: true }),
+    mode: Type.Optional(StringEnum(['any', 'all'])),
+    wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647 }))
+  }),
+  cancel_tool: ToolObject({ call_ids: Type.Array(identifier('Call ID'), { minItems: 1, uniqueItems: true }) }),
+  get_tool_result: ToolObject({ call_id: identifier('Call ID') }),
   capability_search: ToolObject({ query: identifier('Search terms for capabilities assigned to the current Agent. Results do not load tools.') }),
   capability_load: ToolObject({ capability_ids: Type.Array(identifier('Assigned capability ID.'), { minItems: 1, uniqueItems: true }) }),
   skill: ToolObject({ name: Type.Optional(identifier('Exact name from the available Skill list. Omit to list Skills.')) }),

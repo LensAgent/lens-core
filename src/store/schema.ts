@@ -1,5 +1,5 @@
 /** Version 14 retains explicitly selected community model metadata. */
-export const DATABASE_FORMAT_VERSION = 14
+export const DATABASE_FORMAT_VERSION = 15
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -292,6 +292,7 @@ CREATE TABLE IF NOT EXISTS calls (
   wait_reason TEXT CHECK (wait_reason IN ('user_input', 'policy_review')),
   outcome TEXT CHECK (outcome IN ('success', 'failed', 'cancelled', 'interrupted')),
   outcome_unknown INTEGER NOT NULL CHECK (outcome_unknown IN (0, 1)),
+  delivery TEXT NOT NULL DEFAULT 'foreground' CHECK (delivery IN ('foreground','background','notified')),
   auto_review_passed INTEGER CHECK (auto_review_passed IN (0, 1)),
   auto_review_json ANY CHECK (auto_review_json IS NULL OR typeof(auto_review_json) IN ('text', 'blob')),
   revision INTEGER NOT NULL CHECK (revision >= 0),

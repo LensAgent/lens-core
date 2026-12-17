@@ -128,12 +128,12 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
     }
   }
   const agents = new AgentRuntime(store, runtimeConfig, context, gateway, registry, calls, options.reviewer ?? {}, events, undefined, options.authorize)
-  const kernel = new KernelAdapter(store, registry, runtimeConfig, () => {}, async () => ({}), async () => ({}), invocation => agents.executeProgram(invocation))
+  const kernel = new KernelAdapter(store, registry, runtimeConfig, () => {}, async () => ({}), async () => ({}), invocation => agents.executeProgram(invocation), artifacts, (project, id) => calls.cancel(project, id))
   for (const capability of kernelCapabilities(kernel)) registry.register(capability)
   const definition = { id: 'large', title: 'Large', description: 'Large data', adapterId: 'test', effect: 'read_only', loadMode: options.deferred ? 'deferred' : 'eager', outputLimitBytes: 1, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
   registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: { id: 'test', execute: async () => ({ content: options.smallResult ? 'ok' : '中'.repeat(20000), ...(options.image ? { artifacts: [{ name: 'pixel.png', mediaType: 'image/png', bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jHn0AAAAASUVORK5CYII=', 'base64') }] } : {}) }) } })
   const slow = { ...definition, id: 'slow' }
-  registry.register({ definition: slow, manifest: capabilityManifest(slow), claims: () => [], adapter: { id: 'test', execute: async invocation => { await delay(10000, undefined, { signal: invocation.signal }); return { content: 'late' } } } })
+  registry.register({ definition: slow, manifest: capabilityManifest(slow), claims: () => [], adapter: { id: 'test', execute: async invocation => { await delay(options.slowMs ?? 10000, undefined, { signal: invocation.signal }); return { content: 'late' } } } })
   const assignment = { ask_user: 'read_only', slow: 'read_only', programmatic_tool_run: 'full_access', system_echo: 'read_only', large: 'read_only', ...policies }
   if (options.nativeOnly) delete assignment.programmatic_tool_run
   const agent = store.createAgent(project.id, { taskId: task.id, sessionId: session.id, name: 'test', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: assignment, loadedCapabilities: Object.keys(assignment).filter(id => !options.initiallyUnloaded?.includes(id)) })
@@ -155,7 +155,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   }
   assert.equal(store.getAgent(project.id, agent.id).state, 'IDLE')
   const rows = db.prepare('SELECT * FROM calls ORDER BY created_at, id').all()
-  return { db, store, project, agent, rows, requests }
+  return { db, store, project, agent, rows, requests, agents, calls }
 }
 
 test('actual Agent loop runs local PTC at concurrency one and yields only root selection', async t => {
@@ -547,4 +547,37 @@ test('LLM and nested PTC Calls resolve the Project default after Agent creation'
   assert.ok(f.rows.some(call => call.source === 'llm'))
   assert.ok(f.rows.some(call => call.source === 'program'))
   assert.ok(f.rows.every(call => call.workspace_id === inherited.id && call.outcome === 'success'))
+})
+
+for (const nested of [false, true]) test('background receipt survives Run completion, nested=' + nested, async t => {
+  const f = await fixture(t, '', {}, 3000, {
+    slowMs: 500,
+    async *stream({ requests }) {
+      if (requests.length === 1) yield { type: 'tool', ordinal: 0, id: 'async', name: nested ? 'programmatic_tool_run' : 'slow',
+        arguments: nested ? { program: 'return await tools.slow({}, {timeout_ms:-1});' } : { timeout_ms: 10 } }
+      else yield { type: 'text', text: 'finished' }
+      yield { type: 'end', reason: requests.length === 1 ? 'tool-calls' : 'stop' }
+    }
+  })
+  const slow = f.rows.find(row => row.capability_id === 'slow')
+  assert.equal(slow.delivery, 'background')
+  assert.equal(slow.state, 'RUNNING')
+  assert.ok(f.requests[1].messages.some(m => m.role === 'tool' && m.content.includes(slow.id)))
+  await f.calls.waitAll(f.project.id, [slow.id], globalThis.AbortSignal.timeout(2000))
+  assert.equal(f.store.getCall(f.project.id, slow.id).outcome, 'success')
+  f.store.enqueueMessage(f.project.id, f.agent.id, 'next')
+  f.agents.wake(f.project.id, f.agent.id)
+  for (let i = 0; i < 100 && f.requests.length < 3; i++) await delay(20)
+  assert.equal(f.requests[2]?.messages.filter(m => m.content.includes('tool_events') && m.content.includes('late')).length, 1)
+})
+
+test('nested wait, result reuse and batch cancellation at concurrency one', async t => {
+  const f = await fixture(t, `
+    const {call_id} = await tools.slow({}, {timeout_ms:-1})
+    const wait = await tools.wait_tool({call_ids:[call_id],wait_ms:5})
+    await tools.cancel_tool({call_ids:[call_id]})
+    const result = await tools.get_tool_result({call_id})
+    return [wait.content.timed_out, result.content.outcome]
+  `, {wait_tool:'read_only',cancel_tool:'read_only',get_tool_result:'read_only'})
+  assert.deepEqual(f.store.getCall(f.project.id, f.rows.find(r => r.source === 'llm').id).result.content.value, [true,'cancelled'])
 })

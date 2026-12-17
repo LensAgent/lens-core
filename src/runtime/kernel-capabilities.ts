@@ -33,7 +33,8 @@ export class KernelAdapter implements CapabilityAdapter {
     }, signal: AbortSignal) => Promise<Document>,
     readonly compactAgent: (projectId: string, agentId: string, focus: string | undefined, signal: AbortSignal, authorization?: RunAuthority) => Promise<Document>,
     readonly runProgram?: (invocation: CapabilityInvocation) => Promise<CapabilityOutput>,
-    readonly artifacts?: ArtifactStore
+    readonly artifacts?: ArtifactStore,
+    readonly cancelCall?: (projectId: string, callId: string) => void
   ) {}
 
   execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
@@ -50,6 +51,34 @@ export class KernelAdapter implements CapabilityAdapter {
     }
     const agentId = invocation.agentId
     if (agentId === null) fail('AGENT_REQUIRED', 409, 'This Capability requires an Agent.')
+    if (capabilityId === 'get_tool_result' || capabilityId === 'wait_tool' || capabilityId === 'cancel_tool') {
+      const { projectId, callId, signal } = invocation
+      const current = this.store.getCall(projectId, callId)
+      const status = (id: string): Document => {
+        const call = this.store.getCall(projectId, id)
+        if (call.agent_id !== agentId || id === callId || id === current.parent_call_id) {
+          fail('CALL_TARGET_INVALID', 403, 'Expected a different Call of this Agent.')
+        }
+        const result = object(call.result ?? {})
+        return { call_id: id, state: call.state ?? null, capability_id: call.capability_id ?? null,
+          outcome: call.outcome ?? null, outcome_unknown: call.outcome_unknown ?? false,
+          ...(typeof result.id === 'string' ? { result_id: result.id, content: jsonValue(result.content),
+            artifact_ids: this.store.resultDocument(projectId, result.id).artifact_ids ?? [],
+            error_code: jsonValue(result.error_code), error_message: jsonValue(result.error_message) } : {}) }
+      }
+      if (capabilityId === 'get_tool_result') return output(status(input.call_id))
+      const read = () => input.call_ids.map(status)
+      if (capabilityId === 'cancel_tool') {
+        if (!this.cancelCall) fail('RUNTIME_UNAVAILABLE', 503, 'Call cancellation unavailable.')
+        for (const call of read()) if (call.state !== 'TERMINAL') this.cancelCall(projectId, string(call.call_id))
+        return output({ calls: read() })
+      }
+      return this.store.waitForEvents([projectId], () => {
+        const all = read()
+        const ready = all.filter(call => call.state === 'TERMINAL')
+        return ready.length >= (input.mode === 'all' ? all.length : 1) ? ready : undefined
+      }, signal, input.wait_ms).then(calls => output({ calls: calls ?? read(), timed_out: calls === undefined }))
+    }
     if (capabilityId === 'capability_search' || capabilityId === 'capability_load') {
       const assigned = new Map(this.store.listCapabilities(invocation.projectId, agentId)
         .map(entry => [string(entry.capability_id), string(entry.policy)]))
@@ -196,6 +225,9 @@ export function kernelCapabilities(adapter: KernelAdapter): readonly RegisteredC
 
 const kernelOutputLimits: Readonly<Record<string, number>> = {
   programmatic_tool_run: 1048576, system_echo: 1048576, slash_command: 1048576
+  definition('wait_tool', 'Wait for Calls', 'Wait for this Agent’s call_ids, any (default) or all. wait_ms ends the wait without cancelling. content contains timed_out and calls with state, outcome, content and artifact_ids.', 'read_only'),
+  definition('cancel_tool', 'Cancel Calls', 'Cancel this Agent’s call_ids. content.calls lists final states and outcomes.', 'read_only'),
+  definition('get_tool_result', 'Read Call result', 'Read this Agent’s Call by ID. content includes state, outcome, result_id, content, artifact_ids and errors when available.', 'read_only'),
 }
 
 const definitions: readonly CapabilityDefinition[] = [
@@ -208,7 +240,7 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('skill', 'List or load Skill', 'List Skills available to the current Agent when name is omitted. Pass a listed name to load its complete instructions, appended after the complete tool exchange; relative resource paths are resolved from the base directory in those instructions. The returned file list is a sample. To browse all resources, use list_workspaces to select the owning Workspace and read_file to page each directory using cursor; file.read authorization and Workspace containment still apply. Loading persists across compaction and restart and takes effect from the next eligible model attempt. Loaded instructions keep their snapshot until explicitly unloaded and loaded again.', 'read_only'),
   definition('get_system_time', 'Get system time', 'Get the current Unix timestamp in milliseconds, UTC time (YYYY-MM-DDTHH:mm:ssZ), and local system time (YYYY-MM-DDTHH:mm:ss+HH:mm or -HH:mm). The local value contains only the UTC offset, without region or time-zone names.', 'read_only'),
   definition('sleep_milliseconds', 'Sleep for milliseconds', 'Wait for the requested fixed duration in milliseconds inside this tool call, then return the actual start and end Unix millisecond timestamps. The wait is cancellable. Zero returns immediately; maximum 2147483647 ms.', 'read_only'),
-  definition('programmatic_tool_run', 'Run local tool program', 'Run JavaScript or TypeScript locally with top-level await and return. Call await tools.<tool_id>(args), or tools["mcp:server/tool"](args); results contain outcome, content and error_code. Use Promise.all for independent calls. content is the JSON tool payload. Return selected data, text(value), image(artifact_id), notify(value) or exit(value). Agent memory across calls: store(key,json), load(key), remove(key), keys(). Only frozen, loaded tools are callable; recursive PTC is forbidden. No Node globals, imports, filesystem or network except via tools. Nested calls follow their own normal policy, approval and user-input flow; await them until resolved.', 'full'),
+  definition('programmatic_tool_run', 'Run local tool program', 'Run JavaScript or TypeScript locally with top-level await and return. Call await tools.<tool_id>(args, {timeout_ms}) with optional wait settings (omitted/0 unlimited, positive bounded, negative immediate background receipt {call_id,state}), or tools["mcp:server/tool"](args); results contain outcome, content and error_code. Use Promise.all for independent calls. content is the JSON tool payload. Return selected data, text(value), image(artifact_id), notify(value) or exit(value). Agent memory across calls: store(key,json), load(key), remove(key), keys(). Only frozen, loaded tools are callable; recursive PTC is forbidden. No Node globals, imports, filesystem or network except via tools. Nested calls follow their own normal policy, approval and user-input flow; await them until resolved.', 'full'),
   definition('system_echo', 'Echo', 'Return the supplied JSON input.', 'read_only'),
   definition('todo', 'Todo', 'Read your temporary execution checklist with no arguments, or replace it by passing items. Keep the original user goal, applicable constraints, remaining steps and progress in the items. The checklist is persisted across compaction and restart. Periodic reminders ask you to read and maintain it; its full contents are not automatically injected. Update it when the user changes direction; pass an empty list to clear it. This is a reminder, not new authority or proof of completion.', 'workspace_write'),
   definition('ask_user', 'Ask user', 'Pause until the user supplies an answer.', 'read_only'),

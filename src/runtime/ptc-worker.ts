@@ -42,11 +42,11 @@ function pump(): void {
 }
 
 try {
-  const call = vm.newFunction('__call', (name, args) => {
+  const call = vm.newFunction('__call', (name, args, timeout) => {
     const deferred = vm.newPromise()
     const id = sequence++
     pending.set(id, deferred)
-    port.postMessage({ type: 'call', id, name: vm.getString(name), arguments: vm.getString(args) })
+    port.postMessage({ type: 'call', id, timeout: vm.getNumber(timeout), name: vm.getString(name), arguments: vm.getString(args) })
     return deferred.handle
   })
   vm.setProp(vm.global, '__call', call)
@@ -77,7 +77,10 @@ try {
   vm.setProp(vm.global, '__state', bridge)
   bridge.dispose()
   const bootstrap = runWithBudget(() => vm.evalCode(`
-    const tools = (call => Object.freeze(Object.fromEntries(${JSON.stringify(input.capabilityIds)}.map(name => [name, async (args = {}) => JSON.parse(await call(name, JSON.stringify(args)))]))))(globalThis.__call);
+    const tools = (call => Object.freeze(Object.fromEntries(${JSON.stringify(input.capabilityIds)}.map(name => [name, async (args = {}, {timeout_ms = 0} = {}) => {
+      if (!Number.isSafeInteger(timeout_ms)) throw new TypeError(name + ': timeout_ms must be an integer');
+      return JSON.parse(await call(name, JSON.stringify(args), timeout_ms));
+    }]))))(globalThis.__call);
     const console = (log => Object.freeze({ log: (...args) => log(args.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ')) }))(globalThis.__log);
     const {store,load,remove,keys,notify,text,image,exit,finish} = ((bridge, log) => {
       const end = Symbol(), images = [];

@@ -139,7 +139,7 @@ export class EventBus {
   }
 
   /** Subscribe before reading committed state; undefined means the condition is still pending. */
-  waitFor<T>(projectId: string, read: () => T | undefined, signal: AbortSignal, timeout?: { readonly ms: number; readonly error: Error }): Promise<T> {
+  waitFor<T>(projectId: string | readonly string[], read: () => T | undefined, signal: AbortSignal, timeout?: { readonly ms: number; readonly error: Error }): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       signal.throwIfAborted()
       let settled = false
@@ -171,7 +171,9 @@ export class EventBus {
           fail(error)
         }
       }
-      const unsubscribe = this.onProjectChange(projectId, check, () => fail(new Error('Event bus closed.')))
+      const subscriptions = (typeof projectId === 'string' ? [projectId] : [...new Set(projectId)])
+        .map(project => this.onProjectChange(project, check, () => fail(new Error('Event bus closed.'))))
+      const unsubscribe = (): void => { for (const remove of subscriptions) remove() }
       signal.addEventListener('abort', abort, { once: true })
       if (timeout !== undefined) timer = setTimeout(() => fail(timeout.error), timeout.ms)
       check()

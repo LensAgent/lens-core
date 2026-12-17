@@ -30,7 +30,9 @@ export class CallRuntime {
     if (this.#closed) fail('CALL_RUNTIME_CLOSED', 503, 'The Call runtime is closed.')
     if (this.#running.has(callId)) return
     const controller = new AbortController()
-    const abort = (): void => controller.abort(parentSignal?.reason)
+    const abort = (): void => {
+      if (this.store.getCall(projectId, callId).delivery !== 'background') controller.abort(parentSignal?.reason)
+    }
     if (parentSignal?.aborted === true) abort()
     else parentSignal?.addEventListener('abort', abort, { once: true })
     this.#controllers.set(callId, controller)
@@ -87,7 +89,7 @@ export class CallRuntime {
         const parentId = call.parent_call_id
         unsubscribeParent = this.events.onProjectChange(projectId, () => {
           try {
-            if (this.store.getCall(projectId, parentId).state !== 'RUNNING') {
+            if (this.store.getCall(projectId, parentId).state !== 'RUNNING' && this.store.getCall(projectId, callId).delivery !== 'background') {
               this.#controllers.get(callId)?.abort(new Error('The parent Call stopped.'))
             }
           } catch (error) { this.#controllers.get(callId)?.abort(error) }
@@ -121,8 +123,11 @@ export class CallRuntime {
             this.#authorizeCall(projectId, current)
           })
         }
+        // A live command may itself hold the only available lease.
+        const control = capabilityId === 'terminal_command_run' && jsonObject(argumentsValue) &&
+          ('session_id' in argumentsValue || 'launch_call_id' in argumentsValue)
         try {
-          if (capabilityId === 'programmatic_tool_run' || capabilityId === 'subagent_wait') {
+          if (control || ['programmatic_tool_run', 'wait_agent', 'wait_tool', 'cancel_tool'].includes(capabilityId)) {
             // Coordinators must not occupy a tool lease while waiting for other work.
             start()
           } else {
@@ -148,7 +153,8 @@ export class CallRuntime {
           ...(continuation == null ? {} : { continuation }),
           workspacePaths,
           workspaceId: string(call.workspace_id),
-          ...(call.policy === 'full_access' ? { fullAccess: true } : {}),
+          ...(call.policy === 'full_access' || (control && call.source === 'user' && authorization?.permissions.includes('host.full_access'))
+            ? { fullAccess: true } : {}),
           signal: executionSignal
         }, validationArguments)
         const output = await (authorization === undefined ? execute() : ExecutorClient.withAuthority(authorization, execute))
@@ -158,7 +164,7 @@ export class CallRuntime {
         }
         if (this.store.getCall(projectId, callId).state !== 'RUNNING') return
         // Local program calls return their raw content to the program, not a Context preview.
-        const normalized = call.source === 'program' || capabilityId === 'programmatic_tool_run'
+        const normalized = call.source === 'program'
           ? (output.artifacts?.length ?? 0) + (output.artifactReferences?.length ?? 0) > 0
             ? await storeOutput(projectId, output, this.artifacts, false)
             : { content: output.content, artifacts: [], truncated: false }
