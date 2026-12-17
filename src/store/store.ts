@@ -3,7 +3,7 @@ import { assertContextBoundaries, assertContextTransition, boundaryMessages, con
 import { digest, id, json, jsonRecord, now } from '../core/codec.js'
 import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type ModelMessage, type ModelResponse, type Page, type ResultEnvelope } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
-import { estimateTokens } from '../runtime/tokenizer.js'
+import { estimateTokens, tokenSlice } from '../runtime/tokenizer.js'
 import { policyPrompt } from '../runtime/policy.js'
 import { activeContextItems } from '../core/context.js'
 import type { Sqlite } from './database.js'
@@ -2217,8 +2217,18 @@ export class Store {
       this.#callRow(projectId, call.parent_call_id).delivery === 'background')
   }
 
-  // Deliver between complete provider exchanges only. This never schedules a Run.
+  // A completion must never queue input or start a Run.
+  #idleCallEvents(call: Row, changes: EntityRef[]): void {
+    if (call.delivery === 'background' && typeof call.agent_id === 'string' && !this.#activeRunId(call.agent_id)) {
+      this.#deliverCallEvents(String(call.project_id), call.agent_id, changes)
+    }
+  }
+
   deliverCallEvents(projectId: string, agentId: string): void {
+    this.#deliverCallEvents(projectId, agentId)
+  }
+
+  #deliverCallEvents(projectId: string, agentId: string, changes?: EntityRef[]): void {
     const rows = this.#all(`SELECT c.id, c.capability_id, c.outcome, r.id AS result_id, r.content_json, r.error_code, r.error_message
       FROM calls c JOIN results r ON r.call_id = c.id WHERE c.agent_id = ? AND c.project_id = ?
       AND (c.delivery = 'background' OR (c.delivery = 'foreground' AND c.outcome IN ('interrupted','cancelled')))
@@ -2227,17 +2237,22 @@ export class Store {
     const events = rows.map(row => {
       const result = this.resultDocument(projectId, String(row.result_id))
       const content = decodeJson(row.content_json)
-      const body = json(content)
+      const body = typeof content === 'string' ? content : json(content)
+      const tokens = estimateTokens(body).expected
       return { call_id: row.id, capability_id: row.capability_id, outcome: row.outcome, result_id: row.result_id,
         artifact_ids: result.artifact_ids, error_code: row.error_code, error_message: row.error_message === null ? null : decodeText(row.error_message),
-        ...(Buffer.byteLength(body) <= 4096 ? { content } : { preview: body.slice(0, 512), size_bytes: Buffer.byteLength(body) }) }
+        ...(tokens <= 2000 ? { content } : { preview: tokenSlice(body, 256, false), estimated_tokens: tokens, size_bytes: Buffer.byteLength(body) }) }
     })
     const ids = { messageId: id('message'), contextId: id('context'), turnGroupId: id('turn') }
-    this.#write(projectId, refs(['agent', agentId], ['context_item', ids.contextId]), () => {
+    const entries = refs(['agent', agentId], ['context_item', ids.contextId])
+    const insert = (): void => {
       this.#insertContextMessage(agentId, 'user', JSON.stringify({ tool_events: events }), ids, now(), 'ledger',
         { tool_result_ids: rows.map(row => String(row.result_id)) })
       for (const row of rows) this.#database.prepare("UPDATE calls SET delivery = 'notified' WHERE id = ?").run(row.id)
-    })
+    }
+    if (!changes) return this.#write(projectId, entries, insert)
+    changes.push(...entries)
+    insert()
   }
 
   createPartition(projectId: string, stepId: string, mode: 'parallel' | 'serial'): Document {
@@ -2445,7 +2460,8 @@ export class Store {
   }
 
   decideCall(projectId: string, callId: string, decision: 'approve' | 'reject' | 'cancel', expectedRevision?: number): { readonly call: Document; readonly result: Document | null } {
-    return this.#write(projectId, refs(['call', callId]), () => {
+    const changes = [...refs(['call', callId])]
+    return this.#write(projectId, changes, () => {
       const current = this.#require('calls', callId)
       owned(current, 'project_id', projectId)
       if (expectedRevision !== undefined) this.#expect(current, expectedRevision)
@@ -2467,12 +2483,14 @@ export class Store {
         .run(timestamp, callId)
       this.#database.prepare(`INSERT INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at) VALUES (?, ?, ?, zstd_encode_text('{}'), ?, ?, ?)`)
         .run(resultId, callId, 'cancelled', decision === 'reject' ? 'CALL_REJECTED' : 'CALL_CANCELLED', encodeText(decision === 'reject' ? 'The user rejected the Call.' : 'The user cancelled the Call.'), timestamp)
+      this.#idleCallEvents(current, changes)
       return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
     })
   }
 
   answerCall(projectId: string, callId: string, expectedRevision: number, answer: Json): { readonly call: Document; readonly result: Document | null } {
-    return this.#write(projectId, refs(['call', callId]), () => {
+    const changes = [...refs(['call', callId])]
+    return this.#write(projectId, changes, () => {
       const current = this.#require('calls', callId)
       owned(current, 'project_id', projectId)
       this.#expect(current, expectedRevision)
@@ -2486,6 +2504,7 @@ export class Store {
         this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', wait_reason = NULL, outcome = 'cancelled', revision = revision + 1, updated_at = ? WHERE id = ?`).run(timestamp, callId)
         this.#database.prepare(`INSERT INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at) VALUES (?, ?, 'cancelled', zstd_encode_text('{}'), 'CALL_REJECTED', zstd_encode_text('The user rejected the Call.'), ?)`)
           .run(resultId, callId, timestamp)
+        this.#idleCallEvents(current, changes)
         return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
       }
       const nextContinuation = jsonRecord(prompt)?.kind === 'policy_approval' ? {} : { ...continuation, answer }
@@ -2611,7 +2630,9 @@ export class Store {
     const resultId = id('result')
     this.#database.prepare('INSERT OR IGNORE INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(resultId, call.id, outcome, encodeJson({ error_code: errorCode, error_message: detail, outcome_unknown: running }), errorCode, encodeText(detail), timestamp)
-    return [{ type: 'call', id: String(call.id) }, { type: 'result', id: resultId }]
+    const changes = [...refs(['call', String(call.id)], ['result', resultId])]
+    this.#idleCallEvents(call, changes)
+    return changes
   }
 
   callAdmission(projectId: string, callId: string): 'ready' | 'blocked' | 'inactive' {
@@ -2664,13 +2685,15 @@ export class Store {
   failQueuedCall(projectId: string, callId: string, errorCode: string, errorMessage: string | null, content: Json = {}): { readonly call: Document; readonly result: Document } {
     const resultId = id('result')
     const timestamp = now()
-    return this.#write(projectId, refs(['call', callId], ['result', resultId]), () => {
-      this.#callRow(projectId, callId)
+    const changes = [...refs(['call', callId], ['result', resultId])]
+    return this.#write(projectId, changes, () => {
+      const call = this.#callRow(projectId, callId)
       const update = this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = 'failed', wait_reason = NULL,
         outcome_unknown = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'QUEUED'`).run(timestamp, callId)
       if (update.changes !== 1) fail('CALL_STATE_CONFLICT', 409, 'Only a queued Call can fail without executing.')
       this.#database.prepare(`INSERT INTO results(id, call_id, outcome, content_json, error_code, error_message, created_at)
         VALUES (?, ?, 'failed', ?, ?, ?, ?)`).run(resultId, callId, encodeJson(content), errorCode, errorMessage === null ? null : encodeText(errorMessage), timestamp)
+      this.#idleCallEvents(call, changes)
       return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
     })
   }
@@ -2689,8 +2712,9 @@ export class Store {
   completeCall(projectId: string, callId: string, outcome: string, content: Json, errorCode: string | null = null, errorMessage: string | null = null, artifacts: readonly string[] = [], truncated = false, capture: 'complete' | 'partial' | 'unknown' = 'unknown', stored: 'full' | 'unknown' = 'unknown'): { readonly call: Document; readonly result: Document } {
     const resultId = id('result')
     const timestamp = now()
-    return this.#write(projectId, refs(['call', callId], ['result', resultId]), () => {
-      this.#callRow(projectId, callId)
+    const changes = [...refs(['call', callId], ['result', resultId])]
+    return this.#write(projectId, changes, () => {
+      const call = this.#callRow(projectId, callId)
       const update = this.#database.prepare(`UPDATE calls SET state = 'TERMINAL', outcome = ?, outcome_unknown = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'RUNNING'`)
         .run(outcome, timestamp, callId)
       if (update.changes !== 1) fail('CALL_STATE_CONFLICT', 409, 'The Call is not running.')
@@ -2699,6 +2723,7 @@ export class Store {
       this.#database.prepare('UPDATE results SET capture = ?, stored = ? WHERE id = ?').run(capture, stored, resultId)
       const link = this.#database.prepare('INSERT INTO result_artifacts(result_id, artifact_id) VALUES (?, ?)')
       for (const artifactId of artifacts) link.run(resultId, artifactId)
+      this.#idleCallEvents(call, changes)
       return { call: this.getCall(projectId, callId), result: doc(this.#require('results', resultId)) }
     })
   }
@@ -3389,6 +3414,7 @@ export class Store {
         .run(timestamp, agentId)
       this.#database.prepare(`UPDATE context_turn_groups SET state = ?, revision = revision + 1, completed_at = ? WHERE id = ? AND state = 'OPEN'`)
         .run(outcome === 'success' ? 'COMPLETE' : 'ABORTED', timestamp, step.turn_group_id)
+      this.#deliverCallEvents(projectId, agentId, changes)
       return { step: this.getStep(projectId, stepId), run: this.getRun(projectId, runId), agent: this.getAgent(projectId, agentId) }
     })
   }

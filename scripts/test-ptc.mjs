@@ -571,6 +571,11 @@ for (const nested of [false, true]) test('background receipt survives Run comple
   assert.ok(f.requests[1].messages.some(m => m.role === 'tool' && m.content.includes(slow.id)))
   await f.calls.waitAll(f.project.id, [slow.id], globalThis.AbortSignal.timeout(2000))
   assert.equal(f.store.getCall(f.project.id, slow.id).outcome, 'success')
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).state, 'IDLE')
+  assert.equal(f.requests.length, 2)
+  const event = JSON.parse(f.store.contextSource(f.project.id, f.agent.id).items.at(-1).content).tool_events[0]
+  assert.equal(event.call_id, slow.id)
+  assert.equal(event.content, 'late')
   f.store.enqueueMessage(f.project.id, f.agent.id, 'next')
   f.agents.wake(f.project.id, f.agent.id)
   for (let i = 0; i < 100 && f.requests.length < 3; i++) await delay(20)

@@ -390,6 +390,24 @@ test('history and Artifact tools retrieve omitted middle content without re-exec
   await assert.rejects(async () => read('artifact_read', { artifact_id: id, limit: 20000 }), { code: 'CAPABILITY_ARGUMENT_INVALID' })
 })
 
+test('background notifications inline up to 2000 estimated tokens per result', async t => {
+  const f = await fixture(t)
+  const values = ['a'.repeat(8000), '中'.repeat(2001)]
+  for (const value of values) {
+    const call = f.createCall()
+    f.store.startCall(f.project.id, call.id)
+    f.store.detachCall(f.project.id, call.id)
+    f.store.completeCall(f.project.id, call.id, 'success', value)
+  }
+  f.store.deliverCallEvents(f.project.id, f.agent.id)
+  const item = f.store.contextSource(f.project.id, f.agent.id).items.at(-1)
+  const [small, large] = JSON.parse(item.content).tool_events
+  assert.equal(small.content, values[0])
+  assert.equal(large.content, undefined)
+  assert.equal(large.estimated_tokens, 2001)
+  assert.equal(f.store.getResult(f.project.id, large.result_id).content, values[1])
+})
+
 test('background results grant Artifact access through visible delivery only', async t => {
   const f = await fixture(t)
   const { call } = await f.dispatch({ content: 'long'.repeat(30000) })
