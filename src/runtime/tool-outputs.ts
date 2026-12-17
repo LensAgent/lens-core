@@ -111,7 +111,8 @@ export const executorOutputs = {
     ToolObject({ path: id, count: Type.Optional(count) })
   ])), output_mode: StringEnum(['content', 'files', 'count']), truncation_reasons: truncationReasons,
     count, truncated: Type.Boolean(), gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
-  terminal_command_run: ToolObject({ exit_code: Type.Integer(), signal: text, stdout: text, stderr: text,
+  terminal_command_run: ToolObject({ session_id: id, running: Type.Boolean(), stdin_open: Type.Boolean(), cursor: text,
+    exit_code: Type.Integer(), signal: text, stdout: text, stderr: text,
     duration_ms: count, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean() }),
 } as const satisfies Record<keyof typeof executorInputs, TSchema>
 

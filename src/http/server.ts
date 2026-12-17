@@ -818,6 +818,31 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     // `createCall` answers the Runtime's flat row; CALL-02 is documented to answer a `CallSummary`.
     return reply.status(202).send({ data: dependencies.store.callSummary(project(request), stringValue(call.id)) })
   })
+  route('GET', '/api/v1/calls/:call_id/terminal', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const projectId = project(request), callId = param(request, 'call_id')
+    const call = dependencies.store.getCall(projectId, callId)
+    if (call.capability_id !== 'terminal_command_run' || !jsonObject(call.input) || typeof call.input.command !== 'string') {
+      fail('TERMINAL_REQUIRED', 400, 'Select a command launch Call.')
+    }
+    const authority = requestAuthority(request), owner = dependencies.store.callAuthority(projectId, callId)
+    if (!owner || !sameRunAuthority(owner, authority)) fail('RUN_AUTHORITY_CONFLICT', 403, 'The command belongs to a different authority.')
+    const workspaceId = stringValue(call.workspace_id)
+    const agentId = typeof call.agent_id === 'string' ? call.agent_id : null
+    const workspace = dependencies.store.getWorkspace(projectId, workspaceId)
+    const workspacePaths = Array.isArray(workspace.paths) ? workspace.paths.filter((entry): entry is string => typeof entry === 'string') : []
+    const executor = dependencies.executorRouter?.workspace(projectId, workspaceId) ?? dependencies.executor
+    const cursor = optionalText(query(request).cursor, 'cursor', 64)
+    const signal = clientSignal(request, reply)
+    const result = await projectExecutorOperation(() => executor.execute({
+      projectId, agentId, callId, workspaceId, workspacePaths, signal, authorization: authority,
+      ...(agentId === null ? {} : { taskId: stringValue(dependencies.store.getAgent(projectId, agentId).task_id) }),
+      fullAccess: call.policy === 'full_access', capabilityId: 'terminal_command_run',
+      arguments: { launch_call_id: callId, ...(cursor === undefined ? {} : { cursor }) }
+    }))
+    if (!jsonObject(result.content)) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Invalid session output.')
+    return { data: result.content.structured_content }
+  })
   route('GET', '/api/v1/calls/:call_id', (request) => ({ data: dependencies.store.callDetail(project(request), param(request, 'call_id')) }))
   // 02A `CallDecisionResponse` carries a `CallSummary`; the Store and the Runtime both answer the
   // flat Runtime row, so the projection happens here, at the wire boundary.
@@ -1619,6 +1644,7 @@ function objectSchema(properties: Readonly<Record<string, Json>>, required: read
 
 function parameters(method: string, path: string): Json {
   const result: Json[] = []
+  if (method === 'get' && path === '/api/v1/calls/:call_id/terminal') result.push({ name: 'cursor', in: 'query', required: false, schema: stringSchema })
   if (method === 'get' && path === '/api/v1/tasks/:task_id/audit') {
     result.push({ name: 'source', in: 'query', required: false, schema: { type: 'string', enum: ['core', 'executor'], default: 'core' } })
   }

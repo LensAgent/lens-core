@@ -31,7 +31,20 @@ async function fixture(t, mode) {
       observed.grants.push(call.request)
       reply(null, { grant_id: `grant-${++observed.installations}`, executor_boot_id: 'fixture-boot', ttl_ms: call.request.ttl_ms })
     }),
-    runCommand: handler('runCommand', (_call, reply) => {
+    runCommand: handler('runCommand', (call, reply) => {
+      if (mode === 'session') {
+        if (call.request.control) {
+          observed.control = call.request
+          observed.finish()
+          reply(null, { exit_code: 0, stdout: 'echo', session_id: call.request.session_id })
+        } else {
+          const metadata = new grpc.Metadata()
+          metadata.set('x-lens-session-id', call.request.session_id)
+          observed.finish = () => reply(null, { exit_code: 0, stdout: 'echo' })
+          call.sendMetadata(metadata)
+        }
+        return
+      }
       const first = observed.requests.filter(name => name === 'runCommand').length === 1
       if (mode === 'before' && first) {
         reply({ code: grpc.status.PERMISSION_DENIED, details: 'EXECUTOR_PRE_DISPATCH:GRANT_INVALID' })
@@ -57,10 +70,22 @@ async function fixture(t, mode) {
     callId: 'fixture-call', taskId: 'fixture-task', runId: 'fixture-run', projectId: 'fixture-project', agentId: 'fixture-agent',
     workspaceId: 'fixture-workspace', workspacePaths: [root], signal: new AbortController().signal,
     authorization: { clientId: 'fixture-user', authEpoch: 0, policyRevision: 1, permissions: ['process.execute'], projectIds: ['fixture-project'] },
-    capabilityId: 'terminal_command_run', arguments: { command: process.execPath, args: [], timeout_ms: 5000 }
+    capabilityId: 'terminal_command_run', arguments: { command: process.execPath, args: [], execution_limit_ms: 5000 }
   }
   return { client, invocation, observed, counter }
 }
+
+test('interactive command returns at spawn and accepts a separate control Call by launch ID', async t => {
+  const { client, invocation, observed } = await fixture(t, 'session')
+  const launch = await client.execute({ ...invocation, arguments: { command: 'echo', interactive: true } })
+  const session = launch.content.structured_content
+  assert.equal(session.running, true)
+  assert.notEqual(session.session_id, invocation.callId)
+  const result = await client.execute({ ...invocation, callId: 'next', arguments: { launch_call_id: invocation.callId, stdin: 'echo' } })
+  assert.equal(observed.control.session_id, session.session_id)
+  assert.equal(observed.control.stdin, 'echo')
+  assert.equal(result.content.structured_content.stdout, 'echo')
+})
 
 test('an authorization error returned after a command side effect never replays that command', async t => {
   const { client, invocation, observed, counter } = await fixture(t, 'after')
