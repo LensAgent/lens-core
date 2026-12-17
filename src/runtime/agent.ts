@@ -331,7 +331,6 @@ export class AgentRuntime {
           }
           for (const callId of callIds) {
             const call = this.store.getCall(projectId, callId)
-            if (call.state === 'WAITING' && call.wait_reason === 'policy_review') await this.#reviewCall(projectId, call, signal)
             if (call.state === 'WAITING' && call.wait_reason === 'user_input') this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: agentId })
           }
           await this.#executePartitions(projectId, callIds, sample, signal)
@@ -696,7 +695,7 @@ export class AgentRuntime {
     signal.throwIfAborted()
     authorize()
     const current = this.store.getCall(projectId, callId)
-    if (current.state !== 'WAITING' || current.wait_reason !== 'policy_review' || current.revision !== call.revision) return
+    if (current.state !== 'WAITING' || current.wait_reason !== 'policy_review' || current.revision !== call.revision && !(current.delivery === 'background' && current.revision === Number(call.revision) + 1)) return
     const latest = this.store.autoReviewContext(projectId, agentId)
     const latestAssignment = this.store.listCapabilities(projectId, agentId).find(entry => entry.capability_id === call.capability_id)
     if (this.config.current !== snapshot || JSON.stringify(assignment) !== JSON.stringify(latestAssignment) ||
@@ -708,6 +707,13 @@ export class AgentRuntime {
     if (review.status !== 'reviewed' || review.outcome !== 'allow') {
       this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_REVIEW_REQUIRED', entity_type: 'call', entity_id: callId, agent_id: agentId })
     }
+  }
+
+  #dispatchCall(projectId: string, callId: string, signal: AbortSignal): void {
+    const call = this.store.getCall(projectId, callId)
+    if (call.state === 'WAITING' && call.wait_reason === 'policy_review') {
+      this.calls.dispatch(projectId, callId, signal, reviewSignal => this.#reviewCall(projectId, call, reviewSignal))
+    } else if (call.state === 'QUEUED') this.calls.dispatch(projectId, callId, signal)
   }
 
   async #executePartitions(projectId: string, callIds: readonly string[], sample: Sample, signal: AbortSignal): Promise<void> {
@@ -724,7 +730,7 @@ export class AgentRuntime {
     }
     for (const partition of partitions) {
       for (const callId of partition) {
-        if (this.store.getCall(projectId, callId).state === 'QUEUED') this.calls.dispatch(projectId, callId, signal)
+        this.#dispatchCall(projectId, callId, signal)
       }
       await Promise.all(partition.map(callId => {
         const call = this.store.getCall(projectId, callId)
@@ -740,7 +746,13 @@ export class AgentRuntime {
       return call.state === 'TERMINAL' ? call : undefined
     }
     if (read()) return
-    if (timeout >= 0 && await this.store.waitForEvents([projectId], read, signal, Math.min(timeout, 2147483647))) return
+    if (timeout >= 0) {
+      const deadline = performance.now() + timeout
+      do {
+        const remaining = timeout === 0 ? 0 : Math.max(1, Math.ceil(deadline - performance.now()))
+        if (await this.store.waitForEvents([projectId], read, signal, Math.min(remaining, 2147483647))) return
+      } while (performance.now() < deadline)
+    }
     const call = this.store.detachCall(projectId, callId)
     if (call.state !== 'TERMINAL') return { call_id: callId, state: call.state ?? null, background: true }
   }
@@ -870,8 +882,7 @@ export class AgentRuntime {
       if (decision?.state === 'WAITING' && !decision.autoReview) {
         this.events.emit(projectId, this.store.stateRevision(), 'attention.required', { code: 'CALL_WAITING_USER', entity_type: 'call', entity_id: callId, agent_id: state.agent.id ?? null })
       }
-      if (decision?.autoReview === true) await this.#reviewCall(projectId, call, signal)
-      if (this.store.getCall(projectId, callId).state === 'QUEUED') this.calls.dispatch(projectId, callId, signal)
+      this.#dispatchCall(projectId, callId, signal)
     }
     return await this.#awaitCall(projectId, callId, timeout, signal) ?? this.#ptcResult(projectId, callId, signal)
   }

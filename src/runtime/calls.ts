@@ -26,7 +26,7 @@ export class CallRuntime {
     readonly authorize?: AuthorityValidator
   ) {}
 
-  dispatch(projectId: string, callId: string, parentSignal?: AbortSignal): void {
+  dispatch(projectId: string, callId: string, parentSignal?: AbortSignal, review?: (signal: AbortSignal) => Promise<void>): void {
     if (this.#closed) fail('CALL_RUNTIME_CLOSED', 503, 'The Call runtime is closed.')
     if (this.#running.has(callId)) return
     const controller = new AbortController()
@@ -36,7 +36,7 @@ export class CallRuntime {
     if (parentSignal?.aborted === true) abort()
     else parentSignal?.addEventListener('abort', abort, { once: true })
     this.#controllers.set(callId, controller)
-    const running = this.#execute(projectId, callId, controller.signal)
+    const running = this.#execute(projectId, callId, controller.signal, review)
       .catch((error: unknown) => {
         this.#failure ??= error
         this.#closed = true
@@ -78,10 +78,11 @@ export class CallRuntime {
     }
   }
 
-  async #execute(projectId: string, callId: string, signal: AbortSignal): Promise<void> {
+  async #execute(projectId: string, callId: string, signal: AbortSignal, review?: (signal: AbortSignal) => Promise<void>): Promise<void> {
     let acquired = false
     let unsubscribeParent: (() => void) | undefined
     try {
+      if (review) await review(signal)
       let call = this.store.getCall(projectId, callId)
       if (call.state !== 'QUEUED') return
       this.#authorizeCall(projectId, call)
@@ -127,7 +128,7 @@ export class CallRuntime {
         const control = capabilityId === 'terminal_command_run' && jsonObject(argumentsValue) &&
           ('session_id' in argumentsValue || 'launch_call_id' in argumentsValue)
         try {
-          if (control || ['programmatic_tool_run', 'wait_agent', 'wait_tool', 'cancel_tool'].includes(capabilityId)) {
+          if (control || ['programmatic_tool_run', 'wait_agent', 'wait_tool', 'cancel_tool', 'get_tool_result', 'subagent_interrupt'].includes(capabilityId)) {
             // Coordinators must not occupy a tool lease while waiting for other work.
             start()
           } else {
@@ -179,6 +180,8 @@ export class CallRuntime {
       let current = this.store.getCall(projectId, callId)
       if (signal.aborted) {
         this.store.interruptCall(projectId, callId, 'CALL_CANCELLED', 'The Call was stopped and will not be resumed.')
+      } else if (current.state === 'WAITING' && current.wait_reason === 'policy_review') {
+        this.store.interruptCall(projectId, callId, errorCode(error), 'Review could not be completed.')
       } else if (current.state === 'QUEUED') {
         this.store.failQueuedCall(projectId, callId, errorCode(error), error instanceof Error ? error.message : String(error),
           schemaFailureContent(error) ?? (current.capability_id === 'programmatic_tool_run' || current.source === 'program'

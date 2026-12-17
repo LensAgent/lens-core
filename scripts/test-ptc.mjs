@@ -605,3 +605,15 @@ for (const kill of [false, true]) test('Run interrupt respects background choice
   assert.equal(f.store.getAgent(f.project.id, f.agent.id).state, 'IDLE')
   assert.ok(f.store.contextSource(f.project.id, f.agent.id).items.some(item => item.content.includes('interrupted_by')))
 })
+
+test('background PTC child waits for automatic approval after the program exits', async t => {
+  const gate = Promise.withResolvers()
+  const f = await fixture(t, 'return await tools.system_echo({value:1}, {timeout_ms:-1})',
+    { system_echo: 'auto_approve' }, 3000, { reviewer: { review: () => gate.promise } })
+  const child = f.rows.find(row => row.source === 'program')
+  assert.equal(child.state, 'WAITING')
+  assert.equal(child.delivery, 'background')
+  gate.resolve({ status: 'reviewed', risk_level: 'low', user_authorization: 'high', outcome: 'allow', rationale: 'Allowed' })
+  await f.calls.waitAll(f.project.id, [child.id], globalThis.AbortSignal.timeout(2000))
+  assert.equal(f.store.getCall(f.project.id, child.id).outcome, 'success')
+})
