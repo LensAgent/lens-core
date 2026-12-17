@@ -387,6 +387,22 @@ test('history and Artifact tools retrieve omitted middle content without re-exec
   await assert.rejects(async () => read('artifact_read', { artifact_id: id, limit: 20000 }), { code: 'CAPABILITY_ARGUMENT_INVALID' })
 })
 
+test('background results grant Artifact access through visible delivery only', async t => {
+  const f = await fixture(t)
+  const { call } = await f.dispatch({ content: 'long'.repeat(30000) })
+  f.db.prepare("UPDATE calls SET delivery = 'background' WHERE id = ?").run(call.id)
+  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: f.agent.session_id,
+    name: 'other', model: 'test/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
+  f.store.deliverCallEvents(f.project.id, f.agent.id)
+  const item = f.store.contextSource(f.project.id, f.agent.id).items.at(-1)
+  const [event] = JSON.parse(item.content).tool_events
+  const args = { artifact_id: event.artifact_ids[0], limit: 10 }
+  assert.equal((await reader(f).call('artifact_read', args)).content, 'longlonglo')
+  await assert.rejects(async () => reader(f, other.id).call('artifact_read', args), { code: 'ARTIFACT_NOT_ACCESSIBLE' })
+  f.db.prepare('UPDATE context_items SET visible = 0 WHERE id = ?').run(item.id)
+  await assert.rejects(async () => reader(f).call('artifact_read', args), { code: 'ARTIFACT_NOT_ACCESSIBLE' })
+})
+
 test('history visibility and Artifact grants are enforced for reads and searches', async t => {
   const f = await fixture(t)
   const { call } = await f.dispatch({ content: 'secret'.repeat(10000) })

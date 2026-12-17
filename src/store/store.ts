@@ -2220,7 +2220,8 @@ export class Store {
     })
     const ids = { messageId: id('message'), contextId: id('context'), turnGroupId: id('turn') }
     this.#write(projectId, refs(['agent', agentId], ['context_item', ids.contextId]), () => {
-      this.#insertContextMessage(agentId, 'system', JSON.stringify({ tool_events: events }), ids, now(), 'ledger')
+      this.#insertContextMessage(agentId, 'user', JSON.stringify({ tool_events: events }), ids, now(), 'ledger',
+        { tool_result_ids: rows.map(row => String(row.result_id)) })
       for (const row of rows) this.#database.prepare("UPDATE calls SET delivery = 'notified' WHERE id = ?").run(row.id)
     })
   }
@@ -2758,13 +2759,16 @@ export class Store {
   getAgentArtifact(projectId: string, agentId: string, artifactId: string): Document {
     this.getAgent(projectId, agentId)
     const artifact = this.getArtifact(projectId, artifactId)
-    const linked = this.#database.prepare(`SELECT 1 FROM context_items ci
-      JOIN result_artifacts ra ON ra.result_id = ci.source_id
-      WHERE ci.agent_id = ? AND ci.kind = 'result' AND ci.visible = 1 AND ra.artifact_id = ? LIMIT 1`).get(agentId, artifactId)
-    if (linked === undefined) fail('ARTIFACT_NOT_ACCESSIBLE', 404, 'Artifact is not referenced by this Agent visible history.')
     const captures = this.#all(`SELECT DISTINCT r.capture FROM results r JOIN result_artifacts ra ON ra.result_id = r.id
-      JOIN context_items ci ON ci.source_id = r.id AND ci.kind = 'result'
-      WHERE ci.agent_id = ? AND ci.visible = 1 AND ra.artifact_id = ?`, agentId, artifactId).map((row) => row.capture)
+      WHERE ra.artifact_id = ? AND EXISTS (
+        SELECT 1 FROM context_items ci WHERE ci.agent_id = ? AND ci.visible = 1 AND (
+          (ci.kind = 'result' AND ci.source_id = r.id) OR
+          (ci.kind = 'message' AND ci.metadata_json IS NOT NULL AND r.id IN (
+            SELECT value FROM json_each(zstd_decode_text(ci.metadata_json), '$.tool_result_ids')
+          ))
+        )
+      )`, artifactId, agentId).map(row => row.capture)
+    if (!captures.length) fail('ARTIFACT_NOT_ACCESSIBLE', 404, 'Artifact is not referenced by this Agent visible history.')
     return { ...artifact, capture: captures.includes('partial') ? 'partial' : captures.includes('unknown') ? 'unknown' : 'complete' }
   }
 
@@ -4098,7 +4102,7 @@ export class Store {
 
   #insertContextMessage(
     agentId: string,
-    role: 'system',
+    role: 'system' | 'user',
     content: string,
     ids: { readonly messageId: string; readonly contextId: string; readonly turnGroupId: string },
     timestamp: string,
