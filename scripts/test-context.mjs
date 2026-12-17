@@ -159,27 +159,6 @@ test('Todo edits reject an in-flight stale compact candidate', async t => {
   }), { code: 'REVISION_CONFLICT' })
 })
 
-test('legacy checklist config and assignments migrate without losing data', async t => {
-  const f = await fixture(t)
-  const config = structuredClone(baseline)
-  config.roles.agent.capabilities = ['update_plan', 'update_todo']
-  config.policyPresets.Write.capabilities = { update_plan: 'ask', update_todo: 'workspace_write' }
-  const migrated = new ConfigRuntime('.').parse(JSON.stringify(config))
-  assert.deepEqual(migrated.roles.agent.capabilities, ['todo'])
-  assert.deepEqual(migrated.policyPresets.Write.capabilities, { todo: 'workspace_write' })
-  const items = [{ step: 'legacy goal', status: 'pending' }]
-  f.store.updateTodo(f.project.id, f.agent.id, items)
-  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'update_plan', 'ask', 'now')").run(f.agent.id)
-  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'update_todo', 'workspace_write', 'now')").run(f.agent.id)
-  f.db.prepare("INSERT INTO capability_loads VALUES (?, 'update_plan', 'now')").run(f.agent.id)
-  await f.reopen()
-  assert.deepEqual(f.store.listCapabilities(f.project.id, f.agent.id), [{ capability_id: 'todo', policy: 'workspace_write', loaded: true }])
-  assert.deepEqual(f.store.getTodo(f.project.id, f.agent.id).items, items)
-  assert.ok(!f.prepare().messages.some(m => m.content.includes('legacy goal')))
-  await f.reopen()
-  assert.equal(f.store.listCapabilities(f.project.id, f.agent.id).length, 1)
-})
-
 test('MCP assignments require both role selection and current discovery', async t => {
   const f = await fixture(t)
   const tool = { id: 'mcp:localmath/double', defaultAssignment: 'configured', loadMode: 'deferred', effect: 'external' }

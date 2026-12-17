@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { parse } from 'jsonc-parser'
-import { ConfigRuntime } from '../src/config/runtime.ts'
 import { openDatabase } from '../src/store/database.ts'
 import { Store } from '../src/store/store.ts'
 import { EventBus } from '../src/runtime/events.ts'
@@ -72,89 +71,6 @@ async function fixture(t) {
     }
   }
 }
-
-test('opening an existing database removes retired language server assignments and loads', async t => {
-  const f = await fixture(t)
-  const { project } = f.scope
-  f.store.replaceCapabilities(project.id, f.source.id,
-    { lsp_request: 'ask', read_file: 'read_only' }, ['lsp_request', 'read_file'])
-  await f.reopen()
-  assert.deepEqual(f.store.listCapabilities(project.id, f.source.id),
-    [{ capability_id: 'read_file', policy: 'read_only', loaded: true }])
-  assert.deepEqual(f.db.pragma('foreign_key_check'), [])
-})
-
-test('version 15 terminal owners gain the session list once', async t => {
-  const f = await fixture(t)
-  f.store.replaceCapabilities(f.scope.project.id, f.source.id, { terminal_command_run: 'ask' }, [])
-  f.db.pragma('user_version = 15')
-  await f.reopen()
-  const assigned = () => f.store.listCapabilities(f.scope.project.id, f.source.id).find(row => row.capability_id === 'list_terminal_sessions')
-  assert.deepEqual(assigned(), { capability_id: 'list_terminal_sessions', policy: 'read_only', loaded: true })
-  f.store.replaceCapabilities(f.scope.project.id, f.source.id, { terminal_command_run: 'ask' }, [])
-  await f.reopen()
-  assert.equal(assigned(), undefined)
-})
-
-test('wait tool renames preserve assigned policies, explicit native lists and loaded state', async t => {
-  const config = structuredClone(baseline)
-  config.roles.agent.capabilities = ['subagent_wait', 'wait_agent', 'wait_tool']
-  config.localPtc = { timeoutMs: 3000, maxToolCalls: 8, nativeCapabilities: ['wait_agent', 'wait_tool'] }
-  config.policyPresets.Write.capabilities = { wait_tool: 'ask', wait_agent: 'ask', wait_agents: 'read_only' }
-  const parsed = new ConfigRuntime('.').parse(JSON.stringify(config))
-  assert.deepEqual(parsed.roles.agent.capabilities, ['wait_agents', 'wait_tools'])
-  assert.deepEqual(parsed.localPtc.nativeCapabilities, parsed.roles.agent.capabilities)
-  assert.deepEqual(parsed.policyPresets.Write.capabilities, { wait_tools: 'ask', wait_agents: 'read_only' })
-  const f = await fixture(t)
-  f.store.replaceCapabilities(f.scope.project.id, f.source.id, { wait_tool: 'ask', wait_agent: 'read_only' }, ['wait_agent'])
-  await f.reopen()
-  assert.deepEqual(f.store.listCapabilities(f.scope.project.id, f.source.id), [
-    { capability_id: 'wait_agents', policy: 'read_only', loaded: true },
-    { capability_id: 'wait_tools', policy: 'ask', loaded: false }
-  ])
-})
-
-test('legacy messaging configuration and persisted assignments migrate while retaining policies', async t => {
-  const config = structuredClone(baseline)
-  config.roles.agent.capabilities = ['subagent_message', 'subagent_broadcast']
-  delete config.policyPresets.Write.capabilities.agents_send_messages
-  config.policyPresets.Write.capabilities.subagent_message = 'ask'
-  config.policyPresets.Write.capabilities.subagent_broadcast = 'full_access'
-  const parsed = new ConfigRuntime('.').parse(JSON.stringify(config))
-  assert.deepEqual(parsed.roles.agent.capabilities, ['agents_send_messages'])
-  assert.equal(parsed.policyPresets.Write.capabilities.agents_send_messages, 'ask')
-  assert.equal(parsed.policyPresets.Write.capabilities.subagent_message, undefined)
-  assert.equal(parsed.policyPresets.Write.capabilities.subagent_broadcast, undefined)
-  config.policyPresets.Write.capabilities.agents_send_messages = 'workspace_write'
-  assert.equal(new ConfigRuntime('.').parse(JSON.stringify(config)).policyPresets.Write.capabilities.agents_send_messages, 'workspace_write')
-
-  const f = await fixture(t)
-  f.store.replaceCapabilities(f.scope.project.id, f.source.id,
-    { subagent_message: 'ask', subagent_broadcast: 'full_access' }, ['subagent_message', 'subagent_broadcast'])
-  const assignedAt = '2020-01-01T00:00:00.000Z'
-  const loadedAt = '2020-01-02T00:00:00.000Z'
-  f.db.prepare('UPDATE capability_assignments SET assigned_at = ? WHERE agent_id = ?').run(assignedAt, f.source.id)
-  f.db.prepare('UPDATE capability_loads SET loaded_at = ? WHERE agent_id = ?').run(loadedAt, f.source.id)
-  await f.reopen()
-  assert.deepEqual(f.db.prepare('SELECT capability_id, policy, assigned_at FROM capability_assignments WHERE agent_id = ? ORDER BY capability_id').all(f.source.id), [
-    { capability_id: 'agents_send_messages', policy: 'ask', assigned_at: assignedAt },
-    { capability_id: 'list_agents', policy: 'read_only', assigned_at: assignedAt },
-    { capability_id: 'list_sessions', policy: 'read_only', assigned_at: assignedAt }
-  ])
-  assert.deepEqual(f.db.prepare('SELECT capability_id, loaded_at FROM capability_loads WHERE agent_id = ? ORDER BY capability_id').all(f.source.id), [
-    { capability_id: 'agents_send_messages', loaded_at: loadedAt },
-    { capability_id: 'list_agents', loaded_at: assignedAt },
-    { capability_id: 'list_sessions', loaded_at: assignedAt }
-  ])
-  f.store.replaceCapabilities(f.scope.project.id, f.source.id, { agents_send_messages: 'ask' }, ['agents_send_messages'])
-  await f.reopen()
-  assert.deepEqual(f.store.listCapabilities(f.scope.project.id, f.source.id), [
-    { capability_id: 'agents_send_messages', policy: 'ask', loaded: true }
-  ])
-  for (const capabilityId of ['subagent_message', 'subagent_broadcast']) {
-    await assert.rejects(f.invoke(capabilityId, {}), { code: 'CAPABILITY_NOT_FOUND' })
-  }
-})
 
 test('agent messages support one or several explicit recipients and wake same-session parents and siblings', async t => {
   const f = await fixture(t)

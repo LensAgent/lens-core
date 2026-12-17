@@ -511,6 +511,11 @@ CREATE INDEX IF NOT EXISTS calls_by_project ON calls(project_id, state, created_
 CREATE INDEX IF NOT EXISTS context_by_agent ON context_items(agent_id, ordinal);
 CREATE INDEX IF NOT EXISTS messages_by_agent_time ON messages(agent_id, created_at);
 CREATE INDEX IF NOT EXISTS calls_by_agent_time ON calls(agent_id, updated_at);
+CREATE INDEX IF NOT EXISTS ingress_response_retention ON ingress_requests(response_pruned_at, created_at);
+CREATE INDEX IF NOT EXISTS attempts_by_agent ON model_attempts(agent_id);
+CREATE INDEX IF NOT EXISTS attempts_by_model ON model_attempts(agent_id, kind, model);
+CREATE INDEX IF NOT EXISTS attempt_request_retention ON model_attempts(request_snapshot_state, state, updated_at);
+CREATE INDEX IF NOT EXISTS calls_by_attempt_state ON calls(attempt_id, state);
 CREATE INDEX IF NOT EXISTS attempts_by_agent_time ON model_attempts(agent_id, updated_at);
 CREATE INDEX IF NOT EXISTS steps_by_run_time ON steps(run_id, updated_at);
 

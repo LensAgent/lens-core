@@ -78,7 +78,7 @@ export class ConfigRuntime {
     const previous = this.#snapshot
     const fileDigest = hash(source)
     if (previous?.fileDigest === fileDigest && previous.error === null) return previous
-    const candidate = this.#parse(source, true)
+    const candidate = this.parse(source)
     const config = previous === undefined ? candidate : effective(previous.config, candidate)
     const next: ConfigSnapshot = {
       config,
@@ -101,53 +101,13 @@ export class ConfigRuntime {
   }
 
   parse(source: string): HarnessConfig {
-    return this.#parse(source, false)
-  }
-
-  #parse(source: string, fromDisk: boolean): HarnessConfig {
     const errors: ParseError[] = []
     const document = parse(source, errors, { allowTrailingComma: true }) as unknown
-    // Older installation templates included this section even with no servers configured.
-    if (fromDisk && typeof document === 'object' && document !== null && 'lspServers' in document) {
-      delete document.lspServers
-    }
     if (errors.length > 0 || !this.#validate(document)) {
       fail('CONFIG_INVALID', 400, 'The configuration is invalid.', { issues: issues(errors, this.#validate.errors) })
     }
     const semantic = semanticIssues(document)
     if (semantic.length > 0) fail('CONFIG_INVALID', 400, 'The configuration is invalid.', { issues: semantic })
-    // Normalize existing installations without exposing aliases for retired capabilities.
-    const retired = new Set(['compact', 'lsp_request', 'subagent_broadcast', 'read_pdf', 'git_worktree_create', 'revert_call'])
-    const rename = (id: string): string => id === 'subagent_wait' || id === 'wait_agent' ? 'wait_agents'
-      : id === 'wait_tool' ? 'wait_tools' : id === 'subagent_message' ? 'agents_send_messages'
-      : id === 'slash_command_list' || id === 'slash_command_run' ? 'slash_command' : id === 'update_plan' || id === 'update_todo' ? 'todo' : id
-    const normalize = (ids: string[]): string[] => [...new Set(ids.filter(id => !retired.has(id)).map(rename))]
-    if (document.localPtc?.nativeCapabilities) document.localPtc.nativeCapabilities = normalize(document.localPtc.nativeCapabilities)
-    for (const role of Object.values(document.roles)) {
-      role.capabilities = normalize(role.capabilities)
-      if (role.capabilities.includes('terminal_command_run') && !role.capabilities.includes('list_terminal_sessions')) {
-        role.capabilities.push('list_terminal_sessions')
-      }
-    }
-    for (const preset of Object.values(document.policyPresets)) {
-      const policies = preset.capabilities
-      const previous = policies.update_todo ?? policies.update_plan
-      if (policies.todo === undefined && previous !== undefined) policies.todo = previous
-      const slashPolicy = policies.slash_command_run ?? policies.slash_command_list
-      if (policies.slash_command === undefined && slashPolicy !== undefined) policies.slash_command = slashPolicy
-      if (policies.agents_send_messages === undefined && policies.subagent_message !== undefined) policies.agents_send_messages = policies.subagent_message
-      delete policies.subagent_message
-      for (const legacy of ['wait_agent', 'subagent_wait', 'wait_tool']) {
-        const policy = policies[legacy]
-        if (policy !== undefined) policies[rename(legacy)] ??= policy
-        Reflect.deleteProperty(policies, legacy)
-      }
-      for (const id of retired) Reflect.deleteProperty(policies, id)
-      delete policies.slash_command_list
-      delete policies.slash_command_run
-      delete policies.update_plan
-      delete policies.update_todo
-    }
     return document
   }
 

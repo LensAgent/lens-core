@@ -39,8 +39,7 @@ const restore = database.transaction(() => {
     for (const row of rows) {
       if (typeof row !== 'object' || row === null || Array.isArray(row)) throw new Error(`Event Log row ${table} is invalid.`)
       const rowRecord = row as Readonly<Record<string, Json>>
-      // Version 3 snapshots contain the retired Agent binding; Calls retain their historical Workspace.
-      const columns = Object.keys(rowRecord).filter(column => table !== 'agents' || column !== 'workspace_id')
+      const columns = Object.keys(rowRecord)
       if (columns.length === 0) throw new Error(`Event Log table ${table} contains an empty row.`)
       if (columns.some((column) => !allowedColumns.has(column))) throw new Error(`Event Log table ${table} contains an unknown column.`)
       database.prepare(`INSERT INTO ${table}(${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`).run(...columns.map((column) => {
