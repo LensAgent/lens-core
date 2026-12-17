@@ -192,7 +192,10 @@ export class CallRuntime {
         const normalized = await storeOutput(projectId, output, this.artifacts, call.source !== 'program')
         if (this.store.getCall(projectId, callId).state === 'RUNNING') {
           const outcome = output.outcome ?? 'success'
-          this.store.completeCall(projectId, callId, outcome, normalized.content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
+          const content = capabilityId === 'terminal_command_run' && normalized.truncated && jsonObject(output.content)
+            ? { session_id: string(output.content.session_id), cursor: output.content.cursor ?? null, preview: normalized.content }
+            : normalized.content
+          this.store.completeCall(projectId, callId, outcome, content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
           for (const record of output.terminalRecords ?? []) this.#recordTerminal(projectId, string(call.agent_id), record)
         }
         return

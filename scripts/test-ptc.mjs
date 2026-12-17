@@ -572,6 +572,32 @@ test('LLM and nested PTC Calls resolve the Project default after Agent creation'
   assert.ok(f.rows.every(call => call.workspace_id === inherited.id && call.outcome === 'success'))
 })
 
+for (const nested of [false, true]) test('terminal background receipts identify the launch session, nested=' + nested, async t => {
+  const gate = Promise.withResolvers()
+  const f = await fixture(t, '', { terminal_command_run: 'full_access' }, 3000, {
+    beforeRun({ registry }) {
+      const definition = { id: 'terminal_command_run', title: 'Shell', description: 'Shell', adapterId: 'test',
+        effect: 'full', loadMode: 'eager', outputLimitBytes: 1024, inputSchema: { type: 'object' } }
+      registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [],
+        adapter: { id: 'test', execute: () => gate.promise } })
+    },
+    async *stream({ requests }) {
+      if (requests.length === 1) yield { type: 'tool', ordinal: 0, id: 'launch',
+        name: nested ? 'programmatic_tool_run' : 'terminal_command_run',
+        arguments: nested ? { program: 'return await tools.terminal_command_run({command:"pwd"}, {timeout_ms:0})' }
+          : { command: 'pwd', timeout_ms: 5 } }
+      else yield { type: 'text', text: 'done' }
+      yield { type: 'end', reason: requests.length === 1 ? 'tool-calls' : 'stop' }
+    }
+  })
+  gate.resolve({ content: 'done' })
+  const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content)
+  const receipt = nested ? result.content.value : result
+  assert.equal(receipt.background, true)
+  assert.equal(receipt.call_id, f.rows.find(row => row.capability_id === 'terminal_command_run').id)
+  assert.match(receipt.session_id, /^[0-9a-f]{64}$/u)
+})
+
 for (const nested of [false, true]) test('background receipt survives Run completion, nested=' + nested, async t => {
   const f = await fixture(t, '', {}, 3000, {
     slowMs: 500,

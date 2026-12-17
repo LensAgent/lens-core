@@ -6,6 +6,7 @@ import type { EventBus } from '../runtime/events.js'
 import { estimateTokens, tokenSlice } from '../runtime/tokenizer.js'
 import { policyPrompt } from '../runtime/policy.js'
 import { isWaitTool } from '../runtime/time.js'
+import { backgroundReceipt } from '../core/call-receipt.js'
 import { activeContextItems } from '../core/context.js'
 import type { Sqlite } from './database.js'
 import type { AutoReviewResult, ReviewContext } from '../contracts/review.js'
@@ -3508,7 +3509,7 @@ export class Store {
   #insertResultContext(agentId: string, turnGroupId: string, call: Row, result: Row, timestamp: string, ordinal: number, groupOrdinal: number): string {
     const contextId = id('context')
     const content = call.delivery === 'background'
-      ? JSON.stringify({ call_id: call.id, state: call.state, background: true })
+      ? JSON.stringify(backgroundReceipt(doc(call)))
       : this.#resultContextContent(call, doc(result))
     this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, tool_call_id, tool_name, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, ?, 'result', ?, 'tool', ?, ?, ?, ?, 1, 0, 0, ?, ?)`)
       .run(contextId, agentId, turnGroupId, groupOrdinal, String(result.id), encodeText(content), call.provider_call_id, String(call.capability_id), ordinal, timestamp, timestamp)

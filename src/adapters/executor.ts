@@ -1,4 +1,5 @@
 import { estimateTokens } from '../runtime/tokenizer.js'
+import { commandSessionId } from '../core/call-receipt.js'
 import { executorOutputs } from '../runtime/tool-outputs.js'
 import { structuredOutput } from '../runtime/tool-schema.js'
 import { executorInputs } from '../runtime/tool-inputs.js'
@@ -589,7 +590,7 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('glob', 'Glob files', 'Find Workspace files by one or more patterns with *, **, ?, [a-z] and {a,b}. Excludes win. truncation_reasons identifies result or byte limits. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read.', 'read_only'),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read. Default content gives matching lines and optional context rows, with 1-based line and optional UTF-16 column. files gives paths, count gives per-path matching line counts. glob and include select files by any pattern, exclude wins. multiline matches across lines, invert_match selects untouched lines. before_context and after_context override context. max_results counts hits or files. See truncation_reasons for result, byte or scan limits.', 'read_only'),
   definition('list_terminal_sessions', 'List terminal sessions', 'List running and recently finished commands for this Agent in the active Workspace. Includes launch Call, script preview, Shell, cwd, start time, duration, limits, unread bytes, cursor, input availability, truncation and exit status. Use session_id with terminal_command_run to read or stop a process.', 'read_only'),
-  definition('terminal_command_run', 'Run command', 'Run a complete script using shell_executable_path from the Workspace Shell list. interactive returns a live session_id with piped stdin. Reuse session_id or launch_call_id without command to read output, write stdin, send eof or stop. Pass the last cursor to acknowledge consumed stdout/stderr and read the next page. Follow has_more even after exit. cursor_expired means earlier output is no longer available. While running, exit_code is -1. Execution limits still apply.', 'full'),
+  definition('terminal_command_run', 'Run command', 'Run a complete script using shell_executable_path from the Workspace Shell list. Background receipts include session_id even before spawn. Interactive launches return after spawn with piped stdin. Reuse session_id or launch_call_id without command to read output, write stdin, send eof or stop. Pass the last cursor to acknowledge consumed stdout/stderr and read the next page. Follow has_more even after exit. cursor_expired means earlier output is no longer available. While running, exit_code is -1. Execution limits still apply.', 'full'),
 ]
 
 function claims(capabilityId: string): readonly ResourceClaim[] {
@@ -682,10 +683,6 @@ function bounded(value: string, field: string): string {
   const bytes = Buffer.byteLength(value, 'utf8')
   if (bytes > contentLimitBytes) fail('CALL_ARGUMENTS_INVALID', 422, `${field} is ${bytes} bytes, above the ${contentLimitBytes} byte limit for a single Call.`)
   return value
-}
-
-function commandSessionId(callId: string): string {
-  return createHash('sha256').update(coreBootId).update(callId).digest('hex')
 }
 
 function processResult(content: Json): CapabilityOutput {

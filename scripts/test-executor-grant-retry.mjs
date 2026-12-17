@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { backgroundReceipt } from '../src/core/call-receipt.ts'
 import { test } from 'node:test'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -101,6 +102,8 @@ test('interactive command returns at spawn and accepts a separate control Call b
   assert.equal(observed.launch.shell_executable_path, '/bin/sh')
   await assert.rejects(client.execute({ ...invocation, arguments: { session_id: session.session_id, stdin: '界'.repeat(1501) } }), { code: 'INVALID_INPUT' })
   assert.notEqual(session.session_id, invocation.callId)
+  const receipt = backgroundReceipt({ id: invocation.callId, capability_id: invocation.capabilityId, input: invocation.arguments, state: 'QUEUED' })
+  assert.equal(session.session_id, receipt.session_id)
   const result = await client.execute({ ...invocation, callId: 'next', agentInitiated: true, arguments: { launch_call_id: invocation.callId, stdin: 'echo' } })
   assert.equal(observed.control.session_id, session.session_id)
   assert.equal(observed.control.stdin, 'echo')

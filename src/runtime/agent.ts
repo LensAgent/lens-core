@@ -3,6 +3,7 @@ import { schemaFailureContent } from './tool-schema-errors.js'
 import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { programTools } from './ptc-types.js'
 import { isWaitTool } from './time.js'
+import { backgroundReceipt } from '../core/call-receipt.js'
 import { runLocalProgram } from './ptc.js'
 import { jsonValue } from '../core/codec.js'
 import { fail, LensError, type EffectScope, type Json, type ModelMessage, type ModelResponse, type ModelTool, type ModelToolBridgeInput, type CapabilityInvocation, type CapabilityOutput, type Policy } from '../core/domain.js'
@@ -773,7 +774,7 @@ export class AgentRuntime {
     }
     if (read()) return
     const call = this.store.detachCall(projectId, callId)
-    if (call.state !== 'TERMINAL') return { call_id: callId, state: call.state ?? null, background: true }
+    if (call.state !== 'TERMINAL') return backgroundReceipt(call)
   }
 
   async executeProgram(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
