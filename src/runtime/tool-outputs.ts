@@ -60,6 +60,7 @@ export const kernelOutputs = {
   todo: ToolObject({ items: Type.Array(kernelInputs.todo.properties.items.items), revision: count,
     agent_id: Type.Optional(id), updated_at: Type.Optional(text) }),
   ask_user: ToolObject({ answer: JsonValue }),
+  subagent_interrupt: ToolObject({ agent_id: id, cancel_background: Type.Boolean() }),
   subagent_create: ToolObject({ agent: document, message: nullableDocument, pending: nullableDocument, run: document }),
   agents_send_messages: ToolObject({ deliveries: Type.Array(ToolObject({
     agent_id: id, session_id: id, project_id: id, message_id: id, run_id: id, wake_requested: Type.Boolean()

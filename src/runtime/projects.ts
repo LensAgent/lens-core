@@ -154,7 +154,8 @@ export class ProjectRuntimes {
       (targetProjectId, agentId, focus, signal, authorization) => this.get(targetProjectId).agents.compactFromTool(targetProjectId, agentId, focus, signal, authorization),
       (invocation) => agents.executeProgram(invocation),
       this.artifacts,
-      (project, id) => calls.cancel(project, id)
+      (project, id) => calls.cancel(project, id),
+      (project, target, background, source) => agents.cancel(project, target, background, source)
     )
     for (const capability of kernelCapabilities(kernel)) registry.register(capability)
     const definitionsDigest = (): string => digest(JSON.parse(JSON.stringify(registry.list())) as Json)

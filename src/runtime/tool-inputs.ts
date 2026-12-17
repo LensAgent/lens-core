@@ -80,6 +80,7 @@ export const kernelInputs = {
     multi_select: Type.Optional(Type.Boolean({ description: 'Allow selecting several choices. Omit for false.' }))
   }, { allOf: [{ if: { properties: { allow_freeform: { const: false } }, required: ['allow_freeform'] },
     then: { required: ['options'], properties: { options: { minItems: 1 } } } }] }),
+  subagent_interrupt: ToolObject({ agent_id: identifier('Direct child Agent ID'), cancel_background: Type.Optional(Type.Boolean()) }),
   subagent_create: ToolObject({
     name: identifier('Display name for the child Agent in the current Task.'),
     forkContext: StringEnum(['full', 'compact', 'none'], {

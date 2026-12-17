@@ -150,7 +150,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
     : { clientId: options.authorization.clientId, key: 'program', operation: 'message', digest: 'program', authorization: options.authorization })
   agents.wake(project.id, agent.id)
   for (let i = 0; i < 500 && store.getAgent(project.id, agent.id).state !== 'IDLE'; i++) {
-    await options.tick?.({ db, store, project, agent, calls })
+    await options.tick?.({ db, store, project, agent, calls, agents })
     await delay(20)
   }
   assert.equal(store.getAgent(project.id, agent.id).state, 'IDLE')
@@ -580,4 +580,28 @@ test('nested wait, result reuse and batch cancellation at concurrency one', asyn
     return [wait.content.timed_out, result.content.outcome]
   `, {wait_tool:'read_only',cancel_tool:'read_only',get_tool_result:'read_only'})
   assert.deepEqual(f.store.getCall(f.project.id, f.rows.find(r => r.source === 'llm').id).result.content.value, [true,'cancelled'])
+})
+
+for (const kill of [false, true]) test('Run interrupt respects background choice ' + kill, async t => {
+  let stopped = false
+  const f = await fixture(t, '', {}, 3000, {
+    slowMs: 500,
+    async *stream({ requests }) {
+      yield { type: 'tool', ordinal: 0, id: 'call-' + requests.length, name: requests.length === 1 ? 'slow' : 'ask_user',
+        arguments: requests.length === 1 ? { timeout_ms: -1 } : { question: 'continue?' } }
+      yield { type: 'end', reason: 'tool-calls' }
+    },
+    tick({ db, project, agents, agent }) {
+      if (!stopped && db.prepare("SELECT 1 FROM calls WHERE capability_id='ask_user' AND state!='TERMINAL'").get()) {
+        stopped = true
+        agents.cancel(project.id, agent.id, kill)
+      }
+    }
+  })
+  assert.ok(stopped)
+  const slow = f.rows.find(row => row.capability_id === 'slow')
+  await f.calls.waitAll(f.project.id, [slow.id], globalThis.AbortSignal.timeout(2000))
+  assert.equal(f.store.getCall(f.project.id, slow.id).outcome, kill ? 'cancelled' : 'success')
+  assert.equal(f.store.getAgent(f.project.id, f.agent.id).state, 'IDLE')
+  assert.ok(f.store.contextSource(f.project.id, f.agent.id).items.some(item => item.content.includes('interrupted_by')))
 })

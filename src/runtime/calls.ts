@@ -234,7 +234,8 @@ export class CallRuntime {
     const permissions: AccessPermission[] = []
     if (typeof call.step_id === 'string') permissions.push('run.start')
     if (call.policy === 'full_access' && capability.id !== 'programmatic_tool_run') permissions.push('host.full_access')
-    if (capability.id === 'terminal_command_run') permissions.push('process.execute')
+    if (capability.id === 'subagent_interrupt') permissions.push('project.read', 'run.cancel')
+    else if (capability.id === 'terminal_command_run') permissions.push('process.execute')
     else if (capability.adapterId === 'executor') permissions.push(call.effect === 'read_only' ? 'file.read' : 'file.write')
     else if (capability.adapterId === 'web' || capability.adapterId.startsWith('mcp:')) permissions.push('network.use')
     else if (capability.id === 'programmatic_tool_run') permissions.push('run.start')

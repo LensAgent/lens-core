@@ -127,12 +127,14 @@ export class AgentRuntime {
     this.#running.set(key, running)
   }
 
-  cancel(projectId: string, agentId: string): void {
+  cancel(projectId: string, agentId: string, includeBackground = true, source = 'user'): void {
+    this.#wakeRequested.delete(projectId + ':' + agentId)
     for (const callId of this.store.activeCallIds(projectId, agentId)) {
       const call = this.store.getCall(projectId, callId)
-      if (call.state !== 'TERMINAL') this.calls.cancel(projectId, callId)
+      if (call.state !== 'TERMINAL' && (includeBackground || !this.store.isBackground(projectId, call))) this.calls.cancel(projectId, callId)
     }
-    this.store.cancelAgent(projectId, agentId)
+    this.store.cancelAgent(projectId, agentId, includeBackground, source)
+    this.store.deliverCallEvents(projectId, agentId)
     this.#controllers.get(`${projectId}:${agentId}`)?.abort(new Error('Agent cancelled.'))
     this.#compactions.get(`${projectId}:${agentId}`)?.controller.abort(new LensError('COMPACTION_CANCELLED', 409, 'Compaction was cancelled.'))
   }

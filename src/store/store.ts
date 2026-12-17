@@ -2180,44 +2180,6 @@ export class Store {
     })
   }
 
-  createPartition(projectId: string, stepId: string, mode: 'parallel' | 'serial'): Document {
-    const partitionId = id('partition')
-    return this.#write(projectId, refs(['call_partition', partitionId]), () => {
-      this.getStep(projectId, stepId)
-      const ordinal = this.#nextOrdinal('call_partitions', 'step_id', stepId)
-      this.#database.prepare('INSERT INTO call_partitions(id, step_id, ordinal, mode, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(partitionId, stepId, ordinal, mode, now())
-      return doc(this.#require('call_partitions', partitionId))
-    })
-  }
-
-  listPartitions(projectId: string, stepId: string, options: PageOptions): Page<Document> {
-    this.getStep(projectId, stepId)
-    return this.#page('SELECT * FROM call_partitions WHERE step_id = ?', [stepId], options, 'ordinal ASC, id ASC')
-  }
-
-  createCall(projectId: string, input: {
-    readonly workspaceId: string
-    readonly agentId?: string
-    readonly stepId?: string
-    readonly attemptId?: string
-    readonly partitionId?: string
-    readonly parentCallId?: string
-    readonly source: 'user' | 'llm' | 'program'
-    readonly capabilityId: string
-    readonly providerCallId?: string
-    readonly callOrdinal?: number
-    readonly arguments: Json
-    readonly prompt?: Json
-    readonly effect: string
-    readonly policy?: string
-    readonly state: 'WAITING' | 'QUEUED'
-    readonly waitReason?: string
-    readonly autoReviewPassed?: boolean
-    readonly ingress?: IngressCommand
-    readonly authorization?: RunAuthority
-  }): Document {
-    const replay = input.ingress === undefined ? null : this.#ingressReplay(input.ingress)
   async waitForEvents<T>(projectIds: readonly string[], read: () => T | undefined, signal: AbortSignal, waitMs?: number): Promise<T | undefined> {
     const error = new Error('Wait elapsed')
     try {
@@ -2263,6 +2225,44 @@ export class Store {
     })
   }
 
+  createPartition(projectId: string, stepId: string, mode: 'parallel' | 'serial'): Document {
+    const partitionId = id('partition')
+    return this.#write(projectId, refs(['call_partition', partitionId]), () => {
+      this.getStep(projectId, stepId)
+      const ordinal = this.#nextOrdinal('call_partitions', 'step_id', stepId)
+      this.#database.prepare('INSERT INTO call_partitions(id, step_id, ordinal, mode, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(partitionId, stepId, ordinal, mode, now())
+      return doc(this.#require('call_partitions', partitionId))
+    })
+  }
+
+  listPartitions(projectId: string, stepId: string, options: PageOptions): Page<Document> {
+    this.getStep(projectId, stepId)
+    return this.#page('SELECT * FROM call_partitions WHERE step_id = ?', [stepId], options, 'ordinal ASC, id ASC')
+  }
+
+  createCall(projectId: string, input: {
+    readonly workspaceId: string
+    readonly agentId?: string
+    readonly stepId?: string
+    readonly attemptId?: string
+    readonly partitionId?: string
+    readonly parentCallId?: string
+    readonly source: 'user' | 'llm' | 'program'
+    readonly capabilityId: string
+    readonly providerCallId?: string
+    readonly callOrdinal?: number
+    readonly arguments: Json
+    readonly prompt?: Json
+    readonly effect: string
+    readonly policy?: string
+    readonly state: 'WAITING' | 'QUEUED'
+    readonly waitReason?: string
+    readonly autoReviewPassed?: boolean
+    readonly ingress?: IngressCommand
+    readonly authorization?: RunAuthority
+  }): Document {
+    const replay = input.ingress === undefined ? null : this.#ingressReplay(input.ingress)
     if (replay !== null) return replay
     const callId = id('call')
     const timestamp = now()
@@ -3347,6 +3347,7 @@ export class Store {
         .run(outcome, errorCode, errorMessage === null ? null : encodeText(errorMessage), timestamp, stepId)
       const hasPending = this.#count('SELECT COUNT(*) AS count FROM pending_messages WHERE agent_id = ?', agentId) > 0
       for (const call of this.#all("SELECT c.* FROM calls c JOIN steps s ON s.id = c.step_id WHERE s.run_id = ? AND c.state != 'TERMINAL'", runId)) {
+        if (this.isBackground(projectId, doc(call))) continue
         changes.push(...this.#interruptCall(call, errorCode ?? 'RUN_ENDED', errorMessage ?? 'The Run ended before this Call completed.', timestamp))
       }
       changes.push(...this.#recoverResultContext(timestamp, agentId))
@@ -3385,7 +3386,6 @@ export class Store {
         .run(timestamp, stepId)
       if (update.changes !== 1) fail('STEP_STATE_CONFLICT', 409, 'The Step is already terminal.')
       const ordinal = this.#nextOrdinal('steps', 'run_id', runId)
-        if (this.isBackground(projectId, doc(call))) continue
       this.#database.prepare(`INSERT INTO steps(id, run_id, turn_group_id, ordinal, state, outcome, error_code, created_at, updated_at) VALUES (?, ?, ?, ?, 'RUNNING', NULL, NULL, ?, ?)`)
         .run(nextStepId, runId, step.turn_group_id, ordinal, timestamp, timestamp)
       this.#database.prepare(`UPDATE runs SET state = 'RUNNING', revision = revision + 1, updated_at = ? WHERE id = ?`).run(timestamp, runId)
@@ -3402,6 +3402,7 @@ export class Store {
       const rows = callIds.map((callId) => {
         const call = this.#require('calls', callId)
         owned(call, 'agent_id', agentId)
+        if (call.delivery === 'background') return { call, result: { id: callId } as Row }
         if (call.state !== 'TERMINAL') fail('CALL_STATE_CONFLICT', 409, 'All Calls must be terminal before Result Yield.')
         const result = this.#database.prepare('SELECT * FROM results WHERE call_id = ?').get(callId) as Row | undefined
         if (result === undefined) fail('RESULT_NOT_FOUND', 503, 'A terminal Call has no Result.')
@@ -3442,7 +3443,6 @@ export class Store {
       if (typeof metadata?.source_step_id !== 'string') continue
       const step = this.#database.prepare('SELECT s.*, t.project_id FROM steps s JOIN runs r ON r.id = s.run_id JOIN agents a ON a.id = r.agent_id JOIN tasks t ON t.id = a.task_id WHERE s.id = ? AND r.agent_id = ? AND s.turn_group_id = ?').get(metadata.source_step_id, batch.agent_id, batch.turn_group_id) as Row | undefined
       if (step === undefined) continue
-        if (call.delivery === 'background') return { call, result: { id: callId } as Row }
       for (const [ordinal, tool] of contextToolCalls(decodeText(batch.content)).entries()) {
         if (this.#count('SELECT COUNT(*) AS count FROM calls WHERE step_id = ? AND provider_call_id = ? AND parent_call_id IS NULL', step.id, tool.id) > 0) continue
         const callId = id('call')
@@ -3542,13 +3542,14 @@ export class Store {
     return json(envelope)
   }
 
-  cancelAgent(projectId: string, agentId: string, includeBackground = true): readonly Document[] {
+  cancelAgent(projectId: string, agentId: string, includeBackground = true, source?: string): readonly Document[] {
     const changes = [...refs(['agent', agentId]), ...this.#all("SELECT id FROM runs WHERE agent_id = ? AND state != 'TERMINAL'", agentId).map(row => ({ type: 'run', id: String(row.id) }))]
     return this.#write(projectId, changes, () => {
       this.getAgent(projectId, agentId)
       const timestamp = now()
       this.#database.prepare(`UPDATE model_attempts SET state = 'TERMINAL', outcome = 'cancelled', error_code = 'USER_CANCELLED', updated_at = ? WHERE agent_id = ? AND state != 'TERMINAL'`).run(timestamp, agentId)
       for (const call of this.#all("SELECT * FROM calls WHERE agent_id = ? AND state != 'TERMINAL'", agentId)) {
+        if (!includeBackground && this.isBackground(projectId, doc(call))) continue
         changes.push(...this.#interruptCall(call, 'CALL_CANCELLED', 'The Agent was stopped; this Call will not be resumed.', timestamp))
       }
       changes.push(...this.#recoverResultContext(timestamp, agentId))
@@ -3556,6 +3557,12 @@ export class Store {
       this.#database.prepare(`UPDATE runs SET state = 'TERMINAL', outcome = 'cancelled', error_code = 'USER_CANCELLED', revision = revision + 1, updated_at = ? WHERE agent_id = ? AND state != 'TERMINAL'`).run(timestamp, agentId)
       this.#database.prepare(`UPDATE agents SET state = 'IDLE', revision = revision + 1, updated_at = ? WHERE id = ?`).run(timestamp, agentId)
       this.#database.prepare(`UPDATE context_turn_groups SET state = 'ABORTED', revision = revision + 1, completed_at = ? WHERE agent_id = ? AND state = 'OPEN'`).run(timestamp, agentId)
+      if (source && changes.some(change => change.type === 'run')) {
+        const ids = { messageId: id('message'), contextId: id('context'), turnGroupId: id('turn') }
+        this.#insertContextMessage(agentId, 'system', JSON.stringify({ interrupted_by: source, cancel_background: includeBackground,
+          message: 'Run interrupted. Do not automatically resume interrupted operations.' }), ids, timestamp, 'ledger')
+        changes.push({ type: 'context_item', id: ids.contextId })
+      }
       return this.#all('SELECT * FROM runs WHERE agent_id = ? ORDER BY created_at DESC', agentId).map(doc)
     })
   }
@@ -3587,7 +3594,6 @@ export class Store {
     const results = this.#all('SELECT r.* FROM results r JOIN calls c ON c.id = r.call_id WHERE c.step_id = ? ORDER BY c.call_ordinal, c.id', stepId).map(doc)
     return {
       calls, results, step_id: stepId, attempt_id: attempt === undefined ? null : String(attempt.id),
-        if (!includeBackground && this.isBackground(projectId, doc(call))) continue
       attempt_state: attempt === undefined ? null : String(attempt.state),
       attempt_outcome: (attempt?.outcome as string | null | undefined) ?? null,
       assistant_message_id: message?.id ?? null, text: message?.content ?? '', thinking,

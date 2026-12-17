@@ -649,7 +649,9 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     return reply.status(202).send({ data: created })
   })
   route('POST', '/api/v1/agents/:agent_id/cancel', (request) => {
-    dependencies.runtime(project(request)).agents.cancel(project(request), param(request, 'agent_id'))
+    const background = request.body == null ? undefined : body(request).cancel_background
+    if (background !== undefined && typeof background !== 'boolean') fail('INVALID_INPUT', 400, 'cancel_background must be boolean.')
+    dependencies.runtime(project(request)).agents.cancel(project(request), param(request, 'agent_id'), background === true)
     return { data: { ok: true } }
   })
   route('POST', '/api/v1/agents/:agent_id/retry', (request, reply) => {
