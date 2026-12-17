@@ -93,10 +93,17 @@ const evidence = ToolObject({ evidence_id: text, content_sha256: text, returned_
   offset: count, next_offset: count, source_size_bytes: count, complete: Type.Boolean() })
 const fileChange = ToolObject({ path: id, changed: Type.Boolean(), units_applied: count, bytes_written: count })
 
+const readPage = {
+  content: text, truncated: Type.Boolean(), offset: count, cursor: Type.Optional(id),
+  eof: Type.Boolean(), size_bytes: count, kind: StringEnum(['file', 'directory']), total_entries: count
+}
+const readEvidence = Type.Optional(Type.Union([evidence, Type.Null()]))
+
 export const executorOutputs = {
-  read_file: ToolObject({ content: text, truncated: Type.Boolean(), offset: count, next_offset: count,
-    eof: Type.Boolean(), size_bytes: count, kind: StringEnum(['file', 'directory']), total_entries: count,
-    evidence: Type.Optional(Type.Union([evidence, Type.Null()])), directory_digest: Type.Optional(text) }),
+  read_file: Type.Union([
+    ToolObject({ ...readPage, evidence: readEvidence }),
+    ToolObject({ files: Type.Array(ToolObject({ ...readPage, path: id })), truncated: Type.Boolean(), evidence: readEvidence })
+  ]),
   view_image: ToolObject({ path: id, media_type: id, size_bytes: count, evidence: Type.Optional(evidence) }),
   edit_file: fileChange,
   patch_file: fileChange,

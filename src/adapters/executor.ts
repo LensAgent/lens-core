@@ -258,13 +258,23 @@ export class ExecutorClient implements CapabilityAdapter {
     // change in its own file history for a later revert_call. File bodies are returned separately
     // only when an authorized history preview requests a simulated path.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
-    if (capabilityId === 'read_file') return result(await call('readFile', {
-      ...common, path: string(input.path), start_line: input.start_line ?? 1,
-      max_lines: input.max_lines ?? 2000, max_bytes: input.max_bytes ?? 65536,
-      offset: input.offset ?? 0,
-      ...(input.directory_nul_delimited === true ? { directory_nul_delimited: true } : {}),
-      ...(input.directory_digest === undefined ? {} : { directory_digest: input.directory_digest })
-    }, 30000, invocation.signal))
+    if (capabilityId === 'read_file') {
+      const batch = input.files !== undefined
+      const targets = (input.files ?? [input]).map(entry => readTarget(invocation.workspaceId, entry))
+      const request = batch ? { files: targets.map(target => target.request) } : targets[0]?.request
+      const response = object(await call('readFile', { ...common, ...request, max_bytes: input.max_bytes ?? 65536 }, 30000, invocation.signal))
+      const pages = batch ? response.files : [response]
+      if (!Array.isArray(pages) || !pages.length || pages.length > targets.length) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Invalid batch read response.')
+      const output = pages.map((raw: Json, index: number) => {
+        const page = object(raw)
+        const target = targets[index]
+        if (!target) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Unexpected read page.')
+        const cursor = page.truncated ? Buffer.from(JSON.stringify([target.scope, page.next_offset, target.request.directory_nul_delimited === true, page.directory_digest || null])).toString('base64url') : undefined
+        return { ...(batch ? { path: target.request.path } : {}), content: page.content, truncated: page.truncated, offset: page.offset,
+          eof: page.eof, size_bytes: page.size_bytes, kind: page.kind, total_entries: page.total_entries, ...(cursor ? { cursor } : {}) }
+      })
+      return result(jsonValue({ ...(batch ? { files: output, truncated: response.truncated } : output[0]), ...(response.evidence ? { evidence: response.evidence } : {}) }))
+    }
     if (capabilityId === 'view_image') {
       const image = object(await call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
       const bytes = Buffer.from(string(image.data), 'base64')
@@ -542,7 +552,7 @@ const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultA
  */
 const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'glob', 'grep'])
 const definitions: readonly CapabilityDefinition[] = [
-  definition('read_file', 'Read file or directory', 'Read a UTF-8 text file or list a directory. Directory names are sorted, include hidden entries, and append / to subdirectories. Set directory_nul_delimited for unambiguous names and pass the returned directory_digest with next_offset to detect changes between pages. Defaults to the first 2000 lines or entries, or 64 KiB. Use start_line (1-based), or pass next_offset as UTF-8 byte offset to continue. Do not combine a nonzero offset with start_line > 1. File content preserves line endings. kind identifies file/directory; eof indicates completion. Binary files are rejected.', 'read_only'),
+  definition('read_file', 'Read files or directories', 'Use path or files:[{path,...}] in one Workspace. UTF-8 files preserve line endings. Directories list sorted names including hidden entries and append / to subdirectories. Use start_line (1-based) or offset (UTF-8 byte). Continue a partial page with path and its cursor. Directory changes invalidate cursors. Default 2000 lines per target, 64 KiB shared. Batch files returns an ordered prefix. Resubmit omitted targets. Invalid reads fail the batch.', 'read_only'),
   definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only'),
   definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded for revert_call.', 'workspace_write'),
   definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write'),
@@ -609,6 +619,27 @@ function editEntries(value: unknown): readonly { readonly old_string: string; re
     const edit = object(jsonValue(entry))
     return { old_string: string(edit.old_string), new_string: text(edit.new_string), replace_all: edit.replace_all === true }
   })
+}
+
+function readTarget(workspaceId: string, input: { path?: string; start_line?: number; max_lines?: number; offset?: number; directory_nul_delimited?: boolean; cursor?: string }) {
+  const path = string(input.path)
+  const scope = createHash('sha256').update(JSON.stringify([workspaceId, path])).digest('base64url')
+  let offset = input.offset ?? 0
+  let nul = input.directory_nul_delimited === true
+  let digest: string | null = null
+  if (input.cursor !== undefined) {
+    let cursor: unknown
+    try { cursor = JSON.parse(Buffer.from(input.cursor, 'base64url').toString()) } catch { /* invalid */ }
+    if (!Array.isArray(cursor) || cursor.length !== 4 || cursor[0] !== scope || !Number.isSafeInteger(cursor[1]) || cursor[1] < 0 ||
+      typeof cursor[2] !== 'boolean' || (cursor[3] !== null && (typeof cursor[3] !== 'string' || !/^[0-9a-f]{64}$/u.test(cursor[3])))) {
+      fail('CALL_ARGUMENTS_INVALID', 400, 'Invalid read cursor for this Workspace and path.')
+    }
+    offset = cursor[1] as number
+    nul = cursor[2]
+    digest = cursor[3] as string | null
+  }
+  return { scope, request: { path, start_line: input.start_line ?? 1, max_lines: input.max_lines ?? 2000, offset,
+    ...(nul ? { directory_nul_delimited: true } : {}), ...(digest ? { directory_digest: digest } : {}) } }
 }
 
 function result(content: Json): CapabilityOutput {

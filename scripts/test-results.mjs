@@ -567,8 +567,9 @@ test('Executor file reads forward range controls and retain continuation metadat
   const registry = new CapabilityRegistry(adapterTarget('node'))
   const adapter = executorFixture(async (method, request) => {
     requests.push({ method, request })
-    if (request.directory_nul_delimited) return { content: 'x\0', offset: 127, next_offset: 129, size_bytes: 129,
-      truncated: false, eof: true, kind: 'directory', total_entries: 1, directory_digest: 'a'.repeat(64) }
+    if (request.files) return { files: [{ content: 'abc', offset: 0, next_offset: 3, size_bytes: 3, truncated: false, eof: true, kind: 'file', total_entries: 0 }], truncated: true }
+    if (request.directory_nul_delimited) return { content: 'x\0', offset: 0, next_offset: 2, size_bytes: 129,
+      truncated: true, eof: false, kind: 'directory', total_entries: 1, directory_digest: 'a'.repeat(64) }
     return { content: 'page', offset: 123, next_offset: 127, size_bytes: 200, truncated: true, eof: false, kind: 'file', total_entries: 0 }
   })
   registry.register(executorCapabilities(adapter).find(capability => capability.definition.id === 'read_file'))
@@ -582,18 +583,27 @@ test('Executor file reads forward range controls and retain continuation metadat
     start_line: 50, max_lines: 20, max_bytes: 4096, offset: 0
   } })
   assert.equal(first.capture, 'partial')
-  assert.equal(first.content.next_offset, 127)
+  assert.ok(first.content.cursor)
   assert.equal(first.content.eof, false)
-  await read({ offset: first.content.next_offset })
+  await read({ cursor: first.content.cursor })
   assert.equal(requests[1].request.offset, 127)
   assert.equal(requests[1].request.start_line, 1)
   assert.equal(requests[1].request.max_bytes, 65536)
   assert.equal(requests[1].request.max_lines, 2000)
-  const directory = await read({ offset: 127, directory_nul_delimited: true, directory_digest: 'a'.repeat(64) })
-  assert.equal(requests[2].request.directory_nul_delimited, true)
-  assert.equal(requests[2].request.directory_digest, 'a'.repeat(64))
+  const directory = await read({ directory_nul_delimited: true })
+  await read({ cursor: directory.content.cursor })
+  assert.equal(requests[3].request.directory_nul_delimited, true)
+  assert.equal(requests[3].request.directory_digest, 'a'.repeat(64))
   assert.equal(directory.content.content, 'x\0')
-  assert.equal(directory.content.directory_digest, 'a'.repeat(64))
+  assert.equal(directory.content.directory_digest, undefined)
+  await assert.rejects(async () => read({ cursor: first.content.cursor, path: 'other' }), /Invalid read cursor/)
+  await assert.rejects(async () => read({ cursor: first.content.cursor, offset: 12 }))
+  const batch = await registry.execute(executorInvocation({ capabilityId: 'read_file',
+    arguments: { files: [{ path: 'a' }, { path: 'b', start_line: 2 }], max_bytes: 4 }, workspacePaths: ['/workspace'], signal: AbortSignal.timeout(1000) }))
+  assert.equal(requests.length, 5)
+  assert.equal(requests[4].request.files[1].start_line, 2)
+  assert.equal(batch.content.files[0].path, 'a')
+  assert.equal(batch.capture, 'partial')
 })
 
 test('history pagination honors compressed overrides and legacy Result formats are rejected', async t => {

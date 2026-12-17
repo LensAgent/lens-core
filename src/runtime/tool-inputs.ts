@@ -109,19 +109,26 @@ export const kernelInputs = {
   }, { dependencies: { focus: ['command'] } })
 } as const
 
+const readRange = {
+  start_line: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: 'One-based first line or directory entry.' })),
+  max_lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 10000, description: 'Lines or directory entries per page. Default 2000.' })),
+  offset,
+  directory_nul_delimited: Type.Optional(Type.Boolean({ description: 'Separate directory entries with NUL instead of newline.' })),
+  cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 512, description: 'Opaque continuation for the same path. Omit start_line, offset and directory_nul_delimited.' }))
+}
+const readConditions = [
+  { not: { properties: { start_line: { minimum: 2 }, offset: { minimum: 1 } }, required: ['start_line', 'offset'] } },
+  { if: { required: ['cursor'] }, then: { not: { anyOf: ['start_line', 'offset', 'directory_nul_delimited'].map(name => ({ required: [name] })) } } }
+]
+
 export const executorInputs = {
   read_file: ToolObject({
-    path: workspacePath,
-    start_line: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
-      description: 'One-based first line or directory entry. Omit for 1; values above 1 require offset to be omitted or zero.' })),
-    max_lines: Type.Optional(Type.Integer({ minimum: 1, maximum: 10000,
-      description: 'Maximum lines or directory entries to return. Omit for 2000.' })),
-    max_bytes: Type.Optional(Type.Integer({ minimum: 4, maximum: 262144,
-      description: 'Maximum UTF-8 bytes to return. Omit for 65536 bytes.' })),
-    offset,
-    directory_nul_delimited: Type.Optional(Type.Boolean({ description: 'For a directory, separate names with NUL bytes so names can contain newlines. Continuation requires directory_digest.' })),
-    directory_digest: Type.Optional(Type.String({ pattern: '^[0-9a-f]{64}$', description: 'Digest returned by a previous NUL-delimited directory page.' }))
-  }, { not: { properties: { start_line: { minimum: 2 }, offset: { minimum: 1 } }, required: ['start_line', 'offset'] } }),
+    path: Type.Optional(workspacePath), ...readRange,
+    files: Type.Optional(Type.Array(ToolObject({ path: workspacePath, ...readRange }, { allOf: readConditions }),
+      { minItems: 1, maxItems: 128, description: 'Ordered reads sharing one byte budget. Use instead of path.' })),
+    max_bytes: Type.Optional(Type.Integer({ minimum: 4, maximum: 262144, description: 'Total returned UTF-8 content bytes across all pages. Default 65536.' }))
+  }, { oneOf: [{ required: ['path'], not: { required: ['files'] }, allOf: readConditions },
+    { required: ['files'], not: { anyOf: ['path', ...Object.keys(readRange)].map(name => ({ required: [name] })) } }] }),
   view_image: ToolObject({ path: workspacePath }),
   edit_file: ToolObject({
     path: workspacePath,
