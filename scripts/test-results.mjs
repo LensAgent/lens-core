@@ -91,10 +91,11 @@ test('PTC image attachments persist without clipping raw results; parent referen
   assert.equal(result.outcome, 'success')
   assert.equal(result.truncated, false)
   const saved = f.store.getResult(f.project.id, result.id)
-  assert.equal(saved.artifacts.length, 1)
+  assert.deepEqual(saved.artifacts.map(a => a.media_type), ['image/png', 'text/plain; charset=utf-8'])
+  assert.equal((await f.artifacts.read(saved.artifacts[1])).toString(), result.content)
   const parent = await storeOutput(f.project.id, { content: 'selected', artifactReferences: [saved.artifacts[0].id] }, f.artifacts, false)
   assert.deepEqual(parent.artifacts, [saved.artifacts[0].id])
-  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, 1)
+  assert.equal(f.store.listArtifacts(f.project.id, { limit: 100 }).items.length, 2)
   const oversized = await f.dispatch({ content: {}, artifacts: [{ name: 'large', mediaType: 'image/png', bytes: Buffer.alloc(5 * 1024 * 1024 + 1) }] })
   assert.equal(oversized.result.error_code, 'IMAGE_TOO_LARGE')
 })
@@ -321,12 +322,14 @@ test('storage failure fails the Call instead of publishing an unrecoverable prev
   assert.equal(view.truncated, false)
 })
 
-test('PTC nested calls keep raw JSON and skip Artifact storage', async t => {
+test('PTC nested calls keep raw JSON and archive full content without projecting it', async t => {
   const f = await fixture(t)
   const full = { content: '汉'.repeat(20000), tail: 'raw' }
-  const { result } = await f.dispatch({ content: full }, 'program', {
-    save() { assert.fail('PTC must not enter the Result storage/preview pipeline') }
-  })
+  const { result } = await f.dispatch({ content: full }, 'program')
+  const saved = f.store.getResult(f.project.id, result.id)
+  assert.equal(saved.artifacts.length, 1)
+  assert.equal(saved.artifacts[0].media_type, 'application/json')
+  assert.deepEqual(JSON.parse((await f.artifacts.read(saved.artifacts[0])).toString()), full)
   assert.equal(result.outcome, 'success')
   assert.deepEqual(result.content, full)
   assert.equal(result.truncated, false)
