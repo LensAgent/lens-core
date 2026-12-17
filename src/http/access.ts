@@ -13,7 +13,8 @@ export function routePermissions(method: string, path: string): readonly AccessP
   if (path.endsWith('/audit')) return ['runtime.manage', 'project.read']
   if (path === '/api/v1/executors' || path.startsWith('/api/v1/projects/browse') || path === '/api/v1/projects/choose-folder') return ['project.create']
   if (path === '/api/v1/projects' && !read) return ['project.create']
-  if (read || path.endsWith('/batch') || path.endsWith('/preview') || path.endsWith('/revert-preview')) return ['project.read']
+  if (path === '/api/v1/calls/file-history') return ['project.read', 'file.read']
+  if (read || path.endsWith('/batch') || path.endsWith('/preview')) return ['project.read']
   if (path.endsWith('/cancel')) return ['project.read', 'run.cancel']
   if (path === '/api/v1/calls' || /\/(?:messages|retry|subagents|subagent-messages|compact|approve|answer|side-questions)$/u.test(path)
     || path.endsWith('/side-questions/:side_agent_id/include')

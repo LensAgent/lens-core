@@ -25,7 +25,6 @@ import { status as GrpcStatus } from '@grpc/grpc-js'
 import { ExecutorCallError, ExecutorClient } from '../adapters/executor.js'
 import { ExecutorRouter } from '../adapters/executor-router.js'
 import { McpPool } from '../adapters/mcp.js'
-import { revertCapabilities } from '../adapters/revert.js'
 import { applyPurge, commitPurge } from '../runtime/cleanup.js'
 import { createServer } from '../http/server.js'
 
@@ -183,10 +182,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     } while (cursor !== undefined)
   }
   if (config.current.config.executor.sharedFilesystem === true) await verifySharedPaths('remote', executor)
-  const sharedCapabilities = [
-    ...executorRouter.capabilities(),
-    ...revertCapabilities(store, executorRouter)
-  ]
+  const sharedCapabilities = [...executorRouter.capabilities()]
   // An MCP server that cannot be reached loses its own tools and nothing else. It used to add a
   // startup blocker, which put the whole runtime into health_only: one unreachable optional
   // integration returned 503 from readiness and no client could sync. 02A also fixes the readiness

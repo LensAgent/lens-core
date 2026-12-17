@@ -6,15 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ExecutorClient, executorCapabilities, verifySharedWorkspace } from '../src/adapters/executor.ts'
 import { createServer } from '../src/http/server.ts'
-import { revertCapabilities } from '../src/adapters/revert.ts'
 import { claimsConflict } from '../src/runtime/capabilities.ts'
 import { Scheduler } from '../src/runtime/scheduler.ts'
 
-test('remote writes, commands and revert conflict across OS paths, aliases and workspaces', async () => {
-  const capabilities = [...executorCapabilities({}), ...revertCapabilities({}, {})]
+test('remote writes and commands conflict across OS paths, aliases and workspaces', async () => {
+  const capabilities = executorCapabilities({})
   const claims = (id, path) => capabilities.find(entry => entry.definition.id === id).claims({ projectId: 'project', workspaceId: path, workspacePaths: [path], arguments: { path, cwd: path, call_ids: ['call'] } })
   const reads = ['C:\\work\\A.txt', '/work/a.txt', '/alias/a.txt'].map(path => claims('read_file', path))
-  for (const operation of ['edit_file', 'patch_file', 'terminal_command_run', 'revert_call']) {
+  for (const operation of ['edit_file', 'patch_file', 'terminal_command_run']) {
     for (const read of reads) assert.equal(claimsConflict(claims(operation, '/different/workspace'), read), true)
   }
   assert.equal(claimsConflict(reads[0], reads[1]), false)

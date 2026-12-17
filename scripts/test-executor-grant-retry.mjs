@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url'
 import * as grpc from '@grpc/grpc-js'
 import * as protoLoader from '@grpc/proto-loader'
 import { ExecutorClient, ExecutorCallError } from '../src/adapters/executor.ts'
-import { RevertAdapter } from '../src/adapters/revert.ts'
 import { authorityAllows } from '../src/contracts/authorization.ts'
 
 const run = promisify(execFile)
@@ -31,14 +30,6 @@ async function fixture(t, mode) {
     installGrant: handler('installGrant', (call, reply) => {
       observed.grants.push(call.request)
       reply(null, { grant_id: `grant-${++observed.installations}`, executor_boot_id: 'fixture-boot', ttl_ms: call.request.ttl_ms })
-    }),
-    revertCall: handler('revertCall', (call, reply) => {
-      const callId = call.request.call_ids[0]
-      observed.revertTask = call.metadata.get('x-lens-task-id')
-      reply(null, {
-        calls: call.request.force ? [{ call_id: callId, files: [{ path: 'note.txt', action: 'restored' }] }] : [],
-        conflicts: [{ call_id: callId, path: 'note.txt', reason: 'content_changed' }]
-      })
     }),
     runCommand: handler('runCommand', (_call, reply) => {
       const first = observed.requests.filter(name => name === 'runCommand').length === 1
@@ -95,19 +86,4 @@ test('already cancelled requests send neither identity nor pairing nor business 
   controller.abort(reason)
   await assert.rejects(client.health(controller.signal), error => error === reason)
   assert.deepEqual(observed.requests, [])
-})
-
-test('revert preserves applied changes and associates their grant and audit with the task', async t => {
-  const { client, invocation, observed } = await fixture(t, 'revert')
-  const adapter = new RevertAdapter({ getCall: () => ({ workspace_id: invocation.workspaceId }) }, client)
-  const request = { ...invocation, arguments: { call_ids: ['prior'] },
-    authorization: { ...invocation.authorization, permissions: ['file.write'] } }
-  const refused = await adapter.execute(request)
-  assert.equal(refused.errorCode, 'REVERT_CONFLICT')
-  const applied = await adapter.execute({ ...request, arguments: { ...request.arguments, force: true } })
-  assert.equal(applied.content.structured_content.reverted_calls[0].call_id, 'prior')
-  assert.equal(applied.content.structured_content.conflicts[0].reason, 'content_changed')
-  assert.equal(observed.grants[0].run_id, invocation.runId)
-  assert.equal(observed.grants[0].project_id, invocation.projectId)
-  assert.deepEqual(observed.revertTask, [invocation.taskId])
 })

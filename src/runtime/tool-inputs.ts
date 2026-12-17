@@ -187,12 +187,6 @@ export const webInputs = {
   })
 } as const
 
-export const revertInput = ToolObject({
-  call_ids: Type.Array(identifier('ID of an edit_file or patch_file Call in the current Workspace.'), {
-    minItems: 1, description: 'Calls whose file changes should be reverted. Duplicate IDs are handled once.' }),
-  force: Type.Optional(Type.Boolean({ description: 'Allow reverting over content changed since those Calls. Omit for false.' }))
-})
-
 export const skillInput = ToolObject({})
 
 export const workspaceInputs = { list_workspaces: ToolObject({}) } as const

@@ -12,9 +12,7 @@ export interface ResourceClaim {
 
 // Everything a Capability needs to name the resources it will touch. Deliberately synchronous and
 // Core-local: claim computation feeds Claim admission, which AGENTS.md requires to sit in the same
-// critical section as the QUEUED -> EXECUTING CAS, so it must not do I/O. revert_call needs
-// projectId/workspaceId to resolve its target Calls out of the Store, which is why this is a context
-// object rather than a pair of positional arguments.
+// critical section as the QUEUED -> EXECUTING CAS, so it must not do I/O.
 export interface ClaimContext {
   readonly projectId: string
   readonly workspaceId: string

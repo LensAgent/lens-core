@@ -229,7 +229,7 @@ export class CallRuntime {
     if (typeof call.step_id === 'string') permissions.push('run.start')
     if (call.policy === 'full_access' && capability.id !== 'programmatic_tool_run') permissions.push('host.full_access')
     if (capability.id === 'terminal_command_run') permissions.push('process.execute')
-    else if (capability.adapterId === 'executor' || capability.adapterId === 'revert') permissions.push(call.effect === 'read_only' ? 'file.read' : 'file.write')
+    else if (capability.adapterId === 'executor') permissions.push(call.effect === 'read_only' ? 'file.read' : 'file.write')
     else if (capability.adapterId === 'web' || capability.adapterId.startsWith('mcp:')) permissions.push('network.use')
     else if (capability.id === 'programmatic_tool_run') permissions.push('run.start')
     else permissions.push(call.effect === 'read_only' ? 'project.read' : call.effect === 'external' ? 'network.use' : call.effect === 'full' ? 'host.full_access' : 'project.write')

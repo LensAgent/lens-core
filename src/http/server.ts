@@ -857,10 +857,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('POST', '/api/v1/results/batch', (request) => ({ data: batchRead(request, 'result_ids', (id) => dependencies.store.resultDocument(project(request), id), dependencies) }))
   route('POST', '/api/v1/calls/batch', (request) => ({ data: batchRead(request, 'call_ids', (id) => dependencies.store.callDetail(project(request), id), dependencies) }))
 
-  // What revert_call would do to these Calls, without doing it. POST because the input is a set of
-  // Call ids; it writes nothing. The answer is a preview: any later write can invalidate it, and the
-  // revert re-checks for itself, so it must not be treated as a promise that the revert will succeed.
-  route('POST', '/api/v1/calls/revert-preview', async (request) => {
+  route('POST', '/api/v1/calls/file-history', async (request) => {
     const projectId = project(request)
     const callIds = [...new Set(strings(body(request).call_ids, 'call_ids'))]
     if (callIds.length === 0) fail('INVALID_INPUT', 400, 'call_ids must not be empty.')
@@ -875,6 +872,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const workspaceId = [...workspaceIds][0] ?? ''
     const paths = dependencies.store.projectWorkspacePaths(projectId, workspaceId)
     const previewPath = optionalText(body(request).preview_path, 'preview_path', 4096)
+    if (previewPath !== undefined && callIds.length !== 1) fail('INVALID_INPUT', 400, 'A file preview requires a single Call.')
     return { data: await (dependencies.executorRouter?.workspace(project(request), workspaceId) ?? dependencies.executor).describeCallHistory(workspaceId, callIds, paths, false, previewPath) }
   })
 
@@ -1540,7 +1538,7 @@ function requestBody(method: string, path: string): Json | null {
   if (path === '/api/v1/projects/:project_id/skills') return objectSchema({ disabled_skill_ids: { type: 'array', uniqueItems: true, items: stringSchema }, expected_project_revision: revisionSchema }, ['disabled_skill_ids', 'expected_project_revision'])
   if (path === '/api/v1/projects/browse/open') return objectSchema({ workspace_paths: stringArraySchema, path: stringSchema, executor_id: stringSchema }, ['workspace_paths', 'path'])
   if (path === '/api/v1/projects/choose-folder') return objectSchema({ initial_path: stringSchema, executor_id: stringSchema })
-  if (path === '/api/v1/calls/revert-preview') return objectSchema({ call_ids: stringArraySchema, preview_path: { type: 'string', minLength: 1, maxLength: 4096 } }, ['call_ids'])
+  if (path === '/api/v1/calls/file-history') return objectSchema({ call_ids: stringArraySchema, preview_path: { type: 'string', minLength: 1, maxLength: 4096 } }, ['call_ids'])
   if (/\/projects\/:project_id\/workspaces(?:\/:workspace_id)?$/.test(path)) return objectSchema({ name: stringSchema, paths: stringArraySchema, executor_id: stringSchema, is_default: booleanSchema, create_if_missing: booleanSchema, expected_revision: revisionSchema }, method === 'patch' ? ['name', 'paths', 'expected_revision'] : ['name', 'paths'])
   if (path.endsWith('/archive') || path.endsWith('/restore')) return objectSchema({ expected_revision: revisionSchema }, ['expected_revision'])
   if (path === '/api/v1/tasks' || path === '/api/v1/projects/:project_id/tasks') return objectSchema({ title: stringSchema }, ['title'])
@@ -1716,21 +1714,18 @@ function responses(method: string, path: string): Json {
     const schema = objectSchema({ data, correlation_id: stringSchema, meta: { type: 'object', additionalProperties: true } }, ['data', 'correlation_id'])
     return { '200': { description: 'Project Skill availability and disabled identifiers', content: { 'application/json': { schema } } }, ...errors }
   }
-  if (path === '/api/v1/calls/revert-preview') {
+  if (path === '/api/v1/calls/file-history') {
     const text = { type: 'string' } as const
-    const preview = objectSchema({ path: stringSchema, current_hash: text, target_hash: text, current_text: text, target_text: text,
-      current_exists: booleanSchema, target_exists: booleanSchema, binary: booleanSchema, truncated: booleanSchema },
-    ['path', 'current_hash', 'target_hash', 'current_text', 'target_text', 'current_exists', 'target_exists', 'binary', 'truncated'])
+    const preview = objectSchema({ path: stringSchema, before_hash: text, after_hash: text, before_text: text, after_text: text,
+      before_exists: booleanSchema, after_exists: booleanSchema, binary: booleanSchema, truncated: booleanSchema },
+    ['path', 'before_hash', 'after_hash', 'before_text', 'after_text', 'before_exists', 'after_exists', 'binary', 'truncated'])
     const data = objectSchema({
-      revertable: booleanSchema,
       calls: { type: 'array', items: objectSchema({ call_id: stringSchema, found: booleanSchema, status: text,
         sequence: { type: 'integer', minimum: 0 }, paths: { type: 'array', items: text } }, ['call_id', 'found', 'status', 'sequence', 'paths']) },
-      conflicts: { type: 'array', items: objectSchema({ call_id: stringSchema, path: text, reason: stringSchema }, ['call_id', 'path', 'reason']) },
-      files: { type: 'array', items: objectSchema({ path: stringSchema, action: { type: 'string', enum: ['restored', 'deleted'] } }, ['path', 'action']) },
       preview: { anyOf: [preview, { type: 'null' }] }
-    }, ['revertable', 'calls', 'conflicts', 'files'])
+    }, ['calls'])
     const schema = objectSchema({ data, correlation_id: stringSchema, meta: { type: 'object', additionalProperties: true } }, ['data', 'correlation_id'])
-    return { '200': { description: 'File history simulation and optional bounded file preview', content: { 'application/json': { schema } } }, ...errors }
+    return { '200': { description: 'File history and optional bounded before/after content', content: { 'application/json': { schema } } }, ...errors }
   }
   if (path === '/api/v1/artifacts/:artifact_id') {
     const content = { 'application/octet-stream': { schema: { type: 'string', contentEncoding: 'binary' } } }

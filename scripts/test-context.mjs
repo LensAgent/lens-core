@@ -2674,20 +2674,20 @@ test('file history OpenAPI describes optional bounded content previews', async t
     pair: fixturePair(), observability: { record() {} },
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
-  const operation = (await app.inject({ url: '/api/v1/openapi.json' })).json().paths['/api/v1/calls/revert-preview'].post
+  const operation = (await app.inject({ url: '/api/v1/openapi.json' })).json().paths['/api/v1/calls/file-history'].post
   const { Ajv } = await import('ajv')
   const ajv = new Ajv({ strict: false })
   const request = ajv.compile(operation.requestBody.content['application/json'].schema)
   assert.equal(request({ call_ids: ['call'] }), true)
   assert.equal(request({ call_ids: ['call'], preview_path: '' }), false)
   const response = ajv.compile(operation.responses['200'].content['application/json'].schema)
-  const data = { revertable: true, calls: [], conflicts: [], files: [] }
+  const data = { calls: [] }
   assert.equal(response({ data, correlation_id: 'request' }), true, JSON.stringify(response.errors))
   assert.equal(response({ data: { ...data, preview: null }, correlation_id: 'request' }), true)
-  const preview = { path: 'file', current_hash: 'hash', target_hash: '', current_text: '', target_text: '',
-    current_exists: true, target_exists: false, binary: false, truncated: false }
+  const preview = { path: 'file', before_hash: 'hash', after_hash: '', before_text: '', after_text: '',
+    before_exists: true, after_exists: false, binary: false, truncated: false }
   assert.equal(response({ data: { ...data, preview }, correlation_id: 'request' }), true, JSON.stringify(response.errors))
-  delete preview.target_exists
+  delete preview.after_exists
   assert.equal(response({ data: { ...data, preview }, correlation_id: 'request' }), false)
 })
 

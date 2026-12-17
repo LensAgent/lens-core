@@ -60,7 +60,7 @@ const coreBootId = randomUUID()
 const executorAuthority = new AsyncLocalStorage<{ readonly authority?: RunAuthority; readonly invocation?: CapabilityInvocation; readonly projectId?: string; readonly service?: boolean }>()
 const rpcPermissions: Readonly<Record<string, AccessPermission>> = {
   readFile: 'file.read', viewImage: 'file.read', glob: 'file.read', grep: 'file.read',
-  editFile: 'file.write', patchFile: 'file.write', revertCall: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listShells: 'process.execute',
+  editFile: 'file.write', patchFile: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listShells: 'process.execute',
   queryTaskAudit: 'project.read', deleteCallHistory: 'runtime.manage', listAllowedParent: 'project.write', validateWorkspacePaths: 'project.write', openInFileManager: 'project.read', chooseWorkspaceFolder: 'project.write'
 }
 interface GrantLease { readonly id: string; readonly scope: string; readonly epoch: number; readonly authority?: RunAuthority; readonly permission: AccessPermission; readonly projectId: string; expiresAt: number }
@@ -220,16 +220,13 @@ export class ExecutorClient implements CapabilityAdapter {
     }
   }
 
-  // Drops the Executor's file history for Calls that Core has physically deleted, so revertable
+  // Drops the Executor's file history for Calls that Core has physically deleted, so recorded
   // state does not outlive the Call it belongs to. Called after the purge transaction commits --
   // never from inside a Store transaction.
   deleteCallHistory(workspaceId: string, callIds: readonly string[], signal?: AbortSignal): Promise<Json> {
     return executorAuthority.run({ service: true }, () => this.call('deleteCallHistory', { workspace_id: workspaceId, call_ids: callIds }, 120000, signal))
   }
 
-  // What revert_call would do to these Calls right now, without doing it. The answer can be
-  // invalidated by any later write, so it is a preview for the user -- not a permission the
-  // subsequent revert relies on. The Executor re-simulates when the revert actually runs.
   describeCallHistory(workspaceId: string, callIds: readonly string[], workspacePaths: readonly string[], fullAccess: boolean, previewPath?: string, signal?: AbortSignal): Promise<Json> {
     return this.call('describeCallHistory', { workspace_paths: workspacePaths, workspace_id: workspaceId, call_ids: callIds, full_access: fullAccess,
       ...(previewPath === undefined ? {} : { preview_path: previewPath }) }, 30000, signal)
@@ -240,23 +237,13 @@ export class ExecutorClient implements CapabilityAdapter {
     return executorAuthority.run({ authority: invocation.authorization, invocation }, () => this.#execute(invocation))
   }
 
-  async revertCall(invocation: CapabilityInvocation, callIds: readonly string[], force: boolean): Promise<Json> {
-    if (invocation.authorization === undefined) fail('AUTHORIZATION_REQUIRED', 403, 'Executor calls require a run authority.')
-    return executorAuthority.run({ authority: invocation.authorization, invocation }, () => this.call('revertCall', {
-      workspace_paths: invocation.workspacePaths, workspace_id: invocation.workspaceId, call_ids: callIds,
-      force, full_access: invocation.fullAccess === true, call_id: invocation.callId
-    }, 120000, invocation.signal, invocationMetadata(invocation)))
-  }
-
   async #execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const { capabilityId, arguments: input } = invocation as ToolInvocation<typeof executorInputs>
     const audit = invocationMetadata(invocation)
     const call = (method: string, request: ObjectValue, timeout: number, signal: AbortSignal): Promise<Json> => this.call(method, request, timeout, signal, audit)
     const common = { workspace_paths: invocation.workspacePaths, full_access: invocation.fullAccess === true }
     const worker = this.config.current.config.worker
-    // edit_file/patch_file carry the Workspace and Call identity so the Executor can record the
-    // change in its own file history for a later revert_call. File bodies are returned separately
-    // only when an authorized history preview requests a simulated path.
+    // Bind file history records to the original Workspace and Call.
     const change = { workspace_id: invocation.workspaceId, call_id: invocation.callId }
     if (capabilityId === 'read_file') {
       const batch = input.files !== undefined
@@ -554,8 +541,8 @@ const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image
 const definitions: readonly CapabilityDefinition[] = [
   definition('read_file', 'Read files or directories', 'Use path or files:[{path,...}] in one Workspace. UTF-8 files preserve line endings. Directories list sorted names including hidden entries and append / to subdirectories. Use start_line (1-based) or offset (UTF-8 byte). Continue a partial page with path and its cursor. Directory changes invalidate cursors. Default 2000 lines per target, 64 KiB shared. Batch files returns an ordered prefix. Resubmit omitted targets. Invalid reads fail the batch.', 'read_only'),
   definition('view_image', 'View image', 'View a PNG, JPEG, GIF or WebP image inside the Workspace. Returns image content to the model. Maximum file size: 5 MiB.', 'read_only'),
-  definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded for revert_call.', 'workspace_write'),
-  definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record for revert_call.', 'workspace_write'),
+  definition('edit_file', 'Edit file', 'Create a UTF-8 file, rewrite an existing file, or apply ordered literal replacements. create requires a missing target; edit/rewrite require an existing regular UTF-8 file. For create/rewrite provide content and omit edits; for edit provide edits and omit content. Empty content is allowed. Each old_string must match exactly once unless replace_all is true. All edits are validated before one atomic commit. At most 128 edits and 8 MiB of input/file content. Changes are recorded in file history.', 'workspace_write'),
+  definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record in file history.', 'workspace_write'),
   definition('glob', 'Glob files', 'Find Workspace files by wildcard pattern. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read.', 'read_only'),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read. Results include 1-based line numbers. truncated means additional matches exist or a file exceeded max_bytes_per_file; narrow path/glob or raise the limits to inspect more.', 'read_only'),
   definition('terminal_command_run', 'Run command', 'Run an executable directly, or pass one complete script to an explicitly selected Shell preset on the Workspace Executor. Shell mode does not accept separate args. Workspace, execution authorization, timeout and output limits still apply.', 'full'),

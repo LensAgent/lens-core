@@ -4244,7 +4244,7 @@ function turnEffectClassification(call: Document): string {
   if (call.outcome_unknown === true || call.outcome !== 'success') return 'unknown'
   if (call.capability_id === 'programmatic_tool_run') return 'coordinator'
   if (call.effect === 'workspace_write' && typeof call.capability_id === 'string'
-    && ['edit_file', 'patch_file', 'revert_call'].includes(call.capability_id)) return 'file_candidate'
+    && ['edit_file', 'patch_file'].includes(call.capability_id)) return 'file_candidate'
   return 'other_effect'
 }
 
