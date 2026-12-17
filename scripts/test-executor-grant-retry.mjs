@@ -38,6 +38,7 @@ async function fixture(t, mode) {
           observed.finish()
           reply(null, { exit_code: 0, stdout: 'echo', session_id: call.request.session_id })
         } else {
+          observed.launch = call.request
           const metadata = new grpc.Metadata()
           metadata.set('x-lens-session-id', call.request.session_id)
           observed.finish = () => reply(null, { exit_code: 0, stdout: 'echo' })
@@ -70,20 +71,24 @@ async function fixture(t, mode) {
     callId: 'fixture-call', taskId: 'fixture-task', runId: 'fixture-run', projectId: 'fixture-project', agentId: 'fixture-agent',
     workspaceId: 'fixture-workspace', workspacePaths: [root], signal: new AbortController().signal,
     authorization: { clientId: 'fixture-user', authEpoch: 0, policyRevision: 1, permissions: ['process.execute'], projectIds: ['fixture-project'] },
-    capabilityId: 'terminal_command_run', arguments: { command: process.execPath, args: [], execution_limit_ms: 5000 }
+    capabilityId: 'terminal_command_run', arguments: { command: 'echo hello', shell_executable_path: '/bin/sh', execution_limit_ms: 5000 }
   }
   return { client, invocation, observed, counter }
 }
 
 test('interactive command returns at spawn and accepts a separate control Call by launch ID', async t => {
   const { client, invocation, observed } = await fixture(t, 'session')
-  const launch = await client.execute({ ...invocation, arguments: { command: 'echo', interactive: true } })
+  const launch = await client.execute({ ...invocation, arguments: { command: 'echo', shell_executable_path: '/bin/sh', interactive: true } })
   const session = launch.content.structured_content
   assert.equal(session.running, true)
+  assert.equal(observed.launch.launch_call_id, invocation.callId)
+  assert.equal(observed.launch.shell_executable_path, '/bin/sh')
+  await assert.rejects(client.execute({ ...invocation, arguments: { session_id: session.session_id, stdin: '界'.repeat(1501) } }), { code: 'INVALID_INPUT' })
   assert.notEqual(session.session_id, invocation.callId)
-  const result = await client.execute({ ...invocation, callId: 'next', arguments: { launch_call_id: invocation.callId, stdin: 'echo' } })
+  const result = await client.execute({ ...invocation, callId: 'next', agentInitiated: true, arguments: { launch_call_id: invocation.callId, stdin: 'echo' } })
   assert.equal(observed.control.session_id, session.session_id)
   assert.equal(observed.control.stdin, 'echo')
+  assert.equal(observed.control.acknowledge, true)
   assert.equal(result.content.structured_content.stdout, 'echo')
 })
 

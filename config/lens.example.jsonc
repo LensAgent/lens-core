@@ -95,7 +95,7 @@
     } }
   },
   "concurrency": { "instanceMax": 8, "perStepMax": 4, "perAdapterMax": 4 },
-  "worker": { "timeoutMs": 120000, "outputLimitBytes": 1048576 },
+  "worker": { "timeoutMs": 14400000, "outputLimitBytes": 16777216 },
   "contextBudget": { "outputReserveTokens": 8192, "safetyMarginTokens": 2048 },
   // User controls which slash commands the LLM may discover and invoke.
   "localPtc": { "timeoutMs": 30000, "maxToolCalls": 32 },

@@ -204,7 +204,7 @@ export const ConfigSchema = Type.Object({
     ]))
   }, { additionalProperties: false })),
   concurrency: Type.Object({ instanceMax: PositiveInteger, perStepMax: PositiveInteger, perAdapterMax: PositiveInteger }, { additionalProperties: false }),
-  worker: Type.Object({ timeoutMs: PositiveInteger, outputLimitBytes: PositiveInteger }, { additionalProperties: false }),
+  worker: Type.Object({ timeoutMs: Type.Integer({ minimum: 1, maximum: 86400000 }), outputLimitBytes: Type.Integer({ minimum: 1, maximum: 1073741824 }) }, { additionalProperties: false }),
   contextBudget: Type.Optional(Type.Object({ outputReserveTokens: PositiveInteger, safetyMarginTokens: PositiveInteger }, { additionalProperties: false })),
   userPrompts: Type.Optional(Type.Object({
     system: Type.Optional(Type.Object({ version: PositiveInteger, content: Type.String({ maxLength: 32768 }) }, { additionalProperties: false })),

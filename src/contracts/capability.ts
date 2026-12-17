@@ -20,6 +20,7 @@ export interface CapabilityDefinition {
 
 export interface CapabilityInvocation {
   readonly callId: string
+  readonly agentInitiated?: boolean
   readonly runId?: string
   readonly authorization?: RunAuthority
   readonly taskId?: string

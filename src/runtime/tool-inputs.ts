@@ -179,29 +179,26 @@ export const executorInputs = {
       description: 'Optional scan budget per file. Omit to scan to EOF.' }))
   }),
   terminal_command_run: ToolObject({
-    command: Type.Optional(identifier('Executable name or path in direct mode. With shell_executable_path, pass a complete script.')),
+    command: Type.Optional(identifier('Script to execute with the selected Workspace Shell.')),
     interactive: Type.Optional(Type.Boolean({ description: 'Return a live session after spawn with piped stdin. Default is EOF and wait for exit.' })),
     session_id: Type.Optional(identifier('Existing session to inspect, write or stop.')),
     launch_call_id: Type.Optional(identifier('Original command Call ID if session_id is not yet known.')),
     cursor: Type.Optional(Type.String({ pattern: '^[0-9]+:[0-9]+$', description: 'Pass the previous cursor for incremental stdout and stderr.' })),
-    stdin: Type.Optional(Type.String({ maxLength: 65536, description: 'Exact input to send, including any newline. Maximum 64 KiB UTF-8.' })),
+    stdin: Type.Optional(Type.String({ maxLength: 6000, description: 'Exact input including any newline, up to 1500 estimated tokens.' })),
     eof: Type.Optional(Type.Boolean({ description: 'Close stdin after writing.' })),
     stop: Type.Optional(Type.Boolean({ description: 'Stop the process tree.' })),
-    shell_executable_path: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, description: 'Absolute executable path from the Workspace Executor Shell list. Omit to run the command directly.' })),
-    args: Type.Optional(Type.Array(Type.String({ description: 'One literal command-line argument; an empty argument is valid.' }),
-      { description: 'Arguments passed to the executable in order. Omit for no arguments.' })),
+    shell_executable_path: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, description: 'Required for launch. Absolute executable path from the Workspace Executor Shell list.' })),
     cwd: Type.Optional(Type.String({ minLength: 1, description: 'Working directory, absolute or relative to the first Workspace root. Omit for that root.' })),
     env: Type.Optional(Type.Unsafe<Record<string, string>>({ type: 'object', additionalProperties: Type.String(),
       description: 'Environment variable overrides. Values are strings, including empty strings. Omit for no overrides.' })),
-    execution_limit_ms: Type.Optional(Type.Integer({ minimum: 1, maximum: 1800000,
+    execution_limit_ms: Type.Optional(Type.Integer({ minimum: 1, maximum: 86400000,
       description: 'Hard process lifetime limit, default worker.timeoutMs. Independent of waiting.' })),
-    output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 2147483647,
-      description: 'Captured output limit in bytes. Omit to use worker.outputLimitBytes from the active configuration.' }))
+    output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 1073741824,
+      description: 'Unread stdout and stderr budget in bytes. Omit to use worker.outputLimitBytes from the active configuration.' }))
   }, { allOf: [
-    { if: { required: ['shell_executable_path'] }, then: { properties: { args: { type: 'array', maxItems: 0 } } } },
     { oneOf: [{ required: ['command'] }, { required: ['session_id'] }, { required: ['launch_call_id'] }] },
-    { if: { required: ['command'] }, then: { not: { anyOf: ['stdin', 'eof', 'stop', 'cursor'].map(name => ({ required: [name] })) } },
-      else: { not: { anyOf: ['args', 'shell_executable_path', 'cwd', 'env', 'interactive', 'output_limit_bytes', 'execution_limit_ms'].map(name => ({ required: [name] })) } } }
+    { if: { required: ['command'] }, then: { required: ['shell_executable_path'], not: { anyOf: ['stdin', 'eof', 'stop', 'cursor'].map(name => ({ required: [name] })) } },
+      else: { not: { anyOf: ['shell_executable_path', 'cwd', 'env', 'interactive', 'output_limit_bytes', 'execution_limit_ms'].map(name => ({ required: [name] })) } } }
   ] }),
 } as const
 

@@ -144,6 +144,7 @@ export class CallRuntime {
         const runId = typeof call.step_id === 'string' ? string(this.store.getStep(projectId, call.step_id).run_id) : undefined
         const execute = () => this.registry.execute({
           callId,
+          agentInitiated: call.source === 'llm' || call.source === 'program',
           ...(runId === undefined ? {} : { runId }),
           ...(authorization === undefined ? {} : { authorization }),
           ...(typeof call.agent_id === 'string' ? { taskId: string(this.store.getAgent(projectId, call.agent_id).task_id) } : {}),

@@ -1,3 +1,4 @@
+import { estimateTokens } from '../runtime/tokenizer.js'
 import { executorOutputs } from '../runtime/tool-outputs.js'
 import { structuredOutput } from '../runtime/tool-schema.js'
 import { executorInputs } from '../runtime/tool-inputs.js'
@@ -301,26 +302,34 @@ export class ExecutorClient implements CapabilityAdapter {
     }
     if (invocation.capabilityId === 'terminal_command_run') {
       if (input.session_id !== undefined || input.launch_call_id !== undefined) {
-        return processResult(await call('runCommand', { ...common, control: true,
+        if (input.stdin && estimateTokens(input.stdin).expected > 1500) fail('INVALID_INPUT', 400, 'Terminal input exceeds 1500 estimated tokens.')
+        return processResult(await call('runCommand', { ...common, control: true, acknowledge: invocation.agentInitiated === true,
           session_id: input.session_id ?? commandSessionId(string(input.launch_call_id)), stdin: input.stdin ?? '',
           cursor: input.cursor ?? '', eof: input.eof ?? false, stop: input.stop ?? false }, 10000, invocation.signal))
       }
       const timeout = input.execution_limit_ms ?? worker.timeoutMs
       const sessionId = commandSessionId(invocation.callId)
       const ready = Promise.withResolvers<Json>()
-      // Keep the original RPC alive to renew its grant. A spawn acknowledgement releases the
-      // interactive launch Call, while revocation, RPC loss and shutdown still stop the process.
-      const execution = this.call('runCommand', { ...common, command: string(input.command), args: input.args ?? [],
-        shell_executable_path: input.shell_executable_path ?? '', cwd: input.cwd ?? '.', env: input.env ?? {},
+      // Acknowledging spawn completes an interactive launch. Only an explicit cancellation
+      // requests a stop, since losing the transport no longer terminates a process.
+      const execution = this.call('runCommand', { ...common, command: string(input.command), launch_call_id: invocation.callId,
+        shell_executable_path: string(input.shell_executable_path), cwd: input.cwd ?? '.', env: input.env ?? {},
         interactive: input.interactive === true, session_id: sessionId, timeout_ms: timeout,
         output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000,
       AbortSignal.any([invocation.signal, this.#lifetime.signal]), audit, false, metadata => {
         if (input.interactive && metadata.get('x-lens-session-id')[0] === sessionId) ready.resolve({
-          session_id: sessionId, running: true, stdin_open: true, cursor: '0:0', exit_code: -1,
+          session_id: sessionId, running: true, stdin_open: true, cursor: '0:0', exit_code: -1, has_more: false, cursor_expired: false,
           signal: '', stdout: '', stderr: '', duration_ms: 0, stdout_truncated: false, stderr_truncated: false
         })
       })
-      return processResult(await Promise.race([execution, ready.promise]))
+      try {
+        return processResult(await Promise.race([execution, ready.promise]))
+      } catch (error) {
+        if (invocation.signal.aborted && !this.#lifetime.signal.aborted) {
+          await this.call('runCommand', { ...common, control: true, session_id: sessionId, stop: true }, 10000, this.#lifetime.signal, audit)
+        }
+        throw error
+      }
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
   }
@@ -572,7 +581,7 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('patch_file', 'Patch file', 'Apply contextual line-based update hunks to one existing UTF-8 file. Begin each hunk with @@ or @@ followed by an exact unique line anchor. Prefix unchanged lines with a space, additions with +, removals with -. Supply hunks only: path is separate. All hunks refer to the original file, must match uniquely, and cannot overlap. Optional *** End of File requires matching at the end. Pure additions require an empty file and one hunk. Preserve exact whitespace and unchanged line endings. At most 128 hunks and 8 MiB input/file content. Commit once and record in file history.', 'workspace_write'),
   definition('glob', 'Glob files', 'Find Workspace files by one or more patterns with *, **, ?, [a-z] and {a,b}. Excludes win. truncation_reasons identifies result or byte limits. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read.', 'read_only'),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read. Default content gives matching lines and optional context rows, with 1-based line and optional UTF-16 column. files gives paths, count gives per-path matching line counts. glob and include select files by any pattern, exclude wins. multiline matches across lines, invert_match selects untouched lines. before_context and after_context override context. max_results counts hits or files. See truncation_reasons for result, byte or scan limits.', 'read_only'),
-  definition('terminal_command_run', 'Run command', 'Start a direct command or a Shell script (no separate args). interactive returns a live session_id with piped stdin. Reuse session_id or launch_call_id without command to read output, write stdin, send eof or stop. Pass cursor to read only new stdout/stderr. While running, exit_code is -1. Execution limits still apply.', 'full'),
+  definition('terminal_command_run', 'Run command', 'Run a complete script using shell_executable_path from the Workspace Shell list. interactive returns a live session_id with piped stdin. Reuse session_id or launch_call_id without command to read output, write stdin, send eof or stop. Pass the last cursor to acknowledge consumed stdout/stderr and read the next page. Follow has_more even after exit. cursor_expired means earlier output is no longer available. While running, exit_code is -1. Execution limits still apply.', 'full'),
 ]
 
 function claims(capabilityId: string): readonly ResourceClaim[] {
@@ -679,7 +688,7 @@ function processResult(content: Json): CapabilityOutput {
   return {
     contentFormat: 'structured',
     content: { structured_content: content },
-    capture: value.stdout_truncated === true || value.stderr_truncated === true ? 'partial' : value.stdout_truncated === false && value.stderr_truncated === false ? 'complete' : 'unknown',
+    capture: value.has_more === true || value.cursor_expired === true || value.stdout_truncated === true || value.stderr_truncated === true ? 'partial' : value.stdout_truncated === false && value.stderr_truncated === false ? 'complete' : 'unknown',
     ...(failed ? { outcome: 'failed', errorCode: signal === 'TIMEOUT' ? 'WORKER_TIMEOUT' : signal === 'CANCELLED' ? 'WORKER_CANCELLED' : 'WORKER_EXIT_NONZERO' } : {})
   }
 }

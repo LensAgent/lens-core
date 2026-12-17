@@ -590,7 +590,7 @@ test('Result capture completeness is independent of preview omission and legacy 
 
 test('Executor capture flags are lifted without interpreting a partial output as failed execution', async () => {
   const invoke = async (capabilityId, response) => executorFixture(async () => response, { timeoutMs: 1000, outputLimitBytes: 1000 })
-    .execute(executorInvocation({ capabilityId, arguments: { command: 'test', path: 'file' }, workspacePaths: [], signal: AbortSignal.timeout(1000) }))
+    .execute(executorInvocation({ capabilityId, arguments: { command: 'test', shell_executable_path: '/bin/sh', path: 'file' }, workspacePaths: [], signal: AbortSignal.timeout(1000) }))
   assert.equal((await invoke('read_file', { content: 'head', truncated: true })).capture, 'partial')
   const result = await invoke('terminal_command_run', { exit_code: 0, stdout: 'head', stdout_truncated: true, stderr_truncated: false })
   assert.equal(result.capture, 'partial')
