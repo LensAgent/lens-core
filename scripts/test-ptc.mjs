@@ -328,7 +328,7 @@ test('nested effect denial still follows the assigned policy', async t => {
 
 test('PTC excludes approval and ordinary tool waits from its computation budget', async t => {
   let approved = false
-  const f = await fixture(t, 'await tools.system_echo({}); return await tools.slow({}, {timeout_ms:0});', { system_echo: 'ask' }, 500, {
+  const f = await fixture(t, 'await tools.system_echo({}, {timeout_ms:100}); return await tools.slow({}, {timeout_ms:0});', { system_echo: 'ask' }, 500, {
     slowMs: 750,
     async tick({ db, store, project, calls }) {
       const child = db.prepare("SELECT id FROM calls WHERE source = 'program' AND state = 'WAITING'").get()
@@ -336,6 +336,7 @@ test('PTC excludes approval and ordinary tool waits from its computation budget'
       approved = true
       await delay(700)
       assert.equal(store.getCall(project.id, child.id).state, 'WAITING')
+      assert.equal(store.getCall(project.id, child.id).delivery, 'foreground')
       store.decideCall(project.id, child.id, 'approve')
       calls.dispatch(project.id, child.id)
     }

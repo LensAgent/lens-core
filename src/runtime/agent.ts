@@ -752,14 +752,25 @@ export class AgentRuntime {
       const call = this.store.getCall(projectId, callId)
       return call.state === 'TERMINAL' ? call : undefined
     }
-    if (read()) return
-    if (timeout >= 0) {
-      const deadline = performance.now() + timeout
-      do {
-        const remaining = timeout === 0 ? 0 : Math.max(1, Math.ceil(deadline - performance.now()))
-        if (await this.store.waitForEvents([projectId], read, signal, Math.min(remaining, 2147483647))) return
-      } while (performance.now() < deadline)
+    if (timeout === 0) {
+      await this.store.waitForEvents([projectId], read, signal)
+      return
     }
+    if (timeout > 0) {
+      // Admission, including policy approval and scheduler contention, precedes execution.
+      const started = await this.events.waitFor(projectId, () => {
+        const call = this.store.getCall(projectId, callId)
+        return call.state === 'RUNNING' || call.state === 'TERMINAL' ? call : undefined
+      }, signal)
+      if (started.state === 'TERMINAL') return
+      const elapsed = Math.max(0, Date.now() - Date.parse(string(started.updated_at)))
+      const deadline = performance.now() + timeout - elapsed
+      while (performance.now() < deadline) {
+        const remaining = Math.max(1, Math.ceil(deadline - performance.now()))
+        if (await this.store.waitForEvents([projectId], read, signal, Math.min(remaining, 2147483647))) return
+      }
+    }
+    if (read()) return
     const call = this.store.detachCall(projectId, callId)
     if (call.state !== 'TERMINAL') return { call_id: callId, state: call.state ?? null, background: true }
   }
@@ -1149,6 +1160,6 @@ function withExecutionOptions(tool: ModelTool): ModelTool {
   const properties = schema.properties
   return { ...tool, inputSchema: { ...schema, properties: {
     ...(jsonObject(properties) ? properties : {}),
-    timeout_ms: { type: 'integer', description: 'Wait only. Omitted/0 waits until done, positive waits up to ms, negative returns a background call_id immediately.' }
+    timeout_ms: { type: 'integer', description: 'Wait only. Omitted/0 waits until done, positive counts ms from execution start (after approval and queueing), negative returns a background call_id immediately.' }
   } } }
 }
