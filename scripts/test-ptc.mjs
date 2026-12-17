@@ -400,6 +400,23 @@ test('all configured Provider adapters send PTC as an ordinary function tool', a
 })
 
 
+test('assigned view_image is native and callable through PTC with one schema', async t => {
+  const f = await fixture(t, 'return (await tools.view_image({path:"pixel.png"})).content;', { view_image: 'read_only' }, 3000, {
+    nativeCapabilities: [],
+    beforeRun({ registry }) {
+      const definition = { id: 'view_image', title: 'Image', description: 'View image', adapterId: 'fixture',
+        effect: 'read_only', loadMode: 'eager', outputLimitBytes: 1024, inputSchema: { type: 'object', properties: { path: { type: 'string' } } } }
+      registry.register({ definition, manifest: capabilityManifest(definition), claims: () => [], adapter: {
+        id: 'fixture', execute: async invocation => ({ content: invocation.arguments })
+      } })
+    }
+  })
+  const tools = f.requests[0].tools
+  assert.equal(tools.filter(tool => tool.id === 'view_image').length, 1)
+  assert.ok(!tools.find(tool => tool.id === 'programmatic_tool_run').description.includes('"view_image"(args:'))
+  assert.equal(f.rows.find(row => row.source === 'program' && row.capability_id === 'view_image').outcome, 'success')
+})
+
 test('PTC-only exposure hides schemas but keeps frozen nested capability access and policy', async t => {
   let approved = false
   const f = await fixture(t, 'return await tools.system_echo({value:17});', { system_echo: 'ask' }, 3000, {
