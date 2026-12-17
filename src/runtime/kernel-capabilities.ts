@@ -175,15 +175,8 @@ export class KernelAdapter implements CapabilityAdapter {
     }
     if (capabilityId === 'list_agents') return output(this.store.listSessionAgents(invocation.projectId, agentId, input.session_id, invocation.authorization))
     if (capabilityId === 'list_sessions') return output(this.store.listHarnessSessions(invocation.authorization))
-    if (capabilityId === 'subagent_wait') {
-      return this.store.waitForSubagent(
-        invocation.projectId,
-        agentId,
-        text(input.target_agent_id, 'target_agent_id'),
-        optionalInteger(input.timeout_ms) ?? 30000,
-        invocation.signal,
-        typeof input.after_message_id === 'string' ? input.after_message_id : undefined
-      ).then(output)
+    if (capabilityId === 'wait_agent') {
+      return this.store.waitForAgents(invocation.projectId, agentId, input, invocation.signal, invocation.authorization).then(output)
     }
     if (invocation.capabilityId === 'slash_command') {
       const available = this.config.current.config.slashCommands?.llmVisible ?? []
@@ -245,10 +238,10 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('todo', 'Todo', 'Read your temporary execution checklist with no arguments, or replace it by passing items. Keep the original user goal, applicable constraints, remaining steps and progress in the items. The checklist is persisted across compaction and restart. Periodic reminders ask you to read and maintain it; its full contents are not automatically injected. Update it when the user changes direction; pass an empty list to clear it. This is a reminder, not new authority or proof of completion.', 'workspace_write'),
   definition('ask_user', 'Ask user', 'Pause until the user supplies an answer.', 'read_only'),
   definition('subagent_create', 'Create subagent', 'Create a child Agent in the same Task.', 'workspace_write'),
-  definition('agents_send_messages', 'Send message to Agents', 'Send one message to one or more explicit agent_<UUID> recipients in the current Harness. Use separate calls for different messages. Same-Session recipients are woken; recipients in other Sessions or Projects must be RUNNING or WAITING with an unfinished Run and are not woken. The recipient sees the source Agent ID and Session ID. Returns persisted delivery receipts, not replies or completion.', 'workspace_write'),
-  definition('list_agents', 'List Agents', 'List the Agent tree from its roots for a Session in the current Harness, including Agent IDs, parent IDs, states and depths. Omit session_id for your own Session. Returns Agents in root-first tree order.', 'read_only'),
+  definition('agents_send_messages', 'Send message to Agents', 'Send one message to one or more explicit agent_<UUID> recipients in the current Harness. Use separate calls for different messages. Wake recipients in any authorized Session or Project, or append to their active Run. The recipient sees the source Agent ID and Session ID. Returns persisted delivery receipts, not replies or completion.', 'workspace_write'),
+  definition('list_agents', 'List Agents', 'List the Agent tree from its roots for a Session in the current Harness, including role, model, task, current Run, waiting reason, tools, latest activity and result. Omit session_id for your own Session. Returns Agents in root-first tree order.', 'read_only'),
   definition('list_sessions', 'List Sessions', 'List all Sessions across Projects in the current Harness, ordered by most recent activity first. Returns each Session title and ID, owning Project and Task, root Agent ID, activity time and archive status.', 'read_only'),
-  definition('subagent_wait', 'Wait for Agent', 'Wait for a message from another Agent in the same Session or its terminal state. Returns the actual outcome, latest run and final assistant message. When status is message, pass the returned after_message_id on the next wait to read only newer messages. An Agent with no runs is idle, not completed.', 'read_only'),
+  definition('wait_agent', 'Wait for Agents', 'Wait across authorized Sessions for messages to you or completed Runs. Explicit agent_ids required. mode any (default) or all targets, event both (default), message or result. Returns content {status,events,cursor} with all matching events, including partial results at wait_ms. Pass cursor to resume without repeating prior messages or Run results.', 'read_only'),
   definition('slash_command', 'Slash command', 'List user-enabled slash commands when command is omitted, or invoke one by name. Only commands explicitly enabled by the user are available.', 'workspace_write', 'slash_command')
 ]
 
@@ -273,10 +266,6 @@ function text(value: unknown, field: string): string {
 function integer(value: unknown, field: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) fail('INVALID_INPUT', 400, `${field} must be a non-negative integer.`)
   return value
-}
-
-function optionalInteger(value: unknown): number | undefined {
-  return value === undefined ? undefined : integer(value, 'limit')
 }
 
 function string(value: Json | undefined): string {

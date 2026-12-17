@@ -170,29 +170,30 @@ test('Subagent waits have zero idle SQL reads, receive messages and honor cursor
   const { store, project, source, target } = f
   store.enqueueMessage(project.id, target.id, 'work')
   const signal = new AbortController().signal
-  const wait = cursor => store.waitForSubagent(project.id, source.id, target.id, 2000, signal, cursor)
+  const wait = cursor => store.waitForAgents(project.id, source.id, { agent_ids: [target.id], wait_ms: 2000, cursor }, signal)
   f.queries.length = 0
   const waiting = wait()
   const initial = f.queries.length
   await delay(300)
   const idle = f.queries.length - initial
-  t.diagnostic(`Store.waitForSubagent: initial SELECTs=${initial}, idle 300ms SELECTs=${idle}`)
+  t.diagnostic(`Store.waitForAgents: initial SELECTs=${initial}, idle 300ms SELECTs=${idle}`)
   assert.equal(idle, 0)
   const report = store.enqueueMessage(project.id, source.id, 'report', target.id)
-  assert.equal((await waiting).message.id, report.message.id)
-  assert.equal((await wait()).message.id, report.message.id, 'pre-subscription message is visible')
-  const next = wait(report.message.id)
+  const result = await waiting
+  assert.equal(result.events[0].message.id, report.message.id)
+  assert.equal((await wait()).events[0].message.id, report.message.id, 'pre-subscription message is visible')
+  const next = wait(result.cursor)
   store.cancelAgent(project.id, target.id)
-  assert.equal((await next).status, 'cancelled')
-  assert.equal((await wait(report.message.id)).status, 'cancelled', 'pre-subscription completion is visible')
+  assert.equal((await next).events[0].run.outcome, 'cancelled')
+  assert.equal((await wait(result.cursor)).events[0].run.outcome, 'cancelled', 'pre-subscription completion is visible')
 })
 
 test('Subagent timeout and abort stop SQL reads and detach AbortSignal listeners', { timeout: 5000 }, async t => {
   const f = await fixture(t)
   f.store.enqueueMessage(f.project.id, f.target.id, 'work')
   const controller = new AbortController()
-  const wait = (ms, signal) => f.store.waitForSubagent(f.project.id, f.source.id, f.target.id, ms, signal)
-  await assert.rejects(wait(40, controller.signal), { code: 'CALL_TIMEOUT', status: 408 })
+  const wait = (ms, signal) => f.store.waitForAgents(f.project.id, f.source.id, { agent_ids: [f.target.id], wait_ms: ms }, signal)
+  assert.equal((await wait(40, controller.signal)).status, 'timeout')
   const pending = wait(1000, controller.signal)
   controller.abort(new Error('stop subagent'))
   await assert.rejects(pending, /stop subagent/)

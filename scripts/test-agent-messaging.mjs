@@ -157,8 +157,6 @@ test('agent messages support one or several explicit recipients and wake same-se
 test('agent message batches reject malformed or invalid targets without partially sending', async t => {
   const f = await fixture(t)
   const target = f.createAgent(f.scope, 'target', f.source)
-  const otherScope = f.createScope('other session', f.scope)
-  const idle = f.createAgent(otherScope, 'idle')
   const before = () => ({
     revision: f.store.stateRevision(),
     messages: f.db.prepare('SELECT COUNT(*) AS count FROM messages').get().count,
@@ -172,37 +170,53 @@ test('agent message batches reject malformed or invalid targets without partiall
   }
   await assert.rejects(f.send([target.id, `agent_${randomUUID()}`]), { code: 'AGENT_NOT_FOUND' })
   assert.deepEqual(before(), initial)
-  await assert.rejects(f.send([target.id, idle.id]), { code: 'AGENT_NOT_ACTIVE' })
-  assert.deepEqual(before(), initial)
   assert.deepEqual(f.wakes, [])
 })
 
-test('cross-session and cross-project messages require an active recipient and reuse its existing Run', async t => {
+test('cross-session and cross-project messages wake idle recipients and reuse active Runs', async t => {
   const f = await fixture(t)
-  const scopes = [f.createScope('same project session', f.scope), f.createScope('other project')]
-  for (const scope of scopes) {
+  for (const scope of [f.createScope('session', f.scope), f.createScope('project')]) {
     const target = f.createAgent(scope, 'recipient')
-    await assert.rejects(f.send([target.id]), { code: 'AGENT_NOT_ACTIVE' })
-    assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM runs WHERE agent_id = ?').get(target.id).count, 0)
-    f.store.setAgentState(scope.project.id, target.id, 'RUNNING')
-    await assert.rejects(f.send([target.id]), { code: 'AGENT_NOT_ACTIVE' })
-    f.store.setAgentState(scope.project.id, target.id, 'IDLE')
-    const active = f.start(target, scope)
-    const runBefore = f.store.getRun(scope.project.id, active.run.id)
+    const result = await f.send([target.id])
+    assert.equal(result.deliveries[0].wake_requested, true)
+    assert.deepEqual(f.wakes.at(-1), { projectId: scope.project.id, agentId: target.id })
+    const active = f.store.claimRun(scope.project.id, target.id)
     for (const state of ['RUNNING', 'WAITING']) {
       f.store.setAgentState(scope.project.id, target.id, state)
-      const result = await f.send([target.id], `message while ${state}`)
-      assert.equal(result.deliveries[0].run_id, active.run.id)
-      assert.equal(result.deliveries[0].project_id, scope.project.id)
-      assert.equal(result.deliveries[0].session_id, scope.session.id)
-      assert.equal(result.deliveries[0].wake_requested, false)
-      assert.deepEqual(f.store.getRun(scope.project.id, active.run.id), runBefore)
+      const receipt = await f.send([target.id], state)
+      assert.equal(receipt.deliveries[0].run_id, active.run.id)
       assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM runs WHERE agent_id = ?').get(target.id).count, 1)
     }
-    f.store.setAgentState(scope.project.id, target.id, 'STOPPED')
-    await assert.rejects(f.send([target.id]), { code: 'AGENT_NOT_ACTIVE' })
   }
-  assert.deepEqual(f.wakes, [])
+})
+
+test('wait_agent returns all ready events and binds cursors to the authorized targets and filter', async t => {
+  const f = await fixture(t)
+  const other = f.createScope('remote')
+  const a = f.createAgent(f.scope, 'a')
+  const b = f.createAgent(other, 'b')
+  const run = f.start(b, other)
+  const args = { agent_ids: [a.id, b.id], wait_ms: 1000, mode: 'all' }
+  await f.send([f.source.id], 'first', a)
+  await f.send([f.source.id], 'second', a)
+  const wait = f.invoke('wait_agent', args)
+  f.store.appendAssistantMessage(other.project.id, b.id, run.step.id, 'answer')
+  f.store.finishStep(other.project.id, run.step.id, 'success')
+  const { events, cursor, status } = await wait
+  assert.equal(status, 'ready')
+  assert.deepEqual(events.map(event => event.message.content).sort(), ['answer', 'first', 'second'])
+  const next = await f.invoke('wait_agent', { ...args, cursor, wait_ms: 5 })
+  assert.equal(next.status, 'timeout')
+  assert.deepEqual(next.events, [])
+  await assert.rejects(f.invoke('wait_agent', { ...args, cursor, event: 'result' }), { code: 'INVALID_INPUT' })
+  await assert.rejects(f.invoke('wait_agent', { ...args, cursor, agent_ids: [a.id] }), { code: 'INVALID_INPUT' })
+  await assert.rejects(f.store.waitForAgents(f.scope.project.id, f.source.id, args, new AbortController().signal,
+    authority([f.scope.project.id])), { code: 'PERMISSION_DENIED' })
+  const detail = await f.invoke('list_agents', { session_id: other.session.id })
+  assert.equal(detail.agents[0].last_result.text, 'answer')
+  assert.equal(detail.agents[0].run_id, run.run.id)
+  assert.equal(detail.agents[0].role, 'agent')
+  assert.equal(detail.agents[0].model, b.model)
 })
 
 test('received model messages preserve the source agent and Session across Project boundaries', async t => {
@@ -241,7 +255,7 @@ test('cross-project message notifications stay scoped to each recipient Project'
   for (const change of published) {
     assert.ok(change.changes.every(entry => entry.project_id === undefined || entry.project_id === change.projectId))
   }
-  assert.deepEqual(f.wakes, [{ projectId: f.scope.project.id, agentId: local.id }])
+  assert.deepEqual(f.wakes, [{ projectId: f.scope.project.id, agentId: local.id }, { projectId: otherScope.project.id, agentId: remote.id }])
   published.length = 0
   await f.send([remote.id], 'cross-project only')
   assert.ok(published.length > 0)

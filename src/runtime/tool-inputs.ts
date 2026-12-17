@@ -98,18 +98,19 @@ export const kernelInputs = {
     agent_ids: Type.Array(Type.String({ pattern: '^agent_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
       description: 'Recipient Agent ID in agent_<UUID> form, returned by list_agents or subagent_create.' }), {
       minItems: 1, uniqueItems: true,
-      description: 'Explicit recipients of this one message. Same-Session recipients are woken; recipients in other Sessions or Projects must already be active.' }),
+      description: 'Explicit recipients of this one message. Wakes idle recipients across authorized Sessions and Projects.' }),
     content: identifier('One message to copy to every recipient. Use separate tool calls for different messages.')
   }),
   list_agents: ToolObject({
     session_id: Type.Optional(identifier('Session ID in the current Harness. Omit for the calling Agent\'s Session.'))
   }),
   list_sessions: ToolObject({}),
-  subagent_wait: ToolObject({
-    target_agent_id: identifier('Agent ID in the same Session whose next message or terminal state is awaited.'),
-    after_message_id: Type.Optional(identifier('Message cursor returned by the previous wait; returns only newer messages.')),
-    timeout_ms: Type.Optional(Type.Integer({ minimum: 1, maximum: 120000,
-      description: 'Maximum wait in milliseconds. Omit for 30000 ms.' }))
+  wait_agent: ToolObject({
+    agent_ids: Type.Array(identifier('Agent ID in an authorized Session.'), { minItems: 1, uniqueItems: true }),
+    mode: Type.Optional(StringEnum(['any', 'all'])),
+    event: Type.Optional(StringEnum(['message', 'result', 'both'])),
+    cursor: Type.Optional(identifier('Resume the same targets and event filter.')),
+    wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647, description: 'End this wait after this many milliseconds. Omit or use 0 for no limit.' }))
   }),
   slash_command: ToolObject({
     command: Type.Optional(identifier('Enabled command name, with or without a leading slash. Omit to list commands.')),

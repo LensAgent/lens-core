@@ -268,7 +268,8 @@ test('Agent messages wake parents, siblings and roots while rejecting idle cross
   assert.deepEqual(wakes, [f.agent.id, sibling.id, root.id])
   const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
   const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
-  await assert.rejects(send(other.id), { code: 'AGENT_NOT_ACTIVE' })
+  await send(other.id)
+  assert.equal(wakes.at(-1), other.id)
   const ingress = { clientId: 'test', key: 'report', operation: 'subagent.message', digest: 'report' }
   const delivered = f.store.enqueueSubagentMessage(f.project.id, child.id, f.agent.id, 'http report', ingress)
   assert.equal(delivered.message.source_agent_id, child.id)
@@ -280,48 +281,36 @@ test('Agent wait returns consumed messages once per cursor and terminal outcomes
   const f = await fixture(t)
   const child = childAgent(f)
   const signal = new AbortController().signal
-  const wait = cursor => f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1000, signal, cursor)
+  const wait = cursor => f.store.waitForAgents(f.project.id, f.agent.id, { agent_ids: [child.id], wait_ms: 1000, cursor }, signal)
   const report = f.store.enqueueMessage(f.project.id, f.agent.id, 'progress', child.id)
   f.store.consumePending(f.project.id, report.pending.id)
   const received = await wait()
-  assert.equal(received.status, 'message')
-  assert.equal(received.message.content, 'progress')
-  assert.equal(received.pending_message, null)
+  assert.equal(received.events[0].type, 'message')
+  assert.equal(received.events[0].message.content, 'progress')
   const run = f.store.claimRun(f.project.id, child.id)
   for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
-  const waiting = wait(received.after_message_id)
+  const waiting = wait(received.cursor)
   f.store.appendAssistantMessage(f.project.id, child.id, run.step.id, 'final answer')
   f.store.finishStep(f.project.id, run.step.id, 'success')
   const done = await waiting
-  assert.equal(done.status, 'completed')
-  assert.equal(done.run.outcome, 'success')
-  assert.equal(done.message.content, 'final answer')
+  let cursor = done.cursor
+  assert.equal(done.events[0].run.outcome, 'success')
+  assert.equal(done.events[0].message.content, 'final answer')
   for (const outcome of ['failed', 'cancelled', 'interrupted']) {
     f.store.enqueueMessage(f.project.id, child.id, 'next')
     const next = f.store.claimRun(f.project.id, child.id)
     for (const pending of next.pending) f.store.consumePending(f.project.id, pending.id)
     f.store.finishStep(f.project.id, next.step.id, outcome, 'TEST_REASON')
-    const terminal = await wait(received.after_message_id)
-    assert.equal(terminal.status, outcome)
-    assert.equal(terminal.run.error_code, 'TEST_REASON')
-    assert.equal(terminal.message, null, 'must not return the previous run answer')
+    const terminal = await wait(cursor)
+    cursor = terminal.cursor
+    assert.equal(terminal.events.length, 1)
+    assert.equal(terminal.events[0].run.outcome, outcome)
+    assert.equal(terminal.events[0].run.error_code, 'TEST_REASON')
+    assert.equal(terminal.events[0].message, null, 'must not return the previous run answer')
   }
   const idle = f.createAgent()
-  assert.equal((await f.store.waitForSubagent(f.project.id, child.id, idle.id, 1000, signal)).status, 'idle')
+  assert.equal((await f.store.waitForAgents(f.project.id, child.id, { agent_ids: [idle.id], wait_ms: 5 }, signal)).status, 'timeout')
   await assert.rejects(wait('invalid'), { code: 'INVALID_INPUT' })
-})
-
-test('Agent wait respects cancellation, timeout and Session boundaries', async t => {
-  const f = await fixture(t)
-  const child = childAgent(f)
-  const controller = new AbortController()
-  const waiting = f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1000, controller.signal)
-  controller.abort(new Error('stop waiting'))
-  await assert.rejects(waiting, /stop waiting/)
-  await assert.rejects(f.store.waitForSubagent(f.project.id, f.agent.id, child.id, 1, new AbortController().signal), { code: 'CALL_TIMEOUT' })
-  const session = f.store.createSession(f.project.id, f.agent.task_id, 'other')
-  const other = f.store.createAgent(f.project.id, { taskId: f.agent.task_id, sessionId: session.id, name: 'other', model: 'openai/gpt-5', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
-  await assert.rejects(f.store.waitForSubagent(f.project.id, f.agent.id, other.id, 1, new AbortController().signal), { code: 'SUBAGENT_TARGET_INVALID' })
 })
 
 test('full Subagent inherits current Working payload and open turn without inheriting live tool execution', async t => {
@@ -345,8 +334,8 @@ test('full Subagent inherits current Working payload and open turn without inher
   const prepared = f.context.prepare(f.project.id, child.id, f.config, 100000, f.profile)
   assert.doesNotThrow(() => compileModelRequest({ model: child.model, messages: prepared.messages, tools: [], reasoningEffort: 'none', signal: new AbortController().signal }, f.config))
   f.store.cancelAgent(f.project.id, f.agent.id)
-  const parentState = await f.store.waitForSubagent(f.project.id, child.id, f.agent.id, 10, new AbortController().signal)
-  assert.equal(parentState.status, 'cancelled', 'copied Context is not an incoming message')
+  const parentState = (await f.store.waitForAgents(f.project.id, child.id, { agent_ids: [f.agent.id], wait_ms: 10 }, new AbortController().signal)).events[0]
+  assert.equal(parentState.run.outcome, 'cancelled', 'copied Context is not an incoming message')
   await f.reopen()
   assert.ok(f.store.workingContext(f.project.id, child.id).items.some(item => item.content === snipped.content && item.snipped))
 })
@@ -374,7 +363,7 @@ test('Agent wait leaves the only tool slot available for the target Agent', asyn
   const controller = new AbortController()
   const timer = globalThis.setTimeout(() => controller.abort(new Error('wait blocked child tools')), 2000)
   try {
-    const waitCall = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, source: 'user', capabilityId: 'subagent_wait', arguments: { target_agent_id: child.id, timeout_ms: 1500 }, effect: 'read_only', state: 'QUEUED' })
+    const waitCall = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, source: 'user', capabilityId: 'wait_agent', arguments: { agent_ids: [child.id], wait_ms: 1500 }, effect: 'read_only', state: 'QUEUED' })
     calls.dispatch(f.project.id, waitCall.id, controller.signal)
     const echo = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: child.id, stepId: childRun.step.id, source: 'llm', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
     calls.dispatch(f.project.id, echo.id, controller.signal)
@@ -383,8 +372,8 @@ test('Agent wait leaves the only tool slot available for the target Agent', asyn
     f.store.finishStep(f.project.id, childRun.step.id, 'success')
     await calls.waitAll(f.project.id, [waitCall.id], controller.signal)
     const result = f.store.getResult(f.project.id, f.db.prepare('SELECT id FROM results WHERE call_id = ?').get(waitCall.id).id)
-    assert.equal(result.content.status, 'completed')
-    assert.equal(result.content.message.content, 'child finished using tools')
+    assert.equal(result.content.events[0].run.outcome, 'success')
+    assert.equal(result.content.events[0].message.content, 'child finished using tools')
   } finally {
     globalThis.clearTimeout(timer)
     await calls.close()
@@ -428,8 +417,8 @@ test('subagent_create returns the created Agent and Run through the registry wit
         assert.equal(created.message.agent_id, created.agent.id)
         assert.equal(created.pending.message_id, created.message.id)
       }
-      const finished = await f.store.waitForSubagent(f.project.id, f.agent.id, created.agent.id, 1000, new AbortController().signal)
-      assert.equal(finished.status, 'completed')
+      const finished = (await f.store.waitForAgents(f.project.id, f.agent.id, { agent_ids: [created.agent.id], wait_ms: 1000 }, new AbortController().signal)).events[0]
+      assert.equal(finished.type, 'result')
       assert.equal(finished.run.id, created.run.id)
       assert.equal(finished.run.outcome, 'success')
       assert.equal(finished.message.content, 'child answer')
@@ -458,8 +447,8 @@ test('runtime full fork sends the current parent goal to the child model', async
   })
   try {
     const created = await runtime.createSubagent(f.project.id, { parentAgentId: f.agent.id, name: 'child', forkContext: 'full' }, new AbortController().signal)
-    const result = await f.store.waitForSubagent(f.project.id, f.agent.id, created.agent.id, 1000, new AbortController().signal)
-    assert.equal(result.status, 'completed')
+    const result = (await f.store.waitForAgents(f.project.id, f.agent.id, { agent_ids: [created.agent.id], wait_ms: 1000 }, new AbortController().signal)).events[0]
+    assert.equal(result.run.outcome, 'success')
     assert.equal(result.message.content, 'child answer')
     assert.ok(requests[0].messages.some(message => message.content === 'CURRENT_PARENT_GOAL'))
     assert.doesNotThrow(() => compileModelRequest(requests[0], f.config))

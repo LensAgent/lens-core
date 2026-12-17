@@ -67,18 +67,20 @@ export const kernelOutputs = {
   list_agents: ToolObject({
     session_id: id, project_id: id, task_id: id, root_agent_ids: Type.Array(id),
     agents: Type.Array(ToolObject({ agent_id: id, name: text, parent_agent_id: nullableText,
-      state: StringEnum(['IDLE', 'RUNNING', 'WAITING', 'STOPPED']), depth: count }))
+      state: StringEnum(['IDLE', 'RUNNING', 'WAITING', 'STOPPED']), depth: count,
+      role: text, model: text, model_reasoning_effort: text, task: text, run_id: nullableText, phase: text, wait_reason: nullableText,
+      current_tools: Type.Array(ToolObject({ call_id: id, capability_id: id, state: text })), last_activity_at: text,
+      last_result: Type.Union([Type.Null(), ToolObject({ run_id: id, outcome: text, text })]) }))
   }),
   list_sessions: ToolObject({ sessions: Type.Array(ToolObject({
     session_id: id, title: text, project_id: id, project_name: text, task_id: id, task_title: text,
     root_agent_id: nullableText, last_activity_at: text, archived: Type.Boolean()
   })) }),
-  subagent_wait: Type.Union([
-    ToolObject({ status: Type.Literal('message'), target_agent_id: id, pending_message: nullableDocument,
-      message: document, after_message_id: id }),
-    ToolObject({ status: Type.String({ minLength: 1, not: { const: 'message' } }), target_agent_id: id,
-      active_run_ids: Type.Array(id), run: nullableDocument, message: nullableDocument })
-  ]),
+  wait_agent: ToolObject({
+    status: StringEnum(['ready', 'timeout']), cursor: id,
+    events: Type.Array(ToolObject({ agent_id: id, type: StringEnum(['message', 'result']),
+      run: Type.Optional(document), message: nullableDocument }))
+  }),
   slash_command: Type.Union([
     ToolObject({ commands: Type.Array(ToolObject({ name: id, description: text })) }),
     ToolObject({ id, agent_id: id, kind: Type.Literal('compaction'), content: text }, { additionalProperties: JsonValue })

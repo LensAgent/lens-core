@@ -1,7 +1,7 @@
 import type { Observability } from '../runtime/observability.js'
 import { assertContextBoundaries, assertContextTransition, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
 import { digest, id, json, jsonRecord, now } from '../core/codec.js'
-import { fail, LensError, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type ModelMessage, type ModelResponse, type Page, type ResultEnvelope } from '../core/domain.js'
+import { fail, type ChangedEntity, type ChangeSet, type EntityRef, type Json, type ModelMessage, type ModelResponse, type Page, type ResultEnvelope } from '../core/domain.js'
 import type { EventBus } from '../runtime/events.js'
 import { estimateTokens } from '../runtime/tokenizer.js'
 import { policyPrompt } from '../runtime/policy.js'
@@ -792,7 +792,7 @@ export class Store {
     const session = this.#require('sessions', sessionId ?? stringField(source.session_id))
     const task = this.#require('tasks', String(session.task_id))
     if (authorization !== undefined && !authorityAllows(authorization, 'project.read', String(task.project_id))) fail('PERMISSION_DENIED', 403, 'The Session is outside the caller authorization.')
-    const rows = this.#all('SELECT id, name, parent_agent_id, state FROM agents WHERE session_id = ? ORDER BY created_at, id', session.id)
+    const rows = this.#all('SELECT id, name, parent_agent_id, state, model, model_reasoning_effort, updated_at FROM agents WHERE session_id = ? ORDER BY created_at, id', session.id)
     const children = new Map<string | null, Row[]>()
     for (const row of rows) {
       const parent = typeof row.parent_agent_id === 'string' ? row.parent_agent_id : null
@@ -807,7 +807,27 @@ export class Store {
       const entry = pending.pop()
       if (entry === undefined) break
       const { row, depth } = entry
-      agents.push({ agent_id: String(row.id), name: String(row.name), parent_agent_id: typeof row.parent_agent_id === 'string' ? row.parent_agent_id : null, state: String(row.state), depth })
+      const agentId = String(row.id)
+      const run = this.#all('SELECT * FROM runs WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1', agentId)[0]
+      const phase = run ? this.#runPhase(doc(run)) : 'IDLE'
+      const tools = this.#all(`SELECT id, capability_id, state, wait_reason, updated_at FROM calls
+        WHERE agent_id = ? AND state != 'TERMINAL' ORDER BY rowid`, agentId)
+      const latest = this.#all("SELECT id, outcome, updated_at FROM runs WHERE agent_id = ? AND state = 'TERMINAL' ORDER BY rowid DESC LIMIT 1", agentId)[0]
+      const answer = latest && this.#agentAnswer(agentId, String(latest.id))
+      const waitReason = phase === 'MODEL_STREAMING' ? 'model'
+        : tools.some(tool => tool.wait_reason === 'policy_review') ? 'approval'
+        : tools.some(tool => tool.wait_reason === 'user_input') ? 'user_input'
+        : tools.some(tool => tool.capability_id === 'wait_agent') ? 'agent'
+        : tools.length ? 'tool' : null
+      agents.push({
+        agent_id: agentId, name: String(row.name), parent_agent_id: typeof row.parent_agent_id === 'string' ? row.parent_agent_id : null,
+        state: String(row.state), depth, role: row.parent_agent_id === null ? 'agent' : 'subagent',
+        model: String(row.model), model_reasoning_effort: String(row.model_reasoning_effort), task: String(task.title),
+        run_id: run ? String(run.id) : null, phase, wait_reason: waitReason,
+        current_tools: tools.map(tool => ({ call_id: String(tool.id), capability_id: String(tool.capability_id), state: String(tool.state) })),
+        last_activity_at: [String(row.updated_at), run ? String(run.updated_at) : '', ...tools.map(tool => String(tool.updated_at))].sort().at(-1) ?? '',
+        last_result: latest ? { run_id: String(latest.id), outcome: String(latest.outcome), text: typeof answer?.content === 'string' ? answer.content.slice(0, 512) : '' } : null
+      })
       pending.push(...(children.get(String(row.id)) ?? []).map(child => ({ row: child, depth: depth + 1 })).reverse())
     }
     return { session_id: String(session.id), project_id: String(task.project_id), task_id: String(task.id),
@@ -1609,7 +1629,7 @@ export class Store {
     if (agentIds.length === 0 || new Set(agentIds).size !== agentIds.length || content.length === 0) {
       fail('INVALID_INPUT', 400, 'A message requires non-empty content and distinct recipient Agent IDs.')
     }
-    const source = this.getAgent(projectId, sourceAgentId)
+    this.getAgent(projectId, sourceAgentId)
     authorization = this.inheritAgentAuthority(projectId, sourceAgentId, authorization)
     const targets = agentIds.map(agentId => {
       const agent = this.#require('agents', agentId)
@@ -1625,58 +1645,80 @@ export class Store {
         deliveries: targets.map(target => {
           const queued = this.#insertQueuedMessage(target.projectId, target.agentId, content, sourceAgentId, target.ids, timestamp, true, authorization)
           return { agent_id: target.agentId, session_id: target.sessionId, project_id: target.projectId,
-            message_id: stringField(queued.message.id), run_id: stringField(queued.run.id), wake_requested: source.session_id === target.sessionId }
+            message_id: stringField(queued.message.id), run_id: stringField(queued.run.id), wake_requested: true }
         })
       }
       return response
     })
   }
 
-  async waitForSubagent(projectId: string, sourceAgentId: string, targetAgentId: string, timeoutMs: number, signal: AbortSignal, afterMessageId?: string): Promise<Document> {
-    const source = this.getAgent(projectId, sourceAgentId)
-    const target = this.getAgent(projectId, targetAgentId)
-    if (source.session_id !== target.session_id || sourceAgentId === targetAgentId) fail('SUBAGENT_TARGET_INVALID', 400, 'The target must be another Agent in the same Session.')
-    let after = 0
-    if (afterMessageId !== undefined) {
-      const cursor = this.#database.prepare('SELECT rowid FROM messages WHERE id = ? AND agent_id = ? AND source_agent_id = ?').get(afterMessageId, sourceAgentId, targetAgentId) as Row | undefined
-      if (cursor === undefined) fail('INVALID_INPUT', 400, 'The message cursor must identify a message from the target to this Agent.')
-      after = Number(cursor.rowid)
+  #agentAnswer(agentId: string, runId: string): Document | null {
+    const answer = this.#all(`SELECT m.id, m.content FROM messages m JOIN context_items ci ON ci.source_id = m.id AND ci.kind = 'message'
+      WHERE ci.agent_id = ? AND m.role = 'assistant' AND m.source_agent_id IS NULL
+      AND ci.turn_group_id IN (SELECT turn_group_id FROM steps WHERE run_id = ?)
+      ORDER BY ci.ordinal DESC LIMIT 1`, agentId, runId)[0]
+    return answer ? doc(answer) : null
+  }
+
+  async waitForAgents(projectId: string, sourceAgentId: string, input: {
+    readonly agent_ids: readonly string[]; readonly mode?: string; readonly event?: string; readonly cursor?: string; readonly wait_ms?: number
+  }, signal: AbortSignal, authorization?: RunAuthority): Promise<Document> {
+    this.getAgent(projectId, sourceAgentId)
+    const ids = [...input.agent_ids].sort()
+    if (!ids.length || ids.includes(sourceAgentId) || new Set(ids).size !== ids.length) fail('SUBAGENT_TARGET_INVALID', 400, 'Specify distinct Agents other than yourself.')
+    const authority = this.inheritAgentAuthority(projectId, sourceAgentId, authorization)
+    const projects = new Set([projectId])
+    for (const id of ids) {
+      const agent = this.#require('agents', id)
+      const owner = String(this.#require('tasks', String(agent.task_id)).project_id)
+      if (authority && !authorityAllows(authority, 'project.read', owner)) fail('PERMISSION_DENIED', 403, 'The Agent is outside the caller authorization.')
+      projects.add(owner)
     }
-    return this.#events.waitFor<Document>(projectId, () => {
-      const message = this.#database.prepare(`SELECT * FROM messages WHERE agent_id = ? AND source_agent_id = ? AND rowid > ?
-        AND COALESCE(json_extract(zstd_decode_text(metadata_json), '$.context_copy'), 0) = 0 ORDER BY rowid LIMIT 1`)
-        .get(sourceAgentId, targetAgentId, after) as Row | undefined
-      if (message !== undefined) {
-        const pending = this.#database.prepare('SELECT * FROM pending_messages WHERE message_id = ?').get(message.id) as Row | undefined
-        return {
-          status: 'message',
-          target_agent_id: targetAgentId,
-          pending_message: pending === undefined ? null : doc(pending),
-          message: this.getMessage(projectId, String(message.id)),
-          after_message_id: String(message.id)
+    // Independent high-water marks: a Run can finish after newer Runs on other Agents.
+    const scope = digest([sourceAgentId, ids, input.event ?? 'both'])
+    let offsets: number[][]
+    if (input.cursor !== undefined) {
+      try {
+        const value: unknown = JSON.parse(Buffer.from(input.cursor, 'base64url').toString())
+        if (!Array.isArray(value) || value[0] !== scope || !Array.isArray(value[1]) || value[1].length !== ids.length ||
+          !value[1].every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(n => Number.isSafeInteger(n) && n >= 0))) throw new Error()
+        offsets = value[1] as number[][]
+      } catch { fail('INVALID_INPUT', 400, 'The wait cursor must match the caller, targets and event filter.') }
+    } else {
+      // A fresh wait observes the latest Run, then every new one. Older completions
+      // must not satisfy a wait for an Agent that has already started another task.
+      offsets = ids.map(id => [0, Number(this.#all('SELECT rowid FROM runs WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1 OFFSET 1', id)[0]?.rowid ?? 0)])
+    }
+    const read = (timeout = false): Document | undefined => {
+      const events: Document[] = []
+      let ready = 0
+      const next = ids.map((id, i) => {
+        const count = events.length
+        let [message, run] = offsets[i] ?? [0, 0]
+        if (input.event !== 'result') {
+          for (const row of this.#all(`SELECT rowid, id, content FROM messages WHERE agent_id = ? AND source_agent_id = ? AND rowid > ?
+            AND COALESCE(json_extract(zstd_decode_text(metadata_json), '$.context_copy'), 0) = 0
+            AND json_extract(zstd_decode_text(metadata_json), '$.pending_cancelled_at') IS NULL ORDER BY rowid`, sourceAgentId, id, message)) {
+            events.push({ agent_id: id, type: 'message', message: doc({ id: row.id, content: row.content }) })
+            message = Number(row.rowid)
+          }
         }
-      }
-      const activeRunIds = this.#all(`SELECT id FROM runs WHERE agent_id = ? AND state IN ('READY', 'RUNNING', 'WAITING') ORDER BY created_at, id`, targetAgentId)
-        .map((row) => String(row.id))
-      if (activeRunIds.length === 0) {
-        const run = this.#database.prepare('SELECT * FROM runs WHERE agent_id = ? ORDER BY rowid DESC LIMIT 1').get(targetAgentId) as Row | undefined
-        const answer = run === undefined ? undefined : this.#database.prepare(`SELECT m.id FROM messages m JOIN context_items ci ON ci.source_id = m.id AND ci.kind = 'message'
-          WHERE ci.agent_id = ? AND m.role = 'assistant' AND m.source_agent_id IS NULL
-          AND ci.turn_group_id IN (SELECT turn_group_id FROM steps WHERE run_id = ?)
-          ORDER BY ci.ordinal DESC LIMIT 1`).get(targetAgentId, run.id) as Row | undefined
-        return {
-          status: run === undefined ? 'idle' : run.outcome === 'success' ? 'completed' : String(run.outcome),
-          target_agent_id: targetAgentId,
-          active_run_ids: [],
-          run: run === undefined ? null : this.getRun(projectId, String(run.id)),
-          message: answer === undefined ? null : this.getMessage(projectId, String(answer.id))
+        if (input.event !== 'message') {
+          for (const row of this.#all(`SELECT rowid, id, state, outcome, error_code FROM runs
+            WHERE agent_id = ? AND rowid > ? ORDER BY rowid`, id, run)) {
+            if (row.state !== 'TERMINAL') break
+            events.push({ agent_id: id, type: 'result', run: { id: String(row.id), outcome: String(row.outcome),
+              error_code: typeof row.error_code === 'string' ? row.error_code : null }, message: this.#agentAnswer(id, String(row.id)) })
+            run = Number(row.rowid)
+          }
         }
-      }
-      return undefined
-    }, signal, {
-      ms: Math.min(timeoutMs, 120000),
-      error: new LensError('CALL_TIMEOUT', 408, 'The Subagent wait timed out.', { target_agent_id: targetAgentId })
-    })
+        if (events.length > count) ready++
+        return [message, run]
+      })
+      if (!timeout && ready < (input.mode === 'all' ? ids.length : 1)) return undefined
+      return { status: timeout ? 'timeout' : 'ready', events, cursor: Buffer.from(JSON.stringify([scope, next])).toString('base64url') }
+    }
+    return await this.waitForEvents([...projects], read, signal, input.wait_ms) ?? read(true) as Document
   }
 
   listPending(projectId: string, agentId: string, options: PageOptions): Page<Document> {
@@ -4088,9 +4130,6 @@ export class Store {
       if (!allowCrossSession) {
         this.#ownedTask(String(source.task_id), projectId)
         if (source.session_id !== agent.session_id) fail('AGENT_NOT_FOUND', 404, 'Cross-Agent Messages must remain inside one Session.')
-      } else if (source.session_id !== agent.session_id &&
-        ((agent.state !== 'RUNNING' && agent.state !== 'WAITING') || active === undefined)) {
-        fail('AGENT_NOT_ACTIVE', 409, 'Cross-Session messages require an active recipient with an unfinished Run.', { agent_id: agentId })
       }
     }
     const metadata = encodeJson({ ingress_origin: sourceAgentId === undefined ? 'user' : 'agent', authorization: authorityJson(authorization),
