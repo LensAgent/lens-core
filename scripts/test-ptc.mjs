@@ -737,3 +737,9 @@ test('exit terminates the Worker outside catch and finally without further side 
   assert.equal(state.size, 0)
   assert.equal(calls, 0)
 })
+
+test('sleep blocks the PTC worker within its execution budget', async () => {
+  const result = await runLocalProgram({ ...base, program: 'const start = Date.now(); sleep(30); return Date.now() - start;' })
+  assert.ok(result.value >= 25)
+  await assert.rejects(runLocalProgram({ ...base, timeoutMs: 500, program: 'sleep(60000)' }), { code: 'PTC_TIMEOUT' })
+})

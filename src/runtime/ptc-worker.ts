@@ -51,6 +51,14 @@ function pump(): void {
 }
 
 try {
+  const sleeper = new Int32Array(new SharedArrayBuffer(4))
+  const sleep = vm.newFunction('sleep', value => {
+    const ms = vm.dump(value)
+    if (!Number.isSafeInteger(ms) || ms < 0) throw new RangeError('sleep requires nonnegative integer milliseconds')
+    Atomics.wait(sleeper, 0, 0, ms)
+  })
+  vm.setProp(vm.global, 'sleep', sleep)
+  sleep.dispose()
   const call = vm.newFunction('__call', (name, args, timeout) => {
     const deferred = vm.newPromise()
     const id = sequence++

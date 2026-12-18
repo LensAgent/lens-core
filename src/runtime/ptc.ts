@@ -14,7 +14,7 @@ export interface LocalProgram {
 }
 
 let activeWorkers = 0
-const maxWorkers = 8
+const maxWorkers = 128
 
 /** A fresh isolated interpreter per call. Only JSON crosses its tool bridge. */
 export async function runLocalProgram(input: LocalProgram): Promise<Json> {
