@@ -76,11 +76,11 @@ export class ContextEngine {
       return definition?.kind === 'skill' && definition.promptText !== undefined
         ? [{ capabilityId: definition.id, instructions: definition.promptText }] : []
     }))
-    if (capabilities.some(entry => entry.capability_id === 'todo' && entry.loaded === true)) this.store.syncTodoReminder(projectId, agentId)
     return this.store.contextSource(projectId, agentId)
   }
 
   captureForStep(projectId: string, agentId: string, shells?: Json): ContextSource {
+    this.store.syncTodoReminder(projectId, agentId)
     const captured = this.capture(projectId, agentId)
     const workspace = captured.workspaces?.find(entry => entry.is_default === true)
     const stepShellScope = shells === undefined || !workspace ? null : JSON.stringify([workspace.id, workspace.executor_id, workspace.paths])
@@ -103,6 +103,7 @@ export class ContextEngine {
   }
 
   prepare(projectId: string, agentId: string, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json): PreparedContext {
+    this.store.syncTodoReminder(projectId, agentId)
     return this.prepareSource(this.capture(projectId, agentId), config, contextWindowTokens, profile, requestFrame, projectId)
   }
 

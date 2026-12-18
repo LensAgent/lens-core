@@ -151,8 +151,8 @@ export class KernelAdapter implements CapabilityAdapter {
         return output(result)
       })
     }
-    if (capabilityId === 'todo') {
-      if (input.items === undefined) return output(this.store.getTodo(invocation.projectId, agentId) ?? { items: [], revision: 0 })
+    if (capabilityId === 'todo_read') return output(this.store.getTodo(invocation.projectId, agentId) ?? { items: [], revision: 0 })
+    if (capabilityId === 'todo_update') {
       if (!Array.isArray(input.items)) fail('INVALID_INPUT', 400, 'items must be an array.')
       return output(this.store.updateTodo(invocation.projectId, agentId, jsonValue(input.items)))
     }
@@ -243,7 +243,8 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('sleep_milliseconds', 'Sleep for milliseconds', 'Wait for the requested fixed duration in milliseconds inside this tool call, then return the actual start and end Unix millisecond timestamps. The wait is cancellable. Zero returns immediately; maximum 2147483647 ms.', 'read_only'),
   definition('programmatic_tool_run', 'Run local tool program', 'Run JavaScript or TypeScript locally with top-level await and return. Call await tools.<tool_id>(args, {timeout_ms}) with optional wait settings (omitted/negative unlimited, positive bounded, zero immediate background receipt {call_id,state,background:true} plus terminal_id for terminal operations), or tools["mcp:server/tool"](args). For wait_tools and wait_agents, pass timeout_ms in args only. Expiry ends the wait and returns available results without a background receipt. Results contain outcome, content and error_code. sleep(ms) blocks this worker synchronously and counts toward the execution timeout. Use Promise.all for independent calls. content is the JSON tool payload. Return selected data, text(value), image(artifact_id), notify(value) or exit(value). Agent memory across calls: store(key,json), load(key), remove(key), keys(). Only frozen, loaded tools are callable; recursive PTC is forbidden. No Node globals, imports, filesystem or network except via tools. Nested calls follow their own normal policy, approval and user-input flow; await them until resolved.', 'full'),
   definition('system_echo', 'Echo', 'Return the supplied JSON input.', 'read_only'),
-  definition('todo', 'Todo', 'Read your temporary execution checklist with no arguments, or replace it by passing items. Keep the original user goal, applicable constraints, remaining steps and progress in the items. The checklist is persisted across compaction and restart. Periodic reminders ask you to read and maintain it; its full contents are not automatically injected. Update it when the user changes direction; pass an empty list to clear it. This is a reminder, not new authority or proof of completion.', 'workspace_write'),
+  definition('todo_read', 'Read todo', 'Read your current checklist when its contents are unknown.', 'read_only'),
+  definition('todo_update', 'Update todo', 'Replace your checklist with the complete ordered list when the plan or progress changes. Pass an empty list to clear it.', 'workspace_write'),
   definition('ask_user', 'Ask user', 'Pause until the user supplies an answer.', 'read_only'),
   definition('subagent_interrupt', 'Interrupt child Agent', 'Stop a direct child Run immediately. Set cancel_background to also stop its outstanding tools. Preserves Agent history. content contains agent_id and cancel_background.', 'workspace_write'),
   definition('subagent_create', 'Create subagent', 'Create a child Agent in the same Task.', 'workspace_write'),

@@ -36,17 +36,18 @@ import { CallRuntime } from '../src/runtime/calls.ts'
 const { AbortController, Response, URL, structuredClone } = globalThis
 const baseline = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
 
-test('Todo supports read/update/clear and persists without injecting its contents', async t => {
+test('Todo supports read/update/clear and restores the checklist after compaction', async t => {
   const f = await fixture(t)
   const adapter = new KernelAdapter(f.store, {}, {}, () => {}, async () => ({}), async () => ({}))
   const ids = kernelCapabilities(adapter).map(entry => entry.definition.id)
-  assert.ok(ids.includes('todo'))
+  assert.ok(ids.includes('todo_update') && ids.includes('todo_read') && !ids.includes('todo'))
   assert.ok(!ids.includes('update_plan') && !ids.includes('update_todo'))
   const invoke = args => {
+    const capabilityId = args.items ? 'todo_update' : 'todo_read'
     const registry = new CapabilityRegistry(adapterTarget('node'))
     const kernel = new KernelAdapter(f.store, registry, {}, () => {}, async () => ({}), async () => ({}))
-    registry.register(kernelCapabilities(kernel).find(entry => entry.definition.id === 'todo'))
-    return registry.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId: 'todo', arguments: args, signal: new AbortController().signal })
+    registry.register(kernelCapabilities(kernel).find(entry => entry.definition.id === capabilityId))
+    return registry.execute({ projectId: f.project.id, agentId: f.agent.id, capabilityId, arguments: args, signal: new AbortController().signal })
   }
   assert.deepEqual((await invoke({})).content.items, [])
   historyForCompact(f)
@@ -65,7 +66,7 @@ test('Todo supports read/update/clear and persists without injecting its content
   })
   await f.reopen()
   assert.deepEqual((await invoke({})).content.items, items)
-  assert.ok(!f.prepare().messages.some(m => m.content.includes('UNIQUE_CHECKLIST_FACT')))
+  assert.ok(f.prepare().messages.some(m => m.content.includes('UNIQUE_CHECKLIST_FACT')))
   await invoke({ items: [] })
   assert.deepEqual(f.store.getTodo(f.project.id, f.agent.id).items, [])
 })
@@ -92,26 +93,26 @@ test('Agent plan reads project-scoped todo items as Facet steps and supports an 
 })
 
 function enableTodo(f) {
-  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'todo', 'workspace_write', 'now')").run(f.agent.id)
-  f.db.prepare("INSERT INTO capability_loads VALUES (?, 'todo', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'todo_update', 'workspace_write', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_loads VALUES (?, 'todo_update', 'now')").run(f.agent.id)
   const adapter = new KernelAdapter(f.store, f.registry, {}, () => {}, async () => ({}), async () => ({}))
-  const definition = kernelCapabilities(adapter).find(entry => entry.definition.id === 'todo').definition
+  const definition = kernelCapabilities(adapter).find(entry => entry.definition.id === 'todo_update').definition
   const previousFind = f.registry.find
-  f.registry.find = id => id === 'todo' ? definition : previousFind(id)
+  f.registry.find = id => id === 'todo_update' ? definition : previousFind(id)
 }
 
-test('Todo reminder is a user message every 30000 new tokens, survives compact/restart, and never replays on retries', async t => {
+test('Todo reminder is a user message every 50000 new tokens, survives compact/restart, and never replays on retries', async t => {
   const f = await fixture(t)
   enableTodo(f)
   f.store.updateTodo(f.project.id, f.agent.id, [{ content: 'SECRET_CHECKLIST_CONTENT', status: 'pending' }])
   const reminders = () => f.prepare().messages.filter(m => m.metadata?.purpose === 'todo_reminder')
-  f.turn('中'.repeat(29000))
+  f.turn('中'.repeat(49000))
   assert.equal(reminders().length, 0)
   f.turn('中'.repeat(1500))
   const first = reminders()
   assert.equal(first.length, 1)
   assert.equal(first[0].role, 'user')
-  assert.ok(first[0].content.includes('todo({})'))
+  assert.match(first[0].content, /1 pending.*without re-reading.*todo_update/)
   assert.ok(!first[0].content.includes('SECRET_CHECKLIST_CONTENT'))
   const state = () => f.db.prepare('SELECT * FROM todo_reminder_state WHERE agent_id = ?').get(f.agent.id)
   const counted = state()
@@ -126,7 +127,7 @@ test('Todo reminder is a user message every 30000 new tokens, survives compact/r
   await compact(f)
   assert.equal(state().pending_tokens, pending)
   const before = f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.metadata?.purpose === 'todo_reminder').length
-  f.turn('中'.repeat(30000 - pending + 10))
+  f.turn('中'.repeat(50000 - pending + 10))
   const current = reminders()
   assert.equal(current.at(-1).role, 'user')
   assert.equal(f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.metadata?.purpose === 'todo_reminder').length, before + 1)
@@ -135,12 +136,12 @@ test('Todo reminder is a user message every 30000 new tokens, survives compact/r
 test('Todo reminder waits for the whole tool batch to complete', async t => {
   const f = await fixture(t)
   enableTodo(f)
-  f.store.enqueueMessage(f.project.id, f.agent.id, '中'.repeat(31000))
+  f.store.enqueueMessage(f.project.id, f.agent.id, '中'.repeat(51000))
   const run = f.store.claimRun(f.project.id, f.agent.id)
   for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
-  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'pending', name: 'todo', arguments: {} }])
+  f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'pending', name: 'todo_update', arguments: {} }])
   assert.ok(!f.prepare().messages.some(m => m.metadata?.purpose === 'todo_reminder'))
-  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: run.step.id, source: 'llm', capabilityId: 'todo', providerCallId: 'pending', callOrdinal: 0, arguments: {}, effect: 'workspace_write', state: 'QUEUED' })
+  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: run.step.id, source: 'llm', capabilityId: 'todo_update', providerCallId: 'pending', callOrdinal: 0, arguments: {}, effect: 'workspace_write', state: 'QUEUED' })
   f.store.startCall(f.project.id, call.id)
   f.store.completeCall(f.project.id, call.id, 'success', { items: [] })
   f.store.yieldResults(f.project.id, f.agent.id, [call.id])
@@ -1814,7 +1815,7 @@ test('same-model compaction replays Working prefix and appends focus; tool event
   f.turn('tail ' + '新'.repeat(6000))
   const before = f.store.contextSource(f.project.id, f.agent.id)
   await assert.rejects(compact(f, undefined, async function* () {
-    yield { type: 'toolStart', ordinal: 0, id: 'illegal', name: 'todo' }
+    yield { type: 'toolStart', ordinal: 0, id: 'illegal', name: 'todo_update' }
     yield { type: 'text', text: 'must not activate' }
     yield { type: 'end', reason: 'stop' }
   }), { code: 'COMPACTION_FAILED' })
@@ -1872,7 +1873,7 @@ test('capability revocation cancels frozen retries rather than exposing the remo
   let attempts = 0
   const runtime = f.runtime(async function* () {
     attempts++
-    f.db.prepare("DELETE FROM capability_loads WHERE agent_id = ? AND capability_id = 'todo'").run(f.agent.id)
+    f.db.prepare("DELETE FROM capability_loads WHERE agent_id = ? AND capability_id = 'todo_update'").run(f.agent.id)
     yield { type: 'providerWarnings', warnings: [] }
     throw providerFailure('retry after revoke')
   })

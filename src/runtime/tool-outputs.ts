@@ -22,6 +22,9 @@ const artifactIdentity = {
 const skillProperties = { instructions: text, base_directory: id, files: Type.Array(text), file_list_truncated: Type.Boolean() }
 export const skillOutput = ToolObject(skillProperties)
 
+const todoOutput = ToolObject({ items: kernelInputs.todo_update.properties.items, revision: count,
+  agent_id: Type.Optional(id), updated_at: Type.Optional(text) })
+
 export const kernelOutputs = {
   history_search: ToolObject({
     matches: Type.Array(ToolObject({ context_item_id: id, source_id: nullableText, agent_id: id,
@@ -57,8 +60,8 @@ export const kernelOutputs = {
   sleep_milliseconds: ToolObject({ started_at_unix_ms: count, ended_at_unix_ms: count }),
   programmatic_tool_run: ToolObject({ value: JsonValue, logs: Type.Array(text), images: Type.Optional(Type.Array(id)) }),
   system_echo: JsonObject,
-  todo: ToolObject({ items: Type.Array(kernelInputs.todo.properties.items.items), revision: count,
-    agent_id: Type.Optional(id), updated_at: Type.Optional(text) }),
+  todo_read: todoOutput,
+  todo_update: todoOutput,
   ask_user: ToolObject({ answer: JsonValue }),
   subagent_interrupt: ToolObject({ agent_id: id, cancel_background: Type.Boolean() }),
   subagent_create: ToolObject({ agent: document, message: nullableDocument, pending: nullableDocument, run: document }),

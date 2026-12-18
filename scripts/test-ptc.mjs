@@ -320,7 +320,7 @@ test('AgentRuntime PTC approval wait performs no idle SQL queries and resumes on
 })
 
 test('nested effect denial still follows the assigned policy', async t => {
-  const f = await fixture(t, 'return await tools.todo({items:[]});', { todo: 'read_only' })
+  const f = await fixture(t, 'return await tools.todo_update({items:[]});', { todo_update: 'read_only' })
   const result = JSON.parse(f.requests[1].messages.find(m => m.role === 'tool').content).content.value
   assert.equal(result.error_code, 'POLICY_DENIED')
   assert.equal(result.outcome, 'failed')

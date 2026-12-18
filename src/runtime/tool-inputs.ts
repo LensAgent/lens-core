@@ -68,10 +68,11 @@ export const kernelInputs = {
   }),
   system_echo: Type.Unsafe<Record<string, Json>>({ ...JsonObject,
     description: 'Arbitrary JSON object to return unchanged.' }),
-  todo: ToolObject({ items: Type.Optional(Type.Array(ToolObject({
+  todo_read: ToolObject({}),
+  todo_update: ToolObject({ items: Type.Array(ToolObject({
     content: identifier('Checklist item describing the user goal, a constraint, a step, or progress.'),
-    status: StringEnum(['pending', 'in_progress', 'completed'], { description: 'Current execution status of this item.' })
-  }), { description: 'Replace the complete checklist. Omit to read it; an empty array clears it.' })) }),
+    status: StringEnum(['pending', 'in_progress', 'completed', 'cancelled', 'defered', 'blocked'], { description: 'Current execution status of this item.' })
+  }), { description: 'Replace the complete checklist. An empty array clears it.' }) }),
   ask_user: ToolObject({
     question: identifier('Self-contained question shown to the user.'),
     options: Type.Optional(Type.Array(ToolObject({

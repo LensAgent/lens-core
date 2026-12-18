@@ -3041,7 +3041,7 @@ export class Store {
   }
 
   syncTodoReminder(projectId: string, agentId: string): void {
-    if (!this.listCapabilities(projectId, agentId).some(entry => entry.capability_id === 'todo' && entry.loaded === true)) return
+    if (!this.listCapabilities(projectId, agentId).some(entry => entry.capability_id === 'todo_update' && entry.loaded === true)) return
     const state = this.#database.prepare('SELECT * FROM todo_reminder_state WHERE agent_id = ?').get(agentId) as Row | undefined
     const cursor = Number(state?.last_context_rowid ?? 0)
     // Count each newly projected payload once. Compact/Snip/retries must not reset or
@@ -3056,7 +3056,7 @@ export class Store {
       pending += estimateTokens(json(boundaryMessages([item]).map((message) => ({ role: message.role, content: message.content, ...(message.toolCalls === undefined ? {} : { toolCalls: message.toolCalls }) })) as unknown as Json)).expected
     }
     let due = false
-    if (pending >= 30000) {
+    if (pending >= 50000) {
       const source = this.contextSource(projectId, agentId)
       const messages = boundaryMessages(activeContextItems(source.items))
       const boundaries = assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds })
@@ -3065,10 +3065,17 @@ export class Store {
     if (added.length === 0 && !due) return
     this.#write(projectId, refs(['agent', agentId]), () => {
       if (due) {
+        const items = (this.getTodo(projectId, agentId)?.items ?? []) as Document[]
+        const counts = new Map<string, number>()
+        for (const item of items) {
+          const status = String(item.status)
+          counts.set(status, (counts.get(status) ?? 0) + 1)
+        }
+        const progress = Array.from(counts, ([status, count]) => count + ' ' + status).join(', ') || 'empty'
         this.#insertStandaloneContextMessage(agentId, 'user',
-          'Todo reminder: read your current checklist with todo({}). Keep the original user goal and applicable instructions in view. Maintain and update the checklist with todo({items: [...]}) as progress or instructions change; create one if needed. This reminder does not change the user goal or prove completion.',
+          'Current todo (' + progress + '). Check whether it matches your progress. If unchanged, continue working without re-reading it. If it changed, use todo_update.',
           'message', now(), { purpose: 'todo_reminder' })
-        pending %= 30000
+        pending %= 50000
       }
       const latest = this.#one('SELECT COALESCE(MAX(rowid), 0) AS cursor FROM context_items WHERE agent_id = ?', agentId)
       this.#database.prepare(`INSERT INTO todo_reminder_state(agent_id, last_context_rowid, pending_tokens) VALUES (?, ?, ?)
@@ -3328,11 +3335,14 @@ export class Store {
       const lock = this.#database.prepare('UPDATE context_items SET locked = 1, revision = revision + 1, updated_at = ? WHERE id = ?')
       for (const itemId of coveredItemIds) lock.run(timestamp, itemId)
       // Insert at the cutoff, before the retained tail. Descending moves respect the unique ordinal.
+      const todo = (this.getTodo(projectId, agentId)?.items ?? []) as Document[]
+      const snapshot = todo.length ? '\n\nCurrent todo at compaction\n' + todo.map((item, index) =>
+        (index + 1) + '. [' + String(item.status) + '] ' + String(item.content)).join('\n') : ''
       const shift = this.#database.prepare('UPDATE context_items SET ordinal = ordinal + 1 WHERE id = ?')
       for (const row of this.#all('SELECT id FROM context_items WHERE agent_id = ? AND ordinal >= ? ORDER BY ordinal DESC', agentId, ordinal)) shift.run(row.id)
       this.#insertTurnGroup(turnGroupId, agentId, 'compaction', 'COMPLETE', timestamp)
       this.#database.prepare(`INSERT INTO context_items(id, agent_id, turn_group_id, turn_group_ordinal, kind, source_id, role, content, ordinal, visible, locked, revision, created_at, updated_at) VALUES (?, ?, ?, 0, 'compaction', ?, 'assistant', ?, ?, 1, 0, 0, ?, ?)`)
-        .run(contextId, agentId, turnGroupId, contextId, encodeText(summary), ordinal, timestamp, timestamp)
+        .run(contextId, agentId, turnGroupId, contextId, encodeText(summary + snapshot), ordinal, timestamp, timestamp)
       this.#database.prepare('INSERT INTO context_compactions(context_item_id, source_revision, covered_item_ids_json, focus) VALUES (?, ?, ?, ?)')
         .run(contextId, expectedContextRevision, encodeJson(coveredItemIds), focus === undefined ? null : encodeText(focus))
       this.#database.prepare('DELETE FROM working_context_items WHERE agent_id = ?').run(agentId)

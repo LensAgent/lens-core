@@ -567,6 +567,7 @@ export class AgentRuntime {
     // Operators can write files even when the default full-access program bridge is unavailable.
     const directFiles = authority?.permissions.includes('file.write') && !authority.permissions.includes('host.full_access')
     return tools.filter((entry) => entry.id === 'programmatic_tool_run' || entry.id === 'view_image' ||
+      entry.id === 'todo_read' || entry.id === 'todo_update' ||
       (native === undefined
         ? this.registry.get(entry.id).loadMode === 'eager' || (directFiles && (entry.id === 'edit_file' || entry.id === 'patch_file'))
         : native.includes(entry.id)))
