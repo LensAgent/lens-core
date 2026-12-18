@@ -6,7 +6,7 @@ import type { Scheduler } from './scheduler.js'
 import { McpElicitationError } from '../adapters/mcp.js'
 import type { EventBus } from './events.js'
 import { storeOutput } from './results.js'
-import { digest } from '../core/codec.js'
+import { digest, jsonRecord } from '../core/codec.js'
 import { schemaFailureContent } from './tool-schema-errors.js'
 import type { AccessPermission, AuthorityValidator, RunAuthority } from '../contracts/authorization.js'
 import { ExecutorClient } from '../adapters/executor.js'
@@ -16,6 +16,7 @@ import type { TerminalRecord } from '../contracts/capability.js'
 export class CallRuntime {
   readonly #running = new Map<string, Promise<void>>()
   readonly #archiving = new Map<string, Promise<void>>()
+  readonly #afterArchive = new Map<string, { end: number; apply: () => Promise<void> }[]>()
   readonly #shutdown = new AbortController()
   readonly #controllers = new Map<string, AbortController>()
   #closed = false
@@ -75,14 +76,22 @@ export class CallRuntime {
     const id = record.launchCallId
     if (this.#archiving.has(id) || this.#closed) return
     const signal = this.#shutdown.signal
-    const pending = archiveTerminalOutput(this.artifacts, projectId, agentId, record, signal)
+    const pending = archiveTerminalOutput(this.artifacts, projectId, agentId, record, signal, async offset => {
+      const queue = this.#afterArchive.get(id)
+      if (!queue) return
+      for (const ack of [...queue]) {
+        if (ack.end > offset) continue
+        queue.splice(queue.indexOf(ack), 1)
+        await ack.apply()
+      }
+    })
       .catch((error: unknown) => {
         if (signal.aborted) return
         this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', {
           code: 'TERMINAL_ARCHIVE_FAILED', agent_id: agentId, call_id: id, error_code: errorCode(error)
         })
       })
-      .finally(() => this.#archiving.delete(id))
+      .finally(() => { this.#archiving.delete(id); this.#afterArchive.delete(id) })
     this.#archiving.set(id, pending)
   }
 
@@ -197,13 +206,31 @@ export class CallRuntime {
           const outcome = output.outcome ?? 'success'
           const content = normalized.content
           this.store.completeCall(projectId, callId, outcome, content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
-          if (output.acknowledgeTerminal) {
-            try { await output.acknowledgeTerminal() }
-            catch (error) {
-              this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', {
-                code: 'TERMINAL_ACK_FAILED', call_id: callId, error_code: errorCode(error)
-              })
+          const acknowledge = output.acknowledgeTerminal
+          if (acknowledge && jsonObject(content)) {
+            const record = output.terminalRecords?.[0]
+            const agentId = string(call.agent_id)
+            const end = Number(content.next_offset)
+            const apply = async () => {
+              try {
+                await acknowledge()
+                // Exit may have raced with the read. The final manifest has its own cursor.
+                if (record) this.store.markArchivedTerminalRead(projectId, agentId, record.launchCallId, Number(content.offset), end)
+              } catch (error) {
+                this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', {
+                  code: 'TERMINAL_ACK_FAILED', call_id: callId, error_code: errorCode(error)
+                })
+              }
             }
+            if (record && content.view === 'stream' && jsonRecord(argumentsValue)?.compact !== false) {
+              const id = record.launchCallId
+              const saved = jsonRecord(this.store.terminalArchiveTarget(projectId, agentId, id)?.archive)
+              if (Number(saved?.total_bytes ?? 0) < end) {
+                const queue = this.#afterArchive.get(id) ?? []
+                queue.push({ end, apply })
+                this.#afterArchive.set(id, queue)
+              } else await apply()
+            } else await apply()
           }
           for (const record of output.terminalRecords ?? []) this.#recordTerminal(projectId, string(call.agent_id), record)
         }

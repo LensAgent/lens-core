@@ -368,10 +368,16 @@ test('terminal exit is searchable after launch, with both full streams and no wa
     read: async offset => offset === 0 ? exit.promise : { ...page, offset, next_offset: 17, next_event_index: 4, has_more: false, read_ranges: [{ start: 5, end: 17 }], events: [
       { source: 'stdout', offset: 5, data: Buffer.from('end') }, { source: 'stderr', offset: 8, data: Buffer.from('bad-input') }
     ] } }
-  const runtime = f.runtime(async () => ({ content: { running: true, terminal_id: record.terminalId }, terminalRecords: [record] }))
+  let acknowledged = false
+  const runtime = f.runtime(async () => ({ content: { running: true, terminal_id: record.terminalId, view: 'stream', offset: 5, next_offset: 17 },
+    terminalRecords: [record], acknowledgeTerminal: () => {
+      acknowledged = f.store.terminalArchiveTarget(f.project.id, f.agent.id, call.id).archive.total_bytes === 17
+      return Promise.resolve()
+    } }))
   runtime.dispatch(f.project.id, call.id)
   await runtime.waitAll(f.project.id, [call.id], AbortSignal.timeout(3000))
   f.store.finishStep(f.project.id, f.run.step.id, 'success')
+  assert.equal(acknowledged, false)
   exit.resolve({ ...page, offset: 0, next_offset: 5, next_event_index: 2, has_more: true, events: [
     { source: 'resize', offset: 0, columns: 128, rows: 48, data: Buffer.alloc(0) },
     { source: 'stdout', offset: 0, data: Buffer.from('start') }
@@ -386,6 +392,7 @@ test('terminal exit is searchable after launch, with both full streams and no wa
   assert.equal((await read('artifact_search', { artifact_id: event.artifact_ids[0], query: 'bad-input' })).matches.length, 1)
   assert.equal((await read('artifact_read', { artifact_id: event.artifact_ids[0] })).content, 'startendbad-input')
   assert.equal(released, true)
+  assert.equal(acknowledged, true)
   const history = archivedTerminal(f.artifacts, f.project.id, f.agent.id, call.workspace_id, call.terminal_id)
   const replay = await history.read(0, 0, AbortSignal.timeout(3000))
   assert.deepEqual(replay.events.map(e => e.source), ['resize', 'stdout', 'stderr'])

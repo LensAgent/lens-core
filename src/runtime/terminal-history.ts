@@ -13,12 +13,13 @@ type Manifest = {
 }
 
 export async function archiveTerminalOutput(artifacts: ArtifactStore, projectId: string, agentId: string,
-  record: TerminalRecord, signal: AbortSignal): Promise<void> {
+  record: TerminalRecord, signal: AbortSignal, checkpoint?: (offset: number) => Promise<void>): Promise<void> {
   const { launchCallId, terminalId } = record
   const target = artifacts.store.terminalArchiveTarget(projectId, agentId, launchCallId)
   if (!target || target.terminal_id !== terminalId) return
   const previous = target.archive as Manifest | null
   if (previous?.running === false) {
+    await checkpoint?.(previous.total_bytes)
     await record.release?.(previous.total_bytes, signal)
     return
   }
@@ -29,6 +30,7 @@ export async function archiveTerminalOutput(artifacts: ArtifactStore, projectId:
   let start = offset
   const buffers: Uint8Array[] = []
   let revision: number | undefined
+  let flushedAt = performance.now()
   for (;;) {
     signal.throwIfAborted()
     const page = await record.read(offset, index, signal, revision)
@@ -45,7 +47,7 @@ export async function archiveTerminalOutput(artifacts: ArtifactStore, projectId:
     revision = page.has_more ? undefined : page.revision
     const done = !page.running && !page.has_more
     // The Executor journals every write. Publish bounded raw chunks, never a second rendered transcript.
-    if (done || offset - start >= 1024 * 1024 || (!page.has_more && offset > start && page.state !== 'running')) {
+    if (done || offset - start >= 1024 * 1024 || (!page.has_more && offset > start && (page.state !== 'running' || performance.now() - flushedAt >= 1000))) {
       if (offset > start) {
         const bytes = Buffer.concat(buffers)
         if (bytes.byteLength !== offset - start) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Incomplete terminal transcript.')
@@ -60,7 +62,10 @@ export async function archiveTerminalOutput(artifacts: ArtifactStore, projectId:
         tty: page.tty, columns: page.columns, rows: page.rows,
         unread_offset: page.read_ranges?.[0]?.start === 0 ? page.read_ranges[0].end : 0,
         read_ranges: (page.read_ranges ?? []).filter(range => range.start > 0).map(range => [range.start, range.end]) }
-      if (!artifacts.store.archiveTerminal(projectId, agentId, launchCallId, summary, chunks.map(chunk => chunk.id))) return
+      const added = chunks.at(-1)
+      if (!artifacts.store.archiveTerminal(projectId, agentId, launchCallId, summary, added ? [added.id] : [])) return
+      flushedAt = performance.now()
+      await checkpoint?.(offset)
     }
     if (done) {
       await record.release?.(offset, signal)
