@@ -1,5 +1,5 @@
 /** Version 14 retains explicitly selected community model metadata. */
-export const DATABASE_FORMAT_VERSION = 18
+export const DATABASE_FORMAT_VERSION = 19
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -16,7 +16,7 @@ export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   working_contexts: ['prefixes_json', 'messages_json', 'request_frame_json'],
   context_compactions: ['covered_item_ids_json', 'focus'],
   projection_decisions: ['details_json'],
-  agent_plans: ['items_json'],
+  agent_todos: ['items_json'],
   agent_idle_compactions: ['authorization_json'],
   ingress_requests: ['response_json'],
   side_effect_ledgers: ['content'],
@@ -28,7 +28,7 @@ export const STATE_TABLES = [
   'pending_messages', 'runs', 'side_questions', 'steps', 'model_attempts', 'attempt_capabilities', 'attempt_tool_ordinals',
   'call_partitions', 'calls', 'results', 'git_worktrees', 'artifacts', 'result_artifacts', 'context_turn_groups',
   'context_items', 'context_overrides', 'working_contexts', 'working_context_items', 'context_compactions',
-  'projection_decisions', 'capability_assignments', 'capability_loads', 'agent_plans', 'todo_reminder_state',
+  'projection_decisions', 'capability_assignments', 'capability_loads', 'agent_todos', 'todo_reminder_state',
   'ingress_requests', 'side_effect_ledgers', 'purge_cleanups'
 ] as const
 
@@ -464,7 +464,7 @@ CREATE TABLE IF NOT EXISTS capability_loads (
   FOREIGN KEY(agent_id, capability_id) REFERENCES capability_assignments(agent_id, capability_id) ON DELETE CASCADE
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS agent_plans (
+CREATE TABLE IF NOT EXISTS agent_todos (
   agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
   items_json ANY NOT NULL CHECK (items_json IS NULL OR typeof(items_json) IN ('text', 'blob')),
   revision INTEGER NOT NULL CHECK (revision >= 0),

@@ -674,7 +674,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
   route('POST', '/api/v1/agents/:agent_id/pending-messages/reorder', (request) => ({ data: dependencies.store.reorderPending(project(request), param(request, 'agent_id'), strings(body(request).ids, 'ids')) }))
 
-  route('GET', '/api/v1/agents/:agent_id/plan', (request) => {
+  route('GET', '/api/v1/agents/:agent_id/todos', (request) => {
     const agentId = param(request, 'agent_id')
     const todo = dependencies.store.getTodo(project(request), agentId)
     if (todo === null) return { data: { agent_id: agentId, items: [], revision: 0, updated_at: null } }

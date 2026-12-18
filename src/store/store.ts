@@ -3017,19 +3017,19 @@ export class Store {
 
   getTodo(projectId: string, agentId: string): Document | null {
     this.getAgent(projectId, agentId)
-    const row = this.#database.prepare('SELECT * FROM agent_plans WHERE agent_id = ?').get(agentId) as Row | undefined
+    const row = this.#database.prepare('SELECT * FROM agent_todos WHERE agent_id = ?').get(agentId) as Row | undefined
     return row === undefined ? null : doc(row)
   }
 
   updateTodo(projectId: string, agentId: string, items: Json): Document {
     const current = this.getTodo(projectId, agentId)
     if (current !== null && digest(current.items ?? []) === digest(items)) return current
-    return this.#write(projectId, refs(['agent_plan', agentId]), () => {
+    return this.#write(projectId, refs(['agent_todo', agentId]), () => {
       this.getAgent(projectId, agentId)
-      this.#database.prepare(`INSERT INTO agent_plans(agent_id, items_json, revision, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(agent_id) DO UPDATE SET items_json = excluded.items_json, revision = agent_plans.revision + 1, updated_at = excluded.updated_at`)
+      this.#database.prepare(`INSERT INTO agent_todos(agent_id, items_json, revision, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(agent_id) DO UPDATE SET items_json = excluded.items_json, revision = agent_todos.revision + 1, updated_at = excluded.updated_at`)
         .run(agentId, encodeJson(items), now())
       this.#touchContext(agentId)
-      return doc(this.#one('SELECT * FROM agent_plans WHERE agent_id = ?', agentId))
+      return doc(this.#one('SELECT * FROM agent_todos WHERE agent_id = ?', agentId))
     })
   }
 
@@ -4005,7 +4005,7 @@ export class Store {
     const owner = OWNERSHIP[entry.type]
     const row = TABLE_BY_ENTITY[entry.type] === undefined
       ? undefined
-      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE ${entry.type === 'agent_plan' ? 'agent_id' : 'id'} = ?`, entry.id)[0]
+      : this.#all(`SELECT * FROM ${TABLE_BY_ENTITY[entry.type] ?? ''} WHERE ${entry.type === 'agent_todo' ? 'agent_id' : 'id'} = ?`, entry.id)[0]
     const ownerId = owner === undefined || row === undefined ? null : row[owner.column]
     return {
       type: entry.type,
@@ -4536,7 +4536,7 @@ const TABLE_BY_ENTITY: Readonly<Record<string, string | undefined>> = {
   call: 'calls', message: 'messages', context_item: 'context_items',
   context_override: 'context_overrides', result: 'results', artifact: 'artifacts',
   call_partition: 'call_partitions', turn_group: 'context_turn_groups', projection_decision: 'projection_decisions',
-  agent_plan: 'agent_plans', side_effect_ledger: 'side_effect_ledgers'
+  agent_todo: 'agent_todos', side_effect_ledger: 'side_effect_ledgers'
 }
 
 /** The column naming each entity's owner, which a subscriber uses to refresh the owning view. */
@@ -4547,7 +4547,7 @@ const OWNERSHIP: Readonly<Record<string, { readonly column: string } | undefined
   message: { column: 'agent_id' }, context_item: { column: 'agent_id' },
   context_override: { column: 'agent_id' }, result: { column: 'call_id' }, artifact: { column: 'project_id' },
   call_partition: { column: 'step_id' }, turn_group: { column: 'agent_id' }, projection_decision: { column: 'agent_id' },
-  agent_plan: { column: 'agent_id' }, side_effect_ledger: { column: 'step_id' }
+  agent_todo: { column: 'agent_id' }, side_effect_ledger: { column: 'step_id' }
 }
 
 /** The Route a subscriber re-reads for a changed entity. */
@@ -4559,7 +4559,7 @@ function readRouteFor(type: string, entityId: string, row?: Row): string {
     call_partition: `/api/v1/steps/${String(row?.step_id)}/partitions`,
     turn_group: `/api/v1/agents/${String(row?.agent_id)}/context/turn-groups`,
     projection_decision: `/api/v1/agents/${String(row?.agent_id)}/context/projection/decisions`,
-    agent_plan: `/api/v1/agents/${entityId}/plan`,
+    agent_todo: `/api/v1/agents/${entityId}/todos`,
     side_effect_ledger: `/api/v1/steps/${String(row?.step_id)}`,
     maintenance: '/api/v1/snapshot',
     task: `/api/v1/tasks/${entityId}`,
@@ -4814,7 +4814,7 @@ const callOwner = { joins: 'LEFT JOIN agents a ON a.id = p.agent_id', scope: "CO
 const STORAGE_OWNERS: Readonly<Record<string, { readonly joins: string; readonly scope: string }>> = {
   messages: agentOwner, pending_messages: agentOwner, runs: agentOwner, model_attempts: agentOwner,
   context_items: agentOwner, context_overrides: agentOwner, working_context_items: agentOwner,
-  working_contexts: agentOwner, projection_decisions: agentOwner, agent_plans: agentOwner, agent_idle_compactions: agentOwner,
+  working_contexts: agentOwner, projection_decisions: agentOwner, agent_todos: agentOwner, agent_idle_compactions: agentOwner,
   steps: { joins: 'JOIN runs r ON r.id = p.run_id JOIN agents a ON a.id = r.agent_id', scope: "'task:' || a.task_id" },
   attempt_capabilities: { joins: 'JOIN model_attempts m ON m.id = p.attempt_id JOIN agents a ON a.id = m.agent_id', scope: "'task:' || a.task_id" },
   calls: callOwner,

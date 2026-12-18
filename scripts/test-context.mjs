@@ -71,13 +71,13 @@ test('Todo supports read/update/clear and restores the checklist after compactio
   assert.deepEqual(f.store.getTodo(f.project.id, f.agent.id).items, [])
 })
 
-test('Agent plan reads project-scoped todo items as Facet steps and supports an empty checklist', async t => {
+test('Agent todo reads project-scoped todo items as Facet steps and supports an empty checklist', async t => {
   const f = await fixture(t)
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },
     pair: fixturePair(), observability: { record() {} }, defaultProjectId: f.project.id,
     runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] }) })
   t.after(() => app.close())
-  const url = `/api/v1/agents/${f.agent.id}/plan`
+  const url = `/api/v1/agents/${f.agent.id}/todos`
   const read = async () => {
     const response = await app.inject({ url })
     assert.equal(response.statusCode, 200, response.body)
@@ -89,11 +89,11 @@ test('Agent plan reads project-scoped todo items as Facet steps and supports an 
     revision: todo.revision, updated_at: todo.updated_at })
   f.store.updateTodo(f.project.id, f.agent.id, [])
   assert.deepEqual((await read()).items, [])
-  assert.equal((await app.inject({ url: '/api/v1/agents/unknown/plan' })).statusCode, 404)
+  assert.equal((await app.inject({ url: '/api/v1/agents/unknown/todos' })).statusCode, 404)
 })
 
 function enableTodo(f) {
-  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'todo_update', 'workspace_write', 'now')").run(f.agent.id)
+  f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'todo_update', 'read_only', 'now')").run(f.agent.id)
   f.db.prepare("INSERT INTO capability_loads VALUES (?, 'todo_update', 'now')").run(f.agent.id)
   const adapter = new KernelAdapter(f.store, f.registry, {}, () => {}, async () => ({}), async () => ({}))
   const definition = kernelCapabilities(adapter).find(entry => entry.definition.id === 'todo_update').definition
@@ -141,7 +141,7 @@ test('Todo reminder waits for the whole tool batch to complete', async t => {
   for (const pending of run.pending) f.store.consumePending(f.project.id, pending.id)
   f.store.appendToolCalls(f.project.id, f.agent.id, run.step.id, [{ id: 'pending', name: 'todo_update', arguments: {} }])
   assert.ok(!f.prepare().messages.some(m => m.metadata?.purpose === 'todo_reminder'))
-  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: run.step.id, source: 'llm', capabilityId: 'todo_update', providerCallId: 'pending', callOrdinal: 0, arguments: {}, effect: 'workspace_write', state: 'QUEUED' })
+  const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: run.step.id, source: 'llm', capabilityId: 'todo_update', providerCallId: 'pending', callOrdinal: 0, arguments: { items: [] }, effect: 'read_only', state: 'QUEUED' })
   f.store.startCall(f.project.id, call.id)
   f.store.completeCall(f.project.id, call.id, 'success', { items: [] })
   f.store.yieldResults(f.project.id, f.agent.id, [call.id])
@@ -2143,7 +2143,7 @@ test('change events use Result IDs, retain deleted scope, and expose readable ro
     defaultProjectId: f.project.id, runtime: () => ({}), ready: () => ({ mode: 'full', blockers: [] })
   })
   t.after(() => app.close())
-  for (const type of ['result', 'agent_plan', 'projection_decision', 'call_partition']) {
+  for (const type of ['result', 'agent_todo', 'projection_decision', 'call_partition']) {
     const change = changes.filter(c => c.type === type).at(-1)
     assert.equal(change.agent_id, f.agent.id)
     const response = await app.inject({ method: 'GET', url: change.read_route })
