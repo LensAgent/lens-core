@@ -85,7 +85,3 @@ Thumbs.db
 # Note: source, architecture, migration, and waste history documents remain tracked.
 Dockerfile
 waste/*
-
-# AOCI agent host integration (machine-bound; do not commit)
-.codex/config.toml
-.codex/config.toml.backup.*
