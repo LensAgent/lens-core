@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { Observability } from '../runtime/observability.js'
 import { assertContextBoundaries, assertContextTransition, boundaryMessages, contextToolCalls } from '../core/context-boundaries.js'
 import { digest, id, json, jsonRecord, now } from '../core/codec.js'
@@ -2348,7 +2349,11 @@ export class Store {
       const authorization = inheritAuthority(inherited, input.authorization ?? input.ingress?.authorization)
       this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, attempt_id, partition_id, parent_call_id, source, capability_id, provider_call_id, call_ordinal, input_json, continuation_json, effect, policy, state, wait_reason, outcome, outcome_unknown, auto_review_passed, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0, ?, ?)`)
         .run(callId, projectId, input.workspaceId, input.agentId, input.stepId ?? null, input.attemptId ?? null, input.partitionId ?? null, input.parentCallId ?? null, input.source, input.capabilityId, input.providerCallId ?? null, input.callOrdinal ?? null, encodeJson(input.arguments), encodeJson(input.prompt === undefined ? {} : { prompt: input.prompt }), input.effect, input.policy ?? null, input.state, input.waitReason ?? null, input.autoReviewPassed === undefined ? null : input.autoReviewPassed ? 1 : 0, timestamp, timestamp)
-      this.#database.prepare('UPDATE calls SET authorization_json = ? WHERE id = ?').run(encodeJson(authorityJson(authorization)), callId)
+      // Reserve the terminal before queueing so even an immediate receipt identifies it.
+      const terminalId = input.capabilityId === 'terminal_command_run'
+        ? Buffer.from(randomUUID().replaceAll('-', ''), 'hex').toString('base64url') : null
+      this.#database.prepare('UPDATE calls SET authorization_json = ?, terminal_id = ? WHERE id = ?')
+        .run(encodeJson(authorityJson(authorization)), terminalId, callId)
       const call = this.getCall(projectId, callId)
       if (input.ingress !== undefined) this.#recordIngress(projectId, input.ingress, call)
       return call

@@ -1,5 +1,5 @@
 /** Version 14 retains explicitly selected community model metadata. */
-export const DATABASE_FORMAT_VERSION = 17
+export const DATABASE_FORMAT_VERSION = 18
 
 export const PAYLOAD_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   messages: ['content', 'metadata_json'],
@@ -272,6 +272,7 @@ CREATE TABLE IF NOT EXISTS call_partitions (
 
 CREATE TABLE IF NOT EXISTS calls (
   id TEXT PRIMARY KEY,
+  terminal_id TEXT UNIQUE,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   authorization_json ANY CHECK (authorization_json IS NULL OR typeof(authorization_json) IN ('text', 'blob')),
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
