@@ -82,9 +82,9 @@ const inputCases = [
       { command: 'pwd', shell_id: 'sh:0123456789abcdef0123' }, { command: 'pwd', shell_executable_path: '/bin/sh', args: ['extra'] }] },
   { name: 'terminal input has one action and explicit dimensions for resize', schema: executorInputs.terminal_interact,
     accepted: [{ input: 'hello', view: 'stream', compact: false }, { keys: ['Ctrl+C'] }, { action: 'resize', columns: 128, rows: 48 },
-      { mouse: { action: 'click', column: 12, row: 5 }, view: 'screenshot', scale: 0.5 }].map(args => ({ terminal_id: 'a'.repeat(22), ...args })),
+      { mouse: { action: 'click', column: 12, row: 5 }, view: 'screenshot', scale: 0.5 }].map(args => ({ terminal_id: 'terminal_550e8400-e29b-41d4-a716-446655440000', ...args })),
     rejected: [{}, { input: 'x', action: 'kill' }, { action: 'resize' }, { input: 'x', rows: 1 }, { input: 'x', view: 'screen', compact: true }]
-      .map(args => ({ terminal_id: 'a'.repeat(22), ...args })) },
+      .map(args => ({ terminal_id: 'terminal_550e8400-e29b-41d4-a716-446655440000', ...args })) },
   { name: 'routed read_file retains line and byte offset exclusion', schema: routedExecutorInputs.read_file,
     accepted: [{ path: 'notes.txt', source_workspace_id: 'source', start_line: 2, offset: 0 },
       { path: 'notes.txt', source_workspace_id: 'source', offset: 4 }],

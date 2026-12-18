@@ -643,7 +643,7 @@ test('Executor capture flags are lifted without interpreting a partial output as
   const invoke = async (capabilityId, response) => executorFixture(async () => response, { timeoutMs: 1000, outputLimitBytes: 1000 })
     .execute(executorInvocation({ capabilityId, arguments: { command: 'test', shell_executable_path: '/bin/sh', path: 'file' }, workspacePaths: [], signal: AbortSignal.timeout(1000) }))
   assert.equal((await invoke('read_file', { content: 'head', truncated: true })).capture, 'partial')
-  const partial = { running: false, terminal_id: 'a'.repeat(22), launch_call_id: 'fixture-call',
+  const partial = { running: false, terminal_id: 'terminal_550e8400-e29b-41d4-a716-446655440000', launch_call_id: 'fixture-call',
     offset: 0, next_offset: 4, total_bytes: 8, revision: 1, unread_offset: 0, next_event_index: 1,
     events: [{ source: 'stdout', data: Buffer.from('head').toString('base64'), offset: 0 }] }
   const read = bytes => executorFixture(async () => ({ ...partial, total_bytes: bytes }))

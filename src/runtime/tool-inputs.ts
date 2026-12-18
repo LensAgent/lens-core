@@ -138,7 +138,7 @@ const readConditions = [
 
 const columns = Type.Integer({ minimum: 2, maximum: 512 })
 const rows = Type.Integer({ minimum: 2, maximum: 256 })
-const terminalId = Type.String({ pattern: '^[A-Za-z0-9_-]{22}$' })
+const terminalId = Type.String({ pattern: '^terminal_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' })
 const terminalView = {
   view: Type.Optional(StringEnum(['raw', 'stream', 'screen', 'screenshot'], {
     description: 'Default stream. Raw preserves escapes. Screen and screenshot return the complete grid and mark all prior bytes read.' })),

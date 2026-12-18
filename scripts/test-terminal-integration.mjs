@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
+import { id } from '../src/core/codec.ts'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -76,7 +77,7 @@ async function fixture(t) {
     arguments: args, ...extra
   })
   const start = args => call('terminal_command_run', { shell_executable_path: executable, ...args },
-    { terminalId: randomBytes(16).toString('base64url') })
+    { terminalId: id('terminal') })
   return { call, start }
 }
 

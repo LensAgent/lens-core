@@ -595,7 +595,7 @@ for (const nested of [false, true]) test('terminal background receipts identify 
   const receipt = nested ? result.content.value : result
   assert.equal(receipt.background, true)
   assert.equal(receipt.call_id, f.rows.find(row => row.capability_id === 'terminal_command_run').id)
-  assert.match(receipt.terminal_id, /^[A-Za-z0-9_-]{22}$/u)
+  assert.match(receipt.terminal_id, /^terminal_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u)
 })
 
 for (const nested of [false, true]) test('background receipt survives Run completion, nested=' + nested, async t => {

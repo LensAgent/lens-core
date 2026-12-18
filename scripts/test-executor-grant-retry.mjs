@@ -34,7 +34,7 @@ async function fixture(t, mode) {
       reply(null, { grant_id: `grant-${++observed.installations}`, executor_boot_id: 'fixture-boot', ttl_ms: call.request.ttl_ms })
     }),
     listTerminals: handler('listTerminals', (call, reply) => {
-      reply(null, { terminals: [{ terminal_id: 's', launch_call_id: 'original', command: 'echo hello',
+      reply(null, { terminals: [{ terminal_id: 'terminal_550e8400-e29b-41d4-a716-446655440000', launch_call_id: 'original', command: 'echo hello',
         running: true, unread_bytes: 17, unread_offset: 0, output_limit_bytes: 1073741824 }] })
     }),
     runCommand: handler('runCommand', (call, reply) => {
@@ -81,7 +81,7 @@ async function fixture(t, mode) {
   })
   t.after(async () => { client.close(); server.forceShutdown(); await rm(root, { recursive: true, force: true }) })
   const invocation = {
-    callId: 'fixture-call', terminalId: 'a'.repeat(22), taskId: 'fixture-task', runId: 'fixture-run', projectId: 'fixture-project', agentId: 'fixture-agent',
+    callId: 'fixture-call', terminalId: 'terminal_550e8400-e29b-41d4-a716-446655440000', taskId: 'fixture-task', runId: 'fixture-run', projectId: 'fixture-project', agentId: 'fixture-agent',
     workspaceId: 'fixture-workspace', workspacePaths: [root], signal: new AbortController().signal,
     authorization: { clientId: 'fixture-user', authEpoch: 0, policyRevision: 1, permissions: ['process.execute'], projectIds: ['fixture-project'] },
     capabilityId: 'terminal_command_run', arguments: { command: 'echo hello', shell_executable_path: '/bin/sh', execution_limit_ms: 5000 }
