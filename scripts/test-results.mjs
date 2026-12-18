@@ -365,7 +365,7 @@ test('terminal exit is searchable after launch, with both full streams and no wa
     columns: 128, rows: 48, unread_offset: 0, tty: false, signal: '', duration_ms: 5, exit_code: 1 }
   let released = false
   const record = { launchCallId: call.id, terminalId: call.terminal_id, release: async end => { released = end === 17 },
-    read: async offset => offset === 0 ? exit.promise : { ...page, offset, next_offset: 17, next_event_index: 4, has_more: false, events: [
+    read: async offset => offset === 0 ? exit.promise : { ...page, offset, next_offset: 17, next_event_index: 4, has_more: false, read_ranges: [{ start: 5, end: 17 }], events: [
       { source: 'stdout', offset: 5, data: Buffer.from('end') }, { source: 'stderr', offset: 8, data: Buffer.from('bad-input') }
     ] } }
   const runtime = f.runtime(async () => ({ content: { running: true, terminal_id: record.terminalId }, terminalRecords: [record] }))
@@ -390,6 +390,10 @@ test('terminal exit is searchable after launch, with both full streams and no wa
   const replay = await history.read(0, 0, AbortSignal.timeout(3000))
   assert.deepEqual(replay.events.map(e => e.source), ['resize', 'stdout', 'stderr'])
   assert.equal(Buffer.concat(replay.events.map(e => e.data)).toString(), 'startendbad-input')
+  assert.equal(replay.unread_offset, 0)
+  await history.acknowledge(0, 5)
+  const resumed = archivedTerminal(f.artifacts, f.project.id, f.agent.id, call.workspace_id, call.terminal_id)
+  assert.equal((await resumed.read(0, 0, AbortSignal.timeout(3000))).unread_offset, 17)
   assert.equal(archivedTerminal(f.artifacts, f.project.id, 'another', call.workspace_id, call.terminal_id), undefined)
   assert.equal(f.store.getAgent(f.project.id, f.agent.id).state, 'IDLE')
 })

@@ -136,7 +136,10 @@ export async function executeTerminal(call: CapabilityInvocation, worker: Worker
   }
   if (!call.archivedTerminal) record = handle(id, page.launch_call_id, rpc)
   const offset = frame ? 0 : requested ?? page.unread_offset
-  const data = page.offset === offset && (page.events.length || !page.total_bytes && !frame) ? page : await record.read(offset, 0, signal)
+  const snapshot = page.offset === offset && (page.events.length || !page.total_bytes && !frame) ? page : await record.read(offset, 0, signal)
+  const data = !frame && requested === undefined && snapshot.next_offset > page.total_bytes
+    ? { ...snapshot, next_offset: page.total_bytes, events: snapshot.events.filter(e => e.offset <= page.total_bytes)
+      .map(e => ({ ...e, data: e.data.subarray(0, page.total_bytes - e.offset) })) } : snapshot
   const result = await project(record, data, view, args, worker, call)
   const { next_offset, ...projection } = result.fields
   const failed = launch && !data.running && (data.exit_code !== 0 || !!data.signal)

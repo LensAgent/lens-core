@@ -3654,7 +3654,8 @@ export class Store {
         const state = terminal.running ? stringField(terminal.state)
           : terminal.signal ? 'signal ' + stringField(terminal.signal) : 'exit ' + String(Number(terminal.exit_code))
         const more = terminal.has_more ? ', next_offset=' + String(Number(terminal.next_offset)) : ''
-        const label = '[' + terminal.terminal_id + ' ' + state + more + ']'
+        const history = terminal.over_limit && Number(terminal.offset) > 0 ? ', earlier bytes: read offset=0' : ''
+        const label = '[' + terminal.terminal_id + ' ' + state + more + history + ']'
         if (terminal.view === 'screenshot') return json({ content: label, artifacts })
         return label + (terminal.output ? '\n' + terminal.output : '') +
           (typeof terminal.raw_base64 === 'string' ? '\n[base64] ' + terminal.raw_base64 : '')

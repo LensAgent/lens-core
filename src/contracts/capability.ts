@@ -78,6 +78,7 @@ export interface TerminalPage {
   readonly rows: number
   readonly total_bytes: number
   readonly unread_offset: number
+  readonly read_ranges?: readonly { start: number; end: number }[]
   readonly over_limit: boolean
   readonly revision: number
   readonly offset: number

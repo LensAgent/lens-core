@@ -9,7 +9,7 @@ type Chunk = { offset: number; end: number; id: string }
 type Manifest = {
   terminal_id: string; total_bytes: number; tty: boolean; columns: number; rows: number
   exit_code: number; signal: string; duration_ms: number; running: boolean; unread_offset: number
-  segments: Segment[]; chunks: Chunk[]; next_event_index: number
+  segments: Segment[]; chunks: Chunk[]; next_event_index: number; read_ranges: number[][]
 }
 
 export async function archiveTerminalOutput(artifacts: ArtifactStore, projectId: string, agentId: string,
@@ -57,7 +57,9 @@ export async function archiveTerminalOutput(artifacts: ArtifactStore, projectId:
       }
       const summary: Manifest = { terminal_id: terminalId, chunks, segments, total_bytes: offset, next_event_index: index,
         running: !done, duration_ms: page.duration_ms, exit_code: page.exit_code, signal: page.signal,
-        tty: page.tty, columns: page.columns, rows: page.rows, unread_offset: page.unread_offset }
+        tty: page.tty, columns: page.columns, rows: page.rows,
+        unread_offset: page.read_ranges?.[0]?.start === 0 ? page.read_ranges[0].end : 0,
+        read_ranges: (page.read_ranges ?? []).filter(range => range.start > 0).map(range => [range.start, range.end]) }
       if (!artifacts.store.archiveTerminal(projectId, agentId, launchCallId, summary, chunks.map(chunk => chunk.id))) return
     }
     if (done) {
