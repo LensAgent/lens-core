@@ -13,6 +13,7 @@ import type { PairStore } from '../core/access.js'
 import { assertRequestOrigin, isRelayed, localPairingRequest, loopbackAddress, relayProtocol } from '../core/access-policy.js'
 import { authorityAllows, type RunAuthority } from '../contracts/authorization.js'
 import { globalAccessRoute, routePermissions } from './access.js'
+import { archivedTerminal } from '../runtime/terminal-history.js'
 import { registerArtifactRoutes } from './routes/artifacts.js'
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { Document, IngressCommand, Store } from '../store/store.js'
@@ -835,15 +836,19 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     const workspace = dependencies.store.getWorkspace(projectId, workspaceId)
     const workspacePaths = Array.isArray(workspace.paths) ? workspace.paths.filter((entry): entry is string => typeof entry === 'string') : []
     const executor = dependencies.executorRouter?.workspace(projectId, workspaceId) ?? dependencies.executor
-    const cursor = optionalText(query(request).cursor, 'cursor', 64)
+    const cursor = optionalText(query(request).cursor, 'cursor', 64) ?? '0'
+    if (!/^\d+$/u.test(cursor) || !Number.isSafeInteger(Number(cursor))) fail('INVALID_INPUT', 400, 'Invalid terminal byte offset.')
+    const terminalId = stringValue(call.terminal_id)
+    const archive = archivedTerminal(dependencies.artifacts, projectId, stringValue(call.agent_id), workspaceId, terminalId, authority)
     const signal = clientSignal(request, reply)
     const result = await projectExecutorOperation(() => executor.execute({
+      terminalObserver: true, ...(archive ? { archivedTerminal: archive } : {}),
       projectId, agentId, callId, workspaceId, workspacePaths, signal, authorization: authority,
       ...(agentId === null ? {} : { taskId: stringValue(dependencies.store.getAgent(projectId, agentId).task_id) }),
-      fullAccess: call.policy === 'full_access', capabilityId: 'terminal_command_run',
-      arguments: { launch_call_id: callId, ...(cursor === undefined ? {} : { cursor }) }
+      fullAccess: call.policy === 'full_access', capabilityId: 'terminal_read',
+      arguments: { terminal_id: terminalId, offset: Number(cursor), view: 'raw' }
     }))
-    if (!jsonObject(result.content)) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Invalid session output.')
+    if (!jsonObject(result.content)) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Invalid terminal output.')
     return { data: result.content.structured_content }
   })
   route('GET', '/api/v1/calls/:call_id', (request) => ({ data: dependencies.store.callDetail(project(request), param(request, 'call_id')) }))

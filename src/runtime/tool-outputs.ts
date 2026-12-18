@@ -99,6 +99,14 @@ const readPage = {
 }
 const readEvidence = Type.Optional(Type.Union([evidence, Type.Null()]))
 
+const terminalOutput = ToolObject({
+  terminal_id: id, view: StringEnum(['raw', 'stream', 'screen', 'screenshot']), output: text,
+  state: text, running: Type.Boolean(), stdin_open: Type.Boolean(), tty: Type.Boolean(),
+  columns: count, rows: count, exit_code: Type.Integer(), signal: text, duration_ms: count,
+  offset: count, next_offset: count, total_bytes: count, has_more: Type.Boolean(),
+  over_limit: Type.Boolean(), raw_base64: Type.Optional(text)
+})
+
 export const executorOutputs = {
   read_file: Type.Union([
     ToolObject({ ...readPage, evidence: readEvidence }),
@@ -117,15 +125,15 @@ export const executorOutputs = {
     ToolObject({ path: id, count: Type.Optional(count) })
   ])), output_mode: StringEnum(['content', 'files', 'count']), truncation_reasons: truncationReasons,
     count, truncated: Type.Boolean(), gitignore_status: StringEnum(['applied', 'not_applicable', 'explicit_file', 'disabled', 'mixed', 'not_checked']), gitignore_path_ignored: Type.Boolean() }),
-  list_terminal_sessions: ToolObject({ sessions: Type.Array(ToolObject({
-    session_id: id, launch_call_id: text, command: text, command_truncated: Type.Boolean(), shell_executable_path: text,
+  list_terminals: ToolObject({ terminals: Type.Array(ToolObject({
+    terminal_id: id, launch_call_id: text, command: text, command_truncated: Type.Boolean(), shell_executable_path: text,
     cwd: text, started_at: text, duration_ms: count, execution_limit_ms: count, output_limit_bytes: count,
-    unread_bytes: count, cursor: text, running: Type.Boolean(), interactive: Type.Boolean(), stdin_open: Type.Boolean(),
-    exit_code: Type.Integer(), signal: text, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean()
+    unread_bytes: count, unread_offset: count, running: Type.Boolean(), tty: Type.Boolean(), stdin_open: Type.Boolean(),
+    exit_code: Type.Integer(), signal: text, total_bytes: count, over_limit: Type.Boolean(), columns: count, rows: count, state: text, revision: count
   })) }),
-  terminal_command_run: ToolObject({ session_id: id, running: Type.Boolean(), stdin_open: Type.Boolean(), cursor: text,
-    exit_code: Type.Integer(), signal: text, stdout: text, stderr: text,
-    duration_ms: count, stdout_truncated: Type.Boolean(), stderr_truncated: Type.Boolean(), has_more: Type.Boolean(), cursor_expired: Type.Boolean() }),
+  terminal_command_run: terminalOutput,
+  terminal_interact: terminalOutput,
+  terminal_read: terminalOutput
 } as const satisfies Record<keyof typeof executorInputs, TSchema>
 
 export const webOutputs = {

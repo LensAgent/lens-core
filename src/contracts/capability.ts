@@ -21,6 +21,9 @@ export interface CapabilityDefinition {
 export interface CapabilityInvocation {
   readonly callId: string
   readonly agentInitiated?: boolean
+  readonly terminalId?: string
+  readonly archivedTerminal?: TerminalRecord
+  readonly terminalObserver?: boolean
   readonly runId?: string
   readonly authorization?: RunAuthority
   readonly taskId?: string
@@ -41,6 +44,7 @@ export type CaptureStatus = 'complete' | 'partial' | 'unknown'
 
 export interface CapabilityOutput {
   readonly terminalRecords?: readonly TerminalRecord[]
+  readonly acknowledgeTerminal?: () => Promise<void>
   /** Adapter-owned framing, consumed by the Registry before persistence or presentation. */
   readonly contentFormat?: 'structured'
   readonly capture?: CaptureStatus
@@ -51,11 +55,44 @@ export interface CapabilityOutput {
   readonly errorCode?: string
 }
 
+export interface TerminalEvent {
+  readonly index: number
+  readonly offset: number
+  readonly source: 'stdout' | 'stderr' | 'pty' | 'resize'
+  readonly data: Uint8Array
+  readonly columns: number
+  readonly rows: number
+}
+
+export interface TerminalPage {
+  readonly terminal_id: string
+  readonly launch_call_id: string
+  readonly state: string
+  readonly running: boolean
+  readonly stdin_open: boolean
+  readonly tty: boolean
+  readonly exit_code: number
+  readonly signal: string
+  readonly duration_ms: number
+  readonly columns: number
+  readonly rows: number
+  readonly total_bytes: number
+  readonly unread_offset: number
+  readonly over_limit: boolean
+  readonly revision: number
+  readonly offset: number
+  readonly next_offset: number
+  readonly next_event_index: number
+  readonly has_more: boolean
+  readonly events: readonly TerminalEvent[]
+}
+
 export interface TerminalRecord {
   readonly launchCallId: string
-  readonly sessionId: string
-  readonly exit?: Promise<Json>
-  read(cursor: string, signal: AbortSignal): Promise<Json>
+  readonly terminalId: string
+  read(offset: number, index: number, signal: AbortSignal, revision?: number): Promise<TerminalPage>
+  readonly acknowledge?: (offset: number, end: number) => Promise<void>
+  release?(end: number, signal: AbortSignal): Promise<void>
 }
 
 export interface ArtifactOutput {

@@ -2227,31 +2227,61 @@ export class Store {
     }
   }
 
-  terminalArchiveTarget(projectId: string, agentId: string, callId: string): Document | undefined {
-    const row = this.#database.prepare(`SELECT c.input_json, r.id AS result_id FROM calls c JOIN results r ON r.call_id = c.id
-      WHERE c.project_id = ? AND c.agent_id = ? AND c.id = ? AND c.capability_id = 'terminal_command_run'
-      AND r.terminal_archive_json IS NULL`).get(projectId, agentId, callId) as Row | undefined
-    if (!row) return
-    const command = jsonRecord(decodeJson(row.input_json))?.command
-    if (typeof command === 'string') return { result_id: String(row.result_id), command }
+  terminalById(projectId: string, agentId: string, workspaceId: string, terminalId: string): Document | undefined {
+    const row = this.#database.prepare(`SELECT c.id, c.policy, r.terminal_archive_json AS archive_json
+      FROM calls c LEFT JOIN results r ON r.call_id = c.id
+      WHERE c.project_id = ? AND c.agent_id = ? AND c.workspace_id = ? AND c.terminal_id = ?`)
+      .get(projectId, agentId, workspaceId, terminalId) as Row | undefined
+    return row ? doc(row) : undefined
   }
 
-  archiveTerminal(projectId: string, agentId: string, callId: string, summary: Document, artifacts: readonly string[]): void {
+  terminalArchiveTarget(projectId: string, agentId: string, callId: string): Document | undefined {
+    const row = this.#database.prepare(`SELECT c.terminal_id, c.input_json, r.id AS result_id, r.terminal_archive_json AS archive_json
+      FROM calls c JOIN results r ON r.call_id = c.id
+      WHERE c.project_id = ? AND c.agent_id = ? AND c.id = ? AND c.capability_id = 'terminal_command_run'`)
+      .get(projectId, agentId, callId) as Row | undefined
+    if (!row) return
+    const command = jsonRecord(decodeJson(row.input_json))?.command
+    if (typeof command === 'string') return { ...doc(row), command }
+  }
+
+  markArchivedTerminalRead(projectId: string, agentId: string, callId: string, start: number, end: number): void {
     const target = this.terminalArchiveTarget(projectId, agentId, callId)
-    if (!target) return
+    const archive = jsonRecord(target?.archive)
+    if (!target || !archive || archive.running || typeof archive.unread_offset !== 'number') return
+    const intervals = (Array.isArray(archive.read_ranges) ? archive.read_ranges as number[][] : [])
+    let cursor = archive.unread_offset
+    const pending: number[][] = []
+    for (const pair of [...intervals, [start, end]].sort((a, b) => Number(a[0]) - Number(b[0]))) {
+      const lower = Number(pair[0]), upper = Number(pair[1])
+      if (lower <= cursor) cursor = Math.max(cursor, upper)
+      else pending.push(pair)
+    }
+    const resultId = stringField(target.result_id)
+    this.#write(projectId, [...refs(['result', resultId])], () => {
+      this.#database.prepare('UPDATE results SET terminal_archive_json = ? WHERE id = ?')
+        .run(encodeJson({ ...archive, unread_offset: cursor, read_ranges: pending }), resultId)
+    })
+  }
+
+  archiveTerminal(projectId: string, agentId: string, callId: string, summary: Document, artifacts: readonly string[]): boolean {
+    const target = this.terminalArchiveTarget(projectId, agentId, callId)
+    if (!target || target.terminal_id !== summary.terminal_id || jsonRecord(target.archive)?.running === false) return false
     const resultId = stringField(target.result_id)
     const changes = [...refs(['result', resultId], ['call', callId])]
+    const done = !summary.running
     this.#write(projectId, changes, () => {
       const link = this.#database.prepare('INSERT OR IGNORE INTO result_artifacts(result_id, artifact_id) VALUES (?, ?)')
       for (const artifactId of artifacts) {
         this.getArtifact(projectId, artifactId)
         link.run(resultId, artifactId)
       }
-      this.#database.prepare('UPDATE results SET terminal_archive_json = ?, archive_pending = 1, capture = ? WHERE id = ?')
+      this.#database.prepare('UPDATE results SET terminal_archive_json = ?, archive_pending = ?, capture = ? WHERE id = ?')
         .run(encodeJson({ ...summary, command: tokenSlice(stringField(target.command), 256, false) }),
-          summary.truncated ? 'partial' : 'complete', resultId)
-      if (!this.#activeRunId(agentId)) this.#deliverCallEvents(projectId, agentId, changes)
+          done ? 1 : 0, done ? 'complete' : 'partial', resultId)
+      if (done && !this.#activeRunId(agentId)) this.#deliverCallEvents(projectId, agentId, changes)
     })
+    return true
   }
 
   deliverCallEvents(projectId: string, agentId: string): void {
@@ -2266,8 +2296,10 @@ export class Store {
     if (!rows.length) return
     const events = rows.map(row => {
       const result = this.resultDocument(projectId, String(row.result_id))
-      const content = row.archive_pending === 1 ? decodeJson(row.terminal_archive_json) : decodeJson(row.content_json)
-      const body = typeof content === 'string' ? content : json(content)
+      const summary = row.archive_pending === 1 ? jsonRecord(decodeJson(row.terminal_archive_json)) : undefined
+      const content = summary ? { terminal_id: summary.terminal_id, command: summary.command, exit_code: summary.exit_code,
+        signal: summary.signal, total_bytes: summary.total_bytes, duration_ms: summary.duration_ms } : decodeJson(row.content_json)
+      const body = typeof content === 'string' ? content : JSON.stringify(content)
       const tokens = estimateTokens(body).expected
       return { call_id: row.id, capability_id: row.capability_id, outcome: row.outcome, result_id: row.result_id,
         artifact_ids: result.artifact_ids, error_code: row.error_code, error_message: row.error_message === null ? null : decodeText(row.error_message),
@@ -3616,6 +3648,18 @@ export class Store {
     const view = { content: result.content ?? null, artifacts, truncated: result.truncated === true }
     // PTC roots retain their existing protocol result; nested program results are not auto-yielded.
     if (call.source === 'program' || call.capability_id === 'programmatic_tool_run') return json(view)
+    if (['terminal_command_run', 'terminal_read', 'terminal_interact'].includes(String(call.capability_id))) {
+      const terminal = jsonRecord(view.content)
+      if (terminal && typeof terminal.output === 'string' && typeof terminal.terminal_id === 'string') {
+        const state = terminal.running ? stringField(terminal.state)
+          : terminal.signal ? 'signal ' + stringField(terminal.signal) : 'exit ' + String(Number(terminal.exit_code))
+        const more = terminal.has_more ? ', next_offset=' + String(Number(terminal.next_offset)) : ''
+        const label = '[' + terminal.terminal_id + ' ' + state + more + ']'
+        if (terminal.view === 'screenshot') return json({ content: label, artifacts })
+        return label + (terminal.output ? '\n' + terminal.output : '') +
+          (typeof terminal.raw_base64 === 'string' ? '\n[base64] ' + terminal.raw_base64 : '')
+      }
+    }
     const envelope: Omit<ResultEnvelope, 'call_id'> = {
       result_id: stringField(result.id),
       outcome: stringField(result.outcome),

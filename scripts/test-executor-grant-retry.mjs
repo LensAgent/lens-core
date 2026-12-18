@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import assert from 'node:assert/strict'
 import { backgroundReceipt } from '../src/core/call-receipt.ts'
 import { test } from 'node:test'
@@ -32,23 +33,20 @@ async function fixture(t, mode) {
       observed.grants.push(call.request)
       reply(null, { grant_id: `grant-${++observed.installations}`, executor_boot_id: 'fixture-boot', ttl_ms: call.request.ttl_ms })
     }),
-    listTerminalSessions: handler('listTerminalSessions', (call, reply) => {
-      reply(null, { sessions: [{ session_id: 's', launch_call_id: 'original', command: 'echo hello',
-        running: true, unread_bytes: 17, cursor: '1:2', output_limit_bytes: 1073741824 }] })
+    listTerminals: handler('listTerminals', (call, reply) => {
+      reply(null, { terminals: [{ terminal_id: 's', launch_call_id: 'original', command: 'echo hello',
+        running: true, unread_bytes: 17, unread_offset: 0, output_limit_bytes: 1073741824 }] })
     }),
     runCommand: handler('runCommand', (call, reply) => {
       if (mode === 'session') {
-        if (call.request.control) {
-          observed.control = call.request
-          observed.finish()
-          reply(null, { exit_code: 0, stdout: 'echo', session_id: call.request.session_id })
-        } else {
-          observed.launch = call.request
-          const metadata = new grpc.Metadata()
-          metadata.set('x-lens-session-id', call.request.session_id)
-          observed.finish = () => reply(null, { exit_code: 0, stdout: 'echo' })
-          call.sendMetadata(metadata)
-        }
+        const { terminal_id, action } = call.request
+        if (action === 'start') observed.launch = call.request
+        if (action === 'input') observed.control = call.request
+        if (action === 'ack') observed.ack = call.request
+        const data = action === 'read' && observed.control ? Buffer.from('echo') : Buffer.alloc(0)
+        reply(null, { terminal_id, launch_call_id: 'fixture-call', running: true, state: 'input', columns: 128, rows: 48,
+          next_offset: data.length, total_bytes: observed.control ? 4 : 0,
+          events: data.length ? [{ offset: 0, source: 'pty', data }] : [] })
         return
       }
       const first = observed.requests.filter(name => name === 'runCommand').length === 1
@@ -59,7 +57,7 @@ async function fixture(t, mode) {
       void run(process.execPath, ['-e', "require('node:fs').appendFileSync(process.argv[1], 'effect\\n')", counter], { windowsHide: true }).then(() => {
         observed.executions += 1
         if (mode === 'after') reply({ code: grpc.status.PERMISSION_DENIED, details: 'GRANT_EXPIRED' })
-        else reply(null, { exit_code: 0, stdout: '', stderr: '' })
+        else reply(null, { exit_code: 0, terminal_id: call.request.terminal_id, launch_call_id: 'fixture-call', state: 'exited' })
       }, reply)
     })
   })
@@ -73,7 +71,7 @@ async function fixture(t, mode) {
   })
   t.after(async () => { client.close(); server.forceShutdown(); await rm(root, { recursive: true, force: true }) })
   const invocation = {
-    callId: 'fixture-call', taskId: 'fixture-task', runId: 'fixture-run', projectId: 'fixture-project', agentId: 'fixture-agent',
+    callId: 'fixture-call', terminalId: 'a'.repeat(22), taskId: 'fixture-task', runId: 'fixture-run', projectId: 'fixture-project', agentId: 'fixture-agent',
     workspaceId: 'fixture-workspace', workspacePaths: [root], signal: new AbortController().signal,
     authorization: { clientId: 'fixture-user', authEpoch: 0, policyRevision: 1, permissions: ['process.execute'], projectIds: ['fixture-project'] },
     capabilityId: 'terminal_command_run', arguments: { command: 'echo hello', shell_executable_path: '/bin/sh', execution_limit_ms: 5000 }
@@ -81,34 +79,36 @@ async function fixture(t, mode) {
   return { client, invocation, observed, counter }
 }
 
-test('list_terminal_sessions requests only sessions scoped to the agent and workspace', async t => {
+test('list_terminals requests only terminals scoped to the agent and workspace', async t => {
   const { client, invocation, observed } = await fixture(t, 'session')
-  const result = await client.execute({ ...invocation, capabilityId: 'list_terminal_sessions', arguments: {} })
-  const [session] = result.content.structured_content.sessions
+  const result = await client.execute({ ...invocation, capabilityId: 'list_terminals', arguments: {} })
+  const [session] = result.content.structured_content.terminals
   assert.equal(session.launch_call_id, 'original')
   assert.equal(session.unread_bytes, 17)
   assert.equal(session.output_limit_bytes, 1073741824)
   assert.equal(observed.grants[0].agent_id, invocation.agentId)
   assert.equal(observed.grants[0].workspace_id, invocation.workspaceId)
-  assert.deepEqual(observed.grants[0].allowed_actions, ['ListTerminalSessions'])
+  assert.deepEqual(observed.grants[0].allowed_actions, ['ListTerminals'])
 })
 
-test('interactive command returns at spawn and accepts a separate control Call by launch ID', async t => {
+test('interactive command returns at input and accepts a separate interaction by terminal ID', async t => {
   const { client, invocation, observed } = await fixture(t, 'session')
-  const launch = await client.execute({ ...invocation, arguments: { command: 'echo', shell_executable_path: '/bin/sh', interactive: true } })
+  const launch = await client.execute({ ...invocation, arguments: { command: 'echo', shell_executable_path: '/bin/sh', tty: true } })
   const session = launch.content.structured_content
   assert.equal(session.running, true)
   assert.equal(observed.launch.launch_call_id, invocation.callId)
   assert.equal(observed.launch.shell_executable_path, '/bin/sh')
-  await assert.rejects(client.execute({ ...invocation, arguments: { session_id: session.session_id, stdin: '界'.repeat(1501) } }), { code: 'INVALID_INPUT' })
-  assert.notEqual(session.session_id, invocation.callId)
-  const receipt = backgroundReceipt({ id: invocation.callId, capability_id: invocation.capabilityId, input: invocation.arguments, state: 'QUEUED' })
-  assert.equal(session.session_id, receipt.session_id)
-  const result = await client.execute({ ...invocation, callId: 'next', agentInitiated: true, arguments: { launch_call_id: invocation.callId, stdin: 'echo' } })
-  assert.equal(observed.control.session_id, session.session_id)
-  assert.equal(observed.control.stdin, 'echo')
-  assert.equal(observed.control.acknowledge, true)
-  assert.equal(result.content.structured_content.stdout, 'echo')
+  const control = { ...invocation, capabilityId: 'terminal_interact', callId: 'next', agentInitiated: true }
+  await assert.rejects(client.execute({ ...control, arguments: { terminal_id: session.terminal_id, input: '界'.repeat(1501) } }), { code: 'INVALID_INPUT' })
+  const receipt = backgroundReceipt({ id: invocation.callId, capability_id: invocation.capabilityId, terminal_id: invocation.terminalId, state: 'QUEUED' })
+  assert.equal(session.terminal_id, receipt.terminal_id)
+  const result = await client.execute({ ...control, arguments: { terminal_id: session.terminal_id, input: 'echo' } })
+  assert.equal(observed.control.terminal_id, session.terminal_id)
+  assert.equal(observed.control.input, 'echo')
+  assert.equal(result.content.structured_content.output, 'echo')
+  assert.equal(observed.ack, undefined)
+  await result.acknowledgeTerminal()
+  assert.equal(observed.ack.end_offset, 4)
 })
 
 test('an authorization error returned after a command side effect never replays that command', async t => {

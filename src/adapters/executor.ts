@@ -1,5 +1,4 @@
-import { estimateTokens } from '../runtime/tokenizer.js'
-import { commandSessionId } from '../core/call-receipt.js'
+import { executeTerminal } from './terminal.js'
 import { executorOutputs } from '../runtime/tool-outputs.js'
 import { structuredOutput } from '../runtime/tool-schema.js'
 import { executorInputs } from '../runtime/tool-inputs.js'
@@ -62,7 +61,7 @@ const coreBootId = randomUUID()
 const executorAuthority = new AsyncLocalStorage<{ readonly authority?: RunAuthority; readonly invocation?: CapabilityInvocation; readonly projectId?: string; readonly service?: boolean }>()
 const rpcPermissions: Readonly<Record<string, AccessPermission>> = {
   readFile: 'file.read', viewImage: 'file.read', glob: 'file.read', grep: 'file.read',
-  editFile: 'file.write', patchFile: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listTerminalSessions: 'process.execute', listShells: 'process.execute',
+  editFile: 'file.write', patchFile: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listTerminals: 'process.execute', listShells: 'process.execute',
   queryTaskAudit: 'project.read', deleteCallHistory: 'runtime.manage', listAllowedParent: 'project.write', validateWorkspacePaths: 'project.write', openInFileManager: 'project.read', chooseWorkspaceFolder: 'project.write'
 }
 interface GrantLease { readonly id: string; readonly scope: string; readonly epoch: number; readonly authority?: RunAuthority; readonly permission: AccessPermission; readonly projectId: string; expiresAt: number }
@@ -301,57 +300,10 @@ export class ExecutorClient implements CapabilityAdapter {
       })
       return result(jsonValue({ ...response, matches }))
     }
-    const terminalRecord = (launchCallId: string, sessionId: string, exit?: Promise<Json>) => {
-      const context = executorAuthority.getStore()
-      if (!context) fail('AUTHORIZATION_REQUIRED', 403, 'Missing terminal authority.')
-      return {
-        launchCallId, sessionId, ...(exit ? { exit } : {}),
-        read: (cursor: string, signal: AbortSignal) => executorAuthority.run(context, () =>
-          call('runCommand', { ...common, control: true, transcript: true, session_id: sessionId, cursor }, 30000, signal))
-      }
-    }
-    if (capabilityId === 'list_terminal_sessions') {
-      if (!invocation.agentId) fail('AGENT_REQUIRED', 400, 'Terminal sessions require an Agent.')
-      const listing = await call('listTerminalSessions', common, 10000, invocation.signal)
-      const sessions = object(listing).sessions
-      const terminalRecords = Array.isArray(sessions) ? sessions.flatMap((entry: Json) => {
-        const session = object(entry)
-        return session.running === false && session.launch_call_id
-          ? [terminalRecord(string(session.launch_call_id), string(session.session_id))] : []
-      }) : []
-      return { ...result(listing), terminalRecords }
-    }
-    if (invocation.capabilityId === 'terminal_command_run') {
-      if (input.session_id !== undefined || input.launch_call_id !== undefined) {
-        if (input.stdin && estimateTokens(input.stdin).expected > 1500) fail('INVALID_INPUT', 400, 'Terminal input exceeds 1500 estimated tokens.')
-        return processResult(await call('runCommand', { ...common, control: true, acknowledge: invocation.agentInitiated === true,
-          session_id: input.session_id ?? commandSessionId(string(input.launch_call_id)), stdin: input.stdin ?? '',
-          cursor: input.cursor ?? '', eof: input.eof ?? false, stop: input.stop ?? false }, 10000, invocation.signal))
-      }
-      const timeout = input.execution_limit_ms ?? worker.timeoutMs
-      const sessionId = commandSessionId(invocation.callId)
-      const ready = Promise.withResolvers<Json>()
-      // Acknowledging spawn completes an interactive launch. Only an explicit cancellation
-      // requests a stop, since losing the transport no longer terminates a process.
-      const execution = this.call('runCommand', { ...common, command: string(input.command), launch_call_id: invocation.callId,
-        shell_executable_path: string(input.shell_executable_path), cwd: input.cwd ?? '.', env: input.env ?? {},
-        interactive: input.interactive === true, session_id: sessionId, timeout_ms: timeout,
-        output_limit_bytes: input.output_limit_bytes ?? worker.outputLimitBytes }, timeout + 5000,
-      AbortSignal.any([invocation.signal, this.#lifetime.signal]), audit, false, metadata => {
-        if (input.interactive && metadata.get('x-lens-session-id')[0] === sessionId) ready.resolve({
-          session_id: sessionId, running: true, stdin_open: true, cursor: '0:0', exit_code: -1, has_more: false, cursor_expired: false,
-          signal: '', stdout: '', stderr: '', duration_ms: 0, stdout_truncated: false, stderr_truncated: false
-        })
-      })
-      try {
-        const first = await Promise.race([execution, ready.promise])
-        return { ...processResult(first), terminalRecords: [terminalRecord(invocation.callId, sessionId, execution)] }
-      } catch (error) {
-        if (invocation.signal.aborted && !this.#lifetime.signal.aborted) {
-          await this.call('runCommand', { ...common, control: true, session_id: sessionId, stop: true }, 10000, this.#lifetime.signal, audit)
-        }
-        throw error
-      }
+    const context = executorAuthority.getStore()
+    if (context) {
+      return executeTerminal(invocation, worker, (method, request, signal) => executorAuthority.run(context, () =>
+        call(method, { ...common, ...request }, 35000, signal)))
     }
     fail('CAPABILITY_NOT_FOUND', 404, 'The Executor Capability does not exist.')
   }
@@ -368,7 +320,7 @@ export class ExecutorClient implements CapabilityAdapter {
     }
   }
 
-  async call(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal, audit?: grpc.Metadata, authorizationRetry = false, onMetadata?: (metadata: grpc.Metadata) => void): Promise<Json> {
+  async call(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal, audit?: grpc.Metadata, authorizationRetry = false): Promise<Json> {
     signal?.throwIfAborted()
     await this.#ensurePair(signal)
     signal?.throwIfAborted()
@@ -435,7 +387,7 @@ export class ExecutorClient implements CapabilityAdapter {
     }, 10000)
     timer.unref()
     try {
-      const response = await this.#rawCall(method, request, timeoutMs, combined, metadata, onMetadata)
+      const response = await this.#rawCall(method, request, timeoutMs, combined, metadata)
       if (current) checkAuthority(current)
       return response
     } catch (error) {
@@ -445,7 +397,7 @@ export class ExecutorClient implements CapabilityAdapter {
         // The same grant errors can occur after a command has already produced side effects.
         if (!authorizationRetry) {
           clearInterval(timer); controller.abort()
-          return await this.call(method, request, timeoutMs, signal, audit, true, onMetadata)
+          return await this.call(method, request, timeoutMs, signal, audit, true)
         }
       }
       throw error
@@ -516,7 +468,7 @@ export class ExecutorClient implements CapabilityAdapter {
     fail('EXECUTOR_PAIR_PENDING', 503, 'Executor pairing is awaiting Launcher approval.')
   }
 
-  #rawCall(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal, audit?: grpc.Metadata, onMetadata?: (metadata: grpc.Metadata) => void): Promise<Json> {
+  #rawCall(method: string, request: ObjectValue, timeoutMs: number, signal?: AbortSignal, audit?: grpc.Metadata): Promise<Json> {
     const metadata = this.#metadata.clone()
     if (audit !== undefined) metadata.merge(audit)
     const invoke = this.#client[method]
@@ -535,7 +487,6 @@ export class ExecutorClient implements CapabilityAdapter {
           }
           else resolveResult(jsonValue(response))
         })
-        if (onMetadata) call.once('metadata', onMetadata)
         if (signal?.aborted === true) call.cancel()
       } catch (error) {
         signal?.removeEventListener('abort', abort)
@@ -581,7 +532,7 @@ const defaultAssignments: Readonly<Record<string, CapabilityDefinition['defaultA
 }
 
 // Both editing formats are available at the first model step.
-const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'edit_file', 'patch_file', 'glob', 'grep', 'list_terminal_sessions'])
+const eagerCapabilities: ReadonlySet<string> = new Set(['read_file', 'view_image', 'edit_file', 'patch_file', 'glob', 'grep', 'list_terminals', 'terminal_command_run', 'terminal_interact', 'terminal_read'])
 const definitions: readonly CapabilityDefinition[] = [
   definition('read_file', 'Read files or directories', 'Use path or files:[{path,...}] in one Workspace. UTF-8 files preserve line endings. Directories list sorted names including hidden entries and append / to subdirectories. Use start_line (1-based) or offset (UTF-8 byte). Continue a partial page with path and its cursor. Directory changes invalidate cursors. Default 2000 lines per target, 64 KiB shared. Batch files returns an ordered prefix. Resubmit omitted targets. Invalid reads fail the batch.', 'read_only'),
   definition('view_image', 'View image', 'View a Workspace PNG, JPEG, GIF or WebP up to 5 MiB. Direct calls display the image. In PTC, use image((await tools.view_image({path})).artifact_ids[0]) to display it.', 'read_only'),
@@ -589,14 +540,16 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('patch_file', 'Patch files', 'Apply one or more file sections enclosed by *** Begin Patch and *** End Patch. Use *** Add File: path with + lines, *** Delete File: path, or *** Update File: path optionally followed by *** Move to: destination. For updates use @@ or @@ anchor, then prefix each line with space (context), - (remove) or + (insert). Preserve indentation after the prefix. Use *** End of File to match the end. Returns per-file changes. Example:\n*** Begin Patch\n*** Update File: app.ts\n@@\n-const n = 1\n+const n = 2\n*** End Patch', 'workspace_write'),
   definition('glob', 'Glob files', 'Find Workspace files by one or more patterns with *, **, ?, [a-z] and {a,b}. Excludes win. truncation_reasons identifies result or byte limits. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read.', 'read_only'),
   definition('grep', 'Search files', 'Find text or regular expression matches inside Workspace files. Recursive searches honor .gitignore files inside a Workspace root that is itself a Git repository, unless include_ignored is true. Explicit files bypass ignore rules. gitignore_status describes visited roots; gitignore_path_ignored indicates a requested directory was excluded. External Git excludes and configuration are not read. Default content gives matching lines and optional context rows, with 1-based line and optional UTF-16 column. files gives paths, count gives per-path matching line counts. glob and include select files by any pattern, exclude wins. multiline matches across lines, invert_match selects untouched lines. before_context and after_context override context. max_results counts hits or files. See truncation_reasons for result, byte or scan limits.', 'read_only'),
-  definition('list_terminal_sessions', 'List terminal sessions', 'List running and recently finished commands for this Agent in the active Workspace. Includes launch Call, script preview, Shell, cwd, start time, duration, limits, unread bytes, cursor, input availability, truncation and exit status. Use session_id with terminal_command_run to read or stop a process.', 'read_only'),
-  definition('terminal_command_run', 'Run command', 'Run a complete script using shell_executable_path from the Workspace Shell list. Background receipts include session_id even before spawn. Interactive launches return after spawn with piped stdin. Reuse session_id or launch_call_id without command to read output, write stdin, send eof or stop. Pass the last cursor to acknowledge consumed stdout/stderr and read the next page. Follow has_more even after exit. cursor_expired means earlier output is no longer available. While running, exit_code is -1. Execution limits still apply.', 'full'),
+  definition('list_terminals', 'List terminals', 'List this Agent’s terminals in the Workspace, with command, Shell, cwd, start time, limits, unread bytes and state.', 'read_only'),
+  definition('terminal_command_run', 'Run command', 'Run a script with a Workspace Shell. Use tty for a REPL, persistent Shell or TUI. Returns on exit, input, ready or interactive idle. Background receipts include terminal_id. Use terminal_interact to continue.', 'full'),
+  definition('terminal_interact', 'Interact with terminal', 'Send one input, paste, keys (Enter, ArrowDown, Ctrl+C), mouse or control action. Wait for the next interactive state or exit. Idle only indicates silence.', 'full'),
+  definition('terminal_read', 'Read terminal', 'Read live or archived terminal output. Follow next_offset for more bytes, or request a complete screen or screenshot. Reading never sends input.', 'read_only'),
 ]
 
 function claims(capabilityId: string): readonly ResourceClaim[] {
   // Core cannot canonicalize a remote filesystem. Cover all aliases and command
   // side effects in this scheduler's execution domain; concurrent reads remain safe.
-  return [{ resource: '*', mode: ['edit_file', 'patch_file', 'terminal_command_run'].includes(capabilityId) ? 'write' : 'read' }]
+  return [{ resource: '*', mode: ['edit_file', 'patch_file', 'terminal_command_run', 'terminal_interact'].includes(capabilityId) ? 'write' : 'read' }]
 }
 
 export async function verifySharedWorkspace(root: string, read: (path: string, expected: string) => Promise<boolean>): Promise<void> {
@@ -685,19 +638,6 @@ function bounded(value: string, field: string): string {
   return value
 }
 
-function processResult(content: Json): CapabilityOutput {
-  const value = object(content)
-  const signal = optionalString(value.signal)
-  const exitCode = typeof value.exit_code === 'number' ? value.exit_code : -1
-  const failed = value.running !== true && (exitCode !== 0 || signal !== undefined)
-  return {
-    contentFormat: 'structured',
-    content: { structured_content: content },
-    capture: value.has_more === true || value.cursor_expired === true || value.stdout_truncated === true || value.stderr_truncated === true ? 'partial' : value.stdout_truncated === false && value.stderr_truncated === false ? 'complete' : 'unknown',
-    ...(failed ? { outcome: 'failed', errorCode: signal === 'TIMEOUT' ? 'WORKER_TIMEOUT' : signal === 'CANCELLED' ? 'WORKER_CANCELLED' : 'WORKER_EXIT_NONZERO' } : {})
-  }
-}
-
 function object(value: Json): Readonly<Record<string, unknown>> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) fail('INVALID_INPUT', 400, 'Executor input must be an object.')
   return value as Readonly<Record<string, unknown>>
@@ -713,10 +653,6 @@ function text(value: unknown): string {
   return value
 }
 
-function optionalString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
-}
-
 function metadataValue(metadata: grpc.Metadata | undefined, name: string): string {
   const value = metadata?.get(name)[0]
   return typeof value === 'string' ? value : ''
@@ -725,6 +661,7 @@ function metadataValue(metadata: grpc.Metadata | undefined, name: string): strin
 
 function jsonValue(value: unknown): Json {
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number') return value
+  if (value instanceof Uint8Array) return Buffer.from(value).toString('base64')
   if (Array.isArray(value)) return value.map(jsonValue)
   if (typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, jsonValue(entry)]))
   fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Executor returned a non-JSON value.')

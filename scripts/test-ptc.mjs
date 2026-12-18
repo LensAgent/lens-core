@@ -572,7 +572,7 @@ test('LLM and nested PTC Calls resolve the Project default after Agent creation'
   assert.ok(f.rows.every(call => call.workspace_id === inherited.id && call.outcome === 'success'))
 })
 
-for (const nested of [false, true]) test('terminal background receipts identify the launch session, nested=' + nested, async t => {
+for (const nested of [false, true]) test('terminal background receipts identify the terminal, nested=' + nested, async t => {
   const gate = Promise.withResolvers()
   const f = await fixture(t, '', { terminal_command_run: 'full_access' }, 3000, {
     beforeRun({ registry }) {
@@ -595,7 +595,7 @@ for (const nested of [false, true]) test('terminal background receipts identify 
   const receipt = nested ? result.content.value : result
   assert.equal(receipt.background, true)
   assert.equal(receipt.call_id, f.rows.find(row => row.capability_id === 'terminal_command_run').id)
-  assert.match(receipt.session_id, /^[0-9a-f]{64}$/u)
+  assert.match(receipt.terminal_id, /^[A-Za-z0-9_-]{22}$/u)
 })
 
 for (const nested of [false, true]) test('background receipt survives Run completion, nested=' + nested, async t => {

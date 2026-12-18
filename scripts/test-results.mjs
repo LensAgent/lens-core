@@ -6,6 +6,7 @@ import { compressBytes, decodeText, encodeText } from '../src/store/compression.
 import { KernelAdapter, kernelCapabilities } from '../src/runtime/kernel-capabilities.ts'
 import { CapabilityRegistry } from '../src/runtime/capabilities.ts'
 import { adapterTarget } from '../src/runtime/manifests.ts'
+import { archivedTerminal } from '../src/runtime/terminal-history.ts'
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -360,25 +361,36 @@ test('terminal exit is searchable after launch, with both full streams and no wa
     capabilityId: 'terminal_command_run', arguments: { command: 'long-build', shell_executable_path: '/bin/sh' },
     source: 'user', effect: 'full', state: 'QUEUED' })
   const exit = Promise.withResolvers()
-  const page = { session_id: 'session-build', running: false, stdout: 'start', stderr: '', cursor: '5:0', exit_code: 1 }
-  const record = { launchCallId: call.id, sessionId: 'session-build', exit: exit.promise, read: async cursor => {
-    assert.equal(cursor, '5:0')
-    return { ...page, stdout: 'end', stderr: 'bad-input', cursor: '8:9', has_more: false }
-  } }
-  const runtime = f.runtime(async () => ({ content: { running: true, session_id: record.sessionId }, terminalRecords: [record] }))
+  const page = { terminal_id: call.terminal_id, launch_call_id: call.id, running: false, total_bytes: 17,
+    columns: 128, rows: 48, unread_offset: 0, tty: false, signal: '', duration_ms: 5, exit_code: 1 }
+  let released = false
+  const record = { launchCallId: call.id, terminalId: call.terminal_id, release: async end => { released = end === 17 },
+    read: async offset => offset === 0 ? exit.promise : { ...page, offset, next_offset: 17, next_event_index: 4, has_more: false, events: [
+      { source: 'stdout', offset: 5, data: Buffer.from('end') }, { source: 'stderr', offset: 8, data: Buffer.from('bad-input') }
+    ] } }
+  const runtime = f.runtime(async () => ({ content: { running: true, terminal_id: record.terminalId }, terminalRecords: [record] }))
   runtime.dispatch(f.project.id, call.id)
   await runtime.waitAll(f.project.id, [call.id], AbortSignal.timeout(3000))
   f.store.finishStep(f.project.id, f.run.step.id, 'success')
-  exit.resolve({ ...page, has_more: true })
+  exit.resolve({ ...page, offset: 0, next_offset: 5, next_event_index: 2, has_more: true, events: [
+    { source: 'resize', offset: 0, columns: 128, rows: 48, data: Buffer.alloc(0) },
+    { source: 'stdout', offset: 0, data: Buffer.from('start') }
+  ] })
   for (let i = 0; i < 100 && runtime.archiving; i++) await new Promise(resolve => globalThis.setTimeout(resolve, 10))
   const read = reader(f).call
-  const found = await read('history_search', { query: 'session-build' })
+  const found = await read('history_search', { query: call.terminal_id })
   assert.equal(found.matches.length, 1)
   const [event] = JSON.parse(f.store.contextSource(f.project.id, f.agent.id).items.at(-1).content).tool_events
   assert.equal(event.call_id, call.id)
   assert.equal(event.content.exit_code, 1)
-  assert.equal((await read('artifact_search', { artifact_id: event.content.streams.stderr[0], query: 'bad-input' })).matches.length, 1)
-  assert.equal((await read('artifact_read', { artifact_id: event.content.streams.stdout[0] })).content, 'startend')
+  assert.equal((await read('artifact_search', { artifact_id: event.artifact_ids[0], query: 'bad-input' })).matches.length, 1)
+  assert.equal((await read('artifact_read', { artifact_id: event.artifact_ids[0] })).content, 'startendbad-input')
+  assert.equal(released, true)
+  const history = archivedTerminal(f.artifacts, f.project.id, f.agent.id, call.workspace_id, call.terminal_id)
+  const replay = await history.read(0, 0, AbortSignal.timeout(3000))
+  assert.deepEqual(replay.events.map(e => e.source), ['resize', 'stdout', 'stderr'])
+  assert.equal(Buffer.concat(replay.events.map(e => e.data)).toString(), 'startendbad-input')
+  assert.equal(archivedTerminal(f.artifacts, f.project.id, 'another', call.workspace_id, call.terminal_id), undefined)
   assert.equal(f.store.getAgent(f.project.id, f.agent.id).state, 'IDLE')
 })
 
@@ -620,10 +632,14 @@ test('Executor capture flags are lifted without interpreting a partial output as
   const invoke = async (capabilityId, response) => executorFixture(async () => response, { timeoutMs: 1000, outputLimitBytes: 1000 })
     .execute(executorInvocation({ capabilityId, arguments: { command: 'test', shell_executable_path: '/bin/sh', path: 'file' }, workspacePaths: [], signal: AbortSignal.timeout(1000) }))
   assert.equal((await invoke('read_file', { content: 'head', truncated: true })).capture, 'partial')
-  const result = await invoke('terminal_command_run', { exit_code: 0, stdout: 'head', stdout_truncated: true, stderr_truncated: false })
-  assert.equal(result.capture, 'partial')
-  assert.equal(result.outcome, undefined)
-  assert.equal((await invoke('terminal_command_run', { exit_code: 0, stdout_truncated: false, stderr_truncated: false })).capture, 'complete')
+  const partial = { running: false, terminal_id: 'a'.repeat(22), launch_call_id: 'fixture-call',
+    offset: 0, next_offset: 4, total_bytes: 8, revision: 1, unread_offset: 0, next_event_index: 1,
+    events: [{ source: 'stdout', data: Buffer.from('head').toString('base64'), offset: 0 }] }
+  const read = bytes => executorFixture(async () => ({ ...partial, total_bytes: bytes }))
+    .execute(executorInvocation({ agentId: 'reader', capabilityId: 'terminal_read',
+      arguments: { terminal_id: partial.terminal_id }, workspacePaths: [], signal: AbortSignal.timeout(1000) }))
+  assert.equal((await read(8)).capture, 'partial')
+  assert.equal((await read(4)).capture, 'complete')
   assert.equal((await invoke('read_file', { content: 'unknown legacy' })).capture, 'unknown')
 })
 

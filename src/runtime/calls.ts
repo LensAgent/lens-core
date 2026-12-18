@@ -10,7 +10,7 @@ import { digest } from '../core/codec.js'
 import { schemaFailureContent } from './tool-schema-errors.js'
 import type { AccessPermission, AuthorityValidator, RunAuthority } from '../contracts/authorization.js'
 import { ExecutorClient } from '../adapters/executor.js'
-import { archiveTerminalOutput } from './terminal-history.js'
+import { archiveTerminalOutput, archivedTerminal } from './terminal-history.js'
 import type { TerminalRecord } from '../contracts/capability.js'
 
 export class CallRuntime {
@@ -148,10 +148,9 @@ export class CallRuntime {
           })
         }
         // A live command may itself hold the only available lease.
-        const control = capabilityId === 'terminal_command_run' && jsonObject(argumentsValue) &&
-          ('session_id' in argumentsValue || 'launch_call_id' in argumentsValue)
+        const control = capabilityId === 'terminal_interact' || capabilityId === 'terminal_read'
         try {
-          if (control || ['list_terminal_sessions', 'programmatic_tool_run', 'wait_agents', 'wait_tools', 'cancel_tool', 'get_tool_result', 'subagent_interrupt'].includes(capabilityId)) {
+          if (control || ['list_terminals', 'programmatic_tool_run', 'wait_agents', 'wait_tools', 'cancel_tool', 'get_tool_result', 'subagent_interrupt'].includes(capabilityId)) {
             // Coordinators must not occupy a tool lease while waiting for other work.
             start()
           } else {
@@ -165,7 +164,11 @@ export class CallRuntime {
         }
         const authorization = this.#authorizeCall(projectId, call)
         const runId = typeof call.step_id === 'string' ? string(this.store.getStep(projectId, call.step_id).run_id) : undefined
+        const archived = capabilityId === 'terminal_read' && jsonObject(argumentsValue)
+          ? archivedTerminal(this.artifacts, projectId, string(call.agent_id), string(call.workspace_id), string(argumentsValue.terminal_id), authorization) : undefined
         const execute = () => this.registry.execute({
+          ...(typeof call.terminal_id === 'string' ? { terminalId: call.terminal_id } : {}),
+          ...(archived ? { archivedTerminal: archived } : {}),
           callId,
           agentInitiated: call.source === 'llm' || call.source === 'program',
           ...(runId === undefined ? {} : { runId }),
@@ -178,7 +181,7 @@ export class CallRuntime {
           ...(continuation == null ? {} : { continuation }),
           workspacePaths,
           workspaceId: string(call.workspace_id),
-          ...(call.policy === 'full_access' || ((capabilityId === 'list_terminal_sessions' || (control && call.source === 'user')) && authorization?.permissions.includes('host.full_access'))
+          ...(call.policy === 'full_access' || ((capabilityId === 'list_terminals' || (control && (call.source === 'user' || capabilityId === 'terminal_read'))) && authorization?.permissions.includes('host.full_access'))
             ? { fullAccess: true } : {}),
           signal: executionSignal
         }, validationArguments)
@@ -192,10 +195,16 @@ export class CallRuntime {
         const normalized = await storeOutput(projectId, output, this.artifacts, call.source !== 'program')
         if (this.store.getCall(projectId, callId).state === 'RUNNING') {
           const outcome = output.outcome ?? 'success'
-          const content = capabilityId === 'terminal_command_run' && normalized.truncated && jsonObject(output.content)
-            ? { session_id: string(output.content.session_id), cursor: output.content.cursor ?? null, preview: normalized.content }
-            : normalized.content
+          const content = normalized.content
           this.store.completeCall(projectId, callId, outcome, content, outcome === 'failed' ? output.errorCode ?? 'CAPABILITY_FAILED' : null, null, normalized.artifacts, normalized.truncated, output.capture ?? 'unknown', 'full')
+          if (output.acknowledgeTerminal) {
+            try { await output.acknowledgeTerminal() }
+            catch (error) {
+              this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', {
+                code: 'TERMINAL_ACK_FAILED', call_id: callId, error_code: errorCode(error)
+              })
+            }
+          }
           for (const record of output.terminalRecords ?? []) this.#recordTerminal(projectId, string(call.agent_id), record)
         }
         return
@@ -262,7 +271,7 @@ export class CallRuntime {
     if (typeof call.step_id === 'string') permissions.push('run.start')
     if (call.policy === 'full_access' && capability.id !== 'programmatic_tool_run') permissions.push('host.full_access')
     if (capability.id === 'subagent_interrupt') permissions.push('project.read', 'run.cancel')
-    else if (capability.id === 'terminal_command_run' || capability.id === 'list_terminal_sessions') permissions.push('process.execute')
+    else if (['terminal_command_run', 'terminal_interact', 'terminal_read', 'list_terminals'].includes(capability.id)) permissions.push('process.execute')
     else if (capability.adapterId === 'executor') permissions.push(call.effect === 'read_only' ? 'file.read' : 'file.write')
     else if (capability.adapterId === 'web' || capability.adapterId.startsWith('mcp:')) permissions.push('network.use')
     else if (capability.id === 'programmatic_tool_run') permissions.push('run.start')

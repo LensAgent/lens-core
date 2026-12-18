@@ -33,6 +33,6 @@ export function programTools(native: readonly ModelTool[], loaded: readonly Mode
       : ',options?:Wait):Promise<Result<' + typeOf(tool.outputSchema) + '>|Receipt>;'))
   if (!declarations.length) return native
   return native.map(tool => tool.id === 'programmatic_tool_run' ? { ...tool, description: tool.description +
-    '\nNative tools use their existing schemas. Additional loaded tools:\ntype Json=null|boolean|number|string|Json[]|{[k:string]:Json}; type Wait={timeout_ms?:number}; type Receipt={call_id:string,state:string,background:true,session_id?:string}; type Result<T>={content:T,outcome:string,error_code:string|null,artifact_ids?:string[]};\ndeclare const tools:{\n' +
+    '\nNative tools use their existing schemas. Additional loaded tools:\ntype Json=null|boolean|number|string|Json[]|{[k:string]:Json}; type Wait={timeout_ms?:number}; type Receipt={call_id:string,state:string,background:true,terminal_id?:string}; type Result<T>={content:T,outcome:string,error_code:string|null,artifact_ids?:string[]};\ndeclare const tools:{\n' +
     declarations.join('\n') + '\n}' } : tool)
 }

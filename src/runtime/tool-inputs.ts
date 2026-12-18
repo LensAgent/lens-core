@@ -136,6 +136,23 @@ const readConditions = [
   { if: { required: ['cursor'] }, then: { not: { anyOf: ['start_line', 'offset', 'directory_nul_delimited'].map(name => ({ required: [name] })) } } }
 ]
 
+const columns = Type.Integer({ minimum: 2, maximum: 512 })
+const rows = Type.Integer({ minimum: 2, maximum: 256 })
+const terminalId = Type.String({ pattern: '^[A-Za-z0-9_-]{22}$' })
+const terminalView = {
+  view: Type.Optional(StringEnum(['raw', 'stream', 'screen', 'screenshot'], {
+    description: 'Default stream. Raw preserves escapes. Screen and screenshot return the complete grid and mark all prior bytes read.' })),
+  compact: Type.Optional(Type.Boolean({ description: 'Stream only. Fold progress and repeated lines. Default true.' })),
+  scale: Type.Optional(Type.Number({ minimum: 0.25, maximum: 2, description: 'Screenshot scale.' })),
+  max_tokens: Type.Optional(Type.Integer({ minimum: 4, maximum: 12000, description: 'Raw or stream page budget.' }))
+}
+const viewRules = [
+  { if: { required: ['compact'] }, then: { properties: { view: { const: 'stream' } } } },
+  { if: { required: ['scale'] }, then: { required: ['view'], properties: { view: { const: 'screenshot' } } } },
+  { if: { required: ['view'], properties: { view: { enum: ['screen', 'screenshot'] } } },
+    then: { not: { required: ['max_tokens'] } } }
+]
+
 export const executorInputs = {
   read_file: ToolObject({
     path: Type.Optional(workspacePath), ...readRange,
@@ -178,29 +195,40 @@ export const executorInputs = {
     max_bytes_per_file: Type.Optional(Type.Integer({ minimum: 4, maximum: 10485760,
       description: 'Optional scan budget per file. Omit to scan to EOF.' }))
   }),
-  list_terminal_sessions: ToolObject({}),
+  list_terminals: ToolObject({}),
   terminal_command_run: ToolObject({
-    command: Type.Optional(identifier('Script to execute with the selected Workspace Shell.')),
-    interactive: Type.Optional(Type.Boolean({ description: 'Return a live session after spawn with piped stdin. Default is EOF and wait for exit.' })),
-    session_id: Type.Optional(identifier('Existing session to inspect, write or stop.')),
-    launch_call_id: Type.Optional(identifier('Original command Call ID if session_id is not yet known.')),
-    cursor: Type.Optional(Type.String({ pattern: '^[0-9]+:[0-9]+$', description: 'Pass the previous cursor for incremental stdout and stderr.' })),
-    stdin: Type.Optional(Type.String({ maxLength: 6000, description: 'Exact input including any newline, up to 1500 estimated tokens.' })),
-    eof: Type.Optional(Type.Boolean({ description: 'Close stdin after writing.' })),
-    stop: Type.Optional(Type.Boolean({ description: 'Stop the process tree.' })),
-    shell_executable_path: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, description: 'Required for launch. Absolute executable path from the Workspace Executor Shell list.' })),
-    cwd: Type.Optional(Type.String({ minLength: 1, description: 'Working directory, absolute or relative to the first Workspace root. Omit for that root.' })),
-    env: Type.Optional(Type.Unsafe<Record<string, string>>({ type: 'object', additionalProperties: Type.String(),
-      description: 'Environment variable overrides. Values are strings, including empty strings. Omit for no overrides.' })),
-    execution_limit_ms: Type.Optional(Type.Integer({ minimum: 1, maximum: 86400000,
-      description: 'Hard process lifetime limit, default worker.timeoutMs. Independent of waiting.' })),
-    output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 1073741824,
-      description: 'Unread stdout and stderr budget in bytes. Omit to use worker.outputLimitBytes from the active configuration.' }))
-  }, { allOf: [
-    { oneOf: [{ required: ['command'] }, { required: ['session_id'] }, { required: ['launch_call_id'] }] },
-    { if: { required: ['command'] }, then: { required: ['shell_executable_path'], not: { anyOf: ['stdin', 'eof', 'stop', 'cursor'].map(name => ({ required: [name] })) } },
-      else: { not: { anyOf: ['shell_executable_path', 'cwd', 'env', 'interactive', 'output_limit_bytes', 'execution_limit_ms'].map(name => ({ required: [name] })) } } }
+    command: identifier('Shell script.'),
+    shell_executable_path: Type.String({ minLength: 1, maxLength: 4096, description: 'Absolute executable path from the Workspace Shell list.' }),
+    cwd: Type.Optional(identifier('Working directory. Defaults to the Workspace root.')),
+    env: Type.Optional(Type.Unsafe<Record<string, string>>({ type: 'object', additionalProperties: Type.String() })),
+    execution_limit_ms: Type.Optional(Type.Integer({ minimum: 1, maximum: 86400000, description: 'Process lifetime, default 4 hours.' })),
+    output_limit_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 1073741824, description: 'Unread buffer, default 16 MiB.' })),
+    tty: Type.Optional(Type.Boolean({ description: 'Allocate a PTY for interactive programs. Default pipe.' })),
+    stdin_open: Type.Optional(Type.Boolean({ description: 'Keep piped stdin writable. TTY always accepts input.' })),
+    columns: Type.Optional(columns), rows: Type.Optional(rows), ...terminalView
+  }, { allOf: viewRules }),
+  terminal_interact: ToolObject({
+    terminal_id: terminalId,
+    input: Type.Optional(Type.String({ minLength: 1, maxLength: 6000, description: 'Exact text including newline to submit. 1500 estimated tokens maximum.' })),
+    paste: Type.Optional(Type.String({ minLength: 1, maxLength: 6000 })),
+    keys: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 32 }), { minItems: 1, maxItems: 128 })),
+    mouse: Type.Optional(ToolObject({
+      action: StringEnum(['click', 'down', 'up', 'move', 'scroll_up', 'scroll_down']),
+      column: Type.Integer({ minimum: 1, maximum: 512 }), row: Type.Integer({ minimum: 1, maximum: 256 }),
+      button: Type.Optional(StringEnum(['left', 'middle', 'right']))
+    })),
+    action: Type.Optional(StringEnum(['resize', 'interrupt', 'kill', 'eof'])),
+    columns: Type.Optional(columns), rows: Type.Optional(rows), ...terminalView
+  }, { allOf: [...viewRules,
+    { oneOf: ['input', 'paste', 'keys', 'mouse', 'action'].map(name => ({ required: [name] })) },
+    { if: { required: ['action'], properties: { action: { const: 'resize' } } }, then: { required: ['columns', 'rows'] },
+      else: { not: { anyOf: [{ required: ['columns'] }, { required: ['rows'] }] } } }
   ] }),
+  terminal_read: ToolObject({
+    terminal_id: terminalId,
+    offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: 'Raw byte offset. Defaults to first unread byte.' })),
+    ...terminalView
+  }, { allOf: [...viewRules, { if: { required: ['offset'] }, then: { properties: { view: { enum: ['stream', 'raw'] } } } }] })
 } as const
 
 export const webInputs = {

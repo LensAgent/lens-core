@@ -13,7 +13,7 @@ export interface StoredOutput {
 
 export async function storeOutput(projectId: string, output: CapabilityOutput, store: ArtifactStore, preview = true): Promise<StoredOutput> {
   const serialized = typeof output.content === 'string' ? output.content : canonicalize(output.content)
-  const large = estimateTokens(serialized).expected > 12000
+  const large = output.terminalRecords === undefined && estimateTokens(serialized).expected > 12000
   const truncated = preview && large
   const artifacts: ArtifactOutput[] = large
     ? [{
