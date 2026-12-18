@@ -1,3 +1,4 @@
+import { setTimeout as pause } from 'node:timers/promises'
 import { fail, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
 import type { TerminalEvent, TerminalPage, TerminalRecord } from '../contracts/capability.js'
 import type { HarnessConfig } from '../config/schema.js'
@@ -38,13 +39,28 @@ function decode(value: Json, id: string): TerminalPage {
   return { ...page, events }
 }
 
+function disconnected(error: unknown): boolean {
+  return error instanceof Error && 'grpcCode' in error && [4, 14].includes(Number(error.grpcCode))
+}
+
+// Only observations may be replayed. The terminal ID is allocated before dispatch.
+async function observe<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  for (let delay = 500; ; delay = Math.min(15000, delay * 2)) {
+    try { return await operation() }
+    catch (error) {
+      if (!disconnected(error)) throw error
+      await pause(delay, undefined, { signal })
+    }
+  }
+}
+
 function handle(terminalId: string, launchCallId: string, rpc: Rpc): TerminalRecord {
   const request = (action: string, fields: Record<string, unknown>, signal: AbortSignal) =>
     rpc('runCommand', { terminal_id: terminalId, action, ...fields }, signal)
   return {
     terminalId, launchCallId,
     async read(offset, index, signal, revision) {
-      const page = decode(await request('read', { offset, event_index: index, revision, wait_ms: revision === undefined ? 0 : 15000 }, signal), terminalId)
+      const page = decode(await observe(() => request('read', { offset, event_index: index, revision, wait_ms: revision === undefined ? 0 : 15000 }, signal), signal), terminalId)
       if (page.offset !== offset || (page.has_more && page.next_offset === offset && page.next_event_index <= index) ||
         (launchCallId && page.launch_call_id !== launchCallId)) invalid()
       return page
@@ -53,7 +69,7 @@ function handle(terminalId: string, launchCallId: string, rpc: Rpc): TerminalRec
       await request('ack', { offset, end_offset: end }, AbortSignal.timeout(10000))
     },
     async release(end, signal) {
-      await request('release', { end_offset: end }, signal)
+      await observe(() => request('release', { end_offset: end }, signal), signal)
     }
   }
 }
@@ -103,7 +119,14 @@ export async function executeTerminal(call: CapabilityInvocation, worker: Worker
   if (invocation.capabilityId === 'terminal_read') {
     page = await record.read(requested ?? 0, 0, signal)
   } else {
-    page = decode(await rpc('runCommand', { terminal_id: id, ...operation(invocation, worker) }, signal), id)
+    try {
+      page = decode(await rpc('runCommand', { terminal_id: id, ...operation(invocation, worker) }, signal), id)
+    } catch (error) {
+      // An ambiguous write must not report success or be resent. A start can be
+      // reconciled by the distinct terminal ID and its originating Call.
+      if (!launch || !disconnected(error)) throw error
+      page = await record.read(0, 0, signal)
+    }
     // A human typing in Facet should not have to wait for the next prompt.
     if (launch || call.agentInitiated) {
       while (page.running && !['input', 'ready', 'idle'].includes(page.state)) {

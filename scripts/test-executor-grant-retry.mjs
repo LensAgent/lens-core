@@ -49,6 +49,16 @@ async function fixture(t, mode) {
           events: data.length ? [{ offset: 0, source: 'pty', data }] : [] })
         return
       }
+      if (mode === 'disconnect') {
+        if (call.request.action === 'start') {
+          observed.executions++
+          reply({ code: grpc.status.UNAVAILABLE, details: 'launch response lost' })
+        } else if (observed.requests.filter(name => name === 'runCommand').length === 2) {
+          reply({ code: grpc.status.UNAVAILABLE, details: 'temporary disconnect' })
+        } else reply(null, { terminal_id: call.request.terminal_id, launch_call_id: 'fixture-call', state: 'exited',
+          next_offset: 2, total_bytes: 2, events: [{ source: 'stdout', data: Buffer.from('ok') }] })
+        return
+      }
       const first = observed.requests.filter(name => name === 'runCommand').length === 1
       if (mode === 'before' && first) {
         reply({ code: grpc.status.PERMISSION_DENIED, details: 'EXECUTOR_PRE_DISPATCH:GRANT_INVALID' })
@@ -109,6 +119,13 @@ test('interactive command returns at input and accepts a separate interaction by
   assert.equal(observed.ack, undefined)
   await result.acknowledgeTerminal()
   assert.equal(observed.ack.end_offset, 4)
+})
+
+test('lost launch responses and interrupted reads resume by terminal ID without running the command twice', async t => {
+  const { client, invocation, observed } = await fixture(t, 'disconnect')
+  const result = await client.execute(invocation)
+  assert.equal(result.content.structured_content.output, 'ok')
+  assert.equal(observed.executions, 1)
 })
 
 test('an authorization error returned after a command side effect never replays that command', async t => {

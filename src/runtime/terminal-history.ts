@@ -1,5 +1,4 @@
-import { setTimeout as pause } from 'node:timers/promises'
-import type { TerminalEvent, TerminalPage, TerminalRecord } from '../contracts/capability.js'
+import type { TerminalEvent, TerminalRecord } from '../contracts/capability.js'
 import type { RunAuthority } from '../contracts/authorization.js'
 import { fail } from '../core/domain.js'
 import { jsonRecord } from '../core/codec.js'
@@ -11,17 +10,6 @@ type Manifest = {
   terminal_id: string; total_bytes: number; tty: boolean; columns: number; rows: number
   exit_code: number; signal: string; duration_ms: number; running: boolean; unread_offset: number
   segments: Segment[]; chunks: Chunk[]; next_event_index: number
-}
-
-// A transport failure can be retried by byte position. Never repeat a start or input.
-async function next(record: TerminalRecord, offset: number, index: number, signal: AbortSignal, revision?: number): Promise<TerminalPage> {
-  for (let attempt = 0; ; attempt++) {
-    try { return await record.read(offset, index, signal, revision) }
-    catch (error) {
-      if (!(error instanceof Error && 'grpcCode' in error && [4, 14].includes(Number(error.grpcCode)))) throw error
-      await pause(Math.min(15000, 500 * 2 ** attempt), undefined, { signal })
-    }
-  }
 }
 
 export async function archiveTerminalOutput(artifacts: ArtifactStore, projectId: string, agentId: string,
@@ -43,7 +31,7 @@ export async function archiveTerminalOutput(artifacts: ArtifactStore, projectId:
   let revision: number | undefined
   for (;;) {
     signal.throwIfAborted()
-    const page = await next(record, offset, index, signal, revision)
+    const page = await record.read(offset, index, signal, revision)
     if (page.terminal_id !== terminalId || page.offset !== offset || page.launch_call_id !== launchCallId) {
       fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Terminal archive identity or byte offset changed.')
     }
