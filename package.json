@@ -26,8 +26,8 @@
   "lens": {
     "component": "lens-core",
     "protocols": {
-      "facet-core-api": 11,
-      "core-executor-rpc": 25
+      "facet-core-api": 12,
+      "core-executor-rpc": 26
     }
   },
   "files": [
@@ -60,10 +60,14 @@
     "@ai-sdk/google": "4.0.34",
     "@ai-sdk/openai": "4.0.30",
     "@ai-sdk/openai-compatible": "3.0.23",
+    "@fontpkg/unifont": "15.0.1",
     "@grpc/grpc-js": "1.14.4",
     "@grpc/proto-loader": "0.8.1",
     "@modelcontextprotocol/client": "2.3.1",
+    "@napi-rs/canvas": "1.2.1",
     "@sinclair/typebox": "0.34.52",
+    "@xterm/addon-unicode-graphemes": "0.4.0",
+    "@xterm/headless": "6.0.0",
     "ai": "7.0.52",
     "ajv": "8.20.0",
     "better-sqlite3": "13.0.3",
