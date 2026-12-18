@@ -9,7 +9,6 @@ import type { ConfigRuntime } from '../config/runtime.js'
 import type { Document, Store } from '../store/store.js'
 import type { RegisteredCapability, CapabilityRegistry } from './capabilities.js'
 import { capabilityManifest } from './manifests.js'
-import { sleepMilliseconds, systemTime } from './time.js'
 import type { RunAuthority } from '../contracts/authorization.js'
 
 export class KernelAdapter implements CapabilityAdapter {
@@ -41,11 +40,6 @@ export class KernelAdapter implements CapabilityAdapter {
   execute(invocation: CapabilityInvocation): Promise<CapabilityOutput> {
     const { capabilityId, arguments: input } = invocation as ToolInvocation<typeof kernelInputs>
     if (capabilityId === 'system_echo') return output(jsonValue(input))
-    if (capabilityId === 'get_system_time') return output(systemTime())
-    if (capabilityId === 'sleep_milliseconds') {
-      const milliseconds = boundedInteger(input.milliseconds, 0, 0, 2147483647)
-      return sleepMilliseconds(milliseconds, invocation.signal).then(output)
-    }
     if (capabilityId === 'programmatic_tool_run') {
       if (this.runProgram === undefined) fail('PTC_UNAVAILABLE', 503, 'Local PTC runtime is unavailable.')
       return this.runProgram(invocation).then(({ content, ...metadata }) => structuredOutput(content, metadata))
@@ -239,9 +233,7 @@ const definitions: readonly CapabilityDefinition[] = [
   definition('capability_search', 'Search capabilities', 'Search assigned capabilities. content is an array of {id,title,description}. Use capability_load to enable selected IDs.', 'read_only'),
   definition('capability_load', 'Load capabilities', 'Load assigned IDs for the next model request. content contains loaded IDs and effective_from. New tools cannot be called in the current program.', 'read_only'),
   definition('skill', 'List or load Skill', 'List Skills available to the current Agent when name is omitted. Pass a listed name to load its complete instructions, appended after the complete tool exchange; relative resource paths are resolved from the base directory in those instructions. The returned file list is a sample. To browse all resources, use list_workspaces to select the owning Workspace and read_file to page each directory using cursor; file.read authorization and Workspace containment still apply. Loading persists across compaction and restart and takes effect from the next eligible model attempt. Loaded instructions keep their snapshot until explicitly unloaded and loaded again.', 'read_only'),
-  definition('get_system_time', 'Get system time', 'Get the current Unix timestamp in milliseconds, UTC time (YYYY-MM-DDTHH:mm:ssZ), and local system time (YYYY-MM-DDTHH:mm:ss+HH:mm or -HH:mm). The local value contains only the UTC offset, without region or time-zone names.', 'read_only'),
-  definition('sleep_milliseconds', 'Sleep for milliseconds', 'Wait for the requested fixed duration in milliseconds inside this tool call, then return the actual start and end Unix millisecond timestamps. The wait is cancellable. Zero returns immediately; maximum 2147483647 ms.', 'read_only'),
-  definition('programmatic_tool_run', 'Run local tool program', 'Run JavaScript or TypeScript locally with top-level await and return. Call await tools.<tool_id>(args, {timeout_ms}) with optional wait settings (omitted/negative unlimited, positive bounded, zero immediate background receipt {call_id,state,background:true} plus terminal_id for terminal operations), or tools["mcp:server/tool"](args). For wait_tools and wait_agents, pass timeout_ms in args only. Expiry ends the wait and returns available results without a background receipt. Results contain outcome, content and error_code. sleep(ms) blocks this worker synchronously and counts toward the execution timeout. Use Promise.all for independent calls. content is the JSON tool payload. Return selected data, text(value), image(artifact_id), notify(value) or exit(value). Agent memory across calls: store(key,json), load(key), remove(key), keys(). Only frozen, loaded tools are callable; recursive PTC is forbidden. No Node globals, imports, filesystem or network except via tools. Nested calls follow their own normal policy, approval and user-input flow; await them until resolved.', 'full'),
+  definition('programmatic_tool_run', 'Run local tool program', 'Run JavaScript or TypeScript locally with top-level await and return. Call await tools.<tool_id>(args, {timeout_ms}) with optional wait settings (omitted/negative unlimited, positive bounded, zero immediate background receipt {call_id,state,background:true} plus terminal_id for terminal operations), or tools["mcp:server/tool"](args). For wait_tools and wait_agents, pass timeout_ms in args only. Expiry ends the wait and returns available results without a background receipt. Results contain outcome, content and error_code. Use Date.now() or new Date() for system time. sleep(ms) blocks this worker synchronously and counts toward the execution timeout. Use Promise.all for independent calls. content is the JSON tool payload. Return selected data, text(value), image(artifact_id), notify(value) or exit(value). Agent memory across calls: store(key,json), load(key), remove(key), keys(). Only frozen, loaded tools are callable; recursive PTC is forbidden. No Node globals, imports, filesystem or network except via tools. Nested calls follow their own normal policy, approval and user-input flow; await them until resolved.', 'full'),
   definition('system_echo', 'Echo', 'Return the supplied JSON input.', 'read_only'),
   definition('todo_read', 'Read todo', 'Read your current checklist when its contents are unknown.', 'read_only'),
   definition('todo_update', 'Update todo', 'Replace your checklist with the complete ordered list when the plan or progress changes. Pass an empty list to clear it.', 'workspace_write'),

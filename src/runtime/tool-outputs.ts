@@ -54,10 +54,6 @@ export const kernelOutputs = {
       name: id, loaded: Type.Literal(true), file_list_sampled: Type.Literal(true),
       effective_from: Type.Literal('next_eligible_model_attempt') })
   ]),
-  get_system_time: ToolObject({ unix_ms: count,
-    utc: Type.String({ pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$' }),
-    local: Type.String({ pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}[+-]\\d{2}:\\d{2}$' }) }),
-  sleep_milliseconds: ToolObject({ started_at_unix_ms: count, ended_at_unix_ms: count }),
   programmatic_tool_run: ToolObject({ value: JsonValue, logs: Type.Array(text), images: Type.Optional(Type.Array(id)) }),
   system_echo: JsonObject,
   todo_read: todoOutput,

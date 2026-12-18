@@ -2866,7 +2866,7 @@ test('revocation covers detached tools after their Run ends and preserves other 
     const { step } = f.store.claimRun(f.project.id, f.agent.id)
     f.store.consumePendingForStep(f.project.id, step.id)
     const call = f.store.createCall(f.project.id, { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: step.id,
-      source: 'llm', capabilityId: 'sleep_milliseconds', arguments: { milliseconds: 30000 }, effect: 'read_only', state: 'QUEUED' })
+      source: 'llm', capabilityId: 'system_echo', arguments: {}, effect: 'read_only', state: 'QUEUED' })
     calls.dispatch(f.project.id, call.id)
     await until(() => f.store.getCall(f.project.id, call.id).state === 'RUNNING')
     if (detach) {

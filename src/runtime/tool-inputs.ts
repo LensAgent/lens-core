@@ -56,9 +56,6 @@ export const kernelInputs = {
   capability_search: ToolObject({ query: identifier('Search terms for capabilities assigned to the current Agent. Results do not load tools.') }),
   capability_load: ToolObject({ capability_ids: Type.Array(identifier('Assigned capability ID.'), { minItems: 1, uniqueItems: true }) }),
   skill: ToolObject({ name: Type.Optional(identifier('Exact name from the available Skill list. Omit to list Skills.')) }),
-  get_system_time: ToolObject({}),
-  sleep_milliseconds: ToolObject({ milliseconds: Type.Integer({ minimum: 0, maximum: 2147483647,
-    description: 'Fixed duration in milliseconds. Zero returns immediately; cancellation ends the wait early.' }) }),
   programmatic_tool_run: ToolObject({
     program: Type.String({ minLength: 1, maxLength: 262144,
       description: 'JavaScript or TypeScript source with top-level await, at most 262144 UTF-8 bytes. Call loaded tools through tools.<id>(arguments) and return selected data.' }),
