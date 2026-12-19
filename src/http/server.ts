@@ -1150,7 +1150,6 @@ function accessContract(dependencies: Dependencies): Readonly<Record<string, Jso
   return {
     provider: 'core',
     mode: loopback ? 'loopback' : 'lan',
-    compatibility_deviations: []
   }
 }
 

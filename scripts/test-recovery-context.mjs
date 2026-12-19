@@ -107,61 +107,45 @@ test('restart appends its system ledger after the previously prepared complete h
   assert.deepEqual(f.prepare().messages, after)
 })
 
-test('reused wire IDs use source Steps and legacy unique batches remain recoverable', async t => {
-  for (const legacy of [false, true]) {
-    const f = await fixture(t)
-    const batch = f.batch([['same', 'system_echo']])
-    const first = f.call('same')
-    f.store.startCall(f.project.id, first.id)
-    f.store.completeCall(f.project.id, first.id, 'success', 'first')
-    if (legacy) {
-      f.db.prepare('UPDATE context_items SET metadata_json = NULL WHERE id = ?').run(batch.id)
-    } else {
-      f.store.yieldResults(f.project.id, f.agent.id, [first.id])
-      const step = f.store.continueRun(f.project.id, f.run.step.id)
-      f.batch([['same', 'system_echo']], step)
-      const second = f.call('same', 'system_echo', 'QUEUED', 0, step)
-      f.store.startCall(f.project.id, second.id)
-      f.store.completeCall(f.project.id, second.id, 'success', 'second')
-    }
-    f.store.recover()
-    assert.deepEqual(f.items().filter(i => i.kind === 'result').map(i => JSON.parse(i.content).content), legacy ? ['first'] : ['first', 'second'])
-    assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
-  }
+test('reused wire IDs use source Steps', async t => {
+  const f = await fixture(t)
+  f.batch([['same', 'system_echo']])
+  const first = f.call('same')
+  f.store.startCall(f.project.id, first.id)
+  f.store.completeCall(f.project.id, first.id, 'success', 'first')
+  f.store.yieldResults(f.project.id, f.agent.id, [first.id])
+  const step = f.store.continueRun(f.project.id, f.run.step.id)
+  f.batch([['same', 'system_echo']], step)
+  const second = f.call('same', 'system_echo', 'QUEUED', 0, step)
+  f.store.startCall(f.project.id, second.id)
+  f.store.completeCall(f.project.id, second.id, 'success', 'second')
+  f.store.recover()
+  assert.deepEqual(f.items().filter(i => i.kind === 'result').map(i => JSON.parse(i.content).content), ['first', 'second'])
+  assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
 })
 
 test('PTC recovery projects only the root and exposes interruption, leaving child results out of the protocol', async t => {
-  for (const legacy of [false, true]) {
-    const f = await fixture(t)
-    f.batch([['ptc', 'programmatic_tool_run']])
-    let root, child
-    if (legacy) {
-      root = f.call('ptc', 'programmatic_tool_run')
-      child = f.call('ptc:0', 'system_echo', 'QUEUED', 0, f.run.step, root.id)
-      // Existing legacy rows may lack an Attempt; recovery reads them without admitting new execution.
-      f.db.prepare("UPDATE calls SET state = 'RUNNING' WHERE id IN (?, ?)").run(root.id, child.id)
-    } else {
-      const profile = resolveProfile({})
-      const attempt = f.store.createAttempt(f.project.id, { agentId: f.agent.id, stepId: f.run.step.id,
-        kind: 'agent', model: 'openai/gpt-5', profileId: profile.id, profileVersion: profile.value.version,
-        profileDigest: profile.digest, configDigest: 'test', contextRevision: f.store.getAgent(f.project.id, f.agent.id).context_revision,
-        request: {}, preparation: {}, capabilities: ['programmatic_tool_run', 'system_echo'].map(id => ({ id, schema: { type: 'object' } })) })
-      const common = { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: f.run.step.id,
-        attemptId: attempt.id, arguments: {}, effect: 'read_only', state: 'QUEUED' }
-      root = f.store.createCall(f.project.id, { ...common, source: 'llm', capabilityId: 'programmatic_tool_run', providerCallId: 'ptc', callOrdinal: 0 })
-      child = f.store.createCall(f.project.id, { ...common, source: 'program', parentCallId: root.id, capabilityId: 'system_echo', providerCallId: 'ptc:0' })
-      f.store.startCall(f.project.id, root.id)
-      f.store.startCall(f.project.id, child.id)
-    }
-    f.store.recover()
-    const results = f.items().filter(i => i.kind === 'result')
-    assert.equal(results.length, 1)
-    assert.equal(results[0].tool_name, 'programmatic_tool_run')
-    assert.equal(JSON.parse(results[0].content).content.error_code, 'PROCESS_INTERRUPTED')
-    assert.equal(JSON.parse(results[0].content).content.outcome_unknown, true)
-    assert.equal(f.store.getCall(f.project.id, child.id).state, 'TERMINAL')
-    assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
-  }
+  const f = await fixture(t)
+  f.batch([['ptc', 'programmatic_tool_run']])
+  const profile = resolveProfile({})
+  const attempt = f.store.createAttempt(f.project.id, { agentId: f.agent.id, stepId: f.run.step.id,
+    kind: 'agent', model: 'openai/gpt-5', profileId: profile.id, profileVersion: profile.value.version,
+    profileDigest: profile.digest, configDigest: 'test', contextRevision: f.store.getAgent(f.project.id, f.agent.id).context_revision,
+    request: {}, preparation: {}, capabilities: ['programmatic_tool_run', 'system_echo'].map(id => ({ id, schema: { type: 'object' } })) })
+  const common = { workspaceId: f.store.defaultWorkspace(f.project.id).id, agentId: f.agent.id, stepId: f.run.step.id,
+    attemptId: attempt.id, arguments: {}, effect: 'read_only', state: 'QUEUED' }
+  const root = f.store.createCall(f.project.id, { ...common, source: 'llm', capabilityId: 'programmatic_tool_run', providerCallId: 'ptc', callOrdinal: 0 })
+  const child = f.store.createCall(f.project.id, { ...common, source: 'program', parentCallId: root.id, capabilityId: 'system_echo', providerCallId: 'ptc:0' })
+  f.store.startCall(f.project.id, root.id)
+  f.store.startCall(f.project.id, child.id)
+  f.store.recover()
+  const results = f.items().filter(i => i.kind === 'result')
+  assert.equal(results.length, 1)
+  assert.equal(results[0].tool_name, 'programmatic_tool_run')
+  assert.equal(JSON.parse(results[0].content).content.error_code, 'PROCESS_INTERRUPTED')
+  assert.equal(JSON.parse(results[0].content).content.outcome_unknown, true)
+  assert.equal(f.store.getCall(f.project.id, child.id).state, 'TERMINAL')
+  assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
 })
 
 test('a tool block anchored to a Step gets an interruption error without execution', async t => {
@@ -172,22 +156,6 @@ test('a tool block anchored to a Step gets an interruption error without executi
   assert.equal(results.length, 1)
   assert.equal(JSON.parse(results[0].content).error_code, 'PROCESS_INTERRUPTED')
   assert.doesNotThrow(() => assertContextBoundaries(f.prepare().messages))
-})
-
-test('ambiguous legacy IDs do not attach another batch result', async t => {
-  const f = await fixture(t)
-  f.batch([['same', 'system_echo']])
-  const first = f.call('same')
-  f.store.startCall(f.project.id, first.id)
-  f.store.completeCall(f.project.id, first.id, 'success', 'first')
-  const step = f.store.continueRun(f.project.id, f.run.step.id)
-  f.batch([['same', 'system_echo']], step)
-  const second = f.call('same', 'system_echo', 'QUEUED', 0, step)
-  f.store.startCall(f.project.id, second.id)
-  f.db.prepare("UPDATE context_items SET metadata_json = NULL WHERE kind = 'tool_calls'").run()
-  f.store.recover()
-  assert.equal(f.items().filter(i => i.kind === 'result').length, 0)
-  assert.throws(() => f.prepare(), { code: 'CONTEXT_BOUNDARY_INVALID' })
 })
 
 test('recovery result projection and terminal state changes roll back together', async t => {

@@ -23,8 +23,6 @@ test('active context preserves history order for system instructions and the cur
     { id: 'ledger', role: 'system', kind: 'message' }
   ].map((item, ordinal) => ({ ...item, ordinal, visible: true }))
   assert.deepEqual(activeContextItems(items).map(item => item.id), ['initial', 'summary', 'tail', 'skill', 'answer', 'ledger'])
-  const legacy = [...items.filter(item => item.id !== 'summary'), items.find(item => item.id === 'summary')]
-  assert.deepEqual(activeContextItems(legacy).map(item => item.id), ['initial', 'summary', 'tail', 'skill', 'answer', 'ledger'])
 })
 
 test('compaction keeps retained system instructions in source order around complete tool groups', () => {

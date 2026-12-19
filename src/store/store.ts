@@ -155,18 +155,7 @@ export class Store {
     if (!Number.isSafeInteger(this.#idleMs) || this.#idleMs < 0 || !Number.isSafeInteger(interval) || interval < 0 ||
         !Number.isSafeInteger(this.#batchRows) || this.#batchRows < 1 || this.#batchRows > 1024) throw new RangeError('Invalid storage maintenance options.')
     this.#database.transaction(() => {
-      const migrated = new Set(this.#all("SELECT DISTINCT agent_id FROM context_items WHERE kind = 'compaction' AND role != 'assistant'").map((row) => String(row.agent_id)))
-      if (migrated.size > 0) {
-        const timestamp = now()
-        this.#database.prepare(`UPDATE messages SET role = 'assistant' WHERE id IN (SELECT source_id FROM context_items WHERE kind = 'compaction')`).run()
-        this.#database.prepare(`UPDATE context_items SET role = 'assistant', revision = revision + 1, updated_at = ? WHERE kind = 'compaction' AND role != 'assistant'`).run(timestamp)
-        this.#database.prepare('UPDATE instance SET state_revision = state_revision + 1 WHERE id = 1').run()
-      }
-      for (const row of this.#all('SELECT id FROM agents')) {
-        const agentId = String(row.id)
-        if (migrated.has(agentId)) this.#touchContext(agentId)
-        else this.#syncWorkingContext(agentId)
-      }
+      for (const row of this.#all('SELECT id FROM agents')) this.#syncWorkingContext(String(row.id))
     })()
     this.#initializing = false
     if (interval > 0) {
@@ -2436,18 +2425,6 @@ export class Store {
     }
   }
 
-  /**
-   * 02A `CallSummary`. The stored row uses physical column names and splits the lifecycle across
-   * `state`, `wait_reason` and `outcome`; the documented Summary renames `effect`/`policy` to
-   * `effect_scope`/`policy_value` and adds `legacy_state` as the single projection older clients
-   * switch on. `arguments` is deliberately not here -- it belongs to `CallDetail`, and a page of a
-   * hundred Calls carrying every argument object is payload nothing listing them reads.
-   *
-   * `requested_capability` and `capability_id` are one column: nothing records a
-   * requested-but-unresolved Capability, so both project the stored value instead of one of them
-   * guessing. `yielded_at` has no column at all, so it stays null and `legacy_state` never reports
-   * `YIELDED`.
-   */
   #callSummary(call: Document, partition: Document | null, result: Document | null): Document {
     const capability = call.capability_id ?? null
     return {
@@ -2463,20 +2440,17 @@ export class Store {
       partition_ordinal: partition?.ordinal ?? null,
       partition_kind: partition?.mode ?? null,
       call_ordinal: call.call_ordinal ?? null,
-      requested_capability: capability,
       capability_id: capability,
       policy_value: call.policy ?? null,
       effect_scope: call.effect ?? null,
       parent_call_id: call.parent_call_id ?? null,
       state: call.state ?? null,
       wait_reason: call.wait_reason ?? null,
-      legacy_state: legacyCallState(call),
       auto_review_passed: call.auto_review_passed ?? null,
       auto_review: call.auto_review ?? null,
       user_prompt: jsonRecord(jsonRecord(call.continuation)?.prompt),
       outcome: call.outcome ?? null,
       outcome_unknown: call.outcome_unknown === true,
-      yielded_at: null,
       error_code: result?.error_code ?? null,
       revision: call.revision ?? null,
       created_at: call.created_at ?? null,
@@ -3607,27 +3581,17 @@ export class Store {
       const present = new Set(existing.map((item) => String(item.tool_call_id)))
       if (tools.every((tool) => present.has(tool.id))) continue
       const metadata = jsonRecord(decodeJson(batch.metadata_json))
-      let stepId = typeof metadata?.source_step_id === 'string' ? metadata.source_step_id : undefined
-      if (stepId === undefined && existing.length > 0) {
-        const steps = new Set(existing.flatMap((item) => this.#all('SELECT c.step_id FROM results r JOIN calls c ON c.id = r.call_id WHERE r.id = ? AND c.agent_id = ?', item.source_id, agentId).map((row) => String(row.step_id))))
-        if (steps.size === 1) stepId = [...steps][0]
-      }
+      const stepId = metadata?.source_step_id
+      if (typeof stepId !== 'string') continue
       const last = existing.at(-1) ?? batch
       let ordinal = Number(last.ordinal) + 1
       let groupOrdinal = Number(last.turn_group_ordinal) + 1
       for (const tool of tools) {
         if (present.has(tool.id)) continue
-        // Legacy batches without an explicit Step or an existing Result anchor must
-        // have an unambiguous batch identity within this TurnGroup.
-        if (stepId === undefined) {
-          const owners = this.#all("SELECT content FROM context_items WHERE agent_id = ? AND turn_group_id = ? AND kind = 'tool_calls'", agentId, groupId)
-            .filter((row) => contextToolCalls(decodeText(row.content)).some((entry) => entry.id === tool.id))
-          if (owners.length !== 1) continue
-        }
         const candidates = this.#all(`SELECT c.* FROM calls c JOIN steps s ON s.id = c.step_id
           WHERE c.agent_id = ? AND s.turn_group_id = ? AND c.source = 'llm' AND c.parent_call_id IS NULL
-          AND c.provider_call_id = ? AND c.capability_id = ? ${stepId === undefined ? '' : 'AND c.step_id = ?'}`,
-        agentId, groupId, tool.id, tool.name, ...(stepId === undefined ? [] : [stepId]))
+          AND c.provider_call_id = ? AND c.capability_id = ? AND c.step_id = ?`,
+        agentId, groupId, tool.id, tool.name, stepId)
         if (candidates.length !== 1) continue
         const call = candidates[0] as Row
         if (call.state !== 'TERMINAL') continue
@@ -4490,19 +4454,6 @@ function turnEffectClassification(call: Document): string {
   if (call.effect === 'workspace_write' && typeof call.capability_id === 'string'
     && ['edit_file', 'patch_file'].includes(call.capability_id)) return 'file_candidate'
   return 'other_effect'
-}
-
-/**
- * The `CallSummary.legacy_state` projection of the canonical `state`/`wait_reason` pair, per 02A §287.
- * `YIELDED` is unreachable: nothing stores a yielded flag or timestamp, so a terminal Call reports
- * `COMPLETED` regardless of outcome, exactly as the physical column allows.
- */
-function legacyCallState(call: Document): string {
-  const state = call.state
-  if (state === 'WAITING') return call.wait_reason === 'user_input' ? 'WAITING_USER' : 'WAITING_REVIEW'
-  if (state === 'RUNNING') return 'EXECUTING'
-  if (state === 'TERMINAL') return 'COMPLETED'
-  return 'QUEUED'
 }
 
 /** The distinct non-null string values of one field across a page of documents. */

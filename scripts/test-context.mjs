@@ -942,10 +942,6 @@ test('a Snip hint reads the omitted evidence after restart and from a Working fo
   const hint = JSON.parse(parentPreview.content).history_read
   assert.equal(hint.context_item_id, parentPreview.contextItemId)
   assert.ok(!parentPreview.content.includes(marker))
-  // Existing databases can have a persisted preview from before readback hints.
-  const legacy = JSON.parse(parentPreview.content)
-  delete legacy.history_read
-  f.db.prepare('UPDATE working_context_items SET content = ? WHERE context_item_id = ?').run(JSON.stringify(legacy), hint.context_item_id)
   const child = childAgent(f, f.agent, 'full')
   await f.reopen()
   const childPreview = f.context.prepare(f.project.id, child.id, f.config, 100000, f.profile).messages.find(m => m.metadata?.snipped)
@@ -1193,8 +1189,6 @@ test('compact Subagent inherits the checkpoint and 5000-token tail with parent p
   assert.equal(f.db.prepare('SELECT role FROM messages WHERE id = ?').get(checkpoint.source_id).role, 'assistant')
   assert.ok(f.store.compactionSources(f.project.id, checkpoint.id).items.some(i => i.content.startsWith('OLD_FACT')))
   assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, parentRevision)
-  f.db.prepare("UPDATE context_items SET role = 'system' WHERE id = ?").run(checkpoint.id)
-  f.db.prepare("UPDATE messages SET role = 'system' WHERE id = ?").run(checkpoint.source_id)
   await f.reopen()
   assert.equal(f.db.prepare('SELECT role FROM messages WHERE id = ?').get(checkpoint.source_id).role, 'assistant')
   assert.equal(f.store.getContextItem(f.project.id, checkpoint.id).role, 'assistant')
@@ -1423,24 +1417,6 @@ test('reorder and public Fork remain valid when Compact splits a long TurnGroup'
   assert.ok(fork)
 })
 
-test('a legacy end-appended checkpoint is replaced at the actual retained-tail cutoff', async t => {
-  const f = await fixture(t)
-  historyForCompact(f)
-  const first = await compact(f)
-  const tail = f.store.contextSource(f.project.id, f.agent.id).items.filter(i => i.ordinal > first.ordinal)
-  f.db.transaction(() => {
-    f.db.prepare('UPDATE context_items SET ordinal = 1000000 WHERE id = ?').run(first.id)
-    for (const item of tail) f.db.prepare('UPDATE context_items SET ordinal = ordinal - 1 WHERE id = ?').run(item.id)
-    f.db.prepare('UPDATE context_items SET ordinal = ? WHERE id = ?').run(Math.max(...tail.map(i => i.ordinal)), first.id)
-    f.db.prepare('UPDATE agents SET context_revision = context_revision + 1 WHERE id = ?').run(f.agent.id)
-  })()
-  await f.reopen()
-  const second = await compact(f)
-  const retained = f.store.contextSource(f.project.id, f.agent.id).items.find(i => i.content.startsWith('TAIL_TO_KEEP'))
-  assert.ok(second.ordinal < retained.ordinal)
-  assert.ok(f.store.compactionSources(f.project.id, second.id).covered_item_ids.includes(first.id))
-})
-
 test('Working digest tracks changes to preserved system prefixes', async t => {
   const f = await fixture(t)
   f.turn('hello')
@@ -1572,34 +1548,6 @@ test('Compact preserves a live PTC batch while earlier complete history can be s
   assert.equal(f.store.getContextItem(f.project.id, live.id).locked, false)
 })
 
-
-test('legacy summaries migrate once, preserving provenance and rebuilding Working roles', async t => {
-  const f = await fixture(t)
-  historyForCompact(f)
-  const first = await compact(f)
-  f.turn('SECOND_TAIL ' + '二'.repeat(6000))
-  const second = await compact(f)
-  const before = [first, second].map(i => f.store.getContextItem(f.project.id, i.id))
-  const coverage = f.store.compactionSources(f.project.id, second.id)
-  f.db.prepare("UPDATE context_items SET role = 'system' WHERE kind = 'compaction'").run()
-  const legacy = f.store.contextSource(f.project.id, f.agent.id)
-  const projected = f.context.prepareSource({ ...legacy, workingItems: legacy.items }, f.config, 100000, f.profile)
-  assert.equal(projected.messages.find(m => m.contextItemId === second.id).role, 'assistant')
-  const revision = f.store.getAgent(f.project.id, f.agent.id).context_revision
-  await f.reopen()
-  for (const old of before) {
-    const item = f.store.getContextItem(f.project.id, old.id)
-    assert.equal(item.role, 'assistant')
-    for (const key of ['content', 'ordinal', 'locked', 'source_id']) assert.equal(item[key], old[key])
-  }
-  assert.deepEqual(f.store.compactionSources(f.project.id, second.id).covered_item_ids, coverage.covered_item_ids)
-  assert.ok(f.store.getAgent(f.project.id, f.agent.id).context_revision > revision)
-  assert.equal(f.store.workingContext(f.project.id, f.agent.id).items.find(i => i.id === second.id).role, 'assistant')
-  const prepared = f.prepare()
-  await f.reopen()
-  assert.equal(f.store.getAgent(f.project.id, f.agent.id).context_revision, prepared.sourceRevision)
-  assert.deepEqual(f.prepare().messages, prepared.messages)
-})
 
 test('Provider wire requests keep summary as assistant history before the retained tail', async t => {
   const f = await fixture(t)
