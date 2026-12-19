@@ -210,7 +210,7 @@ export const ConfigSchema = Type.Object({
       thresholdPercent: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 }))
     }, { additionalProperties: false }))
   }, { additionalProperties: false })),
-  autoReview: Type.Object({ timeoutMs: PositiveInteger, goalMaxBytes: PositiveInteger }, { additionalProperties: false }),
+  autoReview: Type.Object({ timeoutMs: PositiveInteger }, { additionalProperties: false }),
   executive: Type.Object({
     verification: Type.Array(Type.Object({
       id: Type.String({ minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }),

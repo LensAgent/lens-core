@@ -68,17 +68,6 @@ test('invalid, incomplete and tool-producing responses never approve', async () 
   }
 })
 
-test('oversized authorization, goal and action fail closed without silent truncation', async () => {
-  const f = fixture(() => output())
-  f.config.autoReview.goalMaxBytes = 100
-  for (const [goal, ctx] of [['中'.repeat(100), context], ['task', { ...context, authorization: [{ content: 'x'.repeat(101) }] }]]) {
-    assert.equal((await f.reviewer.review(goal, call, signal(), ctx)).error_code, 'AUTO_REVIEW_INPUT_LIMIT')
-  }
-  const small = fixture(() => output(), { window: 2048 })
-  assert.equal((await small.reviewer.review('task', { ...call, input: { script: 'x '.repeat(10000) } }, signal(), context)).error_code, 'AUTO_REVIEW_INPUT_LIMIT')
-  assert.equal(f.requests.length + small.requests.length, 0)
-})
-
 test('deadline holds even when provider ignores abort; late allow cannot escape', async () => {
   const f = fixture(async function* () { await delay(150); yield* output() })
   f.config.autoReview.timeoutMs = 20

@@ -3,7 +3,6 @@ import type { AutoReviewResult, ReviewContext } from '../contracts/review.js'
 import type { Document } from '../store/store.js'
 import type { AiModelGateway } from './model.js'
 import { resolveReasoningEffort } from './profile.js'
-import { estimateTokens } from './tokenizer.js'
 import type { ModelRequest } from '../contracts/model.js'
 
 // Evidence cannot rewrite host policy or grant itself user authorization.
@@ -40,11 +39,6 @@ export class AutoReviewer {
     const role = snapshot.config.roles['auto-review']
     if (role.model === null) return reviewFailure('AUTO_REVIEW_UNAVAILABLE', 'The auto-review role requires a model.')
     const primaryModel = role.model
-    // Never silently cut an action or user restriction to fit. Optional evidence is bounded at source.
-    if (Buffer.byteLength(goal) > snapshot.config.autoReview.goalMaxBytes ||
-        Buffer.byteLength(JSON.stringify(context.authorization)) > snapshot.config.autoReview.goalMaxBytes) {
-      return reviewFailure('AUTO_REVIEW_INPUT_LIMIT', 'The complete goal and authorization exceed the review budget.')
-    }
     const messages = [
       { role: 'system' as const, content: POLICY },
       { role: 'user' as const, content: JSON.stringify({ goal, action: {
@@ -67,11 +61,6 @@ export class AutoReviewer {
       for (const model of candidates) {
         controller.signal.throwIfAborted()
         try {
-          const resolved = this.gateway.resolve(model, snapshot.config)
-          if (estimateTokens(JSON.stringify(messages)).safe + 1024 > resolved.contextWindowTokens) {
-            failure = reviewFailure('AUTO_REVIEW_INPUT_LIMIT', 'The complete review does not fit the model context window.')
-            continue
-          }
           const consume = async (): Promise<AutoReviewResult> => {
             let response = ''
             let finished = false
@@ -81,7 +70,6 @@ export class AutoReviewer {
               authorize?.()
               if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') throw new Error('Reviewer attempted tool use.')
               if (event.type === 'text') response += event.text
-              if (Buffer.byteLength(response) > 16384) throw new Error('Review output exceeds limit.')
               if (event.type === 'end') finished = event.reason === 'stop'
             }
             if (!finished) throw new Error('Review did not finish normally.')
