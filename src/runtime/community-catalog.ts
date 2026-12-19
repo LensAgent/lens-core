@@ -13,10 +13,8 @@ export async function readCommunityModelCatalog(providerId: string, signal?: Abo
   if (!isRecord(value) || !Object.hasOwn(value, providerId)) fail('MODEL_CATALOG_PROVIDER_NOT_FOUND', 404, 'The selected community Provider was not found.')
   const provider = value[providerId]
   if (!isRecord(provider) || !isRecord(provider.models)) fail('MODEL_CATALOG_INVALID', 502, 'The community Provider listing is invalid.')
-  const entries = Object.entries(provider.models)
-  if (entries.length > 10000) fail('MODEL_CATALOG_TOO_LARGE', 502, 'The community Provider has too many models.')
   const models: CommunityModelMetadata[] = []
-  for (const [id, item] of entries) {
+  for (const [id, item] of Object.entries(provider.models)) {
     if (!id || id.length > 512 || /\s/u.test(id) || Array.from(id).some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)
       || !isRecord(item) || (item.id !== undefined && item.id !== id)) continue
     const limit = isRecord(item.limit) ? item.limit.context : undefined
