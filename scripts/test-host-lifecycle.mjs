@@ -115,7 +115,7 @@ test('Pair file recovery clears the startup blocker through the existing watcher
   const runtime = await f.launch()
   t.after(() => runtime.close())
   assert.equal((await fetch(`${runtime.url}/health/ready`)).status, 503)
-  await writeFile(pairPath, '{"clients":[]}')
+  await writeFile(pairPath, '{"schema_version":2,"revision":0,"clients":[]}')
   let status
   for (let i = 0; i < 50; i++) {
     status = (await fetch(`${runtime.url}/health/ready`)).status

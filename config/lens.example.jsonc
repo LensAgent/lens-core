@@ -13,7 +13,7 @@
   // Remote service credentials require executor.tls.enabled=true. Restart Core after changing these.
   "executor": { "address": "127.0.0.1:50051" },
   // Optional second Executor on the Core computer (loopback only). Start it separately on port
-  // 50052 with its own pairing, history, audit and evidence storage. Restart Core after configuring.
+  // 50052 with its own pairing and history. Audit settings are in config/audit.json. Restart Core after configuring.
   // Existing Workspaces remain bound to executor ("remote"); new ones explicitly select local/remote.
   // Local Workspace Skills require a shared-filesystem byte probe; remote paths are never read by Core.
   // "localExecutor": { "address": "127.0.0.1:50052", "identityPath": "config/local-executor-identity.json" },

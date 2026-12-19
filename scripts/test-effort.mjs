@@ -74,6 +74,7 @@ test('all adapters send custom effort and none verbatim; Provider errors remain 
   for (const adapter of ['@ai-sdk/openai', '@ai-sdk/anthropic', '@ai-sdk/openai-compatible']) {
     const c = structuredClone(baseline)
     c.providers.openai.adapter = adapter
+    c.providers.openai.models['gpt-5'].maxOutputTokens = 12345
     c.providers.openai.options = { apiKey: 'fixture', baseURL: `http://127.0.0.1:${server.address().port}/v1`, headers: { 'x-fixture': 'preserved' } }
     c.providers.openai.reasoningEfforts = [custom, 'none']
     const gateway = new AiModelGateway({ current: { config: c } }, adapterTarget('node'))
@@ -82,6 +83,7 @@ test('all adapters send custom effort and none verbatim; Provider errors remain 
       await assert.rejects(async () => { for await (const event of gateway.stream(request(effort))) void event }, /endpoint rejected the user effort/u)
       assert.equal(captured.length, before + 1, 'the SDK must not reject, omit, or retry a user effort')
       const { body, headers } = captured.at(-1)
+      assert.equal(body.max_output_tokens ?? body.max_tokens ?? body.max_completion_tokens, 12345, adapter)
       const actual = adapter === '@ai-sdk/openai' ? body.reasoning?.effort : adapter === '@ai-sdk/anthropic' ? body.output_config?.effort : body.reasoning_effort
       assert.equal(actual, effort ?? undefined, adapter)
       assert.equal(body.thinking, undefined, 'Lens must not infer thinking settings from effort')
