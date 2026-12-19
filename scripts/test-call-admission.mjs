@@ -381,7 +381,9 @@ test('runtime rejects a direct Call without authority and forwards inherited aut
   const parent = f.call(f.partition().id, 'parent')
   const child = f.call(f.partition().id, 'child', { source: 'program', parentCallId: parent.id })
   assert.deepEqual(f.store.callAuthority(f.project.id, child.id), authorization)
-  assert.throws(() => f.call(f.partition().id, 'spoofed', { source: 'program', parentCallId: parent.id, authorization: { ...authorization, clientId: 'other' } }), { code: 'RUN_AUTHORITY_CONFLICT' })
+  const nested = f.call(f.partition().id, 'nested', { source: 'program', parentCallId: parent.id,
+    authorization: { ...authorization, clientId: 'other', permissions: [...authorization.permissions, 'file.write'] } })
+  assert.deepEqual(f.store.callAuthority(f.project.id, nested.id), authorization)
   f.calls.dispatch(f.project.id, parent.id)
   await f.calls.waitAll(f.project.id, [parent.id], AbortSignal.timeout(1000))
   assert.deepEqual(f.executions, ['parent'])

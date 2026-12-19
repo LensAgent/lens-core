@@ -1946,7 +1946,7 @@ export class Store {
   }
 
   inheritAgentAuthority(projectId: string, agentId: string, authorization?: RunAuthority): RunAuthority | undefined {
-    return inheritAuthority(this.activeRunAuthority(projectId, agentId), authorization)
+    return limitedAuthority(authorization, this.activeRunAuthority(projectId, agentId))
   }
 
   rejectReadyRun(projectId: string, runId: string, errorCode: string, message: string): void {
@@ -2007,14 +2007,14 @@ export class Store {
     if (!this.#retryableFailure(doc(previous))) fail('RUN_NOT_RETRYABLE', 409, 'The latest Run cannot be retried.')
     if (this.#activeRunId(agentId) !== undefined) fail('AGENT_BUSY', 409, 'The Agent already has an active Run.')
     const previousAuthority = storedAuthority(decodeJson(previous.authorization_json))
-    assertSameAuthority(previousAuthority, authorization)
-    this.#assertPendingAuthority(this.#all('SELECT * FROM pending_messages WHERE agent_id = ?', agentId), previousAuthority)
+    if (previousAuthority && !authorization) fail('AUTHORITY_REQUIRED', 403, 'Retry requires current Run authorization.')
+    const retryAuthority = limitedAuthority(authorization, previousAuthority)
     const runId = id('run')
     const timestamp = now()
     return this.#write(projectId, refs(['run', runId]), () => {
       const initialStepPending = this.#count('SELECT COUNT(*) AS count FROM pending_messages WHERE agent_id = ?', agentId) === 0 ? 1 : 0
       this.#database.prepare(`INSERT INTO runs(id, agent_id, authorization_json, goal_message_ids_json, initial_step_pending, state, outcome, error_code, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'READY', NULL, NULL, 0, ?, ?)`)
-        .run(runId, agentId, previous.authorization_json === null ? null : decodeText(previous.authorization_json), decodeText(previous.goal_message_ids_json), initialStepPending, timestamp, timestamp)
+        .run(runId, agentId, encodeJson(authorityJson(retryAuthority)), decodeText(previous.goal_message_ids_json), initialStepPending, timestamp, timestamp)
       return this.getRun(projectId, runId)
     })
   }
@@ -2029,7 +2029,6 @@ export class Store {
     const runId = String(ready.id)
     const stepId = id('step')
     const pending = this.#all('SELECT * FROM pending_messages WHERE agent_id = ? ORDER BY ordinal, id', agentId)
-    this.#assertPendingAuthority(pending, storedAuthority(decodeJson(ready.authorization_json)))
     const changes = [...refs(['run', runId], ['step', stepId], ['agent', agentId])]
     return this.#write(projectId, changes, () => {
       const timestamp = now()
@@ -2366,7 +2365,8 @@ export class Store {
       }
       const inherited = input.parentCallId !== undefined ? this.callAuthority(projectId, input.parentCallId)
         : input.stepId !== undefined ? this.stepAuthority(projectId, input.stepId) : undefined
-      const authorization = inheritAuthority(inherited, input.authorization ?? input.ingress?.authorization)
+      // A nested Call executes under its parent even when another client supplied input.
+      const authorization = limitedAuthority(inherited, input.authorization ?? input.ingress?.authorization)
       this.#database.prepare(`INSERT INTO calls(id, project_id, workspace_id, agent_id, step_id, attempt_id, partition_id, parent_call_id, source, capability_id, provider_call_id, call_ordinal, input_json, continuation_json, effect, policy, state, wait_reason, outcome, outcome_unknown, auto_review_passed, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, 0, ?, ?)`)
         .run(callId, projectId, input.workspaceId, input.agentId, input.stepId ?? null, input.attemptId ?? null, input.partitionId ?? null, input.parentCallId ?? null, input.source, input.capabilityId, input.providerCallId ?? null, input.callOrdinal ?? null, encodeJson(input.arguments), encodeJson(input.prompt === undefined ? {} : { prompt: input.prompt }), input.effect, input.policy ?? null, input.state, input.waitReason ?? null, input.autoReviewPassed === undefined ? null : input.autoReviewPassed ? 1 : 0, timestamp, timestamp)
       // Reserve the terminal before queueing so even an immediate receipt identifies it.
@@ -2605,7 +2605,6 @@ export class Store {
     const agentId = stringField(run.agent_id)
     const pending = this.#all('SELECT * FROM pending_messages WHERE agent_id = ? ORDER BY ordinal, id', agentId)
     if (pending.length === 0) return []
-    this.#assertPendingAuthority(pending, this.runAuthority(projectId, stringField(run.id)))
     const changes = [...refs(['agent', agentId], ['run', stringField(run.id)], ...pending.map(entry => ['pending_message', String(entry.id)] as const))]
     return this.#write(projectId, changes, () => {
       if (step.state === 'TERMINAL' || run.state === 'TERMINAL') fail('RUN_STATE_CONFLICT', 409, 'The Run no longer accepts pending input.')
@@ -4239,9 +4238,7 @@ export class Store {
   ): { readonly message: Document; readonly pending: Document; readonly run: Document } {
     const agent = this.#require('agents', agentId)
     this.#ownedTask(String(agent.task_id), projectId)
-    const active = this.#database.prepare(`SELECT * FROM runs WHERE id = ? AND agent_id = ? AND state != 'TERMINAL'`).get(ids.runId, agentId) as Row | undefined
-    if (active !== undefined) assertSameAuthority(storedAuthority(decodeJson(active.authorization_json)), authorization)
-    this.#assertPendingAuthority(this.#all('SELECT message_id FROM pending_messages WHERE agent_id = ?', agentId), authorization)
+    const active = this.#database.prepare(`SELECT id FROM runs WHERE id = ? AND agent_id = ? AND state != 'TERMINAL'`).get(ids.runId, agentId)
     let sourceSessionId: string | undefined
     if (sourceAgentId !== undefined) {
       const source = this.#require('agents', sourceAgentId)
@@ -4278,13 +4275,6 @@ export class Store {
   #activeRunId(agentId: string): string | undefined {
     const row = this.#database.prepare(`SELECT id FROM runs WHERE agent_id = ? AND state != 'TERMINAL'`).get(agentId) as Row | undefined
     return row === undefined ? undefined : String(row.id)
-  }
-
-  #assertPendingAuthority(pending: readonly Row[], authorization: RunAuthority | undefined): void {
-    for (const entry of pending) {
-      const metadata = decodeJson(this.#require('messages', String(entry.message_id)).metadata_json)
-      assertSameAuthority(isJsonObject(metadata) ? storedAuthority(metadata.authorization) : undefined, authorization)
-    }
   }
 
   #workspace(row: Row): Document {
@@ -4732,24 +4722,11 @@ function storedAuthority(value: Json | undefined): RunAuthority | undefined {
   return value as unknown as RunAuthority
 }
 
-function assertSameAuthority(left: RunAuthority | undefined, right: RunAuthority | undefined): void {
-  const normalized = (value: RunAuthority | undefined): Json => value === undefined ? null : {
-    clientId: value.clientId, authEpoch: value.authEpoch,
-    permissions: [...value.permissions].sort(), projectIds: [...value.projectIds].sort()
-  }
-  if (digest(normalized(left)) !== digest(normalized(right))) {
-    fail('RUN_AUTHORITY_CONFLICT', 409, 'Pending input and an active Run must have the same originating authority. Finish or cancel that work and clear incompatible pending input first.')
-  }
-}
-
-function inheritAuthority(parent: RunAuthority | undefined, authorization: RunAuthority | undefined): RunAuthority | undefined {
-  if (parent === undefined) return authorization
-  if (authorization === undefined) return parent
-  if (parent.clientId !== authorization.clientId || parent.authEpoch !== authorization.authEpoch) {
-    fail('RUN_AUTHORITY_CONFLICT', 409, 'Derived work must retain its originating principal.')
-  }
-  return { ...authorization, permissions: parent.permissions.filter(permission => authorization.permissions.includes(permission)),
-    projectIds: intersectProjects(parent.projectIds, authorization.projectIds) }
+function limitedAuthority(authority: RunAuthority | undefined, ceiling: RunAuthority | undefined): RunAuthority | undefined {
+  if (authority === undefined) return ceiling
+  if (ceiling === undefined) return authority
+  return { ...authority, permissions: authority.permissions.filter(permission => ceiling.permissions.includes(permission)),
+    projectIds: intersectProjects(authority.projectIds, ceiling.projectIds) }
 }
 
 function rawJson(table: string, row: Row): Json {

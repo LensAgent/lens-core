@@ -287,39 +287,40 @@ test('list_sessions covers the Harness and sorts by actual message, Run and Call
   assert.equal(sessions[0].last_activity_at, '2020-01-04T00:00:00.000Z')
 })
 
-test('active Runs and recovered pending input never adopt another client authority', async t => {
+test('active Runs accept input across devices and keep their execution authority through queue consumption', async t => {
   const f = await fixture(t)
   const first = authority([f.scope.project.id])
+  const second = authority(['*'], 'client-b')
   const queued = f.store.enqueueMessage(f.scope.project.id, f.source.id, 'first', undefined, ingress(first, 'first'))
-  assert.deepEqual(f.store.runAuthority(f.scope.project.id, queued.run.id), first)
-  const revision = f.store.stateRevision()
-  assert.throws(() => f.store.enqueueMessage(f.scope.project.id, f.source.id, 'other', undefined,
-    ingress(authority([f.scope.project.id], 'client-b'), 'second')), { code: 'RUN_AUTHORITY_CONFLICT' })
-  assert.equal(f.store.stateRevision(), revision)
-  assert.throws(() => f.store.enqueueMessage(f.scope.project.id, f.source.id, 'broader', undefined,
-    ingress(authority(['*']), 'broader')), { code: 'RUN_AUTHORITY_CONFLICT' })
+  const additional = f.store.enqueueMessage(f.scope.project.id, f.source.id, 'second', undefined, ingress(second, 'second'))
+  assert.equal(additional.run.id, queued.run.id)
+  const claimed = f.store.claimRun(f.scope.project.id, f.source.id)
+  assert.equal(claimed.pending.length, 2)
+  assert.equal(f.store.consumePendingForStep(f.scope.project.id, claimed.step.id).length, 2)
+  f.store.enqueueMessage(f.scope.project.id, f.source.id, 'more', undefined, ingress(second, 'more'))
+  assert.equal(f.store.consumePendingForStep(f.scope.project.id, claimed.step.id).length, 1)
+  assert.deepEqual(f.store.stepAuthority(f.scope.project.id, claimed.step.id), first)
+  f.store.enqueueMessage(f.scope.project.id, f.source.id, 'pending', undefined, ingress(first, 'pending'))
   await f.reopen()
   assert.deepEqual(f.store.runAuthority(f.scope.project.id, queued.run.id), first)
   f.store.recover()
-  assert.throws(() => f.store.enqueueMessage(f.scope.project.id, f.source.id, 'after restart', undefined,
-    ingress(authority([f.scope.project.id], 'client-b'), 'after')), { code: 'RUN_AUTHORITY_CONFLICT' })
-  const retried = f.store.enqueueMessage(f.scope.project.id, f.source.id, 'same owner', undefined, ingress(first, 'same'))
-  assert.deepEqual(f.store.runAuthority(f.scope.project.id, retried.run.id), first)
+  const resumed = f.store.enqueueMessage(f.scope.project.id, f.source.id, 'after restart', undefined, ingress(second, 'after'))
+  assert.notEqual(resumed.run.id, queued.run.id)
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, resumed.run.id), second)
+  assert.equal(f.store.claimRun(f.scope.project.id, f.source.id).pending.length, 2)
 })
 
-test('compaction retries require the original caller and retain the original authority ceiling', async t => {
+test('a different client can retry with at most the original and current grants', async t => {
   const f = await fixture(t)
   const original = authority([f.scope.project.id])
   f.store.enqueueMessage(f.scope.project.id, f.source.id, 'original', undefined, ingress(original, 'retry-original'))
   const claimed = f.store.claimRun(f.scope.project.id, f.source.id)
   f.store.finishStep(f.scope.project.id, claimed.step.id, 'failed', 'COMPACTION_FAILED')
-  const revision = f.store.stateRevision()
-  for (const candidate of [undefined, authority([f.scope.project.id], 'client-b'), authority(['*'])]) {
-    assert.throws(() => f.store.retryAgent(f.scope.project.id, f.source.id, candidate), { code: 'RUN_AUTHORITY_CONFLICT' })
-    assert.equal(f.store.stateRevision(), revision)
-  }
-  const retry = f.store.retryAgent(f.scope.project.id, f.source.id, { ...original, policyRevision: 2 })
-  assert.deepEqual(f.store.runAuthority(f.scope.project.id, retry.id), original)
+  assert.throws(() => f.store.retryAgent(f.scope.project.id, f.source.id), { code: 'AUTHORITY_REQUIRED' })
+  const current = { ...authority(['*'], 'client-b'), permissions: ['project.write', 'run.start', 'file.write'] }
+  const retry = f.store.retryAgent(f.scope.project.id, f.source.id, current)
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, retry.id),
+    { ...current, projectIds: original.projectIds, permissions: ['project.write', 'run.start'] })
   assert.ok(f.store.claimRun(f.scope.project.id, f.source.id))
 })
 
@@ -347,10 +348,12 @@ test('derived Agents and messages cannot exceed the source Run authority', async
   const broader = { ...authority(['*']), permissions: [...original.permissions, 'file.write'] }
   const child = f.store.createSubagent(f.scope.project.id, f.source.id, { ...input, authorization: broader })
   assert.deepEqual(f.store.runAuthority(f.scope.project.id, child.run.id), original)
-  const before = f.store.stateRevision()
-  assert.throws(() => f.store.sendAgentMessages(f.scope.project.id, f.source.id, [child.agent.id], 'spoof',
-    authority([f.scope.project.id], 'client-b')), { code: 'RUN_AUTHORITY_CONFLICT' })
-  assert.equal(f.store.stateRevision(), before)
+  const second = { ...broader, clientId: 'client-b' }
+  const delivery = f.store.sendAgentMessages(f.scope.project.id, f.source.id, [child.agent.id], 'follow up', second)
+  assert.equal(delivery.deliveries[0].run_id, child.run.id)
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, child.run.id), original)
+  const another = f.store.createSubagent(f.scope.project.id, f.source.id, { ...input, ingress: ingress(second, 'child') })
+  assert.deepEqual(f.store.runAuthority(f.scope.project.id, another.run.id), { ...original, clientId: second.clientId })
   const otherScope = f.createScope('outside')
   const outside = f.createAgent(otherScope, 'outside')
   assert.throws(() => f.store.sendAgentMessages(f.scope.project.id, f.source.id, [outside.id], 'outside', broader), { code: 'PERMISSION_DENIED' })

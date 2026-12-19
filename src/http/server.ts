@@ -186,19 +186,6 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
         const global = globalAccessRoute(path)
         for (const permission of routePermissions(request.method, path)) dependencies.pair.validateAuthority(context.ingress.authorization, permission, global ? undefined : targetProject)
         if (!global) { dependencies.store.getProject(targetProject); dependencies.runtime(targetProject) }
-        if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method) && !path.endsWith('/cancel')) {
-          let agentId: string | undefined
-          if (path.includes(':agent_id')) agentId = param(request, 'agent_id')
-          else if (path.includes(':pending_message_id')) agentId = stringValue(dependencies.store.getPending(targetProject, param(request, 'pending_message_id')).agent_id)
-          else if (path.includes(':context_item_id')) agentId = stringValue(dependencies.store.getContextItem(targetProject, param(request, 'context_item_id')).agent_id)
-          else if (path.includes(':context_override_id')) agentId = stringValue(dependencies.store.getOverride(targetProject, param(request, 'context_override_id')).agent_id)
-          else if (path === '/api/v1/calls') agentId = text(body(request).agent_id, 'agent_id')
-          else if (path === '/api/v1/context-overrides' || path.endsWith('/include')) agentId = text(body(request).agent_id, 'agent_id')
-          if (agentId !== undefined) {
-            const active = dependencies.store.activeRunAuthority(targetProject, agentId)
-            if (active !== undefined && !sameRunAuthority(active, context.ingress.authorization)) fail('RUN_AUTHORITY_CONFLICT', 409, 'The active run has a different authorization source or scope.')
-          }
-        }
         if (path.startsWith('/api/v1/config')) reply.header('Cache-Control', 'no-store')
         contexts.set(request, { ...context, projectId: targetProject })
         rejectReservedFields(request.body)

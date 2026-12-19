@@ -154,13 +154,24 @@ test('authorized devices can decide and answer another device’s Calls once, un
   assert.equal(store.getCall(project.id, pending.id).revision, pending.revision)
 })
 
-test('another project writer cannot edit an active run pending input or retry its authority', async t => {
+test('an authorized peer can edit pending input, continue an active Run and retry a failed Run', async t => {
   const f = await pairedAgents(t)
   const { agent, authorization, first, second } = f
+  f.runtime.agents = { wake() {} }
   f.store.enqueueMessage(f.project.id, agent.id, 'original', undefined, { clientId: first.clientId, key: 'input', operation: 'message', digest: 'input', authorization })
   const pending = f.store.listPending(f.project.id, agent.id, { limit: 10 }).items[0]
   const response = await f.app.inject({ method: 'PATCH', url: `/api/v1/pending-messages/${pending.id}`, headers: second.headers, payload: { expected_revision: pending.revision, text: 'changed by another client' } })
-  assert.equal(response.statusCode, 409, response.body)
-  assert.equal(response.json().error.code, 'RUN_AUTHORITY_CONFLICT')
-  assert.equal(f.store.getPending(f.project.id, pending.id).text, pending.text)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(f.store.getPending(f.project.id, pending.id).content, 'changed by another client')
+  const claimed = f.store.claimRun(f.project.id, agent.id)
+  const sent = await f.app.inject({ method: 'POST', url: `/api/v1/agents/${agent.id}/messages`,
+    headers: { ...second.headers, 'idempotency-key': 'continue' }, payload: { text: 'follow up' } })
+  assert.equal(sent.statusCode, 202, sent.body)
+  assert.equal(sent.json().data.run.id, claimed.run.id)
+  assert.deepEqual(f.store.stepAuthority(f.project.id, claimed.step.id), authorization)
+  f.store.consumePendingForStep(f.project.id, claimed.step.id)
+  f.store.finishStep(f.project.id, claimed.step.id, 'failed', 'COMPACTION_FAILED')
+  const retry = await f.app.inject({ method: 'POST', url: `/api/v1/agents/${agent.id}/retry`, headers: second.headers, payload: {} })
+  assert.equal(retry.statusCode, 202, retry.body)
+  assert.equal(f.store.runAuthority(f.project.id, retry.json().data.id).clientId, second.clientId)
 })
