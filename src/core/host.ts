@@ -14,8 +14,7 @@ import { EventBus } from '../runtime/events.js'
 import { Scheduler } from '../runtime/scheduler.js'
 import { ArtifactStore } from '../runtime/artifacts.js'
 import { AiModelGateway } from '../runtime/model.js'
-import { ModelAuditLog } from '../runtime/model-audit.js'
-import { TaskAuditReader } from '../runtime/task-audit.js'
+import { openAudit } from './audit.js'
 import { AutoReviewer } from '../runtime/review.js'
 import { ProjectRuntimes } from '../runtime/projects.js'
 import { IdleCompactionScheduler } from '../runtime/idle-compaction.js'
@@ -66,7 +65,10 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   rollback.push(() => events.close())
   const revokeHooks = new Set<(clientId: string) => void>()
   const revocations = new Map<string, Readonly<Record<string, { readonly state: string; readonly epoch: number }>>>()
+  const audit = await openAudit(process.env.LENS_AUDIT_CONFIG ?? resolve(root, 'config/audit.json'), resolve(root, 'audit'))
+  rollback.push(audit.close)
   const pair = new PairStore(root, config.current.config.pairPath ?? 'config/pair.json', (clientId) => {
+    audit.record('security', 'client_revoked', { clientId })
     events.revoke(clientId)
     for (const revoke of revokeHooks) revoke(clientId)
   })
@@ -139,15 +141,12 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const artifacts = new ArtifactStore(root, config.current.config.artifacts.directory, store, config.current.config.persistence?.contentStore?.mode ?? 'filesystem')
   const coolingTargets: CoolingTarget[] = [
     { directory: artifacts.root, accepts: name => name.endsWith('.blob'), rewrite: (path, publish, warm, current) => rewriteStoredObject(path, 64 * 1024 * 1024, publish, warm, current) },
-    { directory: resolve(root, 'audit'), accepts: name => name.endsWith('.zlog'), rewrite: (path, publish, _warm, current) => compactCompressedLog(path, publish, current) }
   ]
   const logPaths = [eventLog?.path, config.current.config.observability?.logs?.enabled === true ? resolve(root, config.current.config.observability.logs.path) : undefined]
   for (const path of logPaths) if (path !== undefined) coolingTargets.push({ directory: dirname(path), accepts: name => name === basename(path) || /^\d+$/u.test(name.slice(basename(path).length + 1)) && name.startsWith(`${basename(path)}.`), rewrite: (file, publish, _warm, current) => compactCompressedLog(file, publish, current) })
   const fileMaintenance = new FileStorageMaintenance(coolingTargets)
   rollback.push(() => fileMaintenance.close())
-  const modelAudit = new ModelAuditLog(resolve(root, 'audit', `${id('model-audit')}.p${process.pid}.active.zlog`))
-  rollback.push(() => modelAudit.close())
-  const models = new AiModelGateway(config, target, artifacts, modelAudit)
+  const models = new AiModelGateway(config, target, artifacts, audit)
   const reviewer = new AutoReviewer(models, config)
   // Launcher can approve a new Executor pairing after Core's startup probes.
   const pendingSharedProbes = new Map<string, Set<string>>()
@@ -255,7 +254,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     runtime: (projectId) => runtimes.get(projectId),
     refreshProject: (projectId) => runtimes.refresh(projectId),
     models,
-    taskAudit: new TaskAuditReader(resolve(root, 'audit')),
+    audit,
     artifacts,
     observability,
     executor,
@@ -350,7 +349,7 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
         ...[...additionalExecutors.values()].map(client => () => client.close()),
         () => serverClosing,
         () => fileMaintenance.close(),
-        () => modelAudit.close(),
+        audit.close,
         () => store.close(),
         () => observability.close(),
         () => { if (!database.open) releaseRuntimeLock() }

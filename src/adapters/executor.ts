@@ -62,7 +62,7 @@ const executorAuthority = new AsyncLocalStorage<{ readonly authority?: RunAuthor
 const rpcPermissions: Readonly<Record<string, AccessPermission>> = {
   readFile: 'file.read', viewImage: 'file.read', glob: 'file.read', grep: 'file.read',
   editFile: 'file.write', patchFile: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listTerminals: 'process.execute', listShells: 'process.execute',
-  queryTaskAudit: 'project.read', deleteCallHistory: 'runtime.manage', listAllowedParent: 'project.write', validateWorkspacePaths: 'project.write', openInFileManager: 'project.read', chooseWorkspaceFolder: 'project.write'
+  deleteCallHistory: 'runtime.manage', listAllowedParent: 'project.write', validateWorkspacePaths: 'project.write', openInFileManager: 'project.read', chooseWorkspaceFolder: 'project.write'
 }
 interface GrantLease { readonly id: string; readonly scope: string; readonly epoch: number; readonly authority?: RunAuthority; readonly permission: AccessPermission; readonly projectId: string; expiresAt: number }
 
@@ -115,7 +115,7 @@ export class ExecutorClient implements CapabilityAdapter {
       const settings = runtime.current.config
       const pairPath = resolve(root, settings.pairPath ?? 'config/pair.json')
       const database = resolve(root, settings.database.path)
-      const files = new Set([runtime.path, pairPath])
+      const files = new Set([runtime.path, pairPath, resolve(process.env.LENS_AUDIT_CONFIG ?? resolve(root, 'config/audit.json'))])
       const directories = new Set([resolve(root, 'audit'), resolve(root, settings.artifacts.directory), `${pairPath}.staging`, `${runtime.path}.staging`])
       for (const sqlite of [database, `${database}.runtime-lock`, `${pairPath}.lock.sqlite`]) {
         for (const suffix of ['', '-wal', '-shm', '-journal']) files.add(sqlite + suffix)
@@ -155,20 +155,6 @@ export class ExecutorClient implements CapabilityAdapter {
 
   health(signal?: AbortSignal): Promise<Json> {
     return this.call('health', {}, 5000, signal)
-  }
-
-  async taskAudit(projectId: string, taskId: string, limit: number, cursor?: string): Promise<Json> {
-    const response = object(await this.call('queryTaskAudit', { project_id: projectId, task_id: taskId, limit, cursor: cursor ?? '' }, 30000))
-    if (!Array.isArray(response.events_json) || response.events_json.some(value => typeof value !== 'string')) {
-      fail('EXECUTOR_AUDIT_INVALID', 502, 'Executor returned an invalid audit page.')
-    }
-    let items: Json[]
-    try { items = response.events_json.map((value: string) => jsonValue(JSON.parse(value) as unknown)) }
-    catch { fail('EXECUTOR_AUDIT_INVALID', 502, 'Executor returned invalid audit events.') }
-    return { items, next_cursor: typeof response.next_cursor === 'string' && response.next_cursor !== '' ? response.next_cursor : null,
-      coverage: { model_transport: 'not_queried', executor_access: 'executor_observed_requesting_declared_client_only',
-        exports: 'not_recorded', employee_identity: 'not_authenticated', completeness: 'partial', incomplete_tail: response.incomplete_tail === true },
-      integrity: string(response.integrity), ordering: string(response.ordering), scope: string(response.scope) }
   }
 
   browse(path: string, signal?: AbortSignal): Promise<Json> {
@@ -264,12 +250,12 @@ export class ExecutorClient implements CapabilityAdapter {
           : undefined
         return { ...fields, ...(batch ? { path: target.request.path } : {}), ...(cursor ? { cursor } : {}) }
       })
-      return result(jsonValue({ ...(batch ? { files: output, truncated: response.truncated } : output[0]), ...(response.evidence ? { evidence: response.evidence } : {}) }))
+      return result(jsonValue(batch ? { files: output, truncated: response.truncated } : output[0]))
     }
     if (capabilityId === 'view_image') {
       const image = object(await call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
       const bytes = Buffer.from(string(image.data), 'base64')
-      return { contentFormat: 'structured', capture: 'complete', content: { structured_content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length, ...(image.evidence == null ? {} : { evidence: jsonValue(image.evidence) }) } },
+      return { contentFormat: 'structured', capture: 'complete', content: { structured_content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length } },
         artifacts: [{ name: string(input.path).split(/[\\/]/).pop() ?? 'image', mediaType: string(image.media_type), bytes }] }
     }
     if (capabilityId === 'edit_file') {

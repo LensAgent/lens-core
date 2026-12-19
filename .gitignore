@@ -42,6 +42,8 @@ playwright-report/
 config/*
 !config/lens.example.jsonc
 !config/pair.example.json
+!config/audit.json
+/audit/
 secrets/
 credentials/
 **/secrets/

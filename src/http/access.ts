@@ -10,7 +10,6 @@ export function routePermissions(method: string, path: string): readonly AccessP
   if (path.startsWith('/api/v1/config/files')) return read ? ['config.read', 'credential.reveal', 'pair.manage'] : ['config.write', 'pair.manage']
   if (path.startsWith('/api/v1/config')) return read ? ['config.read', 'credential.reveal'] : ['config.write']
   if (path.startsWith('/api/v1/runtime/') && path !== '/api/v1/runtime/operations') return ['runtime.manage']
-  if (path.endsWith('/audit')) return ['runtime.manage', 'project.read']
   if (path === '/api/v1/executors' || path.startsWith('/api/v1/projects/browse') || path === '/api/v1/projects/choose-folder') return ['project.create']
   if (path === '/api/v1/projects' && !read) return ['project.create']
   if (path === '/api/v1/calls/file-history') return ['project.read', 'file.read']

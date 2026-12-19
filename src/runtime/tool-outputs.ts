@@ -87,8 +87,6 @@ export const kernelOutputs = {
   ])
 } as const satisfies Record<keyof typeof kernelInputs, TSchema>
 
-const evidence = ToolObject({ evidence_id: text, content_sha256: text, returned_bytes: count, scope: text,
-  offset: count, next_offset: count, source_size_bytes: count, complete: Type.Boolean() })
 const fileChange = ToolObject({ path: id, changed: Type.Boolean(), units_applied: count, bytes_written: count })
 
 const truncationReasons = Type.Array(StringEnum(['max_results', 'output_bytes', 'max_bytes_per_file']))
@@ -96,8 +94,6 @@ const readPage = {
   content: text, truncated: Type.Boolean(), offset: count, cursor: Type.Optional(id),
   eof: Type.Boolean(), size_bytes: count, kind: StringEnum(['file', 'directory']), total_entries: count
 }
-const readEvidence = Type.Optional(Type.Union([evidence, Type.Null()]))
-
 const terminalOutput = ToolObject({
   terminal_id: id, view: StringEnum(['raw', 'stream', 'screen', 'screenshot']), output: text,
   state: text, running: Type.Boolean(), stdin_open: Type.Boolean(), tty: Type.Boolean(),
@@ -108,10 +104,10 @@ const terminalOutput = ToolObject({
 
 export const executorOutputs = {
   read_file: Type.Union([
-    ToolObject({ ...readPage, evidence: readEvidence }),
-    ToolObject({ files: Type.Array(ToolObject({ ...readPage, path: id })), truncated: Type.Boolean(), evidence: readEvidence })
+    ToolObject(readPage),
+    ToolObject({ files: Type.Array(ToolObject({ ...readPage, path: id })), truncated: Type.Boolean() })
   ]),
-  view_image: ToolObject({ path: id, media_type: id, size_bytes: count, evidence: Type.Optional(evidence) }),
+  view_image: ToolObject({ path: id, media_type: id, size_bytes: count }),
   edit_file: fileChange,
   patch_file: ToolObject({ changed: Type.Boolean(), files: Type.Array(ToolObject({
     path: id, operation: StringEnum(['add', 'update', 'delete', 'move']), move_to: text,

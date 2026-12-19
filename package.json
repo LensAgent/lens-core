@@ -26,11 +26,12 @@
   "lens": {
     "component": "lens-core",
     "protocols": {
-      "facet-core-api": 12,
-      "core-executor-rpc": 27
+      "facet-core-api": 13,
+      "core-executor-rpc": 28
     }
   },
   "files": [
+    "config/audit.json",
     "dist",
     "proto",
     "config/lens.example.jsonc",

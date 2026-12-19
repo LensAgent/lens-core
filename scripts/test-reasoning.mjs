@@ -455,7 +455,7 @@ test('native search authorization is explicit and never inherited by compaction 
   assert.equal(enabled.nativeWebSearch, true)
   assert.notEqual(enabled.cachePlan.providerVisibleFingerprint, ordinary.cachePlan.providerVisibleFingerprint)
   for (const purpose of ['compaction', 'auto-review']) {
-    assert.equal(compileModelRequest({ ...request(), nativeWebSearch: true, auditContext: { projectId: 'fixture', purpose } }, c).nativeWebSearch, false)
+    assert.equal(compileModelRequest({ ...request(), nativeWebSearch: true, purpose }, c).nativeWebSearch, false)
   }
   assert.equal(compileModelRequest({ ...request(), nativeWebSearch: true, toolChoice: 'none' }, c).nativeWebSearch, false)
 })

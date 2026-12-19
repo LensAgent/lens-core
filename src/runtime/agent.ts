@@ -424,7 +424,7 @@ export class AgentRuntime {
         this.context.publish(projectId, candidateContext, requestFrame)
         published = candidateContext
       }
-      const requestBase = {
+      const request = {
         cacheIdentity: string(agent.id),
         model,
         messages,
@@ -435,7 +435,7 @@ export class AgentRuntime {
         signal
       } as const
       const previous = this.store.modelAttemptInputs(projectId, string(agent.id), model)
-      const compiled = compiledByModel.get(model) ?? compileModelRequest(requestBase, configSnapshot.config, previous)
+      const compiled = compiledByModel.get(model) ?? compileModelRequest(request, configSnapshot.config, previous)
       compiledByModel.set(model, compiled)
       const attempt = prepareModelAttempt(this.store, projectId, {
         kind: 'agent', agentId: string(agent.id), stepId, context: candidateContext, compiled,
@@ -460,7 +460,6 @@ export class AgentRuntime {
           ...detail
         })
       }
-      const request = { ...requestBase, auditContext: { projectId, taskId: string(agent.task_id), agentId: string(agent.id), attemptId, purpose: 'agent' as const } }
       const recording = attempt.start()
       let text = ''
       let response: ModelResponse | undefined
@@ -688,9 +687,7 @@ export class AgentRuntime {
     const goal = string(this.store.getRunGoal(projectId, runId).content)
     const definition = this.registry.get(string(call.capability_id))
     const evidence = [...context.evidence, { capability_description: definition.description, input_schema: jsonValue(definition.inputSchema) }]
-    let review = await this.reviewer.review(goal, call, signal, { ...context, evidence }, {
-      projectId, taskId: string(this.store.getAgent(projectId, agentId).task_id), agentId, callId, purpose: 'auto-review'
-    }, authorize).catch(() => {
+    let review = await this.reviewer.review(goal, call, signal, { ...context, evidence }, authorize).catch(() => {
       signal.throwIfAborted()
       return reviewFailure('AUTO_REVIEW_FAILED', 'Auto review could not complete; user approval is required.')
     })
@@ -996,13 +993,12 @@ export class AgentRuntime {
         snapshot: configSnapshot, profile: resolved.profile, previousPreparation: previous?.preparation,
         messages: request.messages, reusePrefix
       })
-      const attemptId = attempt.id
       const recording = attempt.start()
       let summary = ''
       let finishReason: string | undefined
       try {
         this.#authorizeModel(projectId, stepId, authorization)
-        for await (const event of this.gateway.stream({ ...request, auditContext: { projectId, taskId: string(this.store.getAgent(projectId, agentId).task_id), agentId, attemptId, purpose: 'compaction' } }, configSnapshot.config, compiled)) {
+        for await (const event of this.gateway.stream({ ...request, purpose: 'compaction' }, configSnapshot.config, compiled)) {
           this.#authorizeModel(projectId, stepId, authorization)
           recording.observe(event)
           if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') fail('COMPACTION_RESPONSE_INVALID', 502, 'The Compactor must not call tools.')

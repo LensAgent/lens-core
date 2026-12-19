@@ -3,7 +3,6 @@ import type { AutoReviewResult, ReviewContext } from '../contracts/review.js'
 import type { Document } from '../store/store.js'
 import type { AiModelGateway } from './model.js'
 import { resolveReasoningEffort } from './profile.js'
-import type { ModelRequest } from '../contracts/model.js'
 
 // Evidence cannot rewrite host policy or grant itself user authorization.
 const POLICY = `You are the security reviewer for one proposed capability call. Do not execute it.
@@ -33,7 +32,7 @@ export function reviewFailure(error_code: string, rationale: string): AutoReview
 export class AutoReviewer {
   constructor(readonly gateway: AiModelGateway, readonly config: ConfigRuntime) {}
 
-  async review(goal: string, call: Document, signal: AbortSignal, context: ReviewContext, auditContext?: ModelRequest['auditContext'], authorize?: () => void): Promise<AutoReviewResult> {
+  async review(goal: string, call: Document, signal: AbortSignal, context: ReviewContext, authorize?: () => void): Promise<AutoReviewResult> {
     signal.throwIfAborted()
     const snapshot = this.config.current
     const role = snapshot.config.roles['auto-review']
@@ -65,7 +64,7 @@ export class AutoReviewer {
             let response = ''
             let finished = false
             authorize?.()
-            for await (const event of this.gateway.stream({ model, ...(auditContext === undefined ? {} : { auditContext }), reasoningEffort: resolveReasoningEffort(snapshot.config, model, role.modelReasoningEffort), signal: controller.signal, tools: [], toolChoice: 'none', messages }, snapshot.config)) {
+            for await (const event of this.gateway.stream({ model, purpose: 'auto-review', reasoningEffort: resolveReasoningEffort(snapshot.config, model, role.modelReasoningEffort), signal: controller.signal, tools: [], toolChoice: 'none', messages }, snapshot.config)) {
               controller.signal.throwIfAborted()
               authorize?.()
               if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') throw new Error('Reviewer attempted tool use.')

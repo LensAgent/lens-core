@@ -2,7 +2,6 @@ import type { HarnessConfig } from '../config/schema.js'
 import { initialCapabilities, roleCapabilityIds, roleSettings } from '../runtime/agent-defaults.js'
 import { dirname, resolve } from 'node:path'
 import { once } from 'node:events'
-import { status as GrpcStatus } from '@grpc/grpc-js'
 import { ownEntry } from '../config/lookup.js'
 import { ConfigFiles } from '../config/files.js'
 import { applyPurge, commitPurge } from '../runtime/cleanup.js'
@@ -30,13 +29,13 @@ import { modelReasoningEfforts, resolveReasoningEffort, resolveProfile } from '.
 import { compactionThreshold } from '../runtime/compaction.js'
 import { tokenEstimateVersion } from '../runtime/tokenizer.js'
 import { componentIdentity } from '../core/identity.js'
-import type { TaskAuditReader } from '../runtime/task-audit.js'
+import type { Audit } from '../core/audit.js'
 import { resolveWebSearch } from '../runtime/web-settings.js'
 import { listProviderModels } from '../runtime/provider-catalog.js'
 import { readCommunityModelCatalog } from '../runtime/community-catalog.js'
 
 interface Dependencies {
-  readonly taskAudit?: TaskAuditReader
+  readonly audit?: Audit
   readonly https?: { readonly key: Buffer; readonly cert: Buffer }
   readonly config: ConfigRuntime
   readonly pair: PairStore
@@ -155,6 +154,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   })
 
   app.addHook('onResponse', (request, reply, done) => {
+    const path = routePath(request)
+    if (path.startsWith('/api/v1/pair/') || reply.statusCode === 401 || reply.statusCode === 403) {
+      dependencies.audit?.record('security', path, { status: reply.statusCode, client: contexts.get(request)?.ingress.authorization?.clientId })
+    }
     const started = starts.get(request) ?? performance.now()
     // The caller's requested scope is logged on failures. Without it a 404 on a Project-scoped
     // Route is indistinguishable from a missing Route, and the scope arrives in a header the
@@ -200,7 +203,7 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
             if (callAuthority !== undefined && !sameRunAuthority(callAuthority, context.ingress.authorization)) fail('RUN_AUTHORITY_CONFLICT', 409, 'This call has a different authorization source or scope.')
           }
         }
-        if (path.startsWith('/api/v1/config') || path.endsWith('/audit')) reply.header('Cache-Control', 'no-store')
+        if (path.startsWith('/api/v1/config')) reply.header('Cache-Control', 'no-store')
         contexts.set(request, { ...context, projectId: targetProject })
         rejectReservedFields(request.body)
       },
@@ -503,31 +506,6 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
   route('GET', '/api/v1/tasks', (request) => ({ data: dependencies.store.listAllTasks(project(request), page(request), query(request).archived === 'all') }))
   route('POST', '/api/v1/tasks', (request, reply) => reply.status(201).send({ data: dependencies.store.createTask(project(request), text(body(request).title, 'title', 256)) }))
   route('GET', '/api/v1/tasks/:task_id', (request) => ({ data: dependencies.store.taskDetail(project(request), param(request, 'task_id')) }))
-  route('GET', '/api/v1/tasks/:task_id/audit', async (request) => {
-    const projectId = project(request)
-    const taskId = param(request, 'task_id')
-    dependencies.store.getTask(projectId, taskId)
-    const options = page(request)
-    const source = optionalText(query(request).source, 'source') ?? 'core'
-    if (source !== 'core' && source !== 'executor') fail('AUDIT_SOURCE_INVALID', 400, 'Audit source must be core or executor.')
-    if (source === 'executor') {
-      try { return { data: await endpoint(query(request).executor_id).taskAudit(projectId, taskId, options.limit, options.cursor) } }
-      catch (error) {
-        if (error instanceof ExecutorCallError) {
-          if (error.grpcCode === GrpcStatus.INVALID_ARGUMENT) fail('AUDIT_CURSOR_INVALID', 400, 'Executor rejected the audit query or cursor.')
-          if (error.grpcCode === GrpcStatus.FAILED_PRECONDITION) fail('AUDIT_CURSOR_STALE', 409, 'Executor audit cursor is stale.')
-          if ([7, 16].includes(error.grpcCode)) fail('EXECUTOR_AUDIT_FORBIDDEN', 403, 'Executor refused the audit query.')
-          if (error.grpcCode === GrpcStatus.DATA_LOSS) fail('AUDIT_INTEGRITY_ERROR', 503, 'Executor audit integrity check failed.')
-          if (error.grpcCode === GrpcStatus.RESOURCE_EXHAUSTED) fail('AUDIT_QUERY_LIMIT', 503, 'Executor audit query exceeded its scan or response limits.')
-          if (error.grpcCode === GrpcStatus.UNIMPLEMENTED) fail('EXECUTOR_AUDIT_UNSUPPORTED', 503, 'Executor does not support audit queries; deploy a matching protocol version.')
-        }
-        if (error instanceof LensError) throw error
-        fail('EXECUTOR_AUDIT_UNAVAILABLE', 503, 'Executor audit storage or transport is unavailable.')
-      }
-    }
-    if (dependencies.taskAudit === undefined) fail('AUDIT_UNAVAILABLE', 503, 'Task audit storage is not configured.')
-    return { data: await dependencies.taskAudit.query(projectId, taskId, options.limit, options.cursor) }
-  })
   route('PATCH', '/api/v1/tasks/:task_id', (request) => ({ data: dependencies.store.updateTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), text(body(request).title, 'title', 256)) }))
   route('POST', '/api/v1/tasks/:task_id/archive', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), true) }))
   route('POST', '/api/v1/tasks/:task_id/restore', (request) => ({ data: dependencies.store.archiveTask(project(request), param(request, 'task_id'), expectedRevision(body(request).expected_revision), false) }))
@@ -1652,10 +1630,7 @@ function objectSchema(properties: Readonly<Record<string, Json>>, required: read
 function parameters(method: string, path: string): Json {
   const result: Json[] = []
   if (method === 'get' && path === '/api/v1/calls/:call_id/terminal') result.push({ name: 'cursor', in: 'query', required: false, schema: stringSchema })
-  if (method === 'get' && path === '/api/v1/tasks/:task_id/audit') {
-    result.push({ name: 'source', in: 'query', required: false, schema: { type: 'string', enum: ['core', 'executor'], default: 'core' } })
-  }
-  if (method === 'get' && (path === '/api/v1/projects/browse' || path === '/api/v1/tasks/:task_id/audit')) {
+  if (method === 'get' && path === '/api/v1/projects/browse') {
     result.push({ name: 'executor_id', in: 'query', required: false, schema: stringSchema })
   }
   for (const match of path.matchAll(/:([a-zA-Z0-9_]+)/g)) {
@@ -1670,7 +1645,7 @@ function parameters(method: string, path: string): Json {
       { name: 'X-Lens-Project-Id', in: 'header', required: false, schema: stringSchema }
     )
   }
-  if (method === 'get' && (/\/audit$|\/tasks$|\/sessions$|\/runs$|\/steps$|\/calls$|\/artifacts$|\/context$|\/timeline$|\/model-attempts$|\/partitions$|\/turn-groups$|\/effects$|\/decisions$|\/logs$|\/traces$|\/agent-ops$/.test(path))) {
+  if (method === 'get' && (/\/tasks$|\/sessions$|\/runs$|\/steps$|\/calls$|\/artifacts$|\/context$|\/timeline$|\/model-attempts$|\/partitions$|\/turn-groups$|\/effects$|\/decisions$|\/logs$|\/traces$|\/agent-ops$/.test(path))) {
     result.push(
       { name: 'cursor', in: 'query', required: false, schema: stringSchema },
       { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 500 } }

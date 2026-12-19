@@ -46,14 +46,7 @@ export interface ModelToolBridgeInput {
 }
 
 export interface ModelRequest {
-  readonly auditContext?: {
-    readonly projectId: string
-    readonly taskId?: string
-    readonly agentId?: string
-    readonly callId?: string
-    readonly attemptId?: string
-    readonly purpose: 'agent' | 'compaction' | 'auto-review'
-  }
+  readonly purpose?: 'agent' | 'compaction' | 'auto-review'
   readonly model: string
   readonly cacheIdentity?: string
   readonly toolChoice?: 'none'

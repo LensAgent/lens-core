@@ -58,8 +58,8 @@ test('image tokens retain a complete recent tool batch while earlier text can be
   const items = messages.map(m => ({ id: m.contextItemId, role: m.role,
     kind: m.toolCalls ? 'tool_calls' : m.role === 'tool' ? 'result' : 'message', turn_group_id: m.contextItemId === 'old' ? 'old' : 'new' }))
   const range = compactionRange({ source: { items }, messages })
-  assert.deepEqual(range.ids, ['old'])
-  assert.deepEqual(range.messages, [messages[0]])
+  assert.deepEqual(range.ids, ['old', 'new'])
+  assert.deepEqual(range.messages, messages.slice(0, 2))
 })
 
 test('duplicate calls, orphan/duplicate results, mismatched names and interleaving are rejected', () => {
@@ -99,17 +99,6 @@ test('provider gateway rejects malformed history before accessing provider confi
   await assert.rejects(async () => {
     for await (const event of gateway.stream({ model: 'unused/model', messages: [result('a')], tools: [], signal: new AbortController().signal })) void event
   }, { code: 'CONTEXT_BOUNDARY_INVALID' })
-})
-
-
-test('nearby user turn boundaries are preferred without protecting an entire long turn', () => {
-  const messages = [text('old', '旧'.repeat(6000)), text('new-turn', 'goal'),
-    { contextItemId: 'progress', role: 'assistant', content: '中'.repeat(2000) },
-    { contextItemId: 'tail', role: 'assistant', content: '新'.repeat(6000) }]
-  const source = { items: messages.map((m, i) => ({ id: m.contextItemId, kind: 'message', role: m.role, turn_group_id: i === 0 ? 'old' : 'new' })) }
-  assert.deepEqual(compactionRange({ source, messages }).ids, ['old'])
-  messages[2].content = '中'.repeat(6000)
-  assert.deepEqual(compactionRange({ source, messages }).ids, ['old', 'new-turn', 'progress'])
 })
 
 

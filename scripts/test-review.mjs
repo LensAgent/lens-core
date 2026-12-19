@@ -106,7 +106,7 @@ test('review revalidates authority before retrying a provider', async () => {
   let revoked = false
   const f = fixture(async function* () { revoked = true; yield* output({}) })
   f.config.roles['auto-review'].providerRouting.retryMaxAttempts = 2
-  const result = await f.reviewer.review('task', call, signal(), context, undefined, () => {
+  const result = await f.reviewer.review('task', call, signal(), context, () => {
     if (revoked) throw new Error('revoked')
   })
   assert.equal(result.status, 'failed')
