@@ -108,7 +108,7 @@ async function fixture(t, program, policies = {}, timeoutMs = 3000, options = {}
   const requests = []
   const profile = resolveProfile(config)
   const gateway = {
-    resolve: () => ({ profile, contextWindowTokens: 100000, programmaticToolCallingSupported: false }),
+    resolve: () => ({ profile, contextWindowTokens: 100000 }),
     async *stream(request) {
       requests.push(request)
       await options.onRequest?.({ store, project, agent, request, requests })
@@ -387,7 +387,6 @@ test('all configured Provider adapters send PTC as an ordinary function tool', a
     const config = parse(await readFile(new URL('../config/lens.example.jsonc', import.meta.url), 'utf8'))
     config.providers.openai.adapter = adapter
     config.providers.openai.options = { apiKey: 'fixture', baseURL: `http://127.0.0.1:${server.address().port}/v1` }
-    config.providers.openai.models['gpt-5'].programmaticToolCallingSupported = false
     const gateway = new AiModelGateway({ current: { config } }, adapterTarget('node'))
     await assert.rejects(async () => {
       for await (const event of gateway.stream({ model: 'openai/gpt-5', messages: [{ role: 'user', content: 'test' }], tools: [{ id: 'programmatic_tool_run', description: 'Local code', inputSchema: { type: 'object', properties: { program: { type: 'string' } }, required: ['program'] } }], reasoningEffort: null, maxOutputTokens: 100, signal: new AbortController().signal })) void event

@@ -2171,28 +2171,6 @@ test('declared structured output is required for success but not for tool errors
   assert.deepEqual(await registry.execute({ capabilityId: definition.id, arguments: {} }), output)
 })
 
-test('configuration validation identifies legacy settings that do not enforce runtime limits', async t => {
-  const f = await fixture(t)
-  const runtime = new ConfigRuntime('.')
-  const validation = runtime.validate(JSON.stringify({ ...f.config, capabilityInput: { catalogMaxTokens: 4096, searchResultMaxTokens: 4096 } }))
-  assert.equal(validation.valid, true)
-  assert.ok(validation.warnings.some(w => w.path === '/capabilityInput' && w.code === 'CONFIG_NOT_IMPLEMENTED'))
-  const config = structuredClone(f.config)
-  assert.ok(!runtime.validate(JSON.stringify(config)).warnings.some(w => w.path === '/capabilityInput'))
-  config.compaction = { ...config.compaction, summaryMaxTokens: config.compaction?.summaryMaxTokens ?? 5000,
-    preservedSegmentTokens: 6000, preservedSegmentBytes: 10000 }
-  const legacy = runtime.validate(JSON.stringify(config))
-  assert.equal(legacy.valid, true)
-  for (const path of ['/compaction/preservedSegmentTokens', '/compaction/preservedSegmentBytes']) {
-    const warning = legacy.warnings.find(w => w.path === path)
-    assert.equal(warning?.code, 'CONFIG_NOT_IMPLEMENTED')
-    assert.match(warning.message, /at least 5000 estimated tokens/)
-  }
-  delete config.compaction.preservedSegmentTokens
-  delete config.compaction.preservedSegmentBytes
-  assert.ok(!runtime.validate(JSON.stringify(config)).warnings.some(w => w.path.startsWith('/compaction/preservedSegment')))
-})
-
 test('model options expose actual compaction thresholds and their configured source', async t => {
   const f = await fixture(t)
   const app = createHarnessServer({ store: f.store, config: { current: { config: f.config, digest: 'fixture' } },

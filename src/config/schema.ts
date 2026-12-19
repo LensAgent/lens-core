@@ -28,42 +28,20 @@ const Role = Type.Object({
   providerRouting: Routing
 }, { additionalProperties: false })
 
-const SegmentStability = Type.Union([Type.Literal('stable'), Type.Literal('dynamic'), Type.Literal('unknown')])
 export const ModelHarnessProfileSchema = Type.Object({
   version: PositiveInteger,
   systemPrompt: Type.Object({
     sourceVersion: Type.String({ minLength: 1 }),
     content: Type.String({ minLength: 1 }),
-    container: Type.Literal('system')
-  }, { additionalProperties: false }),
-  context: Type.Object({
-    segmentOrder: Type.Array(Type.String({ minLength: 1 }), { minItems: 1, uniqueItems: true }),
-    preserveProviderVisibleOrder: Type.Literal(true),
-    allowExternalTransforms: Type.Literal(false)
   }, { additionalProperties: false }),
   semantics: Type.Object({
     reasoningStateRoundTrip: Type.Union([Type.Literal('required'), Type.Literal('optional'), Type.Literal('forbidden')]),
     thinkingContinuation: Type.Union([Type.Literal('required'), Type.Literal('optional'), Type.Literal('forbidden')]),
-    toolResultOrder: Type.Literal('call_ordinal'),
-    structuredOutput: Type.Union([Type.Literal('supported'), Type.Literal('unsupported')]),
-    toolDescriptionStyle: Type.String({ minLength: 1 }),
-    recoveryConstraints: Type.Object({
-      partialResponseResume: Type.Literal('forbidden'),
-      preserveReasoningState: Type.Boolean()
-    }, { additionalProperties: false })
   }, { additionalProperties: false }),
-  // Legacy hosted-PTC profile fields are accepted but no longer drive execution.
-  ptc: Type.Optional(Type.Object({
-    enabledByDefault: Type.Boolean(),
-    maxToolCalls: PositiveInteger,
-    schemaVersion: Type.String({ minLength: 1 }),
-    instruction: Type.String({ minLength: 1 })
-  }, { additionalProperties: false })),
   cache: Type.Object({
     enabledByDefault: Type.Boolean(),
     minimumEligiblePrefixTokens: PositiveInteger,
     maximumBreakpoints: Type.Integer({ minimum: 0 }),
-    segmentStability: Type.Record(Type.String(), SegmentStability)
   }, { additionalProperties: false })
 }, { additionalProperties: false })
 
@@ -178,8 +156,6 @@ export const ConfigSchema = Type.Object({
         contextWindowTokens: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })
       }, { additionalProperties: false })),
       promptCache: Type.Optional(PromptCache),
-      // Legacy Provider flag; local PTC works without it.
-      programmaticToolCallingSupported: Type.Optional(Type.Boolean())
     }, { additionalProperties: false }))
   }, { additionalProperties: false })),
   modelHarnessProfiles: Type.Optional(Type.Record(Type.String({ minLength: 1 }), ModelHarnessProfileSchema)),
@@ -227,18 +203,7 @@ export const ConfigSchema = Type.Object({
     extraRoots: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true })),
     exclude: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true }))
   }, { additionalProperties: false })),
-  capabilityInput: Type.Optional(Type.Object({ catalogMaxTokens: PositiveInteger, searchResultMaxTokens: PositiveInteger }, { additionalProperties: false })),
-  contextProjection: Type.Optional(Type.Object({
-    toolResultMaxTokens: Type.Optional(PositiveInteger),
-    snip: Type.Optional(Type.Object({ triggerTokens: PositiveInteger, retainedTokens: PositiveInteger }, { additionalProperties: false })),
-    microcompact: Type.Optional(Type.Object({ triggerTokens: PositiveInteger, projectedTokens: PositiveInteger }, { additionalProperties: false })),
-    contextCollapse: Type.Optional(Type.Object({ triggerTokens: PositiveInteger, projectedTokens: PositiveInteger }, { additionalProperties: false })),
-    stageVersion: Type.Optional(Type.String({ minLength: 1 }))
-  }, { additionalProperties: false })),
   compaction: Type.Optional(Type.Object({
-    // Accepted for existing configuration files; the retained tail is now fixed at 5000 tokens.
-    preservedSegmentTokens: Type.Optional(PositiveInteger),
-    preservedSegmentBytes: Type.Optional(PositiveInteger),
     summaryMaxTokens: PositiveInteger,
     idle: Type.Optional(Type.Object({
       enabled: Type.Boolean(),

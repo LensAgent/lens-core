@@ -15,26 +15,15 @@ const genericProfile: ModelHarnessProfile = {
   systemPrompt: {
     sourceVersion: 'lens-agent-v1',
     content: 'You are a Lens Agent. Complete the user goal and use only the supplied capabilities.',
-    container: 'system'
-  },
-  context: {
-    segmentOrder: ['system', 'context', 'tools'],
-    preserveProviderVisibleOrder: true,
-    allowExternalTransforms: false
   },
   semantics: {
     reasoningStateRoundTrip: 'optional',
     thinkingContinuation: 'optional',
-    toolResultOrder: 'call_ordinal',
-    structuredOutput: 'supported',
-    toolDescriptionStyle: 'plain',
-    recoveryConstraints: { partialResponseResume: 'forbidden', preserveReasoningState: false }
   },
   cache: {
     enabledByDefault: false,
     minimumEligiblePrefixTokens: 1024,
     maximumBreakpoints: 4,
-    segmentStability: { system: 'stable', context: 'dynamic', tools: 'stable' }
   }
 }
 

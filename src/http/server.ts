@@ -1323,7 +1323,6 @@ function configOptions(dependencies: Dependencies, projectId: string, authority:
       version: profile.version,
       reasoning_state_round_trip: profile.semantics.reasoningStateRoundTrip,
       thinking_continuation: profile.semantics.thinkingContinuation,
-      structured_output: profile.semantics.structuredOutput,
       cache_enabled_by_default: profile.cache.enabledByDefault
     })),
     roles: Object.entries(config.roles).map(([role, value]) => ({

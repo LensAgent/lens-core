@@ -314,10 +314,6 @@ function semanticIssues(config: HarnessConfig): Json[] {
   }
   if (config.historyRetention.purgeMode === 'after_days' && config.historyRetention.purgeArchivedAfterDays === null) issue('/historyRetention', 'Automatic purge requires purgeArchivedAfterDays.')
   if (config.snapshot.pageSizeMax > 500 || config.snapshot.pageSizeDefault > config.snapshot.pageSizeMax) issue('/snapshot', 'Snapshot page sizes are inconsistent or exceed 500.')
-  const projection = config.contextProjection
-  if (projection?.snip !== undefined && projection.snip.retainedTokens > projection.snip.triggerTokens) issue('/contextProjection/snip', 'Retained tokens exceed the trigger.')
-  if (projection?.microcompact !== undefined && projection.microcompact.projectedTokens > projection.microcompact.triggerTokens) issue('/contextProjection/microcompact', 'Projected tokens exceed the trigger.')
-  if (projection?.contextCollapse !== undefined && projection.contextCollapse.projectedTokens > projection.contextCollapse.triggerTokens) issue('/contextProjection/contextCollapse', 'Projected tokens exceed the trigger.')
   const logPath = config.observability?.logs?.path
   if (logPath !== undefined && (isAbsolute(logPath) || win32.parse(logPath).root !== '' || normalize(logPath).split(/[\\/]/u).includes('..'))) issue('/observability/logs/path', 'Log path must stay inside the project root.')
   for (const field of ['extraRoots', 'exclude'] as const) {
@@ -398,23 +394,6 @@ function unsupportedSettings(config: HarnessConfig): Json[] {
       if (web.unavailable_reason !== null) warnings.push({ path: `/providers/${providerId}/models/${modelId}`, code: 'WEB_NATIVE_UNAVAILABLE',
         message: `Search mode ${web.mode} is not fully available for this model; native search support has not been declared.` })
     }
-  }
-  const warn = (path: string, message = 'This setting is accepted for existing files but does not control runtime behavior.'): void => {
-    warnings.push({ path, code: 'CONFIG_NOT_IMPLEMENTED', message })
-  }
-  if (config.capabilityInput !== undefined) warn('/capabilityInput')
-  if (config.contextProjection !== undefined) warn('/contextProjection')
-  const retainedTail = 'Core keeps at least 5000 estimated tokens at complete message or tool-exchange boundaries; this legacy value does not change that threshold.'
-  if (config.compaction?.preservedSegmentTokens !== undefined) warn('/compaction/preservedSegmentTokens', retainedTail)
-  if (config.compaction?.preservedSegmentBytes !== undefined) warn('/compaction/preservedSegmentBytes', retainedTail)
-  for (const [id, profile] of Object.entries(config.modelHarnessProfiles ?? {})) {
-    const root = `/modelHarnessProfiles/${id}`
-    warn(`${root}/context/segmentOrder`)
-    warn(`${root}/semantics/structuredOutput`)
-    warn(`${root}/semantics/toolDescriptionStyle`)
-    warn(`${root}/semantics/recoveryConstraints/preserveReasoningState`)
-    warn(`${root}/cache/segmentStability`)
-    if (profile.ptc !== undefined) warn(`${root}/ptc`)
   }
   return warnings
 }

@@ -606,8 +606,6 @@ test('active profile cache controls remain effective and are not warned as unsup
   profile.cache.maximumBreakpoints = 1
   const validation = new ConfigRuntime('.').validate(JSON.stringify(c))
   assert.equal(validation.valid, true)
-  const warnings = validation.warnings.filter(warning => warning.path.startsWith('/modelHarnessProfiles/fixture/cache'))
-  assert.deepEqual(warnings.map(warning => warning.path), ['/modelHarnessProfiles/fixture/cache/segmentStability'])
   assert.equal(compileModelRequest(request(), c).cachePlan.breakpoints.length, 1)
   profile.cache.maximumBreakpoints = 0
   assert.deepEqual(compileModelRequest(request(), c).cachePlan.breakpoints, [])
