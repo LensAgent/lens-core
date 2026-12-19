@@ -198,10 +198,6 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
             const active = dependencies.store.activeRunAuthority(targetProject, agentId)
             if (active !== undefined && !sameRunAuthority(active, context.ingress.authorization)) fail('RUN_AUTHORITY_CONFLICT', 409, 'The active run has a different authorization source or scope.')
           }
-          if (path.includes(':call_id') && (path.endsWith('/approve') || path.endsWith('/answer') || path.endsWith('/reject'))) {
-            const callAuthority = dependencies.store.callAuthority(targetProject, param(request, 'call_id'))
-            if (callAuthority !== undefined && !sameRunAuthority(callAuthority, context.ingress.authorization)) fail('RUN_AUTHORITY_CONFLICT', 409, 'This call has a different authorization source or scope.')
-          }
         }
         if (path.startsWith('/api/v1/config')) reply.header('Cache-Control', 'no-store')
         contexts.set(request, { ...context, projectId: targetProject })

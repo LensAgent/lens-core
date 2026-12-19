@@ -8,6 +8,8 @@ import { ConfigRuntime } from '../src/config/runtime.ts'
 import { openDatabase } from '../src/store/database.ts'
 import { Store } from '../src/store/store.ts'
 import { EventBus } from '../src/runtime/events.ts'
+import { CallRuntime } from '../src/runtime/calls.ts'
+import { Scheduler } from '../src/runtime/scheduler.ts'
 import { createServer } from '../src/http/server.ts'
 import { withPairFileLock, writePairFile } from '../src/core/pair-file.ts'
 
@@ -24,10 +26,11 @@ async function fixture(t) {
   const pair = new PairStore(root, 'pair.json', client => events.revoke(client))
   await pair.load()
   let ready = false
-  const app = createServer({ config, pair, store, events, runtime: () => ({}), defaultProjectId: project.id,
+  const runtime = {}
+  const app = createServer({ config, pair, store, events, runtime: () => runtime, defaultProjectId: project.id,
     observability: { record() {} }, ready: () => ({ mode: ready ? 'full' : 'health_only', blockers: ready ? [] : ['fixture'] }) })
   const headers = { host: 'localhost:4317', origin: 'http://localhost:4317', 'x-lens-client-kind': 'browser', 'x-lens-browser-fingerprint': 'synthetic-http-browser' }
-  t.after(async () => { await app.close(); pair.close(); config.close(); events.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
+  t.after(async () => { await app.close(); await runtime.calls?.close(); pair.close(); config.close(); events.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
   async function update(clientId, change) {
     await withPairFileLock(pair.path, async () => {
       const document = JSON.parse(await readFile(pair.path, 'utf8'))
@@ -51,7 +54,7 @@ async function fixture(t) {
     await update(started.json().data.client_id, row => { row.state = 'active'; row.isVerified = true; row.permissions = permissions; row.project_ids = [project.id]; row.policy_revision++ })
     return { headers: authenticated, clientId: started.json().data.client_id }
   }
-  return { app, pair, store, project, other, headers, connect, update, ready: () => { ready = true } }
+  return { app, pair, store, events, runtime, project, other, headers, connect, update, ready: () => { ready = true } }
 }
 
 test('HTTP pairing completes before runtime readiness and uses only its HttpOnly cookie afterwards', async t => {
@@ -85,7 +88,7 @@ test('cross-site pairing is rejected before a candidate or record is issued', as
   assert.deepEqual(JSON.parse((await f.pair.document()).content).clients, [])
 })
 
-test('another project writer cannot edit an active run pending input or retry its authority', async t => {
+async function pairedAgents(t) {
   const f = await fixture(t)
   const first = await f.connect()
   const second = await f.connect({ ...f.headers, 'x-lens-browser-fingerprint': 'synthetic-second-browser' })
@@ -94,6 +97,66 @@ test('another project writer cannot edit an active run pending input or retry it
   const session = f.store.createSession(f.project.id, task.id, 'session')
   const agent = f.store.createAgent(f.project.id, { taskId: task.id, sessionId: session.id, name: 'agent', model: 'fixture/model', modelReasoningEffort: 'none', policyPreset: 'Read', capabilities: {}, loadedCapabilities: [] })
   const authorization = (await f.pair.authorize(first.headers, 'http', 'fixture')).authorization
+  return { ...f, first, second, agent, authorization }
+}
+
+test('authorized devices can decide and answer another device’s Calls once, under the original execution authority', async t => {
+  const { app, store, pair, runtime, project, events, agent, authorization, first, second, update, other } = await pairedAgents(t)
+  const executed = []
+  const registry = {
+    get: id => ({ id, adapterId: 'test' }), claims: () => [],
+    async execute(input) { executed.push(input); return { content: 'ok' } }
+  }
+  runtime.calls = new CallRuntime(store, registry, new Scheduler({ instanceMax: 1, perStepMax: 1, perAdapterMax: 1 }),
+    { save: async () => [] }, events, pair.validateAuthority.bind(pair))
+  const waiting = (kind = 'policy_approval') => store.createCall(project.id, {
+    workspaceId: store.defaultWorkspace(project.id).id, agentId: agent.id, source: 'user', authorization,
+    capabilityId: kind === 'question' ? 'ask_user' : 'system_echo', arguments: {}, effect: 'read_only',
+    state: 'WAITING', waitReason: 'user_input', prompt: { kind, question: 'Continue?' }
+  })
+  const decide = (client, call, action, answer) => app.inject({
+    method: 'POST', url: `/api/v1/calls/${call.id}/${action}`, headers: { ...client.headers, 'x-lens-project-id': project.id },
+    payload: { expected_revision: call.revision, answer }
+  })
+  const approval = waiting()
+  const approved = await decide(second, approval, 'approve')
+  assert.equal(approved.statusCode, 200, approved.body)
+  const stale = await decide(first, approval, 'reject')
+  assert.equal(stale.statusCode, 409)
+  assert.equal(stale.json().error.code, 'REVISION_CONFLICT')
+  await update(second.clientId, row => { row.permissions.push('file.write'); row.project_ids.push(other.id); row.policy_revision++ })
+  for (const [action, answer] of [['reject'], ['answer', 'reject']]) {
+    const rejected = await decide(second, waiting(), action, answer)
+    assert.equal(rejected.statusCode, 200, rejected.body)
+    assert.equal(rejected.json().data.result.error_code, 'CALL_REJECTED')
+  }
+  const viaAnswer = waiting()
+  const question = waiting('question')
+  for (const [call, answer] of [[viaAnswer, 'approve'], [question, 'yes']]) {
+    const response = await decide(second, call, 'answer', answer)
+    assert.equal(response.statusCode, 200, response.body)
+  }
+  const ids = [approval.id, viaAnswer.id, question.id]
+  await runtime.calls.waitAll(project.id, ids, globalThis.AbortSignal.timeout(5000))
+  assert.deepEqual(executed.map(input => input.callId), ids)
+  for (const input of executed) assert.deepEqual(input.authorization, authorization)
+  assert.equal(executed.at(-1).continuation.answer, 'yes')
+
+  const pending = waiting()
+  for (const [permissions, projects] of [[['project.read'], [project.id]], [['project.write'], [project.id]], [['project.write', 'run.start'], [other.id]]]) {
+    await update(second.clientId, row => { row.permissions = permissions; row.project_ids = projects; row.policy_revision++ })
+    const denied = await decide(second, pending, 'answer', 'approve')
+    assert.equal(denied.statusCode, 403)
+    assert.equal(denied.json().error.code, 'PERMISSION_DENIED')
+  }
+  await update(second.clientId, row => { row.state = 'revoked'; row.isVerified = false; row.auth_epoch++; row.policy_revision++ })
+  assert.equal((await decide(second, pending, 'approve')).json().error.code, 'CLIENT_REVOKED')
+  assert.equal(store.getCall(project.id, pending.id).revision, pending.revision)
+})
+
+test('another project writer cannot edit an active run pending input or retry its authority', async t => {
+  const f = await pairedAgents(t)
+  const { agent, authorization, first, second } = f
   f.store.enqueueMessage(f.project.id, agent.id, 'original', undefined, { clientId: first.clientId, key: 'input', operation: 'message', digest: 'input', authorization })
   const pending = f.store.listPending(f.project.id, agent.id, { limit: 10 }).items[0]
   const response = await f.app.inject({ method: 'PATCH', url: `/api/v1/pending-messages/${pending.id}`, headers: second.headers, payload: { expected_revision: pending.revision, text: 'changed by another client' } })
