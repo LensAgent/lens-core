@@ -324,10 +324,10 @@ function parsePair(source: string): PairDocument {
   let value: unknown
   try { value = JSON.parse(source) } catch { fail('PAIR_FILE_INVALID', 503, 'The pair file is not valid JSON.') }
   if (!isRecord(value) || !Array.isArray(value.clients) || value.clients.length > MAX_PAIR_CLIENTS) fail('PAIR_FILE_INVALID', 503, 'The pair file is invalid.')
-  if (value.schema_version !== undefined && value.schema_version !== 2) fail('PAIR_FILE_INVALID', 503, 'The pair file version is unsupported.')
+  if (value.schema_version !== 2) fail('PAIR_FILE_INVALID', 503, 'The pair file version is unsupported.')
   const clients = value.clients.map(pairRecord)
   if (new Set(clients.map(record => record.client_id)).size !== clients.length) fail('PAIR_FILE_INVALID', 503, 'Duplicate client identities.')
-  return { schema_version: 2, revision: natural(value.revision ?? 0), clients }
+  return { schema_version: 2, revision: natural(value.revision), clients }
 }
 function pairRecord(value: unknown): PairRecord {
   if (!isRecord(value)) fail('PAIR_FILE_INVALID', 503, 'A pair record is invalid.')
@@ -336,12 +336,12 @@ function pairRecord(value: unknown): PairRecord {
   if (kind !== 'native' && kind !== 'browser') fail('PAIR_FILE_INVALID', 503, 'A pair client kind is invalid.')
   if (row.strongTrust !== undefined && typeof row.strongTrust !== 'boolean') fail('PAIR_FILE_INVALID', 503, 'strongTrust must be a boolean.')
   if (row.credentialHash !== undefined && row.credentialHash !== null && (typeof row.credentialHash !== 'string' || !/^[a-f0-9]{64}$/.test(row.credentialHash))) fail('PAIR_FILE_INVALID', 503, 'Invalid credential digest.')
-  const state = row.state ?? (row.isVerified === true ? 'active' : row.credentialHash ? 'revoked' : 'pending')
+  const state = row.state
   if (state !== 'pending' && state !== 'active' && state !== 'revoked') fail('PAIR_FILE_INVALID', 503, 'Invalid pair state.')
-  if (row.state !== undefined && (state === 'active') !== (row.isVerified === true)) fail('PAIR_FILE_INVALID', 503, 'Pair state and approval flag disagree.')
-  const permissions = row.permissions ?? (row.strongTrust === true ? [...ACCESS_PERMISSIONS] : ['project.read'])
+  if ((state === 'active') !== (row.isVerified === true)) fail('PAIR_FILE_INVALID', 503, 'Pair state and approval flag disagree.')
+  const permissions = row.permissions
   if (!Array.isArray(permissions) || permissions.some(permission => !ACCESS_PERMISSIONS.includes(permission as AccessPermission)) || new Set(permissions).size !== permissions.length) fail('PAIR_FILE_INVALID', 503, 'Invalid permission set.')
-  const projects = row.project_ids ?? ['*']
+  const projects = row.project_ids
   if (!Array.isArray(projects) || projects.some(project => typeof project !== 'string' || project.length === 0) || new Set(projects).size !== projects.length) fail('PAIR_FILE_INVALID', 503, 'Invalid project scope.')
   const expiry = nullableString(row.request_expires_at)
   if (expiry !== null && !Number.isFinite(Date.parse(expiry))) fail('PAIR_FILE_INVALID', 503, 'Invalid pairing expiry.')
@@ -349,7 +349,7 @@ function pairRecord(value: unknown): PairRecord {
     client_id: string(row.client_id, 'client_id'), client_kind: kind, mac: nullableString(row.mac), hardware_id: nullableString(row.hardware_id), browser_fingerprint: nullableString(row.browser_fingerprint),
     state, isVerified: state === 'active', strongTrust: row.strongTrust === true, credentialHash: typeof row.credentialHash === 'string' ? row.credentialHash : null,
     request_id: nullableString(row.request_id), request_expires_at: expiry, auto_approve: row.auto_approve === true,
-    auth_epoch: natural(row.auth_epoch ?? 1), policy_revision: natural(row.policy_revision ?? 1), permissions: permissions as AccessPermission[], project_ids: projects as string[],
+    auth_epoch: natural(row.auth_epoch), policy_revision: natural(row.policy_revision), permissions: permissions as AccessPermission[], project_ids: projects as string[],
     label: nullableString(row.label), first_seen_at: string(row.first_seen_at, 'first_seen_at'), last_seen_at: string(row.last_seen_at, 'last_seen_at')
   }
 }
