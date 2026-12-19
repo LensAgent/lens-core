@@ -2749,7 +2749,11 @@ test('revocation covers detached tools after their Run ends and preserves other 
   const { ProjectRuntimes } = await import('../src/runtime/projects.ts')
   const runtimes = new ProjectRuntimes(f.store, { current: { config: f.config } }, new Scheduler(f.config.concurrency),
     {}, {}, {}, [], adapterTarget('node'), f.events, f.project.id)
-  const { calls } = runtimes.get(f.project.id)
+  const { calls, registry } = runtimes.get(f.project.id)
+  // Keep both calls running until their respective owners lose access.
+  t.mock.method(registry, 'execute', ({ signal }) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+  }))
   const start = async (clientId, detach) => {
     const authorization = { clientId, authEpoch: 1, policyRevision: 1, permissions: ['project.read','run.start'], projectIds: ['*'] }
     f.store.enqueueMessage(f.project.id, f.agent.id, 'run', undefined, { clientId, key: clientId, operation: 'message', digest: 'test', authorization })
