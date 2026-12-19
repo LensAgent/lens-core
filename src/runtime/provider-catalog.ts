@@ -4,8 +4,6 @@ import { fail } from '../core/domain.js'
 import { readCatalogJson } from './catalog-http.js'
 
 type Provider = HarnessConfig['providers'][string]
-const MAX_CATALOG_BYTES = 2 * 1024 * 1024
-const MAX_MODELS = 10000
 
 export async function listProviderModels(provider: Provider, signal?: AbortSignal, fetcher: typeof fetch = fetch): Promise<readonly string[]> {
   if (provider.adapter !== '@ai-sdk/openai' && provider.adapter !== '@ai-sdk/openai-compatible') {
@@ -23,8 +21,8 @@ export async function listProviderModels(provider: Provider, signal?: AbortSigna
   const credential = resolveSecret(provider.options.apiKey) ?? (provider.adapter === '@ai-sdk/openai' ? process.env.OPENAI_API_KEY : undefined)
   if (credential !== undefined && credential.length > 0) headers.set('authorization', `Bearer ${credential}`)
   if (provider.adapter === '@ai-sdk/openai' && !headers.has('authorization')) fail('MODEL_CREDENTIAL_MISSING', 503, 'The Provider credential is not configured.')
-  const value = await readCatalogJson(url, headers, MAX_CATALOG_BYTES, signal, fetcher)
-  if (!isRecord(value) || !Array.isArray(value.data) || value.data.length > MAX_MODELS) {
+  const value = await readCatalogJson(url, headers, signal, fetcher)
+  if (!isRecord(value) || !Array.isArray(value.data)) {
     fail('MODEL_CATALOG_INVALID', 502, 'The Provider model listing has an invalid shape.')
   }
   const ids: string[] = []

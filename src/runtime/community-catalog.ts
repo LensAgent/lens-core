@@ -9,7 +9,7 @@ export interface CommunityModelMetadata {
 
 export async function readCommunityModelCatalog(providerId: string, signal?: AbortSignal, fetcher: typeof fetch = fetch): Promise<readonly CommunityModelMetadata[]> {
   if (!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(providerId)) fail('MODEL_CATALOG_PROVIDER_INVALID', 400, 'The community Provider ID is invalid.')
-  const value = await readCatalogJson(new URL('https://models.dev/api.json'), new Headers(), 16 * 1024 * 1024, signal, fetcher)
+  const value = await readCatalogJson(new URL('https://models.dev/api.json'), new Headers(), signal, fetcher)
   if (!isRecord(value) || !Object.hasOwn(value, providerId)) fail('MODEL_CATALOG_PROVIDER_NOT_FOUND', 404, 'The selected community Provider was not found.')
   const provider = value[providerId]
   if (!isRecord(provider) || !isRecord(provider.models)) fail('MODEL_CATALOG_INVALID', 502, 'The community Provider listing is invalid.')
