@@ -1289,7 +1289,7 @@ function configOptions(dependencies: Dependencies, projectId: string, authority:
         harness_profile_version: model.harnessProfile === undefined ? 0 : profiles[model.harnessProfile]?.version ?? 0,
         context_window_tokens: model.contextWindowTokens,
         automatic_compaction_threshold_tokens: compactionThreshold(config, `${providerId}/${modelId}`, model.contextWindowTokens),
-        input_limit_tokens: model.contextWindowTokens - (config.contextBudget?.outputReserveTokens ?? 4096) - (config.contextBudget?.safetyMarginTokens ?? 1024),
+        max_output_tokens: model.maxOutputTokens,
         compaction_threshold_source: model.compactionThresholdTokens !== undefined ? 'model' : provider.compactionThresholdTokens !== undefined ? 'provider' : 'default',
         token_estimate_version: tokenEstimateVersion,
         input_limit_estimate: 'safe',

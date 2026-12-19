@@ -139,6 +139,7 @@ export const ConfigSchema = Type.Object({
     models: Type.Record(Type.String({ minLength: 1 }), Type.Object({
       reasoningEfforts: Type.Optional(ReasoningEfforts),
       contextWindowTokens: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+      maxOutputTokens: PositiveInteger,
       compactionThresholdTokens: Type.Optional(PositiveInteger),
       wireModel: Type.Optional(Type.String({ minLength: 1 })),
       serviceTier: Type.Optional(Type.Union([Type.Literal('auto'), Type.Literal('default'), Type.Literal('priority'), Type.Literal('flex')])),
@@ -191,7 +192,6 @@ export const ConfigSchema = Type.Object({
       scale: Type.Optional(Type.Number({ minimum: 0.25, maximum: 2 }))
     }, { additionalProperties: false }))
   }, { additionalProperties: false }),
-  contextBudget: Type.Optional(Type.Object({ outputReserveTokens: PositiveInteger, safetyMarginTokens: PositiveInteger }, { additionalProperties: false })),
   userPrompts: Type.Optional(Type.Object({
     system: Type.Optional(Type.Object({ version: PositiveInteger, content: Type.String({ maxLength: 32768 }) }, { additionalProperties: false })),
     initial: Type.Optional(Type.Object({ version: PositiveInteger, content: Type.String({ maxLength: 32768 }) }, { additionalProperties: false })),
@@ -204,7 +204,6 @@ export const ConfigSchema = Type.Object({
     exclude: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { uniqueItems: true }))
   }, { additionalProperties: false })),
   compaction: Type.Optional(Type.Object({
-    summaryMaxTokens: PositiveInteger,
     idle: Type.Optional(Type.Object({
       enabled: Type.Boolean(),
       idleMs: Type.Optional(Type.Integer({ minimum: 60000, maximum: 604800000 })),

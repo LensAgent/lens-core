@@ -549,7 +549,7 @@ test('diagnostics distinguish Snip, Compact, schema, route and model changes', (
   assert.ok(compare({ ...r, messages: [r.messages[0], { role: 'assistant', content: 'summary', contextItemId: 'summary', metadata: { purpose: 'compaction' } }] }).reasons.includes('compact'))
   assert.ok(compare({ ...r, tools: [{ id: 'new', description: 'New', inputSchema: { type: 'object' } }] }).reasons.includes('tool_schema_change'))
   const switched = structuredClone(c)
-  switched.providers.openai.models.other = { contextWindowTokens: 100000 }
+  switched.providers.openai.models.other = { maxOutputTokens: 8192, contextWindowTokens: 100000 }
   assert.ok(compare({ ...r, model: 'openai/other' }, switched).reasons.includes('model_switch'))
   assert.equal(compare({ ...r, model: 'openai/other' }, switched).unchangedPrefixTokens, 0)
   switched.providers.openai.options.baseURL = 'http://127.0.0.1:1234'

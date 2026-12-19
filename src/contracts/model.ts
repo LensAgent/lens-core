@@ -62,7 +62,6 @@ export interface ModelRequest {
   readonly messages: readonly ModelMessage[]
   readonly tools: readonly ModelTool[]
   readonly reasoningEffort: string | null
-  readonly maxOutputTokens?: number
   readonly signal: AbortSignal
 }
 

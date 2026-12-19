@@ -45,9 +45,9 @@
       // Model promptCache overrides this Provider default. Explicit modes require Provider/model support.
       "promptCache": { "mode": "implicit" },
       // Optional compactionThresholdTokens here sets a Provider default. A Model value overrides it.
-      // When both are omitted: max(contextWindowTokens - 25000, contextWindowTokens * 0.95).
+      // When both are omitted: Math.min(window - 12000, Math.ceil(window * 0.95)).
       "options": { "apiKey": { "env": "OPENAI_API_KEY", "optional": true } },
-      "models": { "gpt-5": { "contextWindowTokens": 400000 } }
+      "models": { "gpt-5": { "contextWindowTokens": 400000, "maxOutputTokens": 8192 } }
     }
   },
   "modelHarnessProfiles": {},
@@ -101,14 +101,12 @@
     // Terminal grid in cells, screenshot font in points and output scale.
     "terminal": { "columns": 128, "rows": 48, "font": "GNU Unifont", "fontSize": 12, "scale": 1 }
   },
-  "contextBudget": { "outputReserveTokens": 8192, "safetyMarginTokens": 2048 },
   // User controls which slash commands the LLM may discover and invoke.
   "localPtc": { "timeoutMs": 30000, "maxToolCalls": 32 },
   "slashCommands": { "llmVisible": [] },
   // Working Context Snip starts at 60% of the model window. Keep the newest 15 tool results;
   // older results over 1500 estimated tokens retain 800 head + 400 tail tokens.
   // Compaction retains at least 5000 tokens at whole-message/tool-exchange boundaries.
-  "compaction": { "summaryMaxTokens": 8192 },
   "autoReview": { "timeoutMs": 30000, "goalMaxBytes": 32768 },
   "executive": { "verification": [] },
   "providerPromptCache": { "enabled": true, "minimumEligiblePrefixTokens": 1024, "maximumBreakpoints": 4 },

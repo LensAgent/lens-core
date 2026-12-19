@@ -262,7 +262,7 @@ test('large JSON and attachments survive, Yield and Include use the same envelop
   const included = f.store.includeResult(f.project.id, result.id, f.agent.id, f.store.getAgent(f.project.id, f.agent.id).context_revision)
   assert.deepEqual(JSON.parse(included.content), view)
   const context = new ContextEngine(f.store, { find: () => undefined })
-  const config = { contextBudget: { outputReserveTokens: 100, safetyMarginTokens: 100 } }
+  const config = {}
   const prepared = context.prepare(f.project.id, f.agent.id, config, 100000, resolveProfile(config))
   assert.deepEqual(JSON.parse(prepared.messages.find(m => m.role === 'tool').content), view)
 })

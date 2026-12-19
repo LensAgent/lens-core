@@ -76,7 +76,7 @@ export class AutoReviewer {
             let response = ''
             let finished = false
             authorize?.()
-            for await (const event of this.gateway.stream({ model, ...(auditContext === undefined ? {} : { auditContext }), reasoningEffort: resolveReasoningEffort(snapshot.config, model, role.modelReasoningEffort), maxOutputTokens: 1024, signal: controller.signal, tools: [], toolChoice: 'none', messages }, snapshot.config)) {
+            for await (const event of this.gateway.stream({ model, ...(auditContext === undefined ? {} : { auditContext }), reasoningEffort: resolveReasoningEffort(snapshot.config, model, role.modelReasoningEffort), signal: controller.signal, tools: [], toolChoice: 'none', messages }, snapshot.config)) {
               controller.signal.throwIfAborted()
               authorize?.()
               if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') throw new Error('Reviewer attempted tool use.')

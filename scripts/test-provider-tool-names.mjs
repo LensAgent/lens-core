@@ -49,9 +49,9 @@ for (const adapter of ['@ai-sdk/openai-compatible', '@ai-sdk/openai', '@ai-sdk/a
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     t.after(() => { server.closeAllConnections(); server.close() })
     const config = { providers: { fixture: { adapter, options: { apiKey: 'fixture', baseURL: `http://127.0.0.1:${server.address().port}/v1` },
-      models: { model: { contextWindowTokens: 100000 } }, promptCache: { mode: 'off' } } } }
+      models: { model: { maxOutputTokens: 8192, contextWindowTokens: 100000 } }, promptCache: { mode: 'off' } } } }
     const gateway = new AiModelGateway({ current: { config } }, adapterTarget('node'))
-    const request = { model: 'fixture/model', reasoningEffort: null, maxOutputTokens: 128, signal: AbortSignal.timeout(10000),
+    const request = { model: 'fixture/model', reasoningEffort: null, signal: AbortSignal.timeout(10000),
       tools: ids.map(id => ({ id, description: 'Fixture capability',
         inputSchema: id === 'slash_command' ? kernelInputs.slash_command : { type: 'object', properties: {} } })),
       messages: [{ role: 'system', content: 'Fixture instructions' }, { role: 'user', content: 'Use the supplied tools' }] }

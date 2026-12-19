@@ -389,7 +389,7 @@ test('all configured Provider adapters send PTC as an ordinary function tool', a
     config.providers.openai.options = { apiKey: 'fixture', baseURL: `http://127.0.0.1:${server.address().port}/v1` }
     const gateway = new AiModelGateway({ current: { config } }, adapterTarget('node'))
     await assert.rejects(async () => {
-      for await (const event of gateway.stream({ model: 'openai/gpt-5', messages: [{ role: 'user', content: 'test' }], tools: [{ id: 'programmatic_tool_run', description: 'Local code', inputSchema: { type: 'object', properties: { program: { type: 'string' } }, required: ['program'] } }], reasoningEffort: null, maxOutputTokens: 100, signal: new AbortController().signal })) void event
+      for await (const event of gateway.stream({ model: 'openai/gpt-5', messages: [{ role: 'user', content: 'test' }], tools: [{ id: 'programmatic_tool_run', description: 'Local code', inputSchema: { type: 'object', properties: { program: { type: 'string' } }, required: ['program'] } }], reasoningEffort: null, signal: new AbortController().signal })) void event
     })
     assert.ok(body, adapter)
     assert.ok(body.tools.some(tool => (tool.name ?? tool.function?.name) === 'programmatic_tool_run'), adapter)

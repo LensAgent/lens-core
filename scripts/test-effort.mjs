@@ -17,7 +17,7 @@ const reference = 'openai/gpt-5'
 const custom = 'User/自定义 effort + EXACT'
 const runtime = new ConfigRuntime('.')
 const validate = c => runtime.validate(JSON.stringify(c))
-const request = effort => ({ model: reference, messages: [{ role: 'user', content: 'hello' }], tools: [], reasoningEffort: effort, maxOutputTokens: 100, signal: new AbortController().signal })
+const request = effort => ({ model: reference, messages: [{ role: 'user', content: 'hello' }], tools: [], reasoningEffort: effort, signal: new AbortController().signal })
 
 test('Model overrides Provider efforts, with no built-in ladder or normalization', () => {
   const c = structuredClone(baseline)
@@ -47,7 +47,7 @@ test('all role selections and fallback models are validated against their config
     assert.equal(validate(c).valid, false, roleName)
     c.providers.openai.reasoningEfforts.push(custom)
     assert.equal(validate(c).valid, true, roleName)
-    c.providers.openai.models.fallback = { contextWindowTokens: 100000, reasoningEfforts: ['different'] }
+    c.providers.openai.models.fallback = { maxOutputTokens: 8192, contextWindowTokens: 100000, reasoningEfforts: ['different'] }
     c.roles[roleName].providerRouting.fallback = ['openai/fallback']
     assert.equal(validate(c).valid, false, roleName)
     c.providers.openai.models.fallback.reasoningEfforts = [custom]

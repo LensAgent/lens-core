@@ -27,6 +27,7 @@ import { webActivity } from '../core/web-activity.js'
 export interface ResolvedModel {
   readonly reference: string
   readonly contextWindowTokens: number
+  readonly maxOutputTokens: number
   readonly profile: ResolvedProfile
   readonly usageReliable: boolean
   readonly cacheSupported: boolean
@@ -53,6 +54,7 @@ export class AiModelGateway implements ModelGateway {
     return {
       reference,
       contextWindowTokens: model.contextWindowTokens,
+      maxOutputTokens: model.maxOutputTokens,
       profile: resolveProfile(config, model.harnessProfile),
       usageReliable: model.usageReliable ?? false,
       cacheSupported: (model.promptCache ?? provider.promptCache)?.mode !== undefined ? (model.promptCache ?? provider.promptCache)?.mode !== 'off' : model.cacheSupported ?? false
@@ -110,7 +112,7 @@ export class AiModelGateway implements ModelGateway {
       toolChoice: compiled.toolChoice,
       ...(compiled.googleReasoning === null ? {} : { reasoning: compiled.googleReasoning }),
       maxRetries: 0,
-      ...(compiled.maxOutputTokens === null ? {} : { maxOutputTokens: compiled.maxOutputTokens }),
+      maxOutputTokens: compiled.maxOutputTokens,
       abortSignal: request.signal
     })
     let streamCompleted = false
@@ -400,11 +402,11 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   // This Anthropic SDK removes schemas for `none`. Keep the cacheable schema prefix;
   // the Compactor consumer rejects every tool event and never executes one.
   const toolChoice = request.toolChoice === 'none' && provider.adapter !== '@ai-sdk/anthropic' ? 'none' as const : 'auto' as const
-  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: providerToolDefinitions(definitions) as unknown as Json, nativeTools, providerOptions, bodyOptions, ...(googleReasoning === null ? {} : { googleReasoning }), toolChoice, maxOutputTokens: request.maxOutputTokens ?? null })
+  const fingerprint = digest({ model: model.wireModel ?? modelId, adapter: provider.adapter, messages: messages as unknown as Json, tools: providerToolDefinitions(definitions) as unknown as Json, nativeTools, providerOptions, bodyOptions, ...(googleReasoning === null ? {} : { googleReasoning }), toolChoice, maxOutputTokens: model.maxOutputTokens })
   return {
     version: 1, model: request.model, wireModel: model.wireModel ?? modelId, adapter: provider.adapter, routeDigest,
     baseline, messages, tools: definitions, nativeWebSearch, nativeTools, providerOptions, bodyOptions, toolChoice, reasoningEffort, googleReasoning,
-    maxOutputTokens: request.maxOutputTokens ?? null,
+    maxOutputTokens: model.maxOutputTokens,
     cachePlan: { status: mode === 'off' ? 'disabled' : 'planned', mode, fingerprintVersion: 2, providerVisibleFingerprint: fingerprint,
       hintsApplied: breakpoints.length > 0, breakpoints, candidates, ttls, entries, cacheIdentity: request.cacheIdentity ?? null,
       model: request.model, routeDigest, systemDigest: digest(baseline.messages as unknown as Json), toolsDigest: digest({ tools: providerToolDefinitions(baseline.tools) as unknown as Json, nativeTools }), toolsTokens,

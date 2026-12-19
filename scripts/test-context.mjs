@@ -741,8 +741,7 @@ async function fixture(t) {
   const agent = createAgent()
   const config = structuredClone(baseline)
   config.roles.compactor.providerRouting.retryMaxAttempts = 1
-  config.compaction = { summaryMaxTokens: 1000 }
-  config.contextBudget = { outputReserveTokens: 100, safetyMarginTokens: 100 }
+  config.compaction = {}
   const registry = { find: () => undefined, list: () => [], available: () => true }
   const profile = resolveProfile(config)
   let context = new ContextEngine(store, registry)
@@ -849,7 +848,7 @@ test('compact Subagent fixes its authority ceiling after an in-flight permission
 test('threshold formula and Provider/Model override precedence', () => {
   const config = structuredClone(baseline)
   assert.equal(compactionThreshold(config, 'openai/gpt-5', 400000), 380000)
-  assert.equal(compactionThreshold(config, 'openai/gpt-5', 1000000), 975000)
+  assert.equal(compactionThreshold(config, 'openai/gpt-5', 1000000), 950000)
   config.providers.openai.compactionThresholdTokens = 300000
   assert.equal(compactionThreshold(config, 'openai/gpt-5', 400000), 300000)
   config.providers.openai.models['gpt-5'].compactionThresholdTokens = 320000
@@ -861,14 +860,14 @@ test('configuration requires safe positive integer model context windows', () =>
   const modelPath = '/providers/openai/models/context-boundary'
   for (const value of [undefined, '', ' ', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
     const config = structuredClone(baseline)
-    config.providers.openai.models['context-boundary'] = { contextWindowTokens: value }
+    config.providers.openai.models['context-boundary'] = { maxOutputTokens: 8192, contextWindowTokens: value }
     const result = runtime.validate(JSON.stringify(config))
     assert.equal(result.valid, false, `must reject contextWindowTokens=${String(value)}`)
     assert.ok(result.errors.some(error => typeof error.path === 'string' && error.path.startsWith(modelPath)))
   }
   for (const value of [1, 400000, Number.MAX_SAFE_INTEGER]) {
     const config = structuredClone(baseline)
-    config.providers.openai.models['context-boundary'] = { contextWindowTokens: value }
+    config.providers.openai.models['context-boundary'] = { maxOutputTokens: 8192, contextWindowTokens: value }
     const result = runtime.validate(JSON.stringify(config))
     assert.equal(result.valid, true, JSON.stringify(result.errors))
   }
@@ -885,41 +884,6 @@ test('configuration accepts Provider/Model thresholds and rejects impossible val
   assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
   config.providers.openai.models['gpt-5'].compactionThresholdTokens = 0
   assert.equal(runtime.validate(JSON.stringify(config)).valid, false)
-})
-
-test('configuration rejects output reserves that leave no model input capacity', () => {
-  const config = structuredClone(baseline)
-  config.providers.openai.models['gpt-5'].contextWindowTokens = config.contextBudget.outputReserveTokens + config.contextBudget.safetyMarginTokens
-  const result = new ConfigRuntime('.').validate(JSON.stringify(config))
-  assert.equal(result.valid, false)
-  assert.ok(JSON.stringify(result.errors).includes('leave input space'))
-  const auxiliary = structuredClone(baseline)
-  auxiliary.providers.openai.models.small = { contextWindowTokens: 4000 }
-  auxiliary.roles.compactor.model = 'openai/small'
-  auxiliary.roles.compactor.providerRouting.fallback = []
-  auxiliary.compaction = { summaryMaxTokens: 1000 }
-  const accepted = new ConfigRuntime('.').validate(JSON.stringify(auxiliary))
-  assert.equal(accepted.valid, true, JSON.stringify(accepted.errors))
-})
-
-test('safe input budget compacts before an expected estimate reaches the configured threshold', async t => {
-  const f = await fixture(t)
-  historyForCompact(f)
-  const before = f.prepare(14000).estimate
-  assert.ok(before.expected < compactionThreshold(f.config, 'openai/gpt-5', 14000))
-  assert.ok(before.safe > 13800)
-  const purposes = []
-  const runtime = f.runtime(async function* (request) {
-    purposes.push(request.auditContext.purpose)
-    yield { type: 'text', text: request.auditContext.purpose === 'compaction' ? 'durable checkpoint' : 'answer' }
-    yield { type: 'end', reason: 'stop' }
-  }, () => ({ profile: f.profile, contextWindowTokens: 14000 }))
-  t.after(() => runtime.close())
-  const queued = f.store.enqueueMessage(f.project.id, f.agent.id, 'next')
-  runtime.wake(f.project.id, f.agent.id)
-  await until(() => f.store.getRun(f.project.id, queued.run.id).state === 'TERMINAL')
-  assert.deepEqual(purposes, ['compaction', 'agent'])
-  assert.equal(f.store.getRun(f.project.id, queued.run.id).outcome, 'success')
 })
 
 test('opening an incomplete database rejects its format without recreating tables or deleting Full history', async t => {
@@ -1662,7 +1626,7 @@ test('Provider wire requests keep summary as assistant history before the retain
     config.providers.openai.options = { apiKey: 'fixture', baseURL: `http://127.0.0.1:${server.address().port}/v1` }
     const gateway = new AiModelGateway({ current: { config } }, adapterTarget('node'))
     await assert.rejects(async () => {
-      for await (const event of gateway.stream({ model: 'openai/gpt-5', messages: f.prepare().messages, tools: [], reasoningEffort: null, maxOutputTokens: 100, signal: new AbortController().signal })) void event
+      for await (const event of gateway.stream({ model: 'openai/gpt-5', messages: f.prepare().messages, tools: [], reasoningEffort: null, signal: new AbortController().signal })) void event
     })
     assert.ok(body, adapter)
     const messages = body.input ?? body.messages
@@ -1890,7 +1854,7 @@ test('Compactor respects different effort and model rather than claiming prefix 
     historyForCompact(f)
     f.config.roles.compactor.modelReasoningEffort = 'high'
     if (differentModel) {
-      f.config.providers.openai.models.other = { contextWindowTokens: 100000 }
+      f.config.providers.openai.models.other = { maxOutputTokens: 8192, contextWindowTokens: 100000 }
       f.config.roles.compactor.model = 'openai/other'
     }
     await compact(f, 'keep facts', async function* (request) {
@@ -1974,7 +1938,7 @@ test('larger-window fallback retains Snip first triggered by the native tool sch
   const f = await fixture(t)
   f.config.roles.agent.providerRouting.retryMaxAttempts = 1
   f.config.roles.agent.providerRouting.fallback = ['openai/wide']
-  f.config.providers.openai.models.wide = { contextWindowTokens: 500000 }
+  f.config.providers.openai.models.wide = { maxOutputTokens: 8192, contextWindowTokens: 500000 }
   f.turn('history', Array.from({ length: 18 }, () => '中'.repeat(2000)))
   f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'heavy', 'read_only', 'now')").run(f.agent.id)
   f.db.prepare("INSERT INTO capability_loads VALUES (?, 'heavy', 'now')").run(f.agent.id)
@@ -2002,7 +1966,7 @@ test('larger-window fallback retains Snip first triggered by the native tool sch
 test('Snip publication survives new retry input followed by a larger-window fallback', async t => {
   const f = await fixture(t)
   f.config.roles.agent.providerRouting = { retryMaxAttempts: 2, fallback: ['openai/wide'] }
-  f.config.providers.openai.models.wide = { contextWindowTokens: 500000 }
+  f.config.providers.openai.models.wide = { maxOutputTokens: 8192, contextWindowTokens: 500000 }
   f.turn('history', Array.from({ length: 18 }, () => '中'.repeat(2000)))
   f.db.prepare("INSERT INTO capability_assignments VALUES (?, 'heavy', 'read_only', 'now')").run(f.agent.id)
   f.db.prepare("INSERT INTO capability_loads VALUES (?, 'heavy', 'now')").run(f.agent.id)
@@ -2186,7 +2150,7 @@ test('model options expose actual compaction thresholds and their configured sou
     assert.equal(response.statusCode, 200, response.body)
     const option = response.json().data.models.find(entry => entry.model_reference === 'openai/gpt-5')
     assert.equal(option.automatic_compaction_threshold_tokens, value ?? compactionThreshold(f.config, 'openai/gpt-5', model.contextWindowTokens))
-    assert.equal(option.input_limit_tokens, model.contextWindowTokens - f.config.contextBudget.outputReserveTokens - f.config.contextBudget.safetyMarginTokens)
+    assert.equal(option.max_output_tokens, model.maxOutputTokens)
     assert.equal(option.compaction_threshold_source, source)
   }
 })

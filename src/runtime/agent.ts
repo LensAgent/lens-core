@@ -21,7 +21,6 @@ import { decidePolicy, policyPrompt } from './policy.js'
 import { reviewFailure, type AutoReviewer } from './review.js'
 import { record } from './cache.js'
 import { resolveReasoningEffort } from './profile.js'
-import { estimateRequest, estimateTokens } from './tokenizer.js'
 import { prepareModelAttempt } from './model-attempt.js'
 import { compactionRange, compactionThreshold } from './compaction.js'
 import type { EventBus } from './events.js'
@@ -307,10 +306,9 @@ export class AgentRuntime {
           const shells = await this.#stepShells(projectId, agentId, stepId, signal)
           this.#checkStepShells(projectId, agentId, stepId, shells)
           let prepared = this.context.previewSource(this.context.captureForStep(projectId, agentId, shells?.catalog), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
-          if (prepared.estimate.expected >= compactionThreshold(configSnapshot.config, modelReference, resolved.contextWindowTokens) || prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
+          if (prepared.estimate.expected >= compactionThreshold(configSnapshot.config, modelReference, resolved.contextWindowTokens)) {
             await this.#compact(projectId, agentId, stepId, prepared, configSnapshot, signal)
             prepared = this.context.previewSource(this.context.captureForStep(projectId, agentId, shells?.catalog), configSnapshot.config, resolved.contextWindowTokens, resolved.profile, undefined, projectId)
-            if (prepared.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) fail('CONTEXT_TOO_LARGE', 413, 'Context remains over the model input limit after Compaction.')
           }
           const sample = await this.#sample(projectId, agent, stepId, prepared, configSnapshot, signal, consumedPending, shells)
           this.#checkStepShells(projectId, agentId, stepId, shells)
@@ -389,11 +387,10 @@ export class AgentRuntime {
       if (nativeWebSearch) this.#authorizeModel(projectId, stepId, undefined, 'network.use')
       const tools = manifestTools.map(withExecutionOptions)
       const reasoningEffort = resolveReasoningEffort(configSnapshot.config, model, string(agent.model_reasoning_effort))
-      const maximumOutputTokens = configSnapshot.config.contextBudget?.outputReserveTokens ?? 4096
       const requestFrame = buildRequestFrame({
         tools: providerToolDefinitions(tools) as unknown as Json,
         reasoningEffort,
-        maxOutputTokens: maximumOutputTokens,
+        maxOutputTokens: resolved.maxOutputTokens,
         profileId: resolved.profile.id,
         profileVersion: resolved.profile.value.version,
         nativeWebSearch
@@ -415,15 +412,11 @@ export class AgentRuntime {
         preparedByModel.set(model, candidateContext)
       }
       workingSource = candidateContext.source
-      if ((!reactiveCompacted && candidateContext.estimate.expected >= compactionThreshold(configSnapshot.config, model, resolved.contextWindowTokens)) || candidateContext.estimate.safe > inputLimit(configSnapshot, resolved.contextWindowTokens)) {
-        lastError = new Error(`Context exceeds the input limit for ${model}.`)
-        if (!reactiveCompacted) {
-          await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
-          const nextModel = this.gateway.resolve(string(agent.model), configSnapshot.config)
-          const next = this.context.previewSource(this.context.captureForStep(projectId, string(agent.id), shells?.catalog), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile, undefined, projectId)
-          return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, shells, true)
-        }
-        continue
+      if (!reactiveCompacted && candidateContext.estimate.expected >= compactionThreshold(configSnapshot.config, model, resolved.contextWindowTokens)) {
+        await this.#compact(projectId, string(agent.id), stepId, candidateContext, configSnapshot, signal)
+        const nextModel = this.gateway.resolve(string(agent.model), configSnapshot.config)
+        const next = this.context.previewSource(this.context.captureForStep(projectId, string(agent.id), shells?.catalog), configSnapshot.config, nextModel.contextWindowTokens, nextModel.profile, undefined, projectId)
+        return this.#sample(projectId, agent, stepId, next, configSnapshot, signal, consumedPending, shells, true)
       }
       const messages = candidateContext.messages
       assertContextBoundaries(messages, { unsettledItemIds: candidateContext.source.unsettledItemIds ?? [] })
@@ -438,7 +431,6 @@ export class AgentRuntime {
         tools,
         ...(sideQuestion ? { toolChoice: 'none' as const } : {}),
         reasoningEffort,
-        maxOutputTokens: maximumOutputTokens,
         nativeWebSearch,
         signal
       } as const
@@ -962,7 +954,6 @@ export class AgentRuntime {
     const previousAgent = this.store.latestModelAttempt(projectId, agentId, 'agent')
     const previousMainRequest = record(previousAgent?.request)
     const compactorTools = this.store.isSideQuestion(projectId, agentId) ? [] : this.#nativeTools(this.#modelTools(projectId, agentId, false), configSnapshot.config, this.#authorizeModel(projectId, stepId, authorization))
-    const compaction = configSnapshot.config.compaction
     const retries = new ModelRetryBudget()
     let lastError: unknown
     for (const model of candidates) {
@@ -990,7 +981,6 @@ export class AgentRuntime {
         toolChoice: 'none',
         model,
         reasoningEffort: effort,
-        maxOutputTokens: compaction?.summaryMaxTokens ?? 8192,
         tools: reusePrefix ? compactorTools : [],
         signal,
         messages: reusePrefix ? [...sourceMessages, { role: 'user', content: suffix }] as readonly ModelMessage[] : [
@@ -1001,12 +991,6 @@ export class AgentRuntime {
         ] as readonly ModelMessage[]
       } as const
       const compiled = compileModelRequest(request, configSnapshot.config, previous ?? undefined)
-      const budget = { messages: compiled.messages, tools: providerToolDefinitions(compiled.tools) }
-      if (estimateRequest(budget).safe + request.maxOutputTokens + (configSnapshot.config.contextBudget?.safetyMarginTokens ?? 1024) > resolved.contextWindowTokens) {
-        lastError = new Error('The complete Compaction source exceeds the Compactor context window.')
-        retries.skip(model)
-        continue
-      }
       const attempt = prepareModelAttempt(this.store, projectId, {
         kind: 'compaction', agentId, stepId, context: prepared, compiled,
         snapshot: configSnapshot, profile: resolved.profile, previousPreparation: previous?.preparation,
@@ -1026,7 +1010,7 @@ export class AgentRuntime {
           else if (event.type === 'end') finishReason = event.reason
         }
         signal.throwIfAborted()
-        if (finishReason !== 'stop' || estimateTokens(summary).expected > request.maxOutputTokens) fail('COMPACTION_RESPONSE_INVALID', 502, 'The Compactor did not return a complete summary within its output budget.')
+        if (finishReason !== 'stop') fail('COMPACTION_RESPONSE_INVALID', 502, 'The Compactor did not return a complete summary.')
         if (summary.trim().length === 0) fail('COMPACTION_EMPTY', 502, 'The Compactor returned an empty summary.')
         recording.succeed()
         return summary
@@ -1073,10 +1057,6 @@ function waitForFlush(flush: Promise<void>, signal: AbortSignal): Promise<void> 
 
 function modelCandidates(primary: string, routing: ConfigSnapshot['config']['roles']['agent']['providerRouting']): string[] {
   return [...Array.from({ length: routing.retryMaxAttempts }, () => primary), ...routing.fallback]
-}
-
-function inputLimit(config: ConfigSnapshot, contextWindow: number): number {
-  return contextWindow - (config.config.contextBudget?.outputReserveTokens ?? 4096) - (config.config.contextBudget?.safetyMarginTokens ?? 1024)
 }
 
 function policyValue(value: Json | undefined): Policy {
