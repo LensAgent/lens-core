@@ -79,9 +79,7 @@ export function archivedTerminal(artifacts: ArtifactStore, projectId: string, ag
   const target = artifacts.store.terminalById(projectId, agentId, workspaceId, terminalId)
   if (!target) return
   const launchCallId = target.id as string
-  const owner = artifacts.store.callAuthority(projectId, launchCallId)
-  if (owner?.clientId !== authority?.clientId || owner?.authEpoch !== authority?.authEpoch ||
-      (target.policy === 'full_access' && !authority?.permissions.includes('host.full_access'))) {
+  if (target.policy === 'full_access' && !authority?.permissions.includes('host.full_access')) {
     fail('PERMISSION_DENIED', 403, 'The terminal is outside this authority.')
   }
   const archive = jsonRecord(target.archive) as Manifest | undefined

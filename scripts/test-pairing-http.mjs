@@ -27,7 +27,8 @@ async function fixture(t) {
   await pair.load()
   let ready = false
   const runtime = {}
-  const app = createServer({ config, pair, store, events, runtime: () => runtime, defaultProjectId: project.id,
+  const executor = {}
+  const app = createServer({ config, pair, store, events, artifacts: { store }, executor, runtime: () => runtime, defaultProjectId: project.id,
     observability: { record() {} }, ready: () => ({ mode: ready ? 'full' : 'health_only', blockers: ready ? [] : ['fixture'] }) })
   const headers = { host: 'localhost:4317', origin: 'http://localhost:4317', 'x-lens-client-kind': 'browser', 'x-lens-browser-fingerprint': 'synthetic-http-browser' }
   t.after(async () => { await app.close(); await runtime.calls?.close(); pair.close(); config.close(); events.close(); await store.close(); await rm(root, { recursive: true, force: true }) })
@@ -54,7 +55,7 @@ async function fixture(t) {
     await update(started.json().data.client_id, row => { row.state = 'active'; row.isVerified = true; row.permissions = permissions; row.project_ids = [project.id]; row.policy_revision++ })
     return { headers: authenticated, clientId: started.json().data.client_id }
   }
-  return { app, pair, store, events, runtime, project, other, headers, connect, update, ready: () => { ready = true } }
+  return { app, pair, store, events, runtime, executor, project, other, headers, connect, update, ready: () => { ready = true } }
 }
 
 test('HTTP pairing completes before runtime readiness and uses only its HttpOnly cookie afterwards', async t => {
@@ -174,4 +175,30 @@ test('an authorized peer can edit pending input, continue an active Run and retr
   const retry = await f.app.inject({ method: 'POST', url: `/api/v1/agents/${agent.id}/retry`, headers: second.headers, payload: {} })
   assert.equal(retry.statusCode, 202, retry.body)
   assert.equal(f.store.runAuthority(f.project.id, retry.json().data.id).clientId, second.clientId)
+})
+
+test('terminal observation checks the viewing device grants and uses the launch workspace roots', async t => {
+  const { app, store, executor, project, agent, authorization, second, update } = await pairedAgents(t)
+  const workspace = store.defaultWorkspace(project.id)
+  store.createWorkspace(project.id, 'sibling', [join(workspace.paths[0], 'sibling')], false, workspace.executor_id)
+  const launch = policy => store.createCall(project.id, {
+    workspaceId: workspace.id, agentId: agent.id, source: 'user', authorization, policy,
+    capabilityId: 'terminal_command_run', arguments: { command: 'echo hello' }, effect: 'full', state: 'QUEUED'
+  })
+  const read = call => app.inject({ url: `/api/v1/calls/${call.id}/terminal`, headers: second.headers })
+  const command = launch('ask')
+  const full = launch('full_access')
+  const observed = []
+  executor.execute = async input => { observed.push(input); return { content: { structured_content: { output: 'hello' } } } }
+  assert.equal((await read(command)).statusCode, 403)
+  await update(second.clientId, row => { row.permissions = ['project.read', 'process.execute']; row.policy_revision++ })
+  const response = await read(command)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal((await read(full)).statusCode, 403)
+  assert.equal(observed.length, 1)
+  assert.equal(observed[0].authorization.clientId, second.clientId)
+  assert.deepEqual(observed[0].workspacePaths, store.projectWorkspacePaths(project.id, workspace.id))
+  await update(second.clientId, row => { row.permissions.push('host.full_access'); row.policy_revision++ })
+  assert.equal((await read(full)).statusCode, 200)
+  assert.equal(observed[1].fullAccess, true)
 })

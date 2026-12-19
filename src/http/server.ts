@@ -790,12 +790,10 @@ export function createServer(dependencies: Dependencies): FastifyInstance {
     if (call.capability_id !== 'terminal_command_run' || !jsonObject(call.input) || typeof call.input.command !== 'string') {
       fail('TERMINAL_REQUIRED', 400, 'Select a command launch Call.')
     }
-    const authority = requestAuthority(request), owner = dependencies.store.callAuthority(projectId, callId)
-    if (!owner || !sameRunAuthority(owner, authority)) fail('RUN_AUTHORITY_CONFLICT', 403, 'The command belongs to a different authority.')
+    const authority = requestAuthority(request)
     const workspaceId = stringValue(call.workspace_id)
     const agentId = typeof call.agent_id === 'string' ? call.agent_id : null
-    const workspace = dependencies.store.getWorkspace(projectId, workspaceId)
-    const workspacePaths = Array.isArray(workspace.paths) ? workspace.paths.filter((entry): entry is string => typeof entry === 'string') : []
+    const workspacePaths = dependencies.store.projectWorkspacePaths(projectId, workspaceId)
     const executor = dependencies.executorRouter?.workspace(projectId, workspaceId) ?? dependencies.executor
     const cursor = optionalText(query(request).cursor, 'cursor', 64) ?? '0'
     if (!/^\d+$/u.test(cursor) || !Number.isSafeInteger(Number(cursor))) fail('INVALID_INPUT', 400, 'Invalid terminal byte offset.')
@@ -1444,12 +1442,6 @@ function configMeta(dependencies: Dependencies): Readonly<Record<string, Json>> 
 
 function metadataRevision(dependencies: Dependencies): number {
   return dependencies.config.current.metadataRevision + dependencies.pair.metadataRevision
-}
-
-function sameRunAuthority(left: RunAuthority, right: RunAuthority): boolean {
-  return left.clientId === right.clientId && left.authEpoch === right.authEpoch
-    && JSON.stringify([...left.permissions].sort()) === JSON.stringify([...right.permissions].sort())
-    && JSON.stringify([...left.projectIds].sort()) === JSON.stringify([...right.projectIds].sort())
 }
 
 function openapi(specs: readonly { readonly method: string; readonly path: string }[], cookieName: string): Json {

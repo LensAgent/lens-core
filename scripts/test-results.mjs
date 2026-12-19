@@ -357,9 +357,10 @@ function reader(f, agentId = f.agent.id) {
 
 test('terminal exit is searchable after launch, with both full streams and no wake', async t => {
   const f = await fixture(t)
+  const launcher = { clientId: 'launcher', authEpoch: 1, policyRevision: 1, permissions: ['process.execute'], projectIds: [f.project.id] }
   const call = f.store.createCall(f.project.id, { agentId: f.agent.id, workspaceId: f.store.defaultWorkspace(f.project.id).id,
     capabilityId: 'terminal_command_run', arguments: { command: 'long-build', shell_executable_path: '/bin/sh' },
-    source: 'user', effect: 'full', state: 'QUEUED' })
+    source: 'user', effect: 'full', state: 'QUEUED', authorization: launcher })
   const exit = Promise.withResolvers()
   const page = { terminal_id: call.terminal_id, launch_call_id: call.id, running: false, total_bytes: 17,
     columns: 128, rows: 48, unread_offset: 0, tty: false, signal: '', duration_ms: 5, exit_code: 1 }
@@ -393,13 +394,14 @@ test('terminal exit is searchable after launch, with both full streams and no wa
   assert.equal((await read('artifact_read', { artifact_id: event.artifact_ids[0] })).content, 'startendbad-input')
   assert.equal(released, true)
   assert.equal(acknowledged, true)
-  const history = archivedTerminal(f.artifacts, f.project.id, f.agent.id, call.workspace_id, call.terminal_id)
+  const history = archivedTerminal(f.artifacts, f.project.id, f.agent.id, call.workspace_id, call.terminal_id,
+    { ...launcher, clientId: 'reader', authEpoch: 2 })
   const replay = await history.read(0, 0, AbortSignal.timeout(3000))
   assert.deepEqual(replay.events.map(e => e.source), ['resize', 'stdout', 'stderr'])
   assert.equal(Buffer.concat(replay.events.map(e => e.data)).toString(), 'startendbad-input')
   assert.equal(replay.unread_offset, 0)
   await history.acknowledge(0, 5)
-  const resumed = archivedTerminal(f.artifacts, f.project.id, f.agent.id, call.workspace_id, call.terminal_id)
+  const resumed = archivedTerminal(f.artifacts, f.project.id, f.agent.id, call.workspace_id, call.terminal_id, launcher)
   assert.equal((await resumed.read(0, 0, AbortSignal.timeout(3000))).unread_offset, 17)
   assert.equal(archivedTerminal(f.artifacts, f.project.id, 'another', call.workspace_id, call.terminal_id), undefined)
   assert.equal(f.store.getAgent(f.project.id, f.agent.id).state, 'IDLE')

@@ -112,9 +112,11 @@ test('real Executor handles Pipe and PTY calls, all four views, acknowledgement 
     assert.match(data(tty).output, /choose/u)
     assert.deepEqual(data(await call('list_terminals', {}, { agentId: 'other' })).terminals, [])
     await assert.rejects(call('terminal_read', { terminal_id }, { agentId: 'other' }), /unavailable/u)
-    const resized = await call('terminal_interact', { terminal_id, action: 'resize', columns: 80, rows: 30, view: 'screen' })
+    const peer = { authorization: { clientId: 'peer', authEpoch: 2, policyRevision: 3, permissions: ['process.execute'], projectIds: ['project'] } }
+    assert.equal(data(await call('list_terminals', {}, peer)).terminals[0].terminal_id, terminal_id)
+    const resized = await call('terminal_interact', { terminal_id, action: 'resize', columns: 80, rows: 30, view: 'screen' }, peer)
     assert.equal(data(resized).output.split('\n').length, 30)
-    const shot = await call('terminal_read', { terminal_id, view: 'screenshot' })
+    const shot = await call('terminal_read', { terminal_id, view: 'screenshot' }, peer)
     assert.equal(shot.artifacts[0].mediaType, 'image/png')
     const png = Buffer.from(shot.artifacts[0].bytes)
     assert.equal(png.readUInt32BE(16), 640)
