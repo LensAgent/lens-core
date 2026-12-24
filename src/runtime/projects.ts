@@ -35,6 +35,7 @@ export class ProjectRuntimes {
   readonly #runtimes = new Map<string, { readonly runtime: ProjectRuntime; lastAccessedAt: number }>()
   readonly sharedCapabilities: RegisteredCapability[]
   #evictionTimer: NodeJS.Timeout | undefined
+  #evicting = false
   #closed = false
 
   constructor(
@@ -121,21 +122,36 @@ export class ProjectRuntimes {
     this.#evictionTimer = undefined
     const runtimes = [...this.#runtimes.values()].map((entry) => entry.runtime)
     this.#runtimes.clear()
-    const results = await Promise.allSettled(runtimes.flatMap((runtime) => [runtime.agents.close(), runtime.calls.close(runtime.projectId)]))
+    const results = await Promise.allSettled(runtimes.map(async (runtime) => {
+      const first = await Promise.allSettled([runtime.agents.close()])
+      const second = await Promise.allSettled([runtime.calls.close(runtime.projectId)])
+      const failures = [...first, ...second].filter((item): item is PromiseRejectedResult => item.status === 'rejected')
+      if (failures.length > 0) throw new AggregateError(failures.map((item): unknown => item.reason), 'Project runtime cleanup failed.')
+    }))
     const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
     if (failures.length > 0) throw new AggregateError(failures.map((result): unknown => result.reason), 'Project runtime cleanup failed.')
   }
 
   async #evictIdle(maxIdleMs: number): Promise<void> {
-    const timestamp = Date.now()
-    for (const [projectId, entry] of this.#runtimes) {
-      if (this.#closed || projectId === this.pinnedProjectId || timestamp - entry.lastAccessedAt < maxIdleMs) continue
-      if (entry.runtime.calls.archiving || entry.runtime.agents.hasActiveCompactions() || this.store.hasActiveRuntimeObjects(projectId)) {
-        entry.lastAccessedAt = timestamp
-        continue
+    if (this.#evicting || this.#closed) return
+    this.#evicting = true
+    const isClosed = (): boolean => this.#closed
+    try {
+      for (const [projectId, entry] of [...this.#runtimes]) {
+        const timestamp = Date.now()
+        if (isClosed() || projectId === this.pinnedProjectId || timestamp - entry.lastAccessedAt < maxIdleMs) continue
+        if (entry.runtime.calls.archiving || entry.runtime.agents.hasActiveCompactions() || this.store.hasActiveRuntimeObjects(projectId)) {
+          entry.lastAccessedAt = timestamp
+          continue
+        }
+        this.#runtimes.delete(projectId)
+        await entry.runtime.agents.close().catch(() => undefined)
+        // Skip interruptProjectCalls on idle eviction: no active objects existed, and a fresh runtime
+        // created concurrently for projectId must not have its newly queued calls interrupted.
+        await entry.runtime.calls.close().catch(() => undefined)
       }
-      this.#runtimes.delete(projectId)
-      await Promise.allSettled([entry.runtime.agents.close(), entry.runtime.calls.close(entry.runtime.projectId)])
+    } finally {
+      this.#evicting = false
     }
   }
 
@@ -159,7 +175,14 @@ export class ProjectRuntimes {
       (project, target, background, source) => agents.cancel(project, target, background, source)
     )
     for (const capability of kernelCapabilities(kernel)) registry.register(capability)
-    const definitionsDigest = (): string => digest(JSON.parse(JSON.stringify(registry.list())) as Json)
+    let cachedDefinitions: { key: string; value: string } | undefined
+    const definitionsDigest = (): string => {
+      const key = `${registry.version}\0${this.config.current.digest}\0${this.store.disabledSkills(projectId).join(',')}`
+      if (cachedDefinitions?.key === key) return cachedDefinitions.value
+      const value = digest(JSON.parse(JSON.stringify(registry.list())) as Json)
+      cachedDefinitions = { key, value }
+      return value
+    }
     let skillSnapshots: ReadonlyMap<string, RegisteredCapability> = new Map()
     let discovery: ReturnType<ProjectRuntime['skillDiscovery']> = { available: false, unsharedExecutors: [], sources: {}, issues: [] }
     const skillInputs = () => {
@@ -204,16 +227,23 @@ export class ProjectRuntimes {
         this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'skill_refresh_failed', component: 'capabilities', message: 'Workspace Skills could not be refreshed; the previous catalog remains active.' })
         return
       }
-      registry.removeKind('skill')
-      for (const capability of skills) registry.register(capability)
-      if (definitionsDigest() !== previous) {
-        this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'snapshot_required', component: 'capabilities', project_capabilities_digest: definitionsDigest() })
+      registry.replaceKind('skill', skills)
+      const updatedDigest = definitionsDigest()
+      if (updatedDigest !== previous) {
+        this.events.emit(projectId, this.store.stateRevision(), 'runtime.notice', { code: 'snapshot_required', component: 'capabilities', project_capabilities_digest: updatedDigest })
       }
     }
-    const contractDigest = (): string => digest({
-      manifests: manifestSetDigest([...coreManifests(this.config.current.config), ...registry.contractManifests()], this.target),
-      capabilities: JSON.parse(JSON.stringify(registry.list().filter(definition => definition.kind !== 'skill'))) as Json
-    })
+    let cachedContract: { key: string; value: string } | undefined
+    const contractDigest = (): string => {
+      const key = `${registry.version}\0${this.config.current.digest}`
+      if (cachedContract?.key === key) return cachedContract.value
+      const value = digest({
+        manifests: manifestSetDigest([...coreManifests(this.config.current.config), ...registry.contractManifests()], this.target),
+        capabilities: JSON.parse(JSON.stringify(registry.list().filter(definition => definition.kind !== 'skill'))) as Json
+      })
+      cachedContract = { key, value }
+      return value
+    }
     refreshSkills()
     return {
       projectId,

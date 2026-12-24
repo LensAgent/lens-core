@@ -1,3 +1,4 @@
+import { ownEntry } from '../config/lookup.js'
 import { digest } from '../core/codec.js'
 import { ADAPTER_CONTRACT_VERSIONS, PORT_CONTRACT_VERSIONS, fail, type AdapterManifest, type AdapterPlatform, type AdapterRuntime, type CapabilityDefinition, type EffectScope, type Json } from '../core/domain.js'
 import { ConfigSchema, type HarnessConfig } from '../config/schema.js'
@@ -29,7 +30,7 @@ export function capabilityManifest(definition: CapabilityDefinition, effectScope
 }
 
 export function providerManifest(config: HarnessConfig, providerId: string): AdapterManifest {
-  const provider = config.providers[providerId]
+  const provider = ownEntry(config.providers, providerId)
   if (provider === undefined) fail('ADAPTER_INCOMPATIBLE', 503, `Provider ${providerId} is not configured.`)
   return createManifest({
     id: `provider:${providerId}`,
@@ -121,7 +122,7 @@ function assertManifest(manifest: AdapterManifest, target: AdapterTarget): void 
     && manifest.recoveryContractVersion === ADAPTER_CONTRACT_VERSIONS.recovery
     && manifest.conformanceTestVersion === ADAPTER_CONTRACT_VERSIONS.conformance
   const validPorts = Object.entries(manifest.portVersions).length > 0
-    && Object.entries(manifest.portVersions).every(([port, version]) => PORT_CONTRACT_VERSIONS[port as keyof typeof PORT_CONTRACT_VERSIONS] === version)
+    && Object.entries(manifest.portVersions).every(([port, version]) => ownEntry(PORT_CONTRACT_VERSIONS, port) === version)
   if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(manifest.id)
     || manifest.version.length === 0
     || !validPorts

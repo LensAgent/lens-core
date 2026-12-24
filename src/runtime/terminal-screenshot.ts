@@ -17,6 +17,15 @@ const ansi = [
   '#7f7f7f', '#ff0000', '#00ff00', '#ffff00', '#5c5cff', '#ff00ff', '#00ffff', '#ffffff'
 ]
 
+interface CachedMetrics {
+  readonly css: string
+  readonly baseline: number
+  readonly width: number
+  readonly height: number
+}
+
+const metricsCache = new Map<string, CachedMetrics>()
+
 function color(value: number, rgb: boolean, fallback: string): string {
   if (rgb) return `#${value.toString(16).padStart(6, '0')}`
   if (value < 16) return ansi[value] ?? fallback
@@ -31,7 +40,10 @@ function color(value: number, rgb: boolean, fallback: string): string {
   return `rgb(${component(36)},${component(6)},${component(1)})`
 }
 
-function fontMetrics(font: string, points: number, scale: number) {
+function fontMetrics(font: string, points: number, scale: number): CachedMetrics {
+  const key = `${font}\0${points}\0${scale}`
+  const cached = metricsCache.get(key)
+  if (cached !== undefined) return cached
   if (!GlobalFonts.has(defaultFont)) {
     const path = fileURLToPath(import.meta.resolve('@fontpkg/unifont/unifont-15.0.01.ttf'))
     if (!GlobalFonts.registerFromPath(path, defaultFont)) fail('TERMINAL_FONT_FAILED', 500, 'Cannot load GNU Unifont.')
@@ -43,11 +55,18 @@ function fontMetrics(font: string, points: number, scale: number) {
   probe.font = css
   const metrics = probe.measureText('M')
   const baseline = Math.ceil(metrics.fontBoundingBoxAscent)
-  return {
-    css, baseline,
+  const computed: CachedMetrics = {
+    css,
+    baseline,
     width: Math.max(1, Math.ceil(metrics.width)),
     height: Math.ceil(Math.max(em, baseline + metrics.fontBoundingBoxDescent))
   }
+  if (metricsCache.size >= 64) {
+    const oldest = metricsCache.keys().next().value
+    if (oldest !== undefined) metricsCache.delete(oldest)
+  }
+  metricsCache.set(key, computed)
+  return computed
 }
 
 export function renderTerminal(term: Terminal, cursor: boolean,
@@ -65,35 +84,43 @@ export function renderTerminal(term: Terminal, cursor: boolean,
   const ctx = canvas.getContext('2d')
   ctx.fillStyle = background
   ctx.fillRect(0, 0, w, h)
+  let currentFill = background
+  let currentFont = ''
+  let currentAlpha = 1
+  const setFill = (value: string): void => { if (currentFill !== value) { ctx.fillStyle = value; currentFill = value } }
+  const setFont = (value: string): void => { if (currentFont !== value) { ctx.font = value; currentFont = value } }
+  const setAlpha = (value: number): void => { if (currentAlpha !== value) { ctx.globalAlpha = value; currentAlpha = value } }
+
   const buffer = term.buffer.active
   const cell = buffer.getNullCell()
   for (let row = 0; row < term.rows; row++) {
     const line = buffer.getLine(buffer.viewportY + row)
     if (!line) continue
+    const y = row * height
     for (let column = 0; column < term.cols; column++) {
       if (!line.getCell(column, cell) || !cell.getWidth()) continue
       const x = column * width
-      const y = row * height
       const span = width * cell.getWidth()
       let fg = cell.isFgDefault() ? foreground : color(cell.getFgColor(), cell.isFgRGB(), foreground)
       let bg = cell.isBgDefault() ? background : color(cell.getBgColor(), cell.isBgRGB(), background)
       const selected = cursor && row === buffer.cursorY && column === Math.min(term.cols - 1, buffer.cursorX)
       if (Boolean(cell.isInverse()) !== selected) [fg, bg] = [bg, fg]
       if (bg !== background) {
-        ctx.fillStyle = bg
+        setAlpha(1)
+        setFill(bg)
         ctx.fillRect(x, y, span, height)
       }
       if (cell.isInvisible()) continue
-      ctx.fillStyle = fg
-      ctx.globalAlpha = cell.isDim() ? 0.55 : 1
-      if (cell.getChars()) {
-        ctx.font = `${cell.isItalic() ? 'italic ' : ''}${cell.isBold() ? 'bold ' : ''}${css}`
-        ctx.fillText(cell.getChars(), x, y + baseline, span)
+      setFill(fg)
+      setAlpha(cell.isDim() ? 0.55 : 1)
+      const chars = cell.getChars()
+      if (chars) {
+        setFont(`${cell.isItalic() ? 'italic ' : ''}${cell.isBold() ? 'bold ' : ''}${css}`)
+        ctx.fillText(chars, x, y + baseline, span)
       }
       if (cell.isUnderline()) ctx.fillRect(x, y + height - 1, span, 1)
       if (cell.isOverline()) ctx.fillRect(x, y, span, 1)
       if (cell.isStrikethrough()) ctx.fillRect(x, y + Math.floor(height / 2), span, 1)
-      ctx.globalAlpha = 1
     }
   }
   return canvas.encode('png')

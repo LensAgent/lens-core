@@ -6,6 +6,8 @@
  * middle of a request handler.
  */
 
+import { isIP } from 'node:net'
+
 /**
  * Whether a socket address is on this machine.
  *
@@ -13,33 +15,30 @@
  * one would let anyone claim it.
  */
 export function loopbackAddress(address: string | undefined): boolean {
-  // Absent for a non-IP socket. Refusing is the safe answer: the caller cannot be shown to be local.
   if (address === undefined) return false
-  // A dual-stack listener reports an IPv4 peer as `::ffff:127.0.0.1`.
   const normalized = (address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address).toLowerCase()
   if (normalized === '::1') return true
-  // Every octet checked rather than just the `127.` prefix, so nothing that merely begins with it can pass. Node
-  // reports addresses and not names, so `127.0.0.1.example.com` cannot arrive here -- but this decides who
-  // reaches the API, and a rule that would accept such a string if it ever could is not one to keep.
   const octets = normalized.split('.')
   if (octets.length !== 4) return false
-  if (!octets.every((octet) => /^\d{1,3}$/u.test(octet) && Number(octet) <= 255)) return false
+  if (!octets.every((octet) => /^(?:0|[1-9]\d{0,2})$/u.test(octet) && Number(octet) <= 255)) return false
   return octets[0] === '127'
 }
 
 /** Headers that mean something forwarded this request rather than originating it. */
 const RELAY_HEADERS = ['x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'forwarded', 'via'] as const
 
-/**
- * Whether the request reached Core through something else.
- *
- * This is what stops a relay from lending its own locality to whoever is behind it. Facet's host proxies browser
- * traffic to Core from loopback, so without this every caller that can reach Facet -- from any machine -- would
- * look local to Core and be approved automatically.
- *
- * Presence is the whole test, and it does not matter whether the header can be trusted. A relay that sets it
- * honestly is excluded, and a caller that forges one only manages to exclude itself.
- */
+function hasControl(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 31 || code === 127) return true
+  }
+  return false
+}
+
+function validHostHeader(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !/[\s,/@\\?#]/u.test(value) && !hasControl(value)
+}
+
 export function isRelayed(headers: Readonly<Record<string, unknown>>): boolean {
   return RELAY_HEADERS.some((name) => {
     const value = headers[name]
@@ -52,8 +51,9 @@ export function isRelayed(headers: Readonly<Record<string, unknown>>): boolean {
 export function localPairingRequest(peerAddress: string | undefined, headers: Readonly<Record<string, unknown>>): boolean {
   if (!loopbackAddress(peerAddress)) return false
   if (!isRelayed(headers)) return true
-  return typeof headers['x-forwarded-for'] === 'string' && loopbackAddress(headers['x-forwarded-for'])
-    && typeof headers['x-forwarded-host'] === 'string'
+  const xff = typeof headers['x-forwarded-for'] === 'string' ? headers['x-forwarded-for'].trim() : ''
+  return loopbackAddress(xff)
+    && validHostHeader(headers['x-forwarded-host'])
     && (headers['x-forwarded-proto'] === 'http' || headers['x-forwarded-proto'] === 'https')
     && headers.forwarded === undefined && headers.via === undefined
 }
@@ -61,9 +61,11 @@ export function localPairingRequest(peerAddress: string | undefined, headers: Re
 /** A local reverse proxy must supply one complete, unambiguous forwarding hop. */
 export function relayProtocol(headers: Readonly<Record<string, unknown>>, peerAddress: string | undefined): 'http' | 'https' | undefined {
   const protocol = headers['x-forwarded-proto']
-  if (!loopbackAddress(peerAddress) || headers.forwarded !== undefined || headers.via !== undefined ||
-    typeof headers['x-forwarded-for'] !== 'string' || !headers['x-forwarded-for'] || headers['x-forwarded-for'].includes(',') ||
-    typeof headers['x-forwarded-host'] !== 'string' || (protocol !== 'https' && protocol !== 'http')) return undefined
+  const xff = typeof headers['x-forwarded-for'] === 'string' ? headers['x-forwarded-for'].trim() : ''
+  if (!loopbackAddress(peerAddress) || headers.forwarded !== undefined || headers.via !== undefined
+    || xff.length === 0 || xff.includes(',') || isIP(xff) === 0
+    || !validHostHeader(headers['x-forwarded-host'])
+    || (protocol !== 'https' && protocol !== 'http')) return undefined
   return protocol
 }
 
@@ -72,11 +74,14 @@ export function assertRequestOrigin(headers: Readonly<Record<string, unknown>>, 
   const forwarded = relayProtocol(headers, peerAddress)
   if (headers['sec-fetch-site'] === 'cross-site') return false
   const rawHost = forwarded === undefined ? headers.host : headers['x-forwarded-host']
-  if (typeof rawHost !== 'string' || /[\s,/@\\]/u.test(rawHost)) return false
+  if (!validHostHeader(rawHost)) return false
   let target: URL
   try { target = new URL(`${forwarded ?? (tls ? 'https' : 'http')}://${rawHost}`) } catch { return false }
-  const hostname = target.hostname.replace(/^\[|\]$/gu, '')
-  if (target.protocol === 'http:' && hostname !== 'localhost' && !loopbackAddress(hostname) && hostname !== listenHost) return false
+  if (target.username !== '' || target.password !== '' || target.pathname !== '/' || target.search !== '' || target.hash !== '') return false
+  const hostname = target.hostname.replace(/^\[|\]$/gu, '').toLowerCase()
+  const normalizedListen = listenHost.replace(/^\[|\]$/gu, '').toLowerCase()
+  const explicitListenMatch = normalizedListen !== '0.0.0.0' && normalizedListen !== '::' && hostname === normalizedListen
+  if (target.protocol === 'http:' && hostname !== 'localhost' && !loopbackAddress(hostname) && !explicitListenMatch) return false
   const origin = headers.origin
   if (origin === undefined) return true
   if (typeof origin !== 'string') return false

@@ -7,7 +7,7 @@ import { createOpenAI, openai } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { jsonSchema, streamText, tool, type LanguageModel, type ModelMessage as AiMessage, type ToolSet } from 'ai'
 import { canonicalize } from 'json-canonicalize'
-import { digest, jsonValue, toolArguments } from '../core/codec.js'
+import { digest, jsonValue, sha256, toolArguments } from '../core/codec.js'
 import { fail, type ModelGateway, type ModelMessage, type ModelRequest, type ModelResponse, type ModelStreamEvent, type ModelTool } from '../core/domain.js'
 import { resolveSecret, type ConfigRuntime } from '../config/runtime.js'
 import type { HarnessConfig } from '../config/schema.js'
@@ -168,7 +168,15 @@ export class AiModelGateway implements ModelGateway {
         const read = providerConfig.adapter === '@ai-sdk/openai' ? details?.cached_tokens : raw?.cache_read_input_tokens
         const write = providerConfig.adapter === '@ai-sdk/openai' ? details?.cache_write_tokens : raw?.cache_creation_input_tokens
         const noCache = providerConfig.adapter === '@ai-sdk/anthropic' ? raw?.input_tokens : typeof read === 'number' ? part.usage.inputTokenDetails.noCacheTokens : undefined
-        reportedCache = { ...(typeof read === 'number' ? { cacheReadTokens: read } : {}), ...(typeof write === 'number' ? { cacheWriteTokens: write } : {}), ...(typeof noCache === 'number' ? { uncachedInputTokens: noCache } : {}) }
+        if (typeof read === 'number' || typeof write === 'number' || typeof noCache === 'number') {
+          reportedCache = {
+            ...(typeof read === 'number' || reportedCache?.cacheReadTokens !== undefined ? { cacheReadTokens: (reportedCache?.cacheReadTokens ?? 0) + (typeof read === 'number' ? read : 0) } : {}),
+            ...(typeof write === 'number' || reportedCache?.cacheWriteTokens !== undefined ? { cacheWriteTokens: (reportedCache?.cacheWriteTokens ?? 0) + (typeof write === 'number' ? write : 0) } : {}),
+            ...(typeof noCache === 'number' || reportedCache?.uncachedInputTokens !== undefined ? { uncachedInputTokens: (reportedCache?.uncachedInputTokens ?? 0) + (typeof noCache === 'number' ? noCache : 0) } : {})
+          }
+        } else if (reportedCache === undefined) {
+          reportedCache = {}
+        }
       } else if (part.type === 'finish') {
         yield {
           type: 'usage',
@@ -265,7 +273,7 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
     (mode === 'openai-explicit' && settings.ttl !== '30m' && settings.ttl !== '12h'))) {
     fail('CONFIG_INVALID', 400, `Cache TTL does not match ${mode}.`)
   }
-  const routeDigest = digest({ providerId, model: model.wireModel ?? modelId, adapter: provider.adapter, options: provider.options as unknown as Json })
+  const routeDigest = digest({ providerId, model: model.wireModel ?? modelId, adapter: provider.adapter, baseURL: provider.options.baseURL ?? null })
   const rawTools = request.tools.map(({ id, description, inputSchema, outputSchema }) => {
     const name = providerToolName(id)
     return { id: name, description: name === id ? description : `${description}\nCapability ID: ${id}`, inputSchema,
@@ -294,8 +302,12 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
     for (const [index, message] of messages.entries()) {
       if (message.role !== 'tool') continue
       messages[index] = { ...message, content: message.content.map((part) => {
-        if (part.type !== 'tool-result') return part
-        const text = part.output.type === 'json' ? canonicalize(part.output.value) : part.output.type === 'text' ? part.output.value : ''
+        if (part.type !== 'tool-result' || part.output.type === 'content') return part
+        const text = part.output.type === 'json' || part.output.type === 'error-json'
+          ? canonicalize(part.output.value)
+          : part.output.type === 'text' || part.output.type === 'error-text'
+            ? part.output.value
+            : ''
         return { ...part, output: { type: 'content' as const, value: [{ type: 'text' as const, text }] } }
       }) }
     }
@@ -321,9 +333,10 @@ export function compileModelRequest(request: ModelRequest, config: HarnessConfig
   const cachePositions = mode === 'anthropic' ? anthropicCachePositions(messages) : undefined
   let prefix = digest({ routeDigest, tools: visibleDefinitions as unknown as Json, nativeTools, providerOptions, bodyOptions })
   const entries = messages.map((message, ordinal) => {
-    cumulative += estimateTokens(canonicalize(message)).expected
+    const serialized = canonicalize(message)
+    cumulative += estimateTokens(serialized).expected
     if (message.role === 'user' && Array.isArray(message.content)) cumulative += message.content.filter(part => part.type === 'image').length * imageTokenEstimate
-    prefix = digest([prefix, digest(message as unknown as Json)])
+    prefix = digest([prefix, sha256(serialized)])
     blocks = cachePositions === undefined ? blocks + (typeof message.content === 'string' ? 1 : message.content.length)
       : definitions.length + (cachePositions[ordinal] as number)
     return { ordinal, prefixTokens: cumulative, prefixDigest: prefix, eligible: cumulative >= minimum, blocks }
@@ -413,11 +426,15 @@ export function modelCredentialStatus(provider: HarnessConfig['providers'][strin
 
 function createModel(providerId: string, modelId: string, config: ConfigRuntime['current']['config']['providers'][string], bodyOptions: Readonly<Record<string, Json>>): ProviderModel {
   const apiKey = resolveSecret(config.options.apiKey)
+  const bodyEntries = Object.entries(bodyOptions)
   // Effort is user-owned. SDK enums must not reject or transform it before the
   // endpoint sees it. Preserve other SDK-generated fields, headers and cancellation.
   const transport = { fetch: (async (url, init) => {
-    const body = JSON.parse(init?.body as string) as Record<string, Json>
-    for (const [key, value] of Object.entries(bodyOptions)) {
+    if (bodyEntries.length === 0 || typeof init?.body !== 'string') {
+      return fetch(url, { ...init, redirect: 'error' })
+    }
+    const body = JSON.parse(init.body) as Record<string, Json>
+    for (const [key, value] of bodyEntries) {
       const fields = record(value)
       body[key] = fields === undefined ? value : { ...record(body[key]), ...fields }
     }
@@ -517,7 +534,7 @@ function aiMessage(message: ModelMessage, route: string, adapter: string): AiMes
 
 export function messageBudgetRoute(config: Partial<Pick<HarnessConfig, 'providers'>>, reference: string) {
   const { providerId, modelId } = splitReference(reference)
-  const provider = config.providers?.[providerId]
+  const provider = ownEntry(config.providers, providerId)
   return provider === undefined ? undefined : { adapter: provider.adapter, route: responseRoute(providerId, provider, modelId) }
 }
 
@@ -528,7 +545,7 @@ export function estimateModelMessages(messages: readonly ModelMessage[], target:
 }
 
 function responseRoute(providerId: string, provider: HarnessConfig['providers'][string], modelId: string): string {
-  return digest({ providerId, adapter: provider.adapter, baseURL: provider.options.baseURL ?? null, model: provider.models[modelId]?.wireModel ?? modelId })
+  return digest({ providerId, adapter: provider.adapter, baseURL: provider.options.baseURL ?? null, model: ownEntry(provider.models, modelId)?.wireModel ?? modelId })
 }
 
 function hasGoogleSignature(response: ModelResponse, toolCallsOnly = false): boolean {

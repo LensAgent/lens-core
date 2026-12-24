@@ -39,10 +39,20 @@ export function derivePromptSources(prepared: PreparedContext, profile: Resolved
     }
   }
   const items = new Map((prepared.source.workingItems ?? prepared.source.items).map(item => [item.id, item]))
+  const historyOrdinal = new Map<string, number>()
+  for (let i = 0; i < historyIds.length; i++) {
+    const historyId = historyIds[i]
+    if (historyId !== undefined && !historyOrdinal.has(historyId)) historyOrdinal.set(historyId, i)
+  }
+  const overrideByKey = new Map<string, Document>()
+  for (const entry of prepared.source.overrides) {
+    const key = `${string(entry.target_kind)}\0${string(entry.target_id)}`
+    if (!overrideByKey.has(key)) overrideByKey.set(key, entry)
+  }
   for (const message of prepared.messages) {
     if (message.contextItemId === undefined) continue
-    const ordinal = historyIds.indexOf(message.contextItemId)
-    if (ordinal < 0) continue
+    const ordinal = historyOrdinal.get(message.contextItemId)
+    if (ordinal === undefined) continue
     const item = items.get(message.contextItemId)
     const metadata = message.metadata
     if (metadata?.purpose === 'runtime_context') {
@@ -58,7 +68,7 @@ export function derivePromptSources(prepared: PreparedContext, profile: Resolved
     } else if (message.role === 'system') {
       add('context_instruction', 'agent_context', message.content, ordinal, { context_item_id: message.contextItemId })
     }
-    const override = item === undefined ? undefined : prepared.source.overrides.find(entry => entry.target_kind === item.kind && entry.target_id === item.source_id)
+    const override = item === undefined ? undefined : overrideByKey.get(`${string(item.kind)}\0${string(item.source_id)}`)
     if (override !== undefined && typeof override.instructions === 'string') {
       add('override', 'context_item', override.instructions, ordinal, { context_item_id: message.contextItemId, target_kind: string(override.target_kind) })
     }
@@ -93,7 +103,7 @@ export function derivePreparationDiagnostics(source: ContextSource, config: Harn
   const agentIrDigest = digest({ version: 'agent-ir-v1', units })
   const intents = units.filter((entry) => entry.kind === 'UserIntent')
   const evidence = units.filter((entry) => entry.kind === 'ToolReceipt' || entry.kind === 'Failure')
-  const checkpoint = [...units].reverse().find((entry) => entry.kind === 'Checkpoint')
+  const checkpoint = units.findLast((entry) => entry.kind === 'Checkpoint')
   const verification = config.executive.verification.map((entry) => ({
     id: entry.id,
     description: entry.description,

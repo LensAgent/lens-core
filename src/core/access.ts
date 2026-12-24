@@ -48,8 +48,10 @@ export interface PairStatus {
   readonly permissions: readonly AccessPermission[]
   readonly project_ids: readonly string[]
 }
+
 const CANDIDATE_LIFETIME = 10 * 60_000
 const MAX_PENDING_REQUESTS = 64
+const MAX_REMOTE_PENDING_REQUESTS = 32
 const MAX_PAIR_BYTES = 1_048_576
 const MAX_PAIR_CLIENTS = 4096
 const OPERATOR_PERMISSIONS: readonly AccessPermission[] = ['project.read', 'project.write', 'run.start', 'run.cancel', 'file.read', 'file.write', 'process.execute', 'network.use']
@@ -61,11 +63,14 @@ export class PairStore {
   #scopeVersions = new Map<string, number>()
   #candidates = new Map<string, Candidate>()
   #digest = digest([])
+  #rawDigest = ''
   #metadataRevision = 0
   #available = false
   #watcher: FSWatcher | undefined
   #poll: ReturnType<typeof setInterval> | undefined
   #writeTail: Promise<void> = Promise.resolve()
+  #reloadTail: Promise<void> = Promise.resolve()
+  #closed = false
 
   constructor(root: string, path: string, readonly onRevoked: (clientId: string) => void) {
     this.path = resolve(root, path)
@@ -76,6 +81,7 @@ export class PairStore {
   policyRevision(clientId: string): number { return this.#scopeVersions.get(clientId) ?? 0 }
 
   async load(): Promise<void> {
+    this.#closed = false
     await mkdir(dirname(this.path), { recursive: true })
     try { await stat(this.path) } catch (error) {
       if (code(error) !== 'ENOENT') throw error
@@ -85,49 +91,65 @@ export class PairStore {
     }
     await this.reload()
   }
+
   start(onError?: (error: Error) => void, onReload?: () => void): void {
-    const reload = (): void => {
-      this.#writeTail = this.#writeTail.then(async () => { await this.reload(); onReload?.() }).catch((error: unknown) => {
-        onError?.(error instanceof Error ? error : new Error(String(error)))
+    this.#watcher?.close()
+    if (this.#poll !== undefined) clearInterval(this.#poll)
+    this.#closed = false
+    const triggerReload = (): void => {
+      if (this.#closed) return
+      void this.reload().then(() => { if (!this.#closed) onReload?.() }, (error: unknown) => {
+        if (!this.#closed) onError?.(error instanceof Error ? error : new Error(String(error)))
       })
     }
-    this.#watcher = watch(realpathSync(dirname(this.path)), (_event, filename) => {
-      if (filename === null || filename === basename(this.path)) reload()
+    const watcher = watch(realpathSync(dirname(this.path)), (_event, filename) => {
+      if (filename === null || filename === basename(this.path)) triggerReload()
     })
-    this.#poll = setInterval(reload, 1000)
+    watcher.on('error', (error) => {
+      onError?.(error instanceof Error ? error : new Error(String(error)))
+    })
+    this.#watcher = watcher
+    this.#poll = setInterval(triggerReload, 1000)
     this.#poll.unref()
   }
+
   close(): Promise<void> {
+    this.#closed = true
     this.#watcher?.close()
     if (this.#poll !== undefined) clearInterval(this.#poll)
     this.#watcher = undefined
     this.#poll = undefined
     this.#candidates.clear()
-    return this.#writeTail
+    return Promise.all([this.#writeTail, this.#reloadTail]).then(() => undefined)
   }
+
   identify(headers: AccessHeaders): Identity {
     const kind = requiredHeader(headers, 'x-lens-client-kind')
     if (kind === 'native') return identity('native', normalizeMac(requiredHeader(headers, 'x-lens-client-mac')), identityText(requiredHeader(headers, 'x-lens-hardware-id')), null)
     if (kind === 'browser') return identity('browser', null, null, identityText(requiredHeader(headers, 'x-lens-browser-fingerprint')))
     fail('CLIENT_ID_INVALID', 400, 'X-Lens-Client-Kind must be native or browser.')
   }
+
   /** Ordinary authentication uses a complete memory snapshot, never locality or a disk read. */
   authorize(headers: AccessHeaders, transport: 'http' | 'https', correlationId: string): Promise<TrustedIngress> {
     return Promise.resolve().then(() => {
-    this.#requireAvailable()
-    const client = this.identify(headers)
-    const record = this.#records.get(client.clientId)
-    if (record?.state === 'revoked') fail('CLIENT_REVOKED', 403, 'This client was revoked. Restore it through local pairing management.')
-    if (record?.state !== 'active' || !record.isVerified) fail('CLIENT_UNVERIFIED', 403, 'Complete pairing before using Lens.', { client_id: client.clientId })
-    if (!this.#matches(record, headers)) fail('CLIENT_CREDENTIAL_INVALID', 401, 'The paired credential is missing or invalid. Use local recovery if it was lost.')
-    const authorization = authority(record)
-    return { source: 'user', clientId: client.clientId, transport, correlationId, strongTrust: authorization.permissions.includes('config.write'), authorization }
+      this.#requireAvailable()
+      const client = this.identify(headers)
+      const record = this.#records.get(client.clientId)
+      if (record?.state === 'revoked') fail('CLIENT_REVOKED', 403, 'This client was revoked. Restore it through local pairing management.')
+      if (record?.state !== 'active' || !record.isVerified) fail('CLIENT_UNVERIFIED', 403, 'Complete pairing before using Lens.', { client_id: client.clientId })
+      if (!this.#matches(record, headers)) fail('CLIENT_CREDENTIAL_INVALID', 401, 'The paired credential is missing or invalid. Use local recovery if it was lost.')
+      const authorization = authority(record)
+      return { source: 'user', clientId: client.clientId, transport, correlationId, strongTrust: authorization.permissions.includes('config.write'), authorization }
     })
   }
+
   validateAuthority(initial: RunAuthority, permission: AccessPermission, projectId?: string): RunAuthority {
     this.#requireAvailable()
     const current = this.#records.get(initial.clientId)
-    if (current?.state !== 'active' || !current.isVerified || current.credentialHash === null || current.auth_epoch !== initial.authEpoch) fail('AUTHORIZATION_REVOKED', 403, 'The originating client no longer has an active authorization.')
+    if (current?.state !== 'active' || !current.isVerified || current.credentialHash === null || current.auth_epoch !== initial.authEpoch) {
+      fail('AUTHORIZATION_REVOKED', 403, 'The originating client no longer has an active authorization.')
+    }
     const effective: RunAuthority = {
       clientId: initial.clientId, authEpoch: initial.authEpoch, policyRevision: current.policy_revision,
       permissions: initial.permissions.filter(value => current.permissions.includes(value)), projectIds: intersectProjects(initial.projectIds, current.project_ids)
@@ -135,13 +157,15 @@ export class PairStore {
     if (!authorityAllows(effective, permission, projectId)) fail('PERMISSION_DENIED', 403, 'The client is not allowed to perform this operation.', { permission })
     return effective
   }
-  async requireStrong(headers: AccessHeaders, permission: AccessPermission = 'config.write'): Promise<void> {
-    // Management commits explicitly refresh at their commit boundary.
+
+  async requireStrong(headers: AccessHeaders, permission: AccessPermission | readonly AccessPermission[] = 'config.write'): Promise<void> {
     await this.reload()
     const ingress = await this.authorize(headers, 'http', 'configuration')
     if (ingress.authorization === undefined) fail('TRUSTED_INGRESS_REQUIRED', 500, 'Trusted authorization is missing.')
-    this.validateAuthority(ingress.authorization, permission)
+    const required: readonly AccessPermission[] = typeof permission === 'string' ? [permission] : permission
+    for (const item of required) this.validateAuthority(ingress.authorization, item)
   }
+
   startPair(headers: AccessHeaders, local: boolean): { readonly status: PairStatus; readonly credential: string | null } {
     this.#requireAvailable()
     const client = this.identify(headers)
@@ -151,28 +175,39 @@ export class PairStore {
     if (existingStatus.status === 'recovery_required') fail('PAIR_RECOVERY_REQUIRED', 409, 'This identity is already paired. Restore it locally before creating a replacement credential.')
     const timestamp = Date.now()
     for (const [hash, candidate] of this.#candidates) if (candidate.expiresAt <= timestamp) this.#candidates.delete(hash)
-    if (this.#candidates.size >= 1024) fail('PAIR_CAPACITY', 429, 'Too many pairing requests. Retry after pending requests expire.')
-    if ([...this.#candidates.values()].filter(candidate => candidate.identity.clientId === client.clientId).length >= 4) fail('PAIR_RATE_LIMITED', 429, 'A pairing request for this client is already in progress.')
+    const maxCandidates = local ? 1024 : 512
+    if (this.#candidates.size >= maxCandidates) fail('PAIR_CAPACITY', 429, 'Too many pairing requests. Retry after pending requests expire.')
+    let clientCount = 0
+    for (const candidate of this.#candidates.values()) if (candidate.identity.clientId === client.clientId) clientCount++
+    if (clientCount >= 4) fail('PAIR_RATE_LIMITED', 429, 'A pairing request for this client is already in progress.')
     const credential = randomBytes(32).toString('base64url')
-    const candidate: Candidate = { identity: client, requestId: randomUUID(), hash: tokenHash(credential), expiresAt: timestamp + CANDIDATE_LIFETIME, local, previousHash: this.#records.get(client.clientId)?.credentialHash ?? null, authEpoch: this.#records.get(client.clientId)?.auth_epoch ?? 1 }
+    const candidate: Candidate = {
+      identity: client, requestId: randomUUID(), hash: tokenHash(credential), expiresAt: timestamp + CANDIDATE_LIFETIME,
+      local, previousHash: this.#records.get(client.clientId)?.credentialHash ?? null, authEpoch: this.#records.get(client.clientId)?.auth_epoch ?? 1
+    }
     this.#candidates.set(candidate.hash, candidate)
     return { status: statusOf(client.clientId, 'confirm_required', undefined, candidate), credential }
   }
+
   confirmPair(headers: AccessHeaders, requestId: string, defaultProjectId: string): Promise<PairStatus> {
     const client = this.identify(headers)
     const hash = tokenHash(this.credential(headers))
     const candidate = this.#candidates.get(hash)
     return this.#write(document => {
       const current = document.clients.find(row => row.client_id === client.clientId)
-      if (current?.request_id === requestId && current.credentialHash === hash) {
+      if (current?.request_id === requestId && hashEqual(current.credentialHash, hash)) {
         if (current.state === 'revoked') fail('CLIENT_REVOKED', 403, 'The pairing request was revoked.')
         return { document, result: statusOf(client.clientId, current.state, current) }
       }
-      if (candidate === undefined || candidate.identity.clientId !== client.clientId || candidate.requestId !== requestId || candidate.expiresAt <= Date.now()) fail('PAIR_REQUEST_EXPIRED', 409, 'The pairing request expired. Start pairing again.')
+      if (candidate === undefined || candidate.identity.clientId !== client.clientId || candidate.requestId !== requestId || candidate.expiresAt <= Date.now()) {
+        fail('PAIR_REQUEST_EXPIRED', 409, 'The pairing request expired. Start pairing again.')
+      }
       if (candidate.authEpoch !== (current?.auth_epoch ?? 1)) fail('PAIR_REQUEST_EXPIRED', 409, 'The pairing identity changed. Start a new pairing request.')
       if (current?.state === 'revoked') fail('CLIENT_REVOKED', 403, 'The client was revoked.')
-      const replacesExpired = current?.state === 'pending' && current.request_expires_at !== null && Date.parse(current.request_expires_at) <= Date.now() && current.credentialHash === candidate.previousHash
-      if (current?.state === 'active' || current?.credentialHash !== null && current?.credentialHash !== undefined && !replacesExpired) fail('PAIR_RECOVERY_REQUIRED', 409, 'This identity already has a paired credential.')
+      const replacesExpired = current !== undefined && isExpiredPending(current) && hashEqual(current.credentialHash, candidate.previousHash)
+      if (current?.state === 'active' || (current?.credentialHash !== null && current?.credentialHash !== undefined && !replacesExpired)) {
+        fail('PAIR_RECOVERY_REQUIRED', 409, 'This identity already has a paired credential.')
+      }
       const firstLocal = candidate.local && document.clients.length === 0
       const permissions = current?.permissions ?? (firstLocal ? [...ACCESS_PERMISSIONS] : candidate.local ? OPERATOR_PERMISSIONS : ['project.read'] as const)
       const projects = current?.project_ids ?? (firstLocal ? ['*'] : [defaultProjectId])
@@ -184,30 +219,35 @@ export class PairStore {
         auth_epoch: current?.auth_epoch ?? 1, policy_revision: current?.policy_revision ?? 1,
         permissions, project_ids: projects, label: current?.label ?? null, first_seen_at: current?.first_seen_at ?? timestamp, last_seen_at: timestamp
       }
+      const nowMs = Date.now()
       const clients = document.clients.filter(row => row.client_id !== client.clientId &&
-        !(row.state === 'pending' && row.request_expires_at !== null && Date.parse(row.request_expires_at) <= Date.now()
+        !(row.state === 'pending' && row.request_expires_at !== null && Date.parse(row.request_expires_at) <= nowMs
           && row.auth_epoch === 1 && row.policy_revision === 1 && row.label === null))
-      if (clients.filter(row => row.state === 'pending' && row.request_expires_at !== null && Date.parse(row.request_expires_at) > Date.now()).length >= MAX_PENDING_REQUESTS) {
+      const activePending = clients.filter(row => row.state === 'pending' && row.request_expires_at !== null && Date.parse(row.request_expires_at) > nowMs)
+      if (activePending.length >= MAX_PENDING_REQUESTS || (!candidate.local && activePending.filter(row => !row.auto_approve).length >= MAX_REMOTE_PENDING_REQUESTS)) {
         fail('PAIR_CAPACITY', 429, 'Too many pending pairing requests.')
       }
       clients.push(next)
       return { document: { ...document, revision: document.revision + 1, clients }, result: statusOf(client.clientId, 'pending', next) }
     }).then(result => { this.#candidates.delete(hash); return result })
   }
+
   status(headers: AccessHeaders): PairStatus {
     this.#requireAvailable()
     const client = this.identify(headers)
     const current = this.#records.get(client.clientId)
     if (current?.state === 'revoked') return statusOf(client.clientId, 'revoked', current)
     if (current !== undefined && this.#matches(current, headers)) {
-      if (current.state === 'pending' && current.request_expires_at !== null && Date.parse(current.request_expires_at) <= Date.now()) return statusOf(client.clientId, 'unpaired')
+      if (isExpiredPending(current)) return statusOf(client.clientId, 'unpaired')
       return statusOf(client.clientId, current.state, current)
     }
     const candidate = this.#candidates.get(tokenHash(this.credential(headers)))
     if (candidate?.identity.clientId === client.clientId && candidate.expiresAt > Date.now()) return statusOf(client.clientId, 'confirm_required', current, candidate)
-    if (current?.state === 'active' || current?.credentialHash !== null && current?.credentialHash !== undefined) return statusOf(client.clientId, 'recovery_required')
+    if (current !== undefined && isExpiredPending(current)) return statusOf(client.clientId, 'unpaired')
+    if (current?.state === 'active' || (current?.credentialHash !== null && current?.credentialHash !== undefined)) return statusOf(client.clientId, 'recovery_required')
     return statusOf(client.clientId, 'unpaired')
   }
+
   credential(headers: AccessHeaders): string {
     const authorization = valueHeader(headers, 'authorization')
     if (authorization?.startsWith('Bearer ')) return authorization.slice(7)
@@ -217,52 +257,100 @@ export class PairStore {
     }
     return ''
   }
+
   cookie(credential: string, secure: boolean): string {
     return `${this.cookieName}=${credential}; Path=/api/v1; Max-Age=${credential.length === 0 ? 0 : 31_536_000}; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`
   }
+
   async document(): Promise<{ content: string; file_digest: string }> {
     const content = await readFile(this.path, 'utf8')
     return { content, file_digest: tokenHash(content) }
   }
+
   replace(source: string, expectedDigest: string, headers: AccessHeaders): Promise<void> {
     return this.#write(async current => {
       await this.requireStrong(headers, 'pair.manage')
       if ((await this.document()).file_digest !== expectedDigest) fail('CONFIG_CONFLICT', 409, 'The pair file changed.')
       const proposed = parsePair(source)
+      const previousById = new Map(current.clients.map(entry => [entry.client_id, entry]))
+      const proposedIds = new Set<string>()
       const clients = proposed.clients.map(row => {
-        const previous = current.clients.find(entry => entry.client_id === row.client_id)
+        proposedIds.add(row.client_id)
+        const previous = previousById.get(row.client_id)
         if (previous === undefined) return row
-        const identityChanged = row.state !== 'active' && previous.state === 'active' || row.credentialHash !== previous.credentialHash
-        const changed = identityChanged || digest(row.permissions) !== digest(previous.permissions) || digest(row.project_ids) !== digest(previous.project_ids)
-        return { ...row, auth_epoch: Math.max(row.auth_epoch, previous.auth_epoch + Number(identityChanged)), policy_revision: Math.max(row.policy_revision, previous.policy_revision + Number(changed)) }
+        const identityChanged = (row.state !== 'active' && previous.state === 'active')
+          || (previous.state === 'revoked' && row.state === 'active')
+          || !hashEqual(row.credentialHash, previous.credentialHash)
+        const changed = identityChanged
+          || row.state !== previous.state
+          || !sameStringSet(row.permissions, previous.permissions)
+          || !sameStringSet(row.project_ids, previous.project_ids)
+        return {
+          ...row,
+          auth_epoch: Math.max(row.auth_epoch, previous.auth_epoch + (identityChanged ? 1 : 0)),
+          policy_revision: Math.max(row.policy_revision, previous.policy_revision + (changed ? 1 : 0))
+        }
       })
-      for (const previous of current.clients) if (!clients.some(row => row.client_id === previous.client_id)) clients.push({ ...previous, state: 'revoked', isVerified: false, auto_approve: false, auth_epoch: previous.auth_epoch + 1, policy_revision: previous.policy_revision + 1 })
-      return { document: { schema_version: 2, revision: current.revision + 1, clients }, result: undefined, beforeCommit: () => this.requireStrong(headers, 'pair.manage') }
+      for (const previous of current.clients) {
+        if (!proposedIds.has(previous.client_id)) {
+          clients.push({
+            ...previous, state: 'revoked', isVerified: false, auto_approve: false,
+            auth_epoch: previous.auth_epoch + 1, policy_revision: previous.policy_revision + 1
+          })
+        }
+      }
+      return {
+        document: { schema_version: 2, revision: current.revision + 1, clients },
+        result: undefined,
+        beforeCommit: () => this.requireStrong(headers, 'pair.manage')
+      }
     })
   }
+
   /** Explicit local recovery command; routine pairing does not expose plaintext through Launcher. */
   issueCredential(clientId: string, strongTrust: boolean, projectIds?: readonly string[]): Promise<string> {
     return this.#write(document => {
       const current = document.clients.find(record => record.client_id === clientId)
       if (current === undefined) fail('CLIENT_NOT_FOUND', 404, 'Connect the client first to register its identity.')
       const token = randomBytes(32).toString('base64url')
-      const next: PairRecord = { ...current, state: 'active', isVerified: true, strongTrust, credentialHash: tokenHash(token),
+      const next: PairRecord = {
+        ...current, state: 'active', isVerified: true, strongTrust, credentialHash: tokenHash(token),
         permissions: strongTrust ? [...ACCESS_PERMISSIONS] : ['project.read'], project_ids: projectIds ?? current.project_ids,
-        auth_epoch: current.auth_epoch + 1, policy_revision: current.policy_revision + 1, auto_approve: false }
+        auth_epoch: current.auth_epoch + 1, policy_revision: current.policy_revision + 1, auto_approve: false
+      }
       return { document: { ...document, revision: document.revision + 1, clients: document.clients.map(record => record.client_id === clientId ? next : record) }, result: token }
     })
   }
-  async reload(): Promise<void> {
+
+  reload(): Promise<void> {
+    const operation = this.#reloadTail.then(() => this.#reloadLocked())
+    this.#reloadTail = operation.then(() => undefined, () => undefined)
+    return operation
+  }
+
+  async #reloadLocked(): Promise<void> {
+    const isClosed = (): boolean => this.#closed
+    if (isClosed()) return
+    let source: string
     let document: PairDocument
-    try { document = parsePair(await readFile(this.path, 'utf8')) } catch (error) {
+    try {
+      source = await readFile(this.path, 'utf8')
+      if (isClosed()) return
+      const rawHash = tokenHash(source)
+      if (rawHash === this.#rawDigest && this.#available) return
+      document = parsePair(source)
+      this.#rawDigest = rawHash
+    } catch (error) {
+      if (isClosed()) return
       const previous = this.#records
       this.#records = new Map()
       this.#available = false
       this.#digest = ''
+      this.#rawDigest = ''
       this.#metadataRevision += 1
       for (const [clientId, row] of previous) {
         this.#scopeVersions.set(clientId, Math.max(row.policy_revision, this.#scopeVersions.get(clientId) ?? 0) + 1)
-        this.onRevoked(clientId)
+        if (row.state === 'active') this.onRevoked(clientId)
       }
       throw error
     }
@@ -272,8 +360,14 @@ export class PairStore {
     const previous = this.#records
     this.#records = new Map(document.clients.map(row => {
       const old = previous.get(row.client_id)
-      const changed = old !== undefined && (old.state !== row.state || old.credentialHash !== row.credentialHash || old.auth_epoch !== row.auth_epoch || digest(old.permissions) !== digest(row.permissions) || digest(old.project_ids) !== digest(row.project_ids))
-      const version = Math.max(row.policy_revision, (this.#scopeVersions.get(row.client_id) ?? 0) + Number(changed))
+      const changed = old !== undefined && (
+        old.state !== row.state
+        || !hashEqual(old.credentialHash, row.credentialHash)
+        || old.auth_epoch !== row.auth_epoch
+        || !sameStringSet(old.permissions, row.permissions)
+        || !sameStringSet(old.project_ids, row.project_ids)
+      )
+      const version = Math.max(row.policy_revision, (this.#scopeVersions.get(row.client_id) ?? 0) + (changed ? 1 : 0))
       this.#scopeVersions.set(row.client_id, version)
       return [row.client_id, { ...row, policy_revision: version }]
     }))
@@ -282,15 +376,27 @@ export class PairStore {
     for (const [clientId, row] of previous) {
       const current = this.#records.get(clientId)
       if (current === undefined) this.#scopeVersions.set(clientId, Math.max(row.policy_revision, this.#scopeVersions.get(clientId) ?? 0) + 1)
-      if (row.state === 'active' && (current?.state !== 'active' || current.credentialHash !== row.credentialHash || JSON.stringify(authority(current)) !== JSON.stringify(authority(row)))) this.onRevoked(clientId)
+      if (row.state === 'active' && (
+        current?.state !== 'active'
+        || !hashEqual(current.credentialHash, row.credentialHash)
+        || current.auth_epoch !== row.auth_epoch
+        || current.policy_revision !== row.policy_revision
+        || !sameStringSet(current.permissions, row.permissions)
+        || !sameStringSet(current.project_ids, row.project_ids)
+      )) {
+        this.onRevoked(clientId)
+      }
     }
   }
+
   #matches(record: PairRecord, headers: AccessHeaders): boolean {
     const credential = this.credential(headers)
     return record.credentialHash !== null && /^[A-Za-z0-9_-]{43}$/.test(credential)
-      && timingSafeEqual(Buffer.from(record.credentialHash, 'hex'), Buffer.from(tokenHash(credential), 'hex'))
+      && hashEqual(record.credentialHash, tokenHash(credential))
   }
+
   #requireAvailable(): void { if (!this.#available) fail('AUTHORIZATION_UNAVAILABLE', 503, 'The pairing authorization state is unavailable.') }
+
   #write<T>(operation: (document: PairDocument) => { readonly document: PairDocument; readonly result: T; readonly beforeCommit?: () => Promise<void> } | Promise<{ readonly document: PairDocument; readonly result: T; readonly beforeCommit?: () => Promise<void> }>): Promise<T> {
     const write = this.#writeTail.then(() => withPairFileLock(this.path, async () => {
       const source = await readFile(this.path, 'utf8')
@@ -313,12 +419,37 @@ export class PairStore {
     return write
   }
 }
+
+function isExpiredPending(record: PairRecord): boolean {
+  return record.state === 'pending' && record.request_expires_at !== null && Date.parse(record.request_expires_at) <= Date.now()
+}
+
+function hashEqual(left: string | null, right: string | null): boolean {
+  if (left === null || right === null) return left === right
+  if (left.length !== 64 || right.length !== 64) return false
+  return timingSafeEqual(Buffer.from(left, 'hex'), Buffer.from(right, 'hex'))
+}
+
+function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false
+  const set = new Set(left)
+  for (const item of right) if (!set.has(item)) return false
+  return true
+}
+
 function authority(record: PairRecord): RunAuthority {
   return { clientId: record.client_id, authEpoch: record.auth_epoch, policyRevision: record.policy_revision, permissions: record.permissions, projectIds: record.project_ids }
 }
+
 function statusOf(clientId: string, status: PairStatus['status'], record?: PairRecord, candidate?: Candidate): PairStatus {
-  return { client_id: clientId, status, request_id: candidate?.requestId ?? record?.request_id ?? null, expires_at: candidate === undefined ? record?.request_expires_at ?? null : new Date(candidate.expiresAt).toISOString(), auth_epoch: record?.auth_epoch ?? 0, policy_revision: record?.policy_revision ?? 0, permissions: status === 'active' ? record?.permissions ?? [] : [], project_ids: status === 'active' ? record?.project_ids ?? [] : [] }
+  return {
+    client_id: clientId, status, request_id: candidate?.requestId ?? record?.request_id ?? null,
+    expires_at: candidate === undefined ? record?.request_expires_at ?? null : new Date(candidate.expiresAt).toISOString(),
+    auth_epoch: record?.auth_epoch ?? 0, policy_revision: record?.policy_revision ?? 0,
+    permissions: status === 'active' ? record?.permissions ?? [] : [], project_ids: status === 'active' ? record?.project_ids ?? [] : []
+  }
 }
+
 function parsePair(source: string): PairDocument {
   if (Buffer.byteLength(source) > MAX_PAIR_BYTES) fail('PAIR_FILE_CAPACITY', 503, 'The pair file reached its size limit.')
   let value: unknown
@@ -329,6 +460,7 @@ function parsePair(source: string): PairDocument {
   if (new Set(clients.map(record => record.client_id)).size !== clients.length) fail('PAIR_FILE_INVALID', 503, 'Duplicate client identities.')
   return { schema_version: 2, revision: natural(value.revision), clients }
 }
+
 function pairRecord(value: unknown): PairRecord {
   if (!isRecord(value)) fail('PAIR_FILE_INVALID', 503, 'A pair record is invalid.')
   const row = value
@@ -342,7 +474,7 @@ function pairRecord(value: unknown): PairRecord {
   const permissions = row.permissions
   if (!Array.isArray(permissions) || permissions.some(permission => !ACCESS_PERMISSIONS.includes(permission as AccessPermission)) || new Set(permissions).size !== permissions.length) fail('PAIR_FILE_INVALID', 503, 'Invalid permission set.')
   const projects = row.project_ids
-  if (!Array.isArray(projects) || projects.some(project => typeof project !== 'string' || project.length === 0) || new Set(projects).size !== projects.length) fail('PAIR_FILE_INVALID', 503, 'Invalid project scope.')
+  if (!Array.isArray(projects) || projects.some(project => typeof project !== 'string' || project.length === 0) || new Set(projects).size !== projects.length || (projects.includes('*') && projects.length > 1)) fail('PAIR_FILE_INVALID', 503, 'Invalid project scope.')
   const expiry = nullableString(row.request_expires_at)
   if (expiry !== null && !Number.isFinite(Date.parse(expiry))) fail('PAIR_FILE_INVALID', 503, 'Invalid pairing expiry.')
   return {
@@ -355,7 +487,7 @@ function pairRecord(value: unknown): PairRecord {
 }
 function serialize(document: PairDocument): string { return `${JSON.stringify(document, null, 2)}\n` }
 function tokenHash(value: string): string { return createHash('sha256').update(value).digest('hex') }
-function natural(value: unknown): number { if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) fail('PAIR_FILE_INVALID', 503, 'Invalid authorization revision.'); return value }
+function natural(value: unknown): number { if (!Number.isSafeInteger(value) || (value as number) < 0) fail('PAIR_FILE_INVALID', 503, 'Invalid authorization revision.'); return value as number }
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value) }
 function code(error: unknown): unknown { return isRecord(error) ? error.code : undefined }
 function nullableString(value: unknown): string | null { return value === null || value === undefined ? null : string(value, 'pair field') }

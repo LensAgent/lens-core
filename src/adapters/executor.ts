@@ -64,7 +64,20 @@ const rpcPermissions: Readonly<Record<string, AccessPermission>> = {
   editFile: 'file.write', patchFile: 'file.write', describeCallHistory: 'file.read', runCommand: 'process.execute', listTerminals: 'process.execute', listShells: 'process.execute',
   deleteCallHistory: 'runtime.manage', listAllowedParent: 'project.write', validateWorkspacePaths: 'project.write', openInFileManager: 'project.read', chooseWorkspaceFolder: 'project.write'
 }
-interface GrantLease { readonly id: string; readonly scope: string; readonly epoch: number; readonly authority?: RunAuthority; readonly permission: AccessPermission; readonly projectId: string; expiresAt: number }
+interface GrantLease {
+  readonly id: string
+  readonly scope: string
+  readonly epoch: number
+  readonly authority?: RunAuthority
+  readonly permission: AccessPermission
+  readonly projectId: string
+  expiresAt: number
+  readonly activeCalls: Set<AbortController>
+  timer: ReturnType<typeof setInterval> | undefined
+  renewing: boolean
+}
+
+const TERMINAL_CAPABILITIES = new Set(['list_terminals', 'terminal_command_run', 'terminal_interact', 'terminal_read'])
 
 export class ExecutorClient implements CapabilityAdapter {
   readonly id = 'executor'
@@ -79,6 +92,7 @@ export class ExecutorClient implements CapabilityAdapter {
   #executorBootId = ''
   #protectedPaths: readonly string[] = []
   #protectedDirectories: readonly string[] = []
+  #protectedDigest = ''
   #validator: AuthorityValidator | undefined
   readonly #leases = new Map<string, GrantLease>()
   readonly #scopes = new Map<string, number>()
@@ -134,6 +148,7 @@ export class ExecutorClient implements CapabilityAdapter {
       }
       adapter.#protectedPaths = [...files]
       adapter.#protectedDirectories = [...directories]
+      adapter.#protectedDigest = createHash('sha256').update(JSON.stringify([adapter.#protectedPaths, adapter.#protectedDirectories])).digest('hex')
     }
     await adapter.#loadCredential()
     return adapter
@@ -141,12 +156,21 @@ export class ExecutorClient implements CapabilityAdapter {
 
   close(): void {
     this.#lifetime.abort()
-    this.#leases.clear()
+    this.#clearLeases()
     this.#client.close()
   }
 
+  #clearLeases(scope?: string): void {
+    for (const [key, lease] of this.#leases) {
+      if (scope !== undefined && lease.scope !== scope) continue
+      if (lease.timer !== undefined) clearInterval(lease.timer)
+      lease.timer = undefined
+      this.#leases.delete(key)
+    }
+  }
+
   async revokeScope(clientId: string, epoch: number): Promise<Json> {
-    for (const [key, lease] of this.#leases) if (lease.scope === clientId) this.#leases.delete(key)
+    this.#clearLeases(clientId)
     await this.#ensurePair()
     const response = await this.#rawCall('revokeScope', { scope_id: clientId, scope_epoch: epoch }, 5000)
     this.#scopes.set(clientId, Math.max(this.#scopes.get(clientId) ?? 0, epoch))
@@ -256,7 +280,7 @@ export class ExecutorClient implements CapabilityAdapter {
       const image = object(await call('viewImage', { ...common, path: string(input.path) }, 30000, invocation.signal))
       const bytes = Buffer.from(string(image.data), 'base64')
       return { contentFormat: 'structured', capture: 'complete', content: { structured_content: { path: string(input.path), media_type: string(image.media_type), size_bytes: bytes.length } },
-        artifacts: [{ name: string(input.path).split(/[\\/]/).pop() ?? 'image', mediaType: string(image.media_type), bytes }] }
+        artifacts: [{ name: string(input.path).split(/[\\/]/).pop() || 'image', mediaType: string(image.media_type), bytes }] }
     }
     if (capabilityId === 'edit_file') {
       const edits = input.edits === undefined ? [] : editEntries(input.edits)
@@ -278,6 +302,7 @@ export class ExecutorClient implements CapabilityAdapter {
         ...common, ...options, case_insensitive: case_sensitive === false,
         include: [...(input.include ?? []), ...(typeof glob === 'string' ? [glob] : glob ?? [])]
       }, 30000, invocation.signal))
+      if (!Array.isArray(response.matches)) fail('EXECUTOR_PROTOCOL_ERROR', 503, 'Invalid grep matches response.')
       const matches = (response.matches as Json[]).map(entry => {
         const { path, line, text, context, column, count } = object(entry)
         if (response.output_mode === 'files') return { path }
@@ -287,7 +312,7 @@ export class ExecutorClient implements CapabilityAdapter {
       return result(jsonValue({ ...response, matches }))
     }
     const context = executorAuthority.getStore()
-    if (context) {
+    if (context && TERMINAL_CAPABILITIES.has(capabilityId)) {
       return executeTerminal(invocation, worker, (method, request, signal) => executorAuthority.run(context, () =>
         call(method, { ...common, ...request }, 35000, signal)))
     }
@@ -322,19 +347,32 @@ export class ExecutorClient implements CapabilityAdapter {
     const scope = current?.clientId ?? `core-service:${coreBootId}`, epoch = current?.policyRevision ?? 0
     const fullAccess = request.full_access === true
     if (fullAccess && current && !authorityAllows(current, 'host.full_access', projectId || undefined)) fail('PERMISSION_DENIED', 403, 'Host-wide access is not authorized.')
-    const grantRequest = { scope_id: scope, scope_epoch: epoch, run_id: invocation?.runId ?? `direct:${scope}`, project_id: projectId,
-      task_id: invocation?.taskId ?? (typeof request.task_id === 'string' ? request.task_id : metadataValue(audit, 'x-lens-task-id')),
-      agent_id: invocation?.agentId ?? metadataValue(audit, 'x-lens-agent-id'), workspace_id: invocation?.workspaceId ?? (typeof request.workspace_id === 'string' ? request.workspace_id : metadataValue(audit, 'x-lens-workspace-id')),
-      workspace_paths: invocation?.workspacePaths ?? (Array.isArray(request.workspace_paths) ? request.workspace_paths : []),
-      allowed_actions: [method.charAt(0).toUpperCase() + method.slice(1)], full_access: fullAccess, core_boot_id: coreBootId,
+    const protectedFamilies = this.endpoint.sharedFilesystem === true
+      ? [this.config.current.config.persistence?.eventLog?.path, this.config.current.config.observability?.logs?.path]
+        .filter((path): path is string => typeof path === 'string').map(path => resolve(this.config.root, path))
+      : []
+    const workspacePaths = invocation?.workspacePaths ?? (Array.isArray(request.workspace_paths) ? request.workspace_paths : [])
+    const runId = invocation?.runId ?? `direct:${scope}`
+    const taskId = invocation?.taskId ?? (typeof request.task_id === 'string' ? request.task_id : metadataValue(audit, 'x-lens-task-id'))
+    const agentId = invocation?.agentId ?? metadataValue(audit, 'x-lens-agent-id')
+    const workspaceId = invocation?.workspaceId ?? (typeof request.workspace_id === 'string' ? request.workspace_id : metadataValue(audit, 'x-lens-workspace-id'))
+    const allowedAction = method.charAt(0).toUpperCase() + method.slice(1)
+    const grantRequest = {
+      scope_id: scope, scope_epoch: epoch, run_id: runId, project_id: projectId,
+      task_id: taskId, agent_id: agentId, workspace_id: workspaceId,
+      workspace_paths: workspacePaths, allowed_actions: [allowedAction], full_access: fullAccess, core_boot_id: coreBootId,
       protected_paths: this.#protectedPaths, protected_directories: this.#protectedDirectories,
-      protected_file_families: this.endpoint.sharedFilesystem === true
-        ? [this.config.current.config.persistence?.eventLog?.path, this.config.current.config.observability?.logs?.path]
-          .filter((path): path is string => typeof path === 'string').map(path => resolve(this.config.root, path)) : [] }
-    const key = JSON.stringify(grantRequest)
+      protected_file_families: protectedFamilies
+    }
+    const key = JSON.stringify([scope, epoch, runId, projectId, taskId, agentId, workspaceId, workspacePaths, allowedAction, fullAccess, this.#protectedDigest, protectedFamilies])
     let lease = this.#leases.get(key)
     if (!lease || lease.expiresAt <= performance.now() + 5000) {
-      for (const [cachedKey, cached] of this.#leases) if (cached.expiresAt <= performance.now()) this.#leases.delete(cachedKey)
+      for (const [cachedKey, cached] of this.#leases) {
+        if (cached.expiresAt <= performance.now() && cached.activeCalls.size === 0) {
+          if (cached.timer !== undefined) clearInterval(cached.timer)
+          this.#leases.delete(cachedKey)
+        }
+      }
       if (this.#scopes.get(scope) !== epoch) {
         await this.#rawCall('revokeScope', { scope_id: scope, scope_epoch: epoch }, 5000, signal)
         this.#scopes.set(scope, Math.max(this.#scopes.get(scope) ?? 0, epoch))
@@ -344,7 +382,7 @@ export class ExecutorClient implements CapabilityAdapter {
       try { installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, ttl_ms: 25000 }, 5000, signal)) }
       catch (error) {
         if (!(error instanceof ExecutorCallError) || !/EXECUTOR_BOOT_CHANGED|SCOPE_NOT_SYNCHRONIZED/u.test(error.message)) throw error
-        this.#scopes.clear(); this.#leases.clear()
+        this.#scopes.clear(); this.#clearLeases()
         const identity = object(await this.#rawCall('identity', {}, 5000, signal))
         this.#executorBootId = string(identity.executor_boot_id)
         if (current) checkAuthority(current)
@@ -353,41 +391,67 @@ export class ExecutorClient implements CapabilityAdapter {
         sentAt = performance.now()
         installed = object(await this.#rawCall('installGrant', { ...grantRequest, executor_boot_id: this.#executorBootId, ttl_ms: 25000 }, 5000, signal))
       }
-      lease = { id: string(installed.grant_id), scope, epoch, ...(current === undefined ? {} : { authority: current }), permission, projectId, expiresAt: grantDeadline(sentAt, installed.ttl_ms) }
+      if (lease?.timer !== undefined && lease.activeCalls.size === 0) {
+        clearInterval(lease.timer)
+        lease.timer = undefined
+      }
+      lease = {
+        id: string(installed.grant_id), scope, epoch, ...(current === undefined ? {} : { authority: current }),
+        permission, projectId, expiresAt: grantDeadline(sentAt, installed.ttl_ms),
+        activeCalls: new Set(), timer: undefined, renewing: false
+      }
       this.#leases.set(key, lease)
     }
     const metadata = audit?.clone() ?? new grpc.Metadata()
     metadata.set('x-lens-grant-id', lease.id)
     const controller = new AbortController(), combined = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
-    let renewing = false
     const activeLease = lease
-    const timer = setInterval(() => {
-      if (renewing) return
-      renewing = true
-      void (async () => {
-        if (activeLease.authority && checkAuthority(activeLease.authority).policyRevision !== epoch) fail('AUTHORIZATION_CHANGED', 403, 'Execution authority changed.')
-        const sentAt = performance.now()
-        const renewed = object(await this.#rawCall('renewGrant', { grant_id: activeLease.id, scope_epoch: epoch, ttl_ms: 25000 }, 5000, combined))
-        activeLease.expiresAt = grantDeadline(sentAt, renewed.ttl_ms)
-      })().catch((error: unknown) => controller.abort(error)).finally(() => { renewing = false })
-    }, 10000)
-    timer.unref()
+    activeLease.activeCalls.add(controller)
+    if (activeLease.timer === undefined) {
+      activeLease.timer = setInterval(() => {
+        if (activeLease.renewing || activeLease.activeCalls.size === 0) return
+        activeLease.renewing = true
+        void (async () => {
+          if (activeLease.authority && checkAuthority(activeLease.authority).policyRevision !== epoch) {
+            fail('AUTHORIZATION_CHANGED', 403, 'Execution authority changed.')
+          }
+          const sentAt = performance.now()
+          const renewed = object(await this.#rawCall('renewGrant', { grant_id: activeLease.id, scope_epoch: epoch, ttl_ms: 25000 }, 5000, this.#lifetime.signal))
+          activeLease.expiresAt = grantDeadline(sentAt, renewed.ttl_ms)
+        })().catch((error: unknown) => {
+          const fatal = !(error instanceof ExecutorCallError)
+            || error.grpcCode === grpc.status.PERMISSION_DENIED
+            || error.grpcCode === grpc.status.UNAUTHENTICATED
+            || performance.now() >= activeLease.expiresAt - 1000
+          if (fatal) {
+            for (const active of activeLease.activeCalls) active.abort(error)
+          }
+        }).finally(() => { activeLease.renewing = false })
+      }, 10000)
+      activeLease.timer.unref()
+    }
+    const releaseCall = (): void => {
+      activeLease.activeCalls.delete(controller)
+      if (activeLease.activeCalls.size === 0 && activeLease.timer !== undefined) {
+        clearInterval(activeLease.timer)
+        activeLease.timer = undefined
+      }
+      controller.abort()
+    }
     try {
       const response = await this.#rawCall(method, request, timeoutMs, combined, metadata)
       if (current) checkAuthority(current)
       return response
     } catch (error) {
       if (error instanceof ExecutorCallError && ['GRANT_INVALID', 'GRANT_EXPIRED', 'SCOPE_NOT_SYNCHRONIZED'].some(code => error.message === `EXECUTOR_PRE_DISPATCH:${code}`)) {
-        this.#executorBootId = ''; this.#paired = false; this.#scopes.clear(); this.#leases.clear()
-        // Only the Executor's explicit admission-stage marker proves the handler never ran.
-        // The same grant errors can occur after a command has already produced side effects.
+        this.#executorBootId = ''; this.#paired = false; this.#scopes.clear(); this.#clearLeases()
         if (!authorizationRetry) {
-          clearInterval(timer); controller.abort()
+          releaseCall()
           return await this.call(method, request, timeoutMs, signal, audit, true)
         }
       }
       throw error
-    } finally { clearInterval(timer); controller.abort() }
+    } finally { releaseCall() }
   }
 
   #checkAuthority(authority: RunAuthority, permission: AccessPermission, projectId: string): RunAuthority {
@@ -468,7 +532,7 @@ export class ExecutorClient implements CapabilityAdapter {
         call = invoke.call(this.#client, request, metadata, { deadline: Date.now() + timeoutMs }, (error, response) => {
           signal?.removeEventListener('abort', abort)
           if (error !== null) {
-            if (error.code === grpc.status.UNAUTHENTICATED) { this.#paired = false; this.#leases.clear(); this.#scopes.clear() }
+            if (error.code === grpc.status.UNAUTHENTICATED) { this.#paired = false; this.#clearLeases(); this.#scopes.clear() }
             reject(new ExecutorCallError(error.details || error.message, error.code))
           }
           else resolveResult(jsonValue(response))
@@ -568,15 +632,21 @@ async function loadIdentity(path: string): Promise<ExecutorIdentity> {
   try {
     const document = JSON.parse(await readFile(path, 'utf8')) as Readonly<Record<string, unknown>>
     if (typeof document.mac === 'string' && typeof document.hardwareId === 'string') return { mac: document.mac, hardwareId: document.hardwareId }
-  } catch {
-    // The identity file is created below when absent or invalid.
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code !== 'ENOENT') throw error
   }
   const value = {
     mac: [...randomBytes(6)].map((byte) => byte.toString(16).padStart(2, '0')).join(':'),
     hardwareId: randomBytes(16).toString('hex')
   }
   await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flush: true })
+    await rename(temporary, path)
+  } finally {
+    await rm(temporary, { force: true })
+  }
   return value
 }
 

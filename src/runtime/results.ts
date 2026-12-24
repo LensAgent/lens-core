@@ -35,7 +35,7 @@ export async function storeOutput(projectId: string, output: CapabilityOutput, s
   return {
     content: truncated
       ? `${tokenSlice(serialized, 2000, false)}\n\n[... result truncated; full content is stored in artifacts ...]\n\n${tokenSlice(serialized, 500, true)}`
-      : structuredClone(output.content),
+      : output.content,
     artifacts: [...new Set([...artifactIds, ...references])],
     truncated
   }

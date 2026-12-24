@@ -1,6 +1,6 @@
 import { isAbsolute, resolve, sep } from 'node:path'
 import { Ajv, type ValidateFunction } from 'ajv'
-import { jsonRecord } from '../core/codec.js'
+import { digest, jsonRecord } from '../core/codec.js'
 import { fail, type AdapterManifest, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type EffectScope, type Json } from '../core/domain.js'
 import { assertCapabilityManifest, type AdapterTarget } from './manifests.js'
 import { failToolSchema } from './tool-schema-errors.js'
@@ -10,9 +10,6 @@ export interface ResourceClaim {
   readonly mode: 'read' | 'write'
 }
 
-// Everything a Capability needs to name the resources it will touch. Deliberately synchronous and
-// Core-local: claim computation feeds Claim admission, which AGENTS.md requires to sit in the same
-// critical section as the QUEUED -> EXECUTING CAS, so it must not do I/O.
 export interface ClaimContext {
   readonly projectId: string
   readonly workspaceId: string
@@ -32,25 +29,36 @@ export interface RegisteredCapability {
 interface Entry extends RegisteredCapability {
   readonly validate: ValidateFunction
   readonly validateOutput?: ValidateFunction
+  readonly inputSchemaDigest: string
 }
 
 export class CapabilityRegistry {
   readonly #entries = new Map<string, Entry>()
   readonly #ajv = new Ajv({ allErrors: true, strict: false })
+  #version = 0
 
   constructor(readonly target: AdapterTarget, readonly disabledSkill: (capabilityId: string) => boolean = () => false) {}
+
+  get version(): number { return this.#version }
 
   register(capability: RegisteredCapability): void {
     if (this.#entries.has(capability.definition.id)) fail('CAPABILITY_DUPLICATE', 503, `Capability ${capability.definition.id} is already registered.`)
     this.#entries.set(capability.definition.id, this.#compile(capability))
+    this.#version++
   }
 
   #compile(capability: RegisteredCapability): Entry {
     assertCapabilityManifest(capability.manifest, capability.definition, this.target)
+    // Isolate untrusted MCP schemas in a dedicated Ajv instance so colliding $id values
+    // cannot poison built-in or other adapters' schema registries.
+    const compiler = capability.definition.adapterId.startsWith('mcp:')
+      ? new Ajv({ allErrors: true, strict: false })
+      : this.#ajv
     return {
       ...capability,
-      validate: this.#ajv.compile(capability.definition.inputSchema),
-      ...(capability.definition.outputSchema === undefined ? {} : { validateOutput: this.#ajv.compile(capability.definition.outputSchema) })
+      validate: compiler.compile(capability.definition.inputSchema),
+      ...(capability.definition.outputSchema === undefined ? {} : { validateOutput: compiler.compile(capability.definition.outputSchema) }),
+      inputSchemaDigest: digest(capability.definition.inputSchema)
     }
   }
 
@@ -64,7 +72,20 @@ export class CapabilityRegistry {
     return () => {
       this.#entries.clear()
       for (const [id, entry] of next) this.#entries.set(id, entry)
+      this.#version++
     }
+  }
+
+  replaceKind(kind: NonNullable<CapabilityDefinition['kind']>, capabilities: readonly RegisteredCapability[]): void {
+    const next = new Map([...this.#entries].filter(([, entry]) => entry.definition.kind !== kind))
+    for (const capability of capabilities) {
+      if (capability.definition.kind !== kind) fail('ADAPTER_INCOMPATIBLE', 503, 'Replacement Capability kind mismatch.')
+      if (next.has(capability.definition.id)) fail('CAPABILITY_DUPLICATE', 503, `Capability ${capability.definition.id} is already registered.`)
+      next.set(capability.definition.id, this.#compile(capability))
+    }
+    this.#entries.clear()
+    for (const [id, entry] of next) this.#entries.set(id, entry)
+    this.#version++
   }
 
   list(): readonly CapabilityDefinition[] {
@@ -81,15 +102,6 @@ export class CapabilityRegistry {
     return !this.disabledSkill(capabilityId) && this.#entries.get(capabilityId)?.available?.() !== false
   }
 
-  /**
-   * `CAP-01` `CapabilityCatalogEntry`: the documented, safe projection of the Registry.
-   *
-   * The Route used to return the internal `CapabilityDefinition` instead, which both used
-   * camelCase names the contract does not define -- so a client reading `capability_id`,
-   * `short_description` or `load_mode` got nothing -- and published the adapter id, the input JSON
-   * Schema and the output limit, none of which the catalog entry contains. Ordering follows 02A:
-   * `kind`, then `capability_id`, then `definition_version`.
-   */
   catalog(): readonly Readonly<Record<string, Json>>[] {
     return [...this.#entries.values()]
       .filter(entry => !this.disabledSkill(entry.definition.id) && entry.available?.() !== false)
@@ -98,8 +110,6 @@ export class CapabilityRegistry {
         kind: entry.definition.kind ?? 'tool',
         name: entry.definition.title,
         short_description: entry.definition.description,
-        // The definition carries no hint list; an empty array states that rather than inventing
-        // tokens that would then rank search results.
         search_hints: [] as readonly string[],
         load_mode: entry.definition.loadMode,
         model_surfaces: entry.definition.promptText === undefined
@@ -118,30 +128,27 @@ export class CapabilityRegistry {
   }
 
   removeKind(kind: NonNullable<CapabilityDefinition['kind']>): void {
+    let removed = false
     for (const [capabilityId, entry] of this.#entries) {
-      if (entry.definition.kind === kind) this.#entries.delete(capabilityId)
+      if (entry.definition.kind === kind) {
+        this.#entries.delete(capabilityId)
+        removed = true
+      }
     }
+    if (removed) this.#version++
   }
 
-  /**
-   * The manifests that make up the runtime contract.
-   *
-   * Workspace Skills are excluded deliberately. They are Project-local file content, so including
-   * them made `runtime_contract_digest` -- which `/health/ready` publishes with no Project scope --
-   * depend on which Project was asked. Two Projects with different Skills then reported different
-   * values for the same global field, and the handshake check comparing readiness against
-   * `subscription.ready` could never pass for a Project whose Skills differed from the default
-   * one's: a permanent resync loop rather than a transient mismatch. A changed Skill is still
-   * visible through `project_capabilities_digest` and Project-scoped Snapshot invalidation.
-   */
   contractManifests(): readonly AdapterManifest[] {
     const contract = new Set(this.list().filter((definition) => definition.kind !== 'skill').map((definition) => definition.id))
     return this.manifests().filter((manifest) => manifest.capabilities.every((capability) => contract.has(capability)))
   }
 
-
   get(capabilityId: string): CapabilityDefinition {
     return this.#entry(capabilityId).definition
+  }
+
+  inputSchemaDigest(capabilityId: string): string {
+    return this.#entry(capabilityId).inputSchemaDigest
   }
 
   find(capabilityId: string): CapabilityDefinition | undefined {
@@ -157,8 +164,6 @@ export class CapabilityRegistry {
       .map(({ entry }) => entry)
   }
 
-  // Any failure to work out the resources falls back to a global write claim: AGENTS.md requires the
-  // conservative answer when concurrency safety cannot be determined.
   claims(capabilityId: string, context: ClaimContext): readonly ResourceClaim[] {
     const entry = this.#validated(capabilityId, context.arguments)
     try {
@@ -232,19 +237,6 @@ export function claimsConflict(left: readonly ResourceClaim[], right: readonly R
   return false
 }
 
-// Two resources overlap when a Call touching one can affect the other. '*' covers everything.
-//
-// Filesystem resources overlap when either contains the other: a Call claiming a directory --
-// terminal_command_run's cwd, or glob/grep over a Workspace root -- must conflict with one claiming a
-// file inside it, even though the strings differ. Exact string equality missed that entirely, so a
-// command running in a directory could execute in parallel with a write to a file under it.
-//
-// Non-path resources (`network`, `mcp:<id>`, `agent:<id>`) only ever match exactly; prefix logic there
-// would make `mcp:a` collide with `mcp:ab`.
-//
-// This is the "父子目录重叠" rule from 05 调用、执行和 Result. It can only add conflicts, never hide
-// one, which is the direction AGENTS.md requires when concurrency safety is uncertain -- at the cost
-// of serializing a Workspace-wide grep against any write in that Workspace.
 function resourcesOverlap(left: string, right: string): boolean {
   if (left === '*' || right === '*') return true
   const first = fileKey(left)
@@ -253,9 +245,6 @@ function resourcesOverlap(left: string, right: string): boolean {
   return first === second || contains(first, second) || contains(second, first)
 }
 
-// Case folded wherever the platform's filesystem is case-insensitive, so /ws/A.ts and /ws/a.ts are one
-// resource on Windows and macOS but two on Linux. Folding can only add conflicts, so a case-sensitive
-// volume on macOS loses parallelism rather than safety.
 function fileKey(resource: string): string | undefined {
   if (!isAbsolute(resource)) return undefined
   const normalized = resolve(resource)

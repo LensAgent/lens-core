@@ -18,7 +18,8 @@ export async function listProviderModels(provider: Provider, signal?: AbortSigna
   }
   url.pathname = `${url.pathname.replace(/\/+$/u, '')}/models`
   const headers = new Headers(provider.options.headers)
-  const credential = resolveSecret(provider.options.apiKey) ?? (provider.adapter === '@ai-sdk/openai' ? process.env.OPENAI_API_KEY : undefined)
+  const isOfficialOpenAi = provider.options.baseURL === undefined || url.origin === 'https://api.openai.com'
+  const credential = resolveSecret(provider.options.apiKey) ?? (provider.adapter === '@ai-sdk/openai' && isOfficialOpenAi ? process.env.OPENAI_API_KEY : undefined)
   if (credential !== undefined && credential.length > 0) headers.set('authorization', `Bearer ${credential}`)
   if (provider.adapter === '@ai-sdk/openai' && !headers.has('authorization')) fail('MODEL_CREDENTIAL_MISSING', 503, 'The Provider credential is not configured.')
   const value = await readCatalogJson(url, headers, signal, fetcher)

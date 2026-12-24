@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { Client } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
-import { fail, LensError, type ArtifactOutput, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
+import { fail, LensError, type ArtifactOutput, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput, type Json } from '../core/domain.js'
+import { componentIdentity } from '../core/identity.js'
 import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
-import { componentIdentity } from '../core/identity.js'
 
 const protocolVersion = '2026-07-28'
+const MAX_MCP_TOOLS = 4096
+const MAX_MCP_CATALOG_BYTES = 16 * 1024 * 1024
+const MAX_MCP_SCHEMA_BYTES = 256 * 1024
 
 interface McpTool {
   readonly name: string
@@ -48,7 +51,7 @@ export class McpClient {
       const result = object(await this.request('tools/list', cursor === undefined ? {} : { cursor }, signal))
       if (!Array.isArray(result.tools)) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned an invalid tools/list result.`)
       catalogBytes += Buffer.byteLength(JSON.stringify(result.tools))
-      if (cursors.size >= 128 || tools.length + result.tools.length > 4096 || catalogBytes > 16 * 1024 * 1024) {
+      if (cursors.size >= 128 || tools.length + result.tools.length > MAX_MCP_TOOLS || catalogBytes > MAX_MCP_CATALOG_BYTES) {
         fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} exceeded the tool catalog limit.`)
       }
       tools.push(...result.tools.map(tool))
@@ -99,9 +102,6 @@ export class McpClient {
               ...object(params),
               _meta: {
                 'io.modelcontextprotocol/protocolVersion': protocolVersion,
-                // Read from the installed package metadata rather than repeated here. A literal
-                // was pinned to 0.1.0 and told every MCP server the wrong version from the first
-                // release onwards, because nothing makes a hand-copied version follow a bump.
                 'io.modelcontextprotocol/clientInfo': { name: 'Lens', version: componentIdentity().softwareVersion },
                 'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {}, url: {} } }
               }
@@ -112,8 +112,23 @@ export class McpClient {
         if (signal?.aborted === true) throw signal.reason
         fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} could not be reached.`, { cause: error instanceof Error ? error.message : String(error) })
       }
-      const document = await boundedEnvelope(response, this.config.outputLimitBytes ?? 1048576, id)
-      if (document === undefined || document.jsonrpc !== '2.0' || document.id !== id) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned an invalid JSON-RPC response.`)
+      const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
+      if (!response.ok && !contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+        await response.body?.cancel().catch(() => undefined)
+        fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} returned HTTP ${response.status}.`)
+      }
+      let document: Record<string, unknown> | undefined
+      try {
+        document = await boundedEnvelope(response, this.config.outputLimitBytes ?? 1048576, id)
+      } catch (error) {
+        if (error instanceof LensError) throw error
+        if (signal?.aborted === true) throw signal.reason
+        fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} response failed or timed out.`, { cause: error instanceof Error ? error.message : String(error) })
+      }
+      if (document === undefined || document.jsonrpc !== '2.0' || document.id !== id) {
+        if (!response.ok) fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} returned HTTP ${response.status}.`)
+        fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned an invalid JSON-RPC response.`)
+      }
       if (document.error !== undefined) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned a JSON-RPC error.`, { error: jsonValue(document.error) })
       if (!response.ok) fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} returned HTTP ${response.status}.`)
       if (!Object.hasOwn(document, 'result')) fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} returned no result.`)
@@ -149,7 +164,9 @@ class StdioMcpClient implements McpConnection {
     const timeout = this.config.timeoutMs ?? 30000
     const deadline = AbortSignal.timeout(timeout)
     try { await this.#client.connect(this.#transport, { timeout, signal: signal === undefined ? deadline : AbortSignal.any([signal, deadline]) }) }
-    catch { fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} could not start or initialize.`) }
+    catch (error) {
+      fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} could not start or initialize.`, { cause: error instanceof Error ? error.message.slice(0, 256) : String(error).slice(0, 256) })
+    }
   }
 
   async discover(signal?: AbortSignal): Promise<readonly McpTool[]> {
@@ -157,11 +174,15 @@ class StdioMcpClient implements McpConnection {
     const deadline = AbortSignal.timeout(timeout)
     try {
       const result = await this.#client.listTools(undefined, { timeout, signal: signal === undefined ? deadline : AbortSignal.any([signal, deadline]) })
+      if (result.tools.length > MAX_MCP_TOOLS || Buffer.byteLength(JSON.stringify(result.tools)) > MAX_MCP_CATALOG_BYTES) {
+        fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} exceeded the tool catalog limit.`)
+      }
       return result.tools.map(tool).sort((left, right) => left.name.localeCompare(right.name))
-    } catch {
+    } catch (error) {
+      if (error instanceof LensError) throw error
       if (signal?.aborted === true) throw signal.reason
       if (deadline.aborted) fail('MCP_SERVER_UNAVAILABLE', 502, `MCP server ${this.id} discovery timed out.`)
-      fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} discovery failed.`)
+      fail('MCP_PROTOCOL_ERROR', 502, `MCP server ${this.id} discovery failed.`, { cause: error instanceof Error ? error.message.slice(0, 256) : String(error).slice(0, 256) })
     }
   }
 
@@ -184,6 +205,7 @@ class StdioMcpClient implements McpConnection {
 export class McpPool {
   readonly #clients = new Map<string, StdioMcpClient>()
   readonly #configs = new Map<string, McpConfig>()
+  readonly #connecting = new Map<string, Promise<readonly RegisteredCapability[]>>()
   readonly #refreshes = new Map<string, Promise<number>>()
   readonly #dirty = new Set<string>()
   readonly #lifetime = new AbortController()
@@ -192,10 +214,19 @@ export class McpPool {
   #closed = false
   constructor(readonly root: string) {}
 
-  async capabilities(serverId: string, config: McpConfig): Promise<readonly RegisteredCapability[]> {
-    this.#configs.set(serverId, config)
+  capabilities(serverId: string, config: McpConfig): Promise<readonly RegisteredCapability[]> {
+    const previous = this.#connecting.get(serverId) ?? Promise.resolve(undefined)
+    const operation = previous.then(() => this.#connectServer(serverId, config), () => this.#connectServer(serverId, config))
+    this.#connecting.set(serverId, operation)
+    return operation.finally(() => {
+      if (this.#connecting.get(serverId) === operation) this.#connecting.delete(serverId)
+    })
+  }
+
+  async #connectServer(serverId: string, config: McpConfig): Promise<readonly RegisteredCapability[]> {
     if (config.transport !== 'stdio') {
       const result = await mcpCapabilities(serverId, config, new McpClient(serverId, config), this.#lifetime.signal)
+      this.#configs.set(serverId, config)
       const previous = this.#clients.get(serverId)
       this.#clients.delete(serverId)
       await previous?.close()
@@ -206,6 +237,7 @@ export class McpPool {
       await client.connect(this.#lifetime.signal)
       const result = await mcpCapabilities(serverId, config, client, this.#lifetime.signal)
       this.#lifetime.signal.throwIfAborted()
+      this.#configs.set(serverId, config)
       const previous = this.#clients.get(serverId)
       this.#clients.set(serverId, client)
       await previous?.close()
@@ -264,7 +296,7 @@ export class McpPool {
   async close(): Promise<void> {
     this.#closed = true
     this.#lifetime.abort(new Error('MCP pool closed.'))
-    await Promise.allSettled(this.#refreshes.values())
+    await Promise.allSettled([...this.#refreshes.values(), ...this.#connecting.values()])
     const clients = [...this.#clients.values()]
     this.#clients.clear()
     await Promise.all(clients.map(client => client.close()))
@@ -328,10 +360,14 @@ function callResult(value: unknown): Json {
 
 function tool(value: unknown): McpTool {
   const source = object(value)
+  const name = string(source.name)
+  if (name.length > 128 || /[\0\r\n/\\]/u.test(name)) {
+    fail('MCP_PROTOCOL_ERROR', 502, 'MCP tool name is invalid.')
+  }
   return {
-    name: string(source.name),
-    ...(typeof source.title === 'string' ? { title: source.title } : {}),
-    ...(typeof source.description === 'string' ? { description: source.description } : {}),
+    name,
+    ...(typeof source.title === 'string' ? { title: source.title.slice(0, 256) } : {}),
+    ...(typeof source.description === 'string' ? { description: source.description.slice(0, 4096) } : {}),
     inputSchema: schema(source.inputSchema),
     ...(source.outputSchema === undefined ? {} : { outputSchema: schema(source.outputSchema) })
   }
@@ -345,8 +381,10 @@ function output(value: Json): CapabilityOutput {
   const artifacts: ArtifactOutput[] = []
   for (const [index, candidate] of result.content.entries()) {
     const block = object(candidate)
-    if (block.type === 'text') text.push(string(block.text))
-    else if (block.type === 'image' || block.type === 'audio') artifacts.push(binaryArtifact(block, `mcp-${block.type}-${index}`))
+    if (block.type === 'text') {
+      if (typeof block.text !== 'string') fail('MCP_PROTOCOL_ERROR', 502, 'MCP text block must be a string.')
+      text.push(block.text)
+    } else if (block.type === 'image' || block.type === 'audio') artifacts.push(binaryArtifact(block, `mcp-${block.type}-${index}`))
     else if (block.type === 'resource_link') links.push(jsonValue(block))
     else if (block.type === 'resource') {
       const resource = object(block.resource)
@@ -396,7 +434,7 @@ async function boundedEnvelope(response: Response, limit: number, id: string): P
   const reader: ReadableStreamDefaultReader<Uint8Array> | undefined = response.body?.getReader()
   if (reader === undefined) return undefined
   const decoder = new TextDecoder()
-  const sse = response.headers.get('content-type')?.includes('text/event-stream') === true
+  const sse = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') === true
   let received = 0
   let source = ''
   let trailingCr = ''
@@ -414,13 +452,22 @@ async function boundedEnvelope(response: Response, limit: number, id: string): P
         while ((end = source.indexOf('\n\n')) >= 0) {
           const block = source.slice(0, end)
           source = source.slice(end + 2)
-          for (const data of sseData(block)) {
+          const data = sseBlockData(block)
+          if (data !== undefined) {
             const document = parseEnvelope(data)
             if (document.id === id) return document
           }
         }
       }
-      if (done) return sse ? undefined : parseEnvelope(source)
+      if (done) {
+        if (!sse) return parseEnvelope(source)
+        const trailing = sseBlockData(source)
+        if (trailing !== undefined) {
+          const document = parseEnvelope(trailing)
+          if (document.id === id) return document
+        }
+        return undefined
+      }
     }
   } finally {
     try { await reader.cancel() } catch { /* A failed/aborted stream is already closed. */ }
@@ -428,11 +475,9 @@ async function boundedEnvelope(response: Response, limit: number, id: string): P
   }
 }
 
-function sseData(source: string): readonly string[] {
-  return source.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n\n').flatMap((block) => {
-    const data = block.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart())
-    return data.length === 0 ? [] : [data.join('\n')]
-  })
+function sseBlockData(block: string): string | undefined {
+  const data = block.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart())
+  return data.length === 0 ? undefined : data.join('\n')
 }
 
 function parseEnvelope(source: string): Readonly<Record<string, unknown>> {
@@ -449,7 +494,11 @@ function object(value: unknown): Readonly<Record<string, unknown>> {
 }
 
 function schema(value: unknown): Readonly<Record<string, Json>> {
-  return object(jsonValue(value)) as Readonly<Record<string, Json>>
+  const normalized = object(jsonValue(value)) as Readonly<Record<string, Json>>
+  if (Buffer.byteLength(JSON.stringify(normalized)) > MAX_MCP_SCHEMA_BYTES) {
+    fail('MCP_PROTOCOL_ERROR', 502, 'MCP tool schema exceeds 256 KiB.')
+  }
+  return normalized
 }
 
 function string(value: unknown): string {
@@ -460,6 +509,12 @@ function string(value: unknown): string {
 function jsonValue(value: unknown): Json {
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number') return value
   if (Array.isArray(value)) return value.map(jsonValue)
-  if (typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, jsonValue(entry)]))
+  if (typeof value === 'object') {
+    const out: Record<string, Json> = {}
+    for (const [key, entry] of Object.entries(value)) {
+      Object.defineProperty(out, key, { value: jsonValue(entry), enumerable: true, configurable: true, writable: true })
+    }
+    return out
+  }
   fail('MCP_PROTOCOL_ERROR', 502, 'MCP returned a non-JSON value.')
 }

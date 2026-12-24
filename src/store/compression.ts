@@ -23,13 +23,18 @@ export function compressBytesAsync(data: Uint8Array, maxInputLength = MAX_DATABA
   })
 }
 
+function windowLogMax(maxOutputLength: number): number {
+  return Math.min(27, Math.max(23, Math.ceil(Math.log2(Math.max(1024, maxOutputLength)))))
+}
+
 export function decompressBytesAsync(data: Uint8Array, maxOutputLength: number): Promise<Buffer> {
   if (!Number.isSafeInteger(maxOutputLength) || maxOutputLength < 1) return Promise.reject(new RangeError('The decompression limit must be a positive safe integer.'))
   const frame = new ZstdFrameValidator()
   frame.push(data)
   frame.finish()
   return new Promise((resolve, reject) => {
-    zstdDecompress(data, { maxOutputLength }, (error, result) => { if (error !== null) reject(error); else resolve(result) })
+    zstdDecompress(data, { maxOutputLength, params: { [constants.ZSTD_d_windowLogMax]: windowLogMax(maxOutputLength) } },
+      (error, result) => { if (error !== null) reject(error); else resolve(result) })
   })
 }
 
@@ -38,7 +43,7 @@ export function decompressBytes(data: Uint8Array, maxOutputLength: number): Buff
   const frame = new ZstdFrameValidator()
   frame.push(data)
   frame.finish()
-  return zstdDecompressSync(data, { maxOutputLength })
+  return zstdDecompressSync(data, { maxOutputLength, params: { [constants.ZSTD_d_windowLogMax]: windowLogMax(maxOutputLength) } })
 }
 
 /**

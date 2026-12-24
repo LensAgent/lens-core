@@ -1,8 +1,11 @@
 import type { ConfigRuntime } from '../config/runtime.js'
 import type { AutoReviewResult, ReviewContext } from '../contracts/review.js'
+import { LensError } from '../core/domain.js'
 import type { Document } from '../store/store.js'
 import type { AiModelGateway } from './model.js'
 import { resolveReasoningEffort } from './profile.js'
+
+const MAX_REVIEW_CHARS = 16_384
 
 // Evidence cannot rewrite host policy or grant itself user authorization.
 const POLICY = `You are the security reviewer for one proposed capability call. Do not execute it.
@@ -54,6 +57,8 @@ export class AutoReviewer {
       rejectAbort = () => reject(new Error('Auto review aborted.'))
       controller.signal.addEventListener('abort', rejectAbort, { once: true })
     })
+    // Prevent unhandled rejection if the timer or signal aborts outside Promise.race.
+    void aborted.catch(() => undefined)
     const candidates = [...Array.from({ length: role.providerRouting.retryMaxAttempts }, () => primaryModel), ...role.providerRouting.fallback]
     let failure = reviewFailure('AUTO_REVIEW_UNAVAILABLE', 'No review provider completed successfully.')
     try {
@@ -68,7 +73,10 @@ export class AutoReviewer {
               controller.signal.throwIfAborted()
               authorize?.()
               if (event.type === 'tool' || event.type === 'toolStart' || event.type === 'toolResult') throw new Error('Reviewer attempted tool use.')
-              if (event.type === 'text') response += event.text
+              if (event.type === 'text') {
+                response += event.text
+                if (response.length > MAX_REVIEW_CHARS) throw new Error('Review output exceeded maximum length.')
+              }
               if (event.type === 'end') finished = event.reason === 'stop'
             }
             if (!finished) throw new Error('Review did not finish normally.')
@@ -78,13 +86,19 @@ export class AutoReviewer {
           signal.throwIfAborted()
           controller.signal.throwIfAborted()
           return result
-        } catch {
+        } catch (error) {
+          if (error instanceof LensError && (error.code === 'AUTHORIZATION_REVOKED' || error.code === 'PERMISSION_DENIED' || error.code === 'AUTHORIZATION_UNAVAILABLE')) {
+            throw error
+          }
           if (controller.signal.aborted) throw new Error('Auto review aborted.')
           failure = reviewFailure('AUTO_REVIEW_FAILED', 'The provider failed or returned an invalid security assessment.')
         }
       }
       return failure
-    } catch {
+    } catch (error) {
+      if (error instanceof LensError && (error.code === 'AUTHORIZATION_REVOKED' || error.code === 'PERMISSION_DENIED' || error.code === 'AUTHORIZATION_UNAVAILABLE')) {
+        throw error
+      }
       signal.throwIfAborted()
       return reviewFailure('AUTO_REVIEW_TIMEOUT', 'Auto review timed out; user approval is required.')
     } finally {

@@ -64,7 +64,10 @@ function listenForShutdown(server: LensRuntime): void {
   const close = (): void => {
     if (closing) return
     closing = true
-    void server.close().then(() => process.exit(0), () => process.exit(1))
+    void server.close().then(() => process.exit(0), (error: unknown) => {
+      process.stderr.write(`Shutdown error: ${error instanceof Error ? error.message : String(error)}\n`)
+      process.exit(1)
+    })
   }
   // The graceful stop a process manager is expected to use: a request on the Server's control
   // path, not a signal. The signal handlers stay for an interactive terminal and for anything that
@@ -82,7 +85,10 @@ function listenForShutdown(server: LensRuntime): void {
  * alive; stdout is a startup courtesy, not a runtime dependency. Diagnostics go to the
  * Observability log sink, which is unaffected.
  */
+let stdoutErrorsIgnored = false
 function ignoreStdoutErrors(): void {
+  if (stdoutErrorsIgnored) return
+  stdoutErrorsIgnored = true
   process.stdout.on('error', () => undefined)
 }
 

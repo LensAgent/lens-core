@@ -6,6 +6,7 @@ interface Lease {
   readonly stepId: string | null
   readonly claims: readonly ResourceClaim[]
   readonly controller: AbortController
+  readonly cleanup: () => void
 }
 
 export interface SchedulerLimits {
@@ -32,17 +33,17 @@ export class Scheduler {
   async acquire(callId: string, adapterId: string, stepId: string | null, claims: readonly ResourceClaim[], start: () => void, signal?: AbortSignal): Promise<AbortSignal> {
     while (!this.#closed) {
       signal?.throwIfAborted()
-      const controller = this.#tryAcquire(callId, adapterId, stepId, claims)
-      if (controller !== null) {
+      const lease = this.#tryAcquire(callId, adapterId, stepId, claims, signal)
+      if (lease !== null) {
         try {
           start()
         } catch (error) {
+          lease.cleanup()
           this.#leases.delete(callId)
           this.#wake()
           throw error
         }
-        signal?.addEventListener('abort', () => controller.abort(signal.reason), { once: true })
-        return controller.signal
+        return lease.controller.signal
       }
       await new Promise<void>((resolve) => {
         const wake = (): void => {
@@ -59,7 +60,10 @@ export class Scheduler {
   }
 
   release(callId: string): void {
-    if (!this.#leases.delete(callId)) return
+    const lease = this.#leases.get(callId)
+    if (lease === undefined) return
+    lease.cleanup()
+    this.#leases.delete(callId)
     this.#wake()
   }
 
@@ -72,11 +76,14 @@ export class Scheduler {
 
   close(): void {
     this.#closed = true
-    for (const lease of this.#leases.values()) lease.controller.abort(new Error('Scheduler closed.'))
+    for (const lease of this.#leases.values()) {
+      lease.cleanup()
+      lease.controller.abort(new Error('Scheduler closed.'))
+    }
     this.#wake()
   }
 
-  #tryAcquire(callId: string, adapterId: string, stepId: string | null, claims: readonly ResourceClaim[]): AbortController | null {
+  #tryAcquire(callId: string, adapterId: string, stepId: string | null, claims: readonly ResourceClaim[], signal?: AbortSignal): Lease | null {
     if (this.#leases.has(callId) || this.#leases.size >= this.#limits.instanceMax) return null
     let adapterCount = 0
     let stepCount = 0
@@ -87,8 +94,18 @@ export class Scheduler {
     }
     if (adapterCount >= this.#limits.perAdapterMax || stepCount >= this.#limits.perStepMax) return null
     const controller = new AbortController()
-    this.#leases.set(callId, { callId, adapterId, stepId, claims, controller })
-    return controller
+    const onAbort = (): void => controller.abort(signal?.reason)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const lease: Lease = {
+      callId,
+      adapterId,
+      stepId,
+      claims,
+      controller,
+      cleanup: () => signal?.removeEventListener('abort', onAbort)
+    }
+    this.#leases.set(callId, lease)
+    return lease
   }
 
   #wake(): void {

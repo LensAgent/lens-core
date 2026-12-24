@@ -163,29 +163,71 @@ interface Projection {
   image?: Buffer
 }
 
+const MAX_CONCURRENT_SCREEN_RENDERS = 4
+const MAX_SCREEN_REPLAY_BYTES = 32 * 1024 * 1024
+let activeScreenRenders = 0
+const screenRenderWaiters: (() => void)[] = []
+
+export async function withScreenRenderSlot<T>(signal: AbortSignal, action: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  if (activeScreenRenders >= MAX_CONCURRENT_SCREEN_RENDERS) {
+    await new Promise<void>((resolve, reject) => {
+      const wake = (): void => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }
+      const onAbort = (): void => {
+        const idx = screenRenderWaiters.indexOf(wake)
+        if (idx >= 0) screenRenderWaiters.splice(idx, 1)
+        reject(signal.reason instanceof Error ? signal.reason : new Error('Render cancelled.'))
+      }
+      screenRenderWaiters.push(wake)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  } else {
+    activeScreenRenders++
+  }
+  try {
+    signal.throwIfAborted()
+    return await action()
+  } finally {
+    const next = screenRenderWaiters.shift()
+    if (next !== undefined) next()
+    else activeScreenRenders--
+  }
+}
+
 async function project(record: TerminalRecord, page: TerminalPage, view: string,
   options: { compact?: boolean; scale?: number; max_tokens?: number }, worker: Worker, call: CapabilityInvocation): Promise<Projection> {
   if (view === 'screen' || view === 'screenshot') {
-    const screen = new TerminalScreen({ columns: page.columns, rows: page.rows, tty: page.tty })
-    try {
-      const boundary = page.total_bytes
-      let part = page
-      for (;;) {
-        for (const event of part.events) {
-          if (event.offset > boundary) break
-          if (event.source === 'resize') screen.resize(event.columns, event.rows)
-          else await screen.write(event.data.subarray(0, boundary - event.offset))
+    return withScreenRenderSlot(call.signal, async () => {
+      const screen = new TerminalScreen({ columns: page.columns, rows: page.rows, tty: page.tty })
+      try {
+        const boundary = page.total_bytes
+        if (boundary > MAX_SCREEN_REPLAY_BYTES) {
+          fail('TERMINAL_REPLAY_LIMIT', 413, 'Terminal output exceeds the 32 MiB screen replay limit; use stream or raw view with offset.')
         }
-        if (!part.has_more || part.next_offset >= boundary) break
-        part = await record.read(part.next_offset, part.next_event_index, call.signal)
-      }
-      const fields = { output: view === 'screen' ? screen.screen() : '', next_offset: boundary }
-      if (view === 'screen') return { fields }
-      return { fields, image: await screen.screenshot({
-        font: worker.terminal?.font ?? 'GNU Unifont', font_size_pt: worker.terminal?.fontSize ?? 12,
-        scale: options.scale ?? worker.terminal?.scale ?? 1
-      }) }
-    } finally { screen.dispose() }
+        let part = page
+        for (;;) {
+          call.signal.throwIfAborted()
+          for (const event of part.events) {
+            if (event.offset > boundary) break
+            if (event.source === 'resize') screen.resize(event.columns, event.rows)
+            else await screen.write(event.data.subarray(0, boundary - event.offset))
+          }
+          if (!part.has_more || part.next_offset > boundary) break
+          const next = await record.read(part.next_offset, part.next_event_index, call.signal)
+          if (next.next_offset === part.next_offset && next.next_event_index <= part.next_event_index) break
+          part = next
+        }
+        const fields = { output: view === 'screen' ? screen.screen() : '', next_offset: boundary }
+        if (view === 'screen') return { fields }
+        return { fields, image: await screen.screenshot({
+          font: worker.terminal?.font ?? 'GNU Unifont', font_size_pt: worker.terminal?.fontSize ?? 12,
+          scale: options.scale ?? worker.terminal?.scale ?? 1
+        }) }
+      } finally { screen.dispose() }
+    })
   }
 
   const bytes = Buffer.concat(page.events.map(event => event.data))

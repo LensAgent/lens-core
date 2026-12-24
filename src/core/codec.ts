@@ -10,8 +10,12 @@ export function now(): string {
   return new Date().toISOString()
 }
 
+export function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
 export function digest(value: Json): string {
-  return createHash('sha256').update(canonicalize(value)).digest('hex')
+  return sha256(canonicalize(value))
 }
 
 export function json(value: Json): string {
@@ -24,7 +28,9 @@ export function jsonValue(value: unknown): Json {
   if (Array.isArray(value)) return value.map(jsonValue)
   if (typeof value === 'object') {
     const result: Record<string, Json> = {}
-    for (const [key, entry] of Object.entries(value)) result[key] = jsonValue(entry)
+    for (const [key, entry] of Object.entries(value)) {
+      Object.defineProperty(result, key, { value: jsonValue(entry), enumerable: true, configurable: true, writable: true })
+    }
     return result
   }
   fail('INVALID_INPUT', 400, 'The value must be JSON.')

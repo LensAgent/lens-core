@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, open, rename, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { objectHeader, scanStoredObject } from '../store/stored-object.js'
 import { beginStorageAccess, requestStorageWarm } from '../store/file-activity.js'
@@ -57,7 +57,12 @@ export class ArtifactStore {
         const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
         const finish = beginStorageAccess(path)
         try {
-          await writeFile(temporary, Buffer.concat([objectHeader(0, record.sizeBytes), artifact.bytes]))
+          const handle = await open(temporary, 'wx', 0o600)
+          try {
+            await handle.writev([objectHeader(0, record.sizeBytes), artifact.bytes])
+          } finally {
+            await handle.close()
+          }
           await rename(temporary, path)
           published.add(relativePath)
         } catch (error) {
@@ -122,7 +127,7 @@ export class ArtifactStore {
     const chunks: Buffer[] = []
     await this.#scan(artifact, (chunk, start) => {
       const from = Math.max(offset - start, 0)
-      const to = Math.min(offset + limit + 4 - start, chunk.length)
+      const to = Math.min(offset + limit + 6 - start, chunk.length)
       if (to > from) chunks.push(chunk.subarray(from, to))
     }, signal)
     return { artifact_id: string(artifact.id), sha256: string(artifact.sha256), integrity: 'verified', capture: artifact.capture ?? 'unknown', stored: 'full', view: 'range',
@@ -136,15 +141,16 @@ export class ArtifactStore {
     let tail = Buffer.alloc(0)
     const matches: { offset: number; text: string }[] = []
     await this.#scan(artifact, (chunk, start) => {
-      const data = Buffer.concat([tail, chunk])
+      if (matches.length > limit) return
+      const data = tail.length === 0 ? chunk : Buffer.concat([tail, chunk])
       const base = start - tail.length
       let index = data.indexOf(needle, Math.max(0, offset - base))
       while (index >= 0) {
-        if (matches.length <= limit) matches.push({ offset: base + index, text: query })
-        else break
+        matches.push({ offset: base + index, text: query })
+        if (matches.length > limit) break
         index = data.indexOf(needle, index + 1)
       }
-      tail = data.subarray(Math.max(0, data.length - needle.length + 1))
+      tail = matches.length > limit ? Buffer.alloc(0) : Buffer.from(data.subarray(Math.max(0, data.length - needle.length + 1)))
     }, signal)
     return { artifact_id: string(artifact.id), sha256: string(artifact.sha256), integrity: 'verified', capture: artifact.capture ?? 'unknown', stored: 'full', view: 'search', query, matches: matches.slice(0, limit),
       next_offset: matches.length > limit ? (matches[limit - 1]?.offset ?? offset) + 1 : null, has_more: matches.length > limit }
@@ -199,8 +205,11 @@ function string(value: Json | undefined): string {
 export function utf8Page(bytes: Buffer, offset: number, limit: number, total: number) {
   if (offset > total) fail('INVALID_INPUT', 400, 'Offset is past the end of the object.')
   let start = 0
-  while (start < bytes.length && ((bytes[start] ?? 0) & 0xc0) === 0x80) start++
-  let end = Math.min(bytes.length, limit)
+  while (start < bytes.length && start < 3 && ((bytes[start] ?? 0) & 0xc0) === 0x80) start++
+  if (start < bytes.length && ((bytes[start] ?? 0) & 0xc0) === 0x80) {
+    fail('ARTIFACT_NOT_TEXT', 422, 'Requested range is not valid UTF-8 text; use the binary download API.')
+  }
+  let end = Math.min(bytes.length, start + limit)
   while (end > start && end < bytes.length && ((bytes[end] ?? 0) & 0xc0) === 0x80) end--
   const next = offset + end
   let content: string

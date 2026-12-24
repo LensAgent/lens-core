@@ -32,10 +32,11 @@ async function executorStateId(executor: CleanupExecutor): Promise<string> {
   return health.state_id
 }
 
-export async function applyPurge(projectId: string, store: Store, artifacts: ArtifactStore, executor: CleanupExecutor, cleanupId?: string): Promise<{ readonly deleted: number; readonly failed: number }> {
+export async function applyPurge(projectId: string, store: Store, artifacts: ArtifactStore, executor: CleanupExecutor, cleanupId?: string, signal?: AbortSignal): Promise<{ readonly deleted: number; readonly failed: number }> {
   let deleted = 0
   const failures: { cleanup_id: Json; cause: string }[] = []
   for (const entry of store.pendingPurges(projectId)) {
+    if (signal?.aborted === true) break
     if (cleanupId !== undefined && entry.id !== cleanupId) continue
     try {
       if (typeof entry.id !== 'string') fail('DATABASE_CORRUPT', 503, 'Cleanup identity is invalid.')
@@ -83,7 +84,12 @@ function byWorkspace(value: Json | undefined): ReadonlyMap<string, readonly stri
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
     const record = entry as Readonly<Record<string, Json>>
     if (typeof record.workspace_id !== 'string' || typeof record.call_id !== 'string') continue
-    grouped.set(record.workspace_id, [...grouped.get(record.workspace_id) ?? [], record.call_id])
+    let list = grouped.get(record.workspace_id)
+    if (list === undefined) {
+      list = []
+      grouped.set(record.workspace_id, list)
+    }
+    list.push(record.call_id)
   }
   return grouped
 }

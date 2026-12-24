@@ -93,6 +93,7 @@ export class EventLog {
 }
 
 async function materializeSnapshot(snapshot: StoredSnapshot): Promise<Json> {
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   const state: Record<string, Json> = {}
   let decodedBytes = 0
   for (const [table, rows] of Object.entries(snapshot)) {
@@ -104,7 +105,7 @@ async function materializeSnapshot(snapshot: StoredSnapshot): Promise<Json> {
         if (value !== null && PAYLOAD_COLUMNS[table]?.includes(column)) {
           try {
             scalar = value instanceof Uint8Array
-              ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await decompressBytesAsync(value, MAX_DATABASE_PAYLOAD_BYTES))
+              ? decoder.decode(await decompressBytesAsync(value, MAX_DATABASE_PAYLOAD_BYTES))
               : decodeText(value)
           } catch { fail('DATABASE_CORRUPT', 503, 'An Event Log snapshot contains an invalid database payload.') }
         } else if (value === null || typeof value === 'string' || typeof value === 'number') scalar = value
@@ -122,31 +123,49 @@ async function materializeSnapshot(snapshot: StoredSnapshot): Promise<Json> {
 
 /** A new Store connection writes a baseline before its first row delta. Old full records remain readable. */
 class RowReplay {
-  readonly tables = new Map<string, Map<number, Json>>()
+  readonly tables = new Map<string, Map<number, { readonly row: Json; readonly bytes: number }>>()
+  #stateBytes = 0
 
-  apply(record: EventRecord): void {
-    if (record.format !== 'rows-delta-v1') this.tables.clear()
+  get stateBytes(): number { return this.#stateBytes }
+
+  apply(record: EventRecord, maximumStateBytes = MAX_EVENT_RECORD_BYTES): void {
+    if (record.format !== 'rows-delta-v1') {
+      this.tables.clear()
+      this.#stateBytes = 0
+    }
     if (!record.format) return
     const state = record.state
     if (!state || typeof state !== 'object' || Array.isArray(state)) fail('EVENT_LOG_INVALID', 503, 'Invalid mirror tables.')
     if (record.format === 'rows-base-v1' && STATE_TABLES.some(table => !Object.hasOwn(state, table))) fail('EVENT_LOG_INVALID', 503, 'Incomplete mirror baseline.')
     for (const [table, changes] of Object.entries(state as Record<string, Json>)) {
       if (!Array.isArray(changes) || !STATE_TABLES.some(name => name === table)) fail('EVENT_LOG_INVALID', 503, 'Invalid mirror table.')
-      const rows = this.tables.get(table) ?? new Map<number, Json>()
-      this.tables.set(table, rows)
+      let rows = this.tables.get(table)
+      if (rows === undefined) {
+        rows = new Map()
+        this.tables.set(table, rows)
+      }
       for (const entry of changes as Json[]) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) fail('EVENT_LOG_INVALID', 503, 'Invalid mirror row.')
         const { _mirror_id: rid, ...row } = entry as Record<string, Json>
         if (typeof rid !== 'number' || !Number.isSafeInteger(rid)) fail('EVENT_LOG_INVALID', 503, 'Invalid mirror row identity.')
-        if (Object.keys(row).length === 0) rows.delete(rid)
-        else rows.set(rid, table === 'context_items' ? { rowid: rid, ...row } : row)
+        const existing = rows.get(rid)
+        if (existing !== undefined) this.#stateBytes -= existing.bytes
+        if (Object.keys(row).length === 0) {
+          rows.delete(rid)
+        } else {
+          const normalized = table === 'context_items' ? { rowid: rid, ...row } : row
+          const bytes = Buffer.byteLength(JSON.stringify(normalized))
+          this.#stateBytes += bytes
+          if (this.#stateBytes > maximumStateBytes) fail('EVENT_LOG_LIMIT', 503, 'The Event Log state exceeds its decoded byte limit.')
+          rows.set(rid, { row: normalized, bytes })
+        }
       }
     }
   }
 
   snapshot(record: EventRecord): EventRecord {
     if (!record.format) return record
-    const state = Object.fromEntries([...this.tables].map(([table, rows]) => [table, [...rows].sort(([a], [b]) => a - b).map(([, row]) => row)]))
+    const state = Object.fromEntries([...this.tables].map(([table, rows]) => [table, [...rows].sort(([a], [b]) => a - b).map(([, entry]) => entry.row)]))
     return { ...record, state }
   }
 }
@@ -157,9 +176,9 @@ export async function readEventLog(path: string, maximumBytes = MAX_EVENT_RECORD
   let retained = 0
   const replay = new RowReplay()
   await visitEventLog(path, (record, bytes) => {
-    replay.apply(record)
+    replay.apply(record, maximumBytes)
     const snapshot = replay.snapshot(record)
-    retained += record.format ? Buffer.byteLength(JSON.stringify(snapshot)) : bytes
+    retained += record.format ? replay.stateBytes + 128 : bytes
     if (retained > maximumBytes) fail('EVENT_LOG_LIMIT', 503, 'The requested Event Log history exceeds the decoded limit.')
     records.push(snapshot)
   })

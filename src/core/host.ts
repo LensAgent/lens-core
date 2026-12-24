@@ -56,8 +56,8 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const rollback: (() => void | Promise<void>)[] = []
   try {
   const releaseRuntimeLock = acquireRuntimeLock(root, config.current.config.database.path)
-  let databaseClosed = true
-  rollback.push(() => { if (databaseClosed) releaseRuntimeLock() })
+  const databaseState: { database?: { readonly open: boolean } } = {}
+  rollback.push(() => { if (databaseState.database === undefined || !databaseState.database.open) releaseRuntimeLock() })
   const blockers = new Set<string>()
   const observability = new Observability(root, config.current.config.observability)
   rollback.push(() => observability.close())
@@ -72,7 +72,6 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     events.revoke(clientId)
     for (const revoke of revokeHooks) revoke(clientId)
   })
-  rollback.push(() => pair.close(), () => config.close())
   try {
     await pair.load()
   } catch (error) {
@@ -84,10 +83,10 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   if (eventLog !== undefined) rollback.push(() => eventLog.close())
   await eventLog?.load()
   const database = openDatabase(root, config.current.config.database.path)
-  databaseClosed = false
-  rollback.push(() => { if (database.open) database.close(); databaseClosed = !database.open })
+  databaseState.database = database
+  rollback.push(() => { if (database.open) database.close() })
   const store = new Store(database, events, eventLog, observability)
-  rollback.push(() => store.close())
+  rollback.push(() => store.close(), () => pair.close(), () => config.close())
   const interrupted = store.recover()
   if (interrupted.length > 0) observability.record('store', 'recovery', 'success', 0, { interrupted: interrupted.length })
   // Not `root`. The app root is where config/lens.jsonc holds the Provider API keys and where
@@ -104,7 +103,6 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   const executor = await ExecutorClient.create(root, config)
   rollback.push(() => executor.close())
   const localConfig = config.current.config.localExecutor
-  if (localConfig && !/^(localhost|127\.0\.0\.1|\[::1\]):\d+$/u.test(localConfig.address)) throw new Error('localExecutor must use a loopback address.')
   const localExecutor = localConfig ? await ExecutorClient.create(root, config, { ...localConfig, sharedFilesystem: true }) : undefined
   if (localExecutor) rollback.push(() => localExecutor.close())
   const additionalExecutors = new Map<string, ExecutorClient>()
@@ -122,10 +120,15 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   revokeHooks.add(clientId => {
     const epoch = pair.policyRevision(clientId)
     const state = Object.fromEntries([...executorEndpoints.keys()].map(endpointId => [endpointId, { state: 'pending', epoch }]))
+    if (revocations.size >= 4096 && !revocations.has(clientId)) {
+      const oldest = revocations.keys().next().value
+      if (oldest !== undefined) revocations.delete(oldest)
+    }
     revocations.set(clientId, state)
     for (const [endpointId, client] of executorEndpoints) void client.revokeScope(clientId, epoch).then(() => {
       if (revocations.get(clientId) === state) state[endpointId] = { state: 'acknowledged', epoch }
-    }, () => {
+    }, (error: unknown) => {
+      observability.record('executor', 'revoke_scope', 'failed', 0, { executor_id: endpointId, error_code: errorCode(error) })
       if (revocations.get(clientId) === state) state[endpointId] = { state: 'unconfirmed', epoch }
     })
   })
@@ -328,32 +331,65 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
     close: () => {
       if (closing !== undefined) return closing
       const graceMs = config.current.config.shutdown?.graceMs ?? 30_000
+      const deadline = performance.now() + graceMs
       const serverClosing = server.close()
       void serverClosing.catch(() => undefined)
       const forceDisconnect = setTimeout(() => server.server.closeAllConnections(), graceMs)
+      forceDisconnect.unref()
       clearInterval(maintenanceTimer)
       retentionStop.abort()
-      config.close()
       events.close()
-      closing = closeResources([
-        () => pair.close(),
-        () => retentionJob,
-        () => closeResources([
-          () => idleCompaction.close(),
-          () => runtimes.close(),
-          () => scheduler.close(),
-          () => mcp.close()
-        ], graceMs),
-        () => executor.close(),
-        () => localExecutor?.close(),
-        ...[...additionalExecutors.values()].map(client => () => client.close()),
-        () => serverClosing,
-        () => fileMaintenance.close(),
-        audit.close,
-        () => store.close(),
-        () => observability.close(),
-        () => { if (!database.open) releaseRuntimeLock() }
-      ]).finally(() => clearTimeout(forceDisconnect))
+      closing = (async () => {
+        const failures: unknown[] = []
+        const collect = (error: unknown): void => {
+          if (error instanceof AggregateError) failures.push(...(error.errors as readonly unknown[]))
+          else failures.push(error)
+        }
+        try {
+          await closeResources([
+            () => config.close(),
+            () => pair.close(),
+            () => retentionJob,
+            () => closeParallel([
+              () => idleCompaction.close(),
+              () => runtimes.close(),
+              () => scheduler.close(),
+              () => mcp.close()
+            ], deadline)
+          ], deadline)
+        } catch (error) {
+          collect(error)
+        }
+        if (performance.now() >= deadline) server.server.closeAllConnections()
+        try {
+          await closeResources([
+            () => executor.close(),
+            () => localExecutor?.close(),
+            ...[...additionalExecutors.values()].map(client => () => client.close())
+          ])
+        } catch (error) {
+          collect(error)
+        }
+        const serverDeadline = performance.now() + Math.max(Math.max(0, deadline - performance.now()), Math.min(graceMs, 2_000))
+        try {
+          await closeResources([() => serverClosing], serverDeadline)
+        } catch (error) {
+          server.server.closeAllConnections()
+          collect(error)
+        }
+        try {
+          await closeResources([
+            () => fileMaintenance.close(),
+            audit.close,
+            () => store.close(),
+            () => observability.close(),
+            () => { if (!database.open) releaseRuntimeLock() }
+          ])
+        } catch (error) {
+          collect(error)
+        }
+        if (failures.length > 0) throw new AggregateError(failures, 'Core cleanup failed or timed out.')
+      })().finally(() => clearTimeout(forceDisconnect))
       return closing
     }
   }
@@ -364,22 +400,45 @@ export async function launchCore(options: LaunchOptions = {}): Promise<LensRunti
   }
 }
 
-async function closeResources(actions: readonly (() => void | Promise<void>)[], graceMs?: number): Promise<void> {
+async function closeResources(actions: readonly (() => void | Promise<void>)[], deadline?: number): Promise<void> {
   const failures: unknown[] = []
   for (const action of actions) {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      if (graceMs === undefined) { await action(); continue }
+      if (deadline === undefined) { await action(); continue }
+      const remaining = Math.max(0, deadline - performance.now())
       await Promise.race([
         Promise.resolve().then(action),
         new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('Core shutdown grace period expired.')), graceMs)
+          timer = setTimeout(() => reject(new Error('Core shutdown grace period expired.')), remaining)
+          timer.unref()
         })
       ])
     } catch (error) { failures.push(error) }
     finally { if (timer !== undefined) clearTimeout(timer) }
   }
   if (failures.length > 0) throw new AggregateError(failures, 'Core cleanup failed or timed out.')
+}
+
+async function closeParallel(actions: readonly (() => void | Promise<void>)[], deadline: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const remaining = Math.max(0, deadline - performance.now())
+    const results = await Promise.race([
+      Promise.allSettled(actions.map(action => Promise.resolve().then(action))),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Core shutdown grace period expired.')), remaining)
+        timer.unref()
+      })
+    ])
+    const failures: unknown[] = []
+    for (const result of results) {
+      if (result.status === 'rejected') failures.push(result.reason)
+    }
+    if (failures.length > 0) throw new AggregateError(failures, 'Core cleanup failed.')
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 async function runRetention(store: Store, artifacts: ArtifactStore, executor: Pick<ExecutorClient, 'health' | 'deleteCallHistory'>, config: ConfigRuntime, signal: AbortSignal): Promise<void> {
@@ -398,15 +457,15 @@ async function runRetention(store: Store, artifacts: ArtifactStore, executor: Pi
   for (const projectId of projectIds) {
     if (signal.aborted) return
     await commitPurge(executor, stateId => store.purgeArchived(projectId, before, stateId))
-    await applyPurge(projectId, store, artifacts, executor)
+    await applyPurge(projectId, store, artifacts, executor, undefined, signal)
   }
 }
 
-async function httpsOptions(root: string, config: ConfigRuntime): Promise<{ readonly key: Buffer; readonly cert: Buffer } | undefined> {
+async function httpsOptions(root: string, config: ConfigRuntime): Promise<{ readonly key: Buffer; readonly cert: Buffer; readonly minVersion: 'TLSv1.2' } | undefined> {
   const tls = config.current.config.tls
   if (!tls.enabled) return undefined
   if (tls.keyFile === null || tls.certFile === null) throw new Error('TLS keyFile and certFile are required when TLS is enabled.')
-  return { key: await readFile(resolve(root, tls.keyFile)), cert: await readFile(resolve(root, tls.certFile)) }
+  return { key: await readFile(resolve(root, tls.keyFile)), cert: await readFile(resolve(root, tls.certFile)), minVersion: 'TLSv1.2' }
 }
 
 function string(value: unknown): string {

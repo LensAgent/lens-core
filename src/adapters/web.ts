@@ -1,6 +1,3 @@
-import { webOutputs } from '../runtime/tool-outputs.js'
-import { webInputs } from '../runtime/tool-inputs.js'
-import type { ToolInvocation } from '../runtime/tool-schema.js'
 import { lookup } from 'node:dns'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { request as httpsRequest } from 'node:https'
@@ -9,16 +6,23 @@ import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import { DomUtils, ElementType, parseDocument } from 'htmlparser2'
 import render from 'dom-serializer'
 import TurndownService from 'turndown'
+import type { HarnessConfig } from '../config/schema.js'
 import { fail, type CapabilityAdapter, type CapabilityDefinition, type CapabilityInvocation, type CapabilityOutput } from '../core/domain.js'
 import type { RegisteredCapability } from '../runtime/capabilities.js'
 import { capabilityManifest } from '../runtime/manifests.js'
-import type { HarnessConfig } from '../config/schema.js'
+import { webInputs } from '../runtime/tool-inputs.js'
+import { webOutputs } from '../runtime/tool-outputs.js'
+import type { ToolInvocation } from '../runtime/tool-schema.js'
 import { standaloneWebEnabled } from '../runtime/web-settings.js'
 
 const responseLimit = 5 * 1024 * 1024
+const rawWireLimit = responseLimit * 2
 const searchEndpoint = 'https://mcp.exa.ai/mcp'
 const omittedTags = new Set(['script', 'style', 'noscript', 'iframe', 'object', 'embed', 'template', 'meta', 'link'])
 const blockTags = new Set(['p', 'div', 'section', 'article', 'header', 'footer', 'nav', 'main', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'br', 'li', 'ul', 'ol', 'pre', 'blockquote', 'tr'])
+
+const markdownConverter = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' })
+markdownConverter.remove([...omittedTags] as Parameters<TurndownService['remove']>[0])
 
 export class WebAdapter implements CapabilityAdapter {
   readonly id = 'web'
@@ -44,7 +48,6 @@ export class WebAdapter implements CapabilityAdapter {
         retrieved_at: new Date().toISOString(), content: searchContent(response.bytes.toString('utf8'))
       } } }
     }
-    if (invocation.capabilityId !== 'web_fetch') fail('CAPABILITY_NOT_FOUND', 404, 'The Web Capability does not exist.')
     const response = await receive(webUrl(input.url), signal, invocation.fullAccess === true)
     const format = input.format ?? 'markdown'
     const mediaType = response.mediaType.split(';')[0]?.trim().toLowerCase() ?? ''
@@ -65,12 +68,17 @@ export class WebAdapter implements CapabilityAdapter {
     if (document && format !== 'html') content = extractContent(document.children, format, response.url)
     const long = content.length > 12000
     const preview = long ? content.slice(0, 12000).replace(/[\uD800-\uDBFF]$/u, '') : content
+    let artifactBytes: Buffer | undefined
+    if (long) {
+      const encoded = Buffer.from(content)
+      artifactBytes = encoded.byteLength > responseLimit ? encoded.subarray(0, responseLimit) : encoded
+    }
     return { contentFormat: 'structured', capture: 'complete',
       ...(status === 'ok' ? {} : { outcome: 'failed' as const, errorCode: `WEB_FETCH_${status.toUpperCase()}` }),
       content: { structured_content: { url: response.url, format, media_type: mediaType, status,
         retrieved_at: new Date().toISOString(), content_complete: !long, content: preview,
         ...(long ? { continuation: 'The complete extracted content is in the page-content artifact. Use artifact_read or artifact_search with the returned artifact ID.' } : {}) } },
-      ...(long ? { artifacts: [{ name: 'page-content', mediaType: format === 'html' ? 'text/html' : format === 'markdown' ? 'text/markdown' : 'text/plain', bytes: Buffer.from(content) }] } : {}) }
+      ...(artifactBytes !== undefined ? { artifacts: [{ name: 'page-content', mediaType: format === 'html' ? 'text/html' : format === 'markdown' ? 'text/markdown' : 'text/plain', bytes: artifactBytes }] } : {}) }
   }
 }
 
@@ -106,7 +114,13 @@ async function receive(url: URL, signal: AbortSignal, fullAccess: boolean, body?
       method: body === undefined ? 'GET' : 'POST', signal, family: address.family,
       // Public-only URL requests connect directly so a proxy cannot resolve a different address.
       agent: fullAccess || body !== undefined ? undefined : false,
-      lookup: (_host, _options, callback) => callback(null, address.address, address.family),
+      lookup: (_host, options, callback) => {
+        if (typeof options === 'object' && options.all === true) {
+          (callback as (err: NodeJS.ErrnoException | null, addresses: { address: string; family: number }[]) => void)(null, [{ address: address.address, family: address.family }])
+        } else {
+          callback(null, address.address, address.family)
+        }
+      },
       headers: { 'User-Agent': 'Lens', 'Accept-Encoding': 'gzip, deflate, br', Accept: body === undefined ? 'text/markdown, text/html, text/plain, application/json, */*' : 'application/json, text/event-stream',
         ...(body === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }) }
     }, accept)
@@ -116,18 +130,40 @@ async function receive(url: URL, signal: AbortSignal, fullAccess: boolean, body?
   const status = response.statusCode ?? 0
   if ([301, 302, 303, 307, 308].includes(status)) {
     response.destroy()
-    if (redirects === 5 || response.headers.location === undefined) fail('WEB_REDIRECT_INVALID', 422, 'Redirect is missing a destination or exceeds 5 hops.')
-    const target = webUrl(new URL(response.headers.location, url).href)
-    return receive(target, signal, fullAccess, status === 303 || status === 301 || status === 302 ? undefined : body, redirects + 1)
+    if (body !== undefined || redirects === 5 || response.headers.location === undefined) {
+      fail('WEB_REDIRECT_INVALID', 422, 'Redirect is missing a destination or exceeds 5 hops.')
+    }
+    let resolvedLocation: string
+    try { resolvedLocation = new URL(response.headers.location, url).href }
+    catch { return fail('WEB_REDIRECT_INVALID', 422, 'Redirect destination URL is invalid.') }
+    const target = webUrl(resolvedLocation)
+    return receive(target, signal, fullAccess, undefined, redirects + 1)
   }
   if (status < 200 || status >= 300) { response.destroy(); fail('WEB_HTTP_ERROR', 502, `Remote server returned HTTP ${status}.`) }
   if (Number(response.headers['content-length'] ?? 0) > responseLimit) { response.destroy(); fail('WEB_RESPONSE_TOO_LARGE', 413, 'Response exceeds 5 MiB.') }
   const chunks: Buffer[] = []
   let size = 0
-  const encoding = response.headers['content-encoding']?.trim().toLowerCase()
-  const decoder = encoding === 'gzip' ? createGunzip() : encoding === 'deflate' ? createInflate() : encoding === 'br' ? createBrotliDecompress() : undefined
-  if (encoding !== undefined && encoding !== 'identity' && decoder === undefined) { response.destroy(); fail('WEB_ENCODING_UNSUPPORTED', 422, 'Response uses an unsupported content encoding.') }
-  if (decoder !== undefined) response.once('error', error => { decoder.destroy(error) })
+  let rawBytes = 0
+  const encoding = response.headers['content-encoding']?.trim().toLowerCase() ?? ''
+  const decoder = encoding === 'gzip'
+    ? createGunzip({ maxOutputLength: responseLimit + 1 })
+    : encoding === 'deflate'
+      ? createInflate({ maxOutputLength: responseLimit + 1 })
+      : encoding === 'br'
+        ? createBrotliDecompress({ maxOutputLength: responseLimit + 1 })
+        : undefined
+  if (encoding !== '' && encoding !== 'identity' && decoder === undefined) { response.destroy(); fail('WEB_ENCODING_UNSUPPORTED', 422, 'Response uses an unsupported content encoding.') }
+  if (decoder !== undefined) {
+    response.on('data', (chunk: Buffer) => {
+      rawBytes += chunk.byteLength
+      if (rawBytes > rawWireLimit) {
+        const error = Object.assign(new Error('Response exceeds 5 MiB.'), { code: 'ERR_BUFFER_TOO_LARGE' })
+        response.destroy(error)
+        decoder.destroy(error)
+      }
+    })
+    response.once('error', error => { decoder.destroy(error) })
+  }
   const stream = decoder === undefined ? response : response.pipe(decoder)
   try {
     for await (const part of stream) {
@@ -139,6 +175,9 @@ async function receive(url: URL, signal: AbortSignal, fullAccess: boolean, body?
     }
   } catch (error) {
     signal.throwIfAborted()
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ERR_BUFFER_TOO_LARGE') {
+      fail('WEB_RESPONSE_TOO_LARGE', 413, 'Response exceeds 5 MiB.')
+    }
     throw error
   } finally { decoder?.destroy(); response.destroy() }
   signal.throwIfAborted()
@@ -163,15 +202,70 @@ async function resolveAddress(host: string, signal: AbortSignal, fullAccess: boo
   return selected
 }
 
+function publicIpv4(a: number, b: number, c: number): boolean {
+  return a !== 0 && a !== 10 && a !== 127 && a < 224
+    && !(a === 100 && b >= 64 && b <= 127)
+    && !(a === 169 && b === 254)
+    && !(a === 172 && b >= 16 && b <= 31)
+    && !(a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99)))
+    && !(a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
+    && !(a === 203 && b === 0 && c === 113)
+}
+
+function parseIpv6Hextets(address: string): number[] | null {
+  const withoutZone = address.split('%')[0] ?? ''
+  let normalized = withoutZone
+  const lastColon = normalized.lastIndexOf(':')
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
+    const parts = normalized.slice(lastColon + 1).split('.').map(Number)
+    const [a, b, c, d] = parts
+    if (parts.length !== 4 || a === undefined || b === undefined || c === undefined || d === undefined
+      || parts.some(p => !Number.isInteger(p) || p < 0 || p > 255)) return null
+    const hi = ((a << 8) | b).toString(16)
+    const lo = ((c << 8) | d).toString(16)
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`
+  }
+  const halves = normalized.split('::')
+  if (halves.length > 2) return null
+  const [leftRaw = '', rightRaw = ''] = halves
+  const left = leftRaw === '' ? [] : leftRaw.split(':')
+  const right = halves.length === 2 && rightRaw !== '' ? rightRaw.split(':') : []
+  const missing = 8 - (left.length + right.length)
+  if ((halves.length === 1 && missing !== 0) || missing < 0) return null
+  const groups = [...left, ...Array<string>(missing).fill('0'), ...right]
+  if (groups.length !== 8) return null
+  const result: number[] = []
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/u.test(group)) return null
+    result.push(Number.parseInt(group, 16))
+  }
+  return result
+}
+
 function publicAddress(address: string): boolean {
-  const value = address.toLowerCase()
-  if (value.startsWith('::ffff:') && value.includes('.')) return publicAddress(value.slice(7))
-  if (isIP(value) === 6) return /^[23][0-9a-f]{3}:/u.test(value) && !value.startsWith('2001:db8:') && !value.startsWith('2002:')
-  const [a = 0, b = 0, c = 0] = value.split('.').map(Number)
-  return a !== 0 && a !== 10 && a !== 127 && a < 224 && !(a === 100 && b >= 64 && b <= 127)
-    && !(a === 169 && b === 254) && !(a === 172 && b >= 16 && b <= 31)
-    && !(a === 192 && (b === 168 || b === 0 && (c === 0 || c === 2)))
-    && !(a === 198 && (b === 18 || b === 19 || b === 51 && c === 100)) && !(a === 203 && b === 0 && c === 113)
+  const value = address.toLowerCase().split('%')[0] ?? ''
+  const version = isIP(value)
+  if (version === 4) {
+    const [a = 0, b = 0, c = 0] = value.split('.').map(Number)
+    return publicIpv4(a, b, c)
+  }
+  if (version !== 6) return false
+  const h = parseIpv6Hextets(value)
+  if (h === null) return false
+  const [h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0] = h
+  // IPv4-mapped ::ffff:0:0/96 (both dotted and hex representations)
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    return publicIpv4((h6 >>> 8) & 0xff, h6 & 0xff, (h7 >>> 8) & 0xff)
+  }
+  // Only global unicast 2000::/3 is eligible.
+  if ((h0 & 0xe000) !== 0x2000) return false
+  // Block 2002::/16 (6to4)
+  if (h0 === 0x2002) return false
+  // Block IANA special-purpose ranges inside 2001::/16:
+  // 2001:0000::/23 (IETF protocol assignments, incl. Teredo 2001::/32, Benchmarking 2001:2::/48, ORCHID 2001:10::/28, 2001:20::/28)
+  // and 2001:db8::/32 (documentation)
+  if (h0 === 0x2001 && (h1 < 0x0200 || h1 === 0x0db8)) return false
+  return true
 }
 
 export function searchContent(body: string): string {
@@ -214,12 +308,15 @@ function extractContent(children: ReturnType<typeof parseDocument>['children'], 
         const attribute = node.name === 'a' ? 'href' : 'src'
         const value = node.attribs[attribute]
         if (value === undefined) continue
-        try { node.attribs[attribute] = new URL(value, baseUrl).href } catch { node.attribs[attribute] = '' }
+        try {
+          const resolved = new URL(value, baseUrl)
+          node.attribs[attribute] = resolved.protocol === 'http:' || resolved.protocol === 'https:' ? resolved.href : ''
+        } catch {
+          node.attribs[attribute] = ''
+        }
       }
     }
-    const converter = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' })
-    converter.remove([...omittedTags] as Parameters<TurndownService['remove']>[0])
-    return converter.turndown(render(roots))
+    return markdownConverter.turndown(render(roots))
   }
   type HtmlNode = ReturnType<typeof parseDocument>['children'][number]
   const text = (node: HtmlNode): string => {

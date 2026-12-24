@@ -75,11 +75,11 @@ export async function archiveTerminalOutput(artifacts: ArtifactStore, projectId:
 }
 
 export function archivedTerminal(artifacts: ArtifactStore, projectId: string, agentId: string, workspaceId: string,
-  terminalId: string, authority?: RunAuthority): TerminalRecord | undefined {
+  terminalId: string, authority?: RunAuthority, authEnforced = true): TerminalRecord | undefined {
   const target = artifacts.store.terminalById(projectId, agentId, workspaceId, terminalId)
   if (!target) return
   const launchCallId = target.id as string
-  if (target.policy === 'full_access' && !authority?.permissions.includes('host.full_access')) {
+  if (target.policy === 'full_access' && authEnforced && !authority?.permissions.includes('host.full_access')) {
     fail('PERMISSION_DENIED', 403, 'The terminal is outside this authority.')
   }
   const archive = jsonRecord(target.archive) as Manifest | undefined
@@ -93,6 +93,7 @@ export function archivedTerminal(artifacts: ArtifactStore, projectId: string, ag
     async read(offset, index, signal) {
       if (offset > archive.total_bytes) fail('RANGE_NOT_SATISFIABLE', 416, 'Offset exceeds the terminal output.')
       const chunk = archive.chunks.find(part => part.offset <= offset && part.end > offset)
+      if (chunk === undefined && offset < archive.total_bytes) fail('ARTIFACT_MISSING', 503, 'Terminal archive chunk is missing.')
       const end = Math.min(offset + 256 * 1024, chunk?.end ?? offset)
       const bytes = chunk ? await artifacts.read(artifacts.store.getArtifact(projectId, chunk.id),
         { start: offset - chunk.offset, end: end - chunk.offset - 1 }, signal) : Buffer.alloc(0)

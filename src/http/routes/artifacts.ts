@@ -22,7 +22,21 @@ export function registerArtifactRoutes(dependencies: ArtifactRouteDependencies):
   route('GET', '/api/v1/artifacts/:artifact_id', async (request, reply) => {
     const artifact = store.getArtifact(project(request), param(request, 'artifact_id'))
     const size = Number(artifact.size_bytes)
-    const range = byteRange(request.headers.range, size)
+    const etag = `"${stringValue(artifact.sha256)}"`
+    const ifNoneMatch = request.headers['if-none-match']
+    if (request.headers.range === undefined && typeof ifNoneMatch === 'string' && matchesEtag(ifNoneMatch, etag)) {
+      return reply.status(304)
+        .header('cache-control', 'no-store')
+        .header('etag', etag)
+        .send()
+    }
+    let range: { readonly start: number; readonly end: number } | null
+    try {
+      range = byteRange(request.headers.range, size)
+    } catch (error) {
+      reply.header('content-range', `bytes */${size}`)
+      throw error
+    }
     const bytes = await artifacts.read(artifact, range, dependencies.clientSignal(request, reply))
     let media = 'application/octet-stream'
     try { media = new MIMEType(stringValue(artifact.media_type)).essence } catch { /* Unknown media is downloaded as binary. */ }
@@ -32,12 +46,20 @@ export function registerArtifactRoutes(dependencies: ArtifactRouteDependencies):
       .header('content-disposition', 'attachment')
       .header('content-security-policy', "default-src 'none'; sandbox")
       .header('accept-ranges', 'bytes')
-      .header('etag', `"${stringValue(artifact.sha256)}"`)
+      .header('etag', etag)
     if (range === null) return reply.header('content-length', bytes.byteLength).send(bytes)
     return reply.status(206)
       .header('content-length', bytes.byteLength)
       .header('content-range', `bytes ${range.start}-${range.end}/${size}`)
       .send(bytes)
+  })
+}
+
+function matchesEtag(header: string, etag: string): boolean {
+  if (header.trim() === '*') return true
+  return header.split(',').some(token => {
+    const cleaned = token.trim().replace(/^W\//u, '')
+    return cleaned === etag
   })
 }
 

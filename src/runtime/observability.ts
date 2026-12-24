@@ -1,11 +1,17 @@
-import { beginStorageAccess } from '../store/file-activity.js'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
-import { now } from '../core/codec.js'
-import { randomUUID } from 'node:crypto'
-import type { Json } from '../core/domain.js'
 import type { HarnessConfig } from '../config/schema.js'
+import { now } from '../core/codec.js'
+import type { Json } from '../core/domain.js'
 import { appendCompressedLog, assertCompressedLogFile, scanCompressedLog } from '../store/compressed-log.js'
+import { beginStorageAccess } from '../store/file-activity.js'
+
+const ALLOWED_FIELDS = new Set([
+  'project_id', 'requested_project_id', 'agent_id', 'call_id', 'run_id', 'step_id',
+  'state', 'outcome', 'outcome_unknown', 'error_code', 'error_name', 'status',
+  'reason', 'grace_ms', 'interrupted', 'server_id', 'executor_id'
+])
 
 export interface RuntimeRecord {
   readonly sequence: number
@@ -17,12 +23,44 @@ export interface RuntimeRecord {
   readonly fields: Readonly<Record<string, Json>>
 }
 
+class RingBuffer<T> {
+  readonly #items: (T | undefined)[]
+  #start = 0
+  #size = 0
+
+  constructor(private readonly capacity: number) {
+    this.#items = capacity > 0 ? new Array<T | undefined>(capacity) : []
+  }
+
+  push(item: T): void {
+    if (this.capacity <= 0) return
+    if (this.#size < this.capacity) {
+      this.#items[(this.#start + this.#size) % this.capacity] = item
+      this.#size++
+    } else {
+      this.#items[this.#start] = item
+      this.#start = (this.#start + 1) % this.capacity
+    }
+  }
+
+  tail(limit: number): readonly T[] {
+    if (limit <= 0 || this.#size === 0) return []
+    const count = Math.min(limit, this.#size)
+    const result: T[] = []
+    const offset = this.#size - count
+    for (let i = 0; i < count; i++) {
+      const value = this.#items[(this.#start + offset + i) % this.capacity]
+      if (value !== undefined) result.push(value)
+    }
+    return result
+  }
+}
+
 export class Observability {
-  readonly #logs: RuntimeRecord[] = []
-  readonly #traces: RuntimeRecord[] = []
-  readonly #agentOps: RuntimeRecord[] = []
+  readonly #logs: RingBuffer<RuntimeRecord>
+  readonly #traces: RingBuffer<RuntimeRecord>
+  readonly #agentOps: RingBuffer<RuntimeRecord>
   readonly #metrics = new Map<string, number>()
-  readonly #capacity: number
   readonly #root: string
   readonly #logConfig: NonNullable<HarnessConfig['observability']>['logs']
   #sequence = 0
@@ -37,7 +75,10 @@ export class Observability {
 
   constructor(root: string, config: HarnessConfig['observability']) {
     this.#root = root
-    this.#capacity = config?.traces?.capacity ?? 2048
+    const capacity = config?.traces?.capacity ?? 2048
+    this.#logs = new RingBuffer(capacity)
+    this.#traces = new RingBuffer(capacity)
+    this.#agentOps = new RingBuffer(capacity)
     this.#logConfig = config?.logs
   }
 
@@ -51,19 +92,20 @@ export class Observability {
       duration_ms: durationMs,
       fields: safeFields(fields)
     }
-    this.#push(this.#logs, record)
-    this.#push(this.#traces, record)
-    if (component === 'agent' || component === 'call') this.#push(this.#agentOps, record)
+    this.#logs.push(record)
+    this.#traces.push(record)
+    if (component === 'agent' || component === 'call') this.#agentOps.push(record)
     this.increment(`${component}_${operation}_${outcome}`)
     if (this.#logConfig?.enabled === true && !this.#closed) {
-      const bytes = Buffer.byteLength(JSON.stringify(record))
+      const serialized = `${JSON.stringify(record)}\n`
+      const bytes = Buffer.byteLength(serialized)
       if (this.#queuedRecords >= (this.#logConfig.maxQueuedRecords ?? 1024) || this.#queuedBytes + bytes > (this.#logConfig.maxQueuedBytes ?? 4194304)) {
         this.increment('log_records_dropped')
         return
       }
       this.#queuedRecords++
       this.#queuedBytes += bytes
-      this.#writeTail = this.#writeTail.then(() => this.#write(record)).catch((error: unknown) => {
+      this.#writeTail = this.#writeTail.then(() => this.#write(serialized)).catch((error: unknown) => {
         this.#checkTail = true
         this.#lastWriteError = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code.slice(0, 64) : 'LOG_WRITE_FAILED'
         this.increment('log_write_failures')
@@ -89,15 +131,15 @@ export class Observability {
   }
 
   logs(limit: number): readonly RuntimeRecord[] {
-    return this.#logs.slice(-limit)
+    return this.#logs.tail(limit)
   }
 
   traces(limit: number): readonly RuntimeRecord[] {
-    return this.#traces.slice(-limit)
+    return this.#traces.tail(limit)
   }
 
   agentOps(limit: number): readonly RuntimeRecord[] {
-    return this.#agentOps.slice(-limit)
+    return this.#agentOps.tail(limit)
   }
 
   metrics(): string {
@@ -111,46 +153,40 @@ export class Observability {
     await this.#writeTail
   }
 
-  #push(target: RuntimeRecord[], record: RuntimeRecord): void {
-    target.push(record)
-    if (target.length > this.#capacity) target.splice(0, target.length - this.#capacity)
-  }
-
-  async #write(record: RuntimeRecord): Promise<void> {
+  async #write(serializedLine: string): Promise<void> {
     const config = this.#logConfig
     if (config === undefined) return
     const path = resolve(this.#root, config.path)
     const finishes = [beginStorageAccess(path)]
     try {
-    await mkdir(dirname(path), { recursive: true })
-    if (this.#checkTail) {
-      try {
-        const checked = await scanCompressedLog(path, () => {})
-        if (checked.incompleteTail) {
-          // Preserve torn evidence; never append a new frame into the unfinished old frame.
-          await rename(path, `${path}.${randomUUID()}.incomplete`)
-          this.increment('log_tails_quarantined')
+      await mkdir(dirname(path), { recursive: true })
+      if (this.#checkTail) {
+        try {
+          const checked = await scanCompressedLog(path, () => {})
+          if (checked.incompleteTail) {
+            await rename(path, `${path}.${randomUUID()}.incomplete`)
+            this.increment('log_tails_quarantined')
+          }
+        } catch (error) { if (!missing(error)) throw error }
+        this.#checkTail = false
+      }
+      if (Date.now() >= this.#nextRetentionAt) {
+        await pruneLogs(path, config.retentionDays)
+        this.#nextRetentionAt = Date.now() + 60 * 60 * 1000
+      }
+      const size = await stat(path).then((entry) => entry.size, (error: unknown) => { if (missing(error)) return 0; throw error })
+      if (size >= config.maxFileBytes) {
+        for (let index = 1; index < config.maxFiles; index++) finishes.push(beginStorageAccess(`${path}.${index}`))
+        if (config.maxFiles === 1) await allowMissing(unlink(path))
+        else await allowMissing(unlink(`${path}.${config.maxFiles - 1}`))
+        for (let index = config.maxFiles - 2; index >= 1; index -= 1) {
+          await allowMissing(rename(`${path}.${index}`, `${path}.${index + 1}`))
         }
-      } catch (error) { if (!missing(error)) throw error }
-      this.#checkTail = false
-    }
-    if (Date.now() >= this.#nextRetentionAt) {
-      await pruneLogs(path, config.retentionDays)
-      this.#nextRetentionAt = Date.now() + 60 * 60 * 1000
-    }
-    const size = await stat(path).then((entry) => entry.size, (error: unknown) => { if (missing(error)) return 0; throw error })
-    if (size >= config.maxFileBytes) {
-      for (let index = 1; index < config.maxFiles; index++) finishes.push(beginStorageAccess(`${path}.${index}`))
-      if (config.maxFiles === 1) await allowMissing(unlink(path))
-      else await allowMissing(unlink(`${path}.${config.maxFiles - 1}`))
-      for (let index = config.maxFiles - 2; index >= 1; index -= 1) {
-        await allowMissing(rename(`${path}.${index}`, `${path}.${index + 1}`))
+        if (config.maxFiles > 1) {
+          await allowMissing(rename(path, `${path}.1`))
+        }
       }
-      if (config.maxFiles > 1) {
-        await allowMissing(rename(path, `${path}.1`))
-      }
-    }
-    await appendCompressedLog(path, Buffer.from(`${JSON.stringify(record)}\n`))
+      await appendCompressedLog(path, Buffer.from(serializedLine))
     } finally { for (const finish of finishes) finish() }
   }
 }
@@ -174,8 +210,13 @@ function metricName(value: string): string {
 
 // Operational records contain identifiers and bounded status facts, never request bodies.
 function safeFields(fields: Readonly<Record<string, Json>>): Readonly<Record<string, Json>> {
-  const allowed = new Set(['project_id', 'requested_project_id', 'agent_id', 'call_id', 'run_id', 'step_id', 'state', 'outcome', 'outcome_unknown', 'error_code', 'error_name', 'status', 'reason', 'grace_ms', 'interrupted', 'server_id'])
-  return Object.fromEntries(Object.entries(fields).filter(([key, value]) => allowed.has(key) && (value === null || typeof value !== 'object')).map(([key, value]) => [key, typeof value === 'string' ? value.slice(0, 256) : value]))
+  const result: Record<string, Json> = {}
+  for (const [key, value] of Object.entries(fields)) {
+    if (ALLOWED_FIELDS.has(key) && (value === null || typeof value !== 'object')) {
+      result[key] = typeof value === 'string' ? value.slice(0, 256) : value
+    }
+  }
+  return result
 }
 
 function missing(error: unknown): boolean { return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT' }

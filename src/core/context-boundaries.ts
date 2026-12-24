@@ -17,7 +17,7 @@ export function contextBoundaries(messages: readonly ModelMessage[], unsettledIt
   let start = -1
   let executionPending = false
   for (const [index, message] of messages.entries()) {
-    if (unsettled.has(message.contextItemId ?? '')) executionPending = true
+    if (message.contextItemId !== undefined && unsettled.has(message.contextItemId)) executionPending = true
     if (message.toolCalls !== undefined) {
       if (message.role !== 'assistant' || message.toolCalls.length === 0 || pending.size > 0) {
         violations.push({ index, reason: 'Invalid or overlapping tool call batch.' })
@@ -60,15 +60,24 @@ export function assertContextBoundaries(messages: readonly ModelMessage[], optio
 /** Preserve source membership, even if two different batches reuse the same wire IDs. */
 export function assertContextTransition(before: readonly ModelMessage[], after: readonly ModelMessage[], unsettledItemIds: readonly string[]): void {
   const boundaries = assertContextBoundaries(before, { allowOpenTail: true, unsettledItemIds })
-  const positions = new Map(after.map((message, index) => [message.contextItemId, index]))
+  const positions = new Map<string, number>()
+  for (const [index, message] of after.entries()) {
+    if (message.contextItemId !== undefined) positions.set(message.contextItemId, index)
+  }
   for (const range of boundaries.protectedRanges) {
-    const members = before.slice(range.start, range.end).map((message) => message.contextItemId)
-    const retained = members.map((id) => positions.get(id))
+    const memberIds: string[] = []
+    for (const message of before.slice(range.start, range.end)) {
+      if (message.contextItemId === undefined) {
+        fail('CONTEXT_BOUNDARY_INVALID', 409, 'Protected protocol group items must have stable context item identities.')
+      }
+      memberIds.push(message.contextItemId)
+    }
+    const retained = memberIds.map((id) => positions.get(id))
     if (range.complete && retained.every((position) => position === undefined)) continue
     const start = retained[0]
     if (start === undefined || retained.some((position, index) => position !== start + index)) {
       fail('CONTEXT_BOUNDARY_INVALID', 409, 'Context operation must preserve or remove the whole protocol group in source order.', {
-        member_ids: members.map((id) => id ?? ''), complete: range.complete
+        member_ids: memberIds, complete: range.complete
       })
     }
   }

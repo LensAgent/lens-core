@@ -1,4 +1,4 @@
-import type { Json } from '../core/domain.js'
+import type { Json } from './domain.js'
 
 export interface ReviewContext {
   readonly authorization: readonly Json[]

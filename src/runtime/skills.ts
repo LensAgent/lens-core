@@ -1,16 +1,24 @@
-import { skillOutput } from './tool-outputs.js'
-import { structuredOutput } from './tool-schema.js'
-import { skillInput } from './tool-inputs.js'
-import { type BigIntStats, closeSync, lstatSync, openSync, readSync, readdirSync, realpathSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { type BigIntStats, closeSync, constants as fsConstants, lstatSync, openSync, readSync, readdirSync, realpathSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
-import { createHash } from 'node:crypto'
 import { parse } from 'yaml'
 import type { CapabilityAdapter, CapabilityOutput } from '../core/domain.js'
 import type { RegisteredCapability } from './capabilities.js'
 import { capabilityManifest } from './manifests.js'
+import { skillInput } from './tool-inputs.js'
+import { skillOutput } from './tool-outputs.js'
+import { structuredOutput } from './tool-schema.js'
 
 const roots = ['skills', '.agents/skills', '.codex/skills'] as const
+const MAX_SKILL_BYTES = 262144
+const MAX_FRONTMATTER_CHARS = 16384
+const MAX_NAME_CHARS = 128
+const MAX_TITLE_CHARS = 256
+const MAX_DESCRIPTION_CHARS = 2048
+const OPEN_FLAGS = process.platform === 'win32'
+  ? fsConstants.O_RDONLY
+  : fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
 
 export interface SkillSource { readonly workspace_index: number; readonly path: string }
 export interface SkillIssue {
@@ -46,8 +54,9 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
   const sources: Record<string, SkillSource> = {}
   const issues: SkillIssue[] = []
   for (const [index, workspacePath] of workspacePaths.entries()) {
-    observe(resolve(workspacePath))
-    const workspace = realpathSync(resolve(workspacePath))
+    const resolvedWorkspace = resolve(workspacePath)
+    observe(resolvedWorkspace)
+    const workspace = realpathSync(resolvedWorkspace)
     const exclusions = (options.exclude ?? []).flatMap(entry => {
       const path = resolve(workspace, entry)
       observe(path)
@@ -55,15 +64,22 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
         const canonical = realpathSync(path)
         observe(canonical)
         return inside(workspace, canonical) ? [path, canonical] : [path]
-      } catch (error) { if (missing(error)) return [path]; throw error }
+      } catch (error) { if (missing(error)) return [path]; return [path] }
     })
     const excluded = (path: string): boolean => exclusions.some(entry => inside(entry, path))
     for (const rootName of new Set([...roots, ...(options.extraRoots ?? [])])) {
       const root = resolve(workspace, rootName)
       if (!inside(workspace, root) || excluded(root) || !observe(root)?.isDirectory()) continue
-      const canonicalRoot = realpathSync(root)
-      if (!inside(workspace, canonicalRoot) || excluded(canonicalRoot)) continue
-      for (const entry of readdirSync(root, { withFileTypes: true }).filter((item) => item.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+      let canonicalRoot: string
+      let dirEntries
+      try {
+        canonicalRoot = realpathSync(root)
+        if (!inside(workspace, canonicalRoot) || excluded(canonicalRoot)) continue
+        dirEntries = readdirSync(root, { withFileTypes: true }).filter((item) => item.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))
+      } catch {
+        continue
+      }
+      for (const entry of dirEntries) {
         const source = resolve(root, entry.name, 'SKILL.md')
         if (excluded(source)) continue
         let sourceInfo: SkillSource = { workspace_index: index + 1, path: relative(workspace, source).replaceAll(sep, '/') }
@@ -71,14 +87,14 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
         try {
           const info = observe(source)
           if (!info?.isFile()) continue
-          if (info.size > 262144n) throw new Error('Skill instructions exceed 256 KiB.')
+          if (info.size > BigInt(MAX_SKILL_BYTES)) throw new Error('Skill instructions exceed 256 KiB.')
           const canonical = realpathSync(source)
           if (!inside(workspace, canonical) || excluded(canonical)) continue
           sourceInfo = { workspace_index: index + 1, path: relative(workspace, canonical).replaceAll(sep, '/') }
-          const fd = openSync(canonical, 'r')
+          const fd = openSync(canonical, OPEN_FLAGS)
           let content: string
           try {
-            const bytes = Buffer.alloc(Number(info.size) + 1)
+            const bytes = Buffer.allocUnsafe(Number(info.size) + 1)
             let offset = 0
             while (offset < bytes.length) {
               const read = readSync(fd, bytes, offset, bytes.length - offset, null)
@@ -90,26 +106,36 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
           } finally { closeSync(fd) }
           const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(content)
           if (/^---\r?\n/u.test(content) && frontmatter === null) throw new Error('Skill frontmatter is incomplete.')
+          if (frontmatter !== null && (frontmatter[1]?.length ?? 0) > MAX_FRONTMATTER_CHARS) {
+            throw new Error('Skill frontmatter exceeds 16 KiB.')
+          }
           const metadata: unknown = frontmatter === null ? {} : parse(frontmatter[1] ?? '')
           if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) throw new Error('Skill metadata must be an object.')
           const values = metadata as Readonly<Record<string, unknown>>
-          if (values.name !== undefined && (typeof values.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(values.name))) throw new Error('Skill name is invalid.')
-          if (values.description !== undefined && typeof values.description !== 'string') throw new Error('Skill description must be a string.')
-          const name = typeof values.name === 'string' ? values.name : entry.name.replace(/[^A-Za-z0-9._-]/g, '-').replace(/^-+|-+$/g, '')
+          if (values.name !== undefined && (typeof values.name !== 'string' || values.name.length > MAX_NAME_CHARS || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(values.name))) {
+            throw new Error('Skill name is invalid.')
+          }
+          if (values.description !== undefined && (typeof values.description !== 'string' || values.description.length > MAX_DESCRIPTION_CHARS)) {
+            throw new Error('Skill description must be a bounded string.')
+          }
+          const name = typeof values.name === 'string'
+            ? values.name
+            : entry.name.replace(/[^A-Za-z0-9._-]/g, '-').replace(/^-+|-+$/g, '').slice(0, MAX_NAME_CHARS)
           if (name.length === 0) continue
           const id = `skill:${name}`
-          const title = /^#\s+(.+)$/m.exec(content)?.[1]?.trim() ?? name
+          const title = (/^#\s+(.+)$/m.exec(content)?.[1]?.trim() ?? name).slice(0, MAX_TITLE_CHARS)
+          const skillDir = dirname(canonical)
           const promptText = [
             `Skill: ${title}`,
             `Source: ${relative(workspace, canonical).replaceAll(sep, '/')}`,
-            `Base directory: ${dirname(canonical)}`,
+            `Base directory: ${skillDir}`,
             `Content-Digest: ${createHash('sha256').update(content).digest('hex')}`,
             '',
             content
           ].join('\n')
           const adapter: CapabilityAdapter = {
             id: `skill.${name}`,
-            execute: () => Promise.resolve<CapabilityOutput>(structuredOutput({ instructions: promptText, base_directory: dirname(canonical), ...skillFiles(dirname(canonical)) }))
+            execute: () => Promise.resolve<CapabilityOutput>(structuredOutput({ instructions: promptText, base_directory: skillDir, ...skillFiles(workspace, skillDir) }))
           }
           const definition = {
             id,
@@ -120,7 +146,7 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
             effect: 'read_only' as const,
             adapterId: adapter.id,
             loadMode: 'deferred' as const,
-            outputLimitBytes: 262144,
+            outputLimitBytes: MAX_SKILL_BYTES,
             defaultAssignment: 'all_new_agents' as const,
             kind: 'skill' as const,
             promptText
@@ -163,24 +189,36 @@ export function scanWorkspaceSkills(workspacePaths: readonly string[], previous:
   return { unchanged, capabilities: [...selected.values()].sort((left, right) => left.definition.id.localeCompare(right.definition.id)), snapshots, sources, issues }
 }
 
-function skillFiles(root: string): { readonly files: readonly string[]; readonly file_list_truncated: boolean } {
+function skillFiles(workspace: string, root: string): { readonly files: readonly string[]; readonly file_list_truncated: boolean } {
+  let canonicalRoot: string
+  try {
+    canonicalRoot = realpathSync(root)
+  } catch {
+    return { files: [], file_list_truncated: false }
+  }
+  if (!inside(workspace, canonicalRoot)) return { files: [], file_list_truncated: false }
   const files: string[] = []
   let remainingDirectories = 256
   const visit = (path: string, depth: number): boolean => {
     if (depth > 32 || remainingDirectories === 0) return true
     remainingDirectories--
-    for (const entry of readdirSync(path, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
+    let entries
+    try { entries = readdirSync(path, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name)) }
+    catch { return false }
+    for (const entry of entries) {
       if (files.length > 10) return true
       if (entry.isSymbolicLink()) continue
       const target = resolve(path, entry.name)
+      if (!inside(canonicalRoot, target)) continue
       if (entry.isDirectory()) {
         if (visit(target, depth + 1)) return true
+      } else if (entry.isFile() && target !== resolve(canonicalRoot, 'SKILL.md')) {
+        files.push(relative(canonicalRoot, target).replaceAll(sep, '/'))
       }
-      else if (entry.isFile() && target !== resolve(root, 'SKILL.md')) files.push(relative(root, target).replaceAll(sep, '/'))
     }
     return files.length > 10
   }
-  const truncated = visit(root, 0)
+  const truncated = visit(canonicalRoot, 0)
   return { files: files.slice(0, 10), file_list_truncated: truncated }
 }
 

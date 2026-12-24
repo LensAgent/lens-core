@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs'
+import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import { id, now } from '../core/codec.js'
@@ -7,6 +7,7 @@ import { DATABASE_FORMAT_VERSION, PAYLOAD_COLUMNS, schema, STATE_TABLES } from '
 import { decodeText, encodeText } from './compression.js'
 
 export type Sqlite = Database.Database
+export type SqliteStatement = Database.Statement
 
 function assertDatabaseFormat(database: Sqlite): boolean {
   const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as readonly { readonly name: string }[]
@@ -63,7 +64,12 @@ export function openDatabase(root: string, file: string): Sqlite {
     // This expression index needs the connection's logical TEXT/zstd decoder.
     database.exec(`CREATE INDEX IF NOT EXISTS assistant_message_step ON messages(agent_id,
       json_extract(zstd_decode_text(metadata_json), '$.source_step_id')) WHERE role = 'assistant'`)
-    if (isNew) database.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
+    if (isNew) {
+      database.pragma(`user_version = ${DATABASE_FORMAT_VERSION}`)
+      if (process.platform !== 'win32') {
+        try { chmodSync(path, 0o600) } catch { /* Best-effort on filesystems without POSIX modes. */ }
+      }
+    }
     database.prepare('INSERT OR IGNORE INTO instance(id, epoch, state_revision, created_at) VALUES (1, ?, 0, ?)')
       .run(id('instance'), now())
     return database

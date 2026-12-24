@@ -1,3 +1,4 @@
+import { ownEntry } from '../config/lookup.js'
 import type { HarnessConfig } from '../config/schema.js'
 import { fail } from '../core/domain.js'
 
@@ -13,8 +14,8 @@ export function standaloneWebEnabled(config: Pick<HarnessConfig, 'web'>, capabil
 /** Capability declarations are explicit: an adapter alone cannot prove endpoint support. */
 export function resolveWebSearch(config: HarnessConfig, reference: string) {
   const separator = reference.indexOf('/')
-  const provider = config.providers[reference.slice(0, separator)]
-  const model = provider?.models[reference.slice(separator + 1)]
+  const provider = separator > 0 ? ownEntry(config.providers, reference.slice(0, separator)) : undefined
+  const model = separator > 0 ? ownEntry(provider?.models, reference.slice(separator + 1)) : undefined
   if (provider === undefined || model === undefined) fail('MODEL_NOT_FOUND', 404, `Model ${reference} is not configured.`)
   const mode = config.web?.search?.mode ?? 'standalone'
   const supported = model.nativeWebSearch === true && (provider.adapter === '@ai-sdk/openai' || provider.adapter === '@ai-sdk/anthropic')

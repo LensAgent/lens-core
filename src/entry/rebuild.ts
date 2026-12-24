@@ -36,13 +36,20 @@ const restore = database.transaction(() => {
     if (!Array.isArray(rows)) throw new Error(`Event Log table ${table} is invalid.`)
     const allowedColumns = new Set((database.prepare(`PRAGMA table_info(${table})`).all() as readonly { readonly name: string }[]).map((entry) => entry.name))
     if (table === 'context_items') allowedColumns.add('rowid')
+    const insertCache = new Map<string, ReturnType<typeof database.prepare>>()
     for (const row of rows) {
       if (typeof row !== 'object' || row === null || Array.isArray(row)) throw new Error(`Event Log row ${table} is invalid.`)
       const rowRecord = row as Readonly<Record<string, Json>>
       const columns = Object.keys(rowRecord)
       if (columns.length === 0) throw new Error(`Event Log table ${table} contains an empty row.`)
       if (columns.some((column) => !allowedColumns.has(column))) throw new Error(`Event Log table ${table} contains an unknown column.`)
-      database.prepare(`INSERT INTO ${table}(${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`).run(...columns.map((column) => {
+      const key = columns.join(',')
+      let statement = insertCache.get(key)
+      if (statement === undefined) {
+        statement = database.prepare(`INSERT INTO ${table}(${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
+        insertCache.set(key, statement)
+      }
+      statement.run(columns.map((column) => {
         const value = scalar(rowRecord[column])
         if (value === null || !PAYLOAD_COLUMNS[table]?.includes(column)) return value
         if (typeof value !== 'string') throw new Error(`Event Log payload ${table}.${column} must be logical text.`)
@@ -59,7 +66,13 @@ try {
   database.pragma('foreign_keys = ON')
   database.close()
 }
-} finally { if (!completed) await unlink(output) }
+} finally {
+  if (!completed) {
+    for (const candidate of [output, `${output}-wal`, `${output}-shm`]) {
+      await unlink(candidate).catch(() => undefined)
+    }
+  }
+}
 process.stdout.write(`rebuilt ${output} at revision ${latest?.revision ?? 0}\n`)
 
 function argument(name: string): string {

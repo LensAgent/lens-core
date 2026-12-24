@@ -121,13 +121,14 @@ export class ContextEngine {
   previewSource(source: ContextSource, config: HarnessConfig, contextWindowTokens: number, profile: ResolvedProfile, requestFrame?: Json, projectId?: string, model = string(source.agent.model)): PreparedContext {
     const sourceRevision = Number(source.agent.context_revision)
     const fullItems = activeContextItems(source.items)
-    let workItems = activeContextItems(source.workingItems ?? source.items)
+    const sameItems = source.workingItems === undefined
+    let workItems = sameItems ? fullItems : activeContextItems(source.workingItems)
     const prefixBlocks = systemPrefix(source, config, profile)
     const prefix = prefixBlocks.map(block => block.message)
     const fullMessages = this.#messages(source, fullItems, prefix)
-    let messages = this.#messages(source, workItems, prefix)
+    let messages = sameItems ? fullMessages : this.#messages(source, workItems, prefix)
     assertContextBoundaries(fullMessages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
-    assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
+    if (!sameItems) assertContextBoundaries(messages, { allowOpenTail: true, unsettledItemIds: source.unsettledItemIds ?? [] })
     const budgetRoute = messageBudgetRoute(config, model)
     let estimate = estimateModelMessages(messages, budgetRoute, requestFrame)
     const decisions: ContextDecision[] = []
@@ -146,9 +147,11 @@ export class ContextEngine {
         // Everything except the payload is retained, including source identity and metadata.
         return { ...item, content, snipped: true }
       })
-      messages = this.#messages(source, workItems, prefix)
-      estimate = estimateModelMessages(messages, budgetRoute, requestFrame)
-      if (edits.length > 0) decisions.push({ stage: 'snip', sourceTokens, projectedTokens: estimate.expected })
+      if (edits.length > 0) {
+        messages = this.#messages(source, workItems, prefix)
+        estimate = estimateModelMessages(messages, budgetRoute, requestFrame)
+        decisions.push({ stage: 'snip', sourceTokens, projectedTokens: estimate.expected })
+      }
     }
     return { prefixBlocks, source: { ...source, workingItems: workItems }, fullMessages, messages, estimate, budgetRoute, sourceRevision, digest: digest(messages as unknown as Json), decisions, edits }
   }

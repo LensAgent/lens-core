@@ -129,7 +129,7 @@ export class KernelAdapter implements CapabilityAdapter {
         agent_id: item.agent_id ?? null, session_id: item.session_id ?? null, task_id: item.task_id ?? null,
         agent_name: item.agent_name ?? null, parent_agent_id: item.parent_agent_id ?? null,
         kind: item.kind ?? null, locked: item.locked ?? false, digest: identity, view: 'full_context_range',
-        ...utf8Page(bytes.subarray(offset, offset + limit + 4), offset, limit, bytes.length) })
+        ...utf8Page(bytes.subarray(offset, offset + limit + 6), offset, limit, bytes.length) })
     }
     if (capabilityId === 'artifact_read' || capabilityId === 'artifact_search') {
       if (this.artifacts === undefined) fail('ARTIFACT_UNAVAILABLE', 503, 'Artifact service is unavailable.')
@@ -139,7 +139,7 @@ export class KernelAdapter implements CapabilityAdapter {
       const operation = capabilityId === 'artifact_read'
         ? this.artifacts.readRange(artifact, offset, boundedInteger(input.limit, 2000, 4, 3000), invocation.signal)
         : this.artifacts.search(artifact, text(input.query, 'query'), offset, boundedInteger(input.limit, 10, 1, 10), invocation.signal)
-      return operation.then(async (result) => {
+      return operation.then((result) => {
         // Visibility may have changed while asynchronous I/O was in progress.
         this.store.getAgentArtifact(invocation.projectId, agentId, string(artifact.id))
         return output(result)
@@ -180,7 +180,8 @@ export class KernelAdapter implements CapabilityAdapter {
     if (capabilityId === 'wait_agents') {
       return this.store.waitForAgents(invocation.projectId, agentId, input, invocation.signal, invocation.authorization).then(output)
     }
-    if (invocation.capabilityId === 'slash_command') {
+    const remainingCapabilityId: string = capabilityId
+    if (remainingCapabilityId === 'slash_command') {
       const available = this.config.current.config.slashCommands?.llmVisible ?? []
       if (input.command === undefined) {
         return output({ commands: available.map((name) => ({ name: `/${name}`, description: 'Compact Working Context; optional focus highlights details to preserve.' })) })

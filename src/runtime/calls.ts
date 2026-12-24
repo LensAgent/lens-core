@@ -36,17 +36,21 @@ export class CallRuntime {
     if (this.#running.has(callId)) return
     const controller = new AbortController()
     const abort = (): void => {
-      if (this.store.getCall(projectId, callId).delivery !== 'background') controller.abort(parentSignal?.reason)
+      try {
+        if (this.store.getCall(projectId, callId).delivery !== 'background') controller.abort(parentSignal?.reason)
+      } catch {
+        controller.abort(parentSignal?.reason)
+      }
     }
     if (parentSignal?.aborted === true) abort()
     else parentSignal?.addEventListener('abort', abort, { once: true })
     this.#controllers.set(callId, controller)
     const running = this.#execute(projectId, callId, controller.signal, review)
       .catch((error: unknown) => {
-        this.#failure ??= error
         this.#closed = true
+        this.#failure ??= error
         for (const active of this.#controllers.values()) active.abort(error)
-        this.store.observability?.record('runtime', 'call_dispatch', 'failed', 0, { error_code: errorCode(error) })
+        this.store.observability?.record('runtime', 'call_dispatch', 'failed', 0, { project_id: projectId, call_id: callId, error_code: errorCode(error) })
       })
       .finally(() => {
         parentSignal?.removeEventListener('abort', abort)
@@ -173,8 +177,12 @@ export class CallRuntime {
         }
         const authorization = this.#authorizeCall(projectId, call)
         const runId = typeof call.step_id === 'string' ? string(this.store.getStep(projectId, call.step_id).run_id) : undefined
-        const archived = capabilityId === 'terminal_read' && jsonObject(argumentsValue)
-          ? archivedTerminal(this.artifacts, projectId, string(call.agent_id), string(call.workspace_id), string(argumentsValue.terminal_id), authorization) : undefined
+        const archived = capabilityId === 'terminal_read'
+          && typeof call.agent_id === 'string'
+          && jsonObject(argumentsValue)
+          && typeof argumentsValue.terminal_id === 'string'
+          ? archivedTerminal(this.artifacts, projectId, call.agent_id, string(call.workspace_id), argumentsValue.terminal_id, authorization, this.authorize !== undefined)
+          : undefined
         const execute = () => this.registry.execute({
           ...(typeof call.terminal_id === 'string' ? { terminalId: call.terminal_id } : {}),
           ...(archived ? { archivedTerminal: archived } : {}),
@@ -277,8 +285,7 @@ export class CallRuntime {
     if (frozen === undefined || !jsonObject(frozen)) {
       fail('CAPABILITY_NOT_LOADED', 403, 'The Capability is outside the frozen model attempt.')
     }
-    const definition = this.registry.get(capabilityId)
-    if (digest(frozen.schema ?? null) !== digest(definition.inputSchema)) {
+    if (digest(frozen.schema ?? null) !== this.registry.inputSchemaDigest(capabilityId)) {
       fail('CAPABILITY_MANIFEST_CHANGED', 409, 'The Capability input Schema changed after the model attempt.')
     }
     const assignment = this.store.getCapabilityAssignment(projectId, call.agent_id, capabilityId)

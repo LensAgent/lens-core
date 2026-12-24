@@ -13,18 +13,34 @@ export async function openAudit(configPath: string, directory: string) {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
+  const filePath = join(directory, 'core.jsonl')
+  let dirReady = false
   let pending = Promise.resolve()
-  let failed = false
-  function record(category: keyof typeof enabled, event: string, details: Record<string, string | number | undefined>) {
-    if (failed || !enabled[category]) return
+  let queued = 0
+  let degraded = false
+  const maxQueued = 4096
+
+  function record(category: keyof typeof enabled, event: string, details: Record<string, string | number | undefined>): void {
+    if (!enabled[category] || queued >= maxQueued) return
     const line = JSON.stringify({ time: new Date().toISOString(), category, event, ...details })
+    queued++
     pending = pending.then(async () => {
-      if (failed) return
-      await mkdir(directory, { recursive: true })
-      await appendFile(join(directory, 'core.jsonl'), line + '\n', { mode: 0o600 })
-    }).catch(() => {
-      failed = true
-      process.stderr.write('Audit storage unavailable. Recording disabled until restart.\n')
+      try {
+        if (!dirReady) {
+          await mkdir(directory, { recursive: true, mode: 0o700 })
+          dirReady = true
+        }
+        await appendFile(filePath, line + '\n', { mode: 0o600 })
+        degraded = false
+      } catch (error) {
+        dirReady = false
+        if (!degraded) {
+          degraded = true
+          process.stderr.write(`Audit storage write failed: ${error instanceof Error ? error.message : String(error)}\n`)
+        }
+      } finally {
+        queued--
+      }
     })
   }
   return { record, close: () => pending }

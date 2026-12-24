@@ -1,4 +1,4 @@
-import { renameSync, statSync, type Stats } from 'node:fs'
+import { lstatSync, renameSync, type BigIntStats } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { resolve, relative, basename, sep, isAbsolute } from 'node:path'
 
@@ -36,7 +36,7 @@ export function beginStorageAccess(path: string): () => void {
 
 export function requestStorageWarm(path: string): void { warming.add(resolve(path)) }
 
-export type FileRewriter = (path: string, publish: (temporary: string) => boolean, warm: boolean, current: () => boolean) => Promise<void>
+export type FileRewriter = (path: string, publish: (temporary: string) => boolean, warm: boolean, current: () => boolean) => Promise<'updated' | 'unchanged' | 'skipped'> | Promise<void>
 export interface CoolingTarget { directory: string; accepts: (name: string) => boolean; rewrite: FileRewriter }
 
 /** One bounded native compression job at a time. Activity and filesystem identity guard publication. */
@@ -74,23 +74,35 @@ export class FileStorageMaintenance {
         const state = entry(path, now)
         const warm = warming.has(path)
         if (state.busy > 0 || (!warm && now - state.last < this.idleMs)) continue
-        warming.delete(path)
         const expected = fileIdentity(path)
-        if (expected === undefined || (!warm && this.#cold.get(path) === expected)) continue
+        if (expected === undefined || (!warm && this.#cold.get(path) === expected)) {
+          if (expected === undefined) warming.delete(path)
+          continue
+        }
         const generation = state.generation
         const failed = this.#failures.get(path)
         const sameFailure = failed?.stamp === expected && failed.generation === generation
         if (sameFailure && now < failed.retryAt) continue
         const current = () => !this.#closed && activity.get(path) === state && state.busy === 0 && state.generation === generation
-        try { await target.rewrite(path, temporary => {
-          // No await between the checks and replacement: synchronous audit appends cannot interleave.
-          if (!current() || fileIdentity(path) !== expected) return false
-          renameSync(temporary, path)
-          if (warm) this.#cold.delete(path)
-          else this.#cold.set(path, fileIdentity(path) as string)
-          return true
-        }, warm, current)
-        this.#failures.delete(path)
+        try {
+          const outcome = await target.rewrite(path, temporary => {
+            // No await between the checks and replacement: synchronous audit appends cannot interleave.
+            if (!current() || fileIdentity(path) !== expected) return false
+            renameSync(temporary, path)
+            if (warm) {
+              warming.delete(path)
+              this.#cold.delete(path)
+            } else {
+              const updated = fileIdentity(path)
+              if (updated !== undefined) this.#cold.set(path, updated)
+            }
+            return true
+          }, warm, current)
+          if (outcome === 'unchanged') {
+            if (warm) warming.delete(path)
+            else this.#cold.set(path, expected)
+          }
+          this.#failures.delete(path)
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code
           if (code !== 'ENOENT' && code !== 'STORAGE_REWRITE_CANCELLED') {
@@ -132,10 +144,11 @@ function mayCoolActive(path: string): boolean {
 }
 
 function fileIdentity(path: string): string | undefined {
-  let stat: Stats
-  try { stat = statSync(path) }
+  let stat: BigIntStats
+  try { stat = lstatSync(path, { bigint: true }) }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error }
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
+  if (!stat.isFile()) return undefined
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
 }
 
 async function* walk(directory: string, accepts: (name: string) => boolean): AsyncGenerator<string> {

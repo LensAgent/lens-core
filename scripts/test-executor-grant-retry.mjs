@@ -153,3 +153,72 @@ test('already cancelled requests send neither identity nor pairing nor business 
   await assert.rejects(client.health(controller.signal), error => error === reason)
   assert.deepEqual(observed.requests, [])
 })
+
+test('rotating a shared GrantLease keeps the older lease renewal timer alive until active calls finish', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'lens-grant-rollover-'))
+  const definition = protoLoader.loadSync(fileURLToPath(new URL('../proto/executor.proto', import.meta.url)), { keepCase: true, longs: Number, defaults: true })
+  const loaded = grpc.loadPackageDefinition(definition)
+  const server = new grpc.Server()
+  let installations = 0
+  let releaseFirst
+  let signalFirstEntered
+  const firstCallActive = new Promise(resolve => { signalFirstEntered = resolve })
+  let readCount = 0
+  const handler = callback => (call, reply) => callback(call, reply)
+  server.addService(loaded.lens.executor.v1.Executor.service, {
+    identity: handler((_call, reply) => reply(null, { executor_boot_id: 'boot-r' })),
+    pairStatus: handler((_call, reply) => reply(null, { status: 'active' })),
+    health: handler((_call, reply) => reply(null, { status: 'ok' })),
+    revokeScope: handler((call, reply) => reply(null, { scope_epoch: call.request.scope_epoch, executor_boot_id: 'boot-r' })),
+    installGrant: handler((_call, reply) => {
+      // First lease gets a 4000ms TTL (within the 5000ms rotation window) so call B immediately rotates to lease-2.
+      const id = `lease-${++installations}`
+      reply(null, { grant_id: id, executor_boot_id: 'boot-r', ttl_ms: id === 'lease-1' ? 4000 : 25000 })
+    }),
+    renewGrant: handler((call, reply) => {
+      reply(null, { grant_id: call.request.grant_id, executor_boot_id: 'boot-r', ttl_ms: 25000 })
+    }),
+    readFile: handler((_call, reply) => {
+      readCount++
+      if (readCount === 1) {
+        signalFirstEntered()
+        releaseFirst = () => reply(null, { content: 'first', truncated: false, size_bytes: 5, kind: 'file', eof: true })
+      } else {
+        reply(null, { content: 'second', truncated: false, size_bytes: 6, kind: 'file', eof: true })
+      }
+    })
+  })
+  const port = await new Promise((resolve, reject) => server.bindAsync('127.0.0.1:0', grpc.ServerCredentials.createInsecure(), (error, port) => error ? reject(error) : resolve(port)))
+  const endpoint = { address: `127.0.0.1:${port}`, identityPath: join(root, 'identity.json') }
+  const runtime = { current: { config: { executor: endpoint, worker: { timeoutMs: 20000, outputLimitBytes: 65536 } } } }
+  const client = await ExecutorClient.create(root, runtime, endpoint)
+  client.setAuthorityValidator((authority, permission, projectId) => {
+    if (!authorityAllows(authority, permission, projectId)) throw new Error('permission denied')
+    return authority
+  })
+  t.after(async () => { releaseFirst?.(); client.close(); server.forceShutdown(); await rm(root, { recursive: true, force: true }) })
+  const authority = { clientId: 'user-r', authEpoch: 0, policyRevision: 1, permissions: ['file.read'], projectIds: ['proj-r'] }
+  const cleared = []
+  const renewalHandles = []
+  const originalClearInterval = globalThis.clearInterval
+  const originalSetInterval = globalThis.setInterval
+  t.mock.method(globalThis, 'setInterval', (...args) => {
+    const handle = originalSetInterval(...args)
+    if (args[1] === 10000) renewalHandles.push(handle)
+    return handle
+  })
+  t.mock.method(globalThis, 'clearInterval', (handle) => {
+    cleared.push(handle)
+    return originalClearInterval(handle)
+  })
+  const callA = ExecutorClient.withAuthority(authority, () => client.call('readFile', { workspace_id: 'ws', workspace_paths: [root], path: 'a.txt' }, 20000), 'proj-r')
+  await firstCallActive
+  const lease1Timer = renewalHandles.at(-1)
+  assert.ok(lease1Timer !== undefined, 'expected lease-1 renewal timer to be created')
+  await ExecutorClient.withAuthority(authority, () => client.call('readFile', { workspace_id: 'ws', workspace_paths: [root], path: 'b.txt' }, 20000), 'proj-r')
+  assert.equal(installations, 2)
+  assert.equal(cleared.includes(lease1Timer), false, 'lease-1 renewal timer must remain active while call A is running')
+  releaseFirst()
+  await callA
+  assert.equal(cleared.includes(lease1Timer), true, 'lease-1 renewal timer must be cleared once call A completes')
+})

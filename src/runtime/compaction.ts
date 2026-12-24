@@ -1,14 +1,16 @@
 import { assertContextBoundaries } from '../core/context-boundaries.js'
 import { fail, type ModelMessage } from '../core/domain.js'
+import { ownEntry } from '../config/lookup.js'
 import type { HarnessConfig } from '../config/schema.js'
 import type { PreparedContext } from './context.js'
 import { estimateModelMessages } from './model.js'
 
 export function compactionThreshold(config: HarnessConfig, reference: string, window: number): number {
   const slash = reference.indexOf('/')
-  const provider = config.providers[reference.slice(0, slash)]
-  const model = provider?.models[reference.slice(slash + 1)]
-  return model?.compactionThresholdTokens ?? provider?.compactionThresholdTokens ?? Math.min(window - 12000, Math.ceil(window * 0.95))
+  const provider = slash > 0 ? ownEntry(config.providers, reference.slice(0, slash)) : undefined
+  const model = slash > 0 ? ownEntry(provider?.models, reference.slice(slash + 1)) : undefined
+  const fallback = window > 12000 ? Math.min(window - 12000, Math.ceil(window * 0.95)) : Math.max(1, Math.ceil(window * 0.75))
+  return model?.compactionThresholdTokens ?? provider?.compactionThresholdTokens ?? fallback
 }
 
 /** Keep at least 5000 estimated tokens, rounded outward to whole messages/tool exchanges. */

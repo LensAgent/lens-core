@@ -2,33 +2,28 @@ import { createHash } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, normalize, resolve, win32 } from 'node:path'
-import { writePairFile as writeManagedFile } from '../core/pair-file.js'
 import { Ajv, type ErrorObject, type ValidateFunction } from 'ajv'
 import { canonicalize } from 'json-canonicalize'
 import { parse, type ParseError } from 'jsonc-parser'
-import { fail, type Json } from '../core/domain.js'
-import { ownEntry } from './lookup.js'
-import { ConfigSchema, type HarnessConfig } from './schema.js'
+import { fail, LensError, type Json } from '../core/domain.js'
+import { withPairFileLock, writePairFile as writeManagedFile } from '../core/pair-file.js'
 import { googleReasoningLevels, isGoogleReasoningLevel, modelReasoningEfforts } from '../runtime/profile.js'
 import { resolveWebSearch } from '../runtime/web-settings.js'
+import { assertNoPrototypeKeys } from './files.js'
+import { ownEntry } from './lookup.js'
+import { ConfigSchema, type HarnessConfig } from './schema.js'
 
 export interface ConfigSnapshot {
   readonly config: HarnessConfig
-  /**
-   * The file's own parse, before restart-only settings are held back.
-   *
-   * `config` is the effective config, which keeps the previous value for anything that needs a
-   * restart. Rendering the document from that made a written-but-pending change invisible: a client
-   * could not see the setting it had just saved, and -- worse -- read/modify/write through the
-   * document would have written the file back without it.
-   */
   readonly fileConfig: HarnessConfig
   readonly digest: string
   readonly fileDigest: string
   readonly metadataRevision: number
   readonly pendingRestart: readonly string[]
   readonly appliedHot: readonly string[]
+  readonly warnings: readonly Json[]
   readonly error: string | null
+  readonly errorDetails: readonly Json[]
 }
 
 export interface ConfigDocument {
@@ -52,6 +47,7 @@ export class ConfigRuntime {
   #reloadTail: Promise<void> = Promise.resolve()
   #source: string | null = null
   #onChange: ((snapshot: ConfigSnapshot) => void) | undefined
+  #closed = false
 
   constructor(readonly root: string, path = 'config/lens.jsonc') {
     this.path = resolve(root, path)
@@ -88,12 +84,27 @@ export class ConfigRuntime {
       metadataRevision: (previous?.metadataRevision ?? 0) + 1,
       pendingRestart: previous === undefined ? [] : restartPending(previous.config, candidate),
       appliedHot: previous === undefined ? [] : appliedHot(previous.config, candidate),
-      error: null
+      warnings: unsupportedSettings(candidate),
+      error: null,
+      errorDetails: []
     }
     this.#snapshot = next
     if (previous !== undefined) {
-      try { this.#onChange?.(next) } catch {
-        this.#snapshot = { ...next, error: 'CONFIG_APPLY_FAILED', appliedHot: [] }
+      try {
+        this.#onChange?.(next)
+      } catch {
+        // Revert active config back to the last cleanly applied state while surfacing the error.
+        this.#snapshot = {
+          ...previous,
+          fileConfig: candidate,
+          fileDigest,
+          metadataRevision: next.metadataRevision,
+          pendingRestart: next.pendingRestart,
+          appliedHot: [],
+          warnings: next.warnings,
+          error: 'CONFIG_APPLY_FAILED',
+          errorDetails: [{ path: '/', code: 'CONFIG_APPLY_FAILED', message: 'Configuration was saved but could not be applied.' }]
+        }
         fail('CONFIG_APPLY_FAILED', 503, 'Configuration was saved but could not be applied.')
       }
     }
@@ -101,6 +112,7 @@ export class ConfigRuntime {
   }
 
   parse(source: string): HarnessConfig {
+    assertNoPrototypeKeys(source)
     const errors: ParseError[] = []
     const document = parse(source, errors, { allowTrailingComma: true }) as unknown
     if (errors.length > 0 || !this.#validate(document)) {
@@ -121,7 +133,7 @@ export class ConfigRuntime {
   }
 
   replace(source: string, expectedFileDigest: string, authorize: () => void | Promise<void> = () => {}): Promise<ConfigSnapshot> {
-    const operation = this.#reloadTail.then(async () => {
+    const operation = this.#reloadTail.then(() => withPairFileLock(this.path, async () => {
       await authorize()
       const currentSource = await readFile(this.path, 'utf8')
       if (expectedFileDigest !== hash(currentSource)) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
@@ -131,19 +143,30 @@ export class ConfigRuntime {
         if (expectedFileDigest !== hash(await readFile(this.path, 'utf8'))) fail('CONFIG_CONFLICT', 409, 'The configuration file changed.')
       })
       return await this.load()
-    })
+    }))
     this.#reloadTail = operation.then(() => undefined, () => undefined)
     return operation
   }
 
   start(onChange: (snapshot: ConfigSnapshot) => void): void {
+    this.#watcher?.close()
+    this.#closed = false
     this.#onChange = onChange
-    this.#watcher = watch(dirname(this.path), (_event, filename) => {
-      if (filename !== null && filename !== basename(this.path)) return
+    const isClosed = (): boolean => this.#closed
+    const watcher = watch(dirname(this.path), (_event, filename) => {
+      if (isClosed() || (filename !== null && filename !== basename(this.path))) return
       this.#reloadTail = this.#reloadTail.then(async () => {
+        if (isClosed()) return
         try {
+          const current = this.#snapshot
+          if (current?.error === 'CONFIG_APPLY_FAILED') {
+            const diskSource = await readFile(this.path, 'utf8').catch(() => undefined)
+            if (diskSource !== undefined && hash(diskSource) === current.fileDigest) return
+          }
           await this.load()
         } catch (error) {
+          if (isClosed()) return
+          if (error instanceof LensError && error.code === 'CONFIG_APPLY_FAILED') return
           const current = this.current
           const source = await readFile(this.path, 'utf8').catch(() => null)
           this.#source = source
@@ -151,18 +174,25 @@ export class ConfigRuntime {
             ...current,
             fileDigest: hash(source ?? ''),
             metadataRevision: current.metadataRevision + 1,
-            error: message(error)
+            error: message(error),
+            errorDetails: validationDetails(error)
           }
           this.#snapshot = next
           try { onChange(next) } catch { /* Snapshot retains the visible application error. */ }
         }
       }).catch(() => undefined)
     })
+    watcher.on('error', () => {
+      /* Retain last known valid configuration if the OS directory watcher fails. */
+    })
+    this.#watcher = watcher
   }
 
-  close(): void {
+  close(): Promise<void> {
+    this.#closed = true
     this.#watcher?.close()
     this.#watcher = undefined
+    return this.#reloadTail
   }
 
   document(): ConfigDocument {
@@ -171,17 +201,16 @@ export class ConfigRuntime {
     return {
       content,
       content_omitted: content === null,
-      // Documented as a decimal string, like the revisions, so a client never has to guess
-      // whether a large size arrived as a number.
       file_size_bytes: String(Buffer.byteLength(content ?? '')),
       file_digest: snapshot.fileDigest,
       active_config_digest: snapshot.digest,
       file_valid: snapshot.error === null && content !== null,
-      // `SchemaIssue` carries a path and a stable code beside the message.
       validation_errors: snapshot.error === null && content !== null
         ? []
-        : [{ path: '/', code: 'CONFIG_INVALID', message: snapshot.error ?? 'The configuration file could not be read.' }],
-      validation_warnings: unsupportedSettings(snapshot.fileConfig),
+        : snapshot.errorDetails.length > 0
+          ? snapshot.errorDetails
+          : [{ path: '/', code: 'CONFIG_INVALID', message: snapshot.error ?? 'The configuration file could not be read.' }],
+      validation_warnings: snapshot.warnings,
       applied_hot: snapshot.appliedHot,
       pending_restart: snapshot.pendingRestart
     }
@@ -218,7 +247,7 @@ function validationDetails(error: unknown): readonly Json[] {
     const details = error.details
     if (typeof details === 'object' && details !== null && !Array.isArray(details) && 'issues' in details && Array.isArray(details.issues)) return details.issues as readonly Json[]
   }
-  return [{ message: message(error) }]
+  return [{ path: '/', code: error instanceof LensError ? error.code : 'CONFIG_INVALID', message: message(error) }]
 }
 
 function semanticIssues(config: HarnessConfig): Json[] {
@@ -227,6 +256,13 @@ function semanticIssues(config: HarnessConfig): Json[] {
   const profiles = new Set(Object.keys(config.modelHarnessProfiles ?? {}))
   for (const [providerId, provider] of Object.entries(config.providers)) {
     if (!/^[a-z0-9][a-z0-9._-]{0,127}$/u.test(providerId)) issue(`/providers/${providerId}`, 'Provider ID is invalid.')
+    if (provider.options.baseURL !== undefined) {
+      let baseUrl: URL | null = null
+      try { baseUrl = new URL(provider.options.baseURL) } catch { issue(`/providers/${providerId}/options/baseURL`, 'Provider baseURL must be an absolute HTTP(S) URL.') }
+      if (baseUrl !== null && (!['http:', 'https:'].includes(baseUrl.protocol) || baseUrl.username.length > 0 || baseUrl.password.length > 0 || hasControl(provider.options.baseURL))) {
+        issue(`/providers/${providerId}/options/baseURL`, 'Provider baseURL must be HTTP(S) without URL credentials or control characters.')
+      }
+    }
     for (const [name, value] of Object.entries(provider.options.headers ?? {})) {
       if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u.test(name) || hasControl(value)) issue(`/providers/${providerId}/options/headers`, 'Provider header name or value is invalid.')
     }
@@ -358,23 +394,23 @@ function effective(current: HarnessConfig, candidate: HarnessConfig): HarnessCon
   }
 }
 
-/**
- * The settings whose values only take effect after a restart, as documented by 02A
- * `pending_restart`. Returns the changed setting names rather than a flag so a client can say
- * which ones are waiting.
- */
 const RESTART_SETTINGS = ['listen', 'tls', 'database', 'executor', 'localExecutor', 'executors', 'artifacts', 'pairPath', 'persistence', 'observability', 'mcpServers'] as const
 
-function restartPending(current: HarnessConfig, candidate: HarnessConfig): readonly string[] {
-  return RESTART_SETTINGS.filter((key) => JSON.stringify(current[key]) !== JSON.stringify(candidate[key]))
+function canonicalEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true
+  if (left === undefined || right === undefined) return false
+  return canonicalize(left) === canonicalize(right)
 }
 
-/** Settings that changed and are live now, i.e. the changed settings that are not restart-only. */
+function restartPending(current: HarnessConfig, candidate: HarnessConfig): readonly string[] {
+  return RESTART_SETTINGS.filter((key) => !canonicalEqual(current[key], candidate[key]))
+}
+
 function appliedHot(current: HarnessConfig, candidate: HarnessConfig): readonly string[] {
   const restartOnly = new Set<string>(RESTART_SETTINGS)
   return [...new Set([...Object.keys(current), ...Object.keys(candidate)])]
     .filter((key) => !restartOnly.has(key))
-    .filter((key) => JSON.stringify(current[key as keyof HarnessConfig]) !== JSON.stringify(candidate[key as keyof HarnessConfig]))
+    .filter((key) => !canonicalEqual(current[key as keyof HarnessConfig], candidate[key as keyof HarnessConfig]))
     .sort()
 }
 

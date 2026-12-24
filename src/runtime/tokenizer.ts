@@ -10,34 +10,57 @@ export interface TokenEstimate {
   readonly version: typeof tokenEstimateVersion
 }
 
+function isWhitespaceCode(code: number): boolean {
+  if (code === 32 || (code >= 9 && code <= 13)) return true
+  if (code < 0xa0) return false
+  return code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a)
+    || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff
+}
+
 export function estimateTokens(value: string): TokenEstimate {
   let units = 0
   let asciiRun = 0
   let whitespaceRun = 0
-  const flush = (): void => {
-    units += Math.ceil(asciiRun / 4)
-    asciiRun = 0
-  }
-  for (const character of value) {
-    const code = character.codePointAt(0) ?? 0
-    if (/\s/u.test(character)) {
-      flush()
-      whitespaceRun += 1
+  const length = value.length
+  for (let i = 0; i < length; i++) {
+    const code = value.charCodeAt(i)
+    // Fast path: ASCII word character [a-zA-Z0-9_]
+    if ((code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code === 95) {
+      if (whitespaceRun > 0) {
+        units += (whitespaceRun + 3) >>> 2
+        whitespaceRun = 0
+      }
+      asciiRun++
       continue
     }
-    units += Math.ceil(whitespaceRun / 4)
-    whitespaceRun = 0
-    if (code <= 0x7f && /[a-zA-Z0-9_]/.test(character)) {
-      asciiRun += 1
+    if (isWhitespaceCode(code)) {
+      if (asciiRun > 0) {
+        units += (asciiRun + 3) >>> 2
+        asciiRun = 0
+      }
+      whitespaceRun++
       continue
     }
-    flush()
-    if (code >= 0x4e00 && code <= 0x9fff) units += 1
-    else if (code > 0xffff) units += 2
-    else units += 1
+    if (whitespaceRun > 0) {
+      units += (whitespaceRun + 3) >>> 2
+      whitespaceRun = 0
+    }
+    if (asciiRun > 0) {
+      units += (asciiRun + 3) >>> 2
+      asciiRun = 0
+    }
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < length) {
+      const low = value.charCodeAt(i + 1)
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        units += 2
+        i++
+        continue
+      }
+    }
+    units += 1
   }
-  flush()
-  units += Math.ceil(whitespaceRun / 4)
+  if (asciiRun > 0) units += (asciiRun + 3) >>> 2
+  if (whitespaceRun > 0) units += (whitespaceRun + 3) >>> 2
   const expected = Math.max(1, units)
   return { expected, safe: Math.ceil(expected * 1.25) + 8, estimated: true, version: tokenEstimateVersion }
 }

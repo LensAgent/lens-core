@@ -28,6 +28,10 @@ export class EventLogCapture {
     try { return update() } finally { this.#physicalUpdate = false }
   }
 
+  clear(): void {
+    this.database.exec('DELETE FROM mirror_changes')
+  }
+
   capture(): CapturedRows {
     const changed = new Set((this.database.prepare('SELECT DISTINCT name FROM mirror_changes').all() as { name: string }[]).map(row => row.name))
     const base = changed.has('')
